@@ -45,6 +45,7 @@ enum {
   VS_VALUE_INT_LIST = 5,
   VS_VALUE_STRING = 6,
   VS_VALUE_OTHER = 7,
+  VS_VALUE_TENSOR_LIST = 8,
 };
 
 const char* vs_last_error(void);
@@ -118,6 +119,10 @@ int32_t vs_stack_get_double(const vs_stack* s, size_t index, double* out);
 int32_t vs_stack_get_bool(const vs_stack* s, size_t index, int32_t* out);
 int32_t vs_stack_get_string(const vs_stack* s, size_t index, char* buf,
                             size_t len, size_t* needed);
+int32_t vs_stack_get_tensor_list_len(const vs_stack* s, size_t index,
+                                     size_t* out);
+int32_t vs_stack_get_tensor_list_item(const vs_stack* s, size_t index,
+                                      size_t item, vs_tensor** out);
 
 #ifdef __cplusplus
 }  // extern "C"

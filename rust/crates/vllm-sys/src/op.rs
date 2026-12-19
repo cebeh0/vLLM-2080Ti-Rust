@@ -32,6 +32,7 @@ pub enum Value {
     Double(f64),
     Bool(bool),
     Str(String),
+    TensorList(Vec<Tensor>),
 }
 
 /// Operator registered in the libtorch dispatcher (aten, vLLM, Humming, ...).
@@ -214,6 +215,24 @@ impl Stack {
                 unsafe { ffi::vs_stack_get_string(s, index, buf, len, needed) }
             })
             .map(Value::Str),
+            ffi::VS_VALUE_TENSOR_LIST => {
+                let mut len = 0;
+                // SAFETY: as above; len is a valid out-pointer.
+                let status = unsafe { ffi::vs_stack_get_tensor_list_len(s, index, &mut len) };
+                check(status)?;
+                (0..len)
+                    .map(|item| {
+                        let mut raw = ptr::null_mut();
+                        // SAFETY: as above; the shim checks item against the
+                        // list length; raw is a valid out-pointer.
+                        let status =
+                            unsafe { ffi::vs_stack_get_tensor_list_item(s, index, item, &mut raw) };
+                        check(status)?;
+                        Tensor::from_raw(raw)
+                    })
+                    .collect::<Result<Vec<_>>>()
+                    .map(Value::TensorList)
+            }
             other => Err(Error::new(format!(
                 "return value {index} has IValue kind {other}, which vllm-sys does not convert"
             ))),

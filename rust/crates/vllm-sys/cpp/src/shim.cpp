@@ -420,6 +420,8 @@ int32_t vs_stack_kind(const vs_stack* s, size_t index, int32_t* out) {
       *out = VS_VALUE_DOUBLE;
     } else if (v.isBool()) {
       *out = VS_VALUE_BOOL;
+    } else if (v.isTensorList()) {
+      *out = VS_VALUE_TENSOR_LIST;
     } else if (v.isIntList()) {
       *out = VS_VALUE_INT_LIST;
     } else if (v.isString()) {
@@ -472,6 +474,27 @@ int32_t vs_stack_get_string(const vs_stack* s, size_t index, char* buf, size_t l
     const auto& v = stack_at(s, index);
     require(v.isString(), "stack value is not a string");
     copy_string(v.toStringRef(), buf, len, needed);
+  });
+}
+
+int32_t vs_stack_get_tensor_list_len(const vs_stack* s, size_t index, size_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    const auto& v = stack_at(s, index);
+    require(v.isTensorList(), "stack value is not a tensor list");
+    *out = v.toTensorList().size();
+  });
+}
+
+int32_t vs_stack_get_tensor_list_item(const vs_stack* s, size_t index, size_t item,
+                                      vs_tensor** out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    const auto& v = stack_at(s, index);
+    require(v.isTensorList(), "stack value is not a tensor list");
+    const auto list = v.toTensorList();
+    require(item < list.size(), "tensor list index out of range");
+    *out = new vs_tensor{list.get(item)};
   });
 }
 

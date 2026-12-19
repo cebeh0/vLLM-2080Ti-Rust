@@ -40,6 +40,7 @@ pub(crate) const VS_VALUE_INT: i32 = 2;
 pub(crate) const VS_VALUE_DOUBLE: i32 = 3;
 pub(crate) const VS_VALUE_BOOL: i32 = 4;
 pub(crate) const VS_VALUE_STRING: i32 = 6;
+pub(crate) const VS_VALUE_TENSOR_LIST: i32 = 8;
 
 extern "C" {
     pub(crate) fn vs_last_error() -> *const c_char;
@@ -117,6 +118,17 @@ extern "C" {
     pub(crate) fn vs_stack_get_int(s: *const VsStack, index: usize, out: *mut i64) -> i32;
     pub(crate) fn vs_stack_get_double(s: *const VsStack, index: usize, out: *mut f64) -> i32;
     pub(crate) fn vs_stack_get_bool(s: *const VsStack, index: usize, out: *mut i32) -> i32;
+    pub(crate) fn vs_stack_get_tensor_list_len(
+        s: *const VsStack,
+        index: usize,
+        out: *mut usize,
+    ) -> i32;
+    pub(crate) fn vs_stack_get_tensor_list_item(
+        s: *const VsStack,
+        index: usize,
+        item: usize,
+        out: *mut *mut VsTensor,
+    ) -> i32;
     pub(crate) fn vs_stack_get_string(
         s: *const VsStack,
         index: usize,

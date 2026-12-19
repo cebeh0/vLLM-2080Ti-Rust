@@ -137,6 +137,18 @@ fn scalar_returns_are_converted() {
 }
 
 #[test]
+fn tensor_list_returns_are_converted() {
+    let a = Tensor::from_slice(&[1i64, 2, 3, 4, 5, 6], &[3, 2], Device::Cpu).unwrap();
+    let unbind = Operator::find("aten::unbind", "int").unwrap();
+    let returned = unbind.call(&[Arg::Tensor(&a), Arg::Int(0)]).unwrap();
+    let [Value::TensorList(rows)] = returned.as_slice() else {
+        panic!("expected one tensor list, got {returned:?}");
+    };
+    let rows: Vec<Vec<i64>> = rows.iter().map(|r| r.to_vec::<i64>().unwrap()).collect();
+    assert_eq!(rows, [[1, 2], [3, 4], [5, 6]]);
+}
+
+#[test]
 fn boxed_call_requires_every_argument() {
     let op = Operator::find("aten::add", "Tensor").unwrap();
     let a = Tensor::from_slice(&[1.0f32], &[1], Device::Cpu).unwrap();
