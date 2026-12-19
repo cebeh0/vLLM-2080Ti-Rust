@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# Runs cargo inside the reference image, which provides libtorch 2.14.0+cu130,
+# CUDA 13.0, gcc and ninja. Rust and CMake come from a toolchain directory
+# that is mounted into the container (no installation inside the image).
+#
+#   rust/scripts/cargo-in-reference.sh test
+#   rust/scripts/cargo-in-reference.sh clippy --all-targets -- -D warnings
+#
+# Environment:
+#   RUSTPORT_IMAGE      reference image (default vllm-2080ti:0.3.5-post8-vllm0.34.0)
+#   RUSTPORT_TOOLCHAIN  directory with rustup/, cargo/ and py/cmake (default ~/rustport/toolchain)
+#   RUSTPORT_GPUS       value for docker --gpus (default all)
+#   RUSTPORT_JOBS       parallel compile jobs (default 2, host has 16 GB RAM)
+set -euo pipefail
+
+image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
+toolchain=${RUSTPORT_TOOLCHAIN:-$HOME/rustport/toolchain}
+gpus=${RUSTPORT_GPUS:-all}
+jobs=${RUSTPORT_JOBS:-2}
+workspace=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+
+for required in "$toolchain/cargo/bin/cargo" "$toolchain/py/cmake/data/bin/cmake"; do
+    if [[ ! -x $required ]]; then
+        echo "missing $required (see rust/README.md)" >&2
+        exit 2
+    fi
+done
+
+exec docker run --rm --gpus "$gpus" --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp \
+    -e RUSTUP_HOME=/toolchain/rustup -e CARGO_HOME=/toolchain/cargo \
+    -e PATH=/toolchain/cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    -e CMAKE=/toolchain/py/cmake/data/bin/cmake -e CMAKE_GENERATOR=Ninja \
+    -e CARGO_BUILD_JOBS="$jobs" -e CMAKE_BUILD_PARALLEL_LEVEL="$jobs" \
+    -v "$toolchain:/toolchain" -v "$workspace:/work" -w /work \
+    --entrypoint /toolchain/cargo/bin/cargo "$image" "$@"
