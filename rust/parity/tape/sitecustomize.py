@@ -1,0 +1,404 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# Op tape of the reference forward pass (parity, Phase 2).
+#
+# Loaded as `sitecustomize` through PYTHONPATH in every Python process of the
+# reference container (the trace copy of the fork, docs/rust-port/phase0/
+# prepare_trace_fork.sh, puts $RUSTPORT_TRACE_DIR/site on PYTHONPATH). Only the
+# worker processes record: the hook wraps GPUModelRunner.execute_model and
+# sample_tokens of vllm.v1.worker.gpu.model_runner right after that module has
+# executed.
+#
+# Recording is armed by the client through $RUSTPORT_TRACE_DIR/TAPE, a JSON
+# object {"label": str, "skip": int, "steps": int, "dump": bool, "values": bool}.
+# For every new label each worker passes over `skip` calls of execute_model and
+# records the next `steps` calls (with the sample_tokens call that follows
+# each); steps are numbered from 1 including the skipped ones, into
+#   tape/<label>/rank<r>/step<k>.jsonl      one event per line, in call order:
+#     enter/exit  nn.Module forward of the model, by qualified name
+#     op          every dispatcher op (aten, vLLM custom ops, Humming,
+#                 custom all-reduce, c10d), with the ops inside Python-
+#                 implemented custom ops (the mode is re-entered for every
+#                 non-aten op)
+#     triton      every Triton launch (CudaLauncher.__call__): kernel name,
+#                 grid, arguments
+#     ext         calls into Python extension modules of the vllm and
+#                 flashinfer packages that bypass the dispatcher (pybind11
+#                 fork kernels, TVM-FFI FlashInfer functions)
+#   tape/<label>/rank<r>/step<k>.trace.json   torch profiler trace (CPU ops
+#                 with shapes, CUDA kernels with grid and block)
+#   tape/<label>/rank<r>/step<k>/<n>-<module>.safetensors  with "dump": the
+#                 tensors a module returned (out.0, out.1, ...), event n
+# With "weights": true in TAPE, the first recorded step also writes
+#   weights/rank<r>.jsonl   every parameter and buffer with its SHA-256
+#   modules/rank<r>.jsonl   every module with class and plain attributes
+# Tensors are summarized as shape, strides, dtype, device, storage offset and
+# 16-byte alignment; with "values", integer tensors of at most 64 elements
+# also carry their values (a device sync, so only for analysis runs).
+#
+# Test-time only; the Rust runtime does not use Python.
+import importlib.abc
+import importlib.machinery
+import json
+import os
+import sys
+import threading
+
+_DIR = os.environ.get("RUSTPORT_TRACE_DIR")
+_LOCK = threading.Lock()
+
+
+class _State:
+    label = None          # label currently armed in this process
+    skip = 0              # execute_model calls to pass over before recording
+    remaining = 0         # execute_model calls still to record for it
+    step = 0              # index of the step being recorded
+    active = None         # _Recorder of the running step, if any
+    pair_open = False     # the last execute_model call was recorded
+
+
+def _read_control():
+    try:
+        with open(os.path.join(_DIR, "TAPE")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _summ(x, values):
+    import torch
+
+    if isinstance(x, torch.Tensor):
+        d = {"T": list(x.shape), "s": list(x.stride()), "dt": str(x.dtype).replace("torch.", ""),
+             "dev": x.device.type, "off": x.storage_offset()}
+        if x.device.type == "cuda":
+            d["a16"] = x.data_ptr() % 16 == 0
+        small_int = not x.is_floating_point() and not x.is_complex() and x.numel() <= 64
+        if small_int and (x.device.type == "cpu" or values):
+            d["v"] = x.tolist()
+        elif x.device.type == "cpu" and x.numel() <= 16:
+            d["v"] = x.tolist()
+        return d
+    if isinstance(x, (list, tuple)):
+        return [_summ(v, values) for v in x]
+    if isinstance(x, dict):
+        return {str(k): _summ(v, values) for k, v in x.items()}
+    if x is None or isinstance(x, (bool, int, float)):
+        return x
+    if isinstance(x, str):
+        return x if len(x) <= 400 else x[:400] + "..."
+    if isinstance(x, (torch.dtype, torch.device, torch.memory_format, torch.layout)):
+        return str(x)
+    return f"<{type(x).__module__}.{type(x).__qualname__}>"
+
+
+class _Recorder:
+    def __init__(self, label, rank, step, dump, values, names):
+        self.dir = os.path.join(_DIR, "tape", label, f"rank{rank}")
+        os.makedirs(self.dir, exist_ok=True)
+        self.step = step
+        self.f = open(os.path.join(self.dir, f"step{step}.jsonl"), "w")
+        self.dump = dump
+        self.values = values
+        self.names = names
+        self.n = 0
+        self.depth = 0
+
+    def event(self, kind, name, **fields):
+        rec = {"i": self.n, "d": self.depth, "k": kind, "name": name, **fields}
+        self.n += 1
+        self.f.write(json.dumps(rec, default=repr) + "\n")
+        return rec["i"]
+
+    def summ(self, x):
+        return _summ(x, self.values)
+
+    def close(self):
+        self.f.close()
+
+
+def _make_mode():
+    import torch
+    from torch.utils._python_dispatch import TorchDispatchMode
+
+    passthrough = {"aten", "prims"}
+
+    class TapeMode(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            kwargs = kwargs or {}
+            rec = _State.active
+            name = f"{func._schema.name}.{func._overloadname}"
+            i = rec.event("op", name, args=rec.summ(args), kwargs=rec.summ(kwargs))
+            rec.depth += 1
+            try:
+                if func.namespace in passthrough:
+                    out = func(*args, **kwargs)
+                else:
+                    with self:
+                        out = func(*args, **kwargs)
+            finally:
+                rec.depth -= 1
+            rec.event("ret", name, of=i, out=rec.summ(out))
+            return out
+
+    return TapeMode
+
+
+def _module_hooks():
+    import torch
+
+    def pre(module, inputs):
+        rec = _State.active
+        if rec is None:
+            return
+        name = rec.names.get(id(module))
+        if name is None:
+            return
+        rec.event("enter", name, cls=type(module).__name__, inputs=rec.summ(inputs))
+        rec.depth += 1
+
+    def post(module, inputs, output):
+        rec = _State.active
+        if rec is None:
+            return
+        name = rec.names.get(id(module))
+        if name is None:
+            return
+        rec.depth -= 1
+        i = rec.event("exit", name, out=rec.summ(output))
+        if rec.dump:
+            from safetensors.torch import save_file
+
+            outputs = output if isinstance(output, (tuple, list)) else (output,)
+            tensors = {f"out.{k}": t.detach().contiguous().cpu()
+                       for k, t in enumerate(outputs) if isinstance(t, torch.Tensor)}
+            if tensors:
+                d = os.path.join(rec.dir, f"step{rec.step}")
+                os.makedirs(d, exist_ok=True)
+                save_file(tensors, os.path.join(d, f"{i:06d}-{name}.safetensors"))
+
+    torch.nn.modules.module.register_module_forward_pre_hook(pre)
+    torch.nn.modules.module.register_module_forward_hook(post)
+
+
+def _wrap_extension_modules():
+    """Wraps the functions of loaded extension modules that bypass the dispatcher."""
+    import types
+
+    for mod_name, mod in list(sys.modules.items()):
+        if mod is None or getattr(mod, "_rustport_wrapped", False):
+            continue
+        origin = getattr(mod, "__file__", None) or ""
+        top = mod_name.split(".")[0]
+        if top not in ("vllm", "flashinfer"):
+            continue
+        is_ext = origin.endswith(".so")
+        is_fi_py = top == "flashinfer" and origin.endswith(".py")
+        if not (is_ext or is_fi_py):
+            continue
+        for attr in dir(mod):
+            fn = getattr(mod, attr, None)
+            if attr.startswith("_") or not callable(fn) or isinstance(fn, type):
+                continue
+            if is_fi_py and (not isinstance(fn, types.FunctionType) or fn.__module__ != mod_name):
+                continue
+            setattr(mod, attr, _wrap_call(f"{mod_name}.{attr}", fn))
+        mod._rustport_wrapped = True
+
+
+def _wrap_call(name, fn):
+    def wrapper(*args, **kwargs):
+        rec = _State.active
+        if rec is None:
+            return fn(*args, **kwargs)
+        i = rec.event("ext", name, args=rec.summ(args), kwargs=rec.summ(kwargs))
+        rec.depth += 1
+        try:
+            out = fn(*args, **kwargs)
+        finally:
+            rec.depth -= 1
+        rec.event("ret", name, of=i, out=rec.summ(out))
+        return out
+
+    wrapper.__wrapped__ = fn
+    return wrapper
+
+
+def _install_triton_launcher(driver) -> None:
+    cls = driver.CudaLauncher
+    call = cls.__call__
+
+    def wrapped(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata,
+                launch_enter_hook, launch_exit_hook, *args):
+        rec = _State.active
+        if rec is not None:
+            name = launch_metadata.get()["name"] if launch_metadata is not None else "?"
+            rec.event("triton", name, grid=[gridX, gridY, gridZ], args=rec.summ(args),
+                      scratch=[self.global_scratch_size, self.profile_scratch_size])
+        return call(self, gridX, gridY, gridZ, stream, function, kernel_metadata, launch_metadata,
+                    launch_enter_hook, launch_exit_hook, *args)
+
+    cls.__call__ = wrapped
+
+
+def _dump_model(model, rank):
+    """weights/rank<r>.jsonl: every parameter and buffer after loading, with the
+    SHA-256 of its bytes; modules/rank<r>.jsonl: every module with its class and
+    its plain attributes (numbers, strings, flags, small tuples, dtypes)."""
+    import hashlib
+
+    import torch
+
+    def plain(v):
+        if v is None or isinstance(v, (bool, int, float, str)):
+            return True
+        if isinstance(v, (torch.dtype, torch.device)):
+            return True
+        if isinstance(v, (tuple, list)) and len(v) <= 64:
+            return all(plain(x) for x in v)
+        return False
+
+    os.makedirs(os.path.join(_DIR, "weights"), exist_ok=True)
+    with open(os.path.join(_DIR, "weights", f"rank{rank}.jsonl"), "w") as f:
+        seen = set()
+        for kind, items in (("param", model.named_parameters(remove_duplicate=False)),
+                            ("buffer", model.named_buffers(remove_duplicate=False))):
+            for name, t in items:
+                rec = {"kind": kind, "name": name, **_summ(t, False)}
+                key = (t.data_ptr(), t.dtype, tuple(t.shape), tuple(t.stride()))
+                rec["alias"] = key in seen
+                seen.add(key)
+                flat = t.detach().contiguous().reshape(-1)
+                if flat.dtype == torch.bool:
+                    flat = flat.to(torch.uint8)
+                rec["sha256"] = hashlib.sha256(flat.view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+                f.write(json.dumps(rec) + "\n")
+    os.makedirs(os.path.join(_DIR, "modules"), exist_ok=True)
+    with open(os.path.join(_DIR, "modules", f"rank{rank}.jsonl"), "w") as f:
+        for name, m in model.named_modules():
+            attrs = {k: _summ(v, False) for k, v in vars(m).items()
+                     if not k.startswith("_") and plain(v)}
+            extra = {}
+            for k in ("quant_method", "kernel", "impl", "attn_backend", "method"):
+                v = getattr(m, k, None)
+                if v is not None and not plain(v):
+                    extra[k] = f"{type(v).__module__}.{type(v).__qualname__}"
+            f.write(json.dumps({"name": name, "cls": f"{type(m).__module__}.{type(m).__qualname__}",
+                                "attrs": attrs, "refs": extra}, default=repr) + "\n")
+
+
+def _install_runner(mr) -> None:
+    import torch
+
+    cls = mr.GPUModelRunner
+    execute = cls.execute_model
+    sample = cls.sample_tokens
+    mode_cls = None
+    hooks_done = []
+    weights_done = []
+
+    def begin(runner, what):
+        nonlocal mode_cls
+        ctl = _read_control()
+        if ctl is None or not ctl.get("label"):
+            return None
+        if ctl["label"] != _State.label:
+            _State.label = ctl["label"]
+            _State.skip = int(ctl.get("skip", 0))
+            _State.remaining = int(ctl.get("steps", 1))
+            _State.step = 0
+        if what == "execute_model" and _State.skip > 0:
+            _State.skip -= 1
+            _State.step += 1
+            _State.pair_open = False
+            return None
+        if what == "execute_model":
+            _State.pair_open = _State.remaining > 0
+            if not _State.pair_open:
+                return None
+            _State.remaining -= 1
+            _State.step += 1
+        else:
+            # sample_tokens belongs to the execute_model call before it
+            if not _State.pair_open:
+                return None
+            _State.pair_open = False
+        if not hooks_done:
+            _module_hooks()
+            hooks_done.append(True)
+        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        if ctl.get("weights") and not weights_done:
+            _dump_model(runner.get_model(), rank)
+            weights_done.append(True)
+        _wrap_extension_modules()
+        if mode_cls is None:
+            mode_cls = _make_mode()
+        names = {id(m): n for n, m in runner.get_model().named_modules()}
+        suffix = "" if what == "execute_model" else ".sample"
+        rec = _Recorder(_State.label, rank, f"{_State.step}{suffix}", bool(ctl.get("dump")),
+                        bool(ctl.get("values")), names)
+        return rec
+
+    def run(what, orig, runner, args, kwargs):
+        rec = begin(runner, what)
+        if rec is None:
+            return orig(runner, *args, **kwargs)
+        from torch.profiler import ProfilerActivity, profile
+
+        _State.active = rec
+        rec.event("enter", what)
+        try:
+            with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA],
+                         record_shapes=True) as prof:
+                with mode_cls():
+                    out = orig(runner, *args, **kwargs)
+                torch.cuda.synchronize()
+        finally:
+            rec.event("exit", what)
+            _State.active = None
+            rec.close()
+        prof.export_chrome_trace(os.path.join(rec.dir, f"step{rec.step}.trace.json"))
+        return out
+
+    def wrapped_execute(self, *args, **kwargs):
+        return run("execute_model", execute, self, args, kwargs)
+
+    def wrapped_sample(self, *args, **kwargs):
+        return run("sample_tokens", sample, self, args, kwargs)
+
+    cls.execute_model = wrapped_execute
+    cls.sample_tokens = wrapped_sample
+
+
+_AFTER_IMPORT = {
+    "vllm.v1.worker.gpu.model_runner": _install_runner,
+    "triton.backends.nvidia.driver": _install_triton_launcher,
+}
+
+
+class _AfterImportFinder(importlib.abc.MetaPathFinder):
+    """Runs the hook of a module in _AFTER_IMPORT once the module has executed."""
+
+    def find_spec(self, name, path, target=None):
+        install = _AFTER_IMPORT.pop(name, None)
+        if install is None:
+            return None
+        if not _AFTER_IMPORT:
+            sys.meta_path.remove(self)
+        spec = importlib.machinery.PathFinder.find_spec(name, path)
+        if spec is None or spec.loader is None:
+            return spec
+        exec_module = spec.loader.exec_module
+
+        def exec_and_install(module):
+            exec_module(module)
+            install(module)
+
+        spec.loader.exec_module = exec_and_install
+        return spec
+
+
+if _DIR:
+    sys.meta_path.insert(0, _AfterImportFinder())
