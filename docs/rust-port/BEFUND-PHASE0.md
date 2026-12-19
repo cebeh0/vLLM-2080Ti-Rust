@@ -1,0 +1,223 @@
+# Rust-Port – Phase 0: Befund und Freigabefragen
+
+Stand: 2026-12-19 · Branch `rust-port/phase0-inventory` · Basis: Tag `v0.3.6`
+(`9417cabcc7`, Default-Branch `0.3.x`)
+
+Grundlage dieses Vorhabens sind vLLM (Apache-2.0) und
+`vLLM 2080 Ti Definitive Edition` von `github.com/weicj`. Lizenz- und
+Urheberhinweise beider bleiben in allen abgeleiteten Dateien erhalten.
+
+## Status
+
+Phase 0 ist **angehalten**, gemäß der Arbeitsregel „wenn ein Abnahmekriterium
+nicht erreichbar ist: anhalten, Befund mit Messwerten dokumentieren,
+nachfragen“.
+
+| Phase-0-Schritt | Status | Grund |
+| --- | --- | --- |
+| 1. Doku, Profile, Skripte lesen | erledigt | – |
+| 2. `INVENTORY.md` per Trace | blockiert | keine Zielhardware (Abschnitt 3) |
+| 3. `ARCHITECTURE.md` | zurückgestellt | hängt an Referenzlinie und Ziel (Abschnitte 2, 4) |
+| 4. Baseline messen | blockiert | keine Zielhardware (Abschnitt 3) |
+| 5. Vorlage zur Freigabe | dieses Dokument | – |
+
+## 1. Ausgangslage im Arbeitsordner
+
+`D:\vllm-rust` war leer (nur `.claude`), kein Git-Checkout. Ich habe den Fork
+dort ausgecheckt: Remote `origin` = `github.com/weicj/vLLM-2080Ti-Definitive`,
+Default-Branch `0.3.x`, HEAD = Tag `v0.3.6` vom 2026-12-18. Gearbeitet wird auf
+`rust-port/phase0-inventory`.
+
+## 2. Abweichung 1: Die Repo-Struktur aus dem Auftrag gibt es nur auf `0.2.x`
+
+| Im Auftrag genannt | `0.3.x` / v0.3.6 (Default, aktuell) | `0.2.x` / v0.2.2-post3 und `dev` |
+| --- | --- | --- |
+| `vllm/` | fehlt | vorhanden, 3 082 Dateien |
+| `csrc/`, `cmake/`, `CMakeLists.txt` | fehlen | vorhanden, `csrc/` 238 Dateien |
+| `rust/`, `build_rust.sh`, `rust-toolchain.toml` | fehlen | vorhanden, `rust/` 458 Dateien |
+| `benchmarks/` | fehlt | vorhanden |
+| Build | Docker-Overlay | nativer Build |
+| Letzter Commit | 2026-12-18 | 2026-10-01 (`dev`: 2026-09-27) |
+
+**Wie `0.3.x` gebaut wird.** `build.sh` ruft nur `docker build` auf.
+`docker/sm75/Dockerfile` nimmt das offizielle Image
+`vllm/vllm-openai` Nightly `0.36.0rc1.dev217` (Digest in
+`PROJECT_RELEASE.env` gepinnt, Upstream-Commit `124544149d`) und patcht dessen
+`site-packages`:
+
+- 17 nummerierte Patches in `docker/sm75/patches/` (FlashQLA, FlashInfer,
+  TurboQuant, Marlin-FP8-W8A16, DFlash, Humming-NVFP4 und weitere),
+- modellspezifische Overlays `qwen4/`, `nemo/`, `inkling/`, `qwen-flash/`,
+  `deepseek-v41/`, `marlin/`,
+- FlashQLA-SM75 (`tools/flashqla_sm75_patches/gdn_forward.cu`), zur Build-Zeit
+  über `torch.utils.cpp_extension` kompiliert,
+- Inkling-Quellen aus `lvb-s/vllm-inkling-sm75` und das GGUF-Plugin werden zur
+  Build-Zeit heruntergeladen.
+
+Insgesamt umfassen `docker/sm75/` und `tools/flashqla_sm75_patches/` rund
+21 000 Zeilen. Der eigentliche Python- und C++-Quelltext der Referenz liegt
+für `0.3.x` also **nicht im Repo**, sondern im Image: Upstream-Commit plus
+diese Overlays. Ein Inventar für `0.3.x` muss gegen den Image-Inhalt erstellt
+werden.
+
+**`rust/` auf `0.2.x` gehört nicht zum Fork.** Es ist Upstream-vLLMs
+`vllm-frontend-rs` (Apache-2.0): ein OpenAI-kompatibler axum-Server mit
+Chat-Templates (minijinja), Tokenizer und inkrementellem Detokenizer sowie
+Reasoning- und Tool-Parsern. Er spricht per ZMQ und MessagePack mit der
+Python-Engine-Core und wird mit `VLLM_USE_RUST_FRONTEND=1` aktiviert. Damit
+existiert für den Umfangspunkt „HTTP-Server, Tokenizer, Chat-Templates“
+bereits eine Rust-Implementierung, die sich übernehmen lässt. Ob das
+v0.3.6-Image `vllm-rs` mitliefert, habe ich nicht geprüft.
+
+## 3. Abweichung 2: Die vorhandene Hardware ist keine Zielhardware
+
+Gemessen am 2026-12-19 mit `nvidia-smi`, `wsl` und `Get-Command`:
+
+| Merkmal | Vorhanden | Gefordert (README, Profile) |
+| --- | --- | --- |
+| GPU | 1 × GeForce RTX 3080 | 2/4/8 × Turing: 2080 Ti 22G, T10 16G, … |
+| Compute Capability | 8.6 (Ampere) | 7.5 (Turing) |
+| VRAM | 10 240 MiB | 16 oder 22 GiB je Karte |
+| Treiber | 621.47, CUDA-UMD 13.5, WDDM | mit CUDA 13.2 kompatibel |
+| Betriebssystem | Windows 11 Pro 26300; WSL2 Ubuntu (Kernel 5.15.167.4) sieht dieselbe GPU | Linux, Docker, NVIDIA Container Toolkit |
+| Software | nvcc 12.9 (Windows), Docker Desktop (gestoppt); kein cargo/rustc, cmake, ninja; kein PyTorch in WSL | Image liefert PyTorch und CUDA 13.2 |
+
+Was daraus folgt:
+
+- **Keine dokumentierte Route passt in 10 GiB.** Die kleinste Konfiguration
+  ist 2 × T10 mit zusammen 32 GiB.
+- **SM86 ist nicht SM75.** Die SM75-Patches sind laut `AGENTS.md` auf SM75
+  begrenzt. Auf SM86 wählt vLLM andere Kernel und Backends. Ein Trace dort
+  zeigt nicht den heißen Pfad der dokumentierten Routen. Er wäre eine
+  Vermutung, die nur nach Messung aussieht.
+- **TP2 und TP4 sind mit einer GPU nicht möglich.**
+- Damit sind der Trace für `INVENTORY.md`, die Baseline und später die
+  Paritätstests auf diesem Rechner nicht durchführbar.
+
+## 4. Abweichung 3: Das 300-%-Ziel liegt über der physikalischen Grenze
+
+**Prinzip.** Laut Umfang bleiben die Kernel (Marlin, CUTLASS, FlashInfer,
+FlashQLA, SM75-Patches) unverändert, und die Ergebnisse müssen identisch sein.
+Pro Schritt bleibt die GPU-Arbeit also gleich. Ein Rust-Host kann nur die
+Lücken zwischen Kernels verkleinern. Daraus folgt:
+
+> Speedup ≤ Wandzeit / GPU-Busy-Zeit der Referenz. Für 300 % müsste die GPU
+> in der Referenz mindestens 2/3 der Zeit untätig sein.
+
+Im Decode nutzt die Referenz bereits FULL_AND_PIECEWISE-CUDA-Graphs (README,
+v0.3.6). Diese entfernen den größten Teil des Host-Overheads schon heute.
+
+**Decode-Obergrenze für Qwen3.8-27B (dicht).** Die Annahmen sind absichtlich
+zugunsten des Ports gewählt:
+
+- gezählt werden nur Gewichtslesezugriffe: kein FP16-`lm_head`, kein KV-Cache,
+  kein Draft-Modell, kein All-Reduce;
+- theoretische Bandbreite laut README;
+- 100 % Akzeptanz, also 8 Token je Target-Forward bei DFlash2 mit `n=7`.
+
+NVFP4 rechnet mit 4,5 bit je Gewicht (E2M1 plus eine FP8-Skala je 16 Werte).
+Das 2 × 2080-Ti-Profil `qwen38-27b/w4a16/dflash2-fp8kv-1x262K-text-image.env`
+setzt `MODEL_VARIANT=nvfp4`, passend zur README.
+
+| Route (README) | Referenz Decode | Bytes je Forward ≥ | Bandbreite | Forwards/s ≤ | Obergrenze tok/s | Obergrenze / Referenz | 3 × Referenz |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 × 2080 Ti, NVFP4, 1 × 262K | 220 | 15,19 GB | 1 232 GB/s | 81,1 | 649 | **2,95 ×** | 660 |
+| 4 × T10, NVFP4, Concurrency 1 | 304 | 15,19 GB | 1 613 GB/s | 106,2 | 850 | **2,80 ×** | 912 |
+| 4 × T10, FP8, 1 × 262K | 211 | 27,00 GB | 1 613 GB/s | 59,7 | 478 | **2,27 ×** | 633 |
+
+Selbst unter diesen unrealistisch günstigen Annahmen liegt 3 × auf allen drei
+dichten Routen über der Bandbreitengrenze. Reale Effekte wie `lm_head`,
+KV-Lesezugriffe, Draft-Kosten, Akzeptanz unter 100 % und erreichbare statt
+theoretischer Bandbreite senken die Grenze weiter.
+
+**Prefill.** 2 × 2080 Ti mit 1 370 tok/s bei 4K bedeutet mindestens
+2 × 27 · 10⁹ FLOP je Token, also 74 TFLOPS. Das sind 32,5 % der in der README
+genannten 227,7 TFLOPS, die für FP16-Akkumulation gelten. 3 × wären
+222 TFLOPS, also 97,5 % des theoretischen Spitzenwerts. Akkumulieren die GEMMs
+in FP32, rechnet GeForce-Turing nur mit halber Rate; 3 × läge dann bei 195 %.
+Auf 4 × T10 (Tesla, ohne Halbierung) entsprächen 3 × etwa 67 % des
+Spitzenwerts. Das ist rechnerisch nicht ausgeschlossen, verlangt aber, dass
+die Referenz im Prefill zu zwei Dritteln untätig ist, obwohl dort große GEMMs
+laufen.
+
+**MoE-Routen** (Qwen4-35B-A3B, Qwen3.6-35B-A3B, Inkling 2 Mini, NemoChonk,
+Flash Next): Aus README-Daten allein lässt sich keine Grenze ziehen, weil die
+Expertenaktivierung beim Verify nicht dokumentiert ist. Der Host-Anteil ist
+dort wegen der kleinen aktiven Parameterzahl vermutlich höher. Das muss mit
+`nsys` auf Zielhardware gemessen werden: GPU-Busy-Anteil je Decode-Schritt.
+
+**Fazit:** Für die dichten Qwen3.8-27B-Routen ist „mindestens 300 % Durchsatz“
+bei identischen Kerneln physikalisch nicht erreichbar. Das Abnahmekriterium
+ist in dieser Form nicht erfüllbar.
+
+**Zusätzliches Risiko bei exakter Token-Parität.** Die Referenz nutzt
+`torch.compile` und Inductor. Die dabei erzeugten Triton-Fusionskernel
+entstehen zur Laufzeit und würden im Port ersetzt. Schon eine Abweichung um
+1 ULP kann bei Greedy über lange Sequenzen den Argmax kippen. Exakte
+Token-Gleichheit über 50 Prompts ist nur realistisch, wenn diese Kernel
+bitgleich übernommen werden, zum Beispiel als vorab exportierte cubins. Das
+gehört ins Inventar.
+
+## 5. Umfang der validierten Routen (`0.3.x`)
+
+Ausgezählt aus `profiles/**/*.env`:
+
+- **71 validierte und 11 experimentelle Profile.** Hardware: 2 × 2080 Ti (29),
+  2 × T10 (13), 4 × T10 (28), 8 × T10 (1).
+- **6 Modellfamilien:** Inkling 2 Mini (25), Qwen3.8-27B (25),
+  Qwen4-35B-A3B (12), NemoChonk-Nano-95B-A7B (6), Qwen3.6-35B-A3B (2),
+  Qwen3.8-Flash-Next (1). Experimentell: DeepSeek V4.1 GGUF, Flash Next GGUF,
+  Loop, DCP1, MoE-Top-K.
+- **Spekulatives Decoding:** DFlash/DFlash2 (41), MTP (17), DSpark (9),
+  keines (15). DSpark fehlt in der Umfangsliste des Auftrags.
+- **KV-Formate:** FP8 (58), FP16 (9), NVFP4-KV (7), `fp8_ds_mla` (2),
+  `nvfp4_ds_mla` (1), TurboQuant `turboquant_4bit_nc` (2) und
+  `turboquant_k8v4` (3). Ein reines INT8-KV gibt es nicht; TurboQuant ist hier
+  4 bit beziehungsweise K 8 bit / V 4 bit.
+- **Gewichte:** NVFP4, FP8, W4A16 (INT4, AutoRound/compressed-tensors),
+  W8A16, MXFP8 + MXFP4 (NemoChonk), `inkling2`-eigenes Format, GGUF
+  (experimentell).
+- **Parallelität:** TP2, TP4, TP8 (Flash Next), PP4 (alle NemoChonk-Profile),
+  DCP (Qwen4). Der Auftrag nennt nur TP2 und TP4. Damit fielen Flash Next und
+  NemoChonk heraus.
+- **Multimodal:** 59 von 82 Profilen haben Text und Bild als Eingabe. Die
+  Vision-Encoder gehören also zum heißen Pfad.
+- **Laufzeit-Codegenerierung:** rund 80 `@triton.jit`-Kernel in den
+  Fork-Overlays (22 Dateien), etwa 643 in Upstream-vLLM (gezählt im `0.2.x`-Baum,
+  237 Dateien), dazu Inductor-Kernel aus `torch.compile`. FlashInfer
+  kompiliert ebenfalls zur Laufzeit per JIT. Auch das ist eine Kategorie
+  „zur Laufzeit erzeugt“.
+- **Startmodi** (`launcher.sh`, `apply_mode`): `normal`, `fast` und
+  `aggressive` setzen `ENFORCE_EAGER=0`, `safe` setzt `ENFORCE_EAGER=1`.
+  Weitere modusabhängige Schalter sind noch nicht vollständig erfasst.
+
+## 6. Fragen zur Freigabe
+
+1. **Referenzlinie:** Gilt `0.3.x` / v0.3.6 (aktuell, Docker-Overlay auf
+   Upstream-Nightly) oder `0.2.x` / v0.2.2-post3? Die Struktur aus dem Auftrag
+   passt zu `0.2.x`. Modelle und Routen unterscheiden sich zwischen den
+   Linien.
+2. **Zielhardware:** Über welchen Rechner bekomme ich Zugriff auf die
+   dokumentierten GPUs, zum Beispiel per SSH? Ohne ihn gibt es keinen Trace,
+   keine Baseline und keine Paritätstests.
+3. **300-%-Kriterium:** Wie soll es neu gefasst werden? Vorschläge:
+   - (a) Durchsatz mindestens gleich der Referenz. Zusätzlich messbare Ziele
+     für Host-CPU je Token, Startzeit, TTFT und Speicher-Overhead, deren Werte
+     nach der `nsys`-Messung festgelegt werden.
+   - (b) 300 % nur für Routen, deren gemessene GPU-Leerlaufzeit mindestens
+     2/3 beträgt.
+   - (c) Vorhaben nicht weiterführen.
+4. **Umfang:** Mit welcher Route soll begonnen werden? Vorschlag: eine Familie
+   durchgehend, etwa Qwen3.8-27B NVFP4 mit TP2. Sind TP8, PP4 (und damit
+   NemoChonk und Flash Next) sowie DSpark draußen? Soll der vorhandene
+   Upstream-`vllm-frontend-rs` übernommen statt neu geschrieben werden?
+
+## 7. Was ohne Zielhardware möglich ist
+
+- `ARCHITECTURE.md`: Vergleich von tch-rs, cudarc mit eigener Tensor-Schicht
+  und candle nach den Kriterien des Auftrags. Wichtiger Punkt dabei: Die
+  bestehenden Kernel sind PyTorch-Extensions mit `at::Tensor`-Schnittstellen
+  (`TORCH_LIBRARY`). Ohne libtorch braucht jeder Kernel einen C-Shim.
+- Statisches Inventar aus Quelltext und Image-Inhalt, klar gekennzeichnet als
+  „nicht durch Trace bestätigt“, plus Tracing- und Messverfahren, die auf der
+  Zielhardware nur noch ausgeführt werden müssen.
