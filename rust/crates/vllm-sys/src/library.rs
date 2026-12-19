@@ -50,6 +50,44 @@ pub const REFERENCE_LIBRARIES: [ReferenceLibrary; 3] = [
     },
 ];
 
+/// Fork extensions of the image without Python symbols (`TORCH_LIBRARY`, no
+/// pybind11): QSA-WMMA and DCP-direct (`qwen4_sm75::`, DCP2 path) and the
+/// SM75 NVFP4 Marlin GEMM (`_sm75_marlin::`). Loaded from the image like vLLM
+/// `_C`.
+pub const FORK_IMAGE_LIBRARIES: [ReferenceLibrary; 3] = [
+    ReferenceLibrary {
+        relative_path: "vllm/models/qwen4_exp/nvidia/qwen4_sm75_qsa_wmma.so",
+        sha256: "db44622379c29451fa8053ff3a56d7f68ca3724e07b0396ec57b588333520a63",
+    },
+    ReferenceLibrary {
+        relative_path: "vllm/models/qwen4_exp/nvidia/qwen4_sm75_dcp_direct_fp32.so",
+        sha256: "9d97485a1f056ac662288bd97ed29dc308afacde21e797ad76cc0bb2f7d4e379",
+    },
+    ReferenceLibrary {
+        relative_path: "_vllm_sm75_nvfp4_marlin.so",
+        sha256: "f7159b361adfd30ee9c03f125aac385906e62e92461df9ba0a6df787076058d4",
+    },
+];
+
+/// Fork extensions that the image ships as pybind11 modules, for comparison
+/// with [`SM75_FORK_LIBRARY`] (same kernels, built without the pybind11 block).
+pub const FORK_PYBIND_LIBRARIES: [ReferenceLibrary; 2] = [
+    ReferenceLibrary {
+        relative_path: "qwen4_sm75_gdn.so",
+        sha256: "b5c3bf1d5da0e201e5ef77dcd269d47c4d4dd109d733a794974a5b425a3bb3ad",
+    },
+    ReferenceLibrary {
+        relative_path: "vllm/models/qwen4_exp/nvidia/ops/qwen4_sm75_qsa_paged.so",
+        sha256: "9b616dc6f5a0c9799a44173a24c5fd3cda85f54fbbbb065fe611ed0ac6864ae7",
+    },
+];
+
+/// `libvllm_sm75_fork.so` as built by this crate: the fork's GDN and QSA-paged
+/// extensions without their pybind11 block, operators in `sm75_fork::`.
+pub const SM75_FORK_LIBRARY: &str = env!("VLLM_SM75_FORK_LIBRARY");
+/// SHA-256 of [`SM75_FORK_LIBRARY`], taken when it was built.
+pub const SM75_FORK_SHA256: &str = env!("VLLM_SM75_FORK_SHA256");
+
 /// Lower-case hex SHA-256 of a file.
 pub fn sha256_file(path: &Path) -> Result<String> {
     let io_error = |e: io::Error| Error::new(format!("{}: {e}", path.display()));
@@ -83,13 +121,28 @@ pub fn load_verified(path: &Path, expected_sha256: &str) -> Result<()> {
     check(unsafe { ffi::vs_load_library(c_path.as_ptr()) })
 }
 
-/// Loads all [`REFERENCE_LIBRARIES`] from `site_packages`. Returns the paths.
-pub fn load_reference_libraries(site_packages: &Path) -> Result<Vec<PathBuf>> {
-    REFERENCE_LIBRARIES
+fn load_all(site_packages: &Path, libraries: &[ReferenceLibrary]) -> Result<Vec<PathBuf>> {
+    libraries
         .iter()
         .map(|lib| {
             let path = site_packages.join(lib.relative_path);
             load_verified(&path, lib.sha256).map(|()| path)
         })
         .collect()
+}
+
+/// Loads all [`REFERENCE_LIBRARIES`] from `site_packages`. Returns the paths.
+pub fn load_reference_libraries(site_packages: &Path) -> Result<Vec<PathBuf>> {
+    load_all(site_packages, &REFERENCE_LIBRARIES)
+}
+
+/// Loads all [`FORK_IMAGE_LIBRARIES`] from `site_packages`. Returns the paths.
+pub fn load_fork_image_libraries(site_packages: &Path) -> Result<Vec<PathBuf>> {
+    load_all(site_packages, &FORK_IMAGE_LIBRARIES)
+}
+
+/// Loads [`SM75_FORK_LIBRARY`] after checking [`SM75_FORK_SHA256`].
+pub fn load_sm75_fork() -> Result<PathBuf> {
+    let path = PathBuf::from(SM75_FORK_LIBRARY);
+    load_verified(&path, SM75_FORK_SHA256).map(|()| path)
 }

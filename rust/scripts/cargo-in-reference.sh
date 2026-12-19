@@ -22,6 +22,9 @@ toolchain=${RUSTPORT_TOOLCHAIN:-$HOME/rustport/toolchain}
 gpus=${RUSTPORT_GPUS:-all}
 jobs=${RUSTPORT_JOBS:-2}
 workspace=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+# The repository root is mounted as well: vllm-sys builds the fork's
+# docker/sm75/qwen4 sources.
+repo=$(cd "$workspace/.." && pwd)
 
 for required in "$toolchain/cargo/bin/cargo" "$toolchain/py/cmake/data/bin/cmake"; do
     if [[ ! -x $required ]]; then
@@ -36,5 +39,5 @@ exec docker run --rm --gpus "$gpus" --user "$(id -u):$(id -g)" \
     -e PATH=/toolchain/cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     -e CMAKE=/toolchain/py/cmake/data/bin/cmake -e CMAKE_GENERATOR=Ninja \
     -e CARGO_BUILD_JOBS="$jobs" -e CMAKE_BUILD_PARALLEL_LEVEL="$jobs" \
-    -v "$toolchain:/toolchain" -v "$workspace:/work" -w /work \
+    -v "$toolchain:/toolchain" -v "$repo:/repo" -w "/repo/$(basename "$workspace")" \
     --entrypoint /toolchain/cargo/bin/cargo "$image" "$@"

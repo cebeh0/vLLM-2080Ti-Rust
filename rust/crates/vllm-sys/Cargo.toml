@@ -17,8 +17,12 @@ build = "build.rs"
 half = "2"
 sha2 = "0.10"
 
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+
 [build-dependencies]
 cmake = "0.1"
+sha2 = "0.10"
 
 [lints]
 workspace = true
