@@ -10,7 +10,7 @@ Referenz: v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Host ki-rig,
 
 - `cargo` läuft im Referenz-Container (`rust/scripts/cargo-in-reference.sh`). Damit sind libtorch, CUDA und Compiler dieselben wie in der Referenz: torch 2.14.0+cu130, nvcc 13.0.88, gcc 13.3.
 - Rust 1.100.1 und CMake 3.31.10 liegen außerhalb des Images in `~/rustport/toolchain` und werden eingebunden.
-- Gates bei jedem Commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test`. Zuletzt waren alle drei grün, mit 34 Tests.
+- Gates bei jedem Commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test`. Zuletzt waren alle drei grün, mit 38 Tests.
 
 ## 2. Native Bibliotheken der Route
 
@@ -80,9 +80,42 @@ Kernel auf dem Default-Stream starten auf dem Legacy-Stream 0, wie `torch.cuda.d
 
 **Beobachtung: lazy Modulladen.** `CUDA_MODULE_LOADING` setzt weder der Fork noch torch 2.14. CUDA 13 lädt Kernel-Module daher lazy. Der erste Start eines Kernels wartete im Test auf die gesamte Arbeit des Geräts: Das erste `fill_` auf dem Seiten-Stream wartete auf den 0,1-s-Sleep-Kernel davor, und ein Event direkt danach war schon erfüllt. Nach einem Warm-up aller beteiligten Kernel trat der Effekt in 4 Läufen nicht mehr auf. Das ist relevant für die Warmup-Reihenfolge vor CUDA-Graph-Capture in Phase 6.
 
-## 5. Offen in Phase 1
+## 5. Cubin-Lader und Triton-Startkonvention
 
-- Cubin-Lader über die Treiber-API mit der Startkonvention von Triton 3.8
+`vllm_sys::cubin` lädt Cubins über die CUDA-Treiber-API.
+
+- Die Einstiegspunkte werden mit `cudaGetDriverEntryPointByVersion` aufgelöst, jeweils mit der ABI-Version der PFN-Typedefs. Der Shim linkt deshalb nicht gegen `libcuda`.
+- Angenommen werden nur vollständige ELF-Cubins. PTX und Fatbins lehnt der Lader ab, weil der Treiber sie zur Laufzeit JIT-kompilieren könnte.
+- Vor jedem Start prüft der Lader Anzahl und Größe der Argumente gegen `cuFuncGetParamInfo`, außerdem Gerät und Stream.
+
+`vllm_sys::triton` setzt die Startkonvention von `triton/backends/nvidia/driver.{py,c}` 3.8.0 aus dem Image um:
+
+- Shared-Memory-Setup wie `loadBinary`.
+- Start auf dem aktuellen Stream des Geräts; ein leeres Grid wird übersprungen.
+- Grid `(x · num_ctas, y, z)`, Block `32 · num_warps`, dynamisches Shared Memory `metadata.shared`.
+- An die Kernel-Argumente werden zwei Scratch-Zeiger angehängt, global und profile, die `NULL` sind, wenn die Größe 0 ist.
+- Global Scratch wird bei Größe > 0 wie in vLLMs `set_triton_allocator` über den Caching-Allocator angelegt.
+- Abgelehnt werden `num_ctas > 1`, PDL (beide erst ab sm_90), Proton-Profiling-Scratch und Code für eine andere Architektur als sm_75.
+
+**Metadaten der Referenz.** Alle 178 Kernel-Varianten im Triton-Cache des Laufs (Fork-Cache `vllm-docker-cu130-0.34.0/triton`) haben:
+
+- `num_ctas = 1`, keinen Scratch, kein PDL, keinen kooperativen Start
+- Shared Memory ≤ 48 KB
+- `num_warps` aus {1, 2, 4, 8, 16}
+
+**Nachweise.**
+
+`tests/triton_launch.rs` hat 4 Tests:
+
+- Ein im Container von Triton 3.8 JIT-kompilierter Kernel hat die Argumente `*fp32`, `*fp16`, `*fp32`, `i32`, `fp32`, `fp16`, `i64` und ein constexpr. Über den Rust-Lader gestartet, ist er bitgleich mit Tritons eigenem Start.
+- Die Parametergrößen sind [8, 8, 8, 4, 4, 2, 8, 8, 8], also 7 Argumente plus 2 Scratch-Zeiger, wie in der `.param`-Liste der PTX.
+- Der Kernel läuft nachweislich auf dem aktuellen Stream: Hinter einem 0,1-s-Sleep auf dem Seiten-Stream hat er noch nicht geschrieben.
+- Fehlerfälle: falsche Anzahl oder Größe der Argumente, ein CPU-Tensor, PTX, ein abgeschnittenes Cubin und fremde Metadaten.
+
+Das Beispiel `examples/load_triton_cache.rs` lud alle 178 Varianten des Referenz-Caches auf GPU 0, nur lesend eingehängt. Bei allen stimmt die Parameterzahl mit der PTX überein, und alle enthalten sm_75-Code. 5 Varianten haben Spills, wie in der Referenz.
+
+## 6. Offen in Phase 1
+
 - FlashInfer-0.7.3-Module `norm`, `sampling`, `topk`, `pcie_ipc_comm` ohne JIT
 - `kernels-aot`: Triton-Varianten und Humming-Cubins vorkompilieren, mit Manifest
 - Liste der nicht vorkompilierbaren Triton-Kernel → Freigabe je Kernel

@@ -37,6 +37,54 @@ pub(crate) struct VsStreamGuard {
     _private: [u8; 0],
 }
 
+/// Opaque `vs_module` (a loaded `CUmodule`).
+#[repr(C)]
+pub(crate) struct VsModule {
+    _private: [u8; 0],
+}
+
+/// Opaque `vs_function` (a `CUfunction` with its parameter sizes).
+#[repr(C)]
+pub(crate) struct VsFunction {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct VsFunctionAttributes {
+    pub(crate) num_regs: i32,
+    pub(crate) local_size_bytes: i32,
+    pub(crate) shared_size_bytes: i32,
+    pub(crate) const_size_bytes: i32,
+    pub(crate) max_threads_per_block: i32,
+    pub(crate) max_dynamic_shared_size_bytes: i32,
+    pub(crate) binary_version: i32,
+}
+
+pub(crate) const VS_KERNEL_ARG_TENSOR: i32 = 1;
+pub(crate) const VS_KERNEL_ARG_NULL_POINTER: i32 = 2;
+pub(crate) const VS_KERNEL_ARG_SCALAR: i32 = 3;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VsKernelArg {
+    pub(crate) kind: i32,
+    pub(crate) size: u32,
+    pub(crate) tensor: *const VsTensor,
+    pub(crate) bits: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VsLaunchConfig {
+    pub(crate) grid: [u32; 3],
+    pub(crate) block: [u32; 3],
+    pub(crate) shared_bytes: u32,
+    pub(crate) stream: VsStream,
+    pub(crate) cooperative: i32,
+    pub(crate) programmatic_serialization: i32,
+}
+
 /// `vs_stream`: a `c10::cuda::CUDAStream` by value.
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,6 +201,37 @@ extern "C" {
     pub(crate) fn vs_stack_push_int_list(s: *mut VsStack, v: *const i64, len: usize) -> i32;
     pub(crate) fn vs_stack_push_string(s: *mut VsStack, v: *const c_char, len: usize) -> i32;
     pub(crate) fn vs_stack_push_stream(s: *mut VsStack, v: VsStream) -> i32;
+
+    pub(crate) fn vs_module_load(
+        device: i32,
+        image: *const c_void,
+        len: usize,
+        out: *mut *mut VsModule,
+    ) -> i32;
+    pub(crate) fn vs_module_free(m: *mut VsModule);
+    pub(crate) fn vs_module_function(
+        m: *const VsModule,
+        name: *const c_char,
+        out: *mut *mut VsFunction,
+    ) -> i32;
+    pub(crate) fn vs_function_free(f: *mut VsFunction);
+    pub(crate) fn vs_function_attributes_get(
+        f: *const VsFunction,
+        out: *mut VsFunctionAttributes,
+    ) -> i32;
+    pub(crate) fn vs_function_param_sizes(
+        f: *const VsFunction,
+        out: *mut usize,
+        len: usize,
+        count: *mut usize,
+    ) -> i32;
+    pub(crate) fn vs_function_prepare_shared_triton(f: *const VsFunction, shared: i32) -> i32;
+    pub(crate) fn vs_launch(
+        f: *const VsFunction,
+        config: *const VsLaunchConfig,
+        args: *const VsKernelArg,
+        nargs: usize,
+    ) -> i32;
     pub(crate) fn vs_stack_len(s: *const VsStack, out: *mut usize) -> i32;
     pub(crate) fn vs_stack_kind(s: *const VsStack, index: usize, out: *mut i32) -> i32;
     pub(crate) fn vs_stack_get_tensor(

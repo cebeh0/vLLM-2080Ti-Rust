@@ -9,7 +9,8 @@
 //   The message of the last failure on the calling thread is available
 //   through vs_last_error() until the next shim call on that thread.
 // - No C++ exception crosses this boundary.
-// - Handles (vs_tensor, vs_stack, vs_op, vs_event, vs_stream_guard) are owned by the caller and released
+// - Handles (vs_tensor, vs_stack, vs_op, vs_event, vs_stream_guard,
+//   vs_module, vs_function) are owned by the caller and released
 //   with the matching *_free function.
 // - dtype and device_type values are the numeric values of c10::ScalarType
 //   and c10::DeviceType; shim.cpp checks them with static_assert.
@@ -29,6 +30,8 @@ typedef struct vs_stack vs_stack;
 typedef struct vs_op vs_op;
 typedef struct vs_event vs_event;
 typedef struct vs_stream_guard vs_stream_guard;
+typedef struct vs_module vs_module;
+typedef struct vs_function vs_function;
 
 // A CUDA stream of libtorch (c10::cuda::CUDAStream), passed by value. Only
 // values produced by the shim are valid; streams are never destroyed (they
@@ -147,6 +150,62 @@ void vs_op_free(vs_op* op);
 // model forward under torch.inference_mode()). The stack must hold every
 // argument of the schema, defaults included; on success it holds the returns.
 int32_t vs_op_call(const vs_op* op, vs_stack* stack);
+
+// Cubin modules through the CUDA driver API. Entry points are resolved with
+// cudaGetDriverEntryPointByVersion on first use, so the shim does not link
+// libcuda. Only ELF cubins are accepted: PTX or fatbins with PTX could make
+// the driver JIT-compile at run time.
+int32_t vs_module_load(int32_t device, const void* image, size_t len,
+                       vs_module** out);
+void vs_module_free(vs_module* m);
+int32_t vs_module_function(const vs_module* m, const char* name,
+                           vs_function** out);
+void vs_function_free(vs_function* f);
+
+typedef struct vs_function_attributes {
+  int32_t num_regs;
+  int32_t local_size_bytes;
+  int32_t shared_size_bytes;  // static shared memory
+  int32_t const_size_bytes;
+  int32_t max_threads_per_block;
+  int32_t max_dynamic_shared_size_bytes;
+  int32_t binary_version;  // e.g. 75 for sm_75
+} vs_function_attributes;
+int32_t vs_function_attributes_get(const vs_function* f,
+                                   vs_function_attributes* out);
+// Kernel parameter sizes in bytes (cuFuncGetParamInfo), in order. Writes
+// min(len, count) sizes and stores the count in *count.
+int32_t vs_function_param_sizes(const vs_function* f, size_t* out, size_t len,
+                                size_t* count);
+// Shared-memory setup of Triton 3.8's loadBinary (driver.c) for a kernel
+// that uses `shared` bytes of dynamic shared memory.
+int32_t vs_function_prepare_shared_triton(const vs_function* f,
+                                          int32_t shared);
+
+enum {
+  VS_KERNEL_ARG_TENSOR = 1,        // data pointer of a CUDA tensor
+  VS_KERNEL_ARG_NULL_POINTER = 2,  // a null device pointer
+  VS_KERNEL_ARG_SCALAR = 3,        // `size` low bytes of `bits`
+};
+typedef struct vs_kernel_arg {
+  int32_t kind;
+  uint32_t size;
+  const vs_tensor* tensor;
+  uint64_t bits;  // little-endian value
+} vs_kernel_arg;
+
+typedef struct vs_launch_config {
+  uint32_t grid[3];
+  uint32_t block[3];
+  uint32_t shared_bytes;
+  vs_stream stream;
+  int32_t cooperative;
+  int32_t programmatic_serialization;
+} vs_launch_config;
+// cuLaunchKernelEx. The arguments must match the kernel parameters in count
+// and size; tensors and the stream must be on the device of the function.
+int32_t vs_launch(const vs_function* f, const vs_launch_config* config,
+                  const vs_kernel_arg* args, size_t nargs);
 
 // Argument / return stack.
 int32_t vs_stack_new(vs_stack** out);

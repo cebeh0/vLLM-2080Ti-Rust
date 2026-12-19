@@ -23,7 +23,8 @@ add_library(vllm_shim SHARED src/shim.cpp)
 target_include_directories(vllm_shim PUBLIC include)
 target_compile_features(vllm_shim PRIVATE cxx_std_20)
 target_compile_options(vllm_shim PRIVATE -Wall -Wextra -Werror ${VLLM_TORCH_CXX_FLAGS})
-target_link_libraries(vllm_shim PRIVATE ${TORCH_LIBRARIES} ${CMAKE_DL_LIBS})
+# cudart: cudaGetDriverEntryPointByVersion for the driver API (no libcuda link).
+target_link_libraries(vllm_shim PRIVATE ${TORCH_LIBRARIES} CUDA::cudart ${CMAKE_DL_LIBS})
 set_target_properties(vllm_shim PROPERTIES INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib")
 install(TARGETS vllm_shim LIBRARY DESTINATION lib)
 

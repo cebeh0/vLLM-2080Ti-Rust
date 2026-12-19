@@ -19,8 +19,10 @@ mod op;
 mod stream;
 mod tensor;
 
+pub mod cubin;
 pub mod cuda;
 pub mod library;
+pub mod triton;
 
 pub use error::{Error, Result};
 pub use op::{Arg, Operator, Value};

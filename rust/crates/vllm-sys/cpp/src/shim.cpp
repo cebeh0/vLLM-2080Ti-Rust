@@ -20,9 +20,13 @@
 #include <c10/util/Exception.h>
 #include <torch/headeronly/version.h>
 
+#include <cuda.h>
+#include <cudaTypedefs.h>
+#include <cuda_runtime_api.h>
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <exception>
 #include <sstream>
@@ -65,6 +69,20 @@ struct vs_event {
 struct vs_stream_guard {
   c10::cuda::CUDAStreamGuard g;
 };
+
+struct vs_module {
+  CUmodule m;
+  c10::DeviceIndex device;
+};
+
+struct vs_function {
+  CUfunction f;
+  c10::DeviceIndex device;
+  std::vector<size_t> param_sizes;
+};
+
+static_assert(std::endian::native == std::endian::little,
+              "vs_kernel_arg scalars are passed as little-endian bits");
 
 namespace {
 
@@ -136,6 +154,149 @@ c10::cuda::CUDAStream to_cuda(vs_stream s) {
 
 vs_stream from_cuda(const c10::cuda::CUDAStream& stream) {
   return vs_stream{stream.id(), static_cast<int32_t>(stream.device_index())};
+}
+
+// --- CUDA driver API -------------------------------------------------------
+
+// Fallback values of Triton 3.8 driver.c for enums missing from cuda.h.
+constexpr int kFuncAttributeSharedMemoryMode = 17;   // CU_FUNC_ATTRIBUTE_SHARED_MEMORY_MODE
+constexpr int kSharedMemoryModeAllowOversized = 3;   // CU_SHARED_MEMORY_MODE_ALLOW_OVERSIZED_SHARED_MEMORY
+constexpr int kDefaultMaxSharedBytes = 49152;
+
+struct DriverApi {
+  PFN_cuGetErrorName_v6000 get_error_name;
+  PFN_cuGetErrorString_v6000 get_error_string;
+  PFN_cuCtxGetCurrent_v4000 ctx_get_current;
+  PFN_cuCtxSetCurrent_v4000 ctx_set_current;
+  PFN_cuCtxGetDevice_v2000 ctx_get_device;
+  PFN_cuDeviceGet_v2000 device_get;
+  PFN_cuDevicePrimaryCtxRetain_v7000 primary_ctx_retain;
+  PFN_cuDeviceGetAttribute_v2000 device_get_attribute;
+  PFN_cuModuleLoadData_v2000 module_load_data;
+  PFN_cuModuleUnload_v2000 module_unload;
+  PFN_cuModuleGetFunction_v2000 module_get_function;
+  PFN_cuFuncGetAttribute_v2020 func_get_attribute;
+  PFN_cuFuncSetAttribute_v9000 func_set_attribute;
+  PFN_cuFuncSetCacheConfig_v3000 func_set_cache_config;
+  PFN_cuFuncGetParamInfo_v12040 func_get_param_info;
+  PFN_cuLaunchKernelEx_v11060 launch_kernel_ex;
+};
+
+// Resolves the driver function `symbol` with the ABI of CUDA `version`,
+// which is the version in the name of the PFN typedef.
+template <class F>
+void resolve(F& fn, const char* symbol, unsigned int version) {
+  void* p = nullptr;
+  cudaDriverEntryPointQueryResult status = cudaDriverEntryPointSymbolNotFound;
+  const cudaError_t err =
+      cudaGetDriverEntryPointByVersion(symbol, &p, version, cudaEnableDefault, &status);
+  if (err != cudaSuccess || status != cudaDriverEntryPointSuccess || p == nullptr) {
+    throw std::runtime_error(std::string("CUDA driver function ") + symbol + " (ABI " +
+                             std::to_string(version) +
+                             ") is not available: " + cudaGetErrorString(err));
+  }
+  fn = reinterpret_cast<F>(p);
+}
+
+const DriverApi& driver() {
+  // A throwing initializer leaves the static uninitialized; the next call
+  // tries again.
+  static const DriverApi api = [] {
+    DriverApi a{};
+    resolve(a.get_error_name, "cuGetErrorName", 6000);
+    resolve(a.get_error_string, "cuGetErrorString", 6000);
+    resolve(a.ctx_get_current, "cuCtxGetCurrent", 4000);
+    resolve(a.ctx_set_current, "cuCtxSetCurrent", 4000);
+    resolve(a.ctx_get_device, "cuCtxGetDevice", 2000);
+    resolve(a.device_get, "cuDeviceGet", 2000);
+    resolve(a.primary_ctx_retain, "cuDevicePrimaryCtxRetain", 7000);
+    resolve(a.device_get_attribute, "cuDeviceGetAttribute", 2000);
+    resolve(a.module_load_data, "cuModuleLoadData", 2000);
+    resolve(a.module_unload, "cuModuleUnload", 2000);
+    resolve(a.module_get_function, "cuModuleGetFunction", 2000);
+    resolve(a.func_get_attribute, "cuFuncGetAttribute", 2020);
+    resolve(a.func_set_attribute, "cuFuncSetAttribute", 9000);
+    resolve(a.func_set_cache_config, "cuFuncSetCacheConfig", 3000);
+    resolve(a.func_get_param_info, "cuFuncGetParamInfo", 12040);
+    resolve(a.launch_kernel_ex, "cuLaunchKernelEx", 11060);
+    return a;
+  }();
+  return api;
+}
+
+void cu_check(CUresult result, const char* what) {
+  if (result == CUDA_SUCCESS) {
+    return;
+  }
+  const char* name = nullptr;
+  const char* text = nullptr;
+  driver().get_error_name(result, &name);
+  driver().get_error_string(result, &text);
+  throw std::runtime_error(std::string(what) + " failed: " + (name != nullptr ? name : "?") +
+                           " (" + (text != nullptr ? text : "?") + ")");
+}
+
+// Makes the primary context of `device` current on this thread, as libtorch
+// and Triton (driver.c: cuCtxGetCurrent, else cuDevicePrimaryCtxRetain) use it.
+// Call with a CUDAGuard for `device` alive.
+void ensure_context(c10::DeviceIndex device) {
+  CUcontext ctx = nullptr;
+  cu_check(driver().ctx_get_current(&ctx), "cuCtxGetCurrent");
+  if (ctx != nullptr) {
+    CUdevice current = -1;
+    cu_check(driver().ctx_get_device(&current), "cuCtxGetDevice");
+    if (current == device) {
+      return;
+    }
+  }
+  CUdevice dev = -1;
+  cu_check(driver().device_get(&dev, device), "cuDeviceGet");
+  cu_check(driver().primary_ctx_retain(&ctx, dev), "cuDevicePrimaryCtxRetain");
+  cu_check(driver().ctx_set_current(ctx), "cuCtxSetCurrent");
+}
+
+// Checks that [image, image + len) holds a complete 64-bit ELF file (a
+// cubin), so that the driver neither reads past the buffer nor JIT-compiles.
+void require_cubin(const void* image, size_t len) {
+  require(image != nullptr, "image is null");
+  const auto* b = static_cast<const unsigned char*>(image);
+  require(len >= 64 && b[0] == 0x7f && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' && b[4] == 2,
+          "image is not a 64-bit ELF cubin (PTX and fatbins are refused: they could be "
+          "JIT-compiled at run time)");
+  uint64_t shoff = 0;
+  uint16_t shentsize = 0;
+  uint16_t shnum = 0;
+  std::memcpy(&shoff, b + 0x28, sizeof(shoff));
+  std::memcpy(&shentsize, b + 0x3A, sizeof(shentsize));
+  std::memcpy(&shnum, b + 0x3C, sizeof(shnum));
+  require(shoff <= len && static_cast<uint64_t>(shentsize) * shnum <= len - shoff,
+          "cubin is truncated (section headers past the end of the image)");
+  uint64_t phoff = 0;
+  uint16_t phentsize = 0;
+  uint16_t phnum = 0;
+  std::memcpy(&phoff, b + 0x20, sizeof(phoff));
+  std::memcpy(&phentsize, b + 0x36, sizeof(phentsize));
+  std::memcpy(&phnum, b + 0x38, sizeof(phnum));
+  require(phoff <= len && static_cast<uint64_t>(phentsize) * phnum <= len - phoff,
+          "cubin is truncated (program headers past the end of the image)");
+  for (uint16_t i = 0; i < shnum; ++i) {
+    const unsigned char* sh = b + shoff + static_cast<uint64_t>(i) * shentsize;
+    uint32_t type = 0;
+    uint64_t offset = 0;
+    uint64_t size = 0;
+    std::memcpy(&type, sh + 0x04, sizeof(type));
+    std::memcpy(&offset, sh + 0x18, sizeof(offset));
+    std::memcpy(&size, sh + 0x20, sizeof(size));
+    constexpr uint32_t kNoBits = 8;
+    require(type == kNoBits || (offset <= len && size <= len - offset),
+            "cubin is truncated (section data past the end of the image)");
+  }
+}
+
+int func_attribute(CUfunction f, CUfunction_attribute attribute, const char* what) {
+  int value = 0;
+  cu_check(driver().func_get_attribute(&value, attribute, f), what);
+  return value;
 }
 
 const c10::IValue& stack_at(const vs_stack* s, size_t index) {
@@ -510,6 +671,198 @@ int32_t vs_stack_push_bool(vs_stack* s, int32_t v) {
   return guarded([&] {
     require(s != nullptr, "stack is null");
     s->v.emplace_back(v != 0);
+  });
+}
+
+int32_t vs_module_load(int32_t device, const void* image, size_t len, vs_module** out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    require_cubin(image, len);
+    const auto index = cuda_index(device);
+    const c10::cuda::CUDAGuard guard(index);
+    ensure_context(index);
+    CUmodule m = nullptr;
+    cu_check(driver().module_load_data(&m, image), "cuModuleLoadData");
+    *out = new vs_module{m, index};
+  });
+}
+
+void vs_module_free(vs_module* m) {
+  if (m == nullptr) {
+    return;
+  }
+  // Errors cannot be reported from here; the module is unloaded with its
+  // context at process exit in any case.
+  guarded([&] {
+    const c10::cuda::CUDAGuard guard(m->device);
+    ensure_context(m->device);
+    cu_check(driver().module_unload(m->m), "cuModuleUnload");
+  });
+  delete m;
+}
+
+int32_t vs_module_function(const vs_module* m, const char* name, vs_function** out) {
+  return guarded([&] {
+    require(m != nullptr && name != nullptr && out != nullptr, "null argument");
+    const c10::cuda::CUDAGuard guard(m->device);
+    ensure_context(m->device);
+    CUfunction f = nullptr;
+    cu_check(driver().module_get_function(&f, m->m, name), "cuModuleGetFunction");
+    std::vector<size_t> sizes;
+    constexpr size_t kMaxParams = 4096;
+    for (size_t i = 0; i < kMaxParams; ++i) {
+      size_t offset = 0;
+      size_t size = 0;
+      const CUresult r = driver().func_get_param_info(f, i, &offset, &size);
+      if (r == CUDA_ERROR_INVALID_VALUE) {
+        break;  // past the last parameter
+      }
+      cu_check(r, "cuFuncGetParamInfo");
+      sizes.push_back(size);
+    }
+    require(sizes.size() < kMaxParams, "kernel reports too many parameters");
+    *out = new vs_function{f, m->device, std::move(sizes)};
+  });
+}
+
+void vs_function_free(vs_function* f) { delete f; }
+
+int32_t vs_function_attributes_get(const vs_function* f, vs_function_attributes* out) {
+  return guarded([&] {
+    require(f != nullptr && out != nullptr, "null argument");
+    const c10::cuda::CUDAGuard guard(f->device);
+    ensure_context(f->device);
+    out->num_regs = func_attribute(f->f, CU_FUNC_ATTRIBUTE_NUM_REGS, "NUM_REGS");
+    out->local_size_bytes =
+        func_attribute(f->f, CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES, "LOCAL_SIZE_BYTES");
+    out->shared_size_bytes =
+        func_attribute(f->f, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, "SHARED_SIZE_BYTES");
+    out->const_size_bytes =
+        func_attribute(f->f, CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES, "CONST_SIZE_BYTES");
+    out->max_threads_per_block =
+        func_attribute(f->f, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, "MAX_THREADS_PER_BLOCK");
+    out->max_dynamic_shared_size_bytes = func_attribute(
+        f->f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, "MAX_DYNAMIC_SHARED_SIZE_BYTES");
+    out->binary_version =
+        func_attribute(f->f, CU_FUNC_ATTRIBUTE_BINARY_VERSION, "BINARY_VERSION");
+  });
+}
+
+int32_t vs_function_param_sizes(const vs_function* f, size_t* out, size_t len, size_t* count) {
+  return guarded([&] {
+    require(f != nullptr && count != nullptr && (out != nullptr || len == 0), "null argument");
+    *count = f->param_sizes.size();
+    std::copy_n(f->param_sizes.begin(), std::min(len, f->param_sizes.size()), out);
+  });
+}
+
+int32_t vs_function_prepare_shared_triton(const vs_function* f, int32_t shared) {
+  return guarded([&] {
+    require(f != nullptr, "function is null");
+    require(shared >= 0, "shared must not be negative");
+    const c10::cuda::CUDAGuard guard(f->device);
+    ensure_context(f->device);
+    CUdevice dev = -1;
+    cu_check(driver().device_get(&dev, f->device), "cuDeviceGet");
+    int shared_optin = 0;
+    cu_check(driver().device_get_attribute(
+                 &shared_optin, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev),
+             "cuDeviceGetAttribute");
+    // Same steps as loadBinary in triton/backends/nvidia/driver.c (3.8.0).
+    if (shared > kDefaultMaxSharedBytes && shared_optin > kDefaultMaxSharedBytes) {
+      if (driver().func_set_attribute(
+              f->f, static_cast<CUfunction_attribute>(kFuncAttributeSharedMemoryMode),
+              kSharedMemoryModeAllowOversized) != CUDA_SUCCESS) {
+        cu_check(driver().func_set_cache_config(f->f, CU_FUNC_CACHE_PREFER_SHARED),
+                 "cuFuncSetCacheConfig");
+        const int shared_static =
+            func_attribute(f->f, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, "SHARED_SIZE_BYTES");
+        cu_check(driver().func_set_attribute(f->f, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                                             shared_optin - shared_static),
+                 "cuFuncSetAttribute(MAX_DYNAMIC_SHARED_SIZE_BYTES)");
+      }
+    }
+  });
+}
+
+int32_t vs_launch(const vs_function* f, const vs_launch_config* config, const vs_kernel_arg* args,
+                  size_t nargs) {
+  return guarded([&] {
+    require(f != nullptr && config != nullptr && (args != nullptr || nargs == 0),
+            "null argument");
+    const auto stream = to_cuda(config->stream);
+    require(stream.device_index() == f->device, "stream is on another device than the kernel");
+    if (nargs != f->param_sizes.size()) {
+      throw std::invalid_argument("kernel takes " + std::to_string(f->param_sizes.size()) +
+                                  " parameters, got " + std::to_string(nargs));
+    }
+    std::vector<uint64_t> storage(nargs);
+    std::vector<void*> params(nargs);
+    for (size_t i = 0; i < nargs; ++i) {
+      const auto& arg = args[i];
+      size_t size = 0;
+      switch (arg.kind) {
+        case VS_KERNEL_ARG_TENSOR: {
+          require(arg.tensor != nullptr, "tensor argument is null");
+          const auto& t = arg.tensor->t;
+          if (!t.is_cuda() || t.device().index() != f->device) {
+            throw std::invalid_argument("kernel parameter " + std::to_string(i) +
+                                        ": tensor is not on the kernel's CUDA device");
+          }
+          const auto ptr = reinterpret_cast<uintptr_t>(t.data_ptr());
+          std::memcpy(&storage[i], &ptr, sizeof(ptr));
+          size = sizeof(CUdeviceptr);
+          break;
+        }
+        case VS_KERNEL_ARG_NULL_POINTER:
+          storage[i] = 0;
+          size = sizeof(CUdeviceptr);
+          break;
+        case VS_KERNEL_ARG_SCALAR:
+          require(arg.size == 1 || arg.size == 2 || arg.size == 4 || arg.size == 8,
+                  "scalar size must be 1, 2, 4 or 8 bytes");
+          storage[i] = arg.bits;
+          size = arg.size;
+          break;
+        default:
+          throw std::invalid_argument("unknown kernel argument kind " + std::to_string(arg.kind));
+      }
+      if (size != f->param_sizes[i]) {
+        throw std::invalid_argument("kernel parameter " + std::to_string(i) + " has " +
+                                    std::to_string(f->param_sizes[i]) + " bytes, argument has " +
+                                    std::to_string(size));
+      }
+      // Little-endian: the first `size` bytes of storage[i] are the value.
+      params[i] = &storage[i];
+    }
+
+    CUlaunchAttribute attrs[2];
+    unsigned int num_attrs = 0;
+    if (config->programmatic_serialization != 0) {
+      attrs[num_attrs].id = CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION;
+      attrs[num_attrs].value.programmaticStreamSerializationAllowed = 1;
+      ++num_attrs;
+    }
+    if (config->cooperative != 0) {
+      attrs[num_attrs].id = CU_LAUNCH_ATTRIBUTE_COOPERATIVE;
+      attrs[num_attrs].value.cooperative = 1;
+      ++num_attrs;
+    }
+    CUlaunchConfig launch{};
+    launch.gridDimX = config->grid[0];
+    launch.gridDimY = config->grid[1];
+    launch.gridDimZ = config->grid[2];
+    launch.blockDimX = config->block[0];
+    launch.blockDimY = config->block[1];
+    launch.blockDimZ = config->block[2];
+    launch.sharedMemBytes = config->shared_bytes;
+    launch.hStream = stream.stream();
+    launch.attrs = attrs;
+    launch.numAttrs = num_attrs;
+
+    const c10::cuda::CUDAGuard guard(f->device);
+    ensure_context(f->device);
+    cu_check(driver().launch_kernel_ex(&launch, f->f, params.data(), nullptr), "cuLaunchKernelEx");
   });
 }
 
