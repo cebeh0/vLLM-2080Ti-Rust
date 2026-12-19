@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+use std::fmt;
+use std::mem::size_of_val;
+use std::os::raw::c_void;
+use std::ptr::{self, NonNull};
+
+use crate::error::{check, Error, Result};
+use crate::ffi;
+
+/// Element type of a tensor. The numeric values are those of `c10::ScalarType`
+/// (checked by `static_assert` in `cpp/src/shim.cpp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DType {
+    U8,
+    I8,
+    I16,
+    I32,
+    I64,
+    F16,
+    F32,
+    F64,
+    Bool,
+    BF16,
+    F8E5M2,
+    F8E4M3,
+}
+
+impl DType {
+    pub(crate) fn to_raw(self) -> i32 {
+        match self {
+            Self::U8 => 0,
+            Self::I8 => 1,
+            Self::I16 => 2,
+            Self::I32 => 3,
+            Self::I64 => 4,
+            Self::F16 => 5,
+            Self::F32 => 6,
+            Self::F64 => 7,
+            Self::Bool => 11,
+            Self::BF16 => 15,
+            Self::F8E5M2 => 23,
+            Self::F8E4M3 => 24,
+        }
+    }
+
+    pub(crate) fn from_raw(raw: i32) -> Result<Self> {
+        Ok(match raw {
+            0 => Self::U8,
+            1 => Self::I8,
+            2 => Self::I16,
+            3 => Self::I32,
+            4 => Self::I64,
+            5 => Self::F16,
+            6 => Self::F32,
+            7 => Self::F64,
+            11 => Self::Bool,
+            15 => Self::BF16,
+            23 => Self::F8E5M2,
+            24 => Self::F8E4M3,
+            other => {
+                return Err(Error::new(format!(
+                    "c10::ScalarType {other} is not supported by vllm-sys"
+                )))
+            }
+        })
+    }
+
+    /// Size of one element in bytes.
+    pub fn size_in_bytes(self) -> usize {
+        match self {
+            Self::U8 | Self::I8 | Self::Bool | Self::F8E5M2 | Self::F8E4M3 => 1,
+            Self::I16 | Self::F16 | Self::BF16 => 2,
+            Self::I32 | Self::F32 => 4,
+            Self::I64 | Self::F64 => 8,
+        }
+    }
+}
+
+/// Device of a tensor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Device {
+    Cpu,
+    /// CUDA device by index, as seen through `CUDA_VISIBLE_DEVICES`.
+    Cuda(i32),
+}
+
+impl Device {
+    fn to_raw(self) -> (i32, i32) {
+        match self {
+            Self::Cpu => (0, -1),
+            Self::Cuda(index) => (1, index),
+        }
+    }
+
+    fn from_raw(device_type: i32, device_index: i32) -> Result<Self> {
+        match device_type {
+            0 => Ok(Self::Cpu),
+            1 => Ok(Self::Cuda(device_index)),
+            other => Err(Error::new(format!(
+                "c10::DeviceType {other} is not supported by vllm-sys"
+            ))),
+        }
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Host element types that can be copied to and from tensors.
+///
+/// Sealed: every implementor is plain data in which every bit pattern is a
+/// valid value and whose size equals the element size of [`Element::DTYPE`].
+/// [`Tensor::to_vec`] relies on both properties.
+pub trait Element: Copy + Default + sealed::Sealed + 'static {
+    const DTYPE: DType;
+}
+
+macro_rules! element {
+    ($($ty:ty => $dtype:ident),* $(,)?) => {
+        $(
+            impl sealed::Sealed for $ty {}
+            impl Element for $ty {
+                const DTYPE: DType = DType::$dtype;
+            }
+        )*
+    };
+}
+
+element!(
+    u8 => U8,
+    i8 => I8,
+    i16 => I16,
+    i32 => I32,
+    i64 => I64,
+    f32 => F32,
+    f64 => F64,
+    half::f16 => F16,
+    half::bf16 => BF16,
+);
+
+/// Owning handle to one `at::Tensor` reference.
+///
+/// Not `Send`/`Sync` (the raw handle makes it neither): operators may write
+/// into a tensor through a shared reference, so a tensor must stay on the
+/// thread that uses it. The runtime runs one thread per GPU.
+pub struct Tensor {
+    ptr: NonNull<ffi::VsTensor>,
+}
+
+impl Tensor {
+    /// Takes ownership of a handle returned by the shim.
+    pub(crate) fn from_raw(raw: *mut ffi::VsTensor) -> Result<Self> {
+        NonNull::new(raw)
+            .map(|ptr| Self { ptr })
+            .ok_or_else(|| Error::new("shim returned a null tensor handle"))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *const ffi::VsTensor {
+        self.ptr.as_ptr()
+    }
+
+    /// Uninitialized contiguous tensor.
+    pub fn empty(sizes: &[i64], dtype: DType, device: Device) -> Result<Self> {
+        let (device_type, device_index) = device.to_raw();
+        let mut raw = ptr::null_mut();
+        // SAFETY: sizes points to sizes.len() readable i64 values; raw is a
+        // valid out-pointer for the duration of the call.
+        let status = unsafe {
+            ffi::vs_tensor_empty(
+                sizes.as_ptr(),
+                sizes.len(),
+                dtype.to_raw(),
+                device_type,
+                device_index,
+                &mut raw,
+            )
+        };
+        check(status)?;
+        Self::from_raw(raw)
+    }
+
+    /// Contiguous tensor holding a copy of `data`, which must contain exactly
+    /// the product of `sizes` elements.
+    pub fn from_slice<T: Element>(data: &[T], sizes: &[i64], device: Device) -> Result<Self> {
+        let (device_type, device_index) = device.to_raw();
+        let mut raw = ptr::null_mut();
+        // SAFETY: data points to size_of_val(data) readable bytes and sizes to
+        // sizes.len() readable i64 values; the shim copies synchronously and
+        // keeps no pointer to either. raw is a valid out-pointer.
+        let status = unsafe {
+            ffi::vs_tensor_from_host(
+                data.as_ptr().cast::<c_void>(),
+                size_of_val(data),
+                sizes.as_ptr(),
+                sizes.len(),
+                T::DTYPE.to_raw(),
+                device_type,
+                device_index,
+                &mut raw,
+            )
+        };
+        check(status)?;
+        Self::from_raw(raw)
+    }
+
+    /// Copies the tensor (in row-major order) to the host.
+    pub fn to_vec<T: Element>(&self) -> Result<Vec<T>> {
+        let dtype = self.dtype()?;
+        if dtype != T::DTYPE {
+            return Err(Error::new(format!(
+                "tensor has dtype {dtype:?}, requested {:?}",
+                T::DTYPE
+            )));
+        }
+        let numel = usize::try_from(self.numel()?)
+            .map_err(|_| Error::new("tensor reports a negative element count"))?;
+        let mut out = vec![T::default(); numel];
+        // SAFETY: out owns size_of_val(&out[..]) writable bytes. T is an
+        // Element of the tensor's dtype, so the element sizes agree and every
+        // byte pattern the shim writes is a valid T. The shim checks that the
+        // tensor holds exactly that many bytes before it writes.
+        let status = unsafe {
+            ffi::vs_tensor_to_host(
+                self.as_ptr(),
+                out.as_mut_ptr().cast::<c_void>(),
+                size_of_val(&out[..]),
+            )
+        };
+        check(status)?;
+        Ok(out)
+    }
+
+    /// Second handle to the same storage.
+    pub fn shallow_clone(&self) -> Result<Self> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: self.as_ptr() is a live handle; raw is a valid out-pointer.
+        let status = unsafe { ffi::vs_tensor_share(self.as_ptr(), &mut raw) };
+        check(status)?;
+        Self::from_raw(raw)
+    }
+
+    pub fn dim(&self) -> Result<usize> {
+        let mut out = 0;
+        // SAFETY: self.as_ptr() is a live handle; out is a valid out-pointer.
+        let status = unsafe { ffi::vs_tensor_ndim(self.as_ptr(), &mut out) };
+        check(status)?;
+        Ok(out)
+    }
+
+    pub fn sizes(&self) -> Result<Vec<i64>> {
+        let mut out = vec![0; self.dim()?];
+        // SAFETY: out has out.len() writable i64 slots and the shim writes at
+        // most that many.
+        let status = unsafe { ffi::vs_tensor_sizes(self.as_ptr(), out.as_mut_ptr(), out.len()) };
+        check(status)?;
+        Ok(out)
+    }
+
+    pub fn strides(&self) -> Result<Vec<i64>> {
+        let mut out = vec![0; self.dim()?];
+        // SAFETY: out has out.len() writable i64 slots and the shim writes at
+        // most that many.
+        let status = unsafe { ffi::vs_tensor_strides(self.as_ptr(), out.as_mut_ptr(), out.len()) };
+        check(status)?;
+        Ok(out)
+    }
+
+    pub fn dtype(&self) -> Result<DType> {
+        let mut raw = 0;
+        // SAFETY: self.as_ptr() is a live handle; raw is a valid out-pointer.
+        let status = unsafe { ffi::vs_tensor_dtype(self.as_ptr(), &mut raw) };
+        check(status)?;
+        DType::from_raw(raw)
+    }
+
+    pub fn device(&self) -> Result<Device> {
+        let (mut device_type, mut device_index) = (0, 0);
+        // SAFETY: self.as_ptr() is a live handle; both out-pointers are valid.
+        let status =
+            unsafe { ffi::vs_tensor_device(self.as_ptr(), &mut device_type, &mut device_index) };
+        check(status)?;
+        Device::from_raw(device_type, device_index)
+    }
+
+    pub fn numel(&self) -> Result<i64> {
+        let mut out = 0;
+        // SAFETY: self.as_ptr() is a live handle; out is a valid out-pointer.
+        let status = unsafe { ffi::vs_tensor_numel(self.as_ptr(), &mut out) };
+        check(status)?;
+        Ok(out)
+    }
+
+    pub fn is_contiguous(&self) -> Result<bool> {
+        let mut out = 0;
+        // SAFETY: self.as_ptr() is a live handle; out is a valid out-pointer.
+        let status = unsafe { ffi::vs_tensor_is_contiguous(self.as_ptr(), &mut out) };
+        check(status)?;
+        Ok(out != 0)
+    }
+}
+
+impl Drop for Tensor {
+    fn drop(&mut self) {
+        // SAFETY: ptr was returned by the shim, is owned by this value and is
+        // released exactly once, here.
+        unsafe { ffi::vs_tensor_free(self.ptr.as_ptr()) }
+    }
+}
+
+impl fmt::Debug for Tensor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Tensor");
+        match (self.sizes(), self.dtype(), self.device()) {
+            (Ok(sizes), Ok(dtype), Ok(device)) => {
+                s.field("sizes", &sizes)
+                    .field("dtype", &dtype)
+                    .field("device", &device);
+            }
+            _ => {
+                s.field("handle", &self.ptr);
+            }
+        }
+        s.finish()
+    }
+}

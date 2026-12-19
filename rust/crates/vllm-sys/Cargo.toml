@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+
+[package]
+name = "vllm-sys"
+description = "C ABI to libtorch 2.14.0+cu130 and the reference kernel libraries; the only crate with unsafe code"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+links = "vllm_shim"
+build = "build.rs"
+
+[dependencies]
+half = "2"
+sha2 = "0.10"
+
+[build-dependencies]
+cmake = "0.1"
+
+[lints]
+workspace = true

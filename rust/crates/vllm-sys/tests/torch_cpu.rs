@@ -1,0 +1,163 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! libtorch on the host: tensors and boxed aten calls through the dispatcher.
+
+use half::f16;
+use vllm_sys::{Arg, DType, Device, Operator, Tensor, Value};
+
+fn single_tensor(values: Vec<Value>) -> Tensor {
+    let mut it = values.into_iter();
+    match (it.next(), it.next()) {
+        (Some(Value::Tensor(t)), None) => t,
+        (first, second) => panic!("expected exactly one tensor, got {first:?}, {second:?}"),
+    }
+}
+
+#[test]
+fn torch_version_matches_reference() {
+    assert_eq!(vllm_sys::torch_version().unwrap(), "2.14.0");
+}
+
+#[test]
+fn host_roundtrip_keeps_values_and_layout() {
+    let data = [1.5f32, -2.0, 3.25, 0.0, 7.0, -0.5];
+    let t = Tensor::from_slice(&data, &[2, 3], Device::Cpu).unwrap();
+    assert_eq!(t.sizes().unwrap(), [2, 3]);
+    assert_eq!(t.strides().unwrap(), [3, 1]);
+    assert_eq!(t.dim().unwrap(), 2);
+    assert_eq!(t.numel().unwrap(), 6);
+    assert_eq!(t.dtype().unwrap(), DType::F32);
+    assert_eq!(t.device().unwrap(), Device::Cpu);
+    assert!(t.is_contiguous().unwrap());
+    assert_eq!(t.to_vec::<f32>().unwrap(), data);
+
+    let halves: Vec<f16> = data.iter().map(|&v| f16::from_f32(v)).collect();
+    let h = Tensor::from_slice(&halves, &[6], Device::Cpu).unwrap();
+    assert_eq!(h.dtype().unwrap(), DType::F16);
+    assert_eq!(h.to_vec::<f16>().unwrap(), halves);
+
+    let ids = [0i64, 151_935, -1];
+    let i = Tensor::from_slice(&ids, &[3], Device::Cpu).unwrap();
+    assert_eq!(i.to_vec::<i64>().unwrap(), ids);
+}
+
+#[test]
+fn empty_tensor_has_requested_layout() {
+    let t = Tensor::empty(&[4, 0, 2], DType::BF16, Device::Cpu).unwrap();
+    assert_eq!(t.sizes().unwrap(), [4, 0, 2]);
+    assert_eq!(t.numel().unwrap(), 0);
+    assert_eq!(t.dtype().unwrap(), DType::BF16);
+    assert!(t.to_vec::<half::bf16>().unwrap().is_empty());
+}
+
+#[test]
+fn from_slice_rejects_length_mismatch() {
+    let err = Tensor::from_slice(&[1.0f32; 5], &[2, 3], Device::Cpu).unwrap_err();
+    assert!(err.message().contains("byte length"), "{err}");
+}
+
+#[test]
+fn to_vec_rejects_other_element_type() {
+    let t = Tensor::from_slice(&[1.0f32, 2.0], &[2], Device::Cpu).unwrap();
+    let err = t.to_vec::<i32>().unwrap_err();
+    assert!(err.message().contains("dtype F32"), "{err}");
+}
+
+#[test]
+fn aten_add_through_dispatcher() {
+    let op = Operator::find("aten::add", "Tensor").unwrap();
+    assert_eq!(op.name(), "aten::add.Tensor");
+    assert_eq!(
+        op.schema().unwrap(),
+        "aten::add.Tensor(Tensor self, Tensor other, *, Scalar alpha=1) -> Tensor"
+    );
+    let a = Tensor::from_slice(&[1.0f32, 2.0, 3.0], &[3], Device::Cpu).unwrap();
+    let b = Tensor::from_slice(&[10.0f32, 20.0, 30.0], &[3], Device::Cpu).unwrap();
+    let out = op
+        .call(&[Arg::Tensor(&a), Arg::Tensor(&b), Arg::Int(2)])
+        .unwrap();
+    assert_eq!(
+        single_tensor(out).to_vec::<f32>().unwrap(),
+        [21.0, 42.0, 63.0]
+    );
+}
+
+#[test]
+fn shallow_clone_shares_storage() {
+    let a = Tensor::from_slice(&[1i64, 2, 3], &[3], Device::Cpu).unwrap();
+    let alias = a.shallow_clone().unwrap();
+    let ones = Tensor::from_slice(&[1i64, 1, 1], &[3], Device::Cpu).unwrap();
+    let add_ = Operator::find("aten::add_", "Tensor").unwrap();
+    add_.call(&[Arg::Tensor(&alias), Arg::Tensor(&ones), Arg::Int(1)])
+        .unwrap();
+    assert_eq!(a.to_vec::<i64>().unwrap(), [2, 3, 4]);
+}
+
+#[test]
+fn int_list_and_string_arguments_reach_the_operator() {
+    let a = Tensor::from_slice(&[1i32, 2, 3, 4, 5, 6], &[2, 3], Device::Cpu).unwrap();
+    let reshape = Operator::find("aten::reshape", "").unwrap();
+    let r = single_tensor(
+        reshape
+            .call(&[Arg::Tensor(&a), Arg::IntList(&[3, 2])])
+            .unwrap(),
+    );
+    assert_eq!(r.sizes().unwrap(), [3, 2]);
+
+    let div = Operator::find("aten::div", "Tensor_mode").unwrap();
+    let x = Tensor::from_slice(&[-7.0f32, 7.0], &[2], Device::Cpu).unwrap();
+    let y = Tensor::from_slice(&[2.0f32, 2.0], &[2], Device::Cpu).unwrap();
+    let q = single_tensor(
+        div.call(&[Arg::Tensor(&x), Arg::Tensor(&y), Arg::Str("floor")])
+            .unwrap(),
+    );
+    assert_eq!(q.to_vec::<f32>().unwrap(), [-4.0, 3.0]);
+}
+
+#[test]
+fn scalar_returns_are_converted() {
+    let a = Tensor::from_slice(&[1.0f32, 2.0], &[2], Device::Cpu).unwrap();
+    let is_nonzero = Operator::find("aten::is_nonzero", "").unwrap();
+    let one = Tensor::from_slice(&[3.0f32], &[1], Device::Cpu).unwrap();
+    match is_nonzero.call(&[Arg::Tensor(&one)]).unwrap().as_slice() {
+        [Value::Bool(true)] => {}
+        other => panic!("expected [Bool(true)], got {other:?}"),
+    }
+    let size = Operator::find("aten::size", "int").unwrap();
+    match size
+        .call(&[Arg::Tensor(&a), Arg::Int(0)])
+        .unwrap()
+        .as_slice()
+    {
+        [Value::Int(2)] => {}
+        other => panic!("expected [Int(2)], got {other:?}"),
+    }
+}
+
+#[test]
+fn boxed_call_requires_every_argument() {
+    let op = Operator::find("aten::add", "Tensor").unwrap();
+    let a = Tensor::from_slice(&[1.0f32], &[1], Device::Cpu).unwrap();
+    let err = op.call(&[Arg::Tensor(&a), Arg::Tensor(&a)]).unwrap_err();
+    assert!(err.message().contains("expects 3 arguments"), "{err}");
+}
+
+#[test]
+fn unknown_operator_is_an_error() {
+    let err = Operator::find("_C::operator_that_does_not_exist", "").unwrap_err();
+    assert!(err.message().contains("operator not registered"), "{err}");
+}
+
+#[test]
+fn libtorch_errors_become_rust_errors() {
+    let op = Operator::find("aten::add", "Tensor").unwrap();
+    let a = Tensor::from_slice(&[1.0f32, 2.0], &[2], Device::Cpu).unwrap();
+    let b = Tensor::from_slice(&[1.0f32, 2.0, 3.0], &[3], Device::Cpu).unwrap();
+    let err = op
+        .call(&[Arg::Tensor(&a), Arg::Tensor(&b), Arg::Int(1)])
+        .unwrap_err();
+    assert!(err.message().starts_with("aten::add.Tensor: "), "{err}");
+    assert!(err.message().contains("must match"), "{err}");
+}

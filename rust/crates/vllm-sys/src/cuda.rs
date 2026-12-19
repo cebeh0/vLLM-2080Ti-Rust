@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! CUDA devices and the caching allocator of libtorch.
+
+use crate::error::{check, Result};
+use crate::ffi;
+
+/// Number of visible CUDA devices.
+pub fn device_count() -> Result<i32> {
+    let mut out = 0;
+    // SAFETY: out is a valid out-pointer.
+    let status = unsafe { ffi::vs_cuda_device_count(&mut out) };
+    check(status)?;
+    Ok(out)
+}
+
+/// Waits until all work on `device` has finished.
+pub fn synchronize(device: i32) -> Result<()> {
+    // SAFETY: plain value argument; the shim checks the device index.
+    check(unsafe { ffi::vs_cuda_synchronize(device) })
+}
+
+/// Counters of the libtorch CUDA caching allocator for one device (all pools).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryStats {
+    pub allocated_bytes: i64,
+    pub allocated_peak_bytes: i64,
+    pub reserved_bytes: i64,
+    pub reserved_peak_bytes: i64,
+}
+
+/// Same counters as `torch.cuda.memory_stats(device)` (`allocated_bytes.all.*`,
+/// `reserved_bytes.all.*`).
+pub fn memory_stats(device: i32) -> Result<MemoryStats> {
+    let mut raw = ffi::VsMemoryStats::default();
+    // SAFETY: raw is a valid out-pointer; the shim checks the device index.
+    let status = unsafe { ffi::vs_cuda_memory_stats(device, &mut raw) };
+    check(status)?;
+    Ok(MemoryStats {
+        allocated_bytes: raw.allocated_bytes,
+        allocated_peak_bytes: raw.allocated_peak_bytes,
+        reserved_bytes: raw.reserved_bytes,
+        reserved_peak_bytes: raw.reserved_peak_bytes,
+    })
+}
+
+/// Resets the peak counters of `device`.
+pub fn reset_peak_memory_stats(device: i32) -> Result<()> {
+    // SAFETY: plain value argument; the shim checks the device index.
+    check(unsafe { ffi::vs_cuda_reset_peak_memory_stats(device) })
+}
