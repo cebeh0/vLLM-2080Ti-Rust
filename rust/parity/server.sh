@@ -1,0 +1,88 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# Shared by run_reference.sh and run_tape.sh (sourced, not run).
+#
+# The parity reference for Phases 2-5 (PHASENPLAN.md, deviation A2): the route
+# 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image in the same
+# image, mode `safe` (eager), without speculative decoding and without prefix
+# caching. Not a validated route. The server runs from the fork copy
+# $RUSTPORT_BASE/ref-fork (docs/rust-port/phase0/prepare_trace_fork.sh), so the
+# production checkout and its caches stay untouched; with RUSTPORT_TRACE_DIR set,
+# that copy loads $RUSTPORT_TRACE_DIR/site/sitecustomize.py in the container.
+
+BASE=${RUSTPORT_BASE:-$HOME/rustport}
+FORK=$BASE/ref-fork
+IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
+MODEL=/opt/ki-server/models/Qwen4-35B-A3B-UNCENSORED-NVFP4
+SERVED=Qwen4-35B-A3B-UNCENSORED-NVFP4
+PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
+CID=""
+
+# Fails unless the GPUs are free: llama-swap stopped, under 300 MiB in use.
+require_free_gpus() {
+  [[ -f "$FORK/launcher.sh" ]] || { echo "missing fork copy: $FORK" >&2; return 1; }
+  if systemctl is-active --quiet llama-swap; then echo "llama-swap is active" >&2; return 2; fi
+  local idx used
+  while IFS=', ' read -r idx used; do
+    (( used < 300 )) || { echo "GPU $idx busy (${used} MiB)" >&2; return 3; }
+  done < <(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits)
+}
+
+# write_env <out-dir> <description>
+write_env() {
+  {
+    date -Is
+    echo "$2"
+    echo "fork=$FORK fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
+    echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
+    nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
+  } >"$1/env.txt" 2>&1
+}
+
+# stop_server <out-dir>: saves the server log and removes the container.
+stop_server() {
+  if [[ -n "$CID" ]]; then
+    docker logs "$CID" >"$1/server-full.log" 2>&1 || true
+    docker stop -t 60 "$CID" >/dev/null 2>&1 || true
+    docker rm "$CID" >/dev/null 2>&1 || true
+    CID=""
+  fi
+  rm -f "$FORK/run-logs/vllm-$(basename "$MODEL").pid" "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container"
+}
+
+# start_server <out-dir>: starts the parity reference and waits for /health.
+start_server() {
+  local out=$1
+  export SKIP_STARTUP_SMOKE=1
+  if ! (cd "$FORK" && ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
+      --mode safe --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
+      --service-scope local --port 8000 --start-timeout 2400 \
+      --set ENABLE_AUTO_TOOL_CHOICE=1 --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS= \
+      --set DISABLE_PREFIX_CACHING=1 --ple-placement ssd \
+      </dev/null >"$out/launcher.log" 2>&1); then
+    echo "launcher failed" >&2; tail -n 40 "$out/launcher.log" >&2
+    CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container" 2>/dev/null || true)
+    return 4
+  fi
+  CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container")
+  local _
+  for _ in $(seq 1 2400); do
+    curl -fsS -o /dev/null http://127.0.0.1:8000/health && break
+    sleep 1
+  done
+  grep -E "^docker run|Spec decode|Prefix cache|Mode:" "$out/launcher.log" >"$out/launch-args.txt" || true
+}
+
+# client <out-dir> <script> <args...>: runs a parity client in the image.
+client() {
+  local out=$1 script=$2
+  shift 2
+  docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    --mount "type=bind,source=$HERE,target=/rp-parity,readonly" \
+    --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
+    --mount "type=bind,source=$out,target=$out" \
+    --entrypoint python3 "$IMAGE" "/rp-parity/$script" \
+    --model-dir "$MODEL" --served-name "$SERVED" "$@"
+}

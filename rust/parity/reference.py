@@ -1,0 +1,114 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+"""Greedy results of a running server for the parity set (prompts.py).
+
+Each prompt is tokenized by the server itself (/tokenize, with the chat
+template for chat prompts), then generated through /v1/completions from those
+token IDs with temperature 0 and the top-20 log-probabilities of every output
+position. One JSON line per prompt:
+
+  id, kind, prompt_token_ids, max_tokens, ignore_eos,
+  output_token_ids, finish_reason,
+  top_logprobs   per output position: [[token_id, logprob], ...] in server order
+  wall_s
+
+The Rust runtime writes the same format, so compare.py checks both against
+each other.
+
+Usage: reference.py --model-dir DIR --served-name NAME --out FILE
+                    [--port 8000] [--only ID,...]
+"""
+import argparse
+import json
+import sys
+import time
+
+import requests
+from transformers import AutoTokenizer
+
+sys.path.insert(0, __file__.rsplit("/", 1)[0])
+import prompts  # noqa: E402
+
+TOP_LOGPROBS = 20
+
+
+def post(url: str, payload: dict) -> dict:
+    r = requests.post(url, json=payload, timeout=7200)
+    if r.status_code != 200:
+        raise RuntimeError(f"{url}: HTTP {r.status_code}: {r.text[:500]}")
+    return r.json()
+
+
+def tokenize(base: str, served: str, p: dict) -> list[int]:
+    if "messages" in p:
+        payload = {"model": served, "messages": p["messages"], "add_generation_prompt": True}
+        if "chat_template_kwargs" in p:
+            payload["chat_template_kwargs"] = p["chat_template_kwargs"]
+    else:
+        payload = {"model": served, "prompt": p["text"], "add_special_tokens": True}
+    return post(f"{base}/tokenize", payload)["tokens"]
+
+
+def token_id(key: str) -> int:
+    prefix = "token_id:"
+    if not key.startswith(prefix):
+        raise RuntimeError(f"logprob key without token id: {key!r}")
+    return int(key[len(prefix):])
+
+
+def generate(base: str, served: str, p: dict, prompt_ids: list[int]) -> dict:
+    payload = {
+        "model": served,
+        "prompt": prompt_ids,
+        "max_tokens": p["max_tokens"],
+        "ignore_eos": p["ignore_eos"],
+        "temperature": 0.0,
+        "logprobs": TOP_LOGPROBS,
+        "return_tokens_as_token_ids": True,
+        "return_token_ids": True,
+    }
+    body = post(f"{base}/v1/completions", payload)
+    choice = body["choices"][0]
+    out_ids = choice["token_ids"]
+    lp = choice["logprobs"]
+    sampled = [token_id(t) for t in lp["tokens"]]
+    if sampled != out_ids:
+        raise RuntimeError(f"{p['id']}: logprob tokens differ from token_ids")
+    if choice.get("prompt_token_ids") != prompt_ids:
+        raise RuntimeError(f"{p['id']}: server did not echo the prompt token ids unchanged")
+    top = [[[token_id(k), v] for k, v in pos.items()] for pos in lp["top_logprobs"]]
+    return {"output_token_ids": out_ids, "finish_reason": choice["finish_reason"], "top_logprobs": top}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--served-name", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--only", default="")
+    a = ap.parse_args()
+    base = f"http://127.0.0.1:{a.port}"
+    tok = AutoTokenizer.from_pretrained(a.model_dir, trust_remote_code=True)
+    todo = prompts.build(tok)
+    if a.only:
+        wanted = set(a.only.split(","))
+        todo = [p for p in todo if p["id"] in wanted]
+    with open(a.out, "w", encoding="utf-8") as out:
+        for p in todo:
+            start = time.perf_counter()
+            ids = tokenize(base, a.served_name, p)
+            res = generate(base, a.served_name, p, ids)
+            rec = {"id": p["id"], "kind": p["kind"], "prompt_token_ids": ids,
+                   "max_tokens": p["max_tokens"], "ignore_eos": p["ignore_eos"], **res,
+                   "wall_s": round(time.perf_counter() - start, 3)}
+            out.write(json.dumps(rec) + "\n")
+            out.flush()
+            print(f"{p['id']:>22}: {len(ids):>7} + {len(res['output_token_ids']):>4} "
+                  f"{res['finish_reason']:<6} {rec['wall_s']:8.1f}s", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

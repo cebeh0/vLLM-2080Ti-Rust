@@ -1,0 +1,76 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+"""Compares two result files of the parity set (reference.py format).
+
+Per prompt it reports whether the prompt token IDs and the output token IDs
+are identical, the first differing output position, and over the common
+positions the largest absolute difference of the log-probabilities of the
+tokens both sides list in their top 20. Exit status 0 only when every prompt
+of the first file is in the second, with identical prompt and output token
+IDs and logprob differences within --tolerance (default 0: bitwise).
+
+Usage: compare.py A.jsonl B.jsonl [--tolerance X]
+"""
+import argparse
+import json
+import sys
+
+
+def load(path: str) -> dict[str, dict]:
+    with open(path, encoding="utf-8") as f:
+        return {r["id"]: r for r in map(json.loads, f)}
+
+
+def logprob_diff(a: list, b: list, upto: int) -> tuple[float, int]:
+    """Largest |a-b| over tokens listed on both sides, and the number of positions
+    whose top-20 sets differ."""
+    worst, set_diffs = 0.0, 0
+    for pa, pb in zip(a[:upto], b[:upto]):
+        da, db = dict((t, v) for t, v in pa), dict((t, v) for t, v in pb)
+        if set(da) != set(db):
+            set_diffs += 1
+        for t in da.keys() & db.keys():
+            worst = max(worst, abs(da[t] - db[t]))
+    return worst, set_diffs
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("a")
+    ap.add_argument("b")
+    ap.add_argument("--tolerance", type=float, default=0.0)
+    args = ap.parse_args()
+    a, b = load(args.a), load(args.b)
+    ok = True
+    worst_all = 0.0
+    n_tok = n_same = 0
+    print(f"{'id':>22} {'prompt':>7} {'out':>9} {'first-diff':>10} {'max|dlogp|':>11} {'top20-set':>9}")
+    for pid, ra in a.items():
+        rb = b.get(pid)
+        if rb is None:
+            print(f"{pid:>22} missing in {args.b}")
+            ok = False
+            continue
+        same_prompt = ra["prompt_token_ids"] == rb["prompt_token_ids"]
+        oa, ob = ra["output_token_ids"], rb["output_token_ids"]
+        first = next((i for i, (x, y) in enumerate(zip(oa, ob)) if x != y), None)
+        if first is None and len(oa) != len(ob):
+            first = min(len(oa), len(ob))
+        common = len(oa) if first is None else first + 1
+        worst, set_diffs = logprob_diff(ra["top_logprobs"], rb["top_logprobs"], common)
+        worst_all = max(worst_all, worst)
+        n_tok += len(oa)
+        n_same += len(oa) if first is None else first
+        good = same_prompt and first is None and worst <= args.tolerance
+        ok &= good
+        print(f"{pid:>22} {'same' if same_prompt else 'DIFF':>7} {len(oa):>4}/{len(ob):<4} "
+              f"{'-' if first is None else first:>10} {worst:>11.3g} {set_diffs:>9}"
+              f"{'' if good else '  <-'}")
+    print(f"prompts={len(a)} identical_tokens={n_same}/{n_tok} max|dlogp|={worst_all:.3g} "
+          f"tolerance={args.tolerance} result={'PASS' if ok else 'FAIL'}")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
