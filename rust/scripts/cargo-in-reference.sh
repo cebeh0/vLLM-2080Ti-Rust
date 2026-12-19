@@ -14,7 +14,7 @@
 #   RUSTPORT_IMAGE      reference image (default vllm-2080ti:0.3.5-post8-vllm0.34.0)
 #   RUSTPORT_TOOLCHAIN  directory with rustup/, cargo/ and py/cmake (default ~/rustport/toolchain)
 #   RUSTPORT_GPUS       value for docker --gpus (default all)
-#   RUSTPORT_JOBS       parallel compile jobs (default 2, host has 16 GB RAM)
+#   RUSTPORT_JOBS       parallel compile jobs (default 8; ki-rig has 12 cores, 64 GB RAM)
 #   RUSTPORT_REFERENCE_CACHE
 #                       cache directory of the reference run (Triton cache,
 #                       FlashInfer JIT modules), mounted read-only at
@@ -26,7 +26,7 @@ set -euo pipefail
 image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
 toolchain=${RUSTPORT_TOOLCHAIN:-$HOME/rustport/toolchain}
 gpus=${RUSTPORT_GPUS:-all}
-jobs=${RUSTPORT_JOBS:-2}
+jobs=${RUSTPORT_JOBS:-8}
 workspace=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # The repository root is mounted as well: vllm-sys builds the fork's
 # docker/sm75/qwen4 sources.
