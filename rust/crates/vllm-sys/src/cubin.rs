@@ -89,6 +89,121 @@ impl CubinModule {
     }
 }
 
+/// The kernel entry points of an ELF cubin, in symbol-table order.
+///
+/// Reads the symbols that are functions (`STT_FUNC`) and carry the kernel
+/// flag in `st_other` (0x10 for CUDA, 0x20 for machine 0x10E): the entries
+/// Humming's `get_cubin_kernel_names` (humming/utils/cubin.py) lists, from
+/// which it picks a kernel by the name its runtime object carries.
+pub fn kernel_names(cubin: &[u8]) -> Result<Vec<String>> {
+    let elf = Elf::new(cubin)?;
+    let kernel_flag = if elf.u16(18)? == 0x10E { 0x20 } else { 0x10 };
+    let section_table = elf.offset(40)?;
+    let section_size = usize::from(elf.u16(58)?);
+    let num_sections = usize::from(elf.u16(60)?);
+    let section = |index: usize| -> Result<usize> {
+        index
+            .checked_mul(section_size)
+            .and_then(|o| o.checked_add(section_table))
+            .ok_or_else(|| Error::new("cubin section table out of range"))
+    };
+    let mut names = Vec::new();
+    for index in 0..num_sections {
+        let header = section(index)?;
+        if elf.u32(header + 4)? != 2 {
+            continue; // not SHT_SYMTAB
+        }
+        let symbols = elf.offset(header + 24)?;
+        let symbols_size = elf.offset(header + 32)?;
+        let strings_header = section(elf.u32(header + 40)? as usize)?;
+        let strings = elf.offset(strings_header + 24)?;
+        let strings_size = elf.offset(strings_header + 32)?;
+        let entry_size = elf.offset(header + 56)?;
+        if entry_size < 24 {
+            return Err(Error::new("cubin symbol table has a bad entry size"));
+        }
+        let end = symbols
+            .checked_add(symbols_size)
+            .ok_or_else(|| Error::new("cubin symbol table out of range"))?;
+        for symbol in (symbols..end).step_by(entry_size) {
+            let name = elf.u32(symbol)? as usize;
+            let info = elf.u8(symbol + 4)?;
+            let other = elf.u8(symbol + 5)?;
+            if info & 0xF != 2 || other & kernel_flag == 0 || name >= strings_size {
+                continue;
+            }
+            let table = elf.slice(strings, strings_size)?;
+            let text = &table[name..];
+            let len = text
+                .iter()
+                .position(|&b| b == 0)
+                .ok_or_else(|| Error::new("cubin symbol name is not terminated"))?;
+            let name = std::str::from_utf8(&text[..len])
+                .map_err(|_| Error::new("cubin symbol name is not UTF-8"))?;
+            names.push(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// Bounds-checked reads from a 64-bit ELF image.
+struct Elf<'a> {
+    data: &'a [u8],
+    little_endian: bool,
+}
+
+impl<'a> Elf<'a> {
+    fn new(data: &'a [u8]) -> Result<Self> {
+        if data.len() < 64 || data[..4] != *b"\x7fELF" || data[4] != 2 {
+            return Err(Error::new("not a 64-bit ELF cubin"));
+        }
+        Ok(Self {
+            data,
+            little_endian: data[5] == 1,
+        })
+    }
+
+    fn slice(&self, offset: usize, len: usize) -> Result<&'a [u8]> {
+        offset
+            .checked_add(len)
+            .and_then(|end| self.data.get(offset..end))
+            .ok_or_else(|| Error::new("cubin read out of range"))
+    }
+
+    fn u8(&self, offset: usize) -> Result<u8> {
+        Ok(self.slice(offset, 1)?[0])
+    }
+
+    fn u16(&self, offset: usize) -> Result<u16> {
+        let b: [u8; 2] = self.slice(offset, 2)?.try_into().expect("two bytes");
+        Ok(if self.little_endian {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    }
+
+    fn u32(&self, offset: usize) -> Result<u32> {
+        let b: [u8; 4] = self.slice(offset, 4)?.try_into().expect("four bytes");
+        Ok(if self.little_endian {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    }
+
+    /// A 64-bit offset or size field, as an index into the image.
+    fn offset(&self, offset: usize) -> Result<usize> {
+        let b: [u8; 8] = self.slice(offset, 8)?.try_into().expect("eight bytes");
+        let value = if self.little_endian {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        };
+        usize::try_from(value).map_err(|_| Error::new("cubin offset out of range"))
+    }
+}
+
 /// Attributes of a kernel as reported by `cuFuncGetAttribute`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FunctionAttributes {

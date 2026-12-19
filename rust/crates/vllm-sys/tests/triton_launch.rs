@@ -6,13 +6,15 @@
 //! reference image, launched once by Triton and once from Rust. Runs inside
 //! `vllm-2080ti:0.3.5-post8-vllm0.34.0` with a GPU.
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use half::f16;
 use serde_json::Value as Json;
-use vllm_sys::cubin::{CubinModule, KernelArg};
+use vllm_sys::cubin::{self, CubinModule, KernelArg};
 use vllm_sys::triton::{TritonKernel, TritonMetadata};
 use vllm_sys::{cuda, Device, Stream, Tensor};
 
@@ -292,4 +294,23 @@ fn loader_refuses_ptx_truncated_cubins_and_foreign_metadata() {
         let err = TritonKernel::load(0, &cubin, meta).unwrap_err();
         assert!(err.to_string().contains(message), "{patch}: {err}");
     }
+}
+
+#[test]
+fn kernel_names_match_humming_and_resolve() {
+    let golden = Golden::generate("names");
+    let cubin = golden.bytes("k.cubin");
+    let names = cubin::kernel_names(&cubin).unwrap();
+    assert_eq!(
+        names,
+        common::humming_kernel_names(&golden.dir.join("k.cubin"))
+    );
+    assert_eq!(names, [golden.metadata().name.as_str()]);
+    let module = CubinModule::load(0, &cubin).unwrap();
+    module.function(&names[0]).unwrap();
+
+    let err = cubin::kernel_names(&golden.bytes("k.ptx")).unwrap_err();
+    assert!(err.to_string().contains("not a 64-bit ELF cubin"), "{err}");
+    let err = cubin::kernel_names(&cubin[..cubin.len() / 2]).unwrap_err();
+    assert!(err.to_string().contains("out of range"), "{err}");
 }

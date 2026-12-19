@@ -13,8 +13,8 @@ use std::fs;
 use std::path::Path;
 
 use common::{
-    assert_finite, assert_tensor_matches, extract_cubins, file_changed, normalize_module_ids,
-    read_manifest, run_golden_script, scratch_dir, tensor_from_file,
+    assert_finite, assert_tensor_matches, extract_cubins, file_changed, humming_kernel_names,
+    normalize_module_ids, read_manifest, run_golden_script, scratch_dir, tensor_from_file,
 };
 use vllm_sys::library::{
     self, DEFAULT_SITE_PACKAGES, FORK_IMAGE_LIBRARIES, FORK_PYBIND_LIBRARIES, SM75_FORK_LIBRARY,
@@ -60,6 +60,18 @@ fn fork_kernels_are_identical_to_the_image() {
         ours.remove(position);
     }
     assert!(ours.is_empty());
+}
+
+#[test]
+fn kernel_names_match_humming_for_fork_cubins() {
+    let dir = scratch_dir("cubins-names");
+    let cubins = extract_cubins(Path::new(SM75_FORK_LIBRARY), &dir);
+    assert!(!cubins.is_empty());
+    for (file, bytes) in &cubins {
+        let names = vllm_sys::cubin::kernel_names(bytes).unwrap();
+        assert!(!names.is_empty(), "{file}: no kernels");
+        assert_eq!(names, humming_kernel_names(&dir.join(file)), "{file}");
+    }
 }
 
 // --- Registration ----------------------------------------------------------

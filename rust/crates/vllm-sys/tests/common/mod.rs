@@ -56,6 +56,27 @@ pub fn extract_cubins(lib: &Path, dir: &Path) -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// The kernel names Humming's own parser (`humming.utils.cubin.
+/// get_cubin_kernel_names`, reference image) reads from the cubin at `path`.
+pub fn humming_kernel_names(path: &Path) -> Vec<String> {
+    let output = Command::new("python3")
+        .arg("-c")
+        .arg(
+            "import json, sys\n\
+             from humming.utils.cubin import get_cubin_kernel_names\n\
+             print(json.dumps(get_cubin_kernel_names(sys.argv[1])))",
+        )
+        .arg(path)
+        .output()
+        .expect("python3 of the reference image");
+    assert!(
+        output.status.success(),
+        "get_cubin_kernel_names failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 /// nvcc names the anonymous namespace and internal-linkage symbols of a
 /// translation unit `_GLOBAL__N__<id>_<len>_<file>_...` and
 /// `_INTERNAL_<id>_<len>_<file>_...`, where the 8-hex-digit `<id>` depends on

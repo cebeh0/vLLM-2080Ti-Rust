@@ -3,9 +3,10 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! Loads every kernel of a Triton cache directory (`<hash>/<name>.json` plus
-//! `<name>.cubin`) with `vllm_sys::triton` on GPU 0 and checks the parameter
-//! count against the `.param` list of `<name>.ptx`. Prints one TSV row per
-//! kernel and exits with status 1 if any kernel fails.
+//! `<name>.cubin`) with `vllm_sys::triton` on GPU 0 and, where the entry still
+//! has `<name>.ptx`, checks the parameter count against its `.param` list
+//! (kernels-aot keeps only cubin and metadata). Prints one TSV row per kernel
+//! and exits with status 1 if any kernel fails.
 //!
 //! Usage: load_triton_cache <triton-cache-dir>
 
@@ -19,19 +20,20 @@ fn check(entry: &Path, json: &Path) -> Result<String, String> {
     let text = fs::read_to_string(json).map_err(|e| e.to_string())?;
     let meta = TritonMetadata::from_json(&text).map_err(|e| e.to_string())?;
     let cubin = fs::read(entry.join(format!("{}.cubin", meta.name))).map_err(|e| e.to_string())?;
-    let ptx =
-        fs::read_to_string(entry.join(format!("{}.ptx", meta.name))).map_err(|e| e.to_string())?;
+    let ptx = fs::read_to_string(entry.join(format!("{}.ptx", meta.name))).ok();
     let name = meta.name.clone();
     let (warps, shared) = (meta.num_warps, meta.shared);
     let kernel = TritonKernel::load(0, &cubin, meta).map_err(|e| e.to_string())?;
     let sizes = kernel.function().param_sizes().map_err(|e| e.to_string())?;
     let attrs = kernel.function().attributes().map_err(|e| e.to_string())?;
-    let ptx_params = ptx.matches(".param ").count();
-    if ptx_params != sizes.len() {
-        return Err(format!(
-            "{name}: {} parameters in the cubin, {ptx_params} in the PTX",
-            sizes.len()
-        ));
+    if let Some(ptx) = ptx {
+        let ptx_params = ptx.matches(".param ").count();
+        if ptx_params != sizes.len() {
+            return Err(format!(
+                "{name}: {} parameters in the cubin, {ptx_params} in the PTX",
+                sizes.len()
+            ));
+        }
     }
     if attrs.max_threads_per_block < 32 * warps as i32 {
         return Err(format!(
