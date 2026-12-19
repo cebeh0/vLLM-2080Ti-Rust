@@ -183,6 +183,15 @@ def _module_hooks():
     torch.nn.modules.module.register_module_forward_hook(post)
 
 
+# Packages whose extension modules (.so) are wrapped: their functions bypass
+# the dispatcher (pybind11), so TorchDispatchMode does not see them.
+_EXT_PACKAGES = ("vllm", "flashinfer", "humming", "vllm_sm75_flashqla",
+                 "flash_qla_legacy_gdn", "qwen4_sm75_gdn")
+# Packages whose plain Python functions are wrapped as well (launch wrappers
+# around kernels that are not torch ops).
+_PY_PACKAGES = ("flashinfer", "humming", "vllm_sm75_flashqla")
+
+
 def _wrap_extension_modules():
     """Wraps the functions of loaded extension modules that bypass the dispatcher."""
     import types
@@ -192,17 +201,17 @@ def _wrap_extension_modules():
             continue
         origin = getattr(mod, "__file__", None) or ""
         top = mod_name.split(".")[0]
-        if top not in ("vllm", "flashinfer"):
+        if top not in _EXT_PACKAGES:
             continue
         is_ext = origin.endswith(".so")
-        is_fi_py = top == "flashinfer" and origin.endswith(".py")
-        if not (is_ext or is_fi_py):
+        is_py = top in _PY_PACKAGES and origin.endswith(".py")
+        if not (is_ext or is_py):
             continue
         for attr in dir(mod):
             fn = getattr(mod, attr, None)
             if attr.startswith("_") or not callable(fn) or isinstance(fn, type):
                 continue
-            if is_fi_py and (not isinstance(fn, types.FunctionType) or fn.__module__ != mod_name):
+            if is_py and (not isinstance(fn, types.FunctionType) or fn.__module__ != mod_name):
                 continue
             setattr(mod, attr, _wrap_call(f"{mod_name}.{attr}", fn))
         mod._rustport_wrapped = True
