@@ -255,6 +255,13 @@ int32_t vs_stack_push_bool(vs_stack* s, int32_t v);
 int32_t vs_stack_push_int_list(vs_stack* s, const int64_t* v, size_t len);
 int32_t vs_stack_push_string(vs_stack* s, const char* v, size_t len);
 int32_t vs_stack_push_stream(vs_stack* s, vs_stream v);
+// Tensor[]: len live handles.
+int32_t vs_stack_push_tensor_list(vs_stack* s, const vs_tensor* const* v, size_t len);
+// Tensor?[]: len entries, null for None.
+int32_t vs_stack_push_optional_tensor_list(vs_stack* s, const vs_tensor* const* v, size_t len);
+int32_t vs_stack_push_device(vs_stack* s, int32_t device_type, int32_t device_index);
+int32_t vs_stack_push_double_list(vs_stack* s, const double* v, size_t len);
+int32_t vs_stack_push_bool_list(vs_stack* s, const int32_t* v, size_t len);
 int32_t vs_stack_len(const vs_stack* s, size_t* out);
 int32_t vs_stack_kind(const vs_stack* s, size_t index, int32_t* out);
 int32_t vs_stack_get_tensor(const vs_stack* s, size_t index, vs_tensor** out);

@@ -239,6 +239,20 @@ extern "C" {
     pub(crate) fn vs_stack_push_int_list(s: *mut VsStack, v: *const i64, len: usize) -> i32;
     pub(crate) fn vs_stack_push_string(s: *mut VsStack, v: *const c_char, len: usize) -> i32;
     pub(crate) fn vs_stack_push_stream(s: *mut VsStack, v: VsStream) -> i32;
+    pub(crate) fn vs_stack_push_tensor_list(
+        s: *mut VsStack,
+        v: *const *const VsTensor,
+        len: usize,
+    ) -> i32;
+    pub(crate) fn vs_stack_push_optional_tensor_list(
+        s: *mut VsStack,
+        v: *const *const VsTensor,
+        len: usize,
+    ) -> i32;
+    pub(crate) fn vs_stack_push_device(s: *mut VsStack, device_type: i32, device_index: i32)
+        -> i32;
+    pub(crate) fn vs_stack_push_double_list(s: *mut VsStack, v: *const f64, len: usize) -> i32;
+    pub(crate) fn vs_stack_push_bool_list(s: *mut VsStack, v: *const i32, len: usize) -> i32;
 
     pub(crate) fn vs_module_load(
         device: i32,

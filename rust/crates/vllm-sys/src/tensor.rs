@@ -89,7 +89,7 @@ pub enum Device {
 }
 
 impl Device {
-    fn to_raw(self) -> (i32, i32) {
+    pub(crate) fn to_raw(self) -> (i32, i32) {
         match self {
             Self::Cpu => (0, -1),
             Self::Cuda(index) => (1, index),

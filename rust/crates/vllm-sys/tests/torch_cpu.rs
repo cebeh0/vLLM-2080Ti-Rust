@@ -173,3 +173,80 @@ fn libtorch_errors_become_rust_errors() {
     assert!(err.message().starts_with("aten::add.Tensor: "), "{err}");
     assert!(err.message().contains("must match"), "{err}");
 }
+
+#[test]
+fn list_device_and_dtype_arguments_reach_the_operator() {
+    let a = Tensor::from_slice(&[1i64, 2, 3, 4], &[2, 2], Device::Cpu).unwrap();
+    let b = Tensor::from_slice(&[5i64, 6], &[1, 2], Device::Cpu).unwrap();
+    // aten::cat(Tensor[] tensors, int dim=0)
+    let cat = Operator::find("aten::cat", "").unwrap();
+    let c = single_tensor(
+        cat.call(&[Arg::TensorList(&[&a, &b]), Arg::Int(0)])
+            .unwrap(),
+    );
+    assert_eq!(c.sizes().unwrap(), [3, 2]);
+    assert_eq!(c.to_vec::<i64>().unwrap(), [1, 2, 3, 4, 5, 6]);
+
+    // aten::index.Tensor(Tensor self, Tensor?[] indices): c[:, [1, 0]]
+    let idx = Tensor::from_slice(&[1i64, 0], &[2], Device::Cpu).unwrap();
+    let index = Operator::find("aten::index", "Tensor").unwrap();
+    let picked = single_tensor(
+        index
+            .call(&[
+                Arg::Tensor(&c),
+                Arg::OptionalTensorList(&[None, Some(&idx)]),
+            ])
+            .unwrap(),
+    );
+    assert_eq!(picked.to_vec::<i64>().unwrap(), [2, 1, 4, 3, 6, 5]);
+
+    // aten::to.device(Tensor self, Device device, ScalarType dtype, bool non_blocking,
+    //                 bool copy, MemoryFormat? memory_format)
+    let to = Operator::find("aten::to", "device").unwrap();
+    let f = single_tensor(
+        to.call(&[
+            Arg::Tensor(&c),
+            Arg::Device(Device::Cpu),
+            Arg::ScalarType(DType::F32),
+            Arg::Bool(false),
+            Arg::Bool(false),
+            Arg::None,
+        ])
+        .unwrap(),
+    );
+    assert_eq!(f.dtype().unwrap(), DType::F32);
+    assert_eq!(f.to_vec::<f32>().unwrap(), [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+    // aten::upsample_nearest1d.vec(Tensor input, SymInt[]? output_size, float[]? scale_factors)
+    let up = Operator::find("aten::upsample_nearest1d", "vec").unwrap();
+    let x = Tensor::from_slice(&[1.0f32, 2.0], &[1, 1, 2], Device::Cpu).unwrap();
+    let y = single_tensor(
+        up.call(&[Arg::Tensor(&x), Arg::None, Arg::DoubleList(&[2.0])])
+            .unwrap(),
+    );
+    assert_eq!(y.to_vec::<f32>().unwrap(), [1.0, 1.0, 2.0, 2.0]);
+
+    // aten::native_layer_norm_backward(..., bool[3] output_mask): only the
+    // first output is requested, the others come back as None.
+    let lnb = Operator::find("aten::native_layer_norm_backward", "").unwrap();
+    let go = Tensor::from_slice(&[1.0f32, 1.0], &[1, 2], Device::Cpu).unwrap();
+    let inp = Tensor::from_slice(&[1.0f32, 3.0], &[1, 2], Device::Cpu).unwrap();
+    let mean = Tensor::from_slice(&[2.0f32], &[1, 1], Device::Cpu).unwrap();
+    let rstd = Tensor::from_slice(&[1.0f32], &[1, 1], Device::Cpu).unwrap();
+    let out = lnb
+        .call(&[
+            Arg::Tensor(&go),
+            Arg::Tensor(&inp),
+            Arg::IntList(&[2]),
+            Arg::Tensor(&mean),
+            Arg::Tensor(&rstd),
+            Arg::None,
+            Arg::None,
+            Arg::BoolList(&[true, false, false]),
+        ])
+        .unwrap();
+    assert_eq!(out.len(), 3);
+    assert!(matches!(out[0], Value::Tensor(_)));
+    assert!(matches!(out[1], Value::None));
+    assert!(matches!(out[2], Value::None));
+}

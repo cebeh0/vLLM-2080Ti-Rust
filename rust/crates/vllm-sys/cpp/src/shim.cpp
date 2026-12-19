@@ -1012,6 +1012,62 @@ int32_t vs_stack_push_int_list(vs_stack* s, const int64_t* v, size_t len) {
   });
 }
 
+int32_t vs_stack_push_tensor_list(vs_stack* s, const vs_tensor* const* v, size_t len) {
+  return guarded([&] {
+    require(s != nullptr && (v != nullptr || len == 0), "null argument");
+    c10::List<at::Tensor> list;
+    list.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+      require(v[i] != nullptr, "null tensor in list");
+      list.push_back(v[i]->t);
+    }
+    s->v.emplace_back(std::move(list));
+  });
+}
+
+int32_t vs_stack_push_optional_tensor_list(vs_stack* s, const vs_tensor* const* v, size_t len) {
+  return guarded([&] {
+    require(s != nullptr && (v != nullptr || len == 0), "null argument");
+    c10::List<std::optional<at::Tensor>> list;
+    list.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+      list.push_back(v[i] == nullptr ? std::optional<at::Tensor>() : std::optional<at::Tensor>(v[i]->t));
+    }
+    s->v.emplace_back(std::move(list));
+  });
+}
+
+int32_t vs_stack_push_device(vs_stack* s, int32_t device_type, int32_t device_index) {
+  return guarded([&] {
+    require(s != nullptr, "stack is null");
+    s->v.emplace_back(make_device(device_type, device_index));
+  });
+}
+
+int32_t vs_stack_push_double_list(vs_stack* s, const double* v, size_t len) {
+  return guarded([&] {
+    require(s != nullptr && (v != nullptr || len == 0), "null argument");
+    c10::List<double> list;
+    list.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+      list.push_back(v[i]);
+    }
+    s->v.emplace_back(std::move(list));
+  });
+}
+
+int32_t vs_stack_push_bool_list(vs_stack* s, const int32_t* v, size_t len) {
+  return guarded([&] {
+    require(s != nullptr && (v != nullptr || len == 0), "null argument");
+    c10::List<bool> list;
+    list.reserve(len);
+    for (size_t i = 0; i < len; ++i) {
+      list.push_back(v[i] != 0);
+    }
+    s->v.emplace_back(std::move(list));
+  });
+}
+
 int32_t vs_stack_push_string(vs_stack* s, const char* v, size_t len) {
   return guarded([&] {
     require(s != nullptr && (v != nullptr || len == 0), "null argument");
@@ -1030,7 +1086,9 @@ int32_t vs_stack_kind(const vs_stack* s, size_t index, int32_t* out) {
   return guarded([&] {
     require(out != nullptr, "out is null");
     const auto& v = stack_at(s, index);
-    if (v.isNone()) {
+    // An undefined tensor (an output an op did not compute, e.g. a masked
+    // gradient) is None, as torch's Python bindings return it.
+    if (v.isNone() || (v.isTensor() && !v.toTensor().defined())) {
       *out = VS_VALUE_NONE;
     } else if (v.isTensor()) {
       *out = VS_VALUE_TENSOR;
@@ -1056,7 +1114,7 @@ int32_t vs_stack_get_tensor(const vs_stack* s, size_t index, vs_tensor** out) {
   return guarded([&] {
     require(out != nullptr, "out is null");
     const auto& v = stack_at(s, index);
-    require(v.isTensor(), "stack value is not a tensor");
+    require(v.isTensor() && v.toTensor().defined(), "stack value is not a defined tensor");
     *out = new vs_tensor{v.toTensor()};
   });
 }
@@ -1114,7 +1172,9 @@ int32_t vs_stack_get_tensor_list_item(const vs_stack* s, size_t index, size_t it
     require(v.isTensorList(), "stack value is not a tensor list");
     const auto list = v.toTensorList();
     require(item < list.size(), "tensor list index out of range");
-    *out = new vs_tensor{list.get(item)};
+    auto t = list.get(item);
+    require(t.defined(), "tensor list item is undefined");
+    *out = new vs_tensor{std::move(t)};
   });
 }
 

@@ -9,7 +9,7 @@ use std::ptr::{self, NonNull};
 
 use crate::error::{check, Error, Result};
 use crate::stream::Stream;
-use crate::tensor::Tensor;
+use crate::tensor::{DType, Device, Tensor};
 use crate::{ffi, read_string};
 
 /// Argument of a boxed operator call.
@@ -24,6 +24,16 @@ pub enum Arg<'a> {
     Str(&'a str),
     /// A `Stream` argument, e.g. of `aten::record_stream`.
     Stream(Stream),
+    /// `Tensor[]`, e.g. of `aten::cat`.
+    TensorList(&'a [&'a Tensor]),
+    /// `Tensor?[]`, e.g. of `aten::index.Tensor`.
+    OptionalTensorList(&'a [Option<&'a Tensor>]),
+    /// `Device`, e.g. of `aten::to.device`.
+    Device(Device),
+    DoubleList(&'a [f64]),
+    BoolList(&'a [bool]),
+    /// `ScalarType`, passed as its `c10::ScalarType` value.
+    ScalarType(DType),
 }
 
 /// Return value of a boxed operator call.
@@ -97,6 +107,16 @@ impl Operator {
     }
 }
 
+// SAFETY: an Operator owns a heap copy of a c10::OperatorHandle (shim.cpp,
+// struct vs_op), which points into the dispatcher's operator table; entries
+// of registered operators stay valid for the life of the process. The handle
+// is never mutated after vs_op_find, and Dispatcher::callBoxed may be called
+// from any thread at the same time, so moving the handle to another thread
+// or sharing it between threads is sound.
+unsafe impl Send for Operator {}
+// SAFETY: see the Send impl above; &Operator only allows calls and reads.
+unsafe impl Sync for Operator {}
+
 impl Drop for Operator {
     fn drop(&mut self) {
         // SAFETY: ptr was returned by vs_op_find, is owned by this value and is
@@ -166,6 +186,41 @@ impl Stack {
             Arg::Stream(v) => {
                 // SAFETY: see above; v is a stream value produced by the shim.
                 unsafe { ffi::vs_stack_push_stream(s, v.to_raw()) }
+            }
+            Arg::TensorList(v) => {
+                let handles: Vec<*const ffi::VsTensor> = v.iter().map(|t| t.as_ptr()).collect();
+                // SAFETY: see above; handles holds v.len() live tensor handles
+                // borrowed from v for the duration of the call.
+                unsafe { ffi::vs_stack_push_tensor_list(s, handles.as_ptr(), handles.len()) }
+            }
+            Arg::OptionalTensorList(v) => {
+                let handles: Vec<*const ffi::VsTensor> = v
+                    .iter()
+                    .map(|t| t.map_or(ptr::null(), |t| t.as_ptr()))
+                    .collect();
+                // SAFETY: see above; handles holds v.len() entries, each null or
+                // a live tensor handle borrowed from v for the call.
+                unsafe {
+                    ffi::vs_stack_push_optional_tensor_list(s, handles.as_ptr(), handles.len())
+                }
+            }
+            Arg::Device(d) => {
+                let (device_type, device_index) = d.to_raw();
+                // SAFETY: see above.
+                unsafe { ffi::vs_stack_push_device(s, device_type, device_index) }
+            }
+            Arg::DoubleList(v) => {
+                // SAFETY: see above; v points to v.len() readable f64 values.
+                unsafe { ffi::vs_stack_push_double_list(s, v.as_ptr(), v.len()) }
+            }
+            Arg::BoolList(v) => {
+                let raw: Vec<i32> = v.iter().map(|&b| i32::from(b)).collect();
+                // SAFETY: see above; raw holds v.len() readable i32 values.
+                unsafe { ffi::vs_stack_push_bool_list(s, raw.as_ptr(), raw.len()) }
+            }
+            Arg::ScalarType(dtype) => {
+                // SAFETY: see above.
+                unsafe { ffi::vs_stack_push_int(s, i64::from(dtype.to_raw())) }
             }
         };
         check(status)
