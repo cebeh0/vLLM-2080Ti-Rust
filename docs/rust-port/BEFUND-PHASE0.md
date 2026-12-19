@@ -9,7 +9,8 @@ Urheberhinweise beider bleiben in allen abgeleiteten Dateien erhalten.
 
 ## Status
 
-Phase 0 ist **angehalten**, gemäß der Arbeitsregel „wenn ein Abnahmekriterium
+Die Freigabefragen sind beantwortet (Abschnitt 7); offen ist nur noch der
+Zielrechner. Ursprünglich war Phase 0 **angehalten**, gemäß der Arbeitsregel „wenn ein Abnahmekriterium
 nicht erreichbar ist: anhalten, Befund mit Messwerten dokumentieren,
 nachfragen“.
 
@@ -212,7 +213,36 @@ Ausgezählt aus `profiles/**/*.env`:
    NemoChonk und Flash Next) sowie DSpark draußen? Soll der vorhandene
    Upstream-`vllm-frontend-rs` übernommen statt neu geschrieben werden?
 
-## 7. Was ohne Zielhardware möglich ist
+## 7. Entscheidungen (2026-12-19)
+
+| Frage | Entscheidung |
+| --- | --- |
+| Referenzlinie | `0.3.x` / v0.3.6: Upstream-Commit `124544149d` plus Overlays aus `docker/sm75/` und `tools/flashqla_sm75_patches/`, Basis-Image per Digest aus `PROJECT_RELEASE.env` |
+| Zielhardware | SSH-Zugang zum Zielrechner; welcher Host, ist noch offen |
+| Durchsatzziel | Ersetzt „≥ 300 %“: Durchsatz je Route mindestens gleich der Referenz (Parität). Dazu Ziele für Host-CPU-Zeit je Token, Startzeit, TTFT und Speicher-Overhead; deren Werte werden nach der `nsys`-Messung festgelegt |
+| Erster Umfang | Qwen4-35B-A3B |
+
+**Qwen4-35B-A3B-Routen** (12 Profile, alle DFlash2 mit `n=7`):
+
+| Hardware | Gewichte | KV | Parallelität | Profile |
+| --- | --- | --- | --- | ---: |
+| 2 × 2080 Ti | NVFP4 (`modelopt_mixed`) | FP8 | TP2 | 4 (1 × 1M … 4 × 262K) |
+| 2 × T10 | INT4 W4A16 (`compressed-tensors`) | FP8 | TP2 | 1 (1 × 420K) |
+| 2 × T10 | NVFP4 (`modelopt_mixed`) | NVFP4 | TP2 | 1 (1 × 208K) |
+| 4 × T10 | FP8 | FP8 | TP4, DCP2 | 3 (1 × 850K … 3 × 200K) |
+| 4 × T10 | NVFP4 (`modelopt_mixed`) | FP8 | TP4, DCP2 | 3 (1 × 1M … 4 × 262K) |
+
+Welche TP2-Route zuerst kommt, hängt von der GPU-Ausstattung des
+Zielrechners ab. Die 4 × T10-Routen brauchen zusätzlich Decode Context
+Parallelism (DCP2). Laut Overlay-Dateien in `docker/sm75/qwen4/` hängen an
+Qwen4 außerdem QSA-Attention, die Engram-Tabelle (Platzierung im RAM oder auf
+SSD), GDN/FlashQLA, Humming-NVFP4-MoE und ein Vision-Encoder. Das bestätigt
+oder widerlegt erst der Trace.
+
+Ob der Upstream-`vllm-frontend-rs` übernommen wird, ist nicht entschieden.
+Mein Vorschlag dazu kommt in `ARCHITECTURE.md`.
+
+## 8. Was ohne Zielhardware möglich ist
 
 - `ARCHITECTURE.md`: Vergleich von tch-rs, cudarc mit eigener Tensor-Schicht
   und candle nach den Kriterien des Auftrags. Wichtiger Punkt dabei: Die
