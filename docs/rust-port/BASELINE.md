@@ -137,9 +137,12 @@ VRAM-Spitze in den Trace-Läufen (mit Profiler): 21 396–21 470 MiB, also bis 9
 
 ## 6. Offene Messungen
 
-Die folgenden Messungen folgen nach dem RAM-Ausbau von `ki-rig` auf 64 GiB, bei 260 W und gestopptem
-`llama-swap`:
-- **RSS je Serverprozess** (`VmRSS`/`VmHWM`): Seit diesem Stand erfasst `bench_client.py` die Werte je Anfrage. Sie sind Grundlage für das Host-Ziel „RSS ≤ Referenz“.
+`ki-rig` bleibt bei 16 GB RAM (Entscheidung vom 2026-12-19). Die Werte oben bleiben damit die Referenz.
+
+Noch zu messen, sobald GPU-Zeit frei ist (bei 260 W und gestopptem `llama-swap`):
+- **RSS je Serverprozess** (`VmRSS`/`VmHWM`). Seit diesem Stand erfasst `bench_client.py` die Werte je Anfrage; sie sind die Grundlage für das Host-Ziel „RSS ≤ Referenz“. Dafür wird `r1` ohne Trace wiederholt.
 - **Kalter Start ohne Python-Trace** (leerer Triton- und FlashInfer-Cache).
-- **Wiederholung von `r1` auf der ausgebauten Maschine.** Alle Zielwerte müssen auf derselben Hardware entstehen. Mit 64 GiB passt der Checkpoint in den Seitencache, deshalb wird die Startzeit getrennt für kalten und warmen Seitencache gemessen.
-- **Profilfenster p3 für `safe` und `normal` mit 1 024 statt 256 Decode-Token.** Mit 15 GiB RAM beendete der Kernel beim Export dieser Fenster einen Worker per OOM.
+
+Dauerhaft nicht messbar auf dieser Hardware:
+- Das Profilfenster p3 für `safe` und `normal` bleibt bei 256 statt 1 024 Decode-Token. Mit 15 GiB RAM beendet der Kernel beim Export längerer Fenster einen Worker per OOM.
+- Der Checkpoint passt nicht in den Seitencache. Das Laden der Gewichte ist deshalb immer plattengebunden, bei Referenz und Port gleichermaßen.

@@ -19,9 +19,9 @@ Nach den Entscheidungen lief die Messung auf `ki-rig` (Abschnitt 9).
 | --- | --- | --- |
 | 1. Doku, Profile, Skripte lesen | erledigt | – |
 | 2. `INVENTORY.md` per Trace | erledigt | [INVENTORY.md](INVENTORY.md) |
-| 3. `ARCHITECTURE.md` | erledigt, zur Freigabe | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| 3. `ARCHITECTURE.md` | erledigt, freigegeben | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | 4. Baseline messen | erledigt (Route 2 × 2080 Ti) | [BASELINE.md](BASELINE.md) |
-| 5. Vorlage zur Freigabe | erledigt | [PHASENPLAN.md](PHASENPLAN.md) |
+| 5. Vorlage zur Freigabe | freigegeben am 2026-12-19 | [PHASENPLAN.md](PHASENPLAN.md) |
 
 ## 1. Ausgangslage im Arbeitsordner
 
@@ -224,6 +224,9 @@ Ausgezählt aus `profiles/**/*.env`:
 | Leistungsgrenze | 260 W je Karte während der Messung (Standard; im Betrieb setzt der Host 170 W) |
 | Durchsatzziel | Ersetzt „≥ 300 %“: Durchsatz je Route mindestens gleich der Referenz (Parität). Dazu Ziele für Host-CPU-Zeit je Token, Startzeit, TTFT und Speicher-Overhead; deren Werte werden nach der `nsys`-Messung festgelegt |
 | Erster Umfang | Qwen4-35B-A3B |
+| Phasenplan | am 2026-12-19 freigegeben, alle fünf Freigabefragen wie vorgeschlagen |
+| Host-RAM | `ki-rig` bleibt bei 16 GB (15 GiB nutzbar), kein Ausbau. Alle Messungen und Builds laufen mit dieser Grenze |
+| GPU-Nutzung | `llama-swap` läuft im Betrieb und belegt beide GPUs. Messungen und GPU-Tests nur in freigegebenen Zeitfenstern, bei 260 W und gestopptem `llama-swap` |
 
 **Qwen4-35B-A3B-Routen** (12 Profile, alle DFlash2 mit `n=7`):
 

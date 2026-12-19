@@ -4,7 +4,7 @@ Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Defi
 basierend auf Upstream-vLLM (github.com/vllm-project/vllm, Apache-2.0).
 -->
 
-# Phasenplan (Vorlage zur Freigabe)
+# Phasenplan (freigegeben am 2026-12-19)
 
 Stand: 2026-12-19. Grundlage: [INVENTORY.md](INVENTORY.md), [ARCHITECTURE.md](ARCHITECTURE.md),
 [BASELINE.md](BASELINE.md). Der Plan folgt den Phasen des Auftrags. Wo die Messung eine Phase so
@@ -24,7 +24,7 @@ nicht zulässt, ist die Abweichung begründet und als Freigabefrage markiert.
 
 Grundlage ist die Referenz `fast` auf `ki-rig` bei 260 W (Lauf `r1-baseline-fast`). Die Ziele gelten je Route und Modus.
 
-Nach dem RAM-Ausbau von `ki-rig` auf 64 GiB werden die Referenzwerte neu gemessen. Ab dann gelten die Ziele gegen diese neuen Werte. Die Zahlen unten stammen von der Messung mit 15 GiB RAM.
+`ki-rig` bleibt bei 16 GB RAM (15 GiB nutzbar, Entscheidung vom 2026-12-19). Die Zahlen unten gelten deshalb für diese Hardware. Offen sind noch RSS und der kalte Start ohne Trace. Beide werden nachgemessen, sobald GPU-Zeit frei ist.
 
 | Größe | Referenz | Ziel |
 |---|---|---|
