@@ -1,0 +1,123 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+basierend auf Upstream-vLLM (github.com/vllm-project/vllm, Apache-2.0).
+-->
+
+# Phasenplan (Vorlage zur Freigabe)
+
+Stand: 2026-12-19. Grundlage: [INVENTORY.md](INVENTORY.md), [ARCHITECTURE.md](ARCHITECTURE.md),
+[BASELINE.md](BASELINE.md). Der Plan folgt den Phasen des Auftrags. Wo die Messung eine Phase so
+nicht zulässt, ist die Abweichung begründet und als Freigabefrage markiert.
+
+## Abweichungen vom Auftrag, die der Befund erzwingt
+
+| # | Auftrag | Befund | Vorschlag |
+|---|---|---|---|
+| A1 | Phase 2: Single-GPU, Greedy | Qwen4-35B-A3B NVFP4 belegt bei TP2 12,85 GiB je GPU (Ziel plus Draft), zusammen rund 25,7 GiB. Das passt nicht auf eine 22-GB-Karte. Eine kleinere Qwen4-Variante gibt es in den Profilen nicht; andere Modellfamilien sind außerhalb des Umfangs | **Phase 2 läuft direkt mit TP2 auf beiden Karten.** TP4/DCP2 bleibt Phase 4 |
+| A2 | Parität zur Referenz in Phase 2, Spec-Decode erst in Phase 6 | Die validierte Route nutzt DFlash2 (n=7). Mit Spec-Decode prüft das Zielmodell 8 Token pro Forward. Andere GEMM-Formen bedeuten andere cuBLAS-Algorithmen, also können sich Logits und damit Token unterscheiden | **Paritätsreferenz für Phase 2–5:** dieselbe Route im selben Image, ohne Spec-Decode, im Modus `safe` (eager). Ab Phase 6 ist die Referenz die validierte Route mit DFlash2 im jeweiligen Modus. Die abgeleitete Referenz ist keine validierte Route und wird nicht als solche geführt |
+| A3 | Host-Zielwerte nach `nsys` | `nsys`/`ncu` fehlen im Image und auf dem Host. Gemessen wurde mit dem Torch-Profiler (CUPTI) und `/proc` | Zielwerte unten aus dieser Messung. Eine `nsys`-Nachmessung ist optional und braucht eine Installation auf `ki-rig` |
+| A4 | Triton-Kernel je Kernel vorkompilieren oder nachbauen | Zwei Fork-Kernel haben Kontextlänge als `constexpr` (bis 4096 Varianten) | Vorkompilieren mit Aufzählung; Nachbau nur nach eigener Freigabe je Kernel |
+| A5 | Keine Python-Laufzeitabhängigkeit | Der Vorab-Build der Triton- und Humming-Kernel braucht Python, Triton 3.8.0 und NVRTC 13.0 | Python nur als **Build**-Abhängigkeit (Container-Build), nicht zur Laufzeit |
+
+## Host-Zielwerte (Vorschlag)
+
+Grundlage ist die Referenz `fast` auf `ki-rig` bei 260 W (Lauf `r1-baseline-fast`). Die Ziele gelten je Route und Modus.
+
+Nach dem RAM-Ausbau von `ki-rig` auf 64 GiB werden die Referenzwerte neu gemessen. Ab dann gelten die Ziele gegen diese neuen Werte. Die Zahlen unten stammen von der Messung mit 15 GiB RAM.
+
+| Größe | Referenz | Ziel |
+|---|---|---|
+| Decode tok/s (4K/128, 32K/512) | 416,5 / 408,8 | ≥ Referenz |
+| Prefill tok/s (4K/128, 32K/512) | 6 545 / 5 769 | ≥ Referenz |
+| TTFT Text (4K) | 0,626 s | ≤ Referenz |
+| TTFT Bild (448 × 224) | 0,406 s | ≤ 0,8 × Referenz |
+| Server-CPU je erzeugtem Token (128/2048) | 7,04 ms (≈ 3 Kerne dauerhaft belegt) | ≤ 0,5 × Referenz |
+| Startzeit bis `/health`, warmer Cache | 167 s | ≤ 0,8 × Referenz |
+| Startzeit bis `/health`, kalter Cache | 387 s (nur mit Python-Trace gemessen, Lauf `r2`; ohne Trace neu messen) | gleich dem warmen Wert, weil kein JIT |
+| KV-Kapazität bei `gpu_memory_utilization 0.95` | 1 130 528 Token | ≥ Referenz |
+| VRAM-Peak je GPU | 21 380 MiB | ≤ Referenz |
+| Host-RAM (RSS) | siehe [BASELINE.md](BASELINE.md) | ≤ Referenz |
+
+Obergrenze für Durchsatzgewinne bei gleichen Kerneln, gemessen:
+- Decode ≈ 1,09×
+- Prefill ≤ 1,1×
+
+Ziele darüber sind nicht ohne andere Kernel erreichbar und deshalb nicht Teil des Plans.
+
+## Phasen
+
+Jede Phase endet grün:
+- `cargo clippy -- -D warnings`, `cargo fmt --check`, `cargo test`
+- kein `todo!`/`unimplemented!`/Stub
+- Paritäts- bzw. Benchmark-Nachweis mit denselben Skripten wie die Referenz
+
+Es gibt kleine Commits je Arbeitsschritt auf eigenem Branch.
+
+### Phase 1 – Fundament: Workspace, Build, FFI
+
+- Cargo-Workspace unter `rust/`, Crates wie in [ARCHITECTURE.md](ARCHITECTURE.md) Abschnitt 4.
+- `vllm-sys`: `build.rs` ruft CMake. Gelinkt wird gegen libtorch 2.14.0+cu130 aus dem Referenz-Wheel. Gebaut werden aus Quelltext:
+  - vLLM `_C`, `_moe_C`, custom_ar (Upstream-Stand des Images)
+  - Fork-Erweiterungen GDN, QSA paged/WMMA, DCP direct, Marlin, ohne pybind-Block
+  - FlashInfer-0.7.3-Module `norm`, `sampling`, `topk`, `pcie_ipc_comm` als AOT
+  - Humming-Launcher
+  - Cubin-Lader über die Treiber-API
+  - NCCL
+- `kernels-aot`: Build-Rezept für alle Triton-Varianten der Route (Variantenraum je Kernel aufgezählt) und die Humming-Cubins, mit Manifest.
+- Nachweise:
+  - SASS-Vergleich (`cuobjdump`) der selbst gebauten Bibliotheken gegen die des Images
+  - Cubin-Hashes gegen die Triton- und Humming-Caches der Referenz
+  - Ladetest aller Kernel aus einem Rust-Testbinary
+- Ausgabe: Liste der Triton-Kernel, die nicht vollständig vorkompilierbar sind, mit Größen- und Zeitmessung → **Freigabe** je Kernel.
+
+### Phase 2 – Greedy mit TP2, eager (Abweichung A1, A2)
+
+- Lader (safetensors NVFP4/FP8 mit derselben Umformung wie die Referenz), Qwen4-Forward in Rust: GDN, QSA, HC, MoE/Humming, PLE/Engram mit `disk_offload`, Draft vorerst ohne.
+- TP2 über Custom-All-Reduce, FlashInfer-PCIe-IPC und NCCL wie in der Referenz.
+- Parität über 50 Prompts:
+  - Token-IDs exakt unter Greedy
+  - Logits innerhalb der FP16-Toleranz gegen die abgeleitete Referenz (`safe`, ohne Spec-Decode)
+- Vorher: Referenz gegen Referenz prüfen (Determinismus). Weicht die Referenz von sich selbst ab, halte ich an und dokumentiere das.
+
+### Phase 3 – Sampling, KV-Varianten, Quant-Routen
+
+- Sampling-Parameter und Stoppkriterien wie in der Referenz, inklusive Gumbel-/Top-k/Top-p-Kernelpfad.
+- FP8-KV (diese Route). Gebaut, aber nur bei vorhandener Hardware validiert:
+  - NVFP4-KV (2 × T10)
+  - INT4 W4A16 (2 × T10)
+  - FP8-Gewichte (4 × T10)
+- Routen ohne Zielhardware behalten den Status „nicht validiert“.
+
+### Phase 4 – TP4 / DCP2
+
+- Nur mit Zugang zu 4 × T10. Ohne diese Hardware wird die Phase gebaut und als „nicht validiert“ geführt.
+
+### Phase 5 – Scheduler und HTTP-Server
+
+- Continuous Batching, KV-Block-Manager mit Prefix-Caching und GDN-Zustandscache (`align`), `max_num_seqs`/`max_num_batched_tokens` aus den Profilen.
+- OpenAI-Server (tokio/axum) auf Basis `vllm-frontend-rs`, Qwen4-Parser, Bildvorverarbeitung pixelgleich zu PIL.
+- Benchmarks mit `tools/profile_request.py` (Methode des Launchers).
+
+### Phase 6 – Spec-Decode, CUDA-Graphen, Startmodi
+
+- DFlash2 (n=7), Graphen über `at::cuda::CUDAGraph`:
+  - `fast`: FULL_DECODE_ONLY
+  - `normal`: PIECEWISE
+  - `aggressive`: FULL_AND_PIECEWISE (Upstream-Default)
+  - `safe`: eager
+- Parität und Durchsatz gegen die validierte Route je Modus.
+- Host-Zielwerte nachweisen.
+
+### Phase 7 – Launcher, Profile, Doku
+
+- Launcher mit `MODEL_DIR`, `PROFILE`, `MODE`, `GPU_DEVICES`, `TP_SIZE`, `NON_INTERACTIVE`. Liest `profiles/` unverändert.
+- Doku Englisch und vereinfachtes Chinesisch, wie im Repo üblich. Benchmark-Zahlen mit Modell, KV, MTP, Kontext und Methode.
+
+## Freigabefragen
+
+1. Tensor-Schicht (a): libtorch 2.14.0+cu130 über eine eigene C-ABI-Schicht, kein tch-rs, kein cudarc.
+2. Abweichungen A1–A5, insbesondere die abgeleitete Paritätsreferenz ohne Spec-Decode für Phase 2–5.
+3. Host-Zielwerte wie vorgeschlagen.
+4. Vorgehen für Laufzeit-Kernel: Vorab-Build mit dem Referenz-Compiler; Nachbau nur nach Einzelfreigabe.
+5. Frontend: `vllm-frontend-rs` aus Upstream wiederverwenden, Qwen4-Parser portieren.

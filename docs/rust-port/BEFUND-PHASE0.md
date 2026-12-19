@@ -1,7 +1,8 @@
 # Rust-Port – Phase 0: Befund und Freigabefragen
 
-Stand: 2026-12-19 · Branch `rust-port/phase0-inventory` · Basis: Tag `v0.3.6`
-(`9417cabcc7`, Default-Branch `0.3.x`)
+Stand: 2026-12-19 · Branch `rust-port/phase0-inventory` · Checkout: Tag `v0.3.6`
+(`9417cabcc7`, Default-Branch `0.3.x`) · Referenz für Messung und Trace:
+`v0.3.5-post8` (Abschnitt 7)
 
 Grundlage dieses Vorhabens sind vLLM (Apache-2.0) und
 `vLLM 2080 Ti Definitive Edition` von `github.com/weicj`. Lizenz- und
@@ -9,18 +10,18 @@ Urheberhinweise beider bleiben in allen abgeleiteten Dateien erhalten.
 
 ## Status
 
-Die Freigabefragen sind beantwortet (Abschnitt 7); offen ist nur noch der
-Zielrechner. Ursprünglich war Phase 0 **angehalten**, gemäß der Arbeitsregel „wenn ein Abnahmekriterium
-nicht erreichbar ist: anhalten, Befund mit Messwerten dokumentieren,
-nachfragen“.
+Die Freigabefragen sind beantwortet (Abschnitt 7). Phase 0 war zunächst
+**angehalten**, gemäß der Arbeitsregel „wenn ein Abnahmekriterium nicht
+erreichbar ist: anhalten, Befund mit Messwerten dokumentieren, nachfragen“.
+Nach den Entscheidungen lief die Messung auf `ki-rig` (Abschnitt 9).
 
-| Phase-0-Schritt | Status | Grund |
+| Phase-0-Schritt | Status | Ergebnis |
 | --- | --- | --- |
 | 1. Doku, Profile, Skripte lesen | erledigt | – |
-| 2. `INVENTORY.md` per Trace | blockiert | keine Zielhardware (Abschnitt 3) |
-| 3. `ARCHITECTURE.md` | zurückgestellt | hängt an Referenzlinie und Ziel (Abschnitte 2, 4) |
-| 4. Baseline messen | blockiert | keine Zielhardware (Abschnitt 3) |
-| 5. Vorlage zur Freigabe | dieses Dokument | – |
+| 2. `INVENTORY.md` per Trace | erledigt | [INVENTORY.md](INVENTORY.md) |
+| 3. `ARCHITECTURE.md` | erledigt, zur Freigabe | [ARCHITECTURE.md](ARCHITECTURE.md) |
+| 4. Baseline messen | erledigt (Route 2 × 2080 Ti) | [BASELINE.md](BASELINE.md) |
+| 5. Vorlage zur Freigabe | erledigt | [PHASENPLAN.md](PHASENPLAN.md) |
 
 ## 1. Ausgangslage im Arbeitsordner
 
@@ -217,8 +218,10 @@ Ausgezählt aus `profiles/**/*.env`:
 
 | Frage | Entscheidung |
 | --- | --- |
-| Referenzlinie | `0.3.x` / v0.3.6: Upstream-Commit `124544149d` plus Overlays aus `docker/sm75/` und `tools/flashqla_sm75_patches/`, Basis-Image per Digest aus `PROJECT_RELEASE.env` |
-| Zielhardware | SSH-Zugang zum Zielrechner; welcher Host, ist noch offen |
+| Referenzlinie | zuerst `0.3.x` / v0.3.6 gewählt. Das v0.3.6-Image gibt es in der Registry nicht („manifest unknown“). Daher geändert auf `v0.3.5-post8`, das als Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` auf dem Zielrechner liegt (vLLM 0.34.0, torch 2.14.0+cu130, Triton 3.8.0, CUDA 13.0) |
+| Zielhardware | `ki-rig`: 2 × RTX 2080 Ti 22 GB (CC 7.5, NVLink), Treiber 580.196.07, 12 CPU-Kerne, 15 GiB RAM |
+| Checkpoint | vorhandenes `Qwen4-35B-A3B-UNCENSORED-NVFP4` mit Draft `Qwen4-35B-A3B-Dflash2`, kein Download |
+| Leistungsgrenze | 260 W je Karte während der Messung (Standard; im Betrieb setzt der Host 170 W) |
 | Durchsatzziel | Ersetzt „≥ 300 %“: Durchsatz je Route mindestens gleich der Referenz (Parität). Dazu Ziele für Host-CPU-Zeit je Token, Startzeit, TTFT und Speicher-Overhead; deren Werte werden nach der `nsys`-Messung festgelegt |
 | Erster Umfang | Qwen4-35B-A3B |
 
@@ -240,7 +243,10 @@ SSD), GDN/FlashQLA, Humming-NVFP4-MoE und ein Vision-Encoder. Das bestätigt
 oder widerlegt erst der Trace.
 
 Ob der Upstream-`vllm-frontend-rs` übernommen wird, ist nicht entschieden.
-Mein Vorschlag dazu kommt in `ARCHITECTURE.md`.
+Der Vorschlag steht in [ARCHITECTURE.md](ARCHITECTURE.md), Abschnitt 4.
+Gemessen wurde die Route 2 × 2080 Ti, NVFP4, FP8-KV, 1 × 1M. Die Trace-Ergebnisse
+bestätigen QSA, Engram (`disk_offload`), GDN/FlashQLA, Humming-NVFP4-MoE und den
+Vision-Encoder ([INVENTORY.md](INVENTORY.md)).
 
 ## 8. Was ohne Zielhardware möglich ist
 
@@ -251,3 +257,38 @@ Mein Vorschlag dazu kommt in `ARCHITECTURE.md`.
 - Statisches Inventar aus Quelltext und Image-Inhalt, klar gekennzeichnet als
   „nicht durch Trace bestätigt“, plus Tracing- und Messverfahren, die auf der
   Zielhardware nur noch ausgeführt werden müssen.
+
+## 9. Nachtrag nach der Messung auf `ki-rig`
+
+Die Messung ersetzt zwei Annahmen aus Abschnitt 4:
+
+1. **Graph-Modus.** Im Standardmodus `fast` nutzt die Route `FULL_DECODE_ONLY`, nicht
+   FULL_AND_PIECEWISE. Prefill läuft eager. Die vollständige Zuordnung von Modus zu Graphen,
+   Kompilierung und SM75-Tuning steht in [INVENTORY.md](INVENTORY.md), Abschnitt 1.
+2. **Referenzdurchsatz.** Gemessen sind auf 2 × 2080 Ti, NVFP4, FP8-KV, 1 × 1M, DFlash2 n=7, 260 W:
+   - Decode 416,5 tok/s (4K/128), 408,8 tok/s (32K/512) und 443,8 tok/s (128/2048)
+   - Prefill 6 545 tok/s (4K) und 5 769 tok/s (32K)
+
+   Die Bandbreiten-Obergrenze aus Abschnitt 4 (649 tok/s) liegt damit nur 1,46 × über der
+   Referenz, nicht 2,95 ×.
+
+3. **torch.compile.** Die Referenz kompiliert in keinem Modus mit torch.compile. Die Engine meldet
+   `CompilationMode.NONE`, und kein Lauf erzeugt Inductor-Kernel. `aggressive` nutzt
+   FULL_AND_PIECEWISE-Graphen ohne Kompilierung.
+
+   Das Paritätsrisiko durch Inductor-Fusionskernel aus Abschnitt 4 entfällt damit für diese Route.
+   Für die handgeschriebenen Triton-Kernel bleibt es bestehen: 63 Kernel, Vorschlag je Kernel in
+   [INVENTORY.md](INVENTORY.md), Abschnitt 7.3.
+
+Direkt gemessen ist der Host-Anteil im Decode:
+- GPU-Lücken zwischen den Forward-Schritten: 8,4 % der Wandzeit
+- Bei gleichen Kerneln höchstens ≈ 1,09 × Decode-Gewinn
+- Prefill: GPU zu 91–97 % belegt
+
+Die Entscheidung für Parität plus Host-Ziele (Abschnitt 7) ist damit durch Messwerte gedeckt.
+Die vorgeschlagenen Zielwerte stehen in [PHASENPLAN.md](PHASENPLAN.md).
+
+Messbedingung: `ki-rig` hatte bei dieser Messung 15 GiB RAM. In den Modi `safe` und `normal`
+beendete der Kernel beim Export des Profilfensters p3 (1 024 Decode-Token) je einen Worker per
+OOM. Die Wiederholung lief mit 256 Token in p3; die abgebrochenen Läufe liegen als
+`failed-*-oom` neben den gültigen.
