@@ -19,6 +19,7 @@ nicht zulässt, ist die Abweichung begründet und als Freigabefrage markiert.
 | A3 | Host-Zielwerte nach `nsys` | `nsys`/`ncu` fehlen im Image und auf dem Host. Gemessen wurde mit dem Torch-Profiler (CUPTI) und `/proc` | Zielwerte unten aus dieser Messung. Eine `nsys`-Nachmessung ist optional und braucht eine Installation auf `ki-rig` |
 | A4 | Triton-Kernel je Kernel vorkompilieren oder nachbauen | Zwei Fork-Kernel haben Kontextlänge als `constexpr` (bis 4096 Varianten) | Vorkompilieren mit Aufzählung; Nachbau nur nach eigener Freigabe je Kernel |
 | A5 | Keine Python-Laufzeitabhängigkeit | Der Vorab-Build der Triton- und Humming-Kernel braucht Python, Triton 3.8.0 und NVRTC 13.0 | Python nur als **Build**-Abhängigkeit (Container-Build), nicht zur Laufzeit |
+| A6 | Phase 2: Token-IDs exakt über 50 Prompts | Die Paritätsreferenz ist gegen sich selbst nur bis 2 048 Token Kontext bitgleich. Darüber wählt `torch.ops._C.persistent_topk` die QSA-Blöcke auf SM75 nicht deterministisch. Mit fester Auswahl ist sie über alle 50 Prompts bitgleich ([BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 1) | **Gewählt am 2026-12-19 (Option A):** Bis 2 048 Token Kontext bleibt das Kriterium unverändert. Darüber prüft ein Wiedergabetest je Modul mit der aufgezeichneten Blockauswahl der Referenz, dazu ein Ende-zu-Ende-Vergleich gegen die gemessene Streuung Referenz gegen Referenz. Referenz und Port behalten `persistent_topk` |
 
 ## Host-Zielwerte (Vorschlag)
 
@@ -75,14 +76,14 @@ Es gibt kleine Commits je Arbeitsschritt auf eigenem Branch.
   - Ladetest aller Kernel aus einem Rust-Testbinary
 - Ausgabe: Liste der Triton-Kernel, die nicht vollständig vorkompilierbar sind, mit Größen- und Zeitmessung → **Freigabe** je Kernel.
 
-### Phase 2 – Greedy mit TP2, eager (Abweichung A1, A2)
+### Phase 2 – Greedy mit TP2, eager (Abweichung A1, A2, A6)
 
 - Lader (safetensors NVFP4/FP8 mit derselben Umformung wie die Referenz), Qwen4-Forward in Rust: GDN, QSA, HC, MoE/Humming, PLE/Engram mit `disk_offload`, Draft vorerst ohne.
 - TP2 über Custom-All-Reduce, FlashInfer-PCIe-IPC und NCCL wie in der Referenz.
-- Parität über 50 Prompts:
-  - Token-IDs exakt unter Greedy
-  - Logits innerhalb der FP16-Toleranz gegen die abgeleitete Referenz (`safe`, ohne Spec-Decode)
-- Vorher: Referenz gegen Referenz prüfen (Determinismus). Weicht die Referenz von sich selbst ab, halte ich an und dokumentiere das.
+- Parität über 50 Prompts gegen die abgeleitete Referenz (`safe`, ohne Spec-Decode, ohne Prefix-Caching):
+  - Bis 2 048 Token Kontext: Token-IDs exakt unter Greedy, Logits innerhalb der FP16-Toleranz
+  - Darüber (A6): Wiedergabetest je Modul mit der aufgezeichneten Blockauswahl, exakt gegen die Modulausgaben der Referenz; Ende-zu-Ende nicht weiter abweichend als Referenz gegen Referenz
+- Vorher: Referenz gegen Referenz prüfen (Determinismus). Weicht die Referenz von sich selbst ab, halte ich an und dokumentiere das. Geprüft am 2026-12-19, Ergebnis und Entscheidung in [BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 1.
 
 ### Phase 3 – Sampling, KV-Varianten, Quant-Routen
 

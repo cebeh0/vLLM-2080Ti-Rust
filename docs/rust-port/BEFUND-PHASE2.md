@@ -109,11 +109,11 @@ Nicht isoliert ist, welcher der beiden Effekte im Modell die gemessenen Abweichu
 
 Das Kriterium „Token-IDs exakt unter Greedy, Logits innerhalb der FP16-Toleranz über 50 Prompts“ ist gegen diese Referenz nicht erreichbar. Die Referenz erfüllt es gegen sich selbst nur für die 32 Prompts bis 2 048 Token Kontext.
 
-Ein Rust-Forward mit denselben Kerneln ruft dasselbe `persistent_topk` aus dem vorgebauten `_C` auf und erbt dieselbe Streuung. Bitgleich wäre er oberhalb von 2 048 Token nur mit einer deterministischen Auswahl. Das wäre ein Eingriff in einen Kernel der Referenz und braucht eine Freigabe (Phase-0-Entscheidung: Neuschreiben nur mit Freigabe je Kernel). Bis zur Entscheidung ruht die Paritätsarbeit.
+Ein Rust-Forward mit denselben Kerneln ruft dasselbe `persistent_topk` aus dem vorgebauten `_C` auf und erbt dieselbe Streuung. Bitgleich wäre er oberhalb von 2 048 Token nur mit einer deterministischen Auswahl. Das wäre ein Eingriff in einen Kernel der Referenz und braucht eine Freigabe (Phase-0-Entscheidung: Neuschreiben nur mit Freigabe je Kernel). Entschieden ist Option A (unten).
 
 ### Optionen zur Entscheidung
 
-**A – Kriterium nach Kontext teilen (Vorschlag)**
+**A – Kriterium nach Kontext teilen (am 2026-12-19 gewählt)**
 - Bis 2 048 Token Kontext (32 Prompts) bleibt das Kriterium unverändert: Token-IDs exakt, Logits innerhalb der FP16-Toleranz. Die Referenz ist dort gegen sich selbst bitgleich.
 - Darüber (18 Prompts) prüft ein Wiedergabetest je Modul. Der Rust-Forward bekommt die Blockauswahl, die die Referenz im Tape aufgezeichnet hat, und muss damit die Modulausgaben der Referenz treffen. So wird die Rechnung oberhalb des Budgets deterministisch verglichen, ohne die Referenz zu ändern.
 - Zusätzlich gibt es einen Ende-zu-Ende-Vergleich gegen die gemessene Streuung der Referenz. Rust gegen Referenz darf nicht weiter abweichen als Referenz gegen Referenz: erste abweichende Position und |Δlogprob| an Position 0.
@@ -126,10 +126,48 @@ Ein Rust-Forward mit denselben Kerneln ruft dasselbe `persistent_topk` aus dem v
 **C – Kriterium auf ≤ 2 048 Token Kontext beschränken**
 - Einfach, lässt aber den gesamten Sparse-Pfad von QSA ohne Paritätsnachweis.
 
+### Diagnoselauf mit fester Blockauswahl
+
+Option A setzt voraus, dass die Referenz bei fester Blockauswahl sonst deterministisch ist. Das prüft der Diagnoselauf `p2-diag-fixed-topk`. Er ist keine Paritätsreferenz.
+
+**Aufbau**
+- Gleicher Server, gleiche Argumente und gleiche Prompts wie Lauf A, zwei Durchgänge nacheinander.
+- Einziger Unterschied: `rust/parity/fixed_topk/sitecustomize.py` ersetzt `qsa_indexer._topk` durch eine Auswahl, die durch ihre Konstruktion feststeht.
+  - Gewählt werden die 512 höchsten Scores unter den sichtbaren Blöcken.
+  - Jeder Schlüssel ist eindeutig: Bei gleichem Score gewinnt der kleinere Blockindex.
+  - Die Ausgabe ist aufsteigend sortiert.
+- `rust/parity/fixed_topk/check.py` hat die Auswahl vorher auf GPU 0 gegen `persistent_topk` geprüft; alle 30 Prüfungen bestanden.
+  - Bis 512 sichtbare Blöcke: dieselben Einträge wie `persistent_topk`, aufsteigend, Rest `-1`.
+  - Darüber bei eindeutigen Scores: dieselbe Menge.
+  - Bei Gleichständen: 50-mal dieselbe Ausgabe, und sie ist eine gültige Top-k-Auswahl.
+- Der Hook lief in beiden TP-Prozessen: je 237 568 Aufrufe und 9 125 308 Zeilen. 7 981 400 davon hatten mehr als 512 sichtbare Blöcke.
+
+**Ergebnis**
+
+| Vergleich | Prompts | Ergebnis |
+|---|---|---|
+| Durchgang 1 gegen Durchgang 2 | 50 | **bitgleich**: 11 227 von 11 227 Token, max. \|Δlogprob\| 0, auch very-long-256k |
+| Durchgang 1 gegen Lauf A, Kontext ≤ 2 048 | 32 | **bitgleich** |
+| Durchgang 1 gegen Lauf A, Kontext > 2 048 | 18 | abweichend, wie erwartet, weil Lauf A die streuende Auswahl hatte; in 5 davon gleiche Token |
+
+Die Laufzeit ist praktisch gleich: 1 154 bzw. 1 156 s je Durchgang gegen 1 174 s in Lauf A. Nur very-long-256k braucht 129,5 statt 120,5 s.
+
+**Folgerungen**
+- Die Blockauswahl von `persistent_topk` ist die **einzige** Quelle der Streuung innerhalb eines Serverlaufs. Mit fester Auswahl rechnet die Referenz auch oberhalb des Budgets bitgleich.
+- Damit trägt der Wiedergabetest nach Option A. Bekommt der Rust-Forward die aufgezeichnete Auswahl der Referenz, ist der Rest des Sparse-Pfads gegen die Referenz exakt vergleichbar.
+- Die Aufzeichnung dafür schneidet das Tape jetzt mit: Ereignis `topk` und mit `dump` `block_indices` und `visible_blocks` je Aufruf. Auf der GPU ist die Aufzeichnung noch nicht gelaufen.
+
+### Entscheidung
+
+Option A, gewählt am 2026-12-19, im PHASENPLAN als Abweichung A6 eingetragen.
+- Bis 2 048 Token Kontext gilt das Kriterium unverändert.
+- Darüber gelten der Wiedergabetest je Modul mit der aufgezeichneten Blockauswahl und der Ende-zu-Ende-Vergleich gegen die Streuung der Referenz.
+- Die Referenz bleibt unverändert. `persistent_topk` wird weder in der Referenz noch im Port ersetzt.
+
 ### Noch nicht gemessen
 
-- Determinismus über einen Neustart (Lauf B). Für die 32 deterministischen Prompts ist das noch offen.
-- Welcher der beiden Effekte (Reihenfolge oder Auswahl) die Modellabweichung verursacht.
+- Determinismus über einen Neustart (Lauf B). Für die 32 Prompts bis 2 048 Token ist das noch offen.
+- Welcher der beiden Effekte (Reihenfolge oder Auswahl) die Abweichungen in Lauf A verursacht. Der Diagnoselauf legt beide zugleich fest. Für Option A ist die Unterscheidung nicht nötig.
 
 ## 2. Weitere Abweichung der Paritätsreferenz: Prefix-Caching aus
 
@@ -147,5 +185,6 @@ Diese Abweichung kommt zu A2 hinzu und gilt für die Phasen 2 bis 5. Prefix-Cach
   - Über den vollen Routen-Build werden 8 344 von 8 345 Varianten von ihren eigenen Argumenten gewählt. Die eine übrige Variante kann Triton nicht erreichen: `enumerate.py` kombiniert für einen Parameter mit `do_not_specialize_on_alignment` die Teilbarkeit.
 - **Paritätswerkzeuge** (`rust/parity`):
   - 50 Prompts, Referenz-Client, Vergleich
-  - Op-Tape des Referenz-Forwards: aten- und Custom-Ops, Triton-Starts, Aufrufe der Fork-Erweiterungen, Modulausgaben, Gewichts-Hashes
+  - Op-Tape des Referenz-Forwards: aten- und Custom-Ops, Triton-Starts, Aufrufe der Fork-Erweiterungen, Blockauswahl des QSA-Indexers, Modulausgaben, Gewichts-Hashes
+  - Diagnose-Hook mit fester Blockauswahl (`fixed_topk/`), über `RUSTPORT_SITE_HOOK` von `run_reference.sh` geladen
   - `tape_summary.py` zur Auswertung
