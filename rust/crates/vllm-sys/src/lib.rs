@@ -21,8 +21,10 @@ mod tensor;
 
 pub mod cubin;
 pub mod cuda;
+pub mod flashinfer;
 pub mod library;
 pub mod triton;
+pub mod tvm;
 
 pub use error::{Error, Result};
 pub use op::{Arg, Operator, Value};

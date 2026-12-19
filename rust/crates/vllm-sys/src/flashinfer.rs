@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! FlashInfer 0.7.3 modules of the reference route, built ahead of time.
+//!
+//! In the reference, FlashInfer JIT-compiles these modules on first use into
+//! `<cache>/flashinfer/0.7.3/75/cached_ops/<module>/<module>.so`; the reference
+//! run maps `norm`, `sampling`, `topk` and `pcie_ipc_comm` (`trtllm_utils` is
+//! built but not loaded). `cpp/CMakeLists.txt` compiles the same sources of
+//! the image with the flags of those `build.ninja` files; the machine code is
+//! compared in `tests/flashinfer_ops.rs`.
+//!
+//! What the route calls (Phase-0 traces, worker processes):
+//! - `norm.gemma_rmsnorm`: QSA indexer (`qwen4_exp/nvidia/qsa_indexer.py`);
+//! - `topk.radix_topk`: `flashinfer.top_k(sorted=True, deterministic=True)` in
+//!   vLLM's logits processor, captured in the decode CUDA graphs;
+//! - `sampling.*`: vLLM's FlashInfer sampler (top-k/top-p), warmed up at start;
+//! - `pcie_ipc_comm.*`: the TP2 all-reduce (`flashinfer.comm.pcie_ipc_ar`).
+//!
+//! Each module function takes the arguments of its C++ binding in
+//! `flashinfer/data/csrc/flashinfer_*_binding.cu`; the Python wrappers around
+//! them (buffer caching, RNG offsets) are ported with their callers.
+
+use std::path::{Path, PathBuf};
+
+use crate::error::{Error, Result};
+use crate::library::sha256_file;
+use crate::tvm::TvmModule;
+
+/// One FlashInfer module built by this crate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlashInferModule {
+    Norm,
+    Sampling,
+    Topk,
+    PcieIpcComm,
+}
+
+impl FlashInferModule {
+    pub const ALL: [Self; 4] = [Self::Norm, Self::Sampling, Self::Topk, Self::PcieIpcComm];
+
+    /// Module name, as in FlashInfer's `cached_ops/<name>/<name>.so`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Norm => "norm",
+            Self::Sampling => "sampling",
+            Self::Topk => "topk",
+            Self::PcieIpcComm => "pcie_ipc_comm",
+        }
+    }
+
+    /// Path of the library built by `build.rs`.
+    pub fn library(self) -> &'static Path {
+        Path::new(match self {
+            Self::Norm => env!("VLLM_FLASHINFER_NORM_LIBRARY"),
+            Self::Sampling => env!("VLLM_FLASHINFER_SAMPLING_LIBRARY"),
+            Self::Topk => env!("VLLM_FLASHINFER_TOPK_LIBRARY"),
+            Self::PcieIpcComm => env!("VLLM_FLASHINFER_PCIE_IPC_COMM_LIBRARY"),
+        })
+    }
+
+    /// SHA-256 of [`Self::library`], taken when it was built.
+    pub fn sha256(self) -> &'static str {
+        match self {
+            Self::Norm => env!("VLLM_FLASHINFER_NORM_SHA256"),
+            Self::Sampling => env!("VLLM_FLASHINFER_SAMPLING_SHA256"),
+            Self::Topk => env!("VLLM_FLASHINFER_TOPK_SHA256"),
+            Self::PcieIpcComm => env!("VLLM_FLASHINFER_PCIE_IPC_COMM_SHA256"),
+        }
+    }
+
+    /// Where the reference keeps the JIT build of this module, below a
+    /// FlashInfer cache directory (`.../flashinfer/0.7.3/75/cached_ops`).
+    pub fn reference_library(self, cached_ops: &Path) -> PathBuf {
+        cached_ops
+            .join(self.name())
+            .join(format!("{}.so", self.name()))
+    }
+}
+
+/// Loads `module` after checking its SHA-256 against the build.
+pub fn load(module: FlashInferModule) -> Result<TvmModule> {
+    let path = module.library();
+    let actual = sha256_file(path)?;
+    if actual != module.sha256() {
+        return Err(Error::new(format!(
+            "{}: SHA-256 {actual} differs from the build's {}",
+            path.display(),
+            module.sha256()
+        )));
+    }
+    TvmModule::load(path)
+}
+
+/// `enable_pdl` for FlashInfer kernels on SM75. FlashInfer's Python wrappers
+/// pass `device_support_pdl(device)`, which needs compute capability 9.0 or
+/// newer; programmatic dependent launch does not exist on Turing.
+pub const SM75_ENABLE_PDL: bool = false;

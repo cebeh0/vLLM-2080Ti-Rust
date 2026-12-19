@@ -7,85 +7,21 @@
 //! Python-free fork libraries loaded from the image. Runs inside
 //! `vllm-2080ti:0.3.5-post8-vllm0.34.0` with GPUs.
 
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::Command;
+mod common;
 
-use half::f16;
-use serde_json::Value as Json;
+use std::fs;
+use std::path::Path;
+
+use common::{
+    assert_finite, assert_tensor_matches, extract_cubins, file_changed, normalize_module_ids,
+    read_manifest, run_golden_script, scratch_dir, tensor_from_file,
+};
 use vllm_sys::library::{
     self, DEFAULT_SITE_PACKAGES, FORK_IMAGE_LIBRARIES, FORK_PYBIND_LIBRARIES, SM75_FORK_LIBRARY,
 };
-use vllm_sys::{Arg, DType, Device, Operator, Tensor, Value};
-
-fn scratch_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("vllm-sys-{tag}-{}", std::process::id()));
-    if dir.exists() {
-        fs::remove_dir_all(&dir).unwrap();
-    }
-    fs::create_dir_all(&dir).unwrap();
-    dir
-}
+use vllm_sys::{Arg, Device, Operator, Tensor, Value};
 
 // --- Machine code ----------------------------------------------------------
-
-/// Extracts the cubins embedded in `lib` with `cuobjdump -xelf all`.
-fn extract_cubins(lib: &Path, dir: &Path) -> Vec<Vec<u8>> {
-    let status = Command::new("cuobjdump")
-        .arg("-xelf")
-        .arg("all")
-        .arg(lib)
-        .current_dir(dir)
-        .stdout(std::process::Stdio::null())
-        .status()
-        .expect("cuobjdump (CUDA toolkit of the reference image) must be on PATH");
-    assert!(status.success(), "cuobjdump failed on {}", lib.display());
-    let mut names: Vec<PathBuf> = fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "cubin"))
-        .collect();
-    names.sort();
-    names.iter().map(|p| fs::read(p).unwrap()).collect()
-}
-
-/// nvcc names the anonymous namespace and internal-linkage symbols of a
-/// translation unit `_GLOBAL__N__<id>_<len>_<file>_...` and
-/// `_INTERNAL_<id>_<len>_<file>_...`, where the 8-hex-digit `<id>` depends on
-/// the path of the source file. Replaces that id by `XXXXXXXX` in place (same
-/// length, so all offsets stay valid) and returns the distinct ids found.
-fn normalize_module_ids(cubin: &mut [u8]) -> Vec<Vec<u8>> {
-    let mut ids = Vec::new();
-    for prefix in [&b"_GLOBAL__N__"[..], &b"_INTERNAL_"[..]] {
-        let mut i = 0;
-        while i + prefix.len() + 10 <= cubin.len() {
-            if &cubin[i..i + prefix.len()] != prefix {
-                i += 1;
-                continue;
-            }
-            let start = i + prefix.len();
-            let id = &cubin[start..start + 8];
-            let digits = cubin[start + 9..]
-                .iter()
-                .take_while(|b| b.is_ascii_digit())
-                .count();
-            let is_id = id
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-                && cubin[start + 8] == b'_'
-                && digits > 0
-                && cubin.get(start + 9 + digits) == Some(&b'_');
-            if is_id {
-                if !ids.iter().any(|known: &Vec<u8>| known == id) {
-                    ids.push(id.to_vec());
-                }
-                cubin[start..start + 8].fill(b'X');
-            }
-            i = start;
-        }
-    }
-    ids
-}
 
 #[test]
 fn fork_kernels_are_identical_to_the_image() {
@@ -98,7 +34,7 @@ fn fork_kernels_are_identical_to_the_image() {
     );
     let mut ours: Vec<Vec<u8>> = ours
         .into_iter()
-        .map(|mut c| {
+        .map(|(_, mut c)| {
             assert_eq!(
                 normalize_module_ids(&mut c).len(),
                 1,
@@ -113,7 +49,7 @@ fn fork_kernels_are_identical_to_the_image() {
         assert_eq!(library::sha256_file(&path).unwrap(), lib.sha256);
         let image = extract_cubins(&path, &scratch_dir(&format!("cubins-image-{n}")));
         assert_eq!(image.len(), 1, "{}", lib.relative_path);
-        let mut image = image.into_iter().next().unwrap();
+        let mut image = image.into_iter().next().unwrap().1;
         assert_eq!(normalize_module_ids(&mut image).len(), 1);
         let position = ours.iter().position(|c| *c == image).unwrap_or_else(|| {
             panic!(
@@ -167,153 +103,12 @@ fn python_free_fork_libraries_load_from_the_image() {
 
 // --- Bitwise parity with the image's pybind11 modules ------------------------
 
-fn dtype_of(name: &str) -> DType {
-    match name {
-        "float16" => DType::F16,
-        "float32" => DType::F32,
-        "int32" => DType::I32,
-        "int64" => DType::I64,
-        "uint8" => DType::U8,
-        other => panic!("dtype {other} not used by the golden cases"),
-    }
-}
-
-fn tensor_from_file(dir: &Path, desc: &Json) -> Tensor {
-    let bytes = fs::read(dir.join(desc["file"].as_str().unwrap())).unwrap();
-    let shape: Vec<i64> = desc["shape"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d.as_i64().unwrap())
-        .collect();
-    let device = Device::Cuda(0);
-    match dtype_of(desc["dtype"].as_str().unwrap()) {
-        DType::F16 => {
-            let v: Vec<f16> = bytes
-                .chunks_exact(2)
-                .map(|c| f16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            Tensor::from_slice(&v, &shape, device)
-        }
-        DType::F32 => {
-            let v: Vec<f32> = bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            Tensor::from_slice(&v, &shape, device)
-        }
-        DType::I32 => {
-            let v: Vec<i32> = bytes
-                .chunks_exact(4)
-                .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            Tensor::from_slice(&v, &shape, device)
-        }
-        DType::I64 => {
-            let v: Vec<i64> = bytes
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
-                .collect();
-            Tensor::from_slice(&v, &shape, device)
-        }
-        DType::U8 => Tensor::from_slice(&bytes, &shape, device),
-        other => panic!("{other:?}"),
-    }
-    .unwrap()
-}
-
-fn tensor_bytes(t: &Tensor) -> Vec<u8> {
-    match t.dtype().unwrap() {
-        DType::F16 => t
-            .to_vec::<f16>()
-            .unwrap()
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect(),
-        DType::F32 => t
-            .to_vec::<f32>()
-            .unwrap()
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect(),
-        DType::I32 => t
-            .to_vec::<i32>()
-            .unwrap()
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect(),
-        DType::I64 => t
-            .to_vec::<i64>()
-            .unwrap()
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect(),
-        DType::U8 => t.to_vec::<u8>().unwrap(),
-        other => panic!("{other:?}"),
-    }
-}
-
-/// Golden data are only meaningful if the reference computed real values:
-/// no NaN and no +Inf. -Inf is allowed; it is the log-sum-exp of an empty
-/// split (QSA with NUM_SPLITS > 1 and fewer tiles than splits), which the
-/// Triton merge kernel of the reference consumes as such.
-fn assert_finite(case: &str, what: &str, t: &Tensor) {
-    let ok = match t.dtype().unwrap() {
-        DType::F16 => t
-            .to_vec::<f16>()
-            .unwrap()
-            .iter()
-            .all(|v| !v.is_nan() && *v != f16::INFINITY),
-        DType::F32 => t
-            .to_vec::<f32>()
-            .unwrap()
-            .iter()
-            .all(|v| !v.is_nan() && *v != f32::INFINITY),
-        _ => true,
-    };
-    assert!(ok, "{case}: {what} contains NaN or +Inf");
-}
-
-fn assert_tensor_matches(case: &str, what: &str, dir: &Path, actual: &Tensor, expected: &Json) {
-    let shape: Vec<i64> = expected["shape"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d.as_i64().unwrap())
-        .collect();
-    assert_eq!(actual.sizes().unwrap(), shape, "{case}: {what} shape");
-    assert_eq!(
-        actual.dtype().unwrap(),
-        dtype_of(expected["dtype"].as_str().unwrap()),
-        "{case}: {what} dtype"
-    );
-    let want = fs::read(dir.join(expected["file"].as_str().unwrap())).unwrap();
-    let got = tensor_bytes(actual);
-    let first = got.iter().zip(&want).position(|(a, b)| a != b);
-    assert!(
-        got.len() == want.len() && first.is_none(),
-        "{case}: {what} differs from the image's pybind11 module (first differing byte {first:?})"
-    );
-}
-
 #[test]
 fn fork_ops_match_the_image_pybind_modules_bitwise() {
     library::load_sm75_fork().unwrap();
     let dir = scratch_dir("golden");
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden/fork_ops_reference.py");
-    let output = Command::new("python3")
-        .arg(&script)
-        .arg(&dir)
-        .output()
-        .expect("python3 of the reference image");
-    assert!(
-        output.status.success(),
-        "{} failed:\n{}",
-        script.display(),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let manifest: Json =
-        serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
+    run_golden_script("fork_ops_reference.py", &[&dir]);
+    let manifest = read_manifest(&dir);
     let cases = manifest["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 8);
 
@@ -322,7 +117,10 @@ fn fork_ops_match_the_image_pybind_modules_bitwise() {
         let specs = case["args"].as_array().unwrap();
         let tensors: Vec<Option<Tensor>> = specs
             .iter()
-            .map(|a| a.get("tensor").map(|t| tensor_from_file(&dir, t)))
+            .map(|a| {
+                a.get("tensor")
+                    .map(|t| tensor_from_file(&dir, t, Device::Cuda(0)))
+            })
             .collect();
         let args: Vec<Arg<'_>> = specs
             .iter()
@@ -353,8 +151,7 @@ fn fork_ops_match_the_image_pybind_modules_bitwise() {
                 let what = format!("argument {n} after the call");
                 assert_tensor_matches(name, &what, &dir, t, after);
                 assert_finite(name, &what, t);
-                let file = |d: &Json| fs::read(dir.join(d["file"].as_str().unwrap())).unwrap();
-                effect |= file(&spec["tensor"]) != file(after);
+                effect |= file_changed(&dir, &spec["tensor"], after);
             }
         }
         assert!(effect, "{name}: the reference call changed nothing");

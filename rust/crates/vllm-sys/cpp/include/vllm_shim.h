@@ -10,7 +10,7 @@
 //   through vs_last_error() until the next shim call on that thread.
 // - No C++ exception crosses this boundary.
 // - Handles (vs_tensor, vs_stack, vs_op, vs_event, vs_stream_guard,
-//   vs_module, vs_function) are owned by the caller and released
+//   vs_module, vs_function, vs_tvm_module, vs_tvm_function) are owned by the caller and released
 //   with the matching *_free function.
 // - dtype and device_type values are the numeric values of c10::ScalarType
 //   and c10::DeviceType; shim.cpp checks them with static_assert.
@@ -32,6 +32,8 @@ typedef struct vs_event vs_event;
 typedef struct vs_stream_guard vs_stream_guard;
 typedef struct vs_module vs_module;
 typedef struct vs_function vs_function;
+typedef struct vs_tvm_module vs_tvm_module;
+typedef struct vs_tvm_function vs_tvm_function;
 
 // A CUDA stream of libtorch (c10::cuda::CUDAStream), passed by value. Only
 // values produced by the shim are valid; streams are never destroyed (they
@@ -206,6 +208,41 @@ typedef struct vs_launch_config {
 // and size; tensors and the stream must be on the device of the function.
 int32_t vs_launch(const vs_function* f, const vs_launch_config* config,
                   const vs_kernel_arg* args, size_t nargs);
+
+// TVM-FFI modules (FlashInfer 0.7.3), loaded with tvm::ffi::Module::LoadFromFile
+// as tvm_ffi.load_module does. Calls follow the Python call path of tvm_ffi
+// 0.1.11: tensors are passed as ffi::Tensor made from DLPack, and while the
+// call runs, the environment stream of the device of the first CUDA tensor
+// argument is torch's current stream on that device.
+int32_t vs_tvm_module_load(const char* path, vs_tvm_module** out);
+void vs_tvm_module_free(vs_tvm_module* m);
+int32_t vs_tvm_module_function(const vs_tvm_module* m, const char* name,
+                               vs_tvm_function** out);
+void vs_tvm_function_free(vs_tvm_function* f);
+
+enum {
+  VS_TVM_NONE = 0,
+  VS_TVM_INT = 1,
+  VS_TVM_BOOL = 2,
+  VS_TVM_FLOAT = 3,
+  VS_TVM_TENSOR = 4,     // argument only
+  VS_TVM_INT_ARRAY = 5,  // argument only: ffi::Array<int64_t>
+};
+typedef struct vs_tvm_arg {
+  int32_t kind;
+  const vs_tensor* tensor;
+  int64_t i;  // INT, BOOL (0/1)
+  double f;
+  const int64_t* ints;
+  size_t len;
+} vs_tvm_arg;
+typedef struct vs_tvm_value {
+  int32_t kind;  // NONE, INT, BOOL, FLOAT
+  int64_t i;
+  double f;
+} vs_tvm_value;
+int32_t vs_tvm_call(const vs_tvm_function* f, const vs_tvm_arg* args,
+                    size_t nargs, vs_tvm_value* out);
 
 // Argument / return stack.
 int32_t vs_stack_new(vs_stack** out);

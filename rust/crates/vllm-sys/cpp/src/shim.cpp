@@ -7,6 +7,7 @@
 #include "vllm_shim.h"
 
 #include <ATen/ATen.h>
+#include <ATen/DLConvertor.h>
 #include <ATen/cuda/Sleep.h>
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <c10/core/DeviceType.h>
@@ -19,6 +20,12 @@
 #include <c10/cuda/CUDAStream.h>
 #include <c10/util/Exception.h>
 #include <torch/headeronly/version.h>
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/container/tensor.h>
+#include <tvm/ffi/error.h>
+#include <tvm/ffi/extra/c_env_api.h>
+#include <tvm/ffi/extra/module.h>
+#include <tvm/ffi/function.h>
 
 #include <cuda.h>
 #include <cudaTypedefs.h>
@@ -79,6 +86,15 @@ struct vs_function {
   CUfunction f;
   c10::DeviceIndex device;
   std::vector<size_t> param_sizes;
+};
+
+struct vs_tvm_module {
+  tvm::ffi::Module m;
+};
+
+struct vs_tvm_function {
+  tvm::ffi::Function f;
+  std::string name;
 };
 
 static_assert(std::endian::native == std::endian::little,
@@ -292,6 +308,25 @@ void require_cubin(const void* image, size_t len) {
             "cubin is truncated (section data past the end of the image)");
   }
 }
+
+// Sets the TVM-FFI environment stream of one CUDA device for the lifetime of
+// the guard and restores the previous one, as TVMFFIPyFuncCall does around
+// a call from Python.
+class TvmEnvStreamGuard {
+ public:
+  TvmEnvStreamGuard(int32_t device, TVMFFIStreamHandle stream) : device_(device) {
+    if (TVMFFIEnvSetStream(kDLCUDA, device_, stream, &previous_) != 0) {
+      throw std::runtime_error("TVMFFIEnvSetStream failed");
+    }
+  }
+  TvmEnvStreamGuard(const TvmEnvStreamGuard&) = delete;
+  TvmEnvStreamGuard& operator=(const TvmEnvStreamGuard&) = delete;
+  ~TvmEnvStreamGuard() { TVMFFIEnvSetStream(kDLCUDA, device_, previous_, nullptr); }
+
+ private:
+  int32_t device_;
+  TVMFFIStreamHandle previous_ = nullptr;
+};
 
 int func_attribute(CUfunction f, CUfunction_attribute attribute, const char* what) {
   int value = 0;
@@ -863,6 +898,98 @@ int32_t vs_launch(const vs_function* f, const vs_launch_config* config, const vs
     const c10::cuda::CUDAGuard guard(f->device);
     ensure_context(f->device);
     cu_check(driver().launch_kernel_ex(&launch, f->f, params.data(), nullptr), "cuLaunchKernelEx");
+  });
+}
+
+int32_t vs_tvm_module_load(const char* path, vs_tvm_module** out) {
+  return guarded([&] {
+    require(path != nullptr && out != nullptr, "null argument");
+    *out = new vs_tvm_module{tvm::ffi::Module::LoadFromFile(path)};
+  });
+}
+
+void vs_tvm_module_free(vs_tvm_module* m) { delete m; }
+
+int32_t vs_tvm_module_function(const vs_tvm_module* m, const char* name, vs_tvm_function** out) {
+  return guarded([&] {
+    require(m != nullptr && name != nullptr && out != nullptr, "null argument");
+    auto f = m->m->GetFunction(name);
+    if (!f.has_value()) {
+      throw std::invalid_argument(std::string("module has no function ") + name);
+    }
+    *out = new vs_tvm_function{*f, name};
+  });
+}
+
+void vs_tvm_function_free(vs_tvm_function* f) { delete f; }
+
+int32_t vs_tvm_call(const vs_tvm_function* f, const vs_tvm_arg* args, size_t nargs,
+                    vs_tvm_value* out) {
+  return guarded([&] {
+    require(f != nullptr && out != nullptr && (args != nullptr || nargs == 0), "null argument");
+    // Owners of the objects behind the views during the call.
+    std::vector<tvm::ffi::Any> owners;
+    owners.reserve(nargs);
+    std::vector<tvm::ffi::AnyView> views(nargs);
+    int32_t cuda_device = -1;
+    for (size_t i = 0; i < nargs; ++i) {
+      const auto& arg = args[i];
+      switch (arg.kind) {
+        case VS_TVM_NONE:
+          break;  // a default AnyView is None
+        case VS_TVM_INT:
+          views[i] = arg.i;
+          break;
+        case VS_TVM_BOOL:
+          views[i] = arg.i != 0;
+          break;
+        case VS_TVM_FLOAT:
+          views[i] = arg.f;
+          break;
+        case VS_TVM_TENSOR: {
+          require(arg.tensor != nullptr, "tensor argument is null");
+          const at::Tensor& t = arg.tensor->t;
+          if (cuda_device < 0 && t.is_cuda()) {
+            cuda_device = t.device().index();
+          }
+          owners.emplace_back(tvm::ffi::Tensor::FromDLPackVersioned(at::toDLPackVersioned(t)));
+          views[i] = owners.back();
+          break;
+        }
+        case VS_TVM_INT_ARRAY:
+          require(arg.ints != nullptr || arg.len == 0, "int array is null");
+          owners.emplace_back(tvm::ffi::Array<int64_t>(arg.ints, arg.ints + arg.len));
+          views[i] = owners.back();
+          break;
+        default:
+          throw std::invalid_argument("unknown TVM-FFI argument kind " + std::to_string(arg.kind));
+      }
+    }
+    tvm::ffi::Any result;
+    if (cuda_device >= 0) {
+      const auto stream = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(cuda_device));
+      const TvmEnvStreamGuard env_stream(cuda_device, static_cast<TVMFFIStreamHandle>(stream.stream()));
+      f->f.CallPacked(views.data(), static_cast<int32_t>(nargs), &result);
+    } else {
+      f->f.CallPacked(views.data(), static_cast<int32_t>(nargs), &result);
+    }
+    *out = vs_tvm_value{VS_TVM_NONE, 0, 0.0};
+    switch (result.type_index()) {
+      case kTVMFFINone:
+        break;
+      case kTVMFFIInt:
+        *out = vs_tvm_value{VS_TVM_INT, result.cast<int64_t>(), 0.0};
+        break;
+      case kTVMFFIBool:
+        *out = vs_tvm_value{VS_TVM_BOOL, result.cast<bool>() ? 1 : 0, 0.0};
+        break;
+      case kTVMFFIFloat:
+        *out = vs_tvm_value{VS_TVM_FLOAT, 0, result.cast<double>()};
+        break;
+      default:
+        throw std::runtime_error(f->name + " returned " + result.GetTypeKey() +
+                                 ", which vllm-sys does not convert");
+    }
   });
 }
 

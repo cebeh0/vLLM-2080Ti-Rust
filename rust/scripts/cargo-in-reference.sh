@@ -15,6 +15,12 @@
 #   RUSTPORT_TOOLCHAIN  directory with rustup/, cargo/ and py/cmake (default ~/rustport/toolchain)
 #   RUSTPORT_GPUS       value for docker --gpus (default all)
 #   RUSTPORT_JOBS       parallel compile jobs (default 2, host has 16 GB RAM)
+#   RUSTPORT_REFERENCE_CACHE
+#                       cache directory of the reference run (Triton cache,
+#                       FlashInfer JIT modules), mounted read-only at
+#                       /reference-cache and passed as VLLM_REFERENCE_CACHE;
+#                       tests that compare against it fail without it
+#                       (default: the reference installation on the ki-rig host)
 set -euo pipefail
 
 image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
@@ -25,6 +31,14 @@ workspace=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # The repository root is mounted as well: vllm-sys builds the fork's
 # docker/sm75/qwen4 sources.
 repo=$(cd "$workspace/.." && pwd)
+
+reference_cache=${RUSTPORT_REFERENCE_CACHE:-/opt/ki-server/vLLM-2080Ti-Definitive-0.3.5-post8/.cache/vllm-docker-cu130-0.34.0}
+cache_args=()
+if [[ -d $reference_cache ]]; then
+    cache_args=(-v "$reference_cache:/reference-cache:ro" -e VLLM_REFERENCE_CACHE=/reference-cache)
+else
+    echo "note: reference cache $reference_cache not found; tests against it will fail" >&2
+fi
 
 for required in "$toolchain/cargo/bin/cargo" "$toolchain/py/cmake/data/bin/cmake"; do
     if [[ ! -x $required ]]; then
@@ -40,4 +54,5 @@ exec docker run --rm --gpus "$gpus" --user "$(id -u):$(id -g)" \
     -e CMAKE=/toolchain/py/cmake/data/bin/cmake -e CMAKE_GENERATOR=Ninja \
     -e CARGO_BUILD_JOBS="$jobs" -e CMAKE_BUILD_PARALLEL_LEVEL="$jobs" \
     -v "$toolchain:/toolchain" -v "$repo:/repo" -w "/repo/$(basename "$workspace")" \
+    "${cache_args[@]}" \
     --entrypoint /toolchain/cargo/bin/cargo "$image" "$@"

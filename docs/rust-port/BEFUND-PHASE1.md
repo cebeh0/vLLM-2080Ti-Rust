@@ -10,7 +10,7 @@ Referenz: v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Host ki-rig,
 
 - `cargo` läuft im Referenz-Container (`rust/scripts/cargo-in-reference.sh`). Damit sind libtorch, CUDA und Compiler dieselben wie in der Referenz: torch 2.14.0+cu130, nvcc 13.0.88, gcc 13.3.
 - Rust 1.100.1 und CMake 3.31.10 liegen außerhalb des Images in `~/rustport/toolchain` und werden eingebunden.
-- Gates bei jedem Commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test`. Zuletzt waren alle drei grün, mit 38 Tests.
+- Gates bei jedem Commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test`. Zuletzt waren alle drei grün, mit 43 Tests.
 
 ## 2. Native Bibliotheken der Route
 
@@ -19,6 +19,7 @@ Referenz: v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Host ki-rig,
 | vLLM `_C`, `_moe_C`, Humming-Launcher | aus dem Image geladen, mit SHA-256-Prüfung | 20 Operator-Schemata gleich der Python-Ausgabe; `rms_norm` gegen Host-Rechnung, max. Abweichung 1,95e-3 (1 f16-ULP) |
 | `qwen4_sm75_qsa_wmma`, `qwen4_sm75_dcp_direct_fp32`, `_vllm_sm75_nvfp4_marlin` | aus dem Image geladen, mit SHA-256-Prüfung (0 Python-Symbole) | 3 Schemata gleich der Python-Ausgabe; kein `libpython` im Prozess |
 | `qwen4_sm75_gdn`, `qwen4_sm75_qsa_paged` | selbst gebaut als `libvllm_sm75_fork.so`, ohne pybind11-Block | siehe Abschnitt 3 |
+| FlashInfer `norm`, `sampling`, `topk`, `pcie_ipc_comm` | selbst gebaut als `libflashinfer_<modul>.so` (statt JIT), Aufruf über TVM-FFI | siehe Abschnitt 6 |
 
 ## 3. GDN und QSA paged ohne pybind11
 
@@ -114,8 +115,57 @@ Kernel auf dem Default-Stream starten auf dem Legacy-Stream 0, wie `torch.cuda.d
 
 Das Beispiel `examples/load_triton_cache.rs` lud alle 178 Varianten des Referenz-Caches auf GPU 0, nur lesend eingehängt. Bei allen stimmt die Parameterzahl mit der PTX überein, und alle enthalten sm_75-Code. 5 Varianten haben Spills, wie in der Referenz.
 
-## 6. Offen in Phase 1
+## 6. FlashInfer-Module ohne JIT
 
-- FlashInfer-0.7.3-Module `norm`, `sampling`, `topk`, `pcie_ipc_comm` ohne JIT
+FlashInfer 0.7.3 kompiliert seine CUDA-Module in der Referenz beim ersten Aufruf mit ninja nach `<cache>/flashinfer/0.7.3/75/cached_ops/<modul>/`. Der Referenzlauf (r6, `/proc/<pid>/maps` beider Worker) lädt vier davon: `norm`, `sampling`, `topk` und `pcie_ipc_comm`. Das ebenfalls gebaute `trtllm_utils` wird nicht geladen.
+
+**Was die Route aufruft** (Python-Traces r2, Worker-Prozesse):
+
+| Modul | Funktion | Aufrufer in der Referenz |
+|---|---|---|
+| `norm` | `gemma_rmsnorm` | QSA-Indexer (`qwen4_exp/nvidia/qsa_indexer.py`), im heißen Pfad |
+| `topk` | `radix_topk` | `flashinfer.top_k(sorted=True, deterministic=True)` im Logits-Prozessor; beim Start in die Decode-CUDA-Graphen aufgenommen, im heißen Pfad als Graph-Replay (`RadixTopKKernel_Unified`, `StableSortTopKByValueKernel`) |
+| `sampling` | `top_k_mask_logits`, `top_p_sampling_from_probs`, `top_k_top_p_sampling_from_logits` | FlashInfer-Sampler von vLLM, beim Start aufgewärmt; im gemessenen Lauf nicht im heißen Pfad |
+| `pcie_ipc_comm` | `pcie_ipc_all_reduce` u. a. | TP2-All-Reduce (`flashinfer.comm.pcie_ipc_ar`) |
+
+**Bau.** `cpp/CMakeLists.txt` übersetzt dieselben Quellen des Images (`flashinfer/data/csrc`, SHA-256 je Datei geprüft) mit den Flags der `build.ninja`-Dateien der Referenz, in derselben Reihenfolge. Pro Modul gibt es nur diese Unterschiede zur Referenz:
+
+- `-isystem` auf `$cuda_home/include` statt der CMake-Liste `CUDAToolkit_INCLUDE_DIRS`. Der Fork-Build verwendet jetzt ebenfalls diesen Pfad.
+- Die Module linken `libtvm_ffi` explizit und mit `-Wl,--no-undefined`. Im Python-Prozess der Referenz ist `libtvm_ffi` bereits geladen.
+
+**Maschinencode.** Alle 10 Cubins der vier Module sind byteidentisch mit den Modulen des Referenzlaufs, ohne Normalisierung der Modul-IDs (gleicher Quellpfad wie beim JIT):
+
+| Modul | Cubins | Größe (B) |
+|---|---|---|
+| `norm` | 2 | 2 365 696 + 1 464 |
+| `sampling` | 3 | 8 194 976 + 3 238 496 + 1 464 |
+| `topk` | 4 | 66 700 128 + 10 517 984 + 2 680 + 1 944 |
+| `pcie_ipc_comm` | 1 | 489 320 |
+
+**Aufruf ohne Python.** `vllm_sys::tvm` lädt die Module mit `tvm::ffi::Module::LoadFromFile`, wie `tvm_ffi.load_module`. Ein Aufruf übergibt Tensoren als `ffi::Tensor` aus DLPack (`at::toDLPackVersioned`). Während des Aufrufs steht der TVM-FFI-Umgebungs-Stream des Geräts des ersten CUDA-Tensors auf torchs aktuellem Stream; danach wird er zurückgesetzt. Das entspricht `TVMFFIPyFuncCall` von apache-tvm-ffi 0.1.11 für torch-Tensoren. `vllm_sys::flashinfer` prüft vor dem Laden den SHA-256 der eigenen Bibliothek. `enable_pdl` ist auf SM75 `false`, weil `device_support_pdl` Compute Capability ≥ 9 verlangt.
+
+**Nachweise.** `tests/flashinfer_ops.rs` hat 5 Tests:
+
+- Maschinencode wie oben. Zusätzlich sind die SHA-256 der Referenzmodule festgeschrieben.
+- Alle 42 exportierten Funktionen der Referenzmodule sind abrufbar. `libpython` ist nicht geladen.
+- Bitgleichheit in 13 Fällen gegen die Referenzmodule, aufgerufen über die Python-Bindung von tvm_ffi im Image (`tests/golden/flashinfer_reference.py`):
+  - `gemma_rmsnorm`: 64×128 und 7×256 (f16)
+  - `radix_topk`, sortiert und deterministisch: 1×131072 mit k = 8, 4×32000 mit k = 64, 2×131072 mit k = 256 (f16), also Ein-CTA- und Mehr-CTA-Pfad
+  - `top_k_mask_logits`: ein k für alle Zeilen und k pro Zeile
+  - `top_p_`, `top_k_` und `top_k_top_p_sampling_from_probs` mit festem Philox-Seed und -Offset
+  - `pcie_ipc_memop_supported` und `pcie_ipc_workspace_size` für TP2 und TP4
+- Der Aufruf läuft auf dem aktuellen Stream: Hinter einem 0,1-s-Sleep auf dem Seiten-Stream hat `gemma_rmsnorm` noch nicht geschrieben.
+- Fehler der Modulfunktionen kommen als `Error` zurück: falsche Argumentzahl, falscher Typ und `TVM_FFI_ICHECK`. Das Modul bleibt danach benutzbar.
+
+**Nicht in Phase 1 geprüft:** die All-Reduce selbst (`pcie_ipc_init`/`pcie_ipc_all_reduce`). Sie braucht zwei Ranks mit IPC-Puffern und wird in Phase 4 (TP2) gegen die Referenz verglichen. Die Python-Hüllen um die Modulfunktionen werden mit ihren Aufrufern portiert:
+
+- Puffer-Cache pro Stream für `row_states`
+- Philox-Offsets aus dem torch-Generator (`get_seed_and_offset`)
+- Backend-Auswahl in `flashinfer.top_k`
+
+`rust/scripts/cargo-in-reference.sh` hängt dafür das Cache-Verzeichnis des Referenzlaufs schreibgeschützt unter `/reference-cache` ein (`RUSTPORT_REFERENCE_CACHE`).
+
+## 7. Offen in Phase 1
+
 - `kernels-aot`: Triton-Varianten und Humming-Cubins vorkompilieren, mit Manifest
 - Liste der nicht vorkompilierbaren Triton-Kernel → Freigabe je Kernel

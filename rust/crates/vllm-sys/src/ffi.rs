@@ -37,6 +37,44 @@ pub(crate) struct VsStreamGuard {
     _private: [u8; 0],
 }
 
+/// Opaque `vs_tvm_module` (a `tvm::ffi::Module`).
+#[repr(C)]
+pub(crate) struct VsTvmModule {
+    _private: [u8; 0],
+}
+
+/// Opaque `vs_tvm_function` (a `tvm::ffi::Function`).
+#[repr(C)]
+pub(crate) struct VsTvmFunction {
+    _private: [u8; 0],
+}
+
+pub(crate) const VS_TVM_NONE: i32 = 0;
+pub(crate) const VS_TVM_INT: i32 = 1;
+pub(crate) const VS_TVM_BOOL: i32 = 2;
+pub(crate) const VS_TVM_FLOAT: i32 = 3;
+pub(crate) const VS_TVM_TENSOR: i32 = 4;
+pub(crate) const VS_TVM_INT_ARRAY: i32 = 5;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VsTvmArg {
+    pub(crate) kind: i32,
+    pub(crate) tensor: *const VsTensor,
+    pub(crate) i: i64,
+    pub(crate) f: f64,
+    pub(crate) ints: *const i64,
+    pub(crate) len: usize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct VsTvmValue {
+    pub(crate) kind: i32,
+    pub(crate) i: i64,
+    pub(crate) f: f64,
+}
+
 /// Opaque `vs_module` (a loaded `CUmodule`).
 #[repr(C)]
 pub(crate) struct VsModule {
@@ -231,6 +269,20 @@ extern "C" {
         config: *const VsLaunchConfig,
         args: *const VsKernelArg,
         nargs: usize,
+    ) -> i32;
+    pub(crate) fn vs_tvm_module_load(path: *const c_char, out: *mut *mut VsTvmModule) -> i32;
+    pub(crate) fn vs_tvm_module_free(m: *mut VsTvmModule);
+    pub(crate) fn vs_tvm_module_function(
+        m: *const VsTvmModule,
+        name: *const c_char,
+        out: *mut *mut VsTvmFunction,
+    ) -> i32;
+    pub(crate) fn vs_tvm_function_free(f: *mut VsTvmFunction);
+    pub(crate) fn vs_tvm_call(
+        f: *const VsTvmFunction,
+        args: *const VsTvmArg,
+        nargs: usize,
+        out: *mut VsTvmValue,
     ) -> i32;
     pub(crate) fn vs_stack_len(s: *const VsStack, out: *mut usize) -> i32;
     pub(crate) fn vs_stack_kind(s: *const VsStack, index: usize, out: *mut i32) -> i32;

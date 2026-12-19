@@ -2,8 +2,9 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 //
-// Builds libvllm_shim.so and libvllm_sm75_fork.so with CMake against libtorch
-// of the reference image.
+// Builds libvllm_shim.so, libvllm_sm75_fork.so and the FlashInfer modules
+// libflashinfer_{norm,sampling,topk,pcie_ipc_comm}.so with CMake against
+// libtorch, tvm_ffi and FlashInfer of the reference image.
 //
 // VLLM_TORCH_DIR        torch package directory (default: path inside the
 //                       reference image vllm-2080ti:0.3.5-post8-vllm0.34.0)
@@ -83,6 +84,20 @@ fn main() {
         "cargo:rustc-env=VLLM_SM75_FORK_SHA256={}",
         sha256_hex(&fork_lib)
     );
+
+    // FlashInfer modules, loaded at run time through TVM-FFI (vllm_sys::flashinfer).
+    for module in ["norm", "sampling", "topk", "pcie_ipc_comm"] {
+        let lib = lib_dir.join(format!("libflashinfer_{module}.so"));
+        let key = module.to_ascii_uppercase();
+        println!(
+            "cargo:rustc-env=VLLM_FLASHINFER_{key}_LIBRARY={}",
+            lib.display()
+        );
+        println!(
+            "cargo:rustc-env=VLLM_FLASHINFER_{key}_SHA256={}",
+            sha256_hex(&lib)
+        );
+    }
 
     println!("cargo:rustc-link-search=native={}", lib_dir.display());
     println!("cargo:rustc-link-lib=dylib=vllm_shim");
