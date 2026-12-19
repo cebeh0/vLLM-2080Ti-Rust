@@ -1,0 +1,90 @@
+# kernels-aot
+
+Vorkompilierte Laufzeit-Kernel der Referenzroute für den Rust-Port von
+vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+basierend auf Upstream-vLLM (github.com/vllm-project/vllm). Apache-2.0.
+
+Die Referenz erzeugt zur Laufzeit zwei Arten von Kernel:
+
+- **Triton 3.8.0** kompiliert je Kernel und Spezialisierung beim ersten Aufruf.
+- **Humming** (humming-kernels 0.1.20) erzeugt beim Start CUDA-Quelltext für
+  die MoE-GEMMs und übersetzt ihn mit NVRTC 13.0.
+
+Der Rust-Port hat zur Laufzeit kein Python. Deshalb werden beide Arten hier mit
+genau den Compilern des Referenz-Images vorab gebaut und gegen die Cubins der
+Referenz Byte für Byte geprüft. Python ist dabei nur Build-Abhängigkeit
+(Freigabe aus Phase 0).
+
+## Eingecheckt je Route
+
+`routes/<Profilpfad>/` spiegelt den Pfad des Profils unter `profiles/`:
+
+- `triton/specs.jsonl`: jede Triton-Spezialisierung, die eine erfasste
+  Referenzlauf erreicht hat. Dazu gehören Modul, Kernel, Quelldatei und -zeile,
+  Cache-Umgebung, die Spezialisierungsdaten von Triton und unter `expected` der
+  Cache-Schlüssel und SHA-256 der Referenz-Cubin.
+- `triton/rules.json`: Constexpr-Werte, die der Referenzcode aus
+  Laufzeitgrößen berechnet. Jeder Eintrag nennt die Quellstelle (siehe
+  `triton/enumerate.py`).
+- `humming/`: die von Humming erzeugten Quelltexte, Compiler-Aufrufe, Patches
+  und erwarteten Cubin-Hashes (siehe dort `README.md`).
+
+Erzeugte Cubins, Laufmitschnitte und Caches werden nicht eingecheckt.
+
+## Bauen
+
+```
+kernels-aot/build.sh routes/<Profilpfad> <Ausgabe>
+```
+
+Das Skript läuft im Referenz-Image ohne GPU-Gerät. Die NVIDIA-Container-Runtime
+stellt nur die Treiberbibliothek bereit, weil `vllm.vllm_flash_attn` beim Import
+seine CUDA-Erweiterung lädt:
+
+1. `triton/enumerate.py` ergänzt die erfassten Spezialisierungen um die
+   erreichbaren, die kein Lauf getroffen hat:
+   - Ganzzahlen und Zeiger, die Triton zur Laufzeit spezialisiert, in allen
+     Kombinationen;
+   - die Constexpr-Werte aus `rules.json`.
+2. `triton/build.py` kompiliert jede Spezialisierung so, wie
+   `JITFunction.preload()` es täte. Ziel und Cache-Umgebung kommen aus den
+   erfassten Daten. Erfasste Varianten müssen Schlüssel und Bytes der Referenz
+   treffen.
+3. `humming/build.py` spielt Hummings `nvrtc_compile`-Aufruf an denselben
+   Pfaden nach. Danach wendet es die Patches in derselben Reihenfolge an und
+   prüft den SHA-256.
+
+Die Ausgabe hat das Layout eines Triton-Caches (`<Schlüssel>/<name>.cubin`,
+`.json`) und je Humming-Kernel ein Verzeichnis `<hash>/` mit `kernel.cubin`
+und `runtime.json`.
+- `vllm_sys::triton` lädt die Triton-Kernel.
+- `vllm_sys::cubin` lädt die Humming-Kernel. Es wählt die Funktion wie Humming
+  über `cubin::kernel_names`.
+
+Zur Prüfung auf dem Zielrechner laden beide Beispiele alles:
+`cargo run --example load_triton_cache` und
+`cargo run --example load_humming_kernels`.
+
+## Erfassen (neue Route oder neue Referenz)
+
+1. `capture/capture.sh <lauf> <modus>` startet die Route auf ki-rig im
+   Referenz-Image. Die Basis ist die Trace-Kopie des Forks aus Phase 0, die
+   Produktions-Checkout und -Caches unberührt lässt.
+   - `workload.py` deckt die Pfade ab, die Varianten auswählen.
+   - `sitecustomize.py` schreibt je Serverprozess mit:
+     - jede Triton-Spezialisierung (`jit_cache_hook`),
+     - jedes vorbereitete Humming-Kernelobjekt,
+     - jeden `patch_cubin`-Aufruf.
+   - Den Humming-Cache des Containers kopiert das Skript vor dem Stoppen.
+
+   Die Modi wählen verschiedene Kernel (`fast` schaltet die SM75-Abstimmung
+   ein). Deshalb wird jeder Modus erfasst.
+2. `triton/collect.py` führt die Läufe zur Liste der Spezialisierungen
+   zusammen.
+3. `triton/build.py --reference <Referenz-Cache> --annotate specs.jsonl`
+   trägt die Referenz-Cubins als `expected` ein.
+4. `humming/collect.py` prüft je Kernel den Cache-Hash und schreibt das
+   Routenverzeichnis `humming/`.
+5. `triton/analyze.py` zeigt je Kernel, welche Teile der Spezialisierung
+   zwischen Varianten wechseln. Damit lassen sich `rules.json` und die
+   Ergänzung prüfen.

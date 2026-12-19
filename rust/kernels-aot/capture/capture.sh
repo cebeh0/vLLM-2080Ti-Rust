@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# Kernel capture run (kernels-aot). Starts the reference route Qwen4-35B-A3B
+# NVFP4, DFlash2 n=7, FP8 KV, TP2 in the given mode with the same launcher
+# arguments as the Phase-0 measurements (docs/rust-port/phase0/measure.sh),
+# drives it with workload.py and collects:
+#   trace/triton/<pid>.jsonl  every Triton specialization each server process
+#                             compiled or loaded (capture/sitecustomize.py)
+#   trace/humming/<pid>.jsonl every prepared Humming kernel object and every
+#                             patch_cubin call (capture/sitecustomize.py)
+#   humming/                  the Humming NVRTC cache of the run (kernel.cu,
+#                             signature.txt, kernel.cubin per kernel)
+#   requests.jsonl, server-full.log, launcher.log, env.txt
+#
+# Runs on the fork copy prepared by docs/rust-port/phase0/prepare_trace_fork.sh
+# ($RUSTPORT_BASE/ref-fork): it forwards RUSTPORT_TRACE_DIR into the server
+# container and puts $RUSTPORT_TRACE_DIR/site on PYTHONPATH. The production
+# checkout and its caches are not touched. Stops the container afterwards.
+#
+# Usage: capture.sh <run-name> <safe|normal|fast|aggressive>
+set -euo pipefail
+RUN=$1 MODE=$2
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+BASE=${RUSTPORT_BASE:-$HOME/rustport}
+FORK=$BASE/ref-fork
+IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
+MODELS=/opt/ki-server/models
+MODEL=$MODELS/Qwen4-35B-A3B-UNCENSORED-NVFP4
+DRAFT=$MODELS/Qwen4-35B-A3B-Dflash2
+SERVED=Qwen4-35B-A3B-UNCENSORED-NVFP4
+PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
+case $MODE in safe|normal|fast|aggressive) ;; *) echo "unknown mode $MODE" >&2; exit 64 ;; esac
+[[ -f "$FORK/launcher.sh" ]] || { echo "missing trace fork copy: $FORK" >&2; exit 1; }
+grep -q RUSTPORT_TRACE_DIR "$FORK/tools/docker_runtime.sh" || { echo "$FORK lacks the trace hook" >&2; exit 1; }
+MAX_MODEL_LEN=$(sed -n 's/^MAX_MODEL_LEN=//p' "$FORK/profiles/$PROFILE")
+OUT=$BASE/capture/$RUN
+[[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
+
+# Nothing else may use the GPUs.
+if systemctl is-active --quiet llama-swap; then echo "llama-swap is active" >&2; exit 2; fi
+while IFS=', ' read -r idx used; do
+  (( used < 300 )) || { echo "GPU $idx busy (${used} MiB)" >&2; exit 3; }
+done < <(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits)
+
+TD=$OUT/trace
+mkdir -p "$TD/site"
+cp "$HERE/sitecustomize.py" "$TD/site/"
+echo startup >"$TD/PHASE"
+{
+  date -Is
+  echo "run=$RUN mode=$MODE fork=$FORK"
+  echo "fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
+  echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
+  echo "max_model_len=$MAX_MODEL_LEN"
+  nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
+} >"$OUT/env.txt" 2>&1
+
+CID=""
+cleanup() {
+  if [[ -n "$CID" ]]; then
+    docker stop -t 60 "$CID" >/dev/null 2>&1 || true
+    docker rm "$CID" >/dev/null 2>&1 || true
+  fi
+  rm -f "$FORK/run-logs/vllm-$(basename "$MODEL").pid" "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container"
+}
+trap cleanup EXIT
+
+export SKIP_STARTUP_SMOKE=1
+export RUSTPORT_TRACE_DIR=$TD
+cd "$FORK"
+if ! ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
+    --mode "$MODE" --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
+    --service-scope local --port 8000 --start-timeout 2400 \
+    --set ENABLE_AUTO_TOOL_CHOICE=1 --speculative-model "$DRAFT" --ple-placement ssd \
+    </dev/null >"$OUT/launcher.log" 2>&1; then
+  echo "launcher failed" >&2; tail -n 40 "$OUT/launcher.log" >&2
+  CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container" 2>/dev/null || true)
+  exit 4
+fi
+CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container")
+for _ in $(seq 1 2400); do
+  curl -fsS -o /dev/null http://127.0.0.1:8000/health && break
+  sleep 1
+done
+
+RC=0
+docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  --mount "type=bind,source=$HERE,target=/rp-capture,readonly" \
+  --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
+  --mount "type=bind,source=$OUT,target=$OUT" \
+  --entrypoint python3 "$IMAGE" /rp-capture/workload.py \
+  --model-dir "$MODEL" --served-name "$SERVED" --trace-dir "$TD" \
+  --out "$OUT/requests.jsonl" --max-model-len "$MAX_MODEL_LEN" 2>&1 | tee "$OUT/client.log" || RC=$?
+
+# Humming keeps its NVRTC cache in the container's /tmp.
+mkdir -p "$OUT/humming"
+docker exec "$CID" sh -c 'cd /tmp/.humming 2>/dev/null && tar -cf - cache' | tar -C "$OUT/humming" -xf - || true
+docker logs "$CID" >"$OUT/server-full.log" 2>&1 || true
+echo "done: $OUT (client exit $RC)"
+exit "$RC"

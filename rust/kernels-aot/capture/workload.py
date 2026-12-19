@@ -1,0 +1,236 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+"""Request workload for the kernel capture run (kernels-aot).
+
+Drives a running reference server of the route through the code paths that
+select Triton and Humming kernel variants: exact prompt lengths around the
+specialization boundaries (value 1, multiples of 16, the 32-row and 4096-token
+limits of the SM75 QSA prefill, the 4096-token chunk), prefix-cache hits,
+long decode, every sampling path of the OpenAI API, images of several sizes
+and long contexts up to the route's MAX_MODEL_LEN. Each phase name is written
+to <trace-dir>/PHASE, which capture/sitecustomize.py stores with every
+captured specialization.
+
+Prompts are token IDs drawn from ordinary words with a per-request seed, so
+no request hits the prefix cache unless the phase means it to.
+
+Usage: workload.py --model-dir DIR --served-name NAME --trace-dir DIR
+                   --out FILE [--port 8000] [--max-model-len N]
+"""
+import argparse
+import base64
+import io
+import json
+import random
+import sys
+import time
+from pathlib import Path
+
+import requests
+from PIL import Image, ImageDraw
+from transformers import AutoTokenizer
+
+WORDS = (
+    "the of and to in is was for on that with as by at from his her an were are which this be "
+    "or had not but have one all their they there been has more when who will would no if out so "
+    "said what up its about into than them can only other new some could time these two may then "
+    "do first any my now such like our over man me even most made after also did many before must "
+    "through back years where much your way well down should because each just those people how "
+    "too little state good very make world still own see men work long get here between both life "
+    "being under never day same another know while last might us great old year off come since "
+    "against go came right used take three"
+).split()
+
+# Prompt lengths in tokens. Every length up to 17 (prompts of at most 1 + 7
+# tokens run as decode requests, and the QSA indexer specializes on their
+# query length), around multiples of 16, around the 32-row bound and the
+# 4096-token limit of the SM75 short QSA prefill, around the 4096-token chunk,
+# then powers of two up to the long-context phase.
+LENGTHS = [
+    *range(1, 18), 31, 32, 33, 34, 47, 48, 49, 63, 64, 65, 100, 127, 128, 129,
+    255, 256, 257, 300, 511, 512, 513, 1000, 1023, 1024, 1025, 2047, 2048, 2049, 3000, 4063,
+    4064, 4095, 4096, 4097, 5000, 8191, 8192, 8193, 12289, 16384, 32768, 65537,
+]
+
+
+class Workload:
+    def __init__(self, args):
+        self.args = args
+        self.base = f"http://127.0.0.1:{args.port}/v1"
+        self.tok = AutoTokenizer.from_pretrained(args.model_dir, trust_remote_code=True)
+        self.vocab = sorted({i for w in WORDS for i in self.tok.encode(" " + w, add_special_tokens=False)})
+        self.out = open(args.out, "a", encoding="utf-8")
+        self.seed = 0
+
+    def phase(self, name: str) -> None:
+        Path(self.args.trace_dir, "PHASE").write_text(name + "\n")
+        time.sleep(1.0)
+        print(f"== {name}", flush=True)
+
+    def tokens(self, n: int, seed: int | None = None) -> list[int]:
+        if seed is None:
+            self.seed += 1
+            seed = 1_000_000 + self.seed
+        rng = random.Random(seed)
+        return [rng.choice(self.vocab) for _ in range(n)]
+
+    def post(self, label: str, endpoint: str, payload: dict) -> dict:
+        start = time.perf_counter()
+        error = None
+        usage = {}
+        try:
+            r = requests.post(f"{self.base}/{endpoint}", json=payload, timeout=3600)
+            body = r.json()
+            if r.status_code != 200:
+                error = f"HTTP {r.status_code}: {json.dumps(body)[:300]}"
+            usage = body.get("usage") or {}
+        except Exception as exc:  # noqa: BLE001 - recorded, the run goes on
+            error = f"{type(exc).__name__}: {exc}"
+        rec = {
+            "label": label,
+            "endpoint": endpoint,
+            "prompt_tokens": usage.get("prompt_tokens"),
+            "completion_tokens": usage.get("completion_tokens"),
+            "wall_s": round(time.perf_counter() - start, 3),
+            "error": error,
+        }
+        self.out.write(json.dumps(rec) + "\n")
+        self.out.flush()
+        print(f"{label:>24}: {rec['prompt_tokens']}+{rec['completion_tokens']} "
+              f"{rec['wall_s']}s {error or ''}", flush=True)
+        return rec
+
+    def complete(self, label: str, prompt: list[int], max_tokens: int, **sampling) -> dict:
+        payload = {
+            "model": self.args.served_name,
+            "prompt": prompt,
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+            "ignore_eos": True,
+        }
+        payload.update(sampling)
+        return self.post(label, "completions", payload)
+
+    def chat(self, label: str, content, max_tokens: int, **extra) -> dict:
+        payload = {
+            "model": self.args.served_name,
+            "messages": [{"role": "user", "content": content}],
+            "max_tokens": max_tokens,
+            "temperature": 0.0,
+        }
+        payload.update(extra)
+        return self.post(label, "chat/completions", payload)
+
+    def run(self) -> None:
+        a = self.args
+        self.phase("lengths")
+        for n in LENGTHS:
+            self.complete(f"len-{n}", self.tokens(n), 8)
+
+        self.phase("decode")
+        self.complete("decode-64+1500", self.tokens(64), 1500)
+        self.complete("decode-4000+300", self.tokens(4000), 300)
+
+        self.phase("prefix")
+        base = self.tokens(6000)
+        self.complete("prefix-base-6000", base, 8)
+        self.complete("prefix-hit+50", base + self.tokens(50), 8)
+        self.complete("prefix-hit+4100", base + self.tokens(4100), 8)
+        self.complete("prefix-hit+0", base, 8)
+        short = self.tokens(700)
+        self.complete("prefix-short-700", short, 8)
+        self.complete("prefix-short-hit+40", short + self.tokens(40), 8)
+
+        self.phase("sampling")
+        p = self.tokens(200)
+        cases = [
+            ("temp-0.7", dict(temperature=0.7)),
+            ("top-p-0.9", dict(temperature=1.0, top_p=0.9)),
+            ("top-k-20", dict(temperature=1.0, top_k=20)),
+            ("top-k-top-p", dict(temperature=0.6, top_k=50, top_p=0.95)),
+            ("min-p-0.05", dict(temperature=1.0, min_p=0.05)),
+            ("rep-penalty", dict(temperature=0.0, repetition_penalty=1.1)),
+            ("pres-freq", dict(temperature=0.8, presence_penalty=0.5, frequency_penalty=0.5)),
+            ("seed-42", dict(temperature=0.8, seed=42)),
+            # Top-k logprob width is next_power_of_2(k + 1) for k up to max_logprobs = 20.
+            ("logprobs-0", dict(logprobs=0)),
+            ("logprobs-1", dict(logprobs=1)),
+            ("logprobs-2", dict(logprobs=2)),
+            ("logprobs-5", dict(logprobs=5)),
+            ("logprobs-10", dict(logprobs=10)),
+            ("logprobs-20-temp", dict(temperature=1.0, logprobs=20)),
+            ("n-2", dict(temperature=0.8, n=2)),
+            ("logit-bias", dict(logit_bias={str(self.vocab[0]): 5.0})),
+            ("min-tokens", dict(temperature=0.7, min_tokens=32, ignore_eos=False)),
+            ("prompt-logprobs", dict(prompt_logprobs=1)),
+            ("prompt-logprobs-20", dict(prompt_logprobs=20)),
+        ]
+        for label, sampling in cases:
+            self.complete(label, p, 64, **sampling)
+
+        self.phase("chat")
+        self.chat("chat-thinking", "Explain in two sentences why the sky is blue.", 192)
+        self.chat("chat-no-thinking", "Name three prime numbers.", 64,
+                  chat_template_kwargs={"enable_thinking": False})
+        tools = [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Weather for a city",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                               "required": ["city"]},
+            },
+        }]
+        self.chat("chat-tool", "What is the weather in Berlin? Use the tool.", 128, tools=tools,
+                  tool_choice="auto", chat_template_kwargs={"enable_thinking": False})
+
+        self.phase("image")
+        for w, h in ((256, 256), (300, 300), (512, 384), (1024, 1024), (2000, 500), (640, 1600)):
+            self.chat(f"image-{w}x{h}", [
+                {"type": "text", "text": "Describe the picture in one sentence."},
+                {"type": "image_url", "image_url": {"url": picture(w, h)}},
+            ], 32, chat_template_kwargs={"enable_thinking": False})
+        self.chat("image-two", [
+            {"type": "text", "text": "Compare the two pictures."},
+            {"type": "image_url", "image_url": {"url": picture(256, 320)}},
+            {"type": "image_url", "image_url": {"url": picture(800, 600)}},
+        ], 32, chat_template_kwargs={"enable_thinking": False})
+
+        self.phase("long")
+        for n in (131072, 262144):
+            self.complete(f"long-{n}", self.tokens(n), 16)
+        if a.max_model_len:
+            n = a.max_model_len - 64
+            self.complete(f"max-{n}", self.tokens(n), 32)
+        self.phase("done")
+
+
+def picture(w: int, h: int) -> str:
+    img = Image.new("RGB", (w, h), (240, 240, 230))
+    d = ImageDraw.Draw(img)
+    for i in range(0, max(w, h), 37):
+        d.line([(i, 0), (0, i)], fill=(i % 255, 80, 160), width=3)
+    d.rectangle([w // 4, h // 4, w // 2, h // 2], outline=(20, 20, 20), width=4)
+    d.text((10, 10), f"{w}x{h}", fill=(0, 0, 0))
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--model-dir", required=True)
+    ap.add_argument("--served-name", required=True)
+    ap.add_argument("--trace-dir", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--max-model-len", type=int, default=0,
+                    help="also send one prompt of MAX_MODEL_LEN - 64 tokens")
+    args = ap.parse_args()
+    Workload(args).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
