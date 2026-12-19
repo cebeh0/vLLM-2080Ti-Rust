@@ -1,0 +1,6 @@
+# Generated sources and recorded specializations must stay byte-identical
+# (Humming hashes kernel.cu; NVRTC compiles exactly these bytes).
+* -text
+# Humming generates the trailing blanks in these files.
+**/humming/kernels/** -whitespace
+**/humming/shims/** -whitespace
