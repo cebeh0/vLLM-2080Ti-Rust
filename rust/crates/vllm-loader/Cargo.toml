@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+
+[package]
+name = "vllm-loader"
+description = "safetensors checkpoints: index, tensor reads and tensor-parallel shards"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }
+vllm-sys = { path = "../vllm-sys" }
+
+[lints]
+workspace = true

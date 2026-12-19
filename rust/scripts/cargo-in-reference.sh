@@ -15,6 +15,13 @@
 #   RUSTPORT_TOOLCHAIN  directory with rustup/, cargo/ and py/cmake (default ~/rustport/toolchain)
 #   RUSTPORT_GPUS       value for docker --gpus (default all)
 #   RUSTPORT_JOBS       parallel compile jobs (default 8; ki-rig has 12 cores, 64 GB RAM)
+#   RUSTPORT_MODEL_DIR  checkpoint of the route, mounted read-only at the same
+#                       path and passed on (default: the Qwen4-35B-A3B NVFP4
+#                       checkpoint on the ki-rig host); tests that read it fail
+#                       without it
+#   RUSTPORT_PARITY_DIR parity reference results (rust/parity), mounted
+#                       read-only at the same path and passed on
+#                       (default ~/rustport/parity)
 #   RUSTPORT_REFERENCE_CACHE
 #                       cache directory of the reference run (Triton cache,
 #                       FlashInfer JIT modules), mounted read-only at
@@ -38,6 +45,17 @@ if [[ -d $reference_cache ]]; then
     cache_args=(-v "$reference_cache:/reference-cache:ro" -e VLLM_REFERENCE_CACHE=/reference-cache)
 else
     echo "note: reference cache $reference_cache not found; tests against it will fail" >&2
+fi
+
+model_dir=${RUSTPORT_MODEL_DIR:-/opt/ki-server/models/Qwen4-35B-A3B-UNCENSORED-NVFP4}
+if [[ -d $model_dir ]]; then
+    cache_args+=(-v "$model_dir:$model_dir:ro" -e RUSTPORT_MODEL_DIR="$model_dir")
+else
+    echo "note: checkpoint $model_dir not found; tests that read it will fail" >&2
+fi
+parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
+if [[ -d $parity_dir ]]; then
+    cache_args+=(-v "$parity_dir:$parity_dir:ro" -e RUSTPORT_PARITY_DIR="$parity_dir")
 fi
 
 for required in "$toolchain/cargo/bin/cargo" "$toolchain/py/cmake/data/bin/cmake"; do

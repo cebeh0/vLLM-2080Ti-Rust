@@ -208,6 +208,66 @@ impl Tensor {
         Self::from_raw(raw)
     }
 
+    /// Contiguous tensor of any dtype holding a copy of `bytes`, which must be
+    /// exactly the product of `sizes` elements of `dtype` in row-major order
+    /// and native (little-endian) byte order.
+    pub fn from_bytes(bytes: &[u8], sizes: &[i64], dtype: DType, device: Device) -> Result<Self> {
+        let mut numel: i64 = 1;
+        for &s in sizes {
+            if s < 0 {
+                return Err(Error::new(format!("negative size in {sizes:?}")));
+            }
+            numel = numel
+                .checked_mul(s)
+                .ok_or_else(|| Error::new(format!("element count of {sizes:?} overflows")))?;
+        }
+        let expected = usize::try_from(numel)
+            .ok()
+            .and_then(|n| n.checked_mul(dtype.size_in_bytes()))
+            .ok_or_else(|| Error::new(format!("byte size of {sizes:?} overflows")))?;
+        if bytes.len() != expected {
+            return Err(Error::new(format!(
+                "{} bytes given for {sizes:?} of {dtype:?}, which needs {expected}",
+                bytes.len()
+            )));
+        }
+        let (device_type, device_index) = device.to_raw();
+        let mut raw = ptr::null_mut();
+        // SAFETY: bytes points to bytes.len() readable bytes and sizes to
+        // sizes.len() readable i64 values; the shim copies synchronously and
+        // keeps no pointer to either. raw is a valid out-pointer.
+        let status = unsafe {
+            ffi::vs_tensor_from_host(
+                bytes.as_ptr().cast::<c_void>(),
+                bytes.len(),
+                sizes.as_ptr(),
+                sizes.len(),
+                dtype.to_raw(),
+                device_type,
+                device_index,
+                &mut raw,
+            )
+        };
+        check(status)?;
+        Self::from_raw(raw)
+    }
+
+    /// Copies the bytes of the tensor (in row-major order) to the host,
+    /// whatever its dtype.
+    pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        let numel = usize::try_from(self.numel()?)
+            .map_err(|_| Error::new("tensor reports a negative element count"))?;
+        let mut out = vec![0u8; numel * self.dtype()?.size_in_bytes()];
+        // SAFETY: out owns out.len() writable bytes; every byte pattern is a
+        // valid u8. The shim checks that the tensor holds exactly that many
+        // bytes before it writes.
+        let status = unsafe {
+            ffi::vs_tensor_to_host(self.as_ptr(), out.as_mut_ptr().cast::<c_void>(), out.len())
+        };
+        check(status)?;
+        Ok(out)
+    }
+
     /// Copies the tensor (in row-major order) to the host.
     pub fn to_vec<T: Element>(&self) -> Result<Vec<T>> {
         let dtype = self.dtype()?;

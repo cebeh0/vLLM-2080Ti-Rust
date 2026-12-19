@@ -4,7 +4,7 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/vllm-sys"]
+members = ["crates/vllm-sys", "crates/vllm-loader"]
 
 [workspace.package]
 version = "0.1.0"

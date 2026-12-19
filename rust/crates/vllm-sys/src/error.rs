@@ -7,14 +7,15 @@ use std::fmt;
 
 use crate::ffi;
 
-/// Failure reported by libtorch, the shim, or argument checks in this crate.
+/// Failure reported by libtorch, the shim, argument checks in this crate, or
+/// the crates of the port built on it (which share this error type).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
     message: String,
 }
 
 impl Error {
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
         }
