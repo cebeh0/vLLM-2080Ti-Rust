@@ -26,11 +26,14 @@ case $KIND in prod) FORK=$PROD ;; trace) FORK=$BASE/ref-fork ;; *) exit 64 ;; es
 OUT=$BASE/runs/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 
-# Preconditions: nothing else on the GPUs, llama-swap stopped.
+# Preconditions: nothing else on the GPUs, llama-swap stopped, agreed power
+# limit set (ki-rig-gpu.service lowers it to 170 W at boot).
+POWER_W=${RP_POWER_LIMIT_W:-260}
 if systemctl is-active --quiet llama-swap; then echo "llama-swap is active" >&2; exit 2; fi
-while IFS=', ' read -r idx used; do
+while IFS=', ' read -r idx used limit; do
   (( used < 300 )) || { echo "GPU $idx busy (${used} MiB)" >&2; exit 3; }
-done < <(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits)
+  [[ "${limit%%.*}" == "$POWER_W" ]] || { echo "GPU $idx power limit ${limit} W, expected ${POWER_W} W" >&2; exit 5; }
+done < <(nvidia-smi --query-gpu=index,memory.used,power.limit --format=csv,noheader,nounits)
 mkdir -p "$OUT"
 
 {
@@ -41,6 +44,9 @@ mkdir -p "$OUT"
   nvidia-smi --query-gpu=index,name,uuid,driver_version,power.limit,clocks.max.sm,pcie.link.gen.current,pcie.link.width.current --format=csv
   nvidia-smi topo -m
   uname -sr; nproc; free -m | head -2
+  # Page cache decides how fast the weights load once RAM exceeds the checkpoint.
+  echo "model_dir_bytes=$(du -sb "$MODEL" | cut -f1)"
+  grep -E '^(MemTotal|Cached|Buffers):' /proc/meminfo
 } >"$OUT/env.txt" 2>&1
 
 nvidia-smi --query-gpu=timestamp,index,memory.used,utilization.gpu,power.draw,clocks.sm,temperature.gpu \
@@ -97,6 +103,7 @@ cp "$(ls -t "$FORK"/run-logs/vllm-*.log | head -1)" "$OUT/server.log" 2>/dev/nul
 PIDS=$(docker top "$CID" -eo pid,args | awk 'NR>1 {pid=$1; $1=""; gsub(/[;:]/," "); sub(/^ /,""); printf "%s:%s;", pid, substr($0,1,60)}')
 echo "$PIDS" | tr ';' '\n' >"$OUT/pids.txt"
 
+CLIENT_RC=0
 docker run --rm --network host --pid host --user "$(id -u):$(id -g)" -e HOME=/tmp \
   -e RP_PIDS="$PIDS" \
   --mount "type=bind,source=$FORK/tools,target=/rp-tools,readonly" \
@@ -105,8 +112,19 @@ docker run --rm --network host --pid host --user "$(id -u):$(id -g)" -e HOME=/tm
   --mount "type=bind,source=$OUT,target=$OUT" \
   --entrypoint python3 "$IMAGE" /rp-bench/bench_client.py \
   --run "$RUN" --mode "$MODE" --model-dir "$MODEL" --served-name "$SERVED" \
-  --out "$OUT/requests.jsonl" "${CLIENT_TRACE[@]}" 2>&1 | tee "$OUT/client.log"
+  --out "$OUT/requests.jsonl" "${CLIENT_TRACE[@]}" 2>&1 | tee "$OUT/client.log" || CLIENT_RC=$?
+
+# Native libraries mapped per server process, and kernels generated at run time
+# (Triton cache, TorchInductor output, FlashInfer JIT modules).
+docker exec "$CID" sh -c 'for p in /proc/[0-9]*; do
+    c=$(tr "\0" " " <"$p/cmdline" 2>/dev/null | cut -c1-100); [ -n "$c" ] || continue
+    echo "== ${p#/proc/} $c"; awk "\$6 ~ /\\.so/ {print \$6}" "$p/maps" 2>/dev/null | sort -u
+  done' >"$OUT/maps.txt" 2>&1 || true
+docker exec "$CID" sh -c 'for d in /tmp "$HOME/.cache" "$HOME/.triton" "${VLLM_CACHE_ROOT:-}" "${TRITON_CACHE_DIR:-}"; do
+    [ -n "$d" ] && [ -d "$d" ] && find "$d" -type f \( -name "*.cubin" -o -name "*.so" -o -name "*.ptx" -o -name "*.py" -path "*inductor*" \) -printf "%s\t%p\n"
+  done 2>/dev/null' >"$OUT/runtime-artifacts.tsv" 2>&1 || true
 
 # Server log after the requests (spec-decode metrics, warnings).
 docker logs "$CID" >"$OUT/server-full.log" 2>&1 || true
-echo "done: $OUT"
+echo "done: $OUT (client exit $CLIENT_RC)"
+exit "$CLIENT_RC"

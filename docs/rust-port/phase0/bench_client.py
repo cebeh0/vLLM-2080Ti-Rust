@@ -48,6 +48,21 @@ def cpu_times(pids: list[tuple[int, str]]) -> dict[str, float]:
     return times
 
 
+def memory_mib(pids: list[tuple[int, str]]) -> dict[str, dict[str, float]]:
+    """Resident set (VmRSS) and its peak since process start (VmHWM), in MiB."""
+    out = {}
+    for pid, label in pids:
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                rows = dict(line.split(":", 1) for line in f if ":" in line)
+            out[f"{pid}:{label}"] = {
+                key: round(int(rows[key].split()[0]) / 1024, 1) for key in ("VmRSS", "VmHWM")
+            }
+        except (OSError, KeyError, ValueError):
+            continue
+    return out
+
+
 def repeat_prompt(tok, prompt_tokens: int, gen_tokens: int, variant: str):
     pattern = tok.encode(REPEAT_TEXT, add_special_tokens=False)
     prefix = tok.encode(f"{variant}\n", add_special_tokens=False) if variant else []
@@ -166,6 +181,7 @@ class Client:
             "decode_tok_s": decode_tok_s,
             "wall_s": wall,
             "server_cpu_s": {k: round(cpu1[k] - cpu0[k], 3) for k in cpu1 if k in cpu0},
+            "server_mem_mib": memory_mib(self.pids),
             "content_sample": text[:300],
         }
         if expected is not None:
@@ -212,11 +228,17 @@ def main() -> None:
 
     if args.trace_dir:
         eager = args.mode == "safe"
+        # Without full CUDA graphs (safe, normal) every kernel launch is a
+        # trace event; exporting 1024 decode tokens then needs more than the
+        # 15 GiB host RAM (two workers were OOM-killed in stop_profile).
+        with open("/proc/meminfo") as f:
+            mem_gib = int(f.readline().split()[1]) / 2**20
+        long_window = args.mode in ("fast", "aggressive") or mem_gib >= 48
         c.phase("hot")
         for label, p, g in (
             ("p1-4k", 4096, 128),
             ("p2-32k", 32768, 128 if eager else 512),
-            ("p3-dec", 128, 1024),
+            ("p3-dec", 128, 1024 if long_window else 256),
         ):
             c.profile("start")
             c.completion(label, p, g)
