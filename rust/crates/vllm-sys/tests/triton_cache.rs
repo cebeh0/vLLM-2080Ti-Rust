@@ -4,8 +4,9 @@
 
 //! Variant selection of `TritonCache` over a kernels-aot build
 //! (RUSTPORT_TRITON_AOT, mounted by cargo-in-reference.sh): for every built
-//! variant, the arguments a Python caller would pass for its specialization
-//! must select exactly that variant. Host tensors only, no GPU.
+//! variant Triton can reach, the arguments a Python caller would pass for its
+//! specialization must select exactly that variant. Host tensors only, no
+//! GPU.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -86,6 +87,7 @@ fn every_built_variant_is_selected_by_its_own_arguments() {
     }
     let mut pointers: HashMap<DType, Pointers> = HashMap::new();
     let mut checked = 0;
+    let mut skipped = 0;
     for line in std::fs::read_to_string(dir.join("manifest.jsonl"))
         .unwrap()
         .lines()
@@ -114,6 +116,23 @@ fn every_built_variant_is_selected_by_its_own_arguments() {
             d
         };
         let kernel_params = &params[name];
+        // kernels-aot's enumerate.py combines divisibility and the value 1
+        // without knowing do_not_specialize(_on_alignment); variants that
+        // need such a specialization of such a parameter are never selected
+        // by Triton and are only counted.
+        let flag = |i: usize, key: &str| kernel_params[i][key].as_bool().unwrap_or(false);
+        let unreachable = signature.values().enumerate().any(|(i, ty)| {
+            if flag(i, "constexpr") {
+                return false;
+            }
+            let dns = flag(i, "do_not_specialize");
+            let dnsa = flag(i, "do_not_specialize_on_alignment");
+            (divisible[i] && (dns || dnsa)) || (ty == "constexpr" && dns)
+        });
+        if unreachable {
+            skipped += 1;
+            continue;
+        }
         for (ty, _) in signature.values().filter_map(|t| t.as_str()).zip(0..) {
             if let Some(dt) = ty.strip_prefix('*') {
                 pointers
@@ -165,5 +184,5 @@ fn every_built_variant_is_selected_by_its_own_arguments() {
         checked += 1;
     }
     assert!(checked > 0);
-    eprintln!("{checked} variants select themselves");
+    eprintln!("{checked} variants select themselves, {skipped} are unreachable");
 }
