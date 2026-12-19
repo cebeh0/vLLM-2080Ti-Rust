@@ -61,15 +61,16 @@ Es gibt kleine Commits je Arbeitsschritt auf eigenem Branch.
 - **Aus dem Image geladen**, nicht neu gebaut (Entscheidung vom 2026-12-19): vLLM `_C` und `_moe_C` (inkl. Custom-All-Reduce) sowie der Humming-Launcher.
   - Diese Bibliotheken brauchen kein Python. Ihr einziges Python-Symbol `PyModule_Create2` wird nie aufgerufen.
   - Die Kernel sind damit bitgleich zur Referenz.
+- Ebenfalls aus dem Image geladen (Präzisierung vom 2026-12-19, nach Prüfung der Symboltabellen): die Fork-Bibliotheken `qwen4_sm75_qsa_wmma`, `qwen4_sm75_dcp_direct_fp32` und `_vllm_sm75_nvfp4_marlin`. Sie registrieren ihre Operatoren über `TORCH_LIBRARY` und haben kein einziges Python-Symbol.
 - Aus Quelltext gebaut werden:
-  - Fork-Erweiterungen GDN, QSA paged/WMMA, DCP direct, Marlin, ohne pybind-Block. Die Image-Fassungen sind pybind11-Module und brauchen Python.
+  - Fork-Erweiterungen GDN (`gdn_checkpoints.cu`) und QSA paged (`qsa_sm75_paged.cu`), ohne pybind-Block. Nur diese beiden Image-Fassungen sind pybind11-Module und brauchen Python.
   - FlashInfer-0.7.3-Module `norm`, `sampling`, `topk`, `pcie_ipc_comm` als AOT
   - Cubin-Lader über die Treiber-API
 - NCCL kommt als `libnccl.so.2` aus dem Image.
 - `kernels-aot`: Build-Rezept für alle Triton-Varianten der Route (Variantenraum je Kernel aufgezählt) und die Humming-Cubins, mit Manifest.
 - Nachweise:
   - SHA-256 der geladenen Image-Bibliotheken gleich den Dateien im Image
-  - SASS-Vergleich (`cuobjdump`) der selbst gebauten Bibliotheken gegen die des Images
+  - Maschinencode-Vergleich der selbst gebauten Bibliotheken gegen die des Images. Das Image enthält kein `nvdisasm`, `cuobjdump -sass` geht daher nicht. Verglichen werden stattdessen die mit `cuobjdump -xelf` extrahierten Cubins byteweise.
   - Cubin-Hashes gegen die Triton- und Humming-Caches der Referenz
   - Ladetest aller Kernel aus einem Rust-Testbinary
 - Ausgabe: Liste der Triton-Kernel, die nicht vollständig vorkompilierbar sind, mit Größen- und Zeitmessung → **Freigabe** je Kernel.
