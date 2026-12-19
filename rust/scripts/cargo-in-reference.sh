@@ -22,6 +22,9 @@
 #   RUSTPORT_PARITY_DIR parity reference results (rust/parity), mounted
 #                       read-only at the same path and passed on
 #                       (default ~/rustport/parity)
+#   RUSTPORT_TRITON_AOT kernels-aot Triton output of the route, mounted
+#                       read-only at the same path and passed on (default
+#                       ~/rustport/aot/route/triton)
 #   RUSTPORT_REFERENCE_CACHE
 #                       cache directory of the reference run (Triton cache,
 #                       FlashInfer JIT modules), mounted read-only at
@@ -52,6 +55,10 @@ if [[ -d $model_dir ]]; then
     cache_args+=(-v "$model_dir:$model_dir:ro" -e RUSTPORT_MODEL_DIR="$model_dir")
 else
     echo "note: checkpoint $model_dir not found; tests that read it will fail" >&2
+fi
+triton_aot=${RUSTPORT_TRITON_AOT:-$HOME/rustport/aot/route/triton}
+if [[ -d $triton_aot ]]; then
+    cache_args+=(-v "$triton_aot:$triton_aot:ro" -e RUSTPORT_TRITON_AOT="$triton_aot")
 fi
 parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
 if [[ -d $parity_dir ]]; then

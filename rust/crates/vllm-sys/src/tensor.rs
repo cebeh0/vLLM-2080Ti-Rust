@@ -27,6 +27,9 @@ pub enum DType {
     BF16,
     F8E5M2,
     F8E4M3,
+    U16,
+    U32,
+    U64,
 }
 
 impl DType {
@@ -44,6 +47,9 @@ impl DType {
             Self::BF16 => 15,
             Self::F8E5M2 => 23,
             Self::F8E4M3 => 24,
+            Self::U16 => 27,
+            Self::U32 => 28,
+            Self::U64 => 29,
         }
     }
 
@@ -61,6 +67,9 @@ impl DType {
             15 => Self::BF16,
             23 => Self::F8E5M2,
             24 => Self::F8E4M3,
+            27 => Self::U16,
+            28 => Self::U32,
+            29 => Self::U64,
             other => {
                 return Err(Error::new(format!(
                     "c10::ScalarType {other} is not supported by vllm-sys"
@@ -73,9 +82,9 @@ impl DType {
     pub fn size_in_bytes(self) -> usize {
         match self {
             Self::U8 | Self::I8 | Self::Bool | Self::F8E5M2 | Self::F8E4M3 => 1,
-            Self::I16 | Self::F16 | Self::BF16 => 2,
-            Self::I32 | Self::F32 => 4,
-            Self::I64 | Self::F64 => 8,
+            Self::I16 | Self::U16 | Self::F16 | Self::BF16 => 2,
+            Self::I32 | Self::U32 | Self::F32 => 4,
+            Self::I64 | Self::U64 | Self::F64 => 8,
         }
     }
 }
@@ -351,6 +360,16 @@ impl Tensor {
         let mut out = 0;
         // SAFETY: self.as_ptr() is a live handle; out is a valid out-pointer.
         let status = unsafe { ffi::vs_tensor_numel(self.as_ptr(), &mut out) };
+        check(status)?;
+        Ok(out)
+    }
+
+    /// Address of the first element (`Tensor.data_ptr()`); a device address
+    /// for CUDA tensors.
+    pub fn data_ptr(&self) -> Result<u64> {
+        let mut out = 0;
+        // SAFETY: self.as_ptr() is a live handle; out is a valid out-pointer.
+        let status = unsafe { ffi::vs_tensor_data_ptr(self.as_ptr(), &mut out) };
         check(status)?;
         Ok(out)
     }

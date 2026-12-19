@@ -15,7 +15,7 @@ build = "build.rs"
 
 [dependencies]
 half = "2"
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 
 [build-dependencies]

@@ -54,6 +54,9 @@ static_assert(static_cast<int>(c10::ScalarType::Bool) == 11, "ScalarType::Bool")
 static_assert(static_cast<int>(c10::ScalarType::BFloat16) == 15, "ScalarType::BFloat16");
 static_assert(static_cast<int>(c10::ScalarType::Float8_e5m2) == 23, "ScalarType::Float8_e5m2");
 static_assert(static_cast<int>(c10::ScalarType::Float8_e4m3fn) == 24, "ScalarType::Float8_e4m3fn");
+static_assert(static_cast<int>(c10::ScalarType::UInt16) == 27, "ScalarType::UInt16");
+static_assert(static_cast<int>(c10::ScalarType::UInt32) == 28, "ScalarType::UInt32");
+static_assert(static_cast<int>(c10::ScalarType::UInt64) == 29, "ScalarType::UInt64");
 static_assert(static_cast<int>(c10::DeviceType::CPU) == 0, "DeviceType::CPU");
 static_assert(static_cast<int>(c10::DeviceType::CUDA) == 1, "DeviceType::CUDA");
 
@@ -616,6 +619,13 @@ int32_t vs_tensor_numel(const vs_tensor* t, int64_t* out) {
   return guarded([&] {
     require(t != nullptr && out != nullptr, "null argument");
     *out = t->t.numel();
+  });
+}
+
+int32_t vs_tensor_data_ptr(const vs_tensor* t, uint64_t* out) {
+  return guarded([&] {
+    require(t != nullptr && out != nullptr, "null argument");
+    *out = reinterpret_cast<uint64_t>(t->t.data_ptr());
   });
 }
 

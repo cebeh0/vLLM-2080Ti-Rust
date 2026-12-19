@@ -241,7 +241,7 @@ pub enum KernelArg<'a> {
 }
 
 impl KernelArg<'_> {
-    fn to_raw(self) -> ffi::VsKernelArg {
+    pub(crate) fn to_raw(self) -> ffi::VsKernelArg {
         let scalar = |size: u32, bits: u64| ffi::VsKernelArg {
             kind: ffi::VS_KERNEL_ARG_SCALAR,
             size,

@@ -214,6 +214,7 @@ extern "C" {
     ) -> i32;
     pub(crate) fn vs_tensor_numel(t: *const VsTensor, out: *mut i64) -> i32;
     pub(crate) fn vs_tensor_is_contiguous(t: *const VsTensor, out: *mut i32) -> i32;
+    pub(crate) fn vs_tensor_data_ptr(t: *const VsTensor, out: *mut u64) -> i32;
 
     pub(crate) fn vs_op_find(
         name: *const c_char,

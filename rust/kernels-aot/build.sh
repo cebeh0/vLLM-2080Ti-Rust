@@ -14,7 +14,10 @@
 #      routes/<route>/triton/rules.json;
 #   2. triton/build.py compiles every specialization; captured ones are checked
 #      against the reference cubin recorded in specs.jsonl ("expected");
-#   3. humming/build.py replays every Humming kernel of routes/<route>/humming
+#   3. triton/params.py writes the parameter list of every kernel
+#      (kernels.jsonl), which vllm_sys::triton::TritonCache needs to pick a
+#      variant at launch;
+#   4. humming/build.py replays every Humming kernel of routes/<route>/humming
 #      and checks it against humming/expected.jsonl.
 #
 #   kernels-aot/build.sh <route-dir> <out-dir>
@@ -53,4 +56,5 @@ run python3 /tools/triton/enumerate.py --rules /route/triton/rules.json \
   --out /out/triton-enumerated.jsonl /route/triton/specs.jsonl
 run python3 /tools/triton/build.py --out /out/triton --jobs "$jobs" \
   /route/triton/specs.jsonl /out/triton-enumerated.jsonl
+run python3 /tools/triton/params.py /out/triton
 run python3 /tools/humming/build.py --out /out/humming --jobs "$jobs" /route/humming

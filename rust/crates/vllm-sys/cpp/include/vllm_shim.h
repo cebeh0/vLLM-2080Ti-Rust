@@ -142,6 +142,8 @@ int32_t vs_tensor_device(const vs_tensor* t, int32_t* device_type,
                          int32_t* device_index);
 int32_t vs_tensor_numel(const vs_tensor* t, int64_t* out);
 int32_t vs_tensor_is_contiguous(const vs_tensor* t, int32_t* out);
+// Address of the first element (Tensor.data_ptr()).
+int32_t vs_tensor_data_ptr(const vs_tensor* t, uint64_t* out);
 
 // Dispatcher operators.
 int32_t vs_op_find(const char* name, const char* overload, vs_op** out);

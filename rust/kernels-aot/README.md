@@ -56,8 +56,13 @@ seine CUDA-Erweiterung lädt:
 
 Die Ausgabe hat das Layout eines Triton-Caches (`<Schlüssel>/<name>.cubin`,
 `.json`) und je Humming-Kernel ein Verzeichnis `<hash>/` mit `kernel.cubin`
-und `runtime.json`.
-- `vllm_sys::triton` lädt die Triton-Kernel.
+und `runtime.json`. Dazu kommen `triton/manifest.jsonl` (je Variante die
+Spezialisierungsdaten und das Cache-Verzeichnis) und `triton/kernels.jsonl`
+(je Kernel die Parameter mit `constexpr`, Annotation, `do_not_specialize`
+usw., geschrieben von `triton/params.py`).
+- `vllm_sys::triton::TritonCache` wählt daraus beim Start die Variante, die
+  Tritons Binder für dieselben Argumente gewählt hätte, und lädt sie. Fehlt
+  die Variante, ist das ein Fehler. Einen JIT gibt es nicht.
 - `vllm_sys::cubin` lädt die Humming-Kernel. Es wählt die Funktion wie Humming
   über `cubin::kernel_names`.
 
