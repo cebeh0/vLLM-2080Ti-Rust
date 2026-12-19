@@ -16,6 +16,7 @@ use std::ptr;
 mod error;
 mod ffi;
 mod op;
+mod stream;
 mod tensor;
 
 pub mod cuda;
@@ -23,6 +24,7 @@ pub mod library;
 
 pub use error::{Error, Result};
 pub use op::{Arg, Operator, Value};
+pub use stream::{Event, EventOptions, Stream, StreamGuard};
 pub use tensor::{DType, Device, Element, Tensor};
 
 use error::check;

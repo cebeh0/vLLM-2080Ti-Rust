@@ -7,13 +7,16 @@
 #include "vllm_shim.h"
 
 #include <ATen/ATen.h>
+#include <ATen/cuda/Sleep.h>
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <c10/core/DeviceType.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/ScalarType.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
+#include <c10/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAStream.h>
 #include <c10/util/Exception.h>
 #include <torch/headeronly/version.h>
 
@@ -53,6 +56,14 @@ struct vs_stack {
 
 struct vs_op {
   c10::OperatorHandle h;
+};
+
+struct vs_event {
+  at::cuda::CUDAEvent e;
+};
+
+struct vs_stream_guard {
+  c10::cuda::CUDAStreamGuard g;
 };
 
 namespace {
@@ -117,6 +128,14 @@ c10::DeviceIndex cuda_index(int32_t device) {
   require(device >= 0 && device < c10::cuda::device_count(), "CUDA device index out of range");
   at::globalContext().lazyInitDevice(c10::DeviceType::CUDA);
   return static_cast<c10::DeviceIndex>(device);
+}
+
+c10::cuda::CUDAStream to_cuda(vs_stream s) {
+  return c10::cuda::CUDAStream::unpack3(s.id, cuda_index(s.device), c10::DeviceType::CUDA);
+}
+
+vs_stream from_cuda(const c10::cuda::CUDAStream& stream) {
+  return vs_stream{stream.id(), static_cast<int32_t>(stream.device_index())};
 }
 
 const c10::IValue& stack_at(const vs_stack* s, size_t index) {
@@ -186,6 +205,120 @@ int32_t vs_cuda_memory_stats(int32_t device, vs_memory_stats* out) {
 
 int32_t vs_cuda_reset_peak_memory_stats(int32_t device) {
   return guarded([&] { c10::cuda::CUDACachingAllocator::resetPeakStats(cuda_index(device)); });
+}
+
+int32_t vs_cuda_sleep(int64_t cycles) {
+  return guarded([&] {
+    require(cycles >= 0, "cycles must not be negative");
+    at::cuda::sleep(cycles);
+  });
+}
+
+int32_t vs_stream_current(int32_t device, vs_stream* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = from_cuda(c10::cuda::getCurrentCUDAStream(cuda_index(device)));
+  });
+}
+
+int32_t vs_stream_default(int32_t device, vs_stream* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = from_cuda(c10::cuda::getDefaultCUDAStream(cuda_index(device)));
+  });
+}
+
+int32_t vs_stream_from_pool(int32_t device, int32_t priority, vs_stream* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = from_cuda(c10::cuda::getStreamFromPool(static_cast<int>(priority),
+                                                  cuda_index(device)));
+  });
+}
+
+int32_t vs_stream_set_current(vs_stream s) {
+  return guarded([&] { c10::cuda::setCurrentCUDAStream(to_cuda(s)); });
+}
+
+int32_t vs_stream_synchronize(vs_stream s) {
+  return guarded([&] { to_cuda(s).synchronize(); });
+}
+
+int32_t vs_stream_query(vs_stream s, int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = to_cuda(s).query() ? 1 : 0;
+  });
+}
+
+int32_t vs_stream_raw(vs_stream s, void** out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = static_cast<void*>(to_cuda(s).stream());
+  });
+}
+
+int32_t vs_stream_priority(vs_stream s, int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = to_cuda(s).priority();
+  });
+}
+
+int32_t vs_stream_guard_new(vs_stream s, vs_stream_guard** out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = new vs_stream_guard{c10::cuda::CUDAStreamGuard(to_cuda(s))};
+  });
+}
+
+void vs_stream_guard_free(vs_stream_guard* g) { delete g; }
+
+int32_t vs_event_new(int32_t enable_timing, int32_t blocking, vs_event** out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    // As torch/csrc/cuda/Event.cpp builds the flags of torch.cuda.Event.
+    const unsigned int flags = (blocking != 0 ? cudaEventBlockingSync : cudaEventDefault) |
+                               (enable_timing != 0 ? cudaEventDefault : cudaEventDisableTiming);
+    *out = new vs_event{at::cuda::CUDAEvent(flags)};
+  });
+}
+
+void vs_event_free(vs_event* e) { delete e; }
+
+int32_t vs_event_record(vs_event* e, vs_stream s) {
+  return guarded([&] {
+    require(e != nullptr, "event is null");
+    e->e.record(to_cuda(s));
+  });
+}
+
+int32_t vs_event_wait(vs_event* e, vs_stream s) {
+  return guarded([&] {
+    require(e != nullptr, "event is null");
+    e->e.block(to_cuda(s));
+  });
+}
+
+int32_t vs_event_query(const vs_event* e, int32_t* out) {
+  return guarded([&] {
+    require(e != nullptr && out != nullptr, "null argument");
+    *out = e->e.query() ? 1 : 0;
+  });
+}
+
+int32_t vs_event_synchronize(const vs_event* e) {
+  return guarded([&] {
+    require(e != nullptr, "event is null");
+    e->e.synchronize();
+  });
+}
+
+int32_t vs_event_elapsed_ms(const vs_event* start, const vs_event* end, float* out) {
+  return guarded([&] {
+    require(start != nullptr && end != nullptr && out != nullptr, "null argument");
+    *out = start->e.elapsed_time(end->e);
+  });
 }
 
 int32_t vs_tensor_empty(const int64_t* sizes, size_t ndim, int32_t dtype, int32_t device_type,
@@ -377,6 +510,13 @@ int32_t vs_stack_push_bool(vs_stack* s, int32_t v) {
   return guarded([&] {
     require(s != nullptr, "stack is null");
     s->v.emplace_back(v != 0);
+  });
+}
+
+int32_t vs_stack_push_stream(vs_stack* s, vs_stream v) {
+  return guarded([&] {
+    require(s != nullptr, "stack is null");
+    s->v.emplace_back(c10::Stream(to_cuda(v)));
   });
 }
 

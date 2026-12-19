@@ -25,6 +25,26 @@ pub(crate) struct VsOp {
     _private: [u8; 0],
 }
 
+/// Opaque `vs_event` (owns one `at::cuda::CUDAEvent`).
+#[repr(C)]
+pub(crate) struct VsEvent {
+    _private: [u8; 0],
+}
+
+/// Opaque `vs_stream_guard` (a `c10::cuda::CUDAStreamGuard`).
+#[repr(C)]
+pub(crate) struct VsStreamGuard {
+    _private: [u8; 0],
+}
+
+/// `vs_stream`: a `c10::cuda::CUDAStream` by value.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct VsStream {
+    pub(crate) id: i64,
+    pub(crate) device: i32,
+}
+
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct VsMemoryStats {
@@ -51,6 +71,30 @@ extern "C" {
     pub(crate) fn vs_cuda_synchronize(device: i32) -> i32;
     pub(crate) fn vs_cuda_memory_stats(device: i32, out: *mut VsMemoryStats) -> i32;
     pub(crate) fn vs_cuda_reset_peak_memory_stats(device: i32) -> i32;
+    pub(crate) fn vs_cuda_sleep(cycles: i64) -> i32;
+
+    pub(crate) fn vs_stream_current(device: i32, out: *mut VsStream) -> i32;
+    pub(crate) fn vs_stream_default(device: i32, out: *mut VsStream) -> i32;
+    pub(crate) fn vs_stream_from_pool(device: i32, priority: i32, out: *mut VsStream) -> i32;
+    pub(crate) fn vs_stream_set_current(s: VsStream) -> i32;
+    pub(crate) fn vs_stream_synchronize(s: VsStream) -> i32;
+    pub(crate) fn vs_stream_query(s: VsStream, out: *mut i32) -> i32;
+    pub(crate) fn vs_stream_raw(s: VsStream, out: *mut *mut c_void) -> i32;
+    pub(crate) fn vs_stream_priority(s: VsStream, out: *mut i32) -> i32;
+    pub(crate) fn vs_stream_guard_new(s: VsStream, out: *mut *mut VsStreamGuard) -> i32;
+    pub(crate) fn vs_stream_guard_free(g: *mut VsStreamGuard);
+
+    pub(crate) fn vs_event_new(enable_timing: i32, blocking: i32, out: *mut *mut VsEvent) -> i32;
+    pub(crate) fn vs_event_free(e: *mut VsEvent);
+    pub(crate) fn vs_event_record(e: *mut VsEvent, s: VsStream) -> i32;
+    pub(crate) fn vs_event_wait(e: *mut VsEvent, s: VsStream) -> i32;
+    pub(crate) fn vs_event_query(e: *const VsEvent, out: *mut i32) -> i32;
+    pub(crate) fn vs_event_synchronize(e: *const VsEvent) -> i32;
+    pub(crate) fn vs_event_elapsed_ms(
+        start: *const VsEvent,
+        end: *const VsEvent,
+        out: *mut f32,
+    ) -> i32;
 
     pub(crate) fn vs_tensor_empty(
         sizes: *const i64,
@@ -108,6 +152,7 @@ extern "C" {
     pub(crate) fn vs_stack_push_bool(s: *mut VsStack, v: i32) -> i32;
     pub(crate) fn vs_stack_push_int_list(s: *mut VsStack, v: *const i64, len: usize) -> i32;
     pub(crate) fn vs_stack_push_string(s: *mut VsStack, v: *const c_char, len: usize) -> i32;
+    pub(crate) fn vs_stack_push_stream(s: *mut VsStack, v: VsStream) -> i32;
     pub(crate) fn vs_stack_len(s: *const VsStack, out: *mut usize) -> i32;
     pub(crate) fn vs_stack_kind(s: *const VsStack, index: usize, out: *mut i32) -> i32;
     pub(crate) fn vs_stack_get_tensor(

@@ -10,7 +10,7 @@ Referenz: v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Host ki-rig,
 
 - `cargo` läuft im Referenz-Container (`rust/scripts/cargo-in-reference.sh`). Damit sind libtorch, CUDA und Compiler dieselben wie in der Referenz: torch 2.14.0+cu130, nvcc 13.0.88, gcc 13.3.
 - Rust 1.100.1 und CMake 3.31.10 liegen außerhalb des Images in `~/rustport/toolchain` und werden eingebunden.
-- Gates bei jedem Commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test`. Zuletzt waren alle drei grün, mit 25 Tests.
+- Gates bei jedem Commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test`. Zuletzt waren alle drei grün, mit 34 Tests.
 
 ## 2. Native Bibliotheken der Route
 
@@ -55,9 +55,33 @@ Alle 8 Fälle sind bitgleich. Zusätzlich prüft der Test zwei Dinge: Jeder Refe
 
 Die Golden-Daten erzeugt `tests/golden/fork_ops_reference.py` zur Testzeit im Container. Die Rust-Laufzeit selbst nutzt kein Python.
 
-## 4. Offen in Phase 1
+## 4. Streams und Events
 
-- Streams und Events
+`vllm_sys::{Stream, StreamGuard, Event}` bilden genau die `torch.cuda`-Funktionen nach, die die Referenz nutzt. Gefunden wurden sie in `v1/worker/gpu/*` und `spec_decode/*` des Images:
+
+| Funktion in torch.cuda | Rust |
+|---|---|
+| `Stream(device)` | `Stream::from_pool`, aus dem libtorch-Pool, Priorität wird geklemmt |
+| `current_stream` / `set_stream` | `Stream::current` / `set_current` |
+| `with torch.cuda.stream(s)` | `Stream::guard`, entspricht `CUDAStreamGuard` |
+| `wait_event` / `wait_stream` | `Stream::wait_event` / `wait_stream` |
+| `Event(enable_timing, blocking)` | `Event::new` mit denselben Flags |
+| `tensor.record_stream(s)` | `aten::record_stream` mit `Arg::Stream` |
+
+`tests/cuda_stream.rs` prüft mit 9 Tests:
+
+- Der aktuelle Stream ist pro Thread getrennt.
+- Ein Guard stellt den vorherigen Stream wieder her.
+- Die Reihenfolge zwischen Streams wird über Event und über `wait_stream` eingehalten. Der Seiten-Stream ist dabei nachweislich noch beschäftigt.
+- Zeitmessung über Events funktioniert.
+- Eine Aufnahme auf einem fremden Gerät wird abgelehnt.
+
+Kernel auf dem Default-Stream starten auf dem Legacy-Stream 0, wie `torch.cuda.default_stream().cuda_stream == 0`.
+
+**Beobachtung: lazy Modulladen.** `CUDA_MODULE_LOADING` setzt weder der Fork noch torch 2.14. CUDA 13 lädt Kernel-Module daher lazy. Der erste Start eines Kernels wartete im Test auf die gesamte Arbeit des Geräts: Das erste `fill_` auf dem Seiten-Stream wartete auf den 0,1-s-Sleep-Kernel davor, und ein Event direkt danach war schon erfüllt. Nach einem Warm-up aller beteiligten Kernel trat der Effekt in 4 Läufen nicht mehr auf. Das ist relevant für die Warmup-Reihenfolge vor CUDA-Graph-Capture in Phase 6.
+
+## 5. Offen in Phase 1
+
 - Cubin-Lader über die Treiber-API mit der Startkonvention von Triton 3.8
 - FlashInfer-0.7.3-Module `norm`, `sampling`, `topk`, `pcie_ipc_comm` ohne JIT
 - `kernels-aot`: Triton-Varianten und Humming-Cubins vorkompilieren, mit Manifest

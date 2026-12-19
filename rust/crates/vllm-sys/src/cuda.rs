@@ -51,3 +51,11 @@ pub fn reset_peak_memory_stats(device: i32) -> Result<()> {
     // SAFETY: plain value argument; the shim checks the device index.
     check(unsafe { ffi::vs_cuda_reset_peak_memory_stats(device) })
 }
+
+/// `torch.cuda._sleep(cycles)`: launches a kernel on the current stream that
+/// spins for `cycles` GPU clock cycles. Used to hold a stream busy, e.g. to
+/// test ordering between streams.
+pub fn sleep(cycles: i64) -> Result<()> {
+    // SAFETY: plain value argument; the shim rejects negative cycle counts.
+    check(unsafe { ffi::vs_cuda_sleep(cycles) })
+}

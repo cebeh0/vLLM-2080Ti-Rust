@@ -8,6 +8,7 @@ use std::os::raw::c_char;
 use std::ptr::{self, NonNull};
 
 use crate::error::{check, Error, Result};
+use crate::stream::Stream;
 use crate::tensor::Tensor;
 use crate::{ffi, read_string};
 
@@ -21,6 +22,8 @@ pub enum Arg<'a> {
     Bool(bool),
     IntList(&'a [i64]),
     Str(&'a str),
+    /// A `Stream` argument, e.g. of `aten::record_stream`.
+    Stream(Stream),
 }
 
 /// Return value of a boxed operator call.
@@ -159,6 +162,10 @@ impl Stack {
             Arg::Str(v) => {
                 // SAFETY: see above; v points to v.len() readable bytes.
                 unsafe { ffi::vs_stack_push_string(s, v.as_ptr().cast::<c_char>(), v.len()) }
+            }
+            Arg::Stream(v) => {
+                // SAFETY: see above; v is a stream value produced by the shim.
+                unsafe { ffi::vs_stack_push_stream(s, v.to_raw()) }
             }
         };
         check(status)

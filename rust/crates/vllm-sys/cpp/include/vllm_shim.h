@@ -9,7 +9,7 @@
 //   The message of the last failure on the calling thread is available
 //   through vs_last_error() until the next shim call on that thread.
 // - No C++ exception crosses this boundary.
-// - Handles (vs_tensor, vs_stack, vs_op) are owned by the caller and released
+// - Handles (vs_tensor, vs_stack, vs_op, vs_event, vs_stream_guard) are owned by the caller and released
 //   with the matching *_free function.
 // - dtype and device_type values are the numeric values of c10::ScalarType
 //   and c10::DeviceType; shim.cpp checks them with static_assert.
@@ -27,6 +27,16 @@ extern "C" {
 typedef struct vs_tensor vs_tensor;
 typedef struct vs_stack vs_stack;
 typedef struct vs_op vs_op;
+typedef struct vs_event vs_event;
+typedef struct vs_stream_guard vs_stream_guard;
+
+// A CUDA stream of libtorch (c10::cuda::CUDAStream), passed by value. Only
+// values produced by the shim are valid; streams are never destroyed (they
+// come from libtorch's per-device pools).
+typedef struct vs_stream {
+  int64_t id;
+  int32_t device;
+} vs_stream;
 
 typedef struct vs_memory_stats {
   int64_t allocated_bytes;
@@ -65,6 +75,43 @@ int32_t vs_cuda_device_count(int32_t* out);
 int32_t vs_cuda_synchronize(int32_t device);
 int32_t vs_cuda_memory_stats(int32_t device, vs_memory_stats* out);
 int32_t vs_cuda_reset_peak_memory_stats(int32_t device);
+// at::cuda::sleep: launches a kernel that spins for the given number of GPU
+// clock cycles on the current stream (torch.cuda._sleep).
+int32_t vs_cuda_sleep(int64_t cycles);
+
+// Streams. Semantics as in torch.cuda: the current stream is per thread and
+// per device; kernels launched through the dispatcher use it.
+int32_t vs_stream_current(int32_t device, vs_stream* out);
+int32_t vs_stream_default(int32_t device, vs_stream* out);
+// torch.cuda.Stream(device, priority): a stream from libtorch's pool. Lower
+// numbers are higher priorities; out-of-range values are clamped by libtorch.
+int32_t vs_stream_from_pool(int32_t device, int32_t priority, vs_stream* out);
+// torch.cuda.set_stream.
+int32_t vs_stream_set_current(vs_stream s);
+int32_t vs_stream_synchronize(vs_stream s);
+// *out = 1 if all work on the stream has completed, else 0.
+int32_t vs_stream_query(vs_stream s, int32_t* out);
+// The cudaStream_t, for launches outside the dispatcher.
+int32_t vs_stream_raw(vs_stream s, void** out);
+int32_t vs_stream_priority(vs_stream s, int32_t* out);
+// c10::cuda::CUDAStreamGuard: makes s and its device current for the calling
+// thread; vs_stream_guard_free restores the previous stream and device.
+int32_t vs_stream_guard_new(vs_stream s, vs_stream_guard** out);
+void vs_stream_guard_free(vs_stream_guard* g);
+
+// Events (at::cuda::CUDAEvent), flags as torch.cuda.Event(enable_timing,
+// blocking). The event takes its device on the first record.
+int32_t vs_event_new(int32_t enable_timing, int32_t blocking, vs_event** out);
+void vs_event_free(vs_event* e);
+int32_t vs_event_record(vs_event* e, vs_stream s);
+// torch.cuda.Event.wait(stream): later work on s waits for the event.
+int32_t vs_event_wait(vs_event* e, vs_stream s);
+// *out = 1 if the recorded work has completed (or nothing was recorded).
+int32_t vs_event_query(const vs_event* e, int32_t* out);
+int32_t vs_event_synchronize(const vs_event* e);
+// Milliseconds from start to end; both need enable_timing and a record.
+int32_t vs_event_elapsed_ms(const vs_event* start, const vs_event* end,
+                            float* out);
 
 // Tensors.
 int32_t vs_tensor_empty(const int64_t* sizes, size_t ndim, int32_t dtype,
@@ -111,6 +158,7 @@ int32_t vs_stack_push_double(vs_stack* s, double v);
 int32_t vs_stack_push_bool(vs_stack* s, int32_t v);
 int32_t vs_stack_push_int_list(vs_stack* s, const int64_t* v, size_t len);
 int32_t vs_stack_push_string(vs_stack* s, const char* v, size_t len);
+int32_t vs_stack_push_stream(vs_stack* s, vs_stream v);
 int32_t vs_stack_len(const vs_stack* s, size_t* out);
 int32_t vs_stack_kind(const vs_stack* s, size_t index, int32_t* out);
 int32_t vs_stack_get_tensor(const vs_stack* s, size_t index, vs_tensor** out);
