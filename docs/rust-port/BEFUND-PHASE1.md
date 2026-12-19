@@ -10,7 +10,7 @@ Referenz: v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Host ki-rig,
 
 - `cargo` läuft im Referenz-Container (`rust/scripts/cargo-in-reference.sh`). Damit sind libtorch, CUDA und Compiler dieselben wie in der Referenz: torch 2.14.0+cu130, nvcc 13.0.88, gcc 13.3.
 - Rust 1.100.1 und CMake 3.31.10 liegen außerhalb des Images in `~/rustport/toolchain` und werden eingebunden.
-- Gates bei jedem Commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test`. Zuletzt waren alle drei grün, mit 43 Tests.
+- Gates bei jedem Commit: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` und `cargo test`. Zuletzt waren alle drei grün, mit 45 Tests.
 
 ## 2. Native Bibliotheken der Route
 
@@ -165,7 +165,103 @@ FlashInfer 0.7.3 kompiliert seine CUDA-Module in der Referenz beim ersten Aufruf
 
 `rust/scripts/cargo-in-reference.sh` hängt dafür das Cache-Verzeichnis des Referenzlaufs schreibgeschützt unter `/reference-cache` ein (`RUSTPORT_REFERENCE_CACHE`).
 
-## 7. Offen in Phase 1
+## 7. Laufzeit-Kernel vorkompiliert (`rust/kernels-aot`)
 
-- `kernels-aot`: Triton-Varianten und Humming-Cubins vorkompilieren, mit Manifest
-- Liste der nicht vorkompilierbaren Triton-Kernel → Freigabe je Kernel
+**Was die Referenz zur Laufzeit erzeugt.**
+
+- Triton 3.8.0 kompiliert jeden Kernel je Spezialisierung beim ersten Aufruf (`JITFunction`).
+- Humming (humming-kernels 0.1.20) erzeugt beim Start CUDA-Quelltext für die MoE-GEMMs und übersetzt ihn mit NVRTC 13.0.
+- FlashInfer-JIT: siehe Abschnitt 6.
+- Kein `torch.compile`: In allen vier Modi steht die Kompilierung auf `CompilationMode.NONE`, und der Inductor-Cache bleibt leer.
+- vLLMs eigenes JIT-Warmup schaltet der Launcher für qwen4 ab (`--kernel-config.enable_jit_warmup=false`, `launcher.sh`). Es würde die QSA-Varianten vorab kompilieren (`qwen4_exp_qsa_triton_warmup`). So kompiliert die Referenz sie erst beim ersten Aufruf.
+- Die Modi wählen verschiedene Kernel, nicht nur verschiedene CUDA-Graphen:
+
+  | Modus | CUDA-Graphen | Besonderheit |
+  |---|---|---|
+  | `safe` | keine (`enforce_eager`) | |
+  | `fast` | `FULL_DECODE_ONLY` | setzt `QWEN4_SM75_TUNING` und `--enable-hc-sp` |
+  | `normal` | `PIECEWISE` | |
+  | `aggressive` | `FULL_AND_PIECEWISE` | |
+
+  Mit `QWEN4_SM75_TUNING` nimmt `fast` für Prefills bis 4096 Token den SM75-Kurz-Prefill (`qsa.py`: `0 < prefill_max_seq_len <= 4096` und `num_tokens > 32`). Deshalb wird jeder Modus erfasst.
+
+**Erfassung.** `capture/capture.sh` startete die Route am 2026-12-19 je Modus einmal (Läufe `c1-safe` und `c2-fast/normal/aggressive`).
+- `capture/workload.py` schickte 86 Anfragen im `safe`-Lauf (eine ältere Fassung des Workloads) und je 99 in den übrigen Läufen.
+- Abgedeckt sind:
+  - Prompt-Längen 1–17 und die Grenzen um 16, 32 und 4096;
+  - Dekodieren;
+  - Präfix-Cache-Treffer;
+  - die Sampling-Parameter;
+  - Chat mit und ohne Denken sowie mit Werkzeugaufruf;
+  - sechs Bildgrößen und zwei Bilder in einer Anfrage;
+  - Langkontext 131 072, 262 144 und 1 048 512 Token.
+- `sitecustomize.py` schneidet jede Triton-Spezialisierung (`jit_cache_hook`), jedes vorbereitete Humming-Kernelobjekt und jeden `patch_cubin`-Aufruf mit.
+
+Übernommener Status der Referenz: `min_p` und `logit_bias` lehnt die Route zusammen mit spekulativem Dekodieren ab, mit HTTP 400 („not yet supported with speculative decoding“). Das gilt in allen vier Läufen. Phase 3 und 5 übernehmen dieses Verhalten.
+
+**Triton.** Die vier Läufe ergeben 249 Spezialisierungen von 77 Kernels:
+
+| Modi | Spezialisierungen |
+|---|---:|
+| alle vier | 131 |
+| nur `fast` | 86 |
+| `fast`, `normal`, `aggressive` | 13 |
+| `normal`, `aggressive` | 9 |
+| `safe`, `normal`, `aggressive` | 6 |
+| `fast`, `aggressive` | 2 |
+| `safe`, `normal` | 2 |
+
+`triton/build.py` hat alle 249 im Referenz-Image ohne GPU-Gerät nachgebaut. Cache-Schlüssel und Bytes sind identisch mit dem Triton-Cache der Referenz. Das ergibt 11,5 MB Cubins. `routes/…/triton/specs.jsonl` hält die Spezialisierungen mit Schlüssel und SHA-256 der Referenz-Cubin. Spätere Bauten prüfen dagegen, ohne den Referenz-Cache.
+
+**Ergänzung über die Erfassung hinaus.** Eine Erfassung trifft nur die Varianten, die ihre Anfragen erreichen. `triton/enumerate.py` ergänzt deshalb zwei Arten:
+
+1. *Laufzeitspezialisierte Argumente.* Ein Argument zählt dazu, wenn es an derselben Aufrufstelle (gleiche Constexpr-Werte, Zeigertypen und Startoptionen) in mehreren Zuständen vorkam. Triton spezialisiert eine Ganzzahl auf 1, auf teilbar durch 16 oder auf keins von beiden, einen Zeiger auf 16-Byte-Ausrichtung. Ergänzt werden alle Kombinationen.
+   - Den Wert 1 nimmt die Ergänzung nur dort auf, wo ihn ein Lauf übergab. Ein Bildraster mit `H = W = 1` ist nicht erreichbar, und `_bilinear_pos_embed_kernel` kompiliert dafür nicht: `W // M_SIZE` wird eine Division durch 0.
+   - Dass die Kombinationen nötig sind, zeigen die Läufe selbst: `num_blocks = 1` kommt nur beim Start vor (Durchläufe mit einem Cache-Block), kombiniert mit verschiedenen Zuständen von `num_rows`.
+2. *Constexpr-Werte aus Laufzeitgrößen.* `routes/…/triton/rules.json` gibt jeden Wert mit seiner Quellstelle an:
+
+   | Kernel | Werte |
+   |---|---|
+   | `_qsa_mqa_paged_uniform_kernel` | `DECODE_QUERY_LEN` 1–8 mit `BLOCK_N`/`num_warps` aus `_decode_kernel_launch` |
+   | `_topk_log_softmax_kernel` | `TOPK_BLOCK_SIZE` für 0–20 Logprobs |
+   | `_masked_softmax` | Kontextlängen 33–4096 |
+   | `_fill_selection_mask` | Kontextlängen 33–4096 |
+
+`kernels-aot/build.sh` baut die Route aus dem eingecheckten Rezept: 8345 Triton-Varianten, nämlich 249 erfasste und 8096 ergänzte.
+
+| Teil | Varianten | Cubins | CPU-Zeit |
+|---|---:|---:|---:|
+| erfasst (alle Kernel) | 249 | 11,5 MB | 72 s |
+| ergänzt: `_masked_softmax` | 4021 | 122,0 MB | 720 s |
+| ergänzt: `_fill_selection_mask` | 4021 | 90,5 MB | 407 s |
+| ergänzt: übrige 12 Kernel | 54 | 6,6 MB | 44 s |
+| **zusammen** | **8345** | **230,5 MB** | **1243 s** |
+
+Von den beiden Kurz-Prefill-Kerneln wurden je 43 Kontextlängen erfasst. Mit den ergänzten sind es je 4064.
+
+Mit 10 Jobs auf ki-rig (12 Kerne, inzwischen 64 GB RAM) dauerte der Bau 137 s. Unter dem Lastvergleich sind die CPU-Zeiten je Variante höher als beim Einzelbau, im Mittel 0,1–0,2 s. Gespeichert werden nur Cubin und Metadaten. Mit Triton-Zwischenformaten wären es 1,1 GB.
+
+**Humming.** Alle vier Modi bereiten dieselben 25 Kernel vor: Gewichts-Repack, Eingabeaufbereitung und die MoE-GEMMs. `patch_cubin` wird auf dieser NVFP4-Route nicht aufgerufen. `humming/collect.py` prüft den Cache-Hash jedes Kernels und legt Quelltext, Compiler-Aufruf und erwarteten SHA-256 unter `routes/…/humming/` ab. Die Quelltexte sind von Humming erzeugt und bleiben unverändert (Apache-2.0, Humming contributors). `humming/build.py` spielt Hummings `nvrtc_compile` an denselben Pfaden nach. Alle 25 Cubins sind byteidentisch: 7,6 MB, 25 s CPU-Zeit.
+
+**Bauen ohne GPU.** Die Bauten laufen im Referenz-Image mit `--runtime nvidia -e NVIDIA_VISIBLE_DEVICES=none`. Der Container hat also die Treiberbibliothek, aber kein GPU-Gerät. Die Bibliothek braucht der Import von `vllm.vllm_flash_attn`, der seine CUDA-Erweiterung lädt (betrifft `rotary_kernel`). Mit leerem `CUDA_VISIBLE_DEVICES` lässt vLLMs Triton-Prüfung den Prozess ohne Gerät zu.
+
+**Laden auf sm_75.**
+- `examples/load_triton_cache.rs` lud alle 8345 Triton-Varianten auf GPU 0, ohne Fehler. 21 davon nutzen lokalen Speicher (Spills). Bei den erfassten Varianten ist das der Code der Referenz.
+- `examples/load_humming_kernels.rs` lud alle 25 Humming-Cubins. Es löste jedes Kernelobjekt wie `KernelRuntime.load_cubin` über `vllm_sys::cubin::kernel_names` auf: der einzige Einstiegspunkt, der den Namen des Objekts enthält.
+- Zwei neue Tests vergleichen `kernel_names` mit Hummings eigenem Parser: für eine Triton-Cubin und für alle Cubins der Fork-Bibliothek.
+
+**Grenzen.**
+- Vollständig ist der Satz so weit, wie Erfassung, Ergänzung und `rules.json` reichen. Eine Ganzzahl, die in allen Läufen nur einen Zustand hatte, wird nicht ergänzt.
+- Der Rust-Port muss beim Start eines Triton-Kernels den Spezialisierungsschlüssel aus den Argumenten bilden, wie Tritons Binder. Fehlt die Variante, ist das ein harter Fehler mit Kernel und Schlüssel. Es gibt keinen stillen Ersatz. Das wird mit den ersten Kernel-Aufrufen in Phase 2 gebaut.
+- FlashInfer legt beim TP2-All-Reduce Ergebnisse seines Autotunings ab (`flashinfer_autotune_cache/0.7.3/75/…/pcie_ipc_allreduce_tp_0-1.json`). Das ist eine Konfigurationswahl, kein erzeugter Code. Sie gehört zu Phase 4.
+
+## 8. Nicht vorkompilierbare Kernel
+
+Keiner. Jeder Kernel, den die Route zur Laufzeit erzeugt, lässt sich mit den Compilern der Referenz vorab bauen und ist byteidentisch. Damit muss kein Kernel nachgebaut werden, und es fällt keine Freigabe je Kernel an.
+
+Teuer sind nur die beiden SM75-Kurz-Prefill-Kernel aus `qwen4_exp/nvidia/qsa_sm75_prefill.py`, die nur in `fast` laufen.
+- Sie spezialisieren die Kontextlänge als Constexpr: `CTX`, `MASK_STRIDE`, `WIDTH` und `CONTEXT`.
+- Das sind je 4064 Varianten, zusammen rund 214 MB Cubins und etwa 19 min CPU-Zeit. Mit 10 Jobs bleibt der ganze Routenbau bei gut 2 Minuten.
+- Zur Laufzeit wird nur die Variante der jeweiligen Länge geladen.
+
+Die Alternative wäre ein CUDA-Nachbau mit der Kontextlänge als Laufzeitparameter. Der wäre nicht mehr byteidentisch zur Referenz und bräuchte die Freigabe. Vorgesehen ist das Vorkompilieren.
