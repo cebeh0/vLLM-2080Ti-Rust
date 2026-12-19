@@ -8,6 +8,11 @@
 # $RUSTPORT_BASE/parity/<run>/pass-<n>.jsonl and stops the server.
 #
 # Usage: run_reference.sh <run-name> [passes, default 2]
+#
+# RUSTPORT_SITE_HOOK=<file> loads that file as sitecustomize.py in every server
+# process (copied to <run>/site-hook/site/, its SHA-256 goes to env.txt). Only
+# for diagnostic runs such as fixed_topk/sitecustomize.py; such a run is not
+# the parity reference.
 set -euo pipefail
 RUN=$1 PASSES=${2:-2}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -17,7 +22,14 @@ OUT=$BASE/parity/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 require_free_gpus
 mkdir -p "$OUT"
-write_env "$OUT" "run=$RUN passes=$PASSES"
+hook_note=""
+if [[ -n "${RUSTPORT_SITE_HOOK:-}" ]]; then
+  mkdir -p "$OUT/site-hook/site"
+  cp "$RUSTPORT_SITE_HOOK" "$OUT/site-hook/site/sitecustomize.py"
+  export RUSTPORT_TRACE_DIR=$OUT/site-hook
+  hook_note=" site_hook=$RUSTPORT_SITE_HOOK sha256=$(sha256sum <"$RUSTPORT_SITE_HOOK" | cut -d' ' -f1)"
+fi
+write_env "$OUT" "run=$RUN passes=$PASSES$hook_note"
 trap 'stop_server "$OUT"' EXIT
 start_server "$OUT"
 for n in $(seq 1 "$PASSES"); do
