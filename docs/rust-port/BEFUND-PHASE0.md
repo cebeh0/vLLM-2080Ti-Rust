@@ -226,6 +226,7 @@ Ausgezählt aus `profiles/**/*.env`:
 | Erster Umfang | Qwen4-35B-A3B |
 | Phasenplan | am 2026-12-19 freigegeben, alle fünf Freigabefragen wie vorgeschlagen |
 | Host-RAM | `ki-rig` bleibt bei 16 GB (15 GiB nutzbar), kein Ausbau. Alle Messungen und Builds laufen mit dieser Grenze |
+| Kernelbibliotheken | vLLM `_C`/`_moe_C` und der Humming-Launcher werden aus dem Image geladen statt neu gebaut (bitgleich, kein Python nötig). Rust stable und CMake dürfen in `~/rustport/toolchain` auf `ki-rig` installiert werden, Crates von crates.io |
 | GPU-Nutzung | `llama-swap` läuft im Betrieb und belegt beide GPUs. Messungen und GPU-Tests nur in freigegebenen Zeitfenstern, bei 260 W und gestopptem `llama-swap` |
 
 **Qwen4-35B-A3B-Routen** (12 Profile, alle DFlash2 mit `n=7`):

@@ -57,15 +57,18 @@ Es gibt kleine Commits je Arbeitsschritt auf eigenem Branch.
 ### Phase 1 – Fundament: Workspace, Build, FFI
 
 - Cargo-Workspace unter `rust/`, Crates wie in [ARCHITECTURE.md](ARCHITECTURE.md) Abschnitt 4.
-- `vllm-sys`: `build.rs` ruft CMake. Gelinkt wird gegen libtorch 2.14.0+cu130 aus dem Referenz-Wheel. Gebaut werden aus Quelltext:
-  - vLLM `_C`, `_moe_C`, custom_ar (Upstream-Stand des Images)
-  - Fork-Erweiterungen GDN, QSA paged/WMMA, DCP direct, Marlin, ohne pybind-Block
+- `vllm-sys`: `build.rs` ruft CMake. Gelinkt wird gegen libtorch 2.14.0+cu130 aus dem Referenz-Wheel.
+- **Aus dem Image geladen**, nicht neu gebaut (Entscheidung vom 2026-12-19): vLLM `_C` und `_moe_C` (inkl. Custom-All-Reduce) sowie der Humming-Launcher.
+  - Diese Bibliotheken brauchen kein Python. Ihr einziges Python-Symbol `PyModule_Create2` wird nie aufgerufen.
+  - Die Kernel sind damit bitgleich zur Referenz.
+- Aus Quelltext gebaut werden:
+  - Fork-Erweiterungen GDN, QSA paged/WMMA, DCP direct, Marlin, ohne pybind-Block. Die Image-Fassungen sind pybind11-Module und brauchen Python.
   - FlashInfer-0.7.3-Module `norm`, `sampling`, `topk`, `pcie_ipc_comm` als AOT
-  - Humming-Launcher
   - Cubin-Lader über die Treiber-API
-  - NCCL
+- NCCL kommt als `libnccl.so.2` aus dem Image.
 - `kernels-aot`: Build-Rezept für alle Triton-Varianten der Route (Variantenraum je Kernel aufgezählt) und die Humming-Cubins, mit Manifest.
 - Nachweise:
+  - SHA-256 der geladenen Image-Bibliotheken gleich den Dateien im Image
   - SASS-Vergleich (`cuobjdump`) der selbst gebauten Bibliotheken gegen die des Images
   - Cubin-Hashes gegen die Triton- und Humming-Caches der Referenz
   - Ladetest aller Kernel aus einem Rust-Testbinary
