@@ -24,20 +24,20 @@ nicht zulässt, ist die Abweichung begründet und als Freigabefrage markiert.
 
 Grundlage ist die Referenz `fast` auf `ki-rig` bei 260 W (Lauf `r1-baseline-fast`). Die Ziele gelten je Route und Modus.
 
-`ki-rig` bleibt bei 16 GB RAM (15 GiB nutzbar, Entscheidung vom 2026-12-19). Die Zahlen unten gelten deshalb für diese Hardware. Offen sind noch RSS und der kalte Start ohne Trace. Beide werden nachgemessen, sobald GPU-Zeit frei ist.
+`ki-rig` bleibt bei 16 GB RAM (15 GiB nutzbar, Entscheidung vom 2026-12-19). Die Zahlen unten gelten deshalb für diese Hardware. Offen ist noch der kalte Start ohne Trace. Er wird nachgemessen, sobald GPU-Zeit frei ist.
 
 | Größe | Referenz | Ziel |
 |---|---|---|
 | Decode tok/s (4K/128, 32K/512) | 416,5 / 408,8 | ≥ Referenz |
 | Prefill tok/s (4K/128, 32K/512) | 6 545 / 5 769 | ≥ Referenz |
 | TTFT Text (4K) | 0,626 s | ≤ Referenz |
-| TTFT Bild (448 × 224) | 0,406 s | ≤ 0,8 × Referenz |
+| TTFT Bild (448 × 224) | 0,406 s (`r1`) / 0,532 s (`r6`), n = 1 je Lauf | ≤ 0,8 × Referenz, gemessen als Median über mehrere Wiederholungen beider Seiten |
 | Server-CPU je erzeugtem Token (128/2048) | 7,04 ms (≈ 3 Kerne dauerhaft belegt) | ≤ 0,5 × Referenz |
 | Startzeit bis `/health`, warmer Cache | 167 s | ≤ 0,8 × Referenz |
 | Startzeit bis `/health`, kalter Cache | 387 s (nur mit Python-Trace gemessen, Lauf `r2`; ohne Trace neu messen) | gleich dem warmen Wert, weil kein JIT |
 | KV-Kapazität bei `gpu_memory_utilization 0.95` | 1 130 528 Token | ≥ Referenz |
 | VRAM-Peak je GPU | 21 380 MiB | ≤ Referenz |
-| Host-RAM (RSS) | siehe [BASELINE.md](BASELINE.md) | ≤ Referenz |
+| Host-RAM (RSS), Summe aller Serverprozesse | 5 934 MiB im Betrieb, 12 273 MiB Summe der Einzelspitzen (Lauf `r6`) | ≤ Referenz |
 
 Obergrenze für Durchsatzgewinne bei gleichen Kerneln, gemessen:
 - Decode ≈ 1,09×

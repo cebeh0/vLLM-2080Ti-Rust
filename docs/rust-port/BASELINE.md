@@ -41,6 +41,18 @@ Zur Einordnung:
 - Die Bildantwort benennt beide Formen des Testbilds korrekt.
 - Die erste kurze Anfrage hat 182 tok/s Prefill; der Median lässt diesen Ausreißer außen vor.
 
+**Wiederholung:** Lauf `r6-baseline-fast-rss` (gleiche Bedingungen, zusätzlich RSS-Abtastung) ergibt:
+
+| Last | Prefill tok/s | Decode tok/s | Weitere Werte |
+|---|---:|---:|---|
+| 4K | 6 521 | 415,8 | |
+| 32K | 5 747 | 408,7 | |
+| kurz | | 440,3 | |
+| 128 / 2 048 | | 443,0 | 7,04 ms Server-CPU je Token |
+| Bild | | 206,7 | TTFT 0,532 s |
+
+Start 172,9 s, VRAM-Spitze 21 380 / 21 382 MiB. Text-Lasten und CPU-Kosten reproduzieren `r1` innerhalb von 0,4 %. Die Bildlast schwankt dagegen deutlich: TTFT 0,406 s gegenüber 0,532 s, Decode 267,5 gegenüber 206,7 tok/s, bei n = 1 je Lauf. Für Bild-Ziele sind deshalb mehrere Wiederholungen nötig.
+
 **Gegenprobe:** Der CHANGELOG des Forks (`v0.3.5-post4`, Community-Messung, Profil 2 × 512K NVFP4) nennt:
 - 6 261 / 434 tok/s bei 4K/128
 - 5 710 / 435 tok/s bei 32K/512
@@ -55,7 +67,20 @@ Die eigenen Werte (1 × 1M, 260 W) liegen im selben Bereich.
 | Gewichte je GPU | 12,85 GiB | Server-Log „Model loading took“ |
 | KV-Cache je GPU | 6,66 GiB → 1 130 528 Token (1,08 × max. Kontext) | Server-Log |
 | CUDA-Graph-Pool | 0,12 GiB (Ziel) + 0,09 GiB (DFlash2-Draft) | Server-Log |
-| Host-RAM (RSS) | **noch nicht gemessen**, siehe Abschnitt 6 | – |
+| Host-RAM (RSS), Summe der Serverprozesse | 5 932 MiB im Betrieb nach allen Lasten; Spitzen (`VmHWM`) siehe unten | Lauf `r6-baseline-fast-rss`, `/proc/<pid>/status` je Anfrage |
+
+RSS je Serverprozess (Lauf `r6-baseline-fast-rss`, `fast`, Prozesse im Container):
+
+| Prozess | RSS nach Aufwärmen | RSS nach allen Lasten (Bild zuletzt) | Spitze `VmHWM` |
+|---|---:|---:|---:|
+| API-Server | 687 MiB | 707 MiB | 1 697 MiB |
+| EngineCore | 908 MiB | 913 MiB | 1 099 MiB |
+| Worker_TP0 | 2 023 MiB | 2 157 MiB | 4 743 MiB |
+| Worker_TP1 | 2 021 MiB | 2 155 MiB | 4 722 MiB |
+| resource_tracker | 2 MiB | 2 MiB | 12 MiB |
+| **Summe** | 5 641 MiB | 5 934 MiB | 12 273 MiB (Summe der Einzelspitzen) |
+
+Die Spitzen der Worker entstehen beim Start. Das Laden der Gewichte und das Profiling laufen vor der ersten Anfrage. Der Modellordner umfasst 47,7 GB, also ein Vielfaches des RAM.
 
 ## 3. Start
 
@@ -139,9 +164,11 @@ VRAM-Spitze in den Trace-Läufen (mit Profiler): 21 396–21 470 MiB, also bis 9
 
 `ki-rig` bleibt bei 16 GB RAM (Entscheidung vom 2026-12-19). Die Werte oben bleiben damit die Referenz.
 
+RSS ist gemessen (Abschnitt 2, Lauf `r6-baseline-fast-rss`).
+
 Noch zu messen, sobald GPU-Zeit frei ist (bei 260 W und gestopptem `llama-swap`):
-- **RSS je Serverprozess** (`VmRSS`/`VmHWM`). Seit diesem Stand erfasst `bench_client.py` die Werte je Anfrage; sie sind die Grundlage für das Host-Ziel „RSS ≤ Referenz“. Dafür wird `r1` ohne Trace wiederholt.
 - **Kalter Start ohne Python-Trace** (leerer Triton- und FlashInfer-Cache).
+- **Bildlast mit mehreren Wiederholungen**, weil n = 1 je Lauf um 30 % schwankt.
 
 Dauerhaft nicht messbar auf dieser Hardware:
 - Das Profilfenster p3 für `safe` und `normal` bleibt bei 256 statt 1 024 Decode-Token. Mit 15 GiB RAM beendet der Kernel beim Export längerer Fenster einen Worker per OOM.
