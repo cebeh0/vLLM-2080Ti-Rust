@@ -38,4 +38,6 @@ rust/scripts/cargo-in-reference.sh clippy --all-targets -- -D warnings
 rust/scripts/cargo-in-reference.sh test
 ```
 
-Die Tests brauchen die GPUs des Referenz-Hosts. Eine CPU-Ausweichroute gibt es nicht. Sie belegen die GPUs nur kurz. Solange `llama-swap` die GPUs nutzt, sollten sie trotzdem nicht laufen. Mit `RUSTPORT_GPUS` lässt sich die GPU-Auswahl ändern (Wert für `docker --gpus`), mit `RUSTPORT_JOBS` die Zahl der Compile-Jobs (Standard 2, weil der Host 16 GB RAM hat).
+Die Tests brauchen die GPUs des Referenz-Hosts. Eine CPU-Ausweichroute gibt es nicht. Sie belegen die GPUs nur kurz. Solange `llama-swap` die GPUs nutzt, sollten sie trotzdem nicht laufen. Mit `RUSTPORT_GPUS` lässt sich die GPU-Auswahl ändern (Wert für `docker --gpus`), mit `RUSTPORT_JOBS` die Zahl der Compile-Jobs (Standard 8; ki-rig hat 12 Kerne und 64 GB RAM).
+
+Die Tests von `vllm-loader` lesen den Checkpoint der Route. `cargo-in-reference.sh` hängt ihn schreibgeschützt ein, Standard ist der Qwen4-35B-A3B-NVFP4-Checkpoint unter `/opt/ki-server/models`, ein anderer über `RUSTPORT_MODEL_DIR`. Die Paritätsergebnisse aus `rust/parity` (Standard `~/rustport/parity`, sonst `RUSTPORT_PARITY_DIR`) werden ebenso schreibgeschützt eingehängt.
