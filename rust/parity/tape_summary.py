@@ -8,9 +8,10 @@ For STEP (<trace>/tape/<label>/rank<r>/step<k>.jsonl) it prints:
 - the work per module, in call order, with consecutive decoder layers of the
   same shape folded into one block ("layers 0,1,4,5,... x30"): each torch
   op outside the aten/prims namespaces, each aten op, each Triton launch
-  (name and grid) and each wrapped extension call, indented by module depth;
+  (name and grid), each wrapped extension call and each QSA block selection,
+  indented by module depth;
 - counts per category over the whole step (aten, custom ops, Triton,
-  extension calls);
+  extension calls, QSA block selections);
 - with the profiler trace next to it (step<k>.trace.json), the CUDA kernels
   in launch order, folded the same way, and their counts.
 
@@ -42,6 +43,8 @@ def describe(ev, with_aten):
         return f"triton {name} grid={ev.get('grid')}"
     if k == "ext":
         return f"ext {name}"
+    if k == "topk":
+        return f"topk {name}"
     return None
 
 
@@ -128,6 +131,8 @@ def counts(events):
             c[("aten" if ns in ("aten", "prims") else "custom op", ev["name"])] += 1
         elif ev["k"] == "triton":
             c[("triton", ev["name"])] += 1
+        elif ev["k"] == "topk":
+            c[("topk", ev["name"])] += 1
         elif ev["k"] == "ext":
             c[("ext", ev["name"])] += 1
     return c

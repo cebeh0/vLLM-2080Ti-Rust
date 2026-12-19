@@ -29,8 +29,15 @@
 #                 fork kernels, TVM-FFI FlashInfer functions)
 #   tape/<label>/rank<r>/step<k>.trace.json   torch profiler trace (CPU ops
 #                 with shapes, CUDA kernels with grid and block)
+#     topk        every block selection of the Qwen4 QSA indexer
+#                 (qsa_indexer._topk, torch.ops._C.persistent_topk on SM75)
 #   tape/<label>/rank<r>/step<k>/<n>-<module>.safetensors  with "dump": the
 #                 tensors a module returned (out.0, out.1, ...), event n
+#   tape/<label>/rank<r>/step<k>/<n>-qsa_topk.safetensors  with "dump": the
+#                 selection of topk event n (block_indices, visible_blocks).
+#                 It is not deterministic above the indexer budget
+#                 (docs/rust-port/BEFUND-PHASE2.md); the Rust forward replays
+#                 it to compare the rest of the sparse path exactly
 # With "weights": true in TAPE, the first recorded step also writes
 #   weights/rank<r>.jsonl   every parameter and buffer with its SHA-256
 #   modules/rank<r>.jsonl   every module with class and plain attributes
@@ -252,6 +259,33 @@ def _install_triton_launcher(driver) -> None:
     cls.__call__ = wrapped
 
 
+def _install_topk_recorder(module) -> None:
+    topk = module._topk
+
+    def wrapped(logits, visible_blocks, token_topk, compress_ratio, block_indices,
+                topk_workspace):
+        rec = _State.active
+        if rec is None:
+            return topk(logits, visible_blocks, token_topk, compress_ratio, block_indices,
+                        topk_workspace)
+        i = rec.event("topk", "qsa_indexer._topk",
+                      args=rec.summ([logits, visible_blocks, token_topk, compress_ratio,
+                                     block_indices]))
+        out = topk(logits, visible_blocks, token_topk, compress_ratio, block_indices,
+                   topk_workspace)
+        if rec.dump:
+            from safetensors.torch import save_file
+
+            d = os.path.join(rec.dir, f"step{rec.step}")
+            os.makedirs(d, exist_ok=True)
+            save_file({"block_indices": block_indices.detach().contiguous().cpu(),
+                       "visible_blocks": visible_blocks.detach().contiguous().cpu()},
+                      os.path.join(d, f"{i:06d}-qsa_topk.safetensors"))
+        return out
+
+    module._topk = wrapped
+
+
 def _dump_model(model, rank):
     """weights/rank<r>.jsonl: every parameter and buffer after loading, with the
     SHA-256 of its bytes; modules/rank<r>.jsonl: every module with its class and
@@ -384,6 +418,7 @@ def _install_runner(mr) -> None:
 _AFTER_IMPORT = {
     "vllm.v1.worker.gpu.model_runner": _install_runner,
     "triton.backends.nvidia.driver": _install_triton_launcher,
+    "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer": _install_topk_recorder,
 }
 
 
