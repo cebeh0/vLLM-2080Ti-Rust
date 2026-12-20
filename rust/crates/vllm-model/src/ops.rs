@@ -261,6 +261,16 @@ pub fn cat(tensors: &[&Tensor], dim: i64) -> Result<Tensor> {
     call_tensor("aten::cat", "", &[Arg::TensorList(tensors), Arg::Int(dim)])
 }
 
+/// `x[indices]` with an int64 index tensor per leading dimension
+/// (`aten::index.Tensor`; `None` keeps a dimension whole).
+pub fn index(x: &Tensor, indices: &[Option<&Tensor>]) -> Result<Tensor> {
+    call_tensor(
+        "aten::index",
+        "Tensor",
+        &[Arg::Tensor(x), Arg::OptionalTensorList(indices)],
+    )
+}
+
 /// `x.narrow(dim, start, length)`: a view.
 pub fn narrow(x: &Tensor, dim: i64, start: i64, length: i64) -> Result<Tensor> {
     call_tensor(

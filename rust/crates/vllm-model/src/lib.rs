@@ -12,6 +12,7 @@ pub mod embedding;
 pub mod gdn;
 pub mod hc;
 pub mod humming;
+pub mod model;
 pub mod moe;
 pub mod ngram;
 pub mod ops;
