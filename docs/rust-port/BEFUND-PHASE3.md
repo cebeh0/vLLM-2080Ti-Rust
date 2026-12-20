@@ -136,12 +136,27 @@ Es fehlen:
 | 10 | INT4 W4A16 | Lader für `compressed-tensors` (AutoRound), Umformung wie die Referenz, eigener Mitschnitt | wie Phase 2 |
 | 11 | FP8-Gewichte | Lader und Kernel ohne Checkpoint | Golden-Tests der Kernel mit synthetischen Gewichten; Status „nicht validiert“ |
 
+### Ergebnis Baustein 1: Mitschnitt c4
+
+Lauf `c4-sampling` (2026-12-20) im Modus `parity`, nur die Workload-Phasen `sampling` und `chat` (neue Option `--phases`): 34 Anfragen, alle beantwortet.
+- **Stolperstelle:** Die Route setzt `--generation-config auto`. Eine Anfrage, die `top_k` oder `top_p` nicht setzt, bekommt deshalb `top_k` 20 und `top_p` 0,95 aus dem Checkpoint, auch über die Completions-API. Top-p allein verlangt `top_k=0`. Ein erster Lauf ohne das erreichte die Split-Kernel nicht. Dieselbe Regel gilt später für die Paritätsanfragen.
+- **Neue Varianten:** 8, alle byte-identisch mit dem Referenz-Cache (`build.py --require-reference`):
+  - `_topp_sb_stats_kernel`, `_topp_sb_step_kernel` (2), `_topp_sb_mask_kernel` und eine weitere Variante von `_topk_topp_kernel`;
+  - `_thinking_budget_kernel` und `_update_committed_marker_cache_kernel` (das Denkbudget ist auf der Route aktiv);
+  - `_fill_logprob_token_ids_kernel`.
+
+  Das Rezept hat jetzt 289 Spezialisierungen in 84 Kerneln. Humming bleibt bei denselben 25 Kerneln.
+- **Voller Bau der Route:** 8433 Varianten, 8144 davon ergänzt.
+  - `tests/triton_cache.rs`: 8430 wählen sich selbst, 3 sind unerreichbar (vorher 1).
+  - Die zwei neuen unerreichbaren sind Artefakte der Aufzählung, wie das bisherige: eine „durch 16 teilbar“-Variante für die Ganzzahlparameter `BATCH_SIZE` (`_topk_topp_kernel`) und `ROUND` (`_topp_sb_step_kernel`), die Triton wegen `do_not_specialize` nie spezialisiert.
+- **Für Phase 5 vorgemerkt:** `_topk_topp_kernel` unterscheidet Batchgröße 1 von größeren Batches. Bei einer Sequenz je Schritt genügen die erfassten Varianten.
+
 ### Reihenfolge
 
-1. Baustein 1 (braucht GPU-Zeit).
+1. ~~Baustein 1 (braucht GPU-Zeit).~~ Erledigt am 2026-12-20.
 2. Bausteine 2 bis 7, je mit Golden-Test.
 3. Baustein 8.
 4. Bausteine 9 und 10, sobald der INT4-Checkpoint geladen ist.
 5. Baustein 11.
 
-Der INT4-Checkpoint (Revision `4ffea364`, 37 Dateien, 42,3 GB) wird seit dem 2026-12-20 nach `~/rustport/models/` auf ki-rig geladen, nicht in das Produktivverzeichnis.
+Der INT4-Checkpoint (Revision `4ffea364`, 37 Dateien, 42,3 GB) liegt seit dem 2026-12-20 vollständig in `~/rustport/models/` auf ki-rig, nicht im Produktivverzeichnis.
