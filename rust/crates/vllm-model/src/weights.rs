@@ -32,7 +32,7 @@ pub const PARAM_DTYPE: DType = DType::F16;
 
 /// Checkpoint prefix of the text model (`model.language_model.`, mapped to
 /// `language_model.model.` by the reference).
-const CKPT: &str = "model.language_model.";
+pub(crate) const CKPT: &str = "model.language_model.";
 /// Prefix of the reference's runtime names of the text model.
 const RUNTIME: &str = "language_model.model.";
 

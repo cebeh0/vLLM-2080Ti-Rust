@@ -7,10 +7,10 @@
 //! them: from the dumped embedding, layer after layer with the delayed
 //! hyper-connection combine between them. The layers are GDN linear
 //! attention with their state in KV-cache pages laid out as the reference's,
-//! layer 1 with the PLE layer (from its dumped n-gram embedding: the lookup
-//! is not ported yet), each with the hyper-connections and the MoE block.
-//! First the prefill step (28 tokens), then the first decode step on the
-//! states the prefill left. Same kernels on the same inputs, so every
+//! layer 1 with the PLE layer and its n-gram embedding (ids hashed on the
+//! device, rows read from the checkpoint shards), each with the
+//! hyper-connections and the MoE block. First the prefill step (28
+//! tokens), then the first decode step on the states the prefill left. Same kernels on the same inputs, so every
 //! dumped module output of these layers must agree bit for bit.
 
 mod common;
@@ -25,6 +25,7 @@ use vllm_model::gdn::{GdnDims, GdnLayer, GdnMetadata, GdnRequest, GdnState};
 use vllm_model::hc::GatedResidual;
 use vllm_model::humming::{Fp4WeightRepack, HummingKernels, MoeDispatch, MoeTables};
 use vllm_model::moe::MoeBlock;
+use vllm_model::ngram::{ngram_context, ngram_eos_token_id, NgramEmbedding, NgramTable};
 use vllm_model::ple::{PleDims, PleLayer, PleMetadata, PleRequest, PleState};
 use vllm_model::weights::{LayerWeights, MixerWeights};
 use vllm_model::{ops, Runtime, TextConfig, TpRank, WeightLoader};
@@ -38,8 +39,6 @@ const PROMPT: &str = "short-sky-blue";
 const MODEL: &str = "language_model.model.";
 /// Layers 0 to 2: GDN, layer 1 with PLE.
 const LAYERS: usize = 3;
-/// The dumped input of the PLE layer (its n-gram lookup is not ported yet).
-const PLE_EMBEDDING: &str = "ple.ple_embedding";
 
 /// The KV cache of the tape run: 668 pages of 12 165 120 bytes. Each GDN
 /// layer group (layers 0, 4, …; 1, 5, …; 2, 6, …) holds one block per
@@ -145,6 +144,19 @@ fn run_rank(
             .map(|l| config.ple_dense_layer_id(l).is_some())
             .collect::<Vec<_>>()
     );
+    let ngrams: Vec<Option<NgramEmbedding>> = kept
+        .iter()
+        .enumerate()
+        .map(|(layer, (_, ple, _))| {
+            ple.as_ref().map(|w| {
+                let table = NgramTable::open(ckpt, config, layer, w).unwrap();
+                let name = format!("{MODEL}layers.{layer}.ple.ple_embedding");
+                NgramEmbedding::new(name, config, w, table).unwrap()
+            })
+        })
+        .collect();
+    let eos = ngram_eos_token_id(config).unwrap();
+    let context_len = (config.ngram_size - 1) as usize;
 
     let pages = Tensor::empty(&[NUM_BLOCKS * PAGE_BYTES], DType::U8, device).unwrap();
     let gdn_dims = GdnDims::new(config, tp).unwrap();
@@ -166,7 +178,8 @@ fn run_rank(
         Ok(())
     })));
 
-    let prompt_len = common::step_input_ids(PROMPT, rank, "step1").len() as i64;
+    let prompt = common::step_input_ids(PROMPT, rank, "step1");
+    let prompt_len = prompt.len() as i64;
     // (step, query_len, num_computed_tokens)
     let steps = [("step1", prompt_len, 0), ("step2", 1, prompt_len)];
     let mut compared = Vec::new();
@@ -194,17 +207,36 @@ fn run_rank(
         )
         .unwrap();
         assert_eq!(ple_meta.is_decode(), step == "step2");
+        // Qwen4ExpModelState.prepare_inputs: one request; its n-gram context
+        // is the prompt tokens before the step.
+        let ids: Vec<i32> = common::step_input_ids(PROMPT, rank, step)
+            .iter()
+            .map(|&t| i32::try_from(t).unwrap())
+            .collect();
+        assert_eq!(ids.len() as i64, query_len);
+        let input_ids = Tensor::from_slice(&ids, &[query_len], device).unwrap();
+        let query_start_loc = Tensor::from_slice(&[0, query_len as i32], &[2], device).unwrap();
+        let context =
+            ngram_context(&prompt, num_computed_tokens as usize, context_len, eos).unwrap();
+        let context = Tensor::from_slice(&context, &[1, context_len as i64], device).unwrap();
+        // stage_checkpoint_rows, before the model's forward.
+        let ple_embeddings: Vec<Option<Tensor>> = ngrams
+            .iter()
+            .map(|ngram| {
+                ngram.as_ref().map(|ngram| {
+                    ngram
+                        .lookup(&rt, &input_ids, &query_start_loc, &context)
+                        .unwrap()
+                })
+            })
+            .collect();
 
         let embed =
             common::dump_tensor(&dumps.one(&format!("{MODEL}embed_tokens")), "out.0", device);
         // Qwen4ExpModel.forward: hidden_states = embeds.repeat(1, hc_count).
         let mut state = HcState::new(ops::repeat(&embed, &[1, config.hc_count]).unwrap());
         for (layer, decoder) in layers.iter().enumerate() {
-            let embeddings = decoder.has_ple().then(|| {
-                let file = dumps.one(&format!("{MODEL}layers.{layer}.{PLE_EMBEDDING}"));
-                common::dump_tensor(&file, "out.0", device)
-            });
-            let ple_step = embeddings.as_ref().map(|embeddings| PleStep {
+            let ple_step = ple_embeddings[layer].as_ref().map(|embeddings| PleStep {
                 embeddings,
                 state: &ple_state,
                 meta: &ple_meta,
@@ -236,7 +268,7 @@ fn run_rank(
             .files
             .iter()
             .map(|(_, module, _)| module.clone())
-            .filter(|m| in_tested_layers(m) && !m.ends_with(PLE_EMBEDDING))
+            .filter(|m| in_tested_layers(m))
             .collect();
         expected.sort();
         assert_eq!(modules, expected, "rank {rank} {step}: compared modules");
