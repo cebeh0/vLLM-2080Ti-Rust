@@ -25,9 +25,12 @@
 # PHASENPLAN.md, same arguments as parity/server.sh). Its decode path uses
 # kernels and Humming shapes that no DFlash2 mode reaches.
 #
-# Usage: capture.sh <run-name> <safe|normal|fast|aggressive|parity>
+# Usage: capture.sh <run-name> <safe|normal|fast|aggressive|parity> [phases]
+#
+# phases is a comma-separated list of workload phases (workload.py --phases),
+# for a run that only adds cases to some phases. Default: all phases.
 set -euo pipefail
-RUN=$1 MODE=$2
+RUN=$1 MODE=$2 PHASES=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
 FORK=$BASE/ref-fork
@@ -61,7 +64,7 @@ cp "$HERE/sitecustomize.py" "$TD/site/"
 echo startup >"$TD/PHASE"
 {
   date -Is
-  echo "run=$RUN mode=$MODE fork=$FORK"
+  echo "run=$RUN mode=$MODE fork=$FORK phases=${PHASES:-all}"
   echo "fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
   echo "max_model_len=$MAX_MODEL_LEN"
@@ -103,7 +106,7 @@ docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
   --mount "type=bind,source=$OUT,target=$OUT" \
   --entrypoint python3 "$IMAGE" /rp-capture/workload.py \
   --model-dir "$MODEL" --served-name "$SERVED" --trace-dir "$TD" \
-  --out "$OUT/requests.jsonl" --max-model-len "$MAX_MODEL_LEN" 2>&1 | tee "$OUT/client.log" || RC=$?
+  --out "$OUT/requests.jsonl" --max-model-len "$MAX_MODEL_LEN" --phases "$PHASES" 2>&1 | tee "$OUT/client.log" || RC=$?
 
 # Humming keeps its NVRTC cache in the container's /tmp.
 mkdir -p "$OUT/humming"

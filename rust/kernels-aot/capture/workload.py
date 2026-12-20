@@ -17,6 +17,11 @@ no request hits the prefix cache unless the phase means it to.
 
 Usage: workload.py --model-dir DIR --served-name NAME --trace-dir DIR
                    --out FILE [--port 8000] [--max-model-len N]
+                   [--phases lengths,decode,prefix,sampling,chat,image,long]
+
+--phases runs only the named phases (default: all). A run that adds cases to
+a phase can then skip the long-context phase; collect.py merges it with the
+earlier runs.
 """
 import argparse
 import base64
@@ -62,6 +67,10 @@ class Workload:
         self.vocab = sorted({i for w in WORDS for i in self.tok.encode(" " + w, add_special_tokens=False)})
         self.out = open(args.out, "a", encoding="utf-8")
         self.seed = 0
+        self.phases = set(args.phases.split(",")) if args.phases else None
+
+    def wants(self, name: str) -> bool:
+        return self.phases is None or name in self.phases
 
     def phase(self, name: str) -> None:
         Path(self.args.trace_dir, "PHASE").write_text(name + "\n")
@@ -123,16 +132,21 @@ class Workload:
         return self.post(label, "chat/completions", payload)
 
     def run(self) -> None:
-        a = self.args
-        self.phase("lengths")
+        for name in ("lengths", "decode", "prefix", "sampling", "chat", "image", "long"):
+            if self.wants(name):
+                self.phase(name)
+                getattr(self, "run_" + name)()
+        self.phase("done")
+
+    def run_lengths(self) -> None:
         for n in LENGTHS:
             self.complete(f"len-{n}", self.tokens(n), 8)
 
-        self.phase("decode")
+    def run_decode(self) -> None:
         self.complete("decode-64+1500", self.tokens(64), 1500)
         self.complete("decode-4000+300", self.tokens(4000), 300)
 
-        self.phase("prefix")
+    def run_prefix(self) -> None:
         base = self.tokens(6000)
         self.complete("prefix-base-6000", base, 8)
         self.complete("prefix-hit+50", base + self.tokens(50), 8)
@@ -142,7 +156,7 @@ class Workload:
         self.complete("prefix-short-700", short, 8)
         self.complete("prefix-short-hit+40", short + self.tokens(40), 8)
 
-        self.phase("sampling")
+    def run_sampling(self) -> None:
         p = self.tokens(200)
         cases = [
             ("temp-0.7", dict(temperature=0.7)),
@@ -165,12 +179,37 @@ class Workload:
             ("min-tokens", dict(temperature=0.7, min_tokens=32, ignore_eos=False)),
             ("prompt-logprobs", dict(prompt_logprobs=1)),
             ("prompt-logprobs-20", dict(prompt_logprobs=20)),
+            # The route serves with --generation-config auto: a request that
+            # leaves top_k or top_p unset gets the checkpoint's top_k 20 and
+            # top_p 0.95, so top-p alone needs top_k=0. With a seed the
+            # sampler takes the Gumbel path and filters with
+            # apply_top_k_top_p_triton, also where FlashInfer would sample
+            # unseeded requests; top-p without top-k there uses the split
+            # kernels (_topp_sb_*).
+            ("top-p-only-0.9", dict(temperature=1.0, top_p=0.9, top_k=0)),
+            ("top-k-only-20", dict(temperature=1.0, top_k=20, top_p=1.0)),
+            ("seed-top-p-only-0.9", dict(temperature=1.0, top_p=0.9, top_k=0, seed=5)),
+            ("seed-top-k-only-20", dict(temperature=1.0, top_k=20, top_p=1.0, seed=6)),
+            ("seed-top-p-0.9", dict(temperature=1.0, top_p=0.9, seed=1)),
+            ("seed-top-k-20", dict(temperature=1.0, top_k=20, seed=2)),
+            ("seed-top-k-top-p", dict(temperature=0.6, top_k=50, top_p=0.95, seed=3)),
+            ("seed-min-p-0.05", dict(temperature=1.0, min_p=0.05, seed=4)),
+            ("bad-words", dict(temperature=0.0, bad_words=["the"])),
+            ("allowed-token-ids", dict(temperature=0.8, allowed_token_ids=self.vocab[:64])),
         ]
         for label, sampling in cases:
             self.complete(label, p, 64, **sampling)
 
-        self.phase("chat")
+    def run_chat(self) -> None:
         self.chat("chat-thinking", "Explain in two sentences why the sky is blue.", 192)
+        # The thinking budget forces the end of the reasoning block
+        # (sample/thinking_budget.py); logprob_token_ids add the logprobs of
+        # fixed tokens (_fill_logprob_token_ids_kernel). Both are chat-only.
+        self.chat("chat-thinking-budget", "Explain in two sentences why the sky is blue.", 96,
+                  thinking_token_budget=16)
+        self.chat("chat-logprob-token-ids", "Name three prime numbers.", 32,
+                  logprobs=True, top_logprobs=2, logprob_token_ids=self.vocab[:4],
+                  chat_template_kwargs={"enable_thinking": False})
         self.chat("chat-no-thinking", "Name three prime numbers.", 64,
                   chat_template_kwargs={"enable_thinking": False})
         tools = [{
@@ -185,7 +224,7 @@ class Workload:
         self.chat("chat-tool", "What is the weather in Berlin? Use the tool.", 128, tools=tools,
                   tool_choice="auto", chat_template_kwargs={"enable_thinking": False})
 
-        self.phase("image")
+    def run_image(self) -> None:
         for w, h in ((256, 256), (300, 300), (512, 384), (1024, 1024), (2000, 500), (640, 1600)):
             self.chat(f"image-{w}x{h}", [
                 {"type": "text", "text": "Describe the picture in one sentence."},
@@ -197,13 +236,12 @@ class Workload:
             {"type": "image_url", "image_url": {"url": picture(800, 600)}},
         ], 32, chat_template_kwargs={"enable_thinking": False})
 
-        self.phase("long")
+    def run_long(self) -> None:
         for n in (131072, 262144):
             self.complete(f"long-{n}", self.tokens(n), 16)
-        if a.max_model_len:
-            n = a.max_model_len - 64
+        if self.args.max_model_len:
+            n = self.args.max_model_len - 64
             self.complete(f"max-{n}", self.tokens(n), 32)
-        self.phase("done")
 
 
 def picture(w: int, h: int) -> str:
@@ -227,6 +265,8 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-model-len", type=int, default=0,
                     help="also send one prompt of MAX_MODEL_LEN - 64 tokens")
+    ap.add_argument("--phases", default="",
+                    help="comma-separated phases to run (default: all)")
     args = ap.parse_args()
     Workload(args).run()
     return 0
