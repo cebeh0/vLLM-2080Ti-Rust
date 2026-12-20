@@ -1,0 +1,95 @@
+# Befund Phase 3 – Sampling, KV-Varianten, Quant-Routen
+
+Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
+
+Stand: 2026-12-20. Phase 3 hat begonnen. Dieser Abschnitt hält den Umfang fest, wie er sich aus dem Phasenplan und dem Code der Referenz ergibt, und die Fragen, die vor der Umsetzung zu klären sind. Dieser Bericht wird je Arbeitsschritt ergänzt.
+
+Referenz wie in Phase 2: v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Model Runner v2. Gelesen wurden `vllm/v1/worker/gpu/sample/*`, `vllm/v1/sample/ops/topk_topp_sampler.py`, `vllm/sampling_params.py`, `vllm/v1/core/sched/utils.py` und `tools/docker_runtime.sh` des Forks.
+
+## 1. Umfang laut Phasenplan
+
+- Sampling-Parameter und Stoppkriterien wie in der Referenz, einschließlich des Kernelpfads für Gumbel, Top-k und Top-p.
+- FP8-KV auf der Route von Phase 2.
+- Gebaut, aber nur mit vorhandener Hardware validiert: NVFP4-KV (2 × T10), INT4 W4A16 (2 × T10), FP8-Gewichte (4 × T10).
+- Routen ohne Zielhardware behalten den Status „nicht validiert“.
+
+Abnahme nach Auftrag: Logits innerhalb der Toleranz des Datentyps, Greedy-Token exakt gleich. Für gesampelte Token nennt der Auftrag kein eigenes Kriterium.
+
+## 2. Sampling in der Referenz
+
+### Ablauf je Schritt (`v1/worker/gpu/sample/sampler.py`)
+
+Braucht keine Anfrage im Batch eine Verarbeitung, gehen die Logits unverändert in die Auswahl (der Weg aus Phase 2). Sonst:
+1. Kopie der Logits nach FP32.
+2. Logits-Prozessoren in fester Reihenfolge:
+   - `logit_bias` (`_bias_kernel`): `logit_bias`, `allowed_token_ids` und `min_tokens`. Solange weniger als `min_tokens` Token erzeugt sind, werden alle Stopp-Token gesperrt.
+   - Penalties (`_bincount_kernel`, `_penalties_kernel`): `repetition_penalty`, `frequency_penalty`, `presence_penalty` über Prompt- und Ausgabetoken.
+   - `bad_words` (`_bad_words_kernel`).
+3. Denkbudget (`thinking_token_budget`, drei Kernel). Es läuft als Letztes, damit keine Stufe das erzwungene Ende des Denkblocks überschreibt.
+4. Temperatur (`_temperature_kernel`), dann `min_p` (`_min_p_kernel`).
+5. Auswahl auf einem von zwei Wegen:
+   - **Gumbel-Weg** (`gumbel_sample`, Triton): `apply_top_k_top_p`, dann Argmax über Logits plus Gumbel-Rauschen. Das Rauschen ist zählerbasiert, ein Murmur3-Hash aus Seed, Position und Offset. Bei gleichem Seed ist das Ergebnis also reproduzierbar, unabhängig von Batch und Laufgeschichte.
+   - **FlashInfer-Weg** (`flashinfer.sampling.top_k_top_p_sampling_from_logits` und Varianten, `deterministic=True`): nur wenn Top-k oder Top-p gesetzt ist, keine Anfrage im Batch greedy ist und keine einen eigenen Seed hat. Der Zufall kommt hier aus dem CUDA-Generator von torch (Philox, Seed und Offset).
+6. Logprobs wie in Phase 2 (`compute_topk_scores`), auf der Route im Modus `raw_logprobs`. Dazu kommen `logprob_token_ids` und `prompt_logprobs` mit eigenen Kerneln.
+
+### Woher der Zufall kommt
+
+- Anfrage mit `seed`: Gumbel-Weg mit diesem Seed, also reproduzierbar.
+- Anfrage ohne `seed`: `SamplingStates.add_request` zieht einen Seed mit `np.random.randint` über den ganzen int64-Bereich. vLLM setzt beim Start den globalen Seed 0 (`ModelConfig.seed`) für `random`, numpy und torch. Die Seeds folgen also einer festen Folge je Serverstart und hängen von der Zahl der Anfragen seit dem Start ab.
+- FlashInfer-Weg: Seed und Offset aus dem CUDA-Generator von torch, ebenfalls ab Seed 0. Jeder Aufruf schiebt den Offset weiter.
+
+### Welcher Weg auf der Route läuft
+
+- `tools/docker_runtime.sh` schaltet den FlashInfer-Sampler nur für Qwen4 mit NVFP4-KV, für Flash Next und für DeepSeek V4.1 ab (`VLLM_USE_FLASHINFER_SAMPLER=0`). Auf der Route von Phase 2 (FP8-KV) ist er an; der Standard in `envs.py` ist 1. Das Serverlog des Paritätslaufs `p2-ref-a` bestätigt es: „Using FlashInfer for top-p & top-k sampling“.
+- Die Route setzt `--generation-config auto`. `generation_config.json` des Checkpoints gibt `temperature` 1,0, `top_k` 20 und `top_p` 0,95 vor.
+- Eine Chat-Anfrage ohne eigene Parameter und ohne Seed nimmt daher auf FP8-KV den FlashInfer-Weg, auf NVFP4-KV den Gumbel-Weg.
+- Mit Spec-Decode (DFlash2) entscheidet der Rejection-Sampler. Das gehört zu Phase 6; die Paritätsreferenz läuft ohne Spec-Decode (A2).
+
+### Nicht auf der Route
+
+- Wasserzeichen (`GPUWatermarkSampler`, nur mit `watermark_config`) und `trace_replay` sind aus.
+- Structured Outputs (Grammatik über xgrammar) laufen über den Scheduler. Der Auftrag nennt sie nicht; sie sind nicht Teil von Phase 3.
+
+## 3. Stoppkriterien
+
+- **Engine** (`v1/core/sched/utils.py`, `check_stop`), nach jedem Token, in dieser Reihenfolge:
+  1. eos;
+  2. `stop_token_ids`;
+  3. `max_model_len` oder `max_tokens`;
+  4. darunter wird erst ab `min_tokens` geprüft;
+  5. `repetition_detection`.
+
+  Eos und Stopp-Token aus der Konfiguration liest der Runner schon seit Phase 2 (`vllm-runner/src/stop.rs`).
+- **Stopp-Strings** (`stop`, `include_stop_str_in_output`): Die prüft nicht die Engine, sondern der Detokenizer im API-Server (`v1/engine/detokenizer.py`, `output_processor.py`), auf dem dekodierten Text. Dafür braucht es Tokenizer und Detokenizer. Die kommen laut [ARCHITECTURE.md](ARCHITECTURE.md) Abschnitt 4 mit dem Server in Phase 5.
+
+## 4. KV-Varianten und Quant-Routen der Familie Qwen4-35B-A3B
+
+| Route | Gewichte | KV | Hardware der Referenz | Checkpoint auf ki-rig | auf ki-rig lauffähig |
+|---|---|---|---|---|---|
+| Phase-2-Route | NVFP4 | FP8 | 2 × 2080 Ti | ja (45 GB) | ja, erledigt |
+| `2xT10/…/nvfp4/dflash2-nvfp4kv-1x208K` | NVFP4 | NVFP4 | 2 × T10 | ja, derselbe | vermutlich ja: gleiche SM75, mehr Speicher je Karte |
+| `2xT10/…/int4/dflash2-fp8kv-1x420K` | INT4 W4A16 (AutoRound, `compressed-tensors`) | FP8 | 2 × T10 | nein | vermutlich ja, nach Download |
+| `4xT10/…/fp8/…` | FP8 | FP8 | 4 × T10, TP4 und DCP2 | nein | nein: braucht vier GPUs |
+
+Was die Varianten im Port verlangen:
+- **NVFP4-KV:**
+  - Die Route setzt `VLLM_QWEN4_NVFP4_KV=1` und `VLLM_QWEN_AUDIT_COMPACT_KV=1`. Die QSA-Langzeit-K/V liegt dann in E2M1 mit einer E4M3-Skala je 16 Werte, in getrennten Pools für QSA-Verlauf und begrenzten Modellzustand.
+  - Neu sind das KV-Layout, die Schreib- und Lesekernel und die Chunks von 2 048 Token.
+  - Die Triton-Varianten dieser Route fehlen im AOT-Rezept; sie brauchen einen eigenen Mitschnitt.
+- **INT4 W4A16:** Lader und Umformung für `compressed-tensors`, andere GEMM- und MoE-Kernel, ein eigener AOT-Mitschnitt.
+- **FP8-Gewichte:** Lader und FP8-Kernel. Die Route selbst ist TP4/DCP2, also Phase 4.
+
+TurboQuant (`turboquant_4bit_nc`, `turboquant_k8v4`) nutzt keine Qwen4-Route, nur Qwen3.8-27B. Nach der Umfangsentscheidung vom 2026-12-19 (erste Familie Qwen4-35B-A3B) ist es deshalb nicht Teil von Phase 3. Ein reines INT8-KV gibt es in den Profilen nicht (BEFUND-PHASE0, Abschnitt 5).
+
+## 5. Offene Fragen
+
+1. **Kriterium für gesampelte Token.** Mit Seed sind Gumbel-Token reproduzierbar und lassen sich exakt vergleichen. Ohne Seed hängt das Ergebnis an der Zufallsfolge seit dem Serverstart: numpy-Seeds und der CUDA-Generator von torch.
+   - Möglichkeit A: Auch ohne Seed exakt. Der Port bildet dazu die numpy-Folge (MT19937, `randint`) und die Philox-Offsets von torch nach, einschließlich allem, was beim Start Zufall verbraucht.
+   - Möglichkeit B: Exakt nur mit Seed. Ohne Seed gelten:
+     - bitgleiche verarbeitete Logits vor der Auswahl;
+     - ein Golden-Test der FlashInfer-Auswahl mit festem Seed und Offset;
+     - eine statistische Prüfung der Verteilung.
+2. **Stopp-Strings.** In Phase 3 mit einem eigenen Detokenizer, oder in Phase 5 mit dem Server. In Phase 3 kämen dann die Kriterien der Engine.
+3. **Ersatzhardware.** NVFP4-KV und INT4 laufen in der Referenz auf 2 × T10. Beide lassen sich vermutlich auf ki-rig gegen die Referenz prüfen, die dort mit den Parametern der T10-Route im Modus `safe` ohne Spec-Decode läuft. Der Status wäre dann „Parität auf 2 × 2080 Ti gemessen, auf 2 × T10 nicht validiert“.
+4. **Checkpoints.** INT4 W4A16 (`ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound`) und FP8 (`Qwen/Qwen4-35B-A3B-FP8`) fehlen auf ki-rig. Die Größen sind noch nicht bekannt; der NVFP4-Checkpoint hat 45 GB, frei sind 570 GB. Die FP8-Route braucht vier GPUs. Ohne Checkpoint lassen sich die Kernel nur einzeln gegen die Referenz prüfen.
