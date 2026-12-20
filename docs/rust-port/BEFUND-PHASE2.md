@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-20. Dieser Bericht wird je Arbeitsschritt ergänzt.
+Stand: 2026-12-20. Die Parität über 50 Prompts ist erreicht (Abschnitt 6). Offen sind zwei Punkte. Erstens hängen die Rang-Threads gelegentlich in einem Deadlock, wenn Kernel zum ersten Mal geladen werden (Abschnitt 7). Zweitens ist noch nicht entschieden, ob der Wiedergabetest je Modul nachgeholt wird. Dieser Bericht wird je Arbeitsschritt ergänzt.
 
 Referenz:
 - v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` (`sha256:094fb2f9366d…`)
@@ -155,7 +155,7 @@ Die Laufzeit ist praktisch gleich: 1 154 bzw. 1 156 s je Durchgang gegen 1 174 s
 **Folgerungen**
 - Die Blockauswahl von `persistent_topk` ist die **einzige** Quelle der Streuung innerhalb eines Serverlaufs. Mit fester Auswahl rechnet die Referenz auch oberhalb des Budgets bitgleich.
 - Damit trägt der Wiedergabetest nach Option A. Bekommt der Rust-Forward die aufgezeichnete Auswahl der Referenz, ist der Rest des Sparse-Pfads gegen die Referenz exakt vergleichbar.
-- Die Aufzeichnung dafür schneidet das Tape jetzt mit: Ereignis `topk` und mit `dump` `block_indices` und `visible_blocks` je Aufruf. Auf der GPU ist die Aufzeichnung noch nicht gelaufen.
+- Die Aufzeichnung dafür schneidet das Tape mit: Ereignis `topk` und mit `dump` `block_indices` und `visible_blocks` je Aufruf. Der Tape-Lauf `p2-tape` hat sie für medium-04, raw-repeat-9k und ab Schritt 15 für very-long-64k aufgezeichnet. Der Wiedergabetest damit ist bestanden (Abschnitt 3, `vllm-runner`).
 
 ### Entscheidung
 
@@ -256,11 +256,41 @@ Diese Abweichung kommt zu A2 hinzu und gilt für die Phasen 2 bis 5. Prefix-Cach
     - Nicht portiert, weil auf der Route aus: der fusionierte Prepare (nur bf16), DCP und die Schalter von Modus `fast`.
   - Modellende (`model.rs`): End-Mixer (`hyper_connection_mixer`, GatedResidual ohne Combine-Gewicht), `hidden[logits_indices]`, `lm_head`, All-Gather der Logits. Test `model_tail_matches_reference_on_both_ranks` (`tests/tail.rs`): ab dem Dump von Schicht 39 sind End-Mixer, `language_model.model` und die Logits (248 320) in Schritt 1 und 2 auf beiden Rängen bitgleich.
   - Greedy-Auswahl und Logprobs (`sampler.rs`): `gumbel_sample` ohne Temperaturanwendung (bei Temperatur 0 das erste Maximum) und `compute_topk_scores` im Modus `raw_logprobs`, mit den vier Triton-Kerneln der Referenz und `aten::topk`. Test `greedy_tokens_and_logprobs_match_the_served_ones` (`tests/sample.rs`): Aus den gedumpten Logits aller vier Schritte stimmen auf beiden Rängen das Token und die 20 Top-Logprobs exakt mit der Serverantwort der Referenz überein.
-  - Lücke im Modelltest: Kein Decode-Schritt des Tapes schließt eine 4er-Gruppe ab (Positionen 28 bis 30). Den Pfad, in dem die Kompression Keys früherer Schritte aus dem Ring liest, prüft daher erst ein Prompt anderer Länge oder die Parität über 50 Prompts.
+  - Lücke im Modelltest: Kein Decode-Schritt von short-sky-blue schließt eine 4er-Gruppe ab (Positionen 28 bis 30). Geschlossen durch den Wiedergabetest (`vllm-runner`): medium-04 schließt die Gruppe 2 688 … 2 691 im dritten Decode-Schritt mit Keys früherer Schritte aus dem Ring, bitgleich.
   - Stolperstelle: Jeder Referenz-Worker setzt mit `torch.cuda.set_device` das Gerät seines Prozesses. Im Port muss jeder Rang-Thread es selbst setzen (`cuda::set_device`). Der FlashQLA-Operator hat keinen Device-Guard; ohne gesetztes Gerät lief Rang 1 auf cuda:0, und das All-Reduce danach wartete endlos. `TpCommunicator::new` und `Runtime::new` prüfen das Gerät jetzt.
   - MoE-Block (`moe.rs`): Shared Expert mit Sigmoid-Gate, Router, `topk_softmax`, `moe_align_block_size`, die w13- und w2-GEMM und `process_input` über den Humming-Launcher der Referenz, `moe_fused_mul_sum`, Summe mit dem Shared Expert und ein All-Reduce. Die w2-GEMM wendet die Router-Gewichte an (routed output scale, auf SM75 erzwungen), die Summe ist daher ungewichtet.
   - Die Dispatch-Tabellen (Kernel und SM-Zahl je Bereich von `valid_shape_m`) baut Humming beim Start mit seiner SM75-Heuristik. Der Port übernimmt sie als Routendaten (`kernels-aot/…/humming/moe-tables.json`), gelesen aus den Op-Tapes mit `kernels-aot/humming/moe_tables.py`: 4080 Starts, überall dieselben Tabellen. Erfasst ist nur der Modus `parity`; die Heuristik selbst ist nicht portiert. Für andere Modi braucht es eigene Tabellen (Phase 6).
-  - Offen beim MoE: Ab `valid_shape_m` > 1840, also mehr als 230 Token je Schritt, nehmen die Tabellen andere Kernel mit Blockgrößen 16 bis 64. Der Test deckt nur 28 und 1 Token ab. Die größeren Bereiche prüft erst die Parität über 50 Prompts. Der Shared Expert läuft im Port auf dem Hauptstrom, in der Referenz bis 256 Token auf einem Nebenstrom; gleiche Kernel, gleiche Bits.
+  - MoE über 230 Token: Ab `valid_shape_m` > 1840, also mehr als 230 Token je Schritt, nehmen die Tabellen andere Kernel mit Blockgrößen 16 bis 64. Der Modelltest deckt nur 28 und 1 Token ab; der Wiedergabetest (`vllm-runner`) deckt Schritte von 2 689, 4 096 und 1 088 Token bitgleich ab. Der Shared Expert läuft im Port auf dem Hauptstrom, in der Referenz bis 256 Token auf einem Nebenstrom; gleiche Kernel, gleiche Bits.
+- **`vllm-runner`** (Model Runner der Paritätsroute, eine Anfrage nach der anderen):
+  - KV-Layout aus der Konfiguration (`kv_cache.rs`) wie der Planer der Referenz:
+    - Blockgröße 2 112 nach `_align_hybrid_block_size`; die Mamba-Seiten werden auf die Attention-Seite (1 081 344 Byte) aufgefüllt.
+    - Sechs Gruppen nach `_get_packed_kv_cache_groups`: GDN in drei Gruppen (Schicht `L` in Gruppe `L % 4`), PLE, QSA-Ringe, QSA komprimiert und Haupt-KV.
+    - Platzierung nach `_place_cache_groups`: Blockbreite 12 165 120 Byte, Tabellenbreite 498.
+    - Test `layout_matches_the_tape_run`: Gruppen, alle 40 Schicht-Offsets und die 29 Nullsegmente stimmen mit dem Tape überein.
+    - `num_blocks` misst die Referenz aus dem freien Speicher nach dem Profiling. Das Layout hängt nicht davon ab; Tests und Paritätsprogramm nehmen die 668 des Tape-Laufs.
+  - Blockvergabe (`blocks.rs`) wie der KV-Cache-Manager ohne Prefix-Caching: ein Pool, Block 0 als Null-Block, `popleft_n` je Gruppe in Gruppenreihenfolge, Freigabe je Gruppe rückwärts an den Anfang der Queue. Der Test bildet die Blocklisten aller vier Tape-Prompts nach, einschließlich der Übergaben zwischen den Anfragen.
+  - Neue Attention-Blöcke nullt der Kernel der Referenz, `_zero_kv_blocks_kernel` (AOT), mit den Segmenten des `KVBlockZeroer`, vor dem Forward des Schritts. Die GDN-, PLE- und Ring-Blöcke nullt er nicht, wie in der Referenz.
+  - Greedy-Schleife (`runner.rs`):
+    - Chunks von `min(Rest, 4096)` Token, danach ein Token je Schritt. `is_prefilling` wird für einen letzten Ein-Token-Chunk gelöscht (`prefill_runs_as_decode`).
+    - Auswahl nur nach dem letzten Prompt-Chunk. Die Referenz rechnet die Logits früherer Chunks und verwirft sie.
+    - Stoppkriterien nach `check_stop`: `<|im_end|>` (248046) aus `tokenizer_config.json`, die weiteren EOS-Ids aus `generation_config.json` (248044), dann `max_tokens` und `max_model_len`.
+    - Logprobs wie serviert: das gewählte Token zuerst, dann die Top-20 ohne Wiederholung, begrenzt auf −9999.
+  - Korrektur in `ple.rs`: Ein Schritt von einem Token ist für den Short-Conv-Builder nur dann ein Decode, wenn schon Token berechnet sind. Ein ganzer Ein-Token-Prompt (raw-single) läuft als Prefill.
+  - Auf dem Host statt auf der GPU berechnet der Port die ganzzahligen Eingaben und die Buchhaltung, die in der Referenz elf Triton-Kernel des Model Runner v2 schreiben:
+    - für die Eingaben `_prepare_pos_seq_lens_kernel`, `_combine_sampled_and_draft_tokens_kernel`, `_gather_block_tables_kernel`, `_compute_slot_mappings_kernel`, `_build_qsa_metadata_kernel`, `_prepare_rope_positions_kernel`, `_prepare_prefill_inputs_kernel` und `_apply_write_kernel`;
+    - für die Buchhaltung nach der Auswahl `_get_num_sampled_and_rejected_kernel`, `_post_update_kernel` und `_scatter_num_accepted_kernel`.
+    - Es sind dieselben Werte (Token-Ids, Positionen, Slots, Blocktabellen, Zählerstände), ohne Gleitkommarechnung. Belegt durch die bitgleichen Ergebnisse unten.
+    - Der Rest des Forwards startet dieselben Kernel wie die Referenz: Gegen die Triton-Starts der Tapes fehlen im Port nur diese elf.
+  - Test `runner_reproduces_the_tape_run` (beide Ränge, die vier Prompts des Tape-Laufs in seiner Reihenfolge auf einem frischen Pool):
+    - Alle Token sind gleich der Serverantwort: 28, 2 689, 9 280 Token in drei Chunks und 64 029 Token in sechzehn Chunks.
+    - short-sky-blue (Kontext bis 2 048) liefert auch die Top-20-Logprobs bitgleich.
+    - Darüber streut `persistent_topk` wie in der Referenz. An Position 0 lag die Abweichung zum Tape-Lauf in zwei Läufen bei 0,27 bis 0,97, im Bereich der Referenz gegen den Tape-Lauf (0,29 bis 0,94).
+    - Rund 50 s.
+  - Wiedergabetest `runner_reproduces_the_tape_run_with_its_block_selections` (`tests/replay.rs`, Option A aus Abschnitt 1):
+    - `Runtime::set_topk_replay` setzt die aufgezeichneten Blockauswahlen an die Stelle von `persistent_topk`, je Rang in Aufrufreihenfolge, nachdem die sichtbaren Blöcke jedes Aufrufs geprüft sind.
+    - Es laufen die drei ab dem ersten Schritt aufgezeichneten Prompts. Auf beiden Rängen sind Token und Top-20-Logprobs von short-sky-blue, medium-04 und raw-repeat-9k bitgleich zur Serverantwort; alle 40, 40 und 50 Auswahlen wurden verbraucht.
+    - Damit ist der Sparse-Pfad oberhalb des Indexer-Budgets geprüft, ebenso der Chunked Prefill über Blockgrenzen und die Wiederverwendung von Blöcken einer früheren Anfrage.
+    - very-long-64k ist erst ab Schritt 15 aufgezeichnet und lässt sich nicht von vorn wiedergeben.
 
 ## 4. Aktive Pfade der Paritätsreferenz (Tape-Lauf `p2-tape`)
 
@@ -335,15 +365,122 @@ Das Rezept hat jetzt 281 erfasste Spezialisierungen in 78 Kerneln. Alle 281 sind
 | 4 | Triton, 41 Kernel | `TritonCache` | vorhanden, Rezept um `c3-parity` ergänzt | Golden-Test der Variantenwahl gegen Python |
 | 5 | FlashInfer `gemma_rmsnorm` | AOT-Modul `norm` (`vllm_sys::flashinfer`) | vorhanden (Phase 1), Maschinencode geprüft | Modulausgaben |
 | 6 | GDN-Prefill `flash_qla_legacy_gdn` | `tools/flashqla_sm75_patches/gdn_forward.cu` (MIT) ohne pybind11-Block als eigene `libvllm_sm75_flashqla.so`, Operatoren `sm75_flashqla::`. Eine eigene Bibliothek ist nötig, weil `gdn_checkpoints.cu` dieselben Host-Funktionen definiert. Die Python-Hülle `sm_legacy.py` prüft nur Eingaben und setzt den Standardwert von `scale`; sie kommt mit dem GDN-Modul (Baustein 8). | Kernel vorhanden. Maschinencode gleich dem Image; drei Golden-Fälle mit den Formen der Route bitgleich (`tests/fork_ops.rs`). | Maschinencode, Ergebnisse bitgleich mit dem pybind11-Modul, Modulausgaben |
-| 7 | TP2-Kommunikation | Ein Prozess mit einem Thread je Rang (`vllm_sys::dist`). Der Custom-AR läuft über die `_C_custom_ar`-Operatoren des Image, mit denselben Puffergrößen, `init_custom_ar` und `register_buffer`. Statt IPC-Handles tauschen die Rang-Threads die Gerätezeiger aus und schalten den Peer-Zugriff ein. NCCL 2.31.2 kommt aus dem Image (sha256 geprüft) und wird wie in pynccl aufgerufen: All-Reduce ab 8 MiB, All-Gather der Logits. Die Wahl des Backends folgt `cuda_communicator.py`. Wegen A1 aus Phase 4 vorgezogen. | vorhanden. Golden-Test gegen die TP-Gruppe der Referenz mit zwei Worker-Prozessen (`tests/tp_comm.rs`): gleiche Backends, gleiche Wahl je Eingabe, alle 15 Fälle auf beiden Rängen bitgleich (All-Reduce unter und ab 8 MiB, FP32, BF16, ungerade Größe, All-Gather der Logits). | Modulausgaben beider Ränge |
+| 7 | TP2-Kommunikation | Ein Prozess mit einem Thread je Rang (`vllm_sys::dist`). Der Custom-AR läuft über die `_C_custom_ar`-Operatoren des Image, mit denselben Puffergrößen, `init_custom_ar` und `register_buffer`. Statt IPC-Handles tauschen die Rang-Threads die Gerätezeiger aus und schalten den Peer-Zugriff ein. NCCL 2.31.2 kommt aus dem Image (sha256 geprüft) und wird wie in pynccl aufgerufen: All-Reduce ab 8 MiB, All-Gather der Logits. Die Wahl des Backends folgt `cuda_communicator.py`. Wegen A1 aus Phase 4 vorgezogen. | vorhanden. Golden-Test gegen die TP-Gruppe der Referenz mit zwei Worker-Prozessen (`tests/tp_comm.rs`): gleiche Backends, gleiche Wahl je Eingabe, alle 15 Fälle auf beiden Rängen bitgleich (All-Reduce unter und ab 8 MiB, FP32, BF16, ungerade Größe, All-Gather der Logits). Offen: Deadlock der Rang-Threads beim ersten Laden von Kerneln (Abschnitt 7). | Modulausgaben beider Ränge |
 | 8 | Modell-Forward | Port aus `vllm/models/qwen4_exp/…`: HC, PLE, GDN mit Zustandsverwaltung (Gather und Scatter), QSA mit Indexer und Metadaten, MoE-Ablauf. Dazu Laden und Aufbereiten der Gewichte (TP-Aufteilung, NVFP4-Layout). | vorhanden: Gewichte beider Ränge bitgleich zum Manifest. Das ganze Textmodell (`TextModel`) ist bitgleich zu den Dumps in Prefill und drei Decode-Schritten, von der Einbettung bis zu den Logits; die Greedy-Tokens sind die servierten (`tests/model.rs`). Ungeprüft: die Ring-Kompression über eine Schrittgrenze und die MoE-Tabellenzeilen über 230 Token. | Modulausgaben je Modul (Tape-Flag `d`) |
-| 9 | Eingaben des Model Runner v2 | Port: Blocktabellen, Slot-Mapping, FP8-KV-Cache-Blöcke, Positionen | offen | Tape-Argumente der Eingabe-Kernel |
-| 10 | Greedy-Auswahl und Logprobs | Port: Gumbel-Kernel bei Temperatur 0, `topk_log_softmax`, Ränge | vorhanden: Token und Top-20-Logprobs aus den gedumpten Logits exakt gleich der Serverantwort (`tests/sample.rs`). Die Buchhaltungs-Kernel nach der Auswahl (`_post_update_kernel` u. a.) gehören zur Greedy-Schleife (Baustein 9). | Token und Logprobs |
-| 11 | QSA-Blockauswahl über 2 048 Token (A6) | `persistent_topk` wie in der Referenz. Wiedergabetest: die mitgeschnittene Blockauswahl (Tape-Flag `k`) einspielen, die Modulausgaben müssen gleich sein. | offen | Wiedergabetest |
+| 9 | Eingaben des Model Runner v2 | Port (`vllm-runner`): KV-Layout aus der Konfiguration, Blockvergabe, Nullen neuer Blöcke mit dem AOT-Kernel der Referenz, Chunked Prefill, Positionen, Slots und Metadaten auf dem Host statt mit elf Triton-Kerneln (Abschnitt 3) | vorhanden: Layout gleich dem Tape; die vier Tape-Prompts liefern die servierten Token, bis 2 048 Token Kontext auch die Logprobs bitgleich (`tests/runner.rs`) | Layout gegen die Tape-Argumente, Token und Logprobs |
+| 10 | Greedy-Auswahl und Logprobs | Port: Gumbel-Kernel bei Temperatur 0, `topk_log_softmax`, Ränge | vorhanden: Token und Top-20-Logprobs aus den gedumpten Logits exakt gleich der Serverantwort (`tests/sample.rs`). Die Buchhaltung nach der Auswahl (`_post_update_kernel` u. a.) rechnet der Runner auf dem Host (Baustein 9). | Token und Logprobs |
+| 11 | QSA-Blockauswahl über 2 048 Token (A6) | `persistent_topk` wie in der Referenz. Wiedergabetest: die mitgeschnittene Blockauswahl (Tape-Flag `k`) über `Runtime::set_topk_replay` einspielen; nur in Tests. | vorhanden: Mit der Auswahl des Tape-Laufs sind Token und Top-20-Logprobs von medium-04 (2 689 Token) und raw-repeat-9k (9 280 Token) auf beiden Rängen bitgleich (`tests/replay.rs`). | Wiedergabetest |
 
 ### Reihenfolge
 
 1. ~~Die Kernel-Lücken schließen: Baustein 6 und das Rezept mit `c3-parity`.~~ Erledigt am 2026-12-20.
 2. ~~TP2-Kommunikation (Baustein 7), denn jede Schicht braucht sie.~~ Erledigt am 2026-12-20.
 3. ~~Gewichte laden und den Forward Modul für Modul gegen die Ausgaben von short-sky-blue prüfen, im Prefill und im Decode.~~ Erledigt am 2026-12-20: alle Modularten, dann das ganze Textmodell über alle 40 Schichten bis zum Greedy-Token.
-4. Runner-Eingaben und Greedy-Schleife, dann die Parität über 50 Prompts und der Wiedergabetest.
+4. ~~Runner-Eingaben und Greedy-Schleife, dann die Parität über 50 Prompts und der Wiedergabetest.~~ Erledigt am 2026-12-20 (Abschnitt 6).
+5. Den Deadlock der Rang-Threads beheben (Abschnitt 7). Der Weg ist noch nicht entschieden.
+
+## 6. Parität über 50 Prompts (Lauf `p2-rust-a`)
+
+Der Lauf fand am 2026-12-20 auf ki-rig statt, mit beiden GPUs bei 260 W. Er nutzte das Programm `rustport-parity` (`vllm-runner`, Release-Build) mit den Einstellungen des Paritätsservers:
+- TP2 mit einem Thread je Rang,
+- eine Anfrage nach der anderen, Chunks von 4 096 Token,
+- `max_model_len` 1 048 576, 20 Logprobs,
+- 668 KV-Blöcke wie im Tape-Lauf.
+
+Die Anfragen (Prompt-Token-Ids, `max_tokens`, `ignore_eos`) stammen aus `p2-ref-a/pass-1.jsonl`. Ausgewertet wurde mit `rust/parity/spread.py` gegen die drei Referenzstichproben A1, A2 (Lauf A, Durchgang 1 und 2) und B (Lauf B nach Neustart).
+
+**Bis 2 048 Token Kontext: 32 von 32 Prompts bitgleich.** Ausgabe-Token und Top-20-Logprobs aller Positionen sind gleich A1, A2 und B. Darunter sind der Ein-Token-Prompt raw-single, raw-story ohne Chat-Template, Mehrfachdialog, System-Prompt und alle Prompts mit Stopp durch EOS. Das Kriterium (Token exakt, Logits in der FP16-Toleranz) ist damit mehr als erfüllt.
+
+**Über 2 048 Token Kontext: 18 Prompts, verglichen mit der Streuung der Referenz.** Der Port zählt als vierte Stichprobe. Je Prompt stehen die Abstände der drei Referenzpaare den Abständen des Ports zu A1, A2 und B gegenüber:
+
+| Prompt | Kontext | max \|Δlogprob\| Pos. 0, Referenzpaare | dto., Port gegen Referenzen | erste Trennung, Referenzpaare | dto., Port gegen Referenzen |
+|---|---|---|---|---|---|
+| medium-04 | 2 945 | 0,336–0,453 | 0,382–0,616 | 19–31 | 13 |
+| medium-05 | 2 525 | 1,071–1,624 | 1,043–1,870 | 135–185 | 80 |
+| medium-09 | 2 622 | 0,463–0,631 | 1,114–1,566 | 70–202 | 70–183 |
+| long-4k | 4 163 | 0,508–0,773 | 0,617–1,000 | 32–52 | 32–50 |
+| long-6k | 6 152 | 0,625–2,007 | 0,570–1,468 | 46–64 | 46–100 |
+| long-8k | 8 154 | 0,764–1,366 | 0,572–1,168 | – | 64 |
+| long-12k | 12 149 | 0,492–1,039 | 0,648–0,703 | 76 bis – | 48 |
+| long-16k | 16 160 | 0,789–1,390 | 0,547–1,102 | 31–63 | 31–64 |
+| long-20k | 20 148 | 0,448–0,824 | 0,563–0,609 | 5–20 | 5–121 |
+| long-24k | 24 155 | 0,687–1,171 | 0,453–1,241 | 47–48 | 47–52 |
+| long-32k | 32 155 | 0,828–1,484 | 0,437–1,265 | 42–43 | 42 |
+| long-40k | 40 160 | 0,225–0,498 | 0,227–0,428 | 31–46 | 31–46 |
+| long-48k | 48 163 | 0,515–0,633 | 0,571–0,703 | 20–23 | 20–54 |
+| very-long-64k | 64 093 | 0,429–0,906 | 0,390–0,672 | 16 bis – | 16–50 |
+| very-long-128k | 128 098 | 0,352–0,964 | 0,507–0,910 | 2 bis – | 2 bis – |
+| very-long-256k | 256 100 | 0,687–1,437 | 0,407–1,094 | 4 bis – | 4–55 |
+| raw-repeat-4k | 4 416 | 0,390–0,484 | 0,297–0,508 | – | – |
+| raw-repeat-9k | 9 408 | 0,273–0,406 | 0,281–0,484 | – | – |
+
+`–` heißt: über die ganze Ausgabe gleich. „76 bis –“ heißt: ein Paar trennt sich bei 76, ein anderes nie. Der Kontext ist der von A1.
+
+Auswertung:
+- **Top-1-Token an Position 0:** gleich allen drei Referenzen in 18 von 18 Prompts.
+- **Weitester Abstand bei Δlogprob an Position 0:** Ist der Port nur eine weitere Stichprobe, hält jedes der sechs Paare unter vier Stichproben mit gleicher Wahrscheinlichkeit den größten Abstand. Drei davon enthalten den Port, also erwartet man ihn in der Hälfte der Prompts vorn, hier 9,0. Gemessen: 8 von 18 (P(≥ 8) = 0,76).
+- **Früheste Trennung:** Der Port trennt sich in 4 von 18 Prompts früher als jedes Referenzpaar (Gleichstand zählt nicht; P(≥ 4) = 0,996).
+- Der Port weicht also nicht weiter von der Referenz ab als die Referenz von sich selbst. Das ist das Kriterium nach A6.
+- Den Nachweis über dem Budget führt der Wiedergabetest (Abschnitt 3, `vllm-runner`). Mit der aufgezeichneten Blockauswahl sind dort Token und Top-20-Logprobs bitgleich.
+
+**Abweichung vom Phasenplan beim Wiedergabetest.** Der Plan sieht einen Vergleich je Modul gegen die Modulausgaben der Referenz vor. Der Tape-Lauf hat aber nur für short-sky-blue Modulausgaben aufgezeichnet (Flag `d`), und dieser Prompt liegt unter dem Budget. Für medium-04 und raw-repeat-9k gibt es nur die Blockauswahl (Flag `k`). Der Wiedergabetest vergleicht deshalb das Endergebnis: die Token und die 20 Top-Logprobs jeder Position, bitgleich. Weicht ein Modul ab, ändern sich in aller Regel die Logits und damit die Logprobs. Einen Vergleich je Modul über dem Budget ermöglicht erst ein Tape-Lauf mit den Flags `dk` für einen dieser Prompts.
+
+**Laufzeit, keine Benchmark-Aussage.** Die 50 Anfragen brauchten 476 s, einschließlich Laden der Gewichte. Ein Durchgang von Lauf A brauchte 1 174 s. Die Werte sind nicht vergleichbar: Die Referenz lief über den HTTP-Server mit Client und Python-Overhead je Schritt, der Port im Prozess ohne Server. Messverfahren und Leistungsfenster des Repositorys wurden nicht angewandt.
+
+## 7. Deadlock der Rang-Threads beim ersten Laden von Kerneln (offen)
+
+### Beobachtung
+
+Am 2026-12-20 lief auf ki-rig die Workspace-Prüfung im Debug-Build. Dabei hing `tests/runner.rs` 77 Minuten lang. Dasselbe Binary hatte um 15:48 in 52,6 s bestanden. Vorher waren alle TP2-Läufe ohne Hänger durchgelaufen:
+- die GPU-Tests model, tail, embedding und replay,
+- runner zweimal,
+- die 50 Prompts von `p2-rust-a`.
+
+Zustand während des Hängers:
+
+| | Thread | GPU |
+|---|---|---|
+| Rang 0 | schläft auf einem Futex, 26 s CPU-Zeit insgesamt | GPU 0: 0 %, 21 W |
+| Rang 1 | 100 % CPU, etwa die Hälfte im Kernel (`sched_yield`), 77 min CPU-Zeit | GPU 1: 100 %, 123 W |
+
+### Stacktrace
+
+Aufgenommen mit gdb (`thread apply all bt`). Beide Ränge standen im ersten 4 096-Token-Chunk von raw-repeat-9k (Prompt 9 280 Token, `Runner::forward`):
+- **Rang 0** steckte in `GdnLayer::fused_post_conv_prep` → `TritonCache::launch` → `TritonKernel::load` (erstes Laden der Variante, `cubin.rs:81`) → `cuModuleGetFunction` → `pthread_mutex_lock` in `libcuda`.
+- **Rang 1** steckte in einem Humming-Operator (`vs_op_call`) → `get_or_load_kernel` im Humming-Launcher des Image → `cuModuleLoadData` → `sched_yield` in `libcuda`.
+
+### Ablauf
+
+Daraus abgeleitet:
+1. Rang 1 ist Rang 0 eine Schicht voraus. Sein All-Reduce läuft auf GPU 1 und wartet auf den Beitrag von GPU 0.
+2. Danach lädt Rang 1 einen Humming-Kernel zum ersten Mal. `cuModuleLoadData` hält dabei eine Sperre des Treibers und wartet in einer Schleife auf GPU 1.
+3. Rang 0 braucht dieselbe Sperre, um eine Triton-Variante zum ersten Mal zu laden. Er kommt deshalb nicht zu seinem All-Reduce.
+
+Keiner der beiden kann weiter.
+
+Die Referenz hat dieses Problem nicht, weil jeder Rang ein eigener Prozess mit eigenem Treiberzustand ist. Ein Ladevorgang in einem Rang blockiert dort den anderen nicht.
+
+### Wann der Zyklus entstehen kann
+
+Der Zyklus braucht ein erstmaliges Laden auf beiden Rängen, während einer der beiden mit einem laufenden Kollektiv vorausläuft. Kernel werden je Prozess beim ersten Gebrauch geladen, in drei Fällen:
+- Triton-Varianten über `TritonCache`,
+- Humming-Kernel über den Launcher,
+- die Kernel der Bibliotheken. `CUDA_MODULE_LOADING` ist nicht gesetzt, also gilt das Laden bei Bedarf.
+
+Sind alle Kernel geladen, entsteht dieser Zyklus nicht mehr. Ob andere Treiberaufrufe, die auf die GPU warten (etwa `cudaFree`, wenn der Caching-Allocator unter Speicherdruck freigibt), denselben Zyklus bilden können, ist nicht geprüft.
+
+Auf die Rechenergebnisse hat das keinen Einfluss. Ein Hänger ändert keine Werte, die Ergebnisse von Abschnitt 6 gelten weiter.
+
+### Wege
+
+**A. Ein Prozess je Rang, wie in der Referenz.**
+- Die Ränge tauschen Host-Werte über eine Pipe oder gemeinsamen Speicher aus.
+- Die Custom-AR-Puffer werden über CUDA-IPC-Handles geteilt, wie in `custom_all_reduce.py`.
+- Damit fällt die ganze Fehlerklasse weg.
+- Aufwand: `vllm_sys::dist` umbauen, die Ränge im Runner starten, die Tests anpassen. Phase 5 braucht dann einen Nachrichtenweg vom Scheduler zu den Rängen, wie vLLM ihn hat.
+- Das kehrt die Entscheidung „ein Prozess, Threads“ um.
+
+**B. Threads behalten und alles vor dem ersten Forward laden.**
+- Zu laden sind die Triton-Varianten des Rezepts (281 Spezialisierungen statt aller 8 422 Varianten) und die 25 Humming-Kernel. Der Launcher bietet dafür keine Schnittstelle; es bliebe nur ein Aufruf jedes Kernels oder das eigene Laden der Cubins.
+- Für die Bibliotheken käme `CUDA_MODULE_LOADING=EAGER` dazu. Das kostet Gerätespeicher in unbekannter Höhe (zu messen), und die Referenz lädt bei Bedarf.
+- Andere Treiberaufrufe, die auf die GPU warten, deckt B nicht ab. Dieses Restrisiko lässt sich nicht wegtesten.
