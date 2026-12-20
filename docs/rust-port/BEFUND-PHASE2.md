@@ -276,6 +276,11 @@ Jedes All-Reduce betrifft `[Token, 2048]` in FP16. `vllm::all_reduce` wählt nac
 - **Unter 8 MiB, also bis 2 047 Token:** `_C_custom_ar::all_reduce` mit dem Kernel `cross_device_reduce_1stage<__half, 2>`. Das gilt für Decode und kurze Prefills.
 - **Ab 8 MiB:** NCCL 2.31.2 mit `ncclDevKernel_AllReduce_f16_RING`. Das gilt für die Prefill-Chunks von medium-04, raw-repeat-9k und very-long-64k.
 
+Die TP-Gruppe der Referenz meldet `Using ['CUSTOM', 'PYNCCL'] all-reduce backends`. Weitere Fakten:
+- **PCIe-IPC-Backend.** `tools/docker_runtime.sh` setzt `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1` nur für die flash-next-Routen und einige TP4-Profile. Ist die Variable gesetzt, kommt `FLASHINFER_PCIE_IPC` als erstes Backend hinzu. Das zeigte der erste Lauf des Golden-Tests, der sie fälschlich setzte. Die Paritätsreferenz läuft ohne sie.
+- **NVLink.** Die beiden GPUs sind über NVLink verbunden (`nvidia-smi topo -m`: NV2). Darum ist `fully_connected` wahr.
+- **Größen.** Der Custom-AR hat `max_size` = 8 MiB, einen vorregistrierten Puffer von 16 MiB und 8 MiB `rank_data`.
+
 ### Lücke im AOT-Rezept
 
 Die Mitschnitte enthalten 41 Triton-Kernel. Einer davon fehlt im Rezept der Route: `fused_recurrent_gated_delta_rule_packed_decode_kernel`, der GDN-Decode ohne Spec-Decode.
@@ -300,7 +305,7 @@ Das Rezept hat jetzt 281 erfasste Spezialisierungen in 78 Kerneln. Alle 281 sind
 | 4 | Triton, 41 Kernel | `TritonCache` | vorhanden, Rezept um `c3-parity` ergänzt | Golden-Test der Variantenwahl gegen Python |
 | 5 | FlashInfer `gemma_rmsnorm` | AOT-Modul `norm` (`vllm_sys::flashinfer`) | vorhanden (Phase 1), Maschinencode geprüft | Modulausgaben |
 | 6 | GDN-Prefill `flash_qla_legacy_gdn` | `tools/flashqla_sm75_patches/gdn_forward.cu` (MIT) ohne pybind11-Block als eigene `libvllm_sm75_flashqla.so`, Operatoren `sm75_flashqla::`. Eine eigene Bibliothek ist nötig, weil `gdn_checkpoints.cu` dieselben Host-Funktionen definiert. Die Python-Hülle `sm_legacy.py` prüft nur Eingaben und setzt den Standardwert von `scale`; sie kommt mit dem GDN-Modul (Baustein 8). | Kernel vorhanden. Maschinencode gleich dem Image; drei Golden-Fälle mit den Formen der Route bitgleich (`tests/fork_ops.rs`). | Maschinencode, Ergebnisse bitgleich mit dem pybind11-Modul, Modulausgaben |
-| 7 | TP2-Kommunikation | Custom-AR: IPC-Puffer, `init_custom_ar`, `register_buffer`. NCCL 2.31.2 aus dem Image: All-Reduce ab 8 MiB, All-Gather der Logits. Ein Prozess je Rang. Wegen A1 aus Phase 4 vorgezogen. | offen | Modulausgaben beider Ränge |
+| 7 | TP2-Kommunikation | Ein Prozess mit einem Thread je Rang (`vllm_sys::dist`). Der Custom-AR läuft über die `_C_custom_ar`-Operatoren des Image, mit denselben Puffergrößen, `init_custom_ar` und `register_buffer`. Statt IPC-Handles tauschen die Rang-Threads die Gerätezeiger aus und schalten den Peer-Zugriff ein. NCCL 2.31.2 kommt aus dem Image (sha256 geprüft) und wird wie in pynccl aufgerufen: All-Reduce ab 8 MiB, All-Gather der Logits. Die Wahl des Backends folgt `cuda_communicator.py`. Wegen A1 aus Phase 4 vorgezogen. | vorhanden. Golden-Test gegen die TP-Gruppe der Referenz mit zwei Worker-Prozessen (`tests/tp_comm.rs`): gleiche Backends, gleiche Wahl je Eingabe, alle 15 Fälle auf beiden Rängen bitgleich (All-Reduce unter und ab 8 MiB, FP32, BF16, ungerade Größe, All-Gather der Logits). | Modulausgaben beider Ränge |
 | 8 | Modell-Forward | Port aus `vllm/models/qwen4_exp/…`: HC, PLE, GDN mit Zustandsverwaltung (Gather und Scatter), QSA mit Indexer und Metadaten, MoE-Ablauf. Dazu Laden und Aufbereiten der Gewichte (TP-Aufteilung, NVFP4-Layout). | offen | Modulausgaben je Modul (Tape-Flag `d`) |
 | 9 | Eingaben des Model Runner v2 | Port: Blocktabellen, Slot-Mapping, FP8-KV-Cache-Blöcke, Positionen | offen | Tape-Argumente der Eingabe-Kernel |
 | 10 | Greedy-Auswahl und Logprobs | Port: Gumbel-Kernel bei Temperatur 0, `topk_log_softmax`, Ränge | offen | Token und Logprobs |
@@ -309,6 +314,6 @@ Das Rezept hat jetzt 281 erfasste Spezialisierungen in 78 Kerneln. Alle 281 sind
 ### Reihenfolge
 
 1. ~~Die Kernel-Lücken schließen: Baustein 6 und das Rezept mit `c3-parity`.~~ Erledigt am 2026-12-20.
-2. TP2-Kommunikation (Baustein 7), denn jede Schicht braucht sie.
+2. ~~TP2-Kommunikation (Baustein 7), denn jede Schicht braucht sie.~~ Erledigt am 2026-12-20.
 3. Gewichte laden und den Forward Modul für Modul gegen die Ausgaben von short-sky-blue prüfen, im Prefill und im Decode.
 4. Runner-Eingaben und Greedy-Schleife, dann die Parität über 50 Prompts und der Wiedergabetest.
