@@ -272,6 +272,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-model"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "sha2",
+ "vllm-loader",
+ "vllm-sys",
+]
+
+[[package]]
+name = "vllm-runner"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "vllm-loader",
+ "vllm-model",
+ "vllm-sys",
+]
+
+[[package]]
 name = "vllm-sys"
 version = "0.1.0"
 dependencies = [
