@@ -809,9 +809,11 @@ fn kernel_arg<'a>(ty: &str, a: &TritonArg<'a>) -> Result<KernelArg<'a>> {
             TritonArg::Tensor(t) => KernelArg::Tensor(t),
             _ => return Err(Error::new(format!("{a:?} is not a tensor for type {ty}"))),
         },
-        // i1 travels as int32, u1 as uint32 (driver.c).
-        "i1" => ranged!(i32, I32),
-        "u1" => ranged!(u32, U32),
+        // driver.c stores i1 as int32 and u1 as uint32, but the kernel's
+        // parameter is one byte and cuLaunchKernel copies that many: the
+        // kernel receives the low byte, which is what one byte passes here.
+        "i1" => ranged!(i8, I8),
+        "u1" => ranged!(u8, U8),
         "i8" => ranged!(i8, I8),
         "i16" => ranged!(i16, I16),
         "i32" => ranged!(i32, I32),
@@ -1073,17 +1075,18 @@ mod tests {
         (raw.size, raw.bits)
     }
 
-    /// driver.c: i1/u1 as 4 bytes, fp16 rounded (PyFloat_Pack2), bf16
-    /// truncated from float, fp32 rounded from double.
+    /// driver.c: i1/u1 as the low byte that the kernel's one-byte parameter
+    /// receives, fp16 rounded (PyFloat_Pack2), bf16 truncated from float,
+    /// fp32 rounded from double.
     #[test]
     fn scalars_are_packed_like_the_triton_launcher() {
         assert_eq!(
             bits(kernel_arg("u1", &TritonArg::Bool(true)).unwrap()),
-            (4, 1)
+            (1, 1)
         );
         assert_eq!(
             bits(kernel_arg("i1", &TritonArg::Bool(false)).unwrap()),
-            (4, 0)
+            (1, 0)
         );
         assert_eq!(
             bits(kernel_arg("i64", &TritonArg::Int(-2)).unwrap()),
