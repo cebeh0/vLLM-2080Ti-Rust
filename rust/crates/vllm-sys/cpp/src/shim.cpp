@@ -578,21 +578,6 @@ int32_t vs_cuda_can_access_peer(int32_t device, int32_t peer, int32_t* out) {
   });
 }
 
-int32_t vs_cuda_enable_peer_access(int32_t device, int32_t peer) {
-  return guarded([&] {
-    require(device != peer, "a device is not its own peer");
-    const auto peer_index = cuda_index(peer);
-    c10::cuda::CUDAGuard guard(cuda_index(device));
-    const cudaError_t status = cudaDeviceEnablePeerAccess(peer_index, 0);
-    if (status == cudaErrorPeerAccessAlreadyEnabled) {
-      // Not sticky; reset the runtime's last error so later checks do not see it.
-      (void)cudaGetLastError();
-      return;
-    }
-    cuda_check(status, "cudaDeviceEnablePeerAccess");
-  });
-}
-
 int32_t vs_nvml_nvlink_p2p(int32_t physical_a, int32_t physical_b, int32_t* out) {
   return guarded([&] {
     require(out != nullptr, "out is null");

@@ -90,12 +90,9 @@ int32_t vs_cuda_reset_peak_memory_stats(int32_t device);
 // clock cycles on the current stream (torch.cuda._sleep).
 int32_t vs_cuda_sleep(int64_t cycles);
 
-// Peer access between the GPUs of one process (one thread per TP rank).
+// The custom all-reduce's peer-access check (_can_p2p).
 // *out = 1 if device can access memory on peer (cudaDeviceCanAccessPeer).
 int32_t vs_cuda_can_access_peer(int32_t device, int32_t peer, int32_t* out);
-// cudaDeviceEnablePeerAccess(peer) in the context of device. Access that is
-// already enabled is not an error.
-int32_t vs_cuda_enable_peer_access(int32_t device, int32_t peer);
 // NVML, loaded like pynvml from libnvidia-ml.so.1, for vLLM's
 // CudaPlatform.is_fully_connected: *out = 1 if nvmlDeviceGetP2PStatus of the
 // two physical device indices reports NVML_P2P_STATUS_OK for

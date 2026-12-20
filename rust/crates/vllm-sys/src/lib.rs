@@ -15,6 +15,7 @@ use std::ptr;
 
 mod error;
 mod ffi;
+mod group;
 mod op;
 mod stream;
 mod tensor;

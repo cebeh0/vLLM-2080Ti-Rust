@@ -31,7 +31,7 @@ use vllm_model::qsa::{
 };
 use vllm_model::sampler::gumbel_sample;
 use vllm_model::{ops, LayerType, ModelWeights, Runtime, TextConfig, TpRank};
-use vllm_sys::dist::{ThreadGroup, TpCommunicator};
+use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
 
@@ -138,16 +138,12 @@ struct RankResult {
 }
 
 /// Runs the four steps on one rank.
-fn run_rank(
-    group: &ThreadGroup,
-    ckpt: &Checkpoint,
-    config: &TextConfig,
-    rank: usize,
-) -> RankResult {
-    // The reference worker's torch.cuda.set_device, per rank thread here:
-    // the FlashQLA prefill launches on the current device.
+fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> RankResult {
+    let rank = group.rank();
+    // The reference worker's torch.cuda.set_device: the FlashQLA prefill
+    // launches on the current device.
     cuda::set_device(DEVICES[rank]).unwrap();
-    let comm = TpCommunicator::new(group, rank, &DEVICES).unwrap();
+    let comm = TpCommunicator::new(group, &DEVICES).unwrap();
     let device_index = DEVICES[rank];
     let device = Device::Cuda(device_index);
     let tp = TpRank::new(rank, WORLD).unwrap();
@@ -309,41 +305,35 @@ fn run_rank(
 
 #[test]
 fn text_model_matches_reference_on_both_ranks() {
-    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let dir = common::model_dir();
-    let ckpt = Checkpoint::open(&dir).unwrap();
-    let config = TextConfig::from_checkpoint(&dir).unwrap();
-    let served: Vec<i64> = common::served_record(PROMPT)["output_token_ids"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t.as_i64().unwrap())
-        .collect();
-    assert_eq!(served.len(), STEPS.len());
-    let group = ThreadGroup::new(WORLD).unwrap();
-    let results: Vec<RankResult> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..WORLD)
-            .map(|rank| {
-                let (group, ckpt, config) = (&group, &ckpt, &config);
-                s.spawn(move || run_rank(group, ckpt, config, rank))
-            })
+    let name = "text_model_matches_reference_on_both_ranks";
+    let problems = run_ranks(WORLD, &test_args(name), |group| {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        let dir = common::model_dir();
+        let ckpt = Checkpoint::open(&dir)?;
+        let config = TextConfig::from_checkpoint(&dir)?;
+        let served: Vec<i64> = common::served_record(PROMPT)["output_token_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t.as_i64().unwrap())
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let mut problems = Vec::new();
-    for (rank, result) in results.into_iter().enumerate() {
+        assert_eq!(served.len(), STEPS.len());
+        let rank = group.rank();
+        let result = run_rank(group, &ckpt, &config);
         for (step, n) in result.compared.iter().enumerate() {
             eprintln!("rank {rank} step {} compared {n} modules", step + 1);
         }
         eprintln!("rank {rank} greedy tokens {:?}", result.tokens);
+        let mut problems = result.problems;
         if result.tokens != served {
             problems.push(format!(
                 "rank {rank}: greedy tokens {:?}, served {served:?}",
                 result.tokens
             ));
         }
-        problems.extend(result.problems);
-    }
+        group.all_gather_strings(&problems)
+    })
+    .unwrap();
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

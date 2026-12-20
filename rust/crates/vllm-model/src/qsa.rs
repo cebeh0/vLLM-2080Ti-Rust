@@ -586,7 +586,7 @@ pub fn prefill_logits_width(max_seq_len: i64, compress_ratio: i64, columns: i64)
 }
 
 thread_local! {
-    /// FlashInfer's `norm.gemma_rmsnorm`, loaded once per rank thread (TVM
+    /// FlashInfer's `norm.gemma_rmsnorm`, loaded once per thread (TVM
     /// modules stay on the thread that loaded them).
     static GEMMA_RMSNORM: OnceCell<TvmFunction> = const { OnceCell::new() };
 }

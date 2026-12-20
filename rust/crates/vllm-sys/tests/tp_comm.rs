@@ -2,20 +2,20 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! TP communication with one thread per GPU (`vllm_sys::dist`) compared with
-//! the TP group of the reference image, which runs one worker process per GPU
-//! (`tests/golden/tp_comm_reference.py`). The two must use the same backends,
-//! send each input to the same backend and produce bitwise equal results.
-//! Needs two GPUs with peer access, like the parity reference.
+//! TP communication with one process per GPU (`vllm_sys::dist`) compared
+//! with the TP group of the reference image, which also runs one worker
+//! process per GPU (`tests/golden/tp_comm_reference.py`). The two must use the
+//! same backends, send each input to the same backend and produce bitwise
+//! equal results. Needs two GPUs with peer access, like the parity reference.
 
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use common::{read_manifest, run_golden_script, scratch_dir, tensor_bytes, tensor_from_file};
 use serde_json::Value as Json;
-use vllm_sys::dist::{self, ThreadGroup, TpCommunicator};
+use vllm_sys::dist::{self, run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::{cuda, library, Device, Stream};
 
 const WORLD_SIZE: usize = 2;
@@ -26,158 +26,130 @@ fn nccl_is_the_version_of_the_image() {
     assert_eq!(dist::nccl_version().unwrap(), 23102);
 }
 
-/// What one rank thread observed. Comparisons happen on the main thread
-/// after both ranks are done: a rank that stopped early would leave the
-/// other waiting in a collective.
-struct RankReport {
-    backends: Vec<&'static str>,
-    fully_connected: bool,
-    max_size: i64,
-    outputs: Vec<CaseOutput>,
-}
-
-struct CaseOutput {
-    name: String,
-    /// For an all-reduce: whether the custom all-reduce took the input.
-    custom: Option<bool>,
-    sizes: Vec<i64>,
-    dtype: String,
-    bytes: Vec<u8>,
-}
-
-fn run_rank(group: &ThreadGroup, rank: usize, manifest: &Json, dir: &Path) -> RankReport {
+/// Runs every case of the reference's manifest on this process's rank and
+/// returns what differs from the reference's outputs for this rank, and how
+/// many all-reduce cases went to the custom all-reduce and to NCCL.
+fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> (Vec<String>, usize, usize) {
+    let rank = group.rank();
     let device = DEVICES[rank];
     let _current = Stream::current(device).unwrap().guard().unwrap();
-    let comm = TpCommunicator::new(group, rank, &DEVICES).unwrap();
+    let comm = TpCommunicator::new(group, &DEVICES).unwrap();
     let ca = comm
         .custom_all_reduce()
         .expect("the reference has a custom all-reduce on these GPUs");
-    let mut outputs = Vec::new();
-    for case in manifest["cases"].as_array().unwrap() {
-        let name = case["name"].as_str().unwrap().to_owned();
-        let input = tensor_from_file(dir, &case["inputs"][rank], Device::Cuda(device));
-        let (custom, output) = match case["kind"].as_str().unwrap() {
-            "all_reduce" => (
-                Some(ca.should_custom_ar(&input).unwrap()),
-                comm.all_reduce(&input).unwrap(),
-            ),
-            "all_gather" => (
-                None,
-                comm.all_gather(&input, case["dim"].as_i64().unwrap())
-                    .unwrap(),
-            ),
-            other => panic!("{name}: unknown kind {other}"),
-        };
-        cuda::synchronize(device).unwrap();
-        let dtype = format!("{:?}", output.dtype().unwrap());
-        outputs.push(CaseOutput {
-            name,
-            custom,
-            sizes: output.sizes().unwrap(),
-            dtype,
-            bytes: tensor_bytes(&output),
-        });
-    }
-    RankReport {
-        backends: comm.all_reduce_backends(),
-        fully_connected: ca.fully_connected(),
-        max_size: ca.max_size(),
-        outputs,
-    }
-}
-
-#[test]
-fn tp_collectives_match_the_reference_bitwise() {
-    assert!(
-        cuda::device_count().unwrap() >= 2,
-        "needs two GPUs, like the parity reference"
-    );
-    library::load_reference_libraries(Path::new(library::DEFAULT_SITE_PACKAGES)).unwrap();
-    let dir = scratch_dir("tp_comm");
-    run_golden_script("tp_comm_reference.py", &[&dir]);
-    let manifest = read_manifest(&dir);
-    assert_eq!(manifest["world_size"].as_u64().unwrap(), WORLD_SIZE as u64);
-    assert_eq!(
-        manifest["nccl_version"].as_i64().unwrap(),
-        i64::from(dist::nccl_version().unwrap())
-    );
-
-    let group = ThreadGroup::new(WORLD_SIZE).unwrap();
-    let reports: Vec<RankReport> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..WORLD_SIZE)
-            .map(|rank| {
-                let (group, manifest, dir) = (&group, &manifest, &dir);
-                s.spawn(move || run_rank(group, rank, manifest, dir))
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
+    let mut problems = Vec::new();
+    let mut check = |ok: bool, what: String| {
+        if !ok {
+            problems.push(format!("rank {rank}: {what}"));
+        }
+    };
     let backends: Vec<&str> = manifest["backends"]
         .as_array()
         .unwrap()
         .iter()
         .map(|b| b.as_str().unwrap())
         .collect();
-    let cases = manifest["cases"].as_array().unwrap();
-    let mut custom_cases = 0;
-    let mut nccl_cases = 0;
-    for (rank, report) in reports.iter().enumerate() {
-        assert_eq!(
-            report.backends, backends,
-            "rank {rank}: all-reduce backends"
-        );
-        assert_eq!(
-            report.fully_connected,
-            manifest["fully_connected"].as_bool().unwrap(),
-            "rank {rank}: fully_connected"
-        );
-        assert_eq!(
-            report.max_size,
-            manifest["max_size"].as_i64().unwrap(),
-            "rank {rank}: max_size"
-        );
-        assert_eq!(report.outputs.len(), cases.len());
-        for (out, case) in report.outputs.iter().zip(cases) {
-            let name = &out.name;
-            assert_eq!(name, case["name"].as_str().unwrap());
-            if let Some(custom) = out.custom {
-                assert_eq!(
-                    custom,
-                    case["custom"].as_bool().unwrap(),
-                    "{name}: rank {rank} chose another all-reduce backend"
+    check(
+        comm.all_reduce_backends() == backends,
+        format!("all-reduce backends {:?}", comm.all_reduce_backends()),
+    );
+    check(
+        ca.fully_connected() == manifest["fully_connected"].as_bool().unwrap(),
+        format!("fully_connected {}", ca.fully_connected()),
+    );
+    check(
+        ca.max_size() == manifest["max_size"].as_i64().unwrap(),
+        format!("max_size {}", ca.max_size()),
+    );
+    let (mut custom_cases, mut nccl_cases) = (0, 0);
+    for case in manifest["cases"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let input = tensor_from_file(dir, &case["inputs"][rank], Device::Cuda(device));
+        let output = match case["kind"].as_str().unwrap() {
+            "all_reduce" => {
+                let custom = ca.should_custom_ar(&input).unwrap();
+                check(
+                    custom == case["custom"].as_bool().unwrap(),
+                    format!("{name}: chose another all-reduce backend"),
                 );
                 if custom {
                     custom_cases += 1;
                 } else {
                     nccl_cases += 1;
                 }
+                comm.all_reduce(&input).unwrap()
             }
-            let expected = &case["outputs"][rank];
-            let want_sizes: Vec<i64> = expected["shape"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|d| d.as_i64().unwrap())
-                .collect();
-            assert_eq!(out.sizes, want_sizes, "{name}: rank {rank} output shape");
-            let want_dtype = format!(
-                "{:?}",
-                common::dtype_of(expected["dtype"].as_str().unwrap())
-            );
-            assert_eq!(out.dtype, want_dtype, "{name}: rank {rank} output dtype");
-            let want = fs::read(dir.join(expected["file"].as_str().unwrap())).unwrap();
-            let first = out.bytes.iter().zip(&want).position(|(a, b)| a != b);
-            assert!(
-                out.bytes.len() == want.len() && first.is_none(),
-                "{name}: rank {rank} output differs from the reference (first differing byte {first:?})"
-            );
-        }
+            "all_gather" => comm
+                .all_gather(&input, case["dim"].as_i64().unwrap())
+                .unwrap(),
+            other => panic!("{name}: unknown kind {other}"),
+        };
+        cuda::synchronize(device).unwrap();
+        let expected = &case["outputs"][rank];
+        let want_sizes: Vec<i64> = expected["shape"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d.as_i64().unwrap())
+            .collect();
+        let sizes = output.sizes().unwrap();
+        check(
+            sizes == want_sizes,
+            format!("{name}: output shape {sizes:?}"),
+        );
+        let dtype = output.dtype().unwrap();
+        check(
+            dtype == common::dtype_of(expected["dtype"].as_str().unwrap()),
+            format!("{name}: output dtype {dtype:?}"),
+        );
+        let bytes = tensor_bytes(&output);
+        let want = fs::read(dir.join(expected["file"].as_str().unwrap())).unwrap();
+        let first = bytes.iter().zip(&want).position(|(a, b)| a != b);
+        check(
+            bytes.len() == want.len() && first.is_none(),
+            format!("{name}: output differs from the reference (first differing byte {first:?})"),
+        );
     }
-    // Both all-reduce backends must have been exercised on both ranks.
-    assert!(
-        custom_cases > 0 && nccl_cases > 0,
-        "custom {custom_cases}, NCCL {nccl_cases}"
-    );
+    (problems, custom_cases, nccl_cases)
+}
+
+#[test]
+fn tp_collectives_match_the_reference_bitwise() {
+    let name = "tp_collectives_match_the_reference_bitwise";
+    let (problems, dir) = run_ranks(WORLD_SIZE, &test_args(name), |group| {
+        assert!(
+            cuda::device_count()? >= 2,
+            "needs two GPUs, like the parity reference"
+        );
+        library::load_reference_libraries(Path::new(library::DEFAULT_SITE_PACKAGES))?;
+        // Rank 0 runs the reference group once; the others wait for its
+        // directory.
+        let dir = if group.rank() == 0 {
+            let dir = scratch_dir("tp_comm");
+            run_golden_script("tp_comm_reference.py", &[&dir]);
+            dir.to_str().unwrap().to_owned()
+        } else {
+            String::new()
+        };
+        let dir = PathBuf::from(String::from_utf8(group.broadcast(0, dir.as_bytes())?).unwrap());
+        let manifest = read_manifest(&dir);
+        assert_eq!(manifest["world_size"].as_u64().unwrap(), WORLD_SIZE as u64);
+        assert_eq!(
+            manifest["nccl_version"].as_i64().unwrap(),
+            i64::from(dist::nccl_version()?)
+        );
+        let (mut problems, custom_cases, nccl_cases) = run_rank(group, &manifest, &dir);
+        // Both all-reduce backends must have been exercised on every rank.
+        if custom_cases == 0 || nccl_cases == 0 {
+            problems.push(format!(
+                "rank {}: custom {custom_cases}, NCCL {nccl_cases}",
+                group.rank()
+            ));
+        }
+        Ok((group.all_gather_strings(&problems)?, dir))
+    })
+    .unwrap();
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
     fs::remove_dir_all(&dir).unwrap();
 }

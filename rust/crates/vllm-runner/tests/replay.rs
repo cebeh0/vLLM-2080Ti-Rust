@@ -26,7 +26,7 @@ use vllm_loader::{Checkpoint, SafetensorsFile};
 use vllm_model::{ops, TextConfig};
 use vllm_runner::rank::RankSetup;
 use vllm_runner::runner::{GenerateRequest, Generation};
-use vllm_sys::dist::ThreadGroup;
+use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{DType, Error, Result, Tensor};
 
@@ -103,96 +103,94 @@ fn replay_next(
 
 #[test]
 fn runner_reproduces_the_tape_run_with_its_block_selections() {
-    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let files = route_files();
-    let ckpt = Checkpoint::open(&files.model_dir).unwrap();
-    let config = TextConfig::from_checkpoint(&files.model_dir).unwrap();
-    let requests: Vec<Served> = PROMPTS.into_iter().map(served).collect();
-    let group = ThreadGroup::new(WORLD).unwrap();
-    let setup = RankSetup {
-        files: &files,
-        ckpt: &ckpt,
-        config: &config,
-        group: &group,
-        devices: &DEVICES,
-        num_blocks: NUM_BLOCKS,
-        max_num_batched_tokens: MAX_NUM_BATCHED_TOKENS,
-        max_model_len: MAX_MODEL_LEN,
-        num_logprobs: NUM_LOGPROBS,
-    };
-    let results: Vec<Vec<(Generation, usize)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..WORLD)
-            .map(|rank| {
-                let (setup, requests) = (&setup, &requests);
-                s.spawn(move || {
-                    let run =
-                        setup.with_runner(rank, |runner| {
-                            let queue = Rc::new(RefCell::new(VecDeque::new()));
-                            let source = Rc::clone(&queue);
-                            runner.runtime().set_topk_replay(Some(Box::new(
-                                move |visible, out| replay_next(&source, visible, out),
-                            )));
-                            requests
-                                .iter()
-                                .map(|r| {
-                                    let selections = recorded_selections(r, rank);
-                                    let count = selections.len();
-                                    *queue.borrow_mut() = selections;
-                                    let g = runner.generate(&GenerateRequest {
-                                        prompt_token_ids: &r.prompt,
-                                        max_tokens: r.tokens.len(),
-                                        ignore_eos: true,
-                                    })?;
-                                    let left = queue.borrow().len();
-                                    if left != 0 {
-                                        return Err(Error::new(format!(
-                                            "{}: {left} of {count} recorded selections unused",
-                                            r.label
-                                        )));
-                                    }
-                                    eprintln!(
-                                    "rank {rank} {}: {} + {} tokens, {count} selections replayed",
-                                    r.label,
-                                    r.prompt.len(),
-                                    g.output_token_ids.len()
-                                );
-                                    Ok((g, count))
-                                })
-                                .collect()
-                        });
-                    // A failed rank would leave the other one waiting in a
-                    // collective.
-                    run.unwrap_or_else(|e| {
-                        eprintln!("rank {rank}: {e}");
-                        std::process::exit(1)
-                    })
+    let name = "runner_reproduces_the_tape_run_with_its_block_selections";
+    let problems = run_ranks(WORLD, &test_args(name), |group| {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        let files = route_files();
+        let ckpt = Checkpoint::open(&files.model_dir)?;
+        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let requests: Vec<Served> = PROMPTS.into_iter().map(served).collect();
+        let setup = RankSetup {
+            files: &files,
+            ckpt: &ckpt,
+            config: &config,
+            group,
+            devices: &DEVICES,
+            num_blocks: NUM_BLOCKS,
+            max_num_batched_tokens: MAX_NUM_BATCHED_TOKENS,
+            max_model_len: MAX_MODEL_LEN,
+            num_logprobs: NUM_LOGPROBS,
+        };
+        let rank = group.rank();
+        let generations: Vec<(Generation, usize)> = setup.with_runner(|runner| {
+            let queue = Rc::new(RefCell::new(VecDeque::new()));
+            let source = Rc::clone(&queue);
+            runner
+                .runtime()
+                .set_topk_replay(Some(Box::new(move |visible, out| {
+                    replay_next(&source, visible, out)
+                })));
+            requests
+                .iter()
+                .map(|r| {
+                    let selections = recorded_selections(r, rank);
+                    let count = selections.len();
+                    *queue.borrow_mut() = selections;
+                    let g = runner.generate(&GenerateRequest {
+                        prompt_token_ids: &r.prompt,
+                        max_tokens: r.tokens.len(),
+                        ignore_eos: true,
+                    })?;
+                    let left = queue.borrow().len();
+                    if left != 0 {
+                        return Err(Error::new(format!(
+                            "{}: {left} of {count} recorded selections unused",
+                            r.label
+                        )));
+                    }
+                    eprintln!(
+                        "rank {rank} {}: {} + {} tokens, {count} selections replayed",
+                        r.label,
+                        r.prompt.len(),
+                        g.output_token_ids.len()
+                    );
+                    Ok((g, count))
                 })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+                .collect()
+        })?;
+        group.all_gather_strings(&check_generations(rank, &requests, &generations))
+    })
+    .unwrap();
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
 
+/// The problems of one rank's generations: all must be bitwise equal to the
+/// served ones.
+fn check_generations(
+    rank: usize,
+    requests: &[Served],
+    generations: &[(Generation, usize)],
+) -> Vec<String> {
     let mut problems = Vec::new();
-    for (rank, generations) in results.iter().enumerate() {
-        for (r, (g, count)) in requests.iter().zip(generations) {
-            if *count == 0 {
-                problems.push(format!("rank {rank} {}: no recorded selections", r.label));
-            }
-            if g.output_token_ids != r.tokens {
+    for (r, (g, count)) in requests.iter().zip(generations) {
+        if *count == 0 {
+            problems.push(format!("rank {rank} {}: no recorded selections", r.label));
+        }
+        if g.output_token_ids != r.tokens {
+            problems.push(format!(
+                "rank {rank} {}: tokens {:?}, served {:?}",
+                r.label, g.output_token_ids, r.tokens
+            ));
+        }
+        for (i, (ours, theirs)) in g.top_logprobs.iter().zip(&r.top_logprobs).enumerate() {
+            if ours != theirs {
                 problems.push(format!(
-                    "rank {rank} {}: tokens {:?}, served {:?}",
-                    r.label, g.output_token_ids, r.tokens
+                    "rank {rank} {} token {i}: top logprobs\n  ours   {ours:?}\n  served {theirs:?}",
+                    r.label
                 ));
-            }
-            for (i, (ours, theirs)) in g.top_logprobs.iter().zip(&r.top_logprobs).enumerate() {
-                if ours != theirs {
-                    problems.push(format!(
-                        "rank {rank} {} token {i}: top logprobs\n  ours   {ours:?}\n  served {theirs:?}",
-                        r.label
-                    ));
-                }
             }
         }
     }
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    problems
 }

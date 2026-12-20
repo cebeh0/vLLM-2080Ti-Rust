@@ -2,125 +2,38 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Tensor-parallel communication for one process with one thread per GPU rank
-//! (process model in `docs/rust-port/ARCHITECTURE.md`, section 4).
+//! Tensor-parallel communication with one process per GPU rank, as in the
+//! reference (process model in `docs/rust-port/ARCHITECTURE.md`, section 4).
 //!
 //! Ports the parts of vLLM's distributed layer that the parity reference runs.
 //! The reference logs `Using ['CUSTOM', 'PYNCCL'] all-reduce backends` for its
 //! TP group (`docs/rust-port/BEFUND-PHASE2.md`, section 4).
 //!
-//! - [`ThreadGroup`] exchanges host values between the rank threads. It takes
-//!   the place of the gloo CPU group between the reference's worker processes.
+//! - [`run_ranks`] starts the rank processes, and [`ProcessGroup`] exchanges
+//!   host values between them. It takes the place of the gloo CPU group
+//!   between the reference's worker processes.
 //! - [`NcclComm`] and [`PyNccl`] call NCCL 2.31.2 of the image the way
 //!   `vllm/distributed/device_communicators/pynccl.py` does.
 //! - [`CustomAllReduce`] is `custom_all_reduce.py` on the image's
-//!   `_C_custom_ar` operators. The CUDA IPC handles of the reference become
-//!   direct peer pointers. Kernels, buffer sizes and the reduction order stay
-//!   the same.
+//!   `_C_custom_ar` operators, with the same CUDA IPC handles, kernels,
+//!   buffer sizes and reduction order.
 //! - [`TpCommunicator`] is the all-reduce and all-gather dispatch of
 //!   `cuda_communicator.py` for these two backends.
 //!
 //! The `_C_custom_ar` operators come from `vllm/_C_stable_libtorch.abi3.so`.
 //! Load it first with [`crate::library::load_reference_libraries`].
 
+pub use crate::group::{run_ranks, test_args, ProcessGroup};
+
 use std::fmt;
 use std::ptr::{self, NonNull};
-use std::sync::{Barrier, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 use crate::error::{check, Error, Result};
 use crate::ffi;
 use crate::op::{Arg, Operator, Value};
 use crate::stream::Stream;
 use crate::tensor::{DType, Device, Tensor};
-
-// --- Host exchange between the rank threads ----------------------------------
-
-/// Rendezvous of the `world_size` rank threads of one TP group.
-///
-/// Every collective here must be called by all ranks the same number of
-/// times. A rank that never arrives blocks the others, as a missing worker
-/// process blocks the reference.
-pub struct ThreadGroup {
-    world_size: usize,
-    barrier: Barrier,
-    slots: Mutex<Vec<Vec<u8>>>,
-}
-
-impl ThreadGroup {
-    pub fn new(world_size: usize) -> Result<Self> {
-        if world_size == 0 {
-            return Err(Error::new("a thread group needs at least one rank"));
-        }
-        Ok(Self {
-            world_size,
-            barrier: Barrier::new(world_size),
-            slots: Mutex::new(vec![Vec::new(); world_size]),
-        })
-    }
-
-    pub fn world_size(&self) -> usize {
-        self.world_size
-    }
-
-    // The slots hold plain bytes that are written whole, so a panic of
-    // another rank cannot leave them half-written: ignore poisoning.
-    fn slots(&self) -> MutexGuard<'_, Vec<Vec<u8>>> {
-        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn check_rank(&self, rank: usize) -> Result<()> {
-        if rank < self.world_size {
-            Ok(())
-        } else {
-            Err(Error::new(format!(
-                "rank {rank} is outside a group of {}",
-                self.world_size
-            )))
-        }
-    }
-
-    /// `dist.all_gather_object` between the rank threads. Every rank passes
-    /// its bytes and receives the bytes of all ranks in rank order.
-    pub fn all_gather(&self, rank: usize, data: &[u8]) -> Result<Vec<Vec<u8>>> {
-        self.check_rank(rank)?;
-        self.slots()[rank] = data.to_vec();
-        self.barrier.wait();
-        let all = self.slots().clone();
-        // No rank may overwrite a slot before every rank has read all of them.
-        self.barrier.wait();
-        Ok(all)
-    }
-
-    /// [`ThreadGroup::all_gather`] of one `u64` per rank.
-    pub fn all_gather_u64(&self, rank: usize, value: u64) -> Result<Vec<u64>> {
-        self.all_gather(rank, &value.to_le_bytes())?
-            .into_iter()
-            .map(|bytes| {
-                let bytes: [u8; 8] = bytes
-                    .try_into()
-                    .map_err(|_| Error::new("a rank sent a value that is not a u64"))?;
-                Ok(u64::from_le_bytes(bytes))
-            })
-            .collect()
-    }
-
-    /// `dist.broadcast` from `src`: every rank receives the bytes that rank
-    /// `src` passes. The other ranks' `data` is ignored.
-    pub fn broadcast(&self, rank: usize, src: usize, data: &[u8]) -> Result<Vec<u8>> {
-        self.check_rank(src)?;
-        let mine = if rank == src { data } else { &[] };
-        let mut all = self.all_gather(rank, mine)?;
-        Ok(all.swap_remove(src))
-    }
-}
-
-impl fmt::Debug for ThreadGroup {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ThreadGroup")
-            .field("world_size", &self.world_size)
-            .finish_non_exhaustive()
-    }
-}
 
 // --- Devices -----------------------------------------------------------------
 
@@ -132,14 +45,6 @@ pub fn can_access_peer(device: i32, peer: i32) -> Result<bool> {
     let status = unsafe { ffi::vs_cuda_can_access_peer(device, peer, &mut out) };
     check(status)?;
     Ok(out != 0)
-}
-
-/// Lets kernels on `device` access memory of `peer`
-/// (`cudaDeviceEnablePeerAccess`). Access that is already enabled is not an
-/// error.
-pub fn enable_peer_access(device: i32, peer: i32) -> Result<()> {
-    // SAFETY: plain value arguments; the shim checks both device indices.
-    check(unsafe { ffi::vs_cuda_enable_peer_access(device, peer) })
 }
 
 /// NVML reports an NVLink connection between two physical devices
@@ -252,7 +157,7 @@ pub enum ReduceOp {
 
 /// One rank's NCCL communicator.
 ///
-/// `Send` but not `Sync`: a communicator may move to its rank thread, but NCCL
+/// `Send` but not `Sync`: a communicator may move to another thread, but NCCL
 /// calls on one communicator must not run on several threads at once.
 pub struct NcclComm {
     ptr: NonNull<ffi::VsNcclComm>,
@@ -263,8 +168,7 @@ pub struct NcclComm {
 
 impl NcclComm {
     /// `ncclCommInitRank` on `device`. Blocks until all `world_size` ranks
-    /// have joined with the same `id`, so every rank must call it from its
-    /// own thread.
+    /// have joined with the same `id`.
     pub fn init_rank(
         device: i32,
         world_size: usize,
@@ -379,13 +283,14 @@ impl PyNccl {
     /// `PyNcclCommunicator(group, device)`. Rank 0 creates the unique id and
     /// the group broadcasts it. Every rank then joins with `ncclCommInitRank`
     /// and runs the one-element warm-up all-reduce of `_init_comm`.
-    pub fn new(group: &ThreadGroup, rank: usize, device: i32) -> Result<Self> {
+    pub fn new(group: &ProcessGroup, device: i32) -> Result<Self> {
+        let rank = group.rank();
         let id = if rank == 0 {
             NcclUniqueId::new()?.0.to_vec()
         } else {
             Vec::new()
         };
-        let id = NcclUniqueId::from_bytes(&group.broadcast(rank, 0, &id)?)?;
+        let id = NcclUniqueId::from_bytes(&group.broadcast(0, &id)?)?;
         let comm = NcclComm::init_rank(device, group.world_size(), &id, rank)?;
         let this = Self { comm };
         // _init_comm: data = torch.zeros(1, device=device); self.all_reduce(data);
@@ -437,6 +342,7 @@ const CUSTOM_AR_RANK_DATA_BYTES: i64 = 8 * 1024 * 1024;
 struct CustomArOps {
     meta_size: Operator,
     allocate: Operator,
+    open_mem_handle: Operator,
     free: Operator,
     init: Operator,
     register_buffer: Operator,
@@ -453,6 +359,7 @@ fn custom_ar_ops() -> Result<&'static CustomArOps> {
     let ops = CustomArOps {
         meta_size: find("meta_size")?,
         allocate: find("allocate_shared_buffer_and_handle")?,
+        open_mem_handle: find("open_mem_handle")?,
         free: find("free_shared_buffer")?,
         init: find("init_custom_ar")?,
         register_buffer: find("register_buffer")?,
@@ -504,20 +411,19 @@ pub struct CustomAllReduce {
 }
 
 impl CustomAllReduce {
-    /// `CustomAllreduce(group, device)` for the rank thread `rank`, whose
-    /// CUDA device is `devices[rank]` (current on the calling thread).
-    /// Returns `None` where the reference leaves the communicator disabled:
-    /// a single rank, an unsupported world size, more than two GPUs without
-    /// NVLink between all of them, or GPUs without peer access.
+    /// `CustomAllreduce(group, device)` for this process's rank, whose CUDA
+    /// device is `devices[rank]` (the current device). Returns `None` where
+    /// the reference leaves the communicator disabled: a single rank, an
+    /// unsupported world size, more than two GPUs without NVLink between all
+    /// of them, or GPUs without peer access.
     ///
-    /// All ranks are in one process, so the condition "on the same node" holds.
-    /// The reference exchanges CUDA IPC handles; here the ranks exchange the
-    /// device pointers themselves and enable peer access to each other.
+    /// All ranks run on this host, so the condition "on the same node" holds.
     /// `_init_mnnvl_buffer` registers buffers only when symmetric memory has a
     /// multicast pointer, which needs NVLS hardware that SM 7.5 lacks, so
     /// nothing of it is ported.
-    pub fn new(group: &ThreadGroup, rank: usize, devices: &[i32]) -> Result<Option<Self>> {
+    pub fn new(group: &ProcessGroup, devices: &[i32]) -> Result<Option<Self>> {
         let world_size = group.world_size();
+        let rank = group.rank();
         if devices.len() != world_size {
             return Err(Error::new(format!(
                 "{} devices for a group of {world_size}",
@@ -533,7 +439,7 @@ impl CustomAllReduce {
         let physical = u64::try_from(physical_device_id(device)?)
             .map_err(|_| Error::new("negative physical device id"))?;
         let physical_ids = group
-            .all_gather_u64(rank, physical)?
+            .all_gather_u64(physical)?
             .into_iter()
             .map(|id| i32::try_from(id).map_err(|_| Error::new("physical device id out of range")))
             .collect::<Result<Vec<i32>>>()?;
@@ -541,29 +447,25 @@ impl CustomAllReduce {
         if world_size > 2 && !fully_connected {
             return Ok(None);
         }
-        // _can_p2p(rank, world_size), then the peer mappings that
-        // cudaIpcOpenMemHandle(cudaIpcMemLazyEnablePeerAccess) gives the
-        // reference.
+        // _can_p2p(rank, world_size). The peer mappings themselves come from
+        // cudaIpcOpenMemHandle(cudaIpcMemLazyEnablePeerAccess) in
+        // open_mem_handle.
         let mut p2p = true;
         for &peer in devices.iter().filter(|&&d| d != device) {
             p2p &= can_access_peer(device, peer)?;
         }
         // Every rank must take the same decision before the collectives below.
-        let p2p_all = group.all_gather(rank, &[u8::from(p2p)])?;
+        let p2p_all = group.all_gather(&[u8::from(p2p)])?;
         if p2p_all.iter().any(|v| v.as_slice() != [1]) {
             return Ok(None);
         }
-        for &peer in devices.iter().filter(|&&d| d != device) {
-            enable_peer_access(device, peer)?;
-        }
 
         let meta_size = single_int("meta_size", ops.meta_size.call(&[])?)?;
-        let meta_ptrs =
-            Self::create_shared_buffer(ops, group, rank, meta_size + CUSTOM_AR_MAX_SIZE)?;
+        let meta_ptrs = Self::create_shared_buffer(ops, group, meta_size + CUSTOM_AR_MAX_SIZE)?;
         let legacy_buffer_size = CUSTOM_AR_MAX_SIZE
             .max(CUSTOM_AG_MAX_SIZE)
             .max(CUSTOM_RS_MAX_SIZE);
-        let buffer_ptrs = Self::create_shared_buffer(ops, group, rank, legacy_buffer_size)?;
+        let buffer_ptrs = Self::create_shared_buffer(ops, group, legacy_buffer_size)?;
         let rank_data = Tensor::empty(
             &[CUSTOM_AR_RANK_DATA_BYTES],
             DType::U8,
@@ -598,26 +500,48 @@ impl CustomAllReduce {
     }
 
     /// `create_shared_buffer`: every rank allocates `size` zeroed bytes on its
-    /// device (`allocate_shared_buffer_and_handle`), and the ranks exchange
-    /// the pointers.
+    /// device with a CUDA IPC handle (`allocate_shared_buffer_and_handle`).
+    /// The ranks gather the handles (`dist.all_gather_object`), and each rank
+    /// opens the others' (`open_mem_handle`). Returns the pointers in rank
+    /// order: the rank's own and the mapped ones of its peers.
     fn create_shared_buffer(
         ops: &CustomArOps,
-        group: &ThreadGroup,
-        rank: usize,
+        group: &ProcessGroup,
         size: i64,
     ) -> Result<Vec<u64>> {
-        let values = ops.allocate.call(&[Arg::Int(size)])?;
-        let ptr = match values.first() {
-            Some(Value::Int(p)) => u64::try_from(*p).map_err(|_| {
-                Error::new("allocate_shared_buffer_and_handle returned a negative pointer")
-            })?,
+        let mut values = ops.allocate.call(&[Arg::Int(size)])?.into_iter();
+        let (ptr, handle) = match (values.next(), values.next(), values.next()) {
+            (Some(Value::Int(ptr)), Some(Value::Tensor(handle)), None) => (ptr, handle),
             other => {
                 return Err(Error::new(format!(
-                    "allocate_shared_buffer_and_handle returned {other:?}"
+                    "allocate_shared_buffer_and_handle returned {other:?}, \
+                     expected a pointer and a handle"
                 )))
             }
         };
-        group.all_gather_u64(rank, ptr)
+        let ptr = u64::try_from(ptr).map_err(|_| {
+            Error::new("allocate_shared_buffer_and_handle returned a negative pointer")
+        })?;
+        // A uint8 CPU tensor of sizeof(cudaIpcMemHandle_t) bytes.
+        let handles = group.all_gather(&handle.to_vec::<u8>()?)?;
+        handles
+            .iter()
+            .enumerate()
+            .map(|(r, handle)| {
+                if r == group.rank() {
+                    return Ok(ptr);
+                }
+                let len =
+                    i64::try_from(handle.len()).map_err(|_| Error::new("IPC handle too large"))?;
+                let handle = Tensor::from_bytes(handle, &[len], DType::U8, Device::Cpu)?;
+                let mapped = single_int(
+                    "open_mem_handle",
+                    ops.open_mem_handle.call(&[Arg::Tensor(&handle)])?,
+                )?;
+                u64::try_from(mapped)
+                    .map_err(|_| Error::new("open_mem_handle returned a negative pointer"))
+            })
+            .collect()
     }
 
     pub fn fully_connected(&self) -> bool {
@@ -788,13 +712,14 @@ pub struct TpCommunicator {
 }
 
 impl TpCommunicator {
-    /// Builds the communicator of rank `rank` in the order of
+    /// Builds the communicator of this process's rank in the order of
     /// `CudaCommunicator.__init__`: PyNccl, then the custom all-reduce.
-    /// `devices[r]` is the CUDA device of rank `r`. The calling thread must
-    /// be rank `rank`'s thread with `devices[rank]` as its current device.
-    pub fn new(group: &ThreadGroup, rank: usize, devices: &[i32]) -> Result<Self> {
+    /// `devices[r]` is the CUDA device of rank `r`; `devices[rank]` must be
+    /// the current device.
+    pub fn new(group: &ProcessGroup, devices: &[i32]) -> Result<Self> {
         let world_size = group.world_size();
-        if devices.len() != world_size || rank >= world_size {
+        let rank = group.rank();
+        if devices.len() != world_size {
             return Err(Error::new(format!(
                 "rank {rank} with {} devices for a group of {world_size}",
                 devices.len()
@@ -803,11 +728,11 @@ impl TpCommunicator {
         let device = devices[rank];
         crate::cuda::require_current_device(device, &format!("TP rank {rank}"))?;
         let pynccl = if world_size > 1 {
-            Some(PyNccl::new(group, rank, device)?)
+            Some(PyNccl::new(group, device)?)
         } else {
             None
         };
-        let custom_ar = CustomAllReduce::new(group, rank, devices)?;
+        let custom_ar = CustomAllReduce::new(group, devices)?;
         Ok(Self {
             rank,
             world_size,
@@ -916,28 +841,5 @@ mod tests {
         assert_eq!(physical_device_id_in("3, 1", 1).unwrap(), 1);
         assert!(physical_device_id_in("3,1", 2).is_err());
         assert!(physical_device_id_in("GPU-ce31", 0).is_err());
-    }
-
-    #[test]
-    fn thread_group_gathers_and_broadcasts_in_rank_order() {
-        let group = ThreadGroup::new(3).unwrap();
-        let results: Vec<(Vec<u64>, Vec<u8>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..3)
-                .map(|rank| {
-                    let group = &group;
-                    s.spawn(move || {
-                        let gathered = group.all_gather_u64(rank, 10 + rank as u64).unwrap();
-                        let data = [rank as u8; 4];
-                        let sent = group.broadcast(rank, 2, &data).unwrap();
-                        (gathered, sent)
-                    })
-                })
-                .collect();
-            handles.into_iter().map(|h| h.join().unwrap()).collect()
-        });
-        for (gathered, sent) in results {
-            assert_eq!(gathered, [10, 11, 12]);
-            assert_eq!(sent, [2, 2, 2, 2]);
-        }
     }
 }

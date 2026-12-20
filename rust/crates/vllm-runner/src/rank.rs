@@ -2,9 +2,9 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! One TP rank of the route in its own thread: the reference worker's
-//! device, communicator, weights, kernels, model and KV cache, handed to a
-//! runner.
+//! One TP rank of the route in its own process (`vllm_sys::dist::run_ranks`):
+//! the reference worker's device, communicator, weights, kernels, model and
+//! KV cache, handed to a runner.
 
 use std::path::PathBuf;
 
@@ -13,7 +13,7 @@ use vllm_model::humming::{Fp4WeightRepack, HummingKernels, MoeDispatch, MoeTable
 use vllm_model::model::TextModel;
 use vllm_model::ngram::ngram_eos_token_id;
 use vllm_model::{ModelWeights, Runtime, TextConfig, TpRank};
-use vllm_sys::dist::{ThreadGroup, TpCommunicator};
+use vllm_sys::dist::{ProcessGroup, TpCommunicator};
 use vllm_sys::{cuda, Device, Result};
 
 use crate::kv_cache::{KvCache, KvLayout};
@@ -29,13 +29,13 @@ pub struct RouteFiles {
     pub humming_aot: PathBuf,
 }
 
-/// The settings every rank shares.
+/// The settings of one rank; every rank uses the same ones.
 #[derive(Debug)]
 pub struct RankSetup<'a> {
     pub files: &'a RouteFiles,
     pub ckpt: &'a Checkpoint,
     pub config: &'a TextConfig,
-    pub group: &'a ThreadGroup,
+    pub group: &'a ProcessGroup,
     /// The CUDA device of each rank.
     pub devices: &'a [i32],
     pub num_blocks: usize,
@@ -58,14 +58,13 @@ impl RankSetup<'_> {
         })
     }
 
-    /// Builds rank `rank` on the calling thread and runs `f` with its
-    /// runner. Every rank must run the same requests: the ranks meet in
-    /// the model's collectives.
+    /// Builds this process's rank and runs `f` with its runner. Every rank
+    /// must run the same requests: the ranks meet in the model's collectives.
     pub fn with_runner<R>(
         &self,
-        rank: usize,
         f: impl FnOnce(&mut Runner<'_, '_, '_>) -> Result<R>,
     ) -> Result<R> {
+        let rank = self.group.rank();
         let device_index = *self
             .devices
             .get(rank)
@@ -73,7 +72,7 @@ impl RankSetup<'_> {
         // The reference worker's torch.cuda.set_device: the FlashQLA
         // prefill launches on the current device.
         cuda::set_device(device_index)?;
-        let comm = TpCommunicator::new(self.group, rank, self.devices)?;
+        let comm = TpCommunicator::new(self.group, self.devices)?;
         let device = Device::Cuda(device_index);
         let tp = TpRank::new(rank, self.devices.len())?;
         let kernels = HummingKernels::open(&self.files.humming_aot)?;

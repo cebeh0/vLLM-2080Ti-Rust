@@ -13,7 +13,7 @@ use std::path::Path;
 use vllm_loader::Checkpoint;
 use vllm_model::embedding::{vocab_parallel_embedding, VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use vllm_model::{TextConfig, TpRank, WeightLoader};
-use vllm_sys::dist::{ThreadGroup, TpCommunicator};
+use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
 
@@ -22,15 +22,11 @@ const DEVICES: [i32; WORLD] = [0, 1];
 const PROMPT: &str = "short-sky-blue";
 const PREFILL: &str = "step1";
 
-fn run_rank(
-    group: &ThreadGroup,
-    ckpt: &Checkpoint,
-    config: &TextConfig,
-    rank: usize,
-) -> Option<String> {
-    // The reference worker's torch.cuda.set_device, per rank thread here.
+fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Option<String> {
+    let rank = group.rank();
+    // The reference worker's torch.cuda.set_device.
     cuda::set_device(DEVICES[rank]).unwrap();
-    let comm = TpCommunicator::new(group, rank, &DEVICES).unwrap();
+    let comm = TpCommunicator::new(group, &DEVICES).unwrap();
     let device = Device::Cuda(DEVICES[rank]);
     let loader =
         WeightLoader::new(ckpt, config, TpRank::new(rank, WORLD).unwrap(), device).unwrap();
@@ -61,22 +57,16 @@ fn run_rank(
 
 #[test]
 fn embedding_matches_reference_on_both_ranks() {
-    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let dir = common::model_dir();
-    let ckpt = Checkpoint::open(&dir).unwrap();
-    let config = TextConfig::from_checkpoint(&dir).unwrap();
-    let group = ThreadGroup::new(WORLD).unwrap();
-    let problems: Vec<String> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..WORLD)
-            .map(|rank| {
-                let (group, ckpt, config) = (&group, &ckpt, &config);
-                s.spawn(move || run_rank(group, ckpt, config, rank))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().unwrap())
-            .collect()
-    });
+    let name = "embedding_matches_reference_on_both_ranks";
+    let problems = run_ranks(WORLD, &test_args(name), |group| {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        let dir = common::model_dir();
+        let ckpt = Checkpoint::open(&dir)?;
+        let config = TextConfig::from_checkpoint(&dir)?;
+        let problems: Vec<String> = run_rank(group, &ckpt, &config).into_iter().collect();
+        group.all_gather_strings(&problems)
+    })
+    .unwrap();
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

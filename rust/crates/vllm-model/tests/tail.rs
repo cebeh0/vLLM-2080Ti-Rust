@@ -19,7 +19,7 @@ use vllm_model::decoder::{HcState, Pending};
 use vllm_model::hc::GatedResidual;
 use vllm_model::model::{compute_logits, final_mix, FINAL_MIXER, LOGITS_PROCESSOR, TEXT_MODEL};
 use vllm_model::{ops, Runtime, TextConfig, TpRank, WeightLoader};
-use vllm_sys::dist::{ThreadGroup, TpCommunicator};
+use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, Device, Tensor};
 
@@ -30,14 +30,10 @@ const PROMPT: &str = "short-sky-blue";
 type Observed = Rc<RefCell<Vec<(String, Vec<Tensor>)>>>;
 
 /// Runs the tail of both steps on one rank; returns the mismatches.
-fn run_rank(
-    group: &ThreadGroup,
-    ckpt: &Checkpoint,
-    config: &TextConfig,
-    rank: usize,
-) -> Vec<String> {
+fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Vec<String> {
+    let rank = group.rank();
     cuda::set_device(DEVICES[rank]).unwrap();
-    let comm = TpCommunicator::new(group, rank, &DEVICES).unwrap();
+    let comm = TpCommunicator::new(group, &DEVICES).unwrap();
     let device_index = DEVICES[rank];
     let device = Device::Cuda(device_index);
     let tp = TpRank::new(rank, WORLD).unwrap();
@@ -128,22 +124,15 @@ fn run_rank(
 
 #[test]
 fn model_tail_matches_reference_on_both_ranks() {
-    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let dir = common::model_dir();
-    let ckpt = Checkpoint::open(&dir).unwrap();
-    let config = TextConfig::from_checkpoint(&dir).unwrap();
-    let group = ThreadGroup::new(WORLD).unwrap();
-    let problems: Vec<String> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..WORLD)
-            .map(|rank| {
-                let (group, ckpt, config) = (&group, &ckpt, &config);
-                s.spawn(move || run_rank(group, ckpt, config, rank))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect()
-    });
+    let name = "model_tail_matches_reference_on_both_ranks";
+    let problems = run_ranks(WORLD, &test_args(name), |group| {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        let dir = common::model_dir();
+        let ckpt = Checkpoint::open(&dir)?;
+        let config = TextConfig::from_checkpoint(&dir)?;
+        group.all_gather_strings(&run_rank(group, &ckpt, &config))
+    })
+    .unwrap();
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

@@ -10,8 +10,9 @@
 //! result file of `reference.py`: the reference server tokenized them. The
 //! route is the parity server's (`rust/parity/server.sh`): TP over the
 //! given devices, one request at a time, chunked prefill of 4096 tokens,
-//! `max_model_len` 1048576, 20 logprobs, one process with a thread per
-//! rank.
+//! `max_model_len` 1048576, 20 logprobs, one process per rank. This process
+//! is rank 0 and writes the results; it starts the other ranks as copies of
+//! itself with the same arguments.
 //!
 //! Usage: rustport-parity --requests REF.jsonl --out OUT.jsonl
 //!            [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR]
@@ -32,7 +33,7 @@ use vllm_model::TextConfig;
 use vllm_runner::parity::{read_requests, ParityRequest, ParityResult};
 use vllm_runner::rank::{RankSetup, RouteFiles};
 use vllm_runner::runner::GenerateRequest;
-use vllm_sys::dist::ThreadGroup;
+use vllm_sys::dist::{run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{Error, Result};
 
@@ -115,20 +116,15 @@ fn parse_args() -> Result<Args> {
     })
 }
 
-/// Runs the requests on rank `rank`; rank 0 writes the results.
-fn run_rank(
-    setup: &RankSetup<'_>,
-    rank: usize,
-    requests: &[ParityRequest],
-    out: &Path,
-) -> Result<()> {
-    let mut writer = if rank == 0 {
+/// Runs the requests on this process's rank; rank 0 writes the results.
+fn run_rank(setup: &RankSetup<'_>, requests: &[ParityRequest], out: &Path) -> Result<()> {
+    let mut writer = if setup.group.rank() == 0 {
         let file = File::create(out).map_err(|e| Error::new(format!("{}: {e}", out.display())))?;
         Some(BufWriter::new(file))
     } else {
         None
     };
-    setup.with_runner(rank, |runner| {
+    setup.with_runner(|runner| {
         for request in requests {
             let generation = runner.generate(&GenerateRequest {
                 prompt_token_ids: &request.prompt_token_ids,
@@ -163,6 +159,14 @@ fn run_rank(
 
 fn run() -> Result<()> {
     let args = parse_args()?;
+    let rank_args: Vec<_> = std::env::args_os().skip(1).collect();
+    run_ranks(args.devices.len(), &rank_args, |group| {
+        run_group(&args, group)
+    })
+}
+
+/// One rank's part of [`run`].
+fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
     let mut requests = read_requests(&args.requests)?;
     if !args.only.is_empty() {
@@ -177,31 +181,18 @@ fn run() -> Result<()> {
     }
     let ckpt = Checkpoint::open(&args.files.model_dir)?;
     let config = TextConfig::from_checkpoint(&args.files.model_dir)?;
-    let group = ThreadGroup::new(args.devices.len())?;
     let setup = RankSetup {
         files: &args.files,
         ckpt: &ckpt,
         config: &config,
-        group: &group,
+        group,
         devices: &args.devices,
         num_blocks: args.num_blocks,
         max_num_batched_tokens: MAX_NUM_BATCHED_TOKENS,
         max_model_len: MAX_MODEL_LEN,
         num_logprobs: NUM_LOGPROBS,
     };
-    std::thread::scope(|s| {
-        for rank in 0..args.devices.len() {
-            let (setup, requests, out) = (&setup, &requests, &args.out);
-            s.spawn(move || {
-                if let Err(e) = run_rank(setup, rank, requests, out) {
-                    // The other ranks would wait in a collective forever.
-                    eprintln!("rank {rank}: {e}");
-                    std::process::exit(1);
-                }
-            });
-        }
-    });
-    Ok(())
+    run_rank(&setup, &requests, &args.out)
 }
 
 fn main() -> ExitCode {
