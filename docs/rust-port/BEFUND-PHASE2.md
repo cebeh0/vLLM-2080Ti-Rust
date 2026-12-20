@@ -231,6 +231,11 @@ Diese Abweichung kommt zu A2 hinzu und gilt für die Phasen 2 bis 5. Prefix-Cach
   - `tape_summary.py` zur Auswertung
   - Der Mitschnitt verändert die Rechnung nicht (Abschnitt 4).
 - **Erfassungsmodus `parity`** (`kernels-aot/capture/capture.sh`): erfasst Triton- und Humming-Kernel der Paritätsreferenz, deren Decode-Pfad ohne Spec-Decode kein DFlash2-Modus erreicht.
+- **`vllm-model`** (Qwen4-Exp-Textmodell der Route):
+  - `TextConfig` mit den Defaults von transformers `Qwen4ExpTextConfig` und den Prüfungen von `validate_architecture`.
+  - Gewichte eines TP-Rangs (`WeightLoader`, `ModelWeights`) wie der Loader der Referenz: dieselben Shards und Fusionen, bf16 → fp16 über `param.copy_` vom Host, NVFP4-Experten mit dem Humming-Kernel `weight_repack_nk` aus der kernels-aot-Ausgabe und der Permutation der Gruppenskalen, Rotary-Cache auf der GPU mit denselben libtorch-Ops.
+  - Test `weights_match_reference`: beide Ränge laden in rund 24 s je 12,4 GiB. Alle 966 Tensoren je Rang stimmen in Form, Strides, Dtype und SHA-256 mit dem Gewichts-Manifest von `p2-tape` überein. Nicht verglichen: Aliasse, `visual.*` und die stillgelegten Input-Scales der Experten, die der Forward nicht liest.
+  - Ein Beobachter der Runtime gibt Modulausgaben unter den Modulnamen der Referenz heraus. Bitgleich mit den Dumps von short-sky-blue (Prefill): die Einbettung auf beiden Rängen samt All-Reduce, der HC-Mix von Schicht 0 (`input_mix_weight_down_block_inject`, `input_mix_weight_up`) und die GDN-Projektionen `in_proj_qkvz` und `in_proj_ba`.
 
 ## 4. Aktive Pfade der Paritätsreferenz (Tape-Lauf `p2-tape`)
 
@@ -306,7 +311,7 @@ Das Rezept hat jetzt 281 erfasste Spezialisierungen in 78 Kerneln. Alle 281 sind
 | 5 | FlashInfer `gemma_rmsnorm` | AOT-Modul `norm` (`vllm_sys::flashinfer`) | vorhanden (Phase 1), Maschinencode geprüft | Modulausgaben |
 | 6 | GDN-Prefill `flash_qla_legacy_gdn` | `tools/flashqla_sm75_patches/gdn_forward.cu` (MIT) ohne pybind11-Block als eigene `libvllm_sm75_flashqla.so`, Operatoren `sm75_flashqla::`. Eine eigene Bibliothek ist nötig, weil `gdn_checkpoints.cu` dieselben Host-Funktionen definiert. Die Python-Hülle `sm_legacy.py` prüft nur Eingaben und setzt den Standardwert von `scale`; sie kommt mit dem GDN-Modul (Baustein 8). | Kernel vorhanden. Maschinencode gleich dem Image; drei Golden-Fälle mit den Formen der Route bitgleich (`tests/fork_ops.rs`). | Maschinencode, Ergebnisse bitgleich mit dem pybind11-Modul, Modulausgaben |
 | 7 | TP2-Kommunikation | Ein Prozess mit einem Thread je Rang (`vllm_sys::dist`). Der Custom-AR läuft über die `_C_custom_ar`-Operatoren des Image, mit denselben Puffergrößen, `init_custom_ar` und `register_buffer`. Statt IPC-Handles tauschen die Rang-Threads die Gerätezeiger aus und schalten den Peer-Zugriff ein. NCCL 2.31.2 kommt aus dem Image (sha256 geprüft) und wird wie in pynccl aufgerufen: All-Reduce ab 8 MiB, All-Gather der Logits. Die Wahl des Backends folgt `cuda_communicator.py`. Wegen A1 aus Phase 4 vorgezogen. | vorhanden. Golden-Test gegen die TP-Gruppe der Referenz mit zwei Worker-Prozessen (`tests/tp_comm.rs`): gleiche Backends, gleiche Wahl je Eingabe, alle 15 Fälle auf beiden Rängen bitgleich (All-Reduce unter und ab 8 MiB, FP32, BF16, ungerade Größe, All-Gather der Logits). | Modulausgaben beider Ränge |
-| 8 | Modell-Forward | Port aus `vllm/models/qwen4_exp/…`: HC, PLE, GDN mit Zustandsverwaltung (Gather und Scatter), QSA mit Indexer und Metadaten, MoE-Ablauf. Dazu Laden und Aufbereiten der Gewichte (TP-Aufteilung, NVFP4-Layout). | offen | Modulausgaben je Modul (Tape-Flag `d`) |
+| 8 | Modell-Forward | Port aus `vllm/models/qwen4_exp/…`: HC, PLE, GDN mit Zustandsverwaltung (Gather und Scatter), QSA mit Indexer und Metadaten, MoE-Ablauf. Dazu Laden und Aufbereiten der Gewichte (TP-Aufteilung, NVFP4-Layout). | teilweise: Gewichte beider Ränge bitgleich zum Manifest; Einbettung, HC-Mix und GDN-Projektionen von Schicht 0 bitgleich zu den Dumps. Offen: GDN-Kern mit Zustand, PLE, QSA, MoE, End-Mixer, `lm_head`. | Modulausgaben je Modul (Tape-Flag `d`) |
 | 9 | Eingaben des Model Runner v2 | Port: Blocktabellen, Slot-Mapping, FP8-KV-Cache-Blöcke, Positionen | offen | Tape-Argumente der Eingabe-Kernel |
 | 10 | Greedy-Auswahl und Logprobs | Port: Gumbel-Kernel bei Temperatur 0, `topk_log_softmax`, Ränge | offen | Token und Logprobs |
 | 11 | QSA-Blockauswahl über 2 048 Token (A6) | `persistent_topk` wie in der Referenz. Wiedergabetest: die mitgeschnittene Blockauswahl (Tape-Flag `k`) einspielen, die Modulausgaben müssen gleich sein. | offen | Wiedergabetest |
@@ -315,5 +320,5 @@ Das Rezept hat jetzt 281 erfasste Spezialisierungen in 78 Kerneln. Alle 281 sind
 
 1. ~~Die Kernel-Lücken schließen: Baustein 6 und das Rezept mit `c3-parity`.~~ Erledigt am 2026-12-20.
 2. ~~TP2-Kommunikation (Baustein 7), denn jede Schicht braucht sie.~~ Erledigt am 2026-12-20.
-3. Gewichte laden und den Forward Modul für Modul gegen die Ausgaben von short-sky-blue prüfen, im Prefill und im Decode.
+3. Gewichte laden und den Forward Modul für Modul gegen die Ausgaben von short-sky-blue prüfen, im Prefill und im Decode. Gewichte, Einbettung und HC-Mix erledigt am 2026-12-20; als Nächstes der GDN-Kern mit Conv- und SSM-Zustand in der Seitenaufteilung der Referenz.
 4. Runner-Eingaben und Greedy-Schleife, dann die Parität über 50 Prompts und der Wiedergabetest.
