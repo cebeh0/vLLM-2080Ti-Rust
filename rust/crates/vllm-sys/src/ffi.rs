@@ -49,6 +49,15 @@ pub(crate) struct VsTvmFunction {
     _private: [u8; 0],
 }
 
+/// Opaque `vs_nccl_comm` (owns one `ncclComm_t`).
+#[repr(C)]
+pub(crate) struct VsNcclComm {
+    _private: [u8; 0],
+}
+
+/// `VS_NCCL_UNIQUE_ID_BYTES` (`sizeof(ncclUniqueId)`).
+pub(crate) const VS_NCCL_UNIQUE_ID_BYTES: usize = 128;
+
 pub(crate) const VS_TVM_NONE: i32 = 0;
 pub(crate) const VS_TVM_INT: i32 = 1;
 pub(crate) const VS_TVM_BOOL: i32 = 2;
@@ -158,6 +167,9 @@ extern "C" {
     pub(crate) fn vs_cuda_memory_stats(device: i32, out: *mut VsMemoryStats) -> i32;
     pub(crate) fn vs_cuda_reset_peak_memory_stats(device: i32) -> i32;
     pub(crate) fn vs_cuda_sleep(cycles: i64) -> i32;
+    pub(crate) fn vs_cuda_can_access_peer(device: i32, peer: i32, out: *mut i32) -> i32;
+    pub(crate) fn vs_cuda_enable_peer_access(device: i32, peer: i32) -> i32;
+    pub(crate) fn vs_nvml_nvlink_p2p(physical_a: i32, physical_b: i32, out: *mut i32) -> i32;
 
     pub(crate) fn vs_stream_current(device: i32, out: *mut VsStream) -> i32;
     pub(crate) fn vs_stream_default(device: i32, out: *mut VsStream) -> i32;
@@ -215,6 +227,8 @@ extern "C" {
     pub(crate) fn vs_tensor_numel(t: *const VsTensor, out: *mut i64) -> i32;
     pub(crate) fn vs_tensor_is_contiguous(t: *const VsTensor, out: *mut i32) -> i32;
     pub(crate) fn vs_tensor_data_ptr(t: *const VsTensor, out: *mut u64) -> i32;
+    pub(crate) fn vs_tensor_storage_offset(t: *const VsTensor, out: *mut i64) -> i32;
+    pub(crate) fn vs_tensor_storage_nbytes(t: *const VsTensor, out: *mut i64) -> i32;
 
     pub(crate) fn vs_op_find(
         name: *const c_char,
@@ -229,6 +243,31 @@ extern "C" {
     ) -> i32;
     pub(crate) fn vs_op_free(op: *mut VsOp);
     pub(crate) fn vs_op_call(op: *const VsOp, stack: *mut VsStack) -> i32;
+
+    pub(crate) fn vs_nccl_version(out: *mut i32) -> i32;
+    pub(crate) fn vs_nccl_get_unique_id(out: *mut u8, len: usize) -> i32;
+    pub(crate) fn vs_nccl_comm_init_rank(
+        device: i32,
+        nranks: i32,
+        id: *const u8,
+        id_len: usize,
+        rank: i32,
+        out: *mut *mut VsNcclComm,
+    ) -> i32;
+    pub(crate) fn vs_nccl_comm_free(c: *mut VsNcclComm);
+    pub(crate) fn vs_nccl_all_reduce(
+        c: *const VsNcclComm,
+        input: *const VsTensor,
+        output: *const VsTensor,
+        op: i32,
+        s: VsStream,
+    ) -> i32;
+    pub(crate) fn vs_nccl_all_gather(
+        c: *const VsNcclComm,
+        input: *const VsTensor,
+        output: *const VsTensor,
+        s: VsStream,
+    ) -> i32;
 
     pub(crate) fn vs_stack_new(out: *mut *mut VsStack) -> i32;
     pub(crate) fn vs_stack_free(s: *mut VsStack);

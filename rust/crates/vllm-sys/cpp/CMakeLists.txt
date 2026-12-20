@@ -3,7 +3,8 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
 # Builds, against libtorch of the reference image (torch 2.14.0+cu130):
-#   libvllm_shim.so       C ABI between Rust and libtorch
+#   libvllm_shim.so       C ABI between Rust and libtorch, plus NCCL 2.31.2 of
+#                         the image for the TP collectives
 #   libvllm_sm75_fork.so  the fork's SM75 GDN and QSA-paged extensions without
 #                         their pybind11 block, registered as torch operators
 #   libvllm_sm75_flashqla.so  the fork's legacy FlashQLA GDN extension
@@ -45,15 +46,31 @@ set_target_properties(vllm_tvm_ffi PROPERTIES
   IMPORTED_LOCATION "${VLLM_TVM_FFI_DIR}/lib/libtvm_ffi.so"
   INTERFACE_INCLUDE_DIRECTORIES "${VLLM_TVM_FFI_DIR}/include")
 
+# NCCL 2.31.2 of the image (nvidia-nccl-cu13). libtorch_cuda already depends on
+# this file; vLLM's pynccl loads it by soname into the same process.
+set(VLLM_NCCL_DIR "${VLLM_SITE_PACKAGES}/nvidia/nccl")
+set(VLLM_NCCL_SHA256 "78103983bb558aef7277a0c05a9a5963e619a69f6e77ece3c449fb045a3368d4")
+file(SHA256 "${VLLM_NCCL_DIR}/lib/libnccl.so.2" vllm_nccl_sha256)
+if(NOT vllm_nccl_sha256 STREQUAL VLLM_NCCL_SHA256)
+  message(FATAL_ERROR "${VLLM_NCCL_DIR}/lib/libnccl.so.2 has sha256 ${vllm_nccl_sha256}, "
+                      "the reference image has ${VLLM_NCCL_SHA256}")
+endif()
+add_library(vllm_nccl SHARED IMPORTED)
+set_target_properties(vllm_nccl PROPERTIES
+  IMPORTED_LOCATION "${VLLM_NCCL_DIR}/lib/libnccl.so.2"
+  INTERFACE_INCLUDE_DIRECTORIES "${VLLM_NCCL_DIR}/include")
+
 add_library(vllm_shim SHARED src/shim.cpp)
 target_include_directories(vllm_shim PUBLIC include)
 target_compile_features(vllm_shim PRIVATE cxx_std_20)
 target_compile_options(vllm_shim PRIVATE -Wall -Wextra -Werror ${VLLM_TORCH_CXX_FLAGS})
 # cudart: cudaGetDriverEntryPointByVersion for the driver API (no libcuda link).
 # libtvm_ffi: calls into the FlashInfer modules (TVM-FFI ABI, no Python).
-target_link_libraries(vllm_shim PRIVATE ${TORCH_LIBRARIES} CUDA::cudart vllm_tvm_ffi ${CMAKE_DL_LIBS})
+# libnccl: TP collectives (pynccl of the reference).
+target_link_libraries(vllm_shim PRIVATE ${TORCH_LIBRARIES} CUDA::cudart vllm_tvm_ffi vllm_nccl
+                      ${CMAKE_DL_LIBS})
 set_target_properties(vllm_shim PROPERTIES
-  INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib;${VLLM_TVM_FFI_DIR}/lib")
+  INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib;${VLLM_TVM_FFI_DIR}/lib;${VLLM_NCCL_DIR}/lib")
 install(TARGETS vllm_shim LIBRARY DESTINATION lib)
 
 # --- Fork extensions ---------------------------------------------------------

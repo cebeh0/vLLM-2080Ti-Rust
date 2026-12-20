@@ -21,6 +21,7 @@ mod tensor;
 
 pub mod cubin;
 pub mod cuda;
+pub mod dist;
 pub mod flashinfer;
 pub mod library;
 pub mod triton;

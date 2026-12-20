@@ -10,8 +10,8 @@
 //   through vs_last_error() until the next shim call on that thread.
 // - No C++ exception crosses this boundary.
 // - Handles (vs_tensor, vs_stack, vs_op, vs_event, vs_stream_guard,
-//   vs_module, vs_function, vs_tvm_module, vs_tvm_function) are owned by the caller and released
-//   with the matching *_free function.
+//   vs_module, vs_function, vs_tvm_module, vs_tvm_function, vs_nccl_comm) are owned by the
+//   caller and released with the matching *_free function.
 // - dtype and device_type values are the numeric values of c10::ScalarType
 //   and c10::DeviceType; shim.cpp checks them with static_assert.
 
@@ -84,6 +84,20 @@ int32_t vs_cuda_reset_peak_memory_stats(int32_t device);
 // clock cycles on the current stream (torch.cuda._sleep).
 int32_t vs_cuda_sleep(int64_t cycles);
 
+// Peer access between the GPUs of one process (one thread per TP rank).
+// *out = 1 if device can access memory on peer (cudaDeviceCanAccessPeer).
+int32_t vs_cuda_can_access_peer(int32_t device, int32_t peer, int32_t* out);
+// cudaDeviceEnablePeerAccess(peer) in the context of device. Access that is
+// already enabled is not an error.
+int32_t vs_cuda_enable_peer_access(int32_t device, int32_t peer);
+// NVML, loaded like pynvml from libnvidia-ml.so.1, for vLLM's
+// CudaPlatform.is_fully_connected: *out = 1 if nvmlDeviceGetP2PStatus of the
+// two physical device indices reports NVML_P2P_STATUS_OK for
+// NVML_P2P_CAPS_INDEX_NVLINK, 0 if it reports another status or an error
+// (vLLM treats an error as "not connected"). NVML is initialized and shut
+// down around the query, as vLLM's with_nvml_context does.
+int32_t vs_nvml_nvlink_p2p(int32_t physical_a, int32_t physical_b, int32_t* out);
+
 // Streams. Semantics as in torch.cuda: the current stream is per thread and
 // per device; kernels launched through the dispatcher use it.
 int32_t vs_stream_current(int32_t device, vs_stream* out);
@@ -144,6 +158,10 @@ int32_t vs_tensor_numel(const vs_tensor* t, int64_t* out);
 int32_t vs_tensor_is_contiguous(const vs_tensor* t, int32_t* out);
 // Address of the first element (Tensor.data_ptr()).
 int32_t vs_tensor_data_ptr(const vs_tensor* t, uint64_t* out);
+// Tensor.storage_offset() in elements and Tensor.untyped_storage().nbytes(),
+// for vLLM's is_weak_contiguous.
+int32_t vs_tensor_storage_offset(const vs_tensor* t, int64_t* out);
+int32_t vs_tensor_storage_nbytes(const vs_tensor* t, int64_t* out);
 
 // Dispatcher operators.
 int32_t vs_op_find(const char* name, const char* overload, vs_op** out);
@@ -245,6 +263,31 @@ typedef struct vs_tvm_value {
 } vs_tvm_value;
 int32_t vs_tvm_call(const vs_tvm_function* f, const vs_tvm_arg* args,
                     size_t nargs, vs_tvm_value* out);
+
+// NCCL 2.31.2 of the image, called the way vLLM's pynccl calls it. One
+// communicator per rank; in this runtime each rank is a thread of one process.
+typedef struct vs_nccl_comm vs_nccl_comm;
+// sizeof(ncclUniqueId).
+#define VS_NCCL_UNIQUE_ID_BYTES 128
+// ncclGetVersion, e.g. 23102 for 2.31.2.
+int32_t vs_nccl_version(int32_t* out);
+// ncclGetUniqueId into out[0..len); len must be VS_NCCL_UNIQUE_ID_BYTES.
+int32_t vs_nccl_get_unique_id(uint8_t* out, size_t len);
+// ncclCommInitRank with device current. Blocks until all nranks ranks have
+// called it with the same id, so the ranks must call it concurrently.
+int32_t vs_nccl_comm_init_rank(int32_t device, int32_t nranks, const uint8_t* id, size_t id_len,
+                               int32_t rank, vs_nccl_comm** out);
+// ncclCommDestroy.
+void vs_nccl_comm_free(vs_nccl_comm* c);
+// ncclAllReduce of in into out (both contiguous, same dtype and numel, on the
+// communicator's device) on stream s. op: ncclRedOp_t (0 sum, 1 prod, 2 max,
+// 3 min, 4 avg). Dtypes as pynccl: int8, uint8, int32, int64, float16,
+// float32, float64, bfloat16, float8_e4m3fn.
+int32_t vs_nccl_all_reduce(const vs_nccl_comm* c, const vs_tensor* in, const vs_tensor* out,
+                           int32_t op, vs_stream s);
+// ncclAllGather of in into out (out numel = nranks * in numel, rank-major).
+int32_t vs_nccl_all_gather(const vs_nccl_comm* c, const vs_tensor* in, const vs_tensor* out,
+                           vs_stream s);
 
 // Argument / return stack.
 int32_t vs_stack_new(vs_stack** out);

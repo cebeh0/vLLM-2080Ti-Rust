@@ -14,7 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use half::f16;
+use half::{bf16, f16};
 use serde_json::Value as Json;
 use vllm_sys::{Arg, DType, Device, Operator, Tensor, Value};
 
@@ -143,6 +143,7 @@ pub fn dtype_of(name: &str) -> DType {
     match name {
         "float16" => DType::F16,
         "float32" => DType::F32,
+        "bfloat16" => DType::BF16,
         "int32" => DType::I32,
         "int64" => DType::I64,
         "uint8" => DType::U8,
@@ -188,6 +189,13 @@ pub fn tensor_from_file(dir: &Path, desc: &Json, device: Device) -> Tensor {
                 .collect();
             Tensor::from_slice(&v, &shape, device)
         }
+        DType::BF16 => {
+            let v: Vec<bf16> = bytes
+                .chunks_exact(2)
+                .map(|c| bf16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            Tensor::from_slice(&v, &shape, device)
+        }
         DType::F32 => {
             let v: Vec<f32> = bytes
                 .chunks_exact(4)
@@ -228,6 +236,12 @@ pub fn tensor_bytes(t: &Tensor) -> Vec<u8> {
     match t.dtype().unwrap() {
         DType::F16 => t
             .to_vec::<f16>()
+            .unwrap()
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect(),
+        DType::BF16 => t
+            .to_vec::<bf16>()
             .unwrap()
             .iter()
             .flat_map(|v| v.to_le_bytes())

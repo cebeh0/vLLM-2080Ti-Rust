@@ -381,6 +381,35 @@ impl Tensor {
         check(status)?;
         Ok(out != 0)
     }
+
+    /// `Tensor.storage_offset()`, in elements.
+    pub fn storage_offset(&self) -> Result<i64> {
+        let mut out = 0;
+        // SAFETY: self.as_ptr() is a live handle; out is a valid out-pointer.
+        let status = unsafe { ffi::vs_tensor_storage_offset(self.as_ptr(), &mut out) };
+        check(status)?;
+        Ok(out)
+    }
+
+    /// `Tensor.untyped_storage().nbytes()`.
+    pub fn storage_nbytes(&self) -> Result<i64> {
+        let mut out = 0;
+        // SAFETY: self.as_ptr() is a live handle; out is a valid out-pointer.
+        let status = unsafe { ffi::vs_tensor_storage_nbytes(self.as_ptr(), &mut out) };
+        check(status)?;
+        Ok(out)
+    }
+
+    /// vLLM's `is_weak_contiguous` (vllm/distributed/utils.py): contiguous,
+    /// or the tensor covers its storage exactly from its offset to the end.
+    pub fn is_weak_contiguous(&self) -> Result<bool> {
+        if self.is_contiguous()? {
+            return Ok(true);
+        }
+        let element = i64::try_from(self.dtype()?.size_in_bytes())
+            .map_err(|_| Error::new("element size does not fit i64"))?;
+        Ok(self.storage_nbytes()? - self.storage_offset()? * element == self.numel()? * element)
+    }
 }
 
 impl Drop for Tensor {

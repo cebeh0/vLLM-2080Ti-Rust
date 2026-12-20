@@ -72,7 +72,10 @@ for required in "$toolchain/cargo/bin/cargo" "$toolchain/py/cmake/data/bin/cmake
     fi
 done
 
-exec docker run --rm --gpus "$gpus" --user "$(id -u):$(id -g)" \
+# --ipc=host as in the reference container (tools/docker_runtime.sh): the
+# golden scripts that start vLLM worker processes share CUDA IPC handles and
+# NCCL shared memory between them.
+exec docker run --rm --gpus "$gpus" --ipc=host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -e RUSTUP_HOME=/toolchain/rustup -e CARGO_HOME=/toolchain/cargo \
     -e PATH=/toolchain/cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

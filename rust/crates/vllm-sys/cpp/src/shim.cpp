@@ -31,6 +31,7 @@
 #include <cudaTypedefs.h>
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
+#include <nccl.h>
 
 #include <algorithm>
 #include <bit>
@@ -59,6 +60,12 @@ static_assert(static_cast<int>(c10::ScalarType::UInt32) == 28, "ScalarType::UInt
 static_assert(static_cast<int>(c10::ScalarType::UInt64) == 29, "ScalarType::UInt64");
 static_assert(static_cast<int>(c10::DeviceType::CPU) == 0, "DeviceType::CPU");
 static_assert(static_cast<int>(c10::DeviceType::CUDA) == 1, "DeviceType::CUDA");
+// The image's nvidia-nccl-cu13 (CMakeLists.txt checks the library's sha256).
+static_assert(NCCL_VERSION_CODE == 23102, "NCCL 2.31.2");
+static_assert(sizeof(ncclUniqueId) == VS_NCCL_UNIQUE_ID_BYTES, "ncclUniqueId size");
+// vllm-sys/src/dist.rs mirrors ncclRedOp_t.
+static_assert(ncclSum == 0 && ncclProd == 1 && ncclMax == 2 && ncclMin == 3 && ncclAvg == 4,
+              "ncclRedOp_t");
 
 struct vs_tensor {
   at::Tensor t;
@@ -98,6 +105,13 @@ struct vs_tvm_module {
 struct vs_tvm_function {
   tvm::ffi::Function f;
   std::string name;
+};
+
+struct vs_nccl_comm {
+  ncclComm_t comm;
+  c10::DeviceIndex device;
+  int32_t rank;
+  int32_t nranks;
 };
 
 static_assert(std::endian::native == std::endian::little,
@@ -343,6 +357,123 @@ const c10::IValue& stack_at(const vs_stack* s, size_t index) {
   return s->v[index];
 }
 
+// --- Multi-GPU: CUDA runtime, NVML, NCCL -------------------------------------
+
+void cuda_check(cudaError_t status, const char* what) {
+  if (status != cudaSuccess) {
+    throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(status));
+  }
+}
+
+// NVML through dlopen, as pynvml does; the image ships no nvml.h. The
+// numeric values are those of the image's pynvml (NVML_SUCCESS,
+// NVML_P2P_CAPS_INDEX_NVLINK, NVML_P2P_STATUS_OK).
+constexpr int kNvmlSuccess = 0;
+constexpr int kNvmlP2pCapsIndexNvlink = 2;
+constexpr int kNvmlP2pStatusOk = 0;
+
+struct NvmlDevice;
+
+struct NvmlApi {
+  int (*init_with_flags)(unsigned int);
+  int (*shutdown)();
+  const char* (*error_string)(int);
+  int (*device_get_handle_by_index)(unsigned int, NvmlDevice**);
+  int (*device_get_p2p_status)(NvmlDevice*, NvmlDevice*, int, int*);
+};
+
+template <class F>
+void nvml_symbol(void* handle, const char* name, F& out) {
+  void* p = dlsym(handle, name);
+  if (p == nullptr) {
+    throw std::runtime_error(std::string("libnvidia-ml.so.1 has no ") + name);
+  }
+  out = reinterpret_cast<F>(p);
+}
+
+const NvmlApi& nvml() {
+  static const NvmlApi api = [] {
+    // Never closed, like pynvml's CDLL handle.
+    void* handle = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    if (handle == nullptr) {
+      const char* err = dlerror();
+      throw std::runtime_error(std::string("dlopen libnvidia-ml.so.1 failed: ") +
+                               (err ? err : "unknown error"));
+    }
+    NvmlApi a{};
+    nvml_symbol(handle, "nvmlInitWithFlags", a.init_with_flags);
+    nvml_symbol(handle, "nvmlShutdown", a.shutdown);
+    nvml_symbol(handle, "nvmlErrorString", a.error_string);
+    nvml_symbol(handle, "nvmlDeviceGetHandleByIndex_v2", a.device_get_handle_by_index);
+    nvml_symbol(handle, "nvmlDeviceGetP2PStatus", a.device_get_p2p_status);
+    return a;
+  }();
+  return api;
+}
+
+void nvml_check(int status, const char* what) {
+  if (status != kNvmlSuccess) {
+    throw std::runtime_error(std::string(what) + ": " + nvml().error_string(status));
+  }
+}
+
+void nccl_check(ncclResult_t status, ncclComm_t comm, const char* what) {
+  if (status == ncclSuccess) {
+    return;
+  }
+  std::string message = std::string(what) + ": " + ncclGetErrorString(status);
+  const char* last = ncclGetLastError(comm);
+  if (last != nullptr && *last != '\0') {
+    message += std::string(" (") + last + ")";
+  }
+  throw std::runtime_error(message);
+}
+
+// ncclDataTypeEnum._torch_to_nccl_map of the reference's pynccl_wrapper.py
+// (fp8_dtype() is float8_e4m3fn on CUDA).
+ncclDataType_t nccl_dtype(c10::ScalarType t) {
+  switch (t) {
+    case c10::ScalarType::Char:
+      return ncclInt8;
+    case c10::ScalarType::Byte:
+      return ncclUint8;
+    case c10::ScalarType::Int:
+      return ncclInt32;
+    case c10::ScalarType::Long:
+      return ncclInt64;
+    case c10::ScalarType::Half:
+      return ncclFloat16;
+    case c10::ScalarType::Float:
+      return ncclFloat32;
+    case c10::ScalarType::Double:
+      return ncclFloat64;
+    case c10::ScalarType::BFloat16:
+      return ncclBfloat16;
+    case c10::ScalarType::Float8_e4m3fn:
+      return ncclFloat8e4m3;
+    default:
+      throw std::invalid_argument(std::string("NCCL collectives do not take dtype ") +
+                                  c10::toString(t));
+  }
+}
+
+// pynccl passes data_ptr() and numel(), which is only correct for contiguous
+// tensors on the communicator's device; reject anything else.
+void require_nccl_tensor(const vs_nccl_comm* c, const vs_tensor* t, const char* what) {
+  require(t != nullptr, "null tensor");
+  const auto& x = t->t;
+  if (!x.defined() || !x.is_cuda() || x.get_device() != c->device || !x.is_contiguous()) {
+    throw std::invalid_argument(std::string(what) + " must be a contiguous tensor on cuda:" +
+                                std::to_string(c->device));
+  }
+}
+
+c10::cuda::CUDAStream require_nccl_stream(const vs_nccl_comm* c, vs_stream s) {
+  const auto stream = to_cuda(s);
+  require(stream.device_index() == c->device, "stream is not on the communicator's device");
+  return stream;
+}
+
 }  // namespace
 
 extern "C" {
@@ -410,6 +541,59 @@ int32_t vs_cuda_sleep(int64_t cycles) {
   return guarded([&] {
     require(cycles >= 0, "cycles must not be negative");
     at::cuda::sleep(cycles);
+  });
+}
+
+int32_t vs_cuda_can_access_peer(int32_t device, int32_t peer, int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    int can = 0;
+    cuda_check(cudaDeviceCanAccessPeer(&can, cuda_index(device), cuda_index(peer)),
+               "cudaDeviceCanAccessPeer");
+    *out = can != 0 ? 1 : 0;
+  });
+}
+
+int32_t vs_cuda_enable_peer_access(int32_t device, int32_t peer) {
+  return guarded([&] {
+    require(device != peer, "a device is not its own peer");
+    const auto peer_index = cuda_index(peer);
+    c10::cuda::CUDAGuard guard(cuda_index(device));
+    const cudaError_t status = cudaDeviceEnablePeerAccess(peer_index, 0);
+    if (status == cudaErrorPeerAccessAlreadyEnabled) {
+      // Not sticky; reset the runtime's last error so later checks do not see it.
+      (void)cudaGetLastError();
+      return;
+    }
+    cuda_check(status, "cudaDeviceEnablePeerAccess");
+  });
+}
+
+int32_t vs_nvml_nvlink_p2p(int32_t physical_a, int32_t physical_b, int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    require(physical_a >= 0 && physical_b >= 0, "device index is negative");
+    const auto& api = nvml();
+    nvml_check(api.init_with_flags(0), "nvmlInitWithFlags");
+    int connected = 0;
+    try {
+      NvmlDevice* a = nullptr;
+      NvmlDevice* b = nullptr;
+      nvml_check(api.device_get_handle_by_index(static_cast<unsigned int>(physical_a), &a),
+                 "nvmlDeviceGetHandleByIndex");
+      nvml_check(api.device_get_handle_by_index(static_cast<unsigned int>(physical_b), &b),
+                 "nvmlDeviceGetHandleByIndex");
+      int status = -1;
+      // vLLM catches NVMLError of this call and reports "not connected".
+      if (api.device_get_p2p_status(a, b, kNvmlP2pCapsIndexNvlink, &status) == kNvmlSuccess) {
+        connected = status == kNvmlP2pStatusOk ? 1 : 0;
+      }
+    } catch (...) {
+      api.shutdown();
+      throw;
+    }
+    nvml_check(api.shutdown(), "nvmlShutdown");
+    *out = connected;
   });
 }
 
@@ -626,6 +810,21 @@ int32_t vs_tensor_data_ptr(const vs_tensor* t, uint64_t* out) {
   return guarded([&] {
     require(t != nullptr && out != nullptr, "null argument");
     *out = reinterpret_cast<uint64_t>(t->t.data_ptr());
+  });
+}
+
+int32_t vs_tensor_storage_offset(const vs_tensor* t, int64_t* out) {
+  return guarded([&] {
+    require(t != nullptr && out != nullptr, "null argument");
+    *out = t->t.storage_offset();
+  });
+}
+
+int32_t vs_tensor_storage_nbytes(const vs_tensor* t, int64_t* out) {
+  return guarded([&] {
+    require(t != nullptr && out != nullptr, "null argument");
+    require(t->t.has_storage(), "tensor has no storage");
+    *out = static_cast<int64_t>(t->t.storage().nbytes());
   });
 }
 
@@ -1185,6 +1384,86 @@ int32_t vs_stack_get_tensor_list_item(const vs_stack* s, size_t index, size_t it
     auto t = list.get(item);
     require(t.defined(), "tensor list item is undefined");
     *out = new vs_tensor{std::move(t)};
+  });
+}
+
+int32_t vs_nccl_version(int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    int version = 0;
+    nccl_check(ncclGetVersion(&version), nullptr, "ncclGetVersion");
+    *out = version;
+  });
+}
+
+int32_t vs_nccl_get_unique_id(uint8_t* out, size_t len) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    require(len == sizeof(ncclUniqueId), "unique id buffer must hold 128 bytes");
+    ncclUniqueId id;
+    nccl_check(ncclGetUniqueId(&id), nullptr, "ncclGetUniqueId");
+    std::memcpy(out, &id, sizeof id);
+  });
+}
+
+int32_t vs_nccl_comm_init_rank(int32_t device, int32_t nranks, const uint8_t* id, size_t id_len,
+                               int32_t rank, vs_nccl_comm** out) {
+  return guarded([&] {
+    require(id != nullptr && out != nullptr, "null argument");
+    require(id_len == sizeof(ncclUniqueId), "unique id must have 128 bytes");
+    require(nranks > 0 && rank >= 0 && rank < nranks, "rank out of range");
+    const auto index = cuda_index(device);
+    ncclUniqueId uid;
+    std::memcpy(&uid, id, sizeof uid);
+    // pynccl: with torch.accelerator.device_index(device): ncclCommInitRank(...)
+    c10::cuda::CUDAGuard guard(index);
+    ncclComm_t comm = nullptr;
+    nccl_check(ncclCommInitRank(&comm, nranks, uid, rank), nullptr, "ncclCommInitRank");
+    *out = new vs_nccl_comm{comm, index, rank, nranks};
+  });
+}
+
+void vs_nccl_comm_free(vs_nccl_comm* c) {
+  if (c != nullptr) {
+    c10::cuda::CUDAGuard guard(c->device);
+    (void)ncclCommDestroy(c->comm);
+    delete c;
+  }
+}
+
+int32_t vs_nccl_all_reduce(const vs_nccl_comm* c, const vs_tensor* in, const vs_tensor* out,
+                           int32_t op, vs_stream s) {
+  return guarded([&] {
+    require(c != nullptr, "communicator is null");
+    require_nccl_tensor(c, in, "all_reduce input");
+    require_nccl_tensor(c, out, "all_reduce output");
+    require(in->t.scalar_type() == out->t.scalar_type(), "input and output dtypes differ");
+    require(in->t.numel() == out->t.numel(), "input and output sizes differ");
+    require(op >= ncclSum && op <= ncclAvg, "reduction op out of range");
+    const auto stream = require_nccl_stream(c, s);
+    c10::cuda::CUDAGuard guard(c->device);
+    nccl_check(ncclAllReduce(in->t.data_ptr(), out->t.data_ptr(),
+                             static_cast<size_t>(in->t.numel()), nccl_dtype(in->t.scalar_type()),
+                             static_cast<ncclRedOp_t>(op), c->comm, stream.stream()),
+               c->comm, "ncclAllReduce");
+  });
+}
+
+int32_t vs_nccl_all_gather(const vs_nccl_comm* c, const vs_tensor* in, const vs_tensor* out,
+                           vs_stream s) {
+  return guarded([&] {
+    require(c != nullptr, "communicator is null");
+    require_nccl_tensor(c, in, "all_gather input");
+    require_nccl_tensor(c, out, "all_gather output");
+    require(in->t.scalar_type() == out->t.scalar_type(), "input and output dtypes differ");
+    require(out->t.numel() == in->t.numel() * c->nranks,
+            "all_gather output must hold nranks times the input");
+    const auto stream = require_nccl_stream(c, s);
+    c10::cuda::CUDAGuard guard(c->device);
+    nccl_check(ncclAllGather(in->t.data_ptr(), out->t.data_ptr(),
+                             static_cast<size_t>(in->t.numel()), nccl_dtype(in->t.scalar_type()),
+                             c->comm, stream.stream()),
+               c->comm, "ncclAllGather");
   });
 }
 
