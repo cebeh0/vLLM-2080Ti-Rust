@@ -102,3 +102,46 @@ TurboQuant (`turboquant_4bit_nc`, `turboquant_k8v4`) nutzt keine Qwen4-Route, nu
 | Stopp-Strings | Phase 5, mit Tokenizer und Detokenizer. Phase 3 bringt die Stoppkriterien der Engine. |
 | Ersatzhardware | NVFP4-KV und INT4 W4A16 werden auf ki-rig gegen die Referenz geprüft: die T10-Route mit ihren Parametern im Modus `safe`, ohne Spec-Decode. Status dann „Parität auf 2 × 2080 Ti gemessen, auf 2 × T10 nicht validiert“. |
 | Checkpoints | Nur INT4 W4A16 wird geladen. Die FP8-Gewichte werden ohne Checkpoint Kernel für Kernel geprüft; Status „nicht validiert“. |
+
+## 7. Bauplan
+
+Belege zum Zufall: Der Paritätsserver von Phase 2 lief mit `seed=0` (Serverlog `p2-ref-a`, „Initializing a V1 LLM engine“).
+
+### Sampler-Kernel im AOT-Rezept
+
+Der Mitschnitt `c3-parity` enthält schon die meisten Sampler-Kernel, weil sein Workload die Sampling-Pfade der API abfragt:
+- `_temperature_kernel`, `_min_p_kernel`;
+- `_bincount_kernel`, `_penalties_kernel`, `_bias_kernel`, `_bad_words_kernel`;
+- `_topk_topp_kernel`, `_gumbel_sample_kernel`, `_gumbel_combine_kernel`;
+- `_topk_log_softmax_kernel`, `_ranks_kernel`, `_prompt_logprobs_token_ids_kernel`.
+
+Es fehlen:
+- **Split-Kernel für Top-p ohne Top-k** (`_topp_sb_stats_kernel`, `_topp_sb_step_kernel`, `_topp_sb_mask_kernel`). `apply_top_k_top_p_triton` nimmt sie für Top-p ohne Top-k bei bis zu 64 Anfragen. Auf FP8-KV landet eine solche Anfrage ohne Seed im FlashInfer-Weg, deshalb kamen sie im Mitschnitt nicht vor. Mit Seed oder auf NVFP4-KV (FlashInfer-Sampler aus) laufen sie.
+- **Denkbudget** (`_thinking_budget_kernel`, `_load_effective_token`, `_update_committed_marker_cache_kernel`): Der Workload setzt kein `thinking_token_budget`.
+- **`_fill_logprob_token_ids_kernel`:** Der Workload fragt keine `logprob_token_ids` ab.
+
+### Bausteine
+
+| # | Baustein | Weg im Port | Prüfung |
+|---|---|---|---|
+| 1 | Mitschnitt ergänzen | Workload um Fälle mit Seed für Top-p, Top-k, beides und `min_p` erweitern, dazu `thinking_token_budget` und `logprob_token_ids`; Lauf `c4-sampling` im Modus `parity` | Spezialisierungen byteweise gleich der Referenz, wie in Phase 1 |
+| 2 | Sampling-Parameter und Zustände | Port von `SamplingParams` (nur die Felder des Samplers und der Engine) und `SamplingStates` samt Standardwerten aus `generation_config.json` | Einheitentests gegen die Python-Werte |
+| 3 | Logits-Prozessoren | Port der Python-Hüllen von `logit_bias`, Penalties, `bad_words` und Denkbudget; die Triton-Kernel kommen aus dem AOT-Cache | Golden-Test je Stufe gegen die Referenz im Image, bitgleich |
+| 4 | Temperatur, `min_p`, Top-k/Top-p | Hüllen von `_temperature_kernel`, `_min_p_kernel` und `apply_top_k_top_p_triton` mit Puffer- und Tabellencache | Golden-Test, bitgleich |
+| 5 | Auswahl | Gumbel mit Seed und Position (Erweiterung von Phase 2); FlashInfer-Weg über das AOT-Modul `sampling` mit eigenem Philox-Zustand (Seed, Offset) wie der CUDA-Generator von torch | Gumbel: Token exakt. FlashInfer: Golden-Test mit festem Seed und Offset, bitgleich |
+| 6 | Logprobs | `logprob_token_ids` und `prompt_logprobs` zusätzlich zu Phase 2 | Golden-Test, bitgleich |
+| 7 | Stoppkriterien der Engine | `check_stop` mit eos, `stop_token_ids`, `max_tokens`, `max_model_len`, `min_tokens`, `repetition_detection` | Einheitentests nach dem Python-Code |
+| 8 | Parität mit Sampling | Lauf der Referenz mit gesampelten Anfragen mit Seed, zweimal mit Neustart (Determinismus); Lauf des Ports mit denselben Anfragen. Ohne Seed: verarbeitete Logits und Verteilung | Token exakt mit Seed bis 2 048 Token Kontext; darüber wie A6 |
+| 9 | NVFP4-KV | T10-Route auf ki-rig: eigener Mitschnitt, getrennte KV-Pools, Schreib- und Lesekernel in E2M1/E4M3 | wie Phase 2: Modulausgaben, dann 50 Prompts |
+| 10 | INT4 W4A16 | Lader für `compressed-tensors` (AutoRound), Umformung wie die Referenz, eigener Mitschnitt | wie Phase 2 |
+| 11 | FP8-Gewichte | Lader und Kernel ohne Checkpoint | Golden-Tests der Kernel mit synthetischen Gewichten; Status „nicht validiert“ |
+
+### Reihenfolge
+
+1. Baustein 1 (braucht GPU-Zeit).
+2. Bausteine 2 bis 7, je mit Golden-Test.
+3. Baustein 8.
+4. Bausteine 9 und 10, sobald der INT4-Checkpoint geladen ist.
+5. Baustein 11.
+
+Der INT4-Checkpoint (Revision `4ffea364`, 37 Dateien, 42,3 GB) wird seit dem 2026-12-20 nach `~/rustport/models/` auf ki-rig geladen, nicht in das Produktivverzeichnis.
