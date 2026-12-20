@@ -8,6 +8,7 @@
 
 pub mod config;
 pub mod embedding;
+pub mod gdn;
 pub mod hc;
 pub mod humming;
 pub mod ops;

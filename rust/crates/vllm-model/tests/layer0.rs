@@ -2,64 +2,68 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The first modules of decoder layer 0 on rank 0 against the module dumps
-//! of the tape run (prompt `short-sky-blue`, prefill step): the attention
-//! hyper-connection mix from the dumped embedding, then the GDN input
-//! projections of its block input. Same kernels on the same inputs, so the
-//! outputs must agree bit for bit.
+//! The attention half of decoder layer 0 on both TP2 ranks against the module
+//! dumps of the tape run (prompt `short-sky-blue`): from the dumped embedding
+//! the attention hyper-connection mix, then the GDN linear attention with its
+//! state in KV-cache pages laid out as the reference's. First the prefill
+//! step (28 tokens, FlashQLA), then the first decode step (conv update and
+//! packed recurrent decode) on the state the prefill left. Same kernels on
+//! the same inputs, so every module output must agree bit for bit.
 
 mod common;
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 
 use vllm_loader::Checkpoint;
+use vllm_model::gdn::{GdnDims, GdnLayer, GdnMetadata, GdnRequest, GdnState};
 use vllm_model::hc::GatedResidual;
 use vllm_model::humming::{Fp4WeightRepack, HummingKernels};
 use vllm_model::weights::{LayerWeights, MixerWeights};
 use vllm_model::{ops, Runtime, TextConfig, TpRank, WeightLoader};
-use vllm_sys::{Device, Tensor};
+use vllm_sys::dist::{ThreadGroup, TpCommunicator};
+use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::{cuda, DType, Device, Tensor};
 
+const WORLD: usize = 2;
+const DEVICES: [i32; WORLD] = [0, 1];
 const PROMPT: &str = "short-sky-blue";
-const PREFILL: &str = "step1";
 const MODEL: &str = "language_model.model.";
 
-#[test]
-fn layer0_mix_and_projections_match_reference() {
-    let dir = common::model_dir();
-    let ckpt = Checkpoint::open(&dir).unwrap();
-    let config = TextConfig::from_checkpoint(&dir).unwrap();
-    let (rank, device) = (0, 0);
-    let dumps = common::StepDumps::open(PROMPT, rank, PREFILL);
+/// The KV cache of the tape run: 668 blocks of 12 165 120-byte pages (the
+/// tape's conv state of layer 0 is float16 `[668, 3, 4096]` with a block
+/// stride of 6 082 560 halves). Layer 0's states start each page; the
+/// request's state sits in block 1 (`cache_indices` `[1]`).
+const NUM_BLOCKS: i64 = 668;
+const PAGE_BYTES: i64 = 12_165_120;
+const LAYER0_OFFSET: i64 = 0;
+const STATE_INDEX: i32 = 1;
+
+type Observed = Rc<RefCell<Vec<(String, Vec<Tensor>)>>>;
+
+/// Runs the two steps on one rank; returns the modules compared per step
+/// and the mismatches.
+fn run_rank(
+    group: &ThreadGroup,
+    ckpt: &Checkpoint,
+    config: &TextConfig,
+    rank: usize,
+) -> (Vec<Vec<String>>, Vec<String>) {
+    // The reference worker's torch.cuda.set_device, per rank thread here:
+    // the FlashQLA prefill launches on the current device.
+    cuda::set_device(DEVICES[rank]).unwrap();
+    let comm = TpCommunicator::new(group, rank, &DEVICES).unwrap();
+    let device_index = DEVICES[rank];
+    let device = Device::Cuda(device_index);
+    let tp = TpRank::new(rank, WORLD).unwrap();
     let kernels = HummingKernels::open(&common::humming_aot_dir()).unwrap();
-    let repack = Fp4WeightRepack::load(&kernels, device).unwrap();
-    let loader = WeightLoader::new(
-        &ckpt,
-        &config,
-        TpRank::new(rank, 2).unwrap(),
-        Device::Cuda(device),
-    )
-    .unwrap();
+    let repack = Fp4WeightRepack::load(&kernels, device_index).unwrap();
+    let loader = WeightLoader::new(ckpt, config, tp, device).unwrap();
     let LayerWeights { attn_hc, mixer, .. } = loader.layer(0, &repack).unwrap();
-    let MixerWeights::Gdn(gdn) = mixer else {
+    let MixerWeights::Gdn(gdn_weights) = mixer else {
         panic!("layer 0 of the route is a GDN layer")
     };
-    let rt = Runtime::new(device, &common::triton_aot_dir()).unwrap();
-    let observed: Rc<RefCell<Vec<(String, Tensor)>>> = Rc::default();
-    let sink = Rc::clone(&observed);
-    rt.set_observer(Some(Box::new(move |module, outputs| {
-        sink.borrow_mut()
-            .push((module.to_owned(), ops::contiguous(outputs[0])?));
-        Ok(())
-    })));
-
-    let embed = common::dump_tensor(
-        &dumps.one(&format!("{MODEL}embed_tokens")),
-        "out.0",
-        Device::Cuda(device),
-    );
-    // Qwen4ExpModel.forward: hidden_states = embeds.repeat(1, hc_count).
-    let hidden = ops::repeat(&embed, &[1, config.hc_count]).unwrap();
     let hc = GatedResidual::new(
         format!("{MODEL}layers.0.attn_hyper_connection"),
         config.hc_count,
@@ -68,37 +72,128 @@ fn layer0_mix_and_projections_match_reference() {
         true,
         attn_hc,
     );
-    let mixed = hc.mix(&rt, hidden).unwrap();
-    let qkvz = ops::linear(&mixed.block_input, &gdn.in_proj_qkvz).unwrap();
-    let ba = ops::linear(&mixed.block_input, &gdn.in_proj_ba).unwrap();
-    rt.set_observer(None);
+    let gdn = GdnLayer::new(
+        format!("{MODEL}layers.0.linear_attn"),
+        config,
+        tp,
+        &gdn_weights,
+    )
+    .unwrap();
+    let dims = GdnDims::new(config, tp).unwrap();
+    let pages = Tensor::empty(&[NUM_BLOCKS * PAGE_BYTES], DType::U8, device).unwrap();
+    let state = GdnState::in_pages(&pages, PAGE_BYTES, LAYER0_OFFSET, &dims).unwrap();
 
-    let mut problems = Vec::new();
+    let rt = Runtime::new(device_index, &common::triton_aot_dir()).unwrap();
+    let observed: Observed = Rc::default();
+    let sink = Rc::clone(&observed);
+    // Clones: the decode's conv update overwrites in_proj_qkvz in place.
+    rt.set_observer(Some(Box::new(move |module, outputs| {
+        let copies = outputs
+            .iter()
+            .map(|t| ops::clone(t))
+            .collect::<vllm_sys::Result<Vec<_>>>()?;
+        sink.borrow_mut().push((module.to_owned(), copies));
+        Ok(())
+    })));
+
+    let prompt_len = common::step_input_ids(PROMPT, rank, "step1").len() as i64;
+    let steps = [
+        (
+            "step1",
+            GdnRequest {
+                query_len: prompt_len,
+                num_computed_tokens: 0,
+                is_prefilling: true,
+                state_index: STATE_INDEX,
+            },
+        ),
+        (
+            "step2",
+            GdnRequest {
+                query_len: 1,
+                num_computed_tokens: prompt_len,
+                is_prefilling: false,
+                state_index: STATE_INDEX,
+            },
+        ),
+    ];
     let mut compared = Vec::new();
-    for (module, t) in observed.borrow().iter() {
-        compared.push(module.clone());
-        problems.extend(common::compare_with_dump(
-            module,
-            t,
-            &dumps.one(module),
-            "out.0",
-        ));
+    let mut problems = Vec::new();
+    for (step, request) in steps {
+        let dumps = common::StepDumps::open(PROMPT, rank, step);
+        let embed =
+            common::dump_tensor(&dumps.one(&format!("{MODEL}embed_tokens")), "out.0", device);
+        // Qwen4ExpModel.forward: hidden_states = embeds.repeat(1, hc_count).
+        let hidden = ops::repeat(&embed, &[1, config.hc_count]).unwrap();
+        let mixed = hc.mix(&rt, hidden).unwrap();
+        let meta = GdnMetadata::new(&[request], device).unwrap();
+        assert_eq!(meta.is_prefill(), step == "step1");
+        gdn.forward(&rt, &comm, &mixed.block_input, &state, &meta)
+            .unwrap();
+
+        let mut modules = Vec::new();
+        for (module, outputs) in observed.borrow_mut().drain(..) {
+            let file = dumps.one(&module);
+            for (i, t) in outputs.iter().enumerate() {
+                problems.extend(common::compare_with_dump(
+                    &format!("rank {rank} {step} {module} out.{i}"),
+                    t,
+                    &file,
+                    &format!("out.{i}"),
+                ));
+            }
+            modules.push(module);
+        }
+        compared.push(modules);
     }
-    for (module, t) in [("in_proj_qkvz", &qkvz), ("in_proj_ba", &ba)] {
-        let name = format!("{MODEL}layers.0.linear_attn.{module}");
-        compared.push(name.clone());
-        problems.extend(common::compare_with_dump(
-            &name,
-            t,
-            &dumps.one(&name),
-            "out.0",
-        ));
+    rt.set_observer(None);
+    (compared, problems)
+}
+
+#[test]
+fn layer0_attention_half_matches_reference_on_both_ranks() {
+    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
+    let dir = common::model_dir();
+    let ckpt = Checkpoint::open(&dir).unwrap();
+    let config = TextConfig::from_checkpoint(&dir).unwrap();
+    let group = ThreadGroup::new(WORLD).unwrap();
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..WORLD)
+            .map(|rank| {
+                let (group, ckpt, config) = (&group, &ckpt, &config);
+                s.spawn(move || run_rank(group, ckpt, config, rank))
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    let gdn = |part: &str| format!("{MODEL}layers.0.linear_attn{part}");
+    let hc = |part: &str| format!("{MODEL}layers.0.attn_hyper_connection.{part}");
+    let mut prefill = vec![
+        hc("input_mix_weight_down_block_inject"),
+        hc("input_mix_weight_up"),
+        gdn(".in_proj_qkvz"),
+        gdn(".in_proj_ba"),
+        gdn(".chunk_gated_delta_rule"),
+        gdn(".norm"),
+        gdn(".out_proj"),
+        gdn(""),
+    ];
+    let mut decode: Vec<String> = prefill
+        .iter()
+        .filter(|m| !m.ends_with("chunk_gated_delta_rule"))
+        .cloned()
+        .collect();
+    prefill.sort();
+    decode.sort();
+    let mut problems = Vec::new();
+    for (rank, (mut compared, rank_problems)) in results.into_iter().enumerate() {
+        for modules in &mut compared {
+            modules.sort();
+        }
+        eprintln!("rank {rank} compared: {compared:#?}");
+        assert_eq!(compared, [prefill.clone(), decode.clone()], "rank {rank}");
+        problems.extend(rank_problems);
     }
-    eprintln!("compared: {compared:#?}");
-    assert_eq!(
-        compared.len(),
-        4,
-        "expected the down, up and two GDN projections"
-    );
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }

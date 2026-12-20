@@ -207,6 +207,50 @@ pub fn contiguous(x: &Tensor) -> Result<Tensor> {
     )
 }
 
+/// `x.clone()`: a copy in `x`'s memory format (`aten::clone`, memory format
+/// preserve).
+pub fn clone(x: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::clone", "", &[Arg::Tensor(x), Arg::None])
+}
+
+/// `torch.empty_like(x)`: `x`'s dtype and device; strides as `x`'s when it
+/// is dense and non-overlapping, else dense in `x`'s stride order (memory
+/// format preserve).
+pub fn empty_like(x: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::empty_like",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::None,
+            Arg::None,
+            Arg::None,
+            Arg::Bool(false),
+            Arg::None,
+        ],
+    )
+}
+
+/// `x.as_strided(sizes, strides, storage_offset)`: a view of `x`'s storage.
+/// The offset counts elements of `x`'s dtype from the storage start.
+pub fn as_strided(
+    x: &Tensor,
+    sizes: &[i64],
+    strides: &[i64],
+    storage_offset: i64,
+) -> Result<Tensor> {
+    call_tensor(
+        "aten::as_strided",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::IntList(sizes),
+            Arg::IntList(strides),
+            Arg::Int(storage_offset),
+        ],
+    )
+}
+
 /// `x.repeat(repeats)`.
 pub fn repeat(x: &Tensor, repeats: &[i64]) -> Result<Tensor> {
     call_tensor("aten::repeat", "", &[Arg::Tensor(x), Arg::IntList(repeats)])

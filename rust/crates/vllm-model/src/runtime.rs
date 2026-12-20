@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::Path;
 
 use vllm_sys::triton::{TritonArg, TritonCache, TritonOptions};
-use vllm_sys::{Device, Result, Tensor};
+use vllm_sys::{cuda, Device, Result, Tensor};
 
 /// Receives module outputs as the forward produces them, under the
 /// reference's module path (`language_model.model.layers.0.linear_attn`, as
@@ -21,6 +21,7 @@ pub type Observer = Box<dyn FnMut(&str, &[&Tensor]) -> Result<()>>;
 /// per-device modules and is not shared between threads.
 pub struct Runtime {
     device: i32,
+    multi_processor_count: i64,
     triton: TritonCache,
     observer: RefCell<Option<Observer>>,
 }
@@ -29,6 +30,7 @@ impl fmt::Debug for Runtime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Runtime")
             .field("device", &self.device)
+            .field("multi_processor_count", &self.multi_processor_count)
             .field("triton", &self.triton)
             .field("observing", &self.observing())
             .finish()
@@ -37,10 +39,13 @@ impl fmt::Debug for Runtime {
 
 impl Runtime {
     /// The runtime of `device` with the kernels-aot Triton output in
-    /// `triton_dir`.
+    /// `triton_dir`. `device` must be the calling thread's current device:
+    /// some operators of the forward launch there.
     pub fn new(device: i32, triton_dir: &Path) -> Result<Self> {
+        cuda::require_current_device(device, "the runtime")?;
         Ok(Self {
             device,
+            multi_processor_count: i64::from(cuda::multi_processor_count(device)?),
             triton: TritonCache::open(triton_dir)?,
             observer: RefCell::new(None),
         })
@@ -78,6 +83,12 @@ impl Runtime {
         Device::Cuda(self.device)
     }
 
+    /// `current_platform.num_compute_units(device)`: the SM count, which
+    /// some wrappers size their grids from.
+    pub fn num_compute_units(&self) -> i64 {
+        self.multi_processor_count
+    }
+
     /// `function[grid](*args)` with Triton's default launch options, on the
     /// current stream of this rank's device.
     pub fn triton(&self, function: &str, grid: [u32; 3], args: &[TritonArg<'_>]) -> Result<()> {
@@ -105,4 +116,40 @@ pub fn grid_dim(n: i64) -> Result<u32> {
 /// `triton.cdiv(a, b)`.
 pub fn cdiv(a: i64, b: i64) -> i64 {
     (a + b - 1) / b
+}
+
+/// `triton.next_power_of_2(n)`: the smallest power of two of at least `n`
+/// (`n` itself for 0 and powers of two), by the same bit smearing.
+pub fn next_power_of_2(n: i64) -> i64 {
+    let mut n = n - 1;
+    n |= n >> 1;
+    n |= n >> 2;
+    n |= n >> 4;
+    n |= n >> 8;
+    n |= n >> 16;
+    n |= n >> 32;
+    n + 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn next_power_of_2_follows_triton() {
+        let cases = [
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3, 4),
+            (128, 128),
+            (129, 256),
+            (262144, 262144),
+        ];
+        for (n, expected) in cases {
+            assert_eq!(next_power_of_2(n), expected, "next_power_of_2({n})");
+        }
+        assert_eq!(cdiv(28, 8), 4);
+        assert_eq!(cdiv(448, 136), 4);
+    }
 }
