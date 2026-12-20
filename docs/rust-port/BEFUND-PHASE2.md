@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-19. Dieser Bericht wird je Arbeitsschritt ergänzt.
+Stand: 2026-12-20. Dieser Bericht wird je Arbeitsschritt ergänzt.
 
 Referenz:
 - v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` (`sha256:094fb2f9366d…`)
@@ -229,3 +229,86 @@ Diese Abweichung kommt zu A2 hinzu und gilt für die Phasen 2 bis 5. Prefix-Cach
   - Op-Tape des Referenz-Forwards: aten- und Custom-Ops, Triton-Starts, Aufrufe der Fork-Erweiterungen, Blockauswahl des QSA-Indexers, Modulausgaben, Gewichts-Hashes
   - Diagnose-Hook mit fester Blockauswahl (`fixed_topk/`), über `RUSTPORT_SITE_HOOK` von `run_reference.sh` geladen
   - `tape_summary.py` zur Auswertung
+  - Der Mitschnitt verändert die Rechnung nicht (Abschnitt 4).
+- **Erfassungsmodus `parity`** (`kernels-aot/capture/capture.sh`): erfasst Triton- und Humming-Kernel der Paritätsreferenz, deren Decode-Pfad ohne Spec-Decode kein DFlash2-Modus erreicht.
+
+## 4. Aktive Pfade der Paritätsreferenz (Tape-Lauf `p2-tape`)
+
+Lauf mit `rust/parity/run_tape.sh` und dem Standardplan:
+- short-sky-blue (28 Token) mit Modulausgaben und Gewichts-Hashes;
+- medium-04 (2 689), raw-repeat-9k (9 280) und very-long-64k (64 029) mit Blockauswahl des QSA-Indexers, ohne Modulausgaben.
+
+Das ergibt 68 Mitschnitte: Forward und Sampling je Schritt und Rang.
+
+### Der Mitschnitt ist rechnerisch neutral
+
+| Prompt | Token wie Lauf A | Logprobs |
+|---|---|---|
+| short-sky-blue | ja | bitgleich |
+| medium-04 | ja | bis 0,89 Abweichung |
+| raw-repeat-9k | ja | bis 0,45 Abweichung |
+| very-long-64k | ja | bis 0,38 Abweichung |
+
+Die drei langen Prompts liegen über 2 048 Token. Ihre Abweichungen bleiben innerhalb der Streuung der Referenz (Abschnitt 1, bis 1,48).
+
+Zwei Fehler des Hooks waren vorher zu beheben (Commit 59a4a4b1e6):
+- **Rekursion:** Der Dispatch-Modus rief Custom-Ops mit wieder aktivem Modus auf und fing sie endlos selbst ab.
+- **Fake-Kernel:** Das Register der Python-Kernel nahm die Fake-Implementierungen, die `_register_fake` ebenfalls über `Library.impl` einträgt. Dadurch liefen `vllm::moe_forward_shared` und `vllm::all_reduce` nur als `empty_like`.
+
+### Ablauf eines Schritts (Rang 0, Rang 1 gleich)
+
+| Abschnitt | Aufrufe |
+|---|---|
+| Eingaben (Model Runner v2) | Triton: `_prepare_pos_seq_lens_kernel`, `_combine_sampled_and_draft_tokens_kernel`, `_gather_block_tables_kernel`, `_compute_slot_mappings_kernel`, `_build_qsa_metadata_kernel` (2×), `_prepare_rope_positions_kernel`. Nur im Prefill zusätzlich `_prepare_prefill_inputs_kernel`, `_apply_write_kernel`, `_zero_kv_blocks_kernel`. |
+| Embedding | `_C::vocab_parallel_embedding`, All-Reduce, `_ple_ngram_ids_kernel` |
+| HC (2× je Schicht und am Ende) | Linear, `_hc_silu_kernel`, Linear, `_hc_gate_mix_kernel`. Norm: `_grouped_gemma_rmsnorm_kernel` (Schicht 0), `_hc_combine_norm_kernel`, `_hc_combine_kernel` (Schicht 1). |
+| PLE (Schicht 1) | N-Gramm-Embedding, `kv_proj`, `_ple_gate_kernel`, `_ple_conv_kernel`, im Prefill `_ple_conv_writeback_kernel` |
+| GDN (30 Schichten) | `in_proj_qkvz`, `in_proj_ba`, dann `vllm::qwen_gdn_attention_core`:<br>– Prefill: `_causal_conv1d_fwd_kernel`, `_fused_post_conv_kernel`, `_gather_initial_states_kernel`, `flash_qla_legacy_gdn.gdn_forward` (über `vllm_sm75_flashqla.chunk_gated_delta_rule_fwd_legacy`), `_scatter_states_kernel`<br>– Decode: `_causal_conv1d_update_kernel`, `fused_recurrent_gated_delta_rule_packed_decode_kernel`<br>Danach `vllm::fla_rms_norm_gated` (`layer_norm_fwd_kernel`), `out_proj`, All-Reduce. |
+| QSA (Schichten 3, 7, …, 39) | `qkv_proj`, `_fused_qk_rmsnorm_rope_gate_kernel`.<br>Indexer: FlashInfer `gemma_rmsnorm` (2×), `_triton_mrope_forward` (2×), `_compress_qsa_groups_kernel`, `_store_qsa_rows_kernel` (3×), dann `_qsa_mqa_paged_prefill_kernel` (Prefill) oder `_qsa_mqa_paged_uniform_kernel` (Decode), `_C::persistent_topk`, `_expand_qsa_indices_kernel`.<br>Danach `_C_cache_ops::reshape_and_cache_flash` (FP8-KV), `_qsa_sparse_paged_gqa_splitk_kernel`, `_qsa_merge_splitk_kernel` (nicht in jedem Schritt), `o_proj`, All-Reduce. |
+| MoE (40 Schichten) | `vllm::moe_forward_shared`:<br>– Shared Expert: `gate_up_proj`, `_C::silu_and_mul`, `down_proj`, `shared_expert_gate`<br>– Router-Gate, `_moe_C::topk_softmax`, `_moe_C::moe_align_block_size`<br>– Humming `launch_process_input` und 2× `launch_kernel` (NVFP4-Experten)<br>– `moe_fused_mul_sum_kernel`, All-Reduce |
+| Logits und Auswahl | `lm_head` (`aten::linear`), `vllm::all_gather` (NCCL AllGather, Ring).<br>Triton: `_gumbel_sample_kernel`, `_gumbel_combine_kernel`, `_topk_log_softmax_kernel`, `_ranks_kernel`, `_get_num_sampled_and_rejected_kernel`, `_post_update_kernel`, `_scatter_num_accepted_kernel`.<br>`aten::topk` für die Logprobs. |
+
+Linear-Schichten laufen als `aten::linear`, also über cuBLAS und cuBLASLt. Im Prefill von short-sky-blue sind das 433 Aufrufe bei 1 956 CUDA-Kernelstarts.
+
+### Was das All-Reduce wählt
+
+Jedes All-Reduce betrifft `[Token, 2048]` in FP16. `vllm::all_reduce` wählt nach Größe (`custom_all_reduce.py`, `should_custom_ar`):
+- **Unter 8 MiB, also bis 2 047 Token:** `_C_custom_ar::all_reduce` mit dem Kernel `cross_device_reduce_1stage<__half, 2>`. Das gilt für Decode und kurze Prefills.
+- **Ab 8 MiB:** NCCL 2.31.2 mit `ncclDevKernel_AllReduce_f16_RING`. Das gilt für die Prefill-Chunks von medium-04, raw-repeat-9k und very-long-64k.
+
+### Lücke im AOT-Rezept
+
+Die Mitschnitte enthalten 41 Triton-Kernel. Einer davon fehlt im Rezept der Route: `fused_recurrent_gated_delta_rule_packed_decode_kernel`, der GDN-Decode ohne Spec-Decode.
+
+Der Grund: Alle Erfassungsläufe liefen mit DFlash2, und dort nimmt der Decode `fused_sigmoid_gating_delta_rule_update_kernel`. Im Triton-Cache der Referenz liegt der Kernel. Der neue Erfassungsmodus `parity` erfasst die Paritätsreferenz mit derselben Last.
+
+Ergebnis von Lauf `c3-parity` (2026-12-20):
+- 99 Anfragen, keine abgelehnt.
+- 32 Triton-Varianten, die kein DFlash2-Modus erreicht, in 14 Kerneln. Der Decode rechnet einen Token je Schritt statt acht. Darum brauchen auch Kernel, die schon im Rezept standen, neue Spezialisierungen, zum Beispiel `_qsa_sparse_paged_gqa_splitk_kernel` (7) und `_store_qsa_rows_kernel` (9).
+- Ohne diesen Lauf hätte `TritonCache` den Decode der Paritätsreferenz mit einem Fehler abgebrochen, denn fehlende Varianten sind ein harter Fehler.
+- Keine neuen Humming-Kernel. Die Paritätsreferenz nutzt dieselben 25.
+
+Das Rezept hat jetzt 281 erfasste Spezialisierungen in 78 Kerneln. Alle 281 sind nachgebaut byte-identisch mit dem Referenz-Cache, die 249 bisherigen sind unverändert. Der volle Routen-Build hat 8 422 Varianten. Davon wählen 8 421 sich selbst, die eine übrige ist wie bisher unerreichbar (Abschnitt 3).
+
+## 5. Port-Plan je Baustein
+
+| # | Baustein | Weg im Port | Stand | Prüfung |
+|---|---|---|---|---|
+| 1 | aten-Ops: Linear über cuBLAS/cuBLASLt, elementweise Ops, Indexing, `topk` | libtorch-Dispatcher (`vllm_sys::Operator`). Gleiche libtorch 2.14.0+cu130, damit gleiche cuBLAS-Heuristik. | vorhanden (Phase 1) | Modulausgaben |
+| 2 | vLLM-Custom-Ops `_C`, `_C_cache_ops`, `_C_custom_ar`, `_moe_C` | vorgebaut aus dem Image | vorhanden, Schemas geprüft (Phase 1) | Modulausgaben |
+| 3 | Humming, NVFP4-Experten | Launcher aus dem Image, AOT-Cubins | vorhanden (Phase 1). `c3-parity` bringt keine neuen Kernel. | Modulausgaben |
+| 4 | Triton, 41 Kernel | `TritonCache` | vorhanden, Rezept um `c3-parity` ergänzt | Golden-Test der Variantenwahl gegen Python |
+| 5 | FlashInfer `gemma_rmsnorm` | AOT-Modul `norm` (`vllm_sys::flashinfer`) | vorhanden (Phase 1), Maschinencode geprüft | Modulausgaben |
+| 6 | GDN-Prefill `flash_qla_legacy_gdn` | `tools/flashqla_sm75_patches/gdn_forward.cu` (MIT) ohne pybind11-Block als eigene `libvllm_sm75_flashqla.so`, Operatoren `sm75_flashqla::`. Eine eigene Bibliothek ist nötig, weil `gdn_checkpoints.cu` dieselben Host-Funktionen definiert. Die Python-Hülle `sm_legacy.py` prüft nur Eingaben und setzt den Standardwert von `scale`; sie kommt mit dem GDN-Modul (Baustein 8). | Kernel vorhanden. Maschinencode gleich dem Image; drei Golden-Fälle mit den Formen der Route bitgleich (`tests/fork_ops.rs`). | Maschinencode, Ergebnisse bitgleich mit dem pybind11-Modul, Modulausgaben |
+| 7 | TP2-Kommunikation | Custom-AR: IPC-Puffer, `init_custom_ar`, `register_buffer`. NCCL 2.31.2 aus dem Image: All-Reduce ab 8 MiB, All-Gather der Logits. Ein Prozess je Rang. Wegen A1 aus Phase 4 vorgezogen. | offen | Modulausgaben beider Ränge |
+| 8 | Modell-Forward | Port aus `vllm/models/qwen4_exp/…`: HC, PLE, GDN mit Zustandsverwaltung (Gather und Scatter), QSA mit Indexer und Metadaten, MoE-Ablauf. Dazu Laden und Aufbereiten der Gewichte (TP-Aufteilung, NVFP4-Layout). | offen | Modulausgaben je Modul (Tape-Flag `d`) |
+| 9 | Eingaben des Model Runner v2 | Port: Blocktabellen, Slot-Mapping, FP8-KV-Cache-Blöcke, Positionen | offen | Tape-Argumente der Eingabe-Kernel |
+| 10 | Greedy-Auswahl und Logprobs | Port: Gumbel-Kernel bei Temperatur 0, `topk_log_softmax`, Ränge | offen | Token und Logprobs |
+| 11 | QSA-Blockauswahl über 2 048 Token (A6) | `persistent_topk` wie in der Referenz. Wiedergabetest: die mitgeschnittene Blockauswahl (Tape-Flag `k`) einspielen, die Modulausgaben müssen gleich sein. | offen | Wiedergabetest |
+
+### Reihenfolge
+
+1. ~~Die Kernel-Lücken schließen: Baustein 6 und das Rezept mit `c3-parity`.~~ Erledigt am 2026-12-20.
+2. TP2-Kommunikation (Baustein 7), denn jede Schicht braucht sie.
+3. Gewichte laden und den Forward Modul für Modul gegen die Ausgaben von short-sky-blue prüfen, im Prefill und im Decode.
+4. Runner-Eingaben und Greedy-Schleife, dann die Parität über 50 Prompts und der Wiedergabetest.
