@@ -67,7 +67,8 @@
   "modes": [
    "aggressive",
    "fast",
-   "normal"
+   "normal",
+   "parity"
   ],
   "name": "humming",
   "phases": [

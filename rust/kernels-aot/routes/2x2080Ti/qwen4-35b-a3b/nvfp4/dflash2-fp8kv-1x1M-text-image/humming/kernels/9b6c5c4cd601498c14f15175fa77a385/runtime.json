@@ -29,7 +29,8 @@
   "modes": [
    "aggressive",
    "fast",
-   "normal"
+   "normal",
+   "parity"
   ],
   "name": "process_input_kernel",
   "phases": [
