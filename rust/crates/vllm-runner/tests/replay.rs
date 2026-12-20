@@ -9,9 +9,11 @@
 //! of `persistent_topk`'s, and must then reproduce the served tokens and
 //! top-20 logprobs bit for bit.
 //!
-//! The test runs the tape run's first three prompts, in the run's order, on
-//! one fresh pool. Each was recorded from its first step. very-long-64k was
-//! recorded only from step 15, so it cannot be replayed.
+//! The test runs a tape run's first three prompts, in the run's order, on
+//! fresh pools, for the FP8-KV route (`p2-tape`) and the NVFP4-KV route
+//! (`p3-tape-nvfp4kv`). Each was recorded from its first step.
+//! very-long-64k was recorded only from its last chunks, so it cannot be
+//! replayed.
 
 #[path = "../../vllm-model/tests/common/mod.rs"]
 mod common;
@@ -32,15 +34,14 @@ use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{DType, Error, Result, Tensor};
 
 use support::{
-    route_files, served, Served, DEVICES, MAX_MODEL_LEN, MAX_NUM_BATCHED_TOKENS, NUM_BLOCKS,
-    NUM_LOGPROBS, WORLD,
+    route_files, served, Served, TapeRoute, DEVICES, FP8_TAPE, NUM_LOGPROBS, NVFP4_TAPE, WORLD,
 };
 
 const PROMPTS: [&str; 3] = ["short-sky-blue", "medium-04", "raw-repeat-9k"];
 const TOPK_DUMP: &str = "qsa_topk";
 
 /// The recorded selections of a prompt on a rank, in call order.
-fn recorded_selections(r: &Served, rank: usize) -> VecDeque<PathBuf> {
+fn recorded_selections(tape: &str, r: &Served, rank: usize) -> VecDeque<PathBuf> {
     assert_eq!(
         r.skip, 0,
         "{} was not recorded from its first step",
@@ -48,7 +49,7 @@ fn recorded_selections(r: &Served, rank: usize) -> VecDeque<PathBuf> {
     );
     (1..=r.steps)
         .flat_map(|k| {
-            common::StepDumps::open(r.label, rank, &format!("step{k}"))
+            common::StepDumps::open_in(tape, r.label, rank, &format!("step{k}"))
                 .files
                 .into_iter()
                 .filter(|(_, module, _)| module == TOPK_DUMP)
@@ -104,22 +105,36 @@ fn replay_next(
 
 #[test]
 fn runner_reproduces_the_tape_run_with_its_block_selections() {
-    let name = "runner_reproduces_the_tape_run_with_its_block_selections";
+    replay(
+        "runner_reproduces_the_tape_run_with_its_block_selections",
+        FP8_TAPE,
+    );
+}
+
+#[test]
+fn runner_reproduces_the_nvfp4_tape_run_with_its_block_selections() {
+    replay(
+        "runner_reproduces_the_nvfp4_tape_run_with_its_block_selections",
+        NVFP4_TAPE,
+    );
+}
+
+/// The tape run's first three prompts with its recorded block selections.
+fn replay(name: &str, tape: TapeRoute) {
+    let _gpus = support::gpus();
     let problems = run_ranks(WORLD, &test_args(name), |group| {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
-        let files = route_files();
+        let files = route_files(&tape.route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
         let config = TextConfig::from_checkpoint(&files.model_dir)?;
-        let requests: Vec<Served> = PROMPTS.into_iter().map(served).collect();
+        let requests: Vec<Served> = PROMPTS.into_iter().map(|p| served(tape.tape, p)).collect();
         let setup = RankSetup {
             files: &files,
             ckpt: &ckpt,
             config: &config,
             group,
             devices: &DEVICES,
-            num_blocks: NUM_BLOCKS,
-            max_num_batched_tokens: MAX_NUM_BATCHED_TOKENS,
-            max_model_len: MAX_MODEL_LEN,
+            route: tape.route,
         };
         let rank = group.rank();
         let route = setup.route_sampling()?;
@@ -134,7 +149,7 @@ fn runner_reproduces_the_tape_run_with_its_block_selections() {
             requests
                 .iter()
                 .map(|r| {
-                    let selections = recorded_selections(r, rank);
+                    let selections = recorded_selections(tape.tape, r, rank);
                     let count = selections.len();
                     *queue.borrow_mut() = selections;
                     // The Phase-2 parity client's body: greedy, 20 logprobs.

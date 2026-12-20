@@ -16,6 +16,7 @@ pub mod model;
 pub mod moe;
 pub mod ngram;
 pub mod ops;
+pub mod pages;
 pub mod ple;
 pub mod qsa;
 pub mod runtime;

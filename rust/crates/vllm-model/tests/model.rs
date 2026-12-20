@@ -25,9 +25,10 @@ use vllm_model::model::{
     LayerCache, MixerCache, ModelStep, TextModel, LOGITS_PROCESSOR, TEXT_MODEL,
 };
 use vllm_model::ngram::{ngram_context, ngram_eos_token_id};
+use vllm_model::pages::Pages;
 use vllm_model::ple::{PleDims, PleMetadata, PleRequest, PleState};
 use vllm_model::qsa::{
-    text_rope_positions, QsaCache, QsaCacheLayout, QsaDims, QsaMetadata, QsaRequest,
+    text_rope_positions, KvCacheDtype, QsaCache, QsaCacheLayout, QsaDims, QsaMetadata, QsaRequest,
 };
 use vllm_model::sampler::gumbel_sample;
 use vllm_model::{ops, LayerType, ModelWeights, Runtime, TextConfig, TpRank};
@@ -84,6 +85,7 @@ fn qsa_layout(layer: usize) -> QsaCacheLayout {
     QsaCacheLayout {
         block_size: QSA_BLOCK_SIZE,
         ring_size: QSA_RING_SIZE,
+        kv_dtype: KvCacheDtype::Fp8,
         kv_offset: QSA_KV_START + j * QSA_KV_BYTES,
         compressed_offset: j * QSA_COMPRESSED_BYTES,
         ring_offset: j * QSA_RING_BYTES,
@@ -93,6 +95,7 @@ fn qsa_layout(layer: usize) -> QsaCacheLayout {
 /// The views of every layer's states and caches in `pages`, as the tape
 /// run laid them out.
 fn layer_caches(config: &TextConfig, tp: TpRank, pages: &Tensor) -> Vec<LayerCache> {
+    let pages = Pages::whole(pages, PAGE_BYTES).unwrap();
     let gdn_dims = GdnDims::new(config, tp).unwrap();
     let qsa_dims = QsaDims::new(config, tp).unwrap();
     let ple_dims = PleDims::new(config).unwrap();
@@ -111,17 +114,17 @@ fn layer_caches(config: &TextConfig, tp: TpRank, pages: &Tensor) -> Vec<LayerCac
                     assert!(group < GDN_BLOCKS.len(), "layer {layer} is not a GDN layer");
                     let offset = (layer / 4) as i64 * GDN_LAYER_BYTES;
                     MixerCache::Gdn {
-                        state: GdnState::in_pages(pages, PAGE_BYTES, offset, &gdn_dims).unwrap(),
+                        state: GdnState::in_pages(&pages, offset, &gdn_dims).unwrap(),
                         group,
                     }
                 }
                 LayerType::IndexedAttention => MixerCache::Qsa(
-                    QsaCache::in_pages(pages, PAGE_BYTES, &qsa_layout(layer), &qsa_dims).unwrap(),
+                    QsaCache::in_pages(&pages, &pages, &qsa_layout(layer), &qsa_dims).unwrap(),
                 ),
             };
             let ple = config
                 .ple_dense_layer_id(layer)
-                .map(|_| PleState::in_pages(pages, PAGE_BYTES, PLE_OFFSET, &ple_dims).unwrap());
+                .map(|_| PleState::in_pages(&pages, PLE_OFFSET, &ple_dims).unwrap());
             LayerCache { mixer, ple }
         })
         .collect()

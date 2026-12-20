@@ -30,6 +30,7 @@ use vllm_sys::{library, Arg, DType, Device, Error, Result, Tensor};
 
 use crate::config::TextConfig;
 use crate::ops;
+use crate::pages::Pages;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::weights::{GdnWeights, TpRank, PARAM_DTYPE};
 
@@ -201,38 +202,26 @@ pub struct GdnState {
 }
 
 impl GdnState {
-    /// The states of one layer inside KV-cache pages: `pages` is the raw
-    /// uint8 cache of `num_blocks * page_bytes` bytes; in every page the
-    /// layer's conv state (float16 `[width - 1, conv_dim]`) starts at
-    /// `offset` bytes and its SSM state follows right after it.
-    pub fn in_pages(pages: &Tensor, page_bytes: i64, offset: i64, dims: &GdnDims) -> Result<Self> {
-        require_dtype(pages, DType::U8, "KV-cache pages")?;
-        let [bytes] = sizes_of::<1>(pages, "KV-cache pages")?;
-        if page_bytes <= 0 || bytes % page_bytes != 0 || page_bytes % 4 != 0 {
-            return Err(Error::new(format!(
-                "{bytes} cache bytes in pages of {page_bytes}"
-            )));
-        }
-        let end = offset + dims.conv_state_bytes() + dims.ssm_state_bytes();
-        if offset < 0 || offset % 4 != 0 || end > page_bytes {
-            return Err(Error::new(format!(
-                "GDN state [{offset}, {end}) outside a page of {page_bytes} bytes"
-            )));
-        }
-        let blocks = bytes / page_bytes;
+    /// The states of one layer inside its group's KV-cache pages: in every
+    /// block the layer's conv state (float16 `[width - 1, conv_dim]`)
+    /// starts at `offset` bytes and its SSM state follows right after it.
+    pub fn in_pages(pages: &Pages<'_>, offset: i64, dims: &GdnDims) -> Result<Self> {
+        let len_bytes = dims.conv_state_bytes() + dims.ssm_state_bytes();
+        let at = pages.region("GDN state", offset, len_bytes, 4)?;
+        let (blocks, page) = (pages.blocks(), pages.page_bytes());
         let (len, dim) = (dims.conv_state_len(), dims.conv_dim());
         let conv = ops::as_strided(
-            &ops::view_dtype(pages, PARAM_DTYPE)?,
+            &pages.elements(PARAM_DTYPE)?,
             &[blocks, len, dim],
-            &[page_bytes / 2, dim, 1],
-            offset / 2,
+            &[page / 2, dim, 1],
+            at / 2,
         )?;
         let (hv, v, k) = (dims.num_v_heads, dims.head_v_dim, dims.head_k_dim);
         let ssm = ops::as_strided(
-            &ops::view_dtype(pages, DType::F32)?,
+            &pages.elements(DType::F32)?,
             &[blocks, hv, v, k],
-            &[page_bytes / 4, v * k, k, 1],
-            (offset + dims.conv_state_bytes()) / 4,
+            &[page / 4, v * k, k, 1],
+            (at + dims.conv_state_bytes()) / 4,
         )?;
         Ok(Self {
             conv: ops::transpose(&conv, -1, -2)?,

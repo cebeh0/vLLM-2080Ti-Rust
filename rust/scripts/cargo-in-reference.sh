@@ -29,6 +29,10 @@
 #                       kernels-aot Humming output of the route, mounted
 #                       read-only at the same path and passed on (default
 #                       target/aot-route/humming of this workspace)
+#   RUSTPORT_AOT_NVFP4KV
+#                       kernels-aot output (triton/, humming/) of the NVFP4-KV
+#                       route, mounted read-only at the same path and passed
+#                       on (default target/aot-nvfp4kv of this workspace)
 #   RUSTPORT_REFERENCE_CACHE
 #                       cache directory of the reference run (Triton cache,
 #                       FlashInfer JIT modules), mounted read-only at
@@ -67,6 +71,10 @@ fi
 humming_aot=${RUSTPORT_HUMMING_AOT:-$workspace/target/aot-route/humming}
 if [[ -d $humming_aot ]]; then
     cache_args+=(-v "$humming_aot:$humming_aot:ro" -e RUSTPORT_HUMMING_AOT="$humming_aot")
+fi
+nvfp4kv_aot=${RUSTPORT_AOT_NVFP4KV:-$workspace/target/aot-nvfp4kv}
+if [[ -d $nvfp4kv_aot ]]; then
+    cache_args+=(-v "$nvfp4kv_aot:$nvfp4kv_aot:ro" -e RUSTPORT_AOT_NVFP4KV="$nvfp4kv_aot")
 fi
 parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
 if [[ -d $parity_dir ]]; then

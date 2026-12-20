@@ -16,20 +16,24 @@
 //! result also carries per position the port's own token, its sampling
 //! path and the sha256 of the logits it drew from.
 //!
-//! The route is the parity server's (`rust/parity/server.sh`): TP over the
-//! given devices, one request at a time, chunked prefill of 4096 tokens,
-//! `max_model_len` 1048576, one process per rank. This process is rank 0
-//! and writes the results; it starts the other ranks as copies of itself
-//! with the same arguments.
+//! The route is the parity server's (`rust/parity/server.sh`, routes in
+//! `rust/parity/routes.sh`, here [`vllm_runner::route`]): TP over the given
+//! devices, one request at a time, the route's chunked prefill, KV cache
+//! and `max_model_len`, one process per rank. This process is rank 0 and
+//! writes the results; it starts the other ranks as copies of itself with
+//! the same arguments.
 //!
 //! Usage: rustport-parity --requests REF.jsonl --out OUT.jsonl
-//!            [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR]
-//!            [--devices 0,1] [--num-blocks 668] [--only ID,...] [--record]
+//!            [--route fp8kv|nvfp4kv] [--model-dir DIR] [--triton-aot DIR]
+//!            [--humming-aot DIR] [--devices 0,1] [--num-blocks N]
+//!            [--only ID,...] [--record]
 //!
-//! The directories default to `RUSTPORT_MODEL_DIR`, `RUSTPORT_TRITON_AOT`
-//! and `RUSTPORT_HUMMING_AOT` (as `scripts/cargo-in-reference.sh` sets
-//! them). `--num-blocks` defaults to the reference run's 668 blocks, so the
-//! kernels see the same cache sizes.
+//! The route defaults to `RUSTPORT_ROUTE`, else `fp8kv`; the directories
+//! to `RUSTPORT_MODEL_DIR`, `RUSTPORT_TRITON_AOT` and
+//! `RUSTPORT_HUMMING_AOT` (as `scripts/cargo-in-reference.sh` sets them).
+//! A route with one shared block pool uses the reference run's block
+//! count, so the kernels see the same cache sizes; `--num-blocks` sets
+//! another.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -38,16 +42,14 @@ use std::process::ExitCode;
 
 use vllm_loader::Checkpoint;
 use vllm_model::TextConfig;
+use vllm_runner::kv_cache::KvPlan;
 use vllm_runner::parity::{read_requests, Check, ParityRequest, ParityResult};
 use vllm_runner::rank::{RankSetup, RouteFiles};
+use vllm_runner::route::{Route, FP8_KV};
 use vllm_runner::runner::GenerateRequest;
 use vllm_sys::dist::{run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{Error, Result};
-
-const MAX_NUM_BATCHED_TOKENS: i64 = 4096;
-const MAX_MODEL_LEN: i64 = 1_048_576;
-const NUM_BLOCKS: usize = 668;
 
 #[derive(Debug)]
 struct Args {
@@ -55,14 +57,14 @@ struct Args {
     out: PathBuf,
     files: RouteFiles,
     devices: Vec<i32>,
-    num_blocks: usize,
+    route: Route,
     only: Vec<String>,
     record: bool,
 }
 
 const USAGE: &str = "usage: rustport-parity --requests REF.jsonl --out OUT.jsonl \
-[--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1] \
-[--num-blocks 668] [--only ID,...] [--record]";
+[--route fp8kv|nvfp4kv] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
+[--devices 0,1] [--num-blocks N] [--only ID,...] [--record]";
 
 fn parse_args() -> Result<Args> {
     let mut requests = None;
@@ -72,7 +74,11 @@ fn parse_args() -> Result<Args> {
     let mut triton_aot = env_dir("RUSTPORT_TRITON_AOT");
     let mut humming_aot = env_dir("RUSTPORT_HUMMING_AOT");
     let mut devices = vec![0, 1];
-    let mut num_blocks = NUM_BLOCKS;
+    let mut route = match std::env::var("RUSTPORT_ROUTE") {
+        Ok(name) => Route::named(&name)?,
+        Err(_) => FP8_KV,
+    };
+    let mut num_blocks = None;
     let mut only = Vec::new();
     let mut record = false;
     let mut args = std::env::args().skip(1);
@@ -84,6 +90,7 @@ fn parse_args() -> Result<Args> {
         match flag.as_str() {
             "--requests" => requests = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
+            "--route" => route = Route::named(&value()?)?,
             "--model-dir" => model_dir = Some(PathBuf::from(value()?)),
             "--triton-aot" => triton_aot = Some(PathBuf::from(value()?)),
             "--humming-aot" => humming_aot = Some(PathBuf::from(value()?)),
@@ -99,14 +106,26 @@ fn parse_args() -> Result<Args> {
             }
             "--num-blocks" => {
                 let v = value()?;
-                num_blocks = v
-                    .parse()
-                    .map_err(|_| Error::new(format!("--num-blocks {v:?}")))?
+                num_blocks = Some(
+                    v.parse()
+                        .map_err(|_| Error::new(format!("--num-blocks {v:?}")))?,
+                )
             }
             "--only" => only = value()?.split(',').map(str::to_owned).collect(),
             "--record" => record = true,
             "-h" | "--help" => return Err(Error::new(USAGE)),
             other => return Err(Error::new(format!("unknown argument {other:?}\n{USAGE}"))),
+        }
+    }
+    if let Some(n) = num_blocks {
+        match route.kv_plan {
+            KvPlan::Shared { .. } => route.kv_plan = KvPlan::Shared { num_blocks: n },
+            KvPlan::Compact => {
+                return Err(Error::new(format!(
+                    "--num-blocks: route {} sizes a pool per group",
+                    route.name
+                )))
+            }
         }
     }
     let need = |v: Option<PathBuf>, what: &str| {
@@ -121,7 +140,7 @@ fn parse_args() -> Result<Args> {
             humming_aot: need(humming_aot, "--humming-aot (or RUSTPORT_HUMMING_AOT)")?,
         },
         devices,
-        num_blocks,
+        route,
         only,
         record,
     })
@@ -217,9 +236,7 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
         config: &config,
         group,
         devices: &args.devices,
-        num_blocks: args.num_blocks,
-        max_num_batched_tokens: MAX_NUM_BATCHED_TOKENS,
-        max_model_len: MAX_MODEL_LEN,
+        route: args.route,
     };
     run_rank(&setup, &requests, &args.out, args.record)
 }

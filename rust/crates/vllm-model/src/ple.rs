@@ -14,6 +14,7 @@ use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use crate::ops;
+use crate::pages::Pages;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::weights::{PleWeights, PARAM_DTYPE};
 use crate::TextConfig;
@@ -84,30 +85,16 @@ pub struct PleState {
 }
 
 impl PleState {
-    /// Views the state of the layer at `offset` bytes into every page of
-    /// `pages` (uint8, `page_bytes` per block).
-    pub fn in_pages(pages: &Tensor, page_bytes: i64, offset: i64, dims: &PleDims) -> Result<Self> {
-        if pages.dtype()? != DType::U8 || pages.sizes()?.len() != 1 {
-            return Err(Error::new("KV-cache pages must be 1-D uint8"));
-        }
-        let bytes = pages.numel()?;
-        if page_bytes <= 0 || bytes % page_bytes != 0 || page_bytes % 2 != 0 {
-            return Err(Error::new(format!(
-                "{bytes} cache bytes in pages of {page_bytes}"
-            )));
-        }
-        let end = offset + dims.state_bytes();
-        if offset < 0 || offset % 2 != 0 || end > page_bytes {
-            return Err(Error::new(format!(
-                "PLE state [{offset}, {end}) outside a page of {page_bytes} bytes"
-            )));
-        }
+    /// Views the state of the layer at `offset` bytes into every block of
+    /// its group's pages.
+    pub fn in_pages(pages: &Pages<'_>, offset: i64, dims: &PleDims) -> Result<Self> {
+        let at = pages.region("PLE state", offset, dims.state_bytes(), 2)?;
         let (window, channels) = (dims.state_len(), dims.channels());
         let stored = ops::as_strided(
-            &ops::view_dtype(pages, PARAM_DTYPE)?,
-            &[bytes / page_bytes, window, channels],
-            &[page_bytes / 2, channels, 1],
-            offset / 2,
+            &pages.elements(PARAM_DTYPE)?,
+            &[pages.blocks(), window, channels],
+            &[pages.page_bytes() / 2, channels, 1],
+            at / 2,
         )?;
         // conv_state.transpose(-1, -2), then conv_state[..., -state_capacity:]
         // with state_capacity = conv_state_len (no speculative tokens).

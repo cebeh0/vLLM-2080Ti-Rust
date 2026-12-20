@@ -19,6 +19,7 @@ use vllm_sys::{cuda, Device, Result};
 
 use crate::kv_cache::{KvCache, KvLayout};
 use crate::request::RouteSampling;
+use crate::route::Route;
 use crate::runner::{Runner, RunnerConfig};
 
 /// Where the route's files are.
@@ -39,9 +40,7 @@ pub struct RankSetup<'a> {
     pub group: &'a ProcessGroup,
     /// The CUDA device of each rank.
     pub devices: &'a [i32],
-    pub num_blocks: usize,
-    pub max_num_batched_tokens: i64,
-    pub max_model_len: i64,
+    pub route: Route,
 }
 
 /// `ModelConfig.seed`: the route keeps vLLM's default 0 (server log of
@@ -52,21 +51,20 @@ impl RankSetup<'_> {
     /// The runner settings of the route for this checkpoint.
     pub fn runner_config(&self) -> Result<RunnerConfig> {
         Ok(RunnerConfig {
-            max_num_batched_tokens: self.max_num_batched_tokens,
-            max_model_len: self.max_model_len,
+            max_num_batched_tokens: self.route.max_num_batched_tokens,
+            max_model_len: self.route.max_model_len,
             ngram_eos_token_id: ngram_eos_token_id(self.config)?,
             ngram_context_len: usize::try_from(self.config.ngram_size - 1)
                 .map_err(|_| vllm_sys::Error::new("ngram_size 0"))?,
-            // max_num_seqs 1; the FlashInfer sampler is on for the FP8-KV
-            // route (docker_runtime.sh turns it off only for NVFP4-KV); the
-            // route's reasoning parser is qwen4.
+            // max_num_seqs 1; the route's sampler; the reasoning parser of
+            // the launcher is qwen4.
             sampler: SamplerConfig {
                 max_num_reqs: 1,
-                max_model_len: usize::try_from(self.max_model_len)
+                max_model_len: usize::try_from(self.route.max_model_len)
                     .map_err(|_| vllm_sys::Error::new("negative max_model_len"))?,
                 vocab_size: self.config.vocab_size,
                 engine_seed: ENGINE_SEED,
-                use_flashinfer: true,
+                use_flashinfer: self.route.flashinfer_sampler,
                 reasoning: Some(ReasoningMarkers::qwen4(&self.files.model_dir)?),
             },
         })
@@ -77,7 +75,7 @@ impl RankSetup<'_> {
         RouteSampling::from_model_dir(
             &self.files.model_dir,
             self.config.vocab_size,
-            self.max_model_len,
+            self.route.max_model_len,
         )
     }
 
@@ -105,15 +103,13 @@ impl RankSetup<'_> {
         let tables = MoeTables::open(&self.files.humming_aot)?;
         let dispatch = MoeDispatch::register(&kernels, &tables)?;
         let model = TextModel::new(self.config, tp, &weights, self.ckpt, &dispatch, &rt)?;
-        let layout = KvLayout::new(self.config, tp, self.max_model_len)?;
-        let needed = layout.blocks_per_request(self.max_model_len) + 1;
-        if self.num_blocks < needed {
-            return Err(vllm_sys::Error::new(format!(
-                "{} blocks cannot hold a request of max_model_len {} ({needed} needed)",
-                self.num_blocks, self.max_model_len
-            )));
-        }
-        let kv = KvCache::new(&rt, layout, self.num_blocks)?;
+        let layout = KvLayout::new(
+            self.config,
+            tp,
+            self.route.max_model_len,
+            self.route.kv_cache_dtype,
+        )?;
+        let kv = KvCache::new(&rt, layout, self.route.kv_plan)?;
         let mut runner = Runner::new(&model, &rt, &comm, kv, self.runner_config()?)?;
         f(&mut runner)
     }

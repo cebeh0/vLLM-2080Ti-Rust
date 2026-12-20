@@ -1,0 +1,82 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The routes the port runs, with the parameters of their parity reference
+//! (`rust/parity/routes.sh`: the route's profile in mode `safe` without
+//! speculative decoding and prefix caching). The values come from the
+//! profiles, from what the launcher and `tools/docker_runtime.sh` of the
+//! reference make of them, and from the reference's server logs.
+
+use vllm_model::qsa::KvCacheDtype;
+use vllm_sys::{Error, Result};
+
+use crate::kv_cache::KvPlan;
+
+/// The parameters of one route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Route {
+    /// `RUSTPORT_ROUTE` of the parity scripts.
+    pub name: &'static str,
+    pub kv_cache_dtype: KvCacheDtype,
+    pub kv_plan: KvPlan,
+    pub max_model_len: i64,
+    pub max_num_batched_tokens: i64,
+    /// `VLLM_USE_FLASHINFER_SAMPLER`: on unless `docker_runtime.sh` turns
+    /// it off.
+    pub flashinfer_sampler: bool,
+}
+
+/// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`: fp8 KV,
+/// all groups in one pool of the 668 blocks the reference measured
+/// (server log of `p2-ref-a`).
+pub const FP8_KV: Route = Route {
+    name: "fp8kv",
+    kv_cache_dtype: KvCacheDtype::Fp8,
+    kv_plan: KvPlan::Shared { num_blocks: 668 },
+    max_model_len: 1_048_576,
+    max_num_batched_tokens: 4096,
+    flashinfer_sampler: true,
+};
+
+/// `2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image` on
+/// 2 x 2080 Ti: `KV_CACHE_DTYPE=nvfp4`, for which `docker_runtime.sh` sets
+/// `VLLM_QWEN4_NVFP4_KV=1`, `VLLM_QWEN_AUDIT_COMPACT_KV=1` and
+/// `VLLM_USE_FLASHINFER_SAMPLER=0`. The launcher of the reference admits
+/// this route only in mode `fast` with DFlash2; the parity copy lifts that
+/// for mode `safe` (`rust/parity/allow_nvfp4kv_safe.sh`).
+pub const NVFP4_KV: Route = Route {
+    name: "nvfp4kv",
+    kv_cache_dtype: KvCacheDtype::Nvfp4,
+    kv_plan: KvPlan::Compact,
+    max_model_len: 208_896,
+    max_num_batched_tokens: 2048,
+    flashinfer_sampler: false,
+};
+
+pub const ROUTES: [Route; 2] = [FP8_KV, NVFP4_KV];
+
+impl Route {
+    /// The route of a `RUSTPORT_ROUTE` name.
+    pub fn named(name: &str) -> Result<Self> {
+        ROUTES.into_iter().find(|r| r.name == name).ok_or_else(|| {
+            let names: Vec<&str> = ROUTES.iter().map(|r| r.name).collect();
+            Error::new(format!(
+                "unknown route {name:?}, known: {}",
+                names.join(", ")
+            ))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_are_found_by_their_parity_name() {
+        assert_eq!(Route::named("fp8kv").unwrap(), FP8_KV);
+        assert_eq!(Route::named("nvfp4kv").unwrap(), NVFP4_KV);
+        assert!(Route::named("int4").is_err());
+    }
+}

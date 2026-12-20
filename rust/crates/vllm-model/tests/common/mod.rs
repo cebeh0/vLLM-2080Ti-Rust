@@ -3,9 +3,9 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! Helpers shared by the model tests: the checkpoint of the route and the
-//! tape run of the parity reference (`rust/parity/run_tape.sh`, run
-//! `p2-tape`), whose weight manifest and module outputs the tests compare
-//! against.
+//! tape runs of the parity reference (`rust/parity/run_tape.sh`; `p2-tape`
+//! of the FP8-KV route unless a helper names the run), whose weight
+//! manifest and module outputs the tests compare against.
 
 // Each test binary uses a subset of these helpers.
 #![allow(dead_code)]
@@ -41,12 +41,28 @@ pub fn triton_aot_dir() -> PathBuf {
     )
 }
 
-/// The trace directory of the tape run `p2-tape` under
-/// `RUSTPORT_PARITY_DIR`.
-pub fn tape_trace_dir() -> PathBuf {
+/// The kernels-aot output (`triton/`, `humming/`) of the NVFP4-KV route
+/// (`RUSTPORT_AOT_NVFP4KV`).
+pub fn nvfp4kv_aot_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_AOT_NVFP4KV")
+            .expect("RUSTPORT_AOT_NVFP4KV (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
+/// The tape run of the FP8-KV route.
+pub const P2_TAPE: &str = "p2-tape";
+
+/// The trace directory of tape run `run` under `RUSTPORT_PARITY_DIR`.
+pub fn tape_run_trace_dir(run: &str) -> PathBuf {
     let parity = std::env::var("RUSTPORT_PARITY_DIR")
         .expect("RUSTPORT_PARITY_DIR (run through scripts/cargo-in-reference.sh)");
-    Path::new(&parity).join("p2-tape").join("trace")
+    Path::new(&parity).join(run).join("trace")
+}
+
+/// The trace directory of `p2-tape`.
+pub fn tape_trace_dir() -> PathBuf {
+    tape_run_trace_dir(P2_TAPE)
 }
 
 /// One record of the tape's weight manifest (`weights/rank<r>.jsonl`): a
@@ -99,8 +115,14 @@ pub struct StepDumps {
 }
 
 impl StepDumps {
+    /// A step of `p2-tape`.
     pub fn open(label: &str, rank: usize, step: &str) -> Self {
-        let dir = tape_trace_dir()
+        Self::open_in(P2_TAPE, label, rank, step)
+    }
+
+    /// A step of tape run `run`.
+    pub fn open_in(run: &str, label: &str, rank: usize, step: &str) -> Self {
+        let dir = tape_run_trace_dir(run)
             .join("tape")
             .join(label)
             .join(format!("rank{rank}"))
@@ -235,10 +257,15 @@ pub fn step_input_ids(label: &str, rank: usize, step: &str) -> Vec<i64> {
     panic!("{}: no vocab_parallel_embedding call", path.display());
 }
 
-/// The served record of prompt `label` in the tape run (`requests.jsonl`
-/// next to the trace directory).
+/// The served record of prompt `label` in `p2-tape`.
 pub fn served_record(label: &str) -> Json {
-    let path = tape_trace_dir()
+    served_record_in(P2_TAPE, label)
+}
+
+/// The served record of prompt `label` in tape run `run` (`requests.jsonl`
+/// next to the trace directory).
+pub fn served_record_in(run: &str, label: &str) -> Json {
+    let path = tape_run_trace_dir(run)
         .parent()
         .expect("tape run directory")
         .join("requests.jsonl");

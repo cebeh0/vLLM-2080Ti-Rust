@@ -29,7 +29,7 @@ use vllm_model::Runtime;
 use vllm_sys::dist::TpCommunicator;
 use vllm_sys::{Error, Result, Tensor};
 
-use crate::blocks::{BlockPool, RequestBlocks};
+use crate::blocks::{BlockPools, RequestBlocks};
 use crate::kv_cache::{GroupRole, KvCache};
 use crate::parity::FinishReason;
 use crate::sample::served_entries;
@@ -98,7 +98,7 @@ pub struct Runner<'m, 'w, 'c> {
     rt: &'m Runtime,
     comm: &'m TpCommunicator,
     kv: KvCache,
-    pool: BlockPool,
+    pools: BlockPools,
     sampler: Sampler,
     config: RunnerConfig,
 }
@@ -161,7 +161,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             )));
         }
         Ok(Self {
-            pool: BlockPool::new(kv.num_blocks())?,
+            pools: kv.block_pools()?,
             sampler: Sampler::new(&config.sampler, rt.device())?,
             model,
             rt,
@@ -200,7 +200,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         }
         let mut blocks = RequestBlocks::new(&self.kv.group_kinds());
         let result = self.run(request, &mut blocks);
-        blocks.free(&mut self.pool);
+        blocks.free(&mut self.pools);
         let mut generation = result?;
         generation.wall_s = start.elapsed().as_secs_f64();
         Ok(generation)
@@ -235,7 +235,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             let seq_len = num_computed + query_len;
             // Scheduler: blocks for the step's tokens; the runner zeroes
             // the new attention pages before the forward.
-            let new_pages = blocks.grow(&mut self.pool, seq_len)?;
+            let new_pages = blocks.grow(&mut self.pools, seq_len)?;
             self.kv.zero_blocks(self.rt, &new_pages)?;
             let hidden = self.forward(&tokens, prompt_len, num_computed, query_len, blocks)?;
             num_computed = seq_len;

@@ -4,7 +4,7 @@
 
 //! `Qwen4ExpQSAAttention`, the indexed sparse attention of the QSA layers
 //! (`models/qwen4_exp/nvidia/qsa.py`), on the path the reference takes on
-//! SM75 with fp16 activations and the fp8 KV cache:
+//! SM75 with fp16 activations and the fp8 or NVFP4 KV cache:
 //!
 //! - `qkv_proj` with the indexer projection fused in, then
 //!   `fused_qk_rmsnorm_rope_gate` (Gemma RMSNorm of q and k, partial NeoX
@@ -14,7 +14,8 @@
 //!   4-token compression of its keys through the raw-key ring, the cache
 //!   stores, the block scores (`_qsa_mqa_paged_{prefill,uniform}_kernel`),
 //!   `persistent_topk` and the expansion to token indices;
-//! - `reshape_and_cache_flash` into the e4m3 cache and the split-k sparse
+//! - the K/V write, `reshape_and_cache_flash` into the e4m3 cache or
+//!   `store_nvfp4` (`nvidia/ops/qsa_nvfp4.py`), and the split-k sparse
 //!   attention over the selected tokens with the sigmoid gate
 //!   (`qsa_sparse_paged_attention`, `nvidia/ops/qsa.py`);
 //! - `o_proj` and the all-reduce.
@@ -36,6 +37,7 @@ use vllm_sys::{Arg, DType, Device, Error, Result, Tensor};
 
 use crate::config::TextConfig;
 use crate::ops;
+use crate::pages::Pages;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::weights::{QsaWeights, TpRank, PARAM_DTYPE};
 
@@ -47,6 +49,7 @@ const STORE_ROWS: &str = "vllm.models.qwen4_exp.nvidia.ops.qsa._store_qsa_rows_k
 const SPARSE_SPLITK: &str =
     "vllm.models.qwen4_exp.nvidia.ops.qsa._qsa_sparse_paged_gqa_splitk_kernel";
 const MERGE_SPLITK: &str = "vllm.models.qwen4_exp.nvidia.ops.qsa._qsa_merge_splitk_kernel";
+const STORE_NVFP4: &str = "vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4._store_nvfp4";
 const PREFILL_LOGITS: &str =
     "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer._qsa_mqa_paged_prefill_kernel";
 const DECODE_LOGITS: &str =
@@ -56,7 +59,7 @@ const EXPAND_INDICES: &str =
 
 /// The cache dtype string `reshape_and_cache_flash` gets: the route's
 /// `--kv-cache-dtype fp8`, e4m3 bytes in uint8 storage.
-const KV_CACHE_DTYPE: &str = "fp8";
+const FP8_CACHE_DTYPE: &str = "fp8";
 /// `_max_decode_query_len = 1 + num_speculative_tokens`, without
 /// speculative decoding.
 const MAX_DECODE_QUERY_LEN: i64 = 1;
@@ -75,6 +78,34 @@ const RING_POSITION_AXES: i64 = 3;
 const RING_POSITION_HALVES: i64 = RING_POSITION_AXES * 4;
 /// The indexer's `tune_sm75`: set on SM75, the only target of the port.
 const TUNE_SM75: bool = true;
+
+/// The storage of the QSA main K/V cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvCacheDtype {
+    /// e4m3 bytes in uint8 storage, one per element, with the layer's
+    /// per-tensor scales (`--kv-cache-dtype fp8`).
+    Fp8,
+    /// `VLLM_QWEN4_NVFP4_KV=1` (the NVFP4-KV routes): the launcher still
+    /// passes `--kv-cache-dtype fp8`, the QSA layer switches its main cache
+    /// to nvfp4. Per K or V of a head: `head_dim / 2` bytes of E2M1 pairs,
+    /// then one E4M3 scale per 16 elements.
+    Nvfp4,
+}
+
+impl KvCacheDtype {
+    /// Bytes of K or V of one head in a token row.
+    pub fn half_row_bytes(self, head_dim: i64) -> i64 {
+        match self {
+            Self::Fp8 => head_dim,
+            Self::Nvfp4 => head_dim / 2 + head_dim / 16,
+        }
+    }
+
+    /// Bytes of one head's token row (K then V): `state_content_bytes`.
+    pub fn row_bytes(self, head_dim: i64) -> i64 {
+        2 * self.half_row_bytes(head_dim)
+    }
+}
 
 /// The sizes of one rank's QSA layer.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -206,10 +237,10 @@ impl QsaDims {
         self.token_topk + self.compress_ratio - 1
     }
 
-    /// Bytes of one token row of the main cache: K and V of the rank's kv
-    /// head, one byte per element (e4m3 stored as uint8).
-    pub fn kv_row_bytes(&self) -> i64 {
-        2 * self.head_dim * self.kv_heads
+    /// Bytes of one token row of the main cache in `dtype`: K and V of the
+    /// rank's kv head.
+    pub fn kv_row_bytes(&self, dtype: KvCacheDtype) -> i64 {
+        dtype.row_bytes(self.head_dim) * self.kv_heads
     }
 
     /// Bytes of one compressed key (float16).
@@ -233,18 +264,23 @@ pub struct QsaCacheLayout {
     pub block_size: i64,
     /// Rows of the raw-key ring per block.
     pub ring_size: i64,
-    /// Byte offsets of the layer's main K/V rows, compressed keys and ring
-    /// rows inside their pages.
+    pub kv_dtype: KvCacheDtype,
+    /// Byte offsets of the layer's main K/V rows and compressed keys inside
+    /// the pages of the main group, and of its ring rows inside the pages
+    /// of the ring group.
     pub kv_offset: i64,
     pub compressed_offset: i64,
     pub ring_offset: i64,
 }
 
-/// One QSA layer's caches, views of the shared KV-cache pages.
+/// One QSA layer's caches, views of the KV-cache pages.
 #[derive(Debug)]
 pub struct QsaCache {
-    /// uint8 (e4m3) `[blocks, block_size, 1, head_dim]`: K and V halves of
-    /// one token row (`kv_cache.transpose(1, 2).split(head_dim, -1)`).
+    kv_dtype: KvCacheDtype,
+    /// uint8 `[blocks, block_size, 1, half_row]`: K and V halves of one
+    /// token row (`kv_cache.transpose(1, 2)` split, or for nvfp4 chunked,
+    /// in two along the last dimension). K is also the base of the whole
+    /// row the nvfp4 store writes.
     key: Tensor,
     value: Tensor,
     /// fp16 `[blocks, block_size / compress_ratio, 1, index_head_dim]`.
@@ -257,25 +293,19 @@ pub struct QsaCache {
 }
 
 impl QsaCache {
+    /// The layer's views: the main K/V rows and compressed keys in the
+    /// `main` group's pages, the ring in the `ring` group's (the same pages
+    /// when all groups share the blocks).
     pub fn in_pages(
-        pages: &Tensor,
-        page_bytes: i64,
+        ring: &Pages<'_>,
+        main: &Pages<'_>,
         layout: &QsaCacheLayout,
         dims: &QsaDims,
     ) -> Result<Self> {
-        if pages.dtype()? != DType::U8 || pages.sizes()?.len() != 1 {
-            return Err(Error::new("KV-cache pages must be 1-D uint8"));
-        }
-        let bytes = pages.numel()?;
-        if page_bytes <= 0 || bytes % page_bytes != 0 || page_bytes % 8 != 0 {
-            return Err(Error::new(format!(
-                "{bytes} cache bytes in pages of {page_bytes}"
-            )));
-        }
-        let blocks = bytes / page_bytes;
         let QsaCacheLayout {
             block_size,
             ring_size,
+            kv_dtype,
             kv_offset,
             compressed_offset,
             ring_offset,
@@ -293,60 +323,57 @@ impl QsaCache {
             )));
         }
         let (hd, ihd) = (dims.head_dim, dims.index_head_dim);
+        let half = kv_dtype.half_row_bytes(hd);
+        let row = dims.kv_row_bytes(kv_dtype);
         let compressed_rows = block_size / dims.compress_ratio;
         let ring_row = ihd + RING_POSITION_HALVES;
-        let regions = [
-            ("main K/V", kv_offset, block_size * 2 * hd, 1),
-            (
-                "compressed keys",
-                compressed_offset,
-                compressed_rows * ihd * 2,
-                2,
-            ),
-            ("raw-key ring", ring_offset, ring_size * ring_row * 2, 8),
-        ];
-        for (what, offset, len, align) in regions {
-            if offset < 0 || offset % align != 0 || offset + len > page_bytes {
-                return Err(Error::new(format!(
-                    "QSA {what} [{offset}, {}) outside a page of {page_bytes} bytes",
-                    offset + len
-                )));
-            }
-        }
+        let kv_at = main.region("QSA main K/V", kv_offset, block_size * row, 1)?;
+        let compressed_at = main.region(
+            "QSA compressed keys",
+            compressed_offset,
+            compressed_rows * ihd * 2,
+            2,
+        )?;
+        let ring_at = ring.region("QSA raw-key ring", ring_offset, ring_size * ring_row * 2, 8)?;
         if (2 * ihd) % 8 != 0 {
             return Err(Error::new(format!("indexer head size {ihd}")));
         }
-        let kv = |offset| {
+        let bytes = main.elements(DType::U8)?;
+        let (blocks, page) = (main.blocks(), main.page_bytes());
+        // [B, H, N, C] in BLNHC with one head: token and head strides are
+        // both the row.
+        let kv = |at| {
             ops::as_strided(
-                pages,
-                &[blocks, block_size, 1, hd],
-                &[page_bytes, 2 * hd, 2 * hd, 1],
-                offset,
+                &bytes,
+                &[blocks, block_size, 1, half],
+                &[page, row, row, 1],
+                at,
             )
         };
-        let halves = ops::view_dtype(pages, PARAM_DTYPE)?;
         let compressed = ops::as_strided(
-            &halves,
+            &main.elements(PARAM_DTYPE)?,
             &[blocks, compressed_rows, 1, ihd],
-            &[page_bytes / 2, ihd, ihd, 1],
-            compressed_offset / 2,
+            &[page / 2, ihd, ihd, 1],
+            compressed_at / 2,
         )?;
+        let (ring_blocks, ring_page) = (ring.blocks(), ring.page_bytes());
         let ring_keys = ops::as_strided(
-            &halves,
-            &[blocks, ring_size, 1, ihd],
-            &[page_bytes / 2, ring_row, ring_row, 1],
-            ring_offset / 2,
+            &ring.elements(PARAM_DTYPE)?,
+            &[ring_blocks, ring_size, 1, ihd],
+            &[ring_page / 2, ring_row, ring_row, 1],
+            ring_at / 2,
         )?;
         // rope_position_cache: the row's tail after the key, viewed as int64.
         let ring_positions = ops::as_strided(
-            &ops::view_dtype(pages, DType::I64)?,
-            &[blocks, ring_size, 1, RING_POSITION_AXES],
-            &[page_bytes / 8, ring_row / 4, ring_row / 4, 1],
-            (ring_offset + 2 * ihd) / 8,
+            &ring.elements(DType::I64)?,
+            &[ring_blocks, ring_size, 1, RING_POSITION_AXES],
+            &[ring_page / 8, ring_row / 4, ring_row / 4, 1],
+            (ring_at + 2 * ihd) / 8,
         )?;
         Ok(Self {
-            key: kv(kv_offset)?,
-            value: kv(kv_offset + hd)?,
+            kv_dtype,
+            key: kv(kv_at)?,
+            value: kv(kv_at + half)?,
             compressed,
             ring_keys,
             ring_positions,
@@ -794,20 +821,7 @@ impl<'w> QsaLayer<'w> {
         // _run_qsa: the indexer, the K/V write, the sparse attention.
         let selected = self.indexer(rt, comm, &projected_qk, positions, cache, meta)?;
         self.observe(rt, "indexer", &[&selected])?;
-        ops::call_void(
-            "_C_cache_ops::reshape_and_cache_flash",
-            "",
-            &[
-                Arg::Tensor(&key),
-                Arg::Tensor(&value),
-                Arg::Tensor(&cache.key),
-                Arg::Tensor(&cache.value),
-                Arg::Tensor(&meta.slot_mapping),
-                Arg::Str(KV_CACHE_DTYPE),
-                Arg::Tensor(&self.w.k_scale),
-                Arg::Tensor(&self.w.v_scale),
-            ],
-        )?;
+        self.write_kv(rt, &key, &value, cache, &meta.slot_mapping)?;
         ops::call_void("aten::zero_", "", &[Arg::Tensor(&attn_output)])?;
         self.sparse_attention(rt, &query, cache, &selected, meta, &attn_output, &gate)?;
 
@@ -817,6 +831,64 @@ impl<'w> QsaLayer<'w> {
         self.observe(rt, "o_proj", &[&out])?;
         self.observe(rt, "", &[&out])?;
         Ok(out)
+    }
+
+    /// `do_kv_cache_update`: K and V (`[n, kv_heads, head_dim]`) into
+    /// the main cache at their slots.
+    fn write_kv(
+        &self,
+        rt: &Runtime,
+        key: &Tensor,
+        value: &Tensor,
+        cache: &QsaCache,
+        slots: &Tensor,
+    ) -> Result<()> {
+        match cache.kv_dtype {
+            KvCacheDtype::Fp8 => ops::call_void(
+                "_C_cache_ops::reshape_and_cache_flash",
+                "",
+                &[
+                    Arg::Tensor(key),
+                    Arg::Tensor(value),
+                    Arg::Tensor(&cache.key),
+                    Arg::Tensor(&cache.value),
+                    Arg::Tensor(slots),
+                    Arg::Str(FP8_CACHE_DTYPE),
+                    Arg::Tensor(&self.w.k_scale),
+                    Arg::Tensor(&self.w.v_scale),
+                ],
+            ),
+            KvCacheDtype::Nvfp4 => {
+                // store_nvfp4 over the [page, head, token, bytes] view: the
+                // row base is K's, its strides (block, token, head) K's.
+                let num_slots = size(slots, 0)?;
+                if num_slots == 0 {
+                    return Ok(());
+                }
+                let c = &cache.key;
+                // num_warps=4, Triton's default num_stages.
+                rt.triton(
+                    STORE_NVFP4,
+                    [grid_dim(num_slots)?, grid_dim(size(key, 1)?)?, 2],
+                    &[
+                        TritonArg::Tensor(key),
+                        TritonArg::Tensor(value),
+                        TritonArg::Tensor(c),
+                        TritonArg::Tensor(slots),
+                        TritonArg::Int(stride(key, 0)?),
+                        TritonArg::Int(stride(key, 1)?),
+                        TritonArg::Int(stride(value, 0)?),
+                        TritonArg::Int(stride(value, 1)?),
+                        TritonArg::Int(stride(c, 0)?),
+                        TritonArg::Int(stride(c, 1)?),
+                        TritonArg::Int(stride(c, 2)?),
+                        // PAGE_SIZE, HEAD_DIM
+                        TritonArg::Int(size(c, 1)?),
+                        TritonArg::Int(self.dims.head_dim),
+                    ],
+                )
+            }
+        }
     }
 
     /// `_project_qkv_gate`, fused branch: (query `[n, heads, head_dim]`,
@@ -1267,12 +1339,21 @@ impl<'w> QsaLayer<'w> {
         let group_size = d.heads / kv_heads;
         let selection_width = size(selected, 1)? - 1;
         let use_prefill_config = meta.max_query_len > MAX_DECODE_QUERY_LEN;
+        // is_fp8 or nvfp4: both caches are quantized.
         let (block_n, num_warps, num_tiles, num_splits) =
             sparse_attention_config(n, kv_heads, use_prefill_config, selection_width, true);
-        // Host scales: k_scale folded into the softmax scale, v_scale as the
-        // output scale, both times 2^8 for the uint8 byte decode (x * 2^-8).
-        let softmax_scale = (d.head_dim as f64).powf(-0.5) * self.k_scale * 256.0;
-        let output_scale = self.v_scale * 256.0;
+        let nvfp4 = cache.kv_dtype == KvCacheDtype::Nvfp4;
+        let (softmax_scale, output_scale) = if nvfp4 {
+            ((d.head_dim as f64).powf(-0.5), 1.0)
+        } else {
+            // Host scales: k_scale folded into the softmax scale, v_scale as
+            // the output scale, both times 2^8 for the uint8 byte decode
+            // (x * 2^-8).
+            (
+                (d.head_dim as f64).powf(-0.5) * self.k_scale * 256.0,
+                self.v_scale * 256.0,
+            )
+        };
         let gate_view = ops::view(gate, &q.sizes()?)?;
         let partials;
         let (partial_output, partial_lse) = if num_splits == 1 {
@@ -1332,7 +1413,7 @@ impl<'w> QsaLayer<'w> {
                 TritonArg::Int(next_power_of_2(group_size)),
                 TritonArg::Int(block_n),
                 // NVFP4
-                TritonArg::Bool(false),
+                TritonArg::Bool(nvfp4),
             ],
             TritonOptions {
                 num_warps,

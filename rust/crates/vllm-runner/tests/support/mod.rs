@@ -2,26 +2,65 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Shared by the runner tests: the parity route's settings and the served
-//! records of the tape run (`p2-tape`). A test binary declares the
+//! Shared by the runner tests: the parity routes with their tape runs and
+//! the served records of a tape run. A test binary declares the
 //! `vllm-model` test helpers as `common` before this module.
 
 // Each test binary uses a subset of these helpers.
 #![allow(dead_code)]
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use vllm_runner::rank::RouteFiles;
+use vllm_runner::route::{Route, FP8_KV, NVFP4_KV};
 
 use crate::common;
 
 pub const WORLD: usize = 2;
 pub const DEVICES: [i32; WORLD] = [0, 1];
-/// The tape run's KV-cache blocks.
-pub const NUM_BLOCKS: usize = 668;
-pub const MAX_MODEL_LEN: i64 = 1_048_576;
-pub const MAX_NUM_BATCHED_TOKENS: i64 = 4096;
+
+/// Held by every GPU test for its whole run: a test binary runs its tests
+/// on parallel threads, and two runners do not fit on the GPUs together.
+/// The other ranks' processes run only their one test.
+pub fn gpus() -> MutexGuard<'static, ()> {
+    static GPUS: Mutex<()> = Mutex::new(());
+    GPUS.lock().unwrap_or_else(PoisonError::into_inner)
+}
 pub const NUM_LOGPROBS: i64 = 20;
 
-pub fn route_files() -> RouteFiles {
+/// A route and the tape run of its parity reference.
+#[derive(Debug, Clone, Copy)]
+pub struct TapeRoute {
+    pub route: Route,
+    pub tape: &'static str,
+}
+
+pub const FP8_TAPE: TapeRoute = TapeRoute {
+    route: FP8_KV,
+    tape: common::P2_TAPE,
+};
+
+/// `RUSTPORT_ROUTE=nvfp4kv run_tape.sh p3-tape-nvfp4kv` (Phase 3, block 9).
+pub const NVFP4_TAPE: TapeRoute = TapeRoute {
+    route: NVFP4_KV,
+    tape: "p3-tape-nvfp4kv",
+};
+
+/// The checkpoint and kernels of `route`.
+pub fn route_files(route: &Route) -> RouteFiles {
+    if route.name == NVFP4_KV.name {
+        let aot = common::nvfp4kv_aot_dir();
+        return RouteFiles {
+            model_dir: common::model_dir(),
+            triton_aot: aot.join("triton"),
+            humming_aot: aot.join("humming"),
+        };
+    }
+    assert_eq!(
+        route.name, FP8_KV.name,
+        "no kernels for route {}",
+        route.name
+    );
     RouteFiles {
         model_dir: common::model_dir(),
         triton_aot: common::triton_aot_dir(),
@@ -42,8 +81,9 @@ pub struct Served {
     pub skip: usize,
 }
 
-pub fn served(label: &'static str) -> Served {
-    let record = common::served_record(label);
+/// The served record of `label` in tape run `tape`.
+pub fn served(tape: &str, label: &'static str) -> Served {
+    let record = common::served_record_in(tape, label);
     let ints = |v: &serde_json::Value| -> Vec<i64> {
         v.as_array()
             .unwrap()
