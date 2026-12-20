@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-20. Phase 3 hat begonnen. Dieser Abschnitt hält den Umfang fest, wie er sich aus dem Phasenplan und dem Code der Referenz ergibt, und die Fragen, die vor der Umsetzung zu klären sind. Dieser Bericht wird je Arbeitsschritt ergänzt.
+Stand: 2026-12-20. Phase 3 hat begonnen. Die Abschnitte 1 bis 5 halten den Umfang fest, wie er sich aus dem Phasenplan und dem Code der Referenz ergibt. Die Fragen dazu hat der Nutzer entschieden (Abschnitt 6). Dieser Bericht wird je Arbeitsschritt ergänzt.
 
 Referenz wie in Phase 2: v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Model Runner v2. Gelesen wurden `vllm/v1/worker/gpu/sample/*`, `vllm/v1/sample/ops/topk_topp_sampler.py`, `vllm/sampling_params.py`, `vllm/v1/core/sched/utils.py` und `tools/docker_runtime.sh` des Forks.
 
@@ -93,3 +93,12 @@ TurboQuant (`turboquant_4bit_nc`, `turboquant_k8v4`) nutzt keine Qwen4-Route, nu
 2. **Stopp-Strings.** In Phase 3 mit einem eigenen Detokenizer, oder in Phase 5 mit dem Server. In Phase 3 kämen dann die Kriterien der Engine.
 3. **Ersatzhardware.** NVFP4-KV und INT4 laufen in der Referenz auf 2 × T10. Beide lassen sich vermutlich auf ki-rig gegen die Referenz prüfen, die dort mit den Parametern der T10-Route im Modus `safe` ohne Spec-Decode läuft. Der Status wäre dann „Parität auf 2 × 2080 Ti gemessen, auf 2 × T10 nicht validiert“.
 4. **Checkpoints.** INT4 W4A16 (`ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound`) und FP8 (`Qwen/Qwen4-35B-A3B-FP8`) fehlen auf ki-rig. Die Größen sind noch nicht bekannt; der NVFP4-Checkpoint hat 45 GB, frei sind 570 GB. Die FP8-Route braucht vier GPUs. Ohne Checkpoint lassen sich die Kernel nur einzeln gegen die Referenz prüfen.
+
+## 6. Entscheidungen (2026-12-20)
+
+| Frage | Entscheidung |
+|---|---|
+| Kriterium für gesampelte Token | Exakt nur mit Seed (Gumbel-Weg). Ohne Seed: verarbeitete Logits bitgleich, Golden-Test der FlashInfer-Auswahl mit festem Seed und Offset, statistische Prüfung der Verteilung. |
+| Stopp-Strings | Phase 5, mit Tokenizer und Detokenizer. Phase 3 bringt die Stoppkriterien der Engine. |
+| Ersatzhardware | NVFP4-KV und INT4 W4A16 werden auf ki-rig gegen die Referenz geprüft: die T10-Route mit ihren Parametern im Modus `safe`, ohne Spec-Decode. Status dann „Parität auf 2 × 2080 Ti gemessen, auf 2 × T10 nicht validiert“. |
+| Checkpoints | Nur INT4 W4A16 wird geladen. Die FP8-Gewichte werden ohne Checkpoint Kernel für Kernel geprüft; Status „nicht validiert“. |
