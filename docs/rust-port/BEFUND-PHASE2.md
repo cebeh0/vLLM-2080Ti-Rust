@@ -164,10 +164,51 @@ Option A, gewählt am 2026-12-19, im PHASENPLAN als Abweichung A6 eingetragen.
 - Darüber gelten der Wiedergabetest je Modul mit der aufgezeichneten Blockauswahl und der Ende-zu-Ende-Vergleich gegen die Streuung der Referenz.
 - Die Referenz bleibt unverändert. `persistent_topk` wird weder in der Referenz noch im Port ersetzt.
 
-### Noch nicht gemessen
+### Determinismus über einen Neustart (Lauf B)
 
-- Determinismus über einen Neustart (Lauf B). Für die 32 Prompts bis 2 048 Token ist das noch offen.
-- Welcher der beiden Effekte (Reihenfolge oder Auswahl) die Abweichungen in Lauf A verursacht. Der Diagnoselauf legt beide zugleich fest. Für Option A ist die Unterscheidung nicht nötig.
+Lauf `p2-ref-b` startete am 2026-12-20 einen frischen Server mit denselben Argumenten. Ohne Hook lief ein Durchgang über die 50 Prompts, Gesamtlaufzeit 1 143 s.
+
+| Vergleich | Prompts | Ergebnis |
+|---|---|---|
+| Lauf B gegen Lauf A (beide Durchgänge), Kontext ≤ 2 048 | 32 | **bitgleich** |
+| Lauf B gegen Lauf A, Kontext > 2 048 | 18 | abweichend wie innerhalb von Lauf A |
+
+Die Referenz ist bis 2 048 Token Kontext also auch über einen Neustart bitgleich. Das Kriterium für diesen Bereich gilt damit unverändert.
+
+### Streubreite der Referenz oberhalb von 2 048 Token
+
+Grundlage des Ende-zu-Ende-Vergleichs nach Option A sind drei Stichproben: Lauf A, Durchgang 1 und 2, sowie Lauf B. Je Prompt ist angegeben:
+- die erste Ausgabeposition, an der sich die Token-Folgen trennen, für die Paare A1/A2, A1/B und A2/B (`–` heißt gleich über die ganze Ausgabe);
+- die größte Abweichung an Ausgabeposition 0, über die gemeinsamen Top-20-Token und für das Top-1-Token.
+
+| Prompt | Prompt-Token | erste Trennung A1A2 / A1B / A2B | max. \|Δlogprob\| Pos. 0, Top-20 | max. \|Δlogprob\| Pos. 0, Top-1 |
+|---|---|---|---|---|
+| medium-04 | 2 689 | 31 / 19 / 19 | 0,453 | 0,0004 |
+| medium-05 | 2 269 | 135 / 135 / 185 | 1,624 | 0,0012 |
+| medium-09 | 2 366 | 202 / 70 / 70 | 0,631 | 0,0094 |
+| long-4k | 4 035 | 52 / 32 / 32 | 0,773 | 0,0000 |
+| long-6k | 6 024 | 46 / 46 / 64 | 2,007 | 0,0006 |
+| long-8k | 8 026 | – / – / – | 1,366 | 0,0183 |
+| long-12k | 12 021 | – / 76 / 76 | 1,039 | 0,0002 |
+| long-16k | 16 032 | 31 / 31 / 63 | 1,390 | 0,0002 |
+| long-20k | 20 020 | 20 / 5 / 5 | 0,824 | 0,0091 |
+| long-24k | 24 027 | 47 / 48 / 47 | 1,171 | 0,0012 |
+| long-32k | 32 027 | 43 / 42 / 42 | 1,484 | 0,0011 |
+| long-40k | 40 032 | 31 / 31 / 46 | 0,498 | 0,0023 |
+| long-48k | 48 035 | 23 / 20 / 20 | 0,633 | 0,0006 |
+| very-long-64k | 64 029 | 16 / 16 / – | 0,906 | 0,0009 |
+| very-long-128k | 128 034 | 2 / 2 / – | 0,964 | 0,0035 |
+| very-long-256k | 256 036 | 4 / – / 4 | 1,437 | 0,0004 |
+| raw-repeat-4k | 4 160 | – / – / – | 0,484 | 0,0004 |
+| raw-repeat-9k | 9 280 | – / – / – | 0,406 | 0,0001 |
+
+Drei Stichproben ergeben nur eine grobe Grenze. Das Top-1-Token an Position 0 ist in allen 54 Paaren gleich, mit |Δlogprob| ≤ 0,019. Die erste Trennung der Folgen schwankt je Prompt stark: bei long-20k zwischen 5 und 20, bei very-long-128k nach 2 Token oder gar nicht.
+
+Der Ende-zu-Ende-Vergleich bleibt deshalb eine Zusatzprüfung. Der Nachweis für diesen Bereich ist der Wiedergabetest.
+
+### Offen
+
+- Welcher der beiden Effekte (Reihenfolge oder Auswahl) die Abweichungen ohne Hook verursacht. Der Diagnoselauf legt beide zugleich fest. Für Option A ist die Unterscheidung nicht nötig.
 
 ## 2. Weitere Abweichung der Paritätsreferenz: Prefix-Caching aus
 
