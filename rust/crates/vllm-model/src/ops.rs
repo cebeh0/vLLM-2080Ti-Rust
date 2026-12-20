@@ -314,6 +314,25 @@ pub fn arange(end: i64, dtype: DType, device: Device) -> Result<Tensor> {
     )
 }
 
+/// `torch.sigmoid(x)` (`aten::sigmoid`).
+pub fn sigmoid(x: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::sigmoid", "", &[Arg::Tensor(x)])
+}
+
+/// `x * other` for two tensors (`aten::mul.Tensor`).
+pub fn mul(x: &Tensor, other: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::mul", "Tensor", &[Arg::Tensor(x), Arg::Tensor(other)])
+}
+
+/// `x + other` for two tensors (`aten::add.Tensor`, alpha 1).
+pub fn add(x: &Tensor, other: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::add",
+        "Tensor",
+        &[Arg::Tensor(x), Arg::Tensor(other), Arg::Int(1)],
+    )
+}
+
 /// `x / other` for a Python number (`aten::div.Scalar`).
 pub fn div_scalar(x: &Tensor, other: f64) -> Result<Tensor> {
     call_tensor("aten::div", "Scalar", &[Arg::Tensor(x), Arg::Double(other)])

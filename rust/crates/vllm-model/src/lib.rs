@@ -11,6 +11,7 @@ pub mod embedding;
 pub mod gdn;
 pub mod hc;
 pub mod humming;
+pub mod moe;
 pub mod ops;
 pub mod runtime;
 pub mod weights;

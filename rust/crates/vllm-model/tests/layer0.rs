@@ -2,13 +2,15 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The attention half of decoder layer 0 on both TP2 ranks against the module
-//! dumps of the tape run (prompt `short-sky-blue`): from the dumped embedding
-//! the attention hyper-connection mix, then the GDN linear attention with its
-//! state in KV-cache pages laid out as the reference's. First the prefill
-//! step (28 tokens, FlashQLA), then the first decode step (conv update and
-//! packed recurrent decode) on the state the prefill left. Same kernels on
-//! the same inputs, so every module output must agree bit for bit.
+//! Decoder layer 0 on both TP2 ranks against the module dumps of the tape run
+//! (prompt `short-sky-blue`): from the dumped embedding the attention
+//! hyper-connection mix, the GDN linear attention with its state in KV-cache
+//! pages laid out as the reference's, the MLP hyper-connection's
+//! combine-and-mix and the MoE block (shared expert, router, routed NVFP4
+//! experts through Humming). First the prefill step (28 tokens, FlashQLA),
+//! then the first decode step (conv update and packed recurrent decode) on
+//! the state the prefill left. Same kernels on the same inputs, so every
+//! module output must agree bit for bit.
 
 mod common;
 
@@ -19,7 +21,8 @@ use std::rc::Rc;
 use vllm_loader::Checkpoint;
 use vllm_model::gdn::{GdnDims, GdnLayer, GdnMetadata, GdnRequest, GdnState};
 use vllm_model::hc::GatedResidual;
-use vllm_model::humming::{Fp4WeightRepack, HummingKernels};
+use vllm_model::humming::{Fp4WeightRepack, HummingKernels, MoeDispatch, MoeTables};
+use vllm_model::moe::MoeBlock;
 use vllm_model::weights::{LayerWeights, MixerWeights};
 use vllm_model::{ops, Runtime, TextConfig, TpRank, WeightLoader};
 use vllm_sys::dist::{ThreadGroup, TpCommunicator};
@@ -60,18 +63,28 @@ fn run_rank(
     let kernels = HummingKernels::open(&common::humming_aot_dir()).unwrap();
     let repack = Fp4WeightRepack::load(&kernels, device_index).unwrap();
     let loader = WeightLoader::new(ckpt, config, tp, device).unwrap();
-    let LayerWeights { attn_hc, mixer, .. } = loader.layer(0, &repack).unwrap();
+    let LayerWeights {
+        attn_hc,
+        mlp_hc,
+        mixer,
+        mlp,
+        ..
+    } = loader.layer(0, &repack).unwrap();
     let MixerWeights::Gdn(gdn_weights) = mixer else {
         panic!("layer 0 of the route is a GDN layer")
     };
-    let hc = GatedResidual::new(
-        format!("{MODEL}layers.0.attn_hyper_connection"),
-        config.hc_count,
-        config.hc_lowrank,
-        config.rms_norm_eps,
-        true,
-        attn_hc,
-    );
+    let hc = |part: &str, w| {
+        GatedResidual::new(
+            format!("{MODEL}layers.0.{part}"),
+            config.hc_count,
+            config.hc_lowrank,
+            config.rms_norm_eps,
+            true,
+            w,
+        )
+    };
+    let attn_hc = hc("attn_hyper_connection", attn_hc);
+    let mlp_hc = hc("mlp_hyper_connection", mlp_hc);
     let gdn = GdnLayer::new(
         format!("{MODEL}layers.0.linear_attn"),
         config,
@@ -84,6 +97,17 @@ fn run_rank(
     let state = GdnState::in_pages(&pages, PAGE_BYTES, LAYER0_OFFSET, &dims).unwrap();
 
     let rt = Runtime::new(device_index, &common::triton_aot_dir()).unwrap();
+    let tables = MoeTables::open(&common::humming_aot_dir()).unwrap();
+    let dispatch = MoeDispatch::register(&kernels, &tables).unwrap();
+    let moe = MoeBlock::new(
+        format!("{MODEL}layers.0.mlp"),
+        config,
+        tp,
+        &mlp,
+        &dispatch,
+        &rt,
+    )
+    .unwrap();
     let observed: Observed = Rc::default();
     let sink = Rc::clone(&observed);
     // Clones: the decode's conv update overwrites in_proj_qkvz in place.
@@ -125,11 +149,32 @@ fn run_rank(
             common::dump_tensor(&dumps.one(&format!("{MODEL}embed_tokens")), "out.0", device);
         // Qwen4ExpModel.forward: hidden_states = embeds.repeat(1, hc_count).
         let hidden = ops::repeat(&embed, &[1, config.hc_count]).unwrap();
-        let mixed = hc.mix(&rt, hidden).unwrap();
+        let mixed = attn_hc.mix(&rt, hidden).unwrap();
         let meta = GdnMetadata::new(&[request], device).unwrap();
         assert_eq!(meta.is_prefill(), step == "step1");
-        gdn.forward(&rt, &comm, &mixed.block_input, &state, &meta)
+        let attn_out = gdn
+            .forward(&rt, &comm, &mixed.block_input, &state, &meta)
             .unwrap();
+        // Qwen4ExpDecoderLayer.forward after the mixer (no PLE in layer 0,
+        // no HC sequence parallelism on the route).
+        let mlp_mixed = mlp_hc
+            .combine_and_mix(
+                &rt,
+                &mixed.hidden_states,
+                &attn_out,
+                mixed.injection.as_ref(),
+            )
+            .unwrap();
+        let mlp_out = moe.forward(&rt, &comm, &mlp_mixed.block_input).unwrap();
+        let injection = mlp_mixed
+            .injection
+            .as_ref()
+            .expect("combine has an injection");
+        rt.observe(
+            &format!("{MODEL}layers.0"),
+            &[&mlp_mixed.hidden_states, &mlp_out, injection],
+        )
+        .unwrap();
 
         let mut modules = Vec::new();
         for (module, outputs) in observed.borrow_mut().drain(..) {
@@ -151,7 +196,7 @@ fn run_rank(
 }
 
 #[test]
-fn layer0_attention_half_matches_reference_on_both_ranks() {
+fn layer0_matches_reference_on_both_ranks() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     let dir = common::model_dir();
     let ckpt = Checkpoint::open(&dir).unwrap();
@@ -168,16 +213,28 @@ fn layer0_attention_half_matches_reference_on_both_ranks() {
     });
 
     let gdn = |part: &str| format!("{MODEL}layers.0.linear_attn{part}");
-    let hc = |part: &str| format!("{MODEL}layers.0.attn_hyper_connection.{part}");
+    let hc = |which: &str, part: &str| format!("{MODEL}layers.0.{which}_hyper_connection.{part}");
+    let mlp = |part: &str| format!("{MODEL}layers.0.mlp{part}");
     let mut prefill = vec![
-        hc("input_mix_weight_down_block_inject"),
-        hc("input_mix_weight_up"),
+        hc("attn", "input_mix_weight_down_block_inject"),
+        hc("attn", "input_mix_weight_up"),
         gdn(".in_proj_qkvz"),
         gdn(".in_proj_ba"),
         gdn(".chunk_gated_delta_rule"),
         gdn(".norm"),
         gdn(".out_proj"),
         gdn(""),
+        hc("mlp", "input_mix_weight_down_block_inject"),
+        hc("mlp", "input_mix_weight_up"),
+        mlp(".shared_expert.gate_up_proj"),
+        mlp(".shared_expert.act_fn"),
+        mlp(".shared_expert.down_proj"),
+        mlp(".shared_expert_gate"),
+        mlp(".shared_expert"),
+        mlp(".gate"),
+        mlp(".experts"),
+        mlp(""),
+        format!("{MODEL}layers.0"),
     ];
     let mut decode: Vec<String> = prefill
         .iter()

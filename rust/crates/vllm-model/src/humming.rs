@@ -8,11 +8,12 @@
 //! loads the cubins the kernels-aot build produced from the same sources and
 //! checked against the reference's own builds.
 
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use vllm_sys::cubin::{kernel_names, CubinFunction, CubinModule, KernelArg, LaunchConfig};
-use vllm_sys::{DType, Error, Result, Stream, Tensor};
+use vllm_sys::{Arg, DType, Device, Error, Result, Stream, Tensor};
 
 use crate::ops;
 
@@ -30,11 +31,39 @@ pub struct HummingKernel {
     pub name: String,
     /// The template expression the cubin instantiates.
     pub kernel_expr: String,
+    /// The dataclass fields of the kernel object, as Python printed them
+    /// (e.g. `block_shape` = `"[8, 256, 32]"`).
+    pub fields: BTreeMap<String, String>,
 }
 
 impl HummingKernel {
     pub fn cubin_path(&self) -> PathBuf {
         self.dir.join("kernel.cubin")
+    }
+
+    /// Humming's cache hash of the kernel: the name of its directory.
+    pub fn hash(&self) -> Option<&str> {
+        self.dir.file_name().and_then(|n| n.to_str())
+    }
+
+    /// A field holding a list of integers, e.g. `block_shape`.
+    pub fn int_list_field(&self, key: &str) -> Result<Vec<i64>> {
+        let text = self
+            .fields
+            .get(key)
+            .ok_or_else(|| Error::new(format!("{}: no field {key}", self.dir.display())))?;
+        let inner = text
+            .strip_prefix('[')
+            .and_then(|t| t.strip_suffix(']'))
+            .ok_or_else(|| Error::new(format!("{}: {key} = {text}", self.dir.display())))?;
+        inner
+            .split(',')
+            .map(|v| {
+                v.trim()
+                    .parse()
+                    .map_err(|_| Error::new(format!("{}: {key} = {text}", self.dir.display())))
+            })
+            .collect()
     }
 }
 
@@ -75,11 +104,20 @@ impl HummingKernels {
                         Error::new(format!("{}: record without {key}", path.display()))
                     })
                 };
+                let fields = record["fields"]
+                    .as_object()
+                    .map(|f| {
+                        f.iter()
+                            .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 kernels.push(HummingKernel {
                     dir: entry.path(),
                     class: field("class")?,
                     name: field("name")?,
                     kernel_expr: field("kernel_expr")?,
+                    fields,
                 });
             }
         }
@@ -88,6 +126,24 @@ impl HummingKernels {
 
     pub fn kernels(&self) -> &[HummingKernel] {
         &self.kernels
+    }
+
+    /// The one kernel object of `class` in the cubin with Humming hash
+    /// `hash`.
+    pub fn by_hash(&self, class: &str, hash: &str) -> Result<&HummingKernel> {
+        let mut found = self
+            .kernels
+            .iter()
+            .filter(|k| k.class == class && k.hash() == Some(hash));
+        match (found.next(), found.next()) {
+            (Some(k), None) => Ok(k),
+            (None, _) => Err(Error::new(format!(
+                "no Humming kernel {class} with hash {hash} in the kernels-aot output"
+            ))),
+            (Some(_), Some(_)) => Err(Error::new(format!(
+                "Humming hash {hash} holds several {class} objects"
+            ))),
+        }
     }
 
     /// The one kernel of `class` instantiating `kernel_expr` (compared
@@ -221,6 +277,199 @@ impl Fp4WeightRepack {
             ],
         )?;
         Ok(out)
+    }
+}
+
+const GEMM_CLASS: &str = "humming.kernel.humming.HummingKernel";
+const PROCESS_INPUT_CLASS: &str = "humming.kernel.process_input.ProcessInputKernel";
+/// The table file `moe_tables.py` writes and kernels-aot's `build.py`
+/// copies into its output.
+pub const MOE_TABLES_FILE: &str = "moe-tables.json";
+
+/// One row of a GEMM dispatch table: `lo < m <= hi` launches `kernel` on
+/// `num_sms` SMs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GemmRow {
+    pub lo: i64,
+    pub hi: i64,
+    /// Humming hash of the cubin.
+    pub kernel: String,
+    pub num_sms: i64,
+}
+
+/// One row of the process-input table: `lo < rows <= hi` runs `primary`
+/// (and `secondary` after it, for two-stage quantization).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessInputRow {
+    pub lo: i64,
+    pub hi: i64,
+    pub primary: String,
+    pub secondary: Option<String>,
+}
+
+/// The MoE dispatch tables Humming builds at start-up for every MoE layer of
+/// the route (`HummingKernel.prepare_kernels` with the SM75 heuristic and
+/// vLLM's stream-K override, `ProcessInputKernel.prepare_kernels`), taken
+/// from the reference's launches by `kernels-aot/humming/moe_tables.py`.
+/// Kernels are named by their Humming hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoeTables {
+    pub w13: Vec<GemmRow>,
+    pub w2: Vec<GemmRow>,
+    pub process_input: Vec<ProcessInputRow>,
+}
+
+impl MoeTables {
+    /// Reads `<dir>/moe-tables.json`.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let path = dir.join(MOE_TABLES_FILE);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        let json: Value = serde_json::from_str(&text)
+            .map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        let bad = |what: &str| Error::new(format!("{}: {what}", path.display()));
+        let int = |row: &Value, key: &str| row[key].as_i64().ok_or_else(|| bad(key));
+        let hash =
+            |row: &Value, key: &str| row[key].as_str().map(str::to_owned).ok_or_else(|| bad(key));
+        let gemm = |key: &str| -> Result<Vec<GemmRow>> {
+            json[key]
+                .as_array()
+                .ok_or_else(|| bad(key))?
+                .iter()
+                .map(|row| {
+                    Ok(GemmRow {
+                        lo: int(row, "lo")?,
+                        hi: int(row, "hi")?,
+                        kernel: hash(row, "kernel")?,
+                        num_sms: int(row, "num_sms")?,
+                    })
+                })
+                .collect()
+        };
+        let process_input = json["process_input"]
+            .as_array()
+            .ok_or_else(|| bad("process_input"))?
+            .iter()
+            .map(|row| {
+                Ok(ProcessInputRow {
+                    lo: int(row, "lo")?,
+                    hi: int(row, "hi")?,
+                    primary: hash(row, "primary")?,
+                    secondary: match &row["secondary"] {
+                        Value::Null => None,
+                        _ => Some(hash(row, "secondary")?),
+                    },
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            w13: gemm("w13")?,
+            w2: gemm("w2")?,
+            process_input,
+        })
+    }
+}
+
+/// A table of the launcher as `configs` wants it: CPU int64 rows of four.
+#[derive(Debug)]
+pub struct LauncherTable {
+    pub configs: Tensor,
+    /// `block_shape[0]` of each row's kernel, for `moe_align_block_size`.
+    block_m: Vec<(i64, i64, i64)>,
+}
+
+impl LauncherTable {
+    /// `config["block_shape"][0]` of the row with `lo < m <= hi`, as
+    /// `prepare_humming_moe_kwargs` looks it up; 64 without a row.
+    pub fn block_size(&self, m: i64) -> i64 {
+        self.block_m
+            .iter()
+            .find(|&&(lo, hi, _)| m > lo && m <= hi)
+            .map_or(64, |&(_, _, b)| b)
+    }
+}
+
+/// Registers a cubin with the reference's Humming launcher
+/// (`humming::register_kernel` or `register_process_input_kernel`) and
+/// returns the launcher's kernel id. Registration is idempotent per path.
+fn register(op: &str, path: &Path) -> Result<i64> {
+    let path = path
+        .to_str()
+        .ok_or_else(|| Error::new(format!("{}: path is not UTF-8", path.display())))?;
+    let values = ops::op(op, "")?.call(&[Arg::Str(path)])?;
+    match values.first() {
+        Some(vllm_sys::Value::Int(id)) => Ok(*id),
+        other => Err(Error::new(format!("{op}({path}) returned {other:?}"))),
+    }
+}
+
+/// The MoE dispatch of the route, registered with the launcher: the
+/// `configs` tables of the w13 GEMM, the w2 GEMM and process_input.
+#[derive(Debug)]
+pub struct MoeDispatch {
+    pub w13: LauncherTable,
+    pub w2: LauncherTable,
+    pub process_input: Tensor,
+}
+
+impl MoeDispatch {
+    /// Registers every kernel the tables name (from the kernels-aot output)
+    /// and builds the launcher tables with the returned ids.
+    pub fn register(kernels: &HummingKernels, tables: &MoeTables) -> Result<Self> {
+        let mut ids: HashMap<String, i64> = HashMap::new();
+        let mut gemm = |rows: &[GemmRow]| -> Result<LauncherTable> {
+            if rows.first().map(|r| r.lo) != Some(0) {
+                return Err(Error::new("GEMM table must start at m = 0"));
+            }
+            let mut values = Vec::with_capacity(rows.len() * 4);
+            let mut block_m = Vec::with_capacity(rows.len());
+            for row in rows {
+                let kernel = kernels.by_hash(GEMM_CLASS, &row.kernel)?;
+                let id = match ids.get(&row.kernel) {
+                    Some(&id) => id,
+                    None => {
+                        let id = register("humming::register_kernel", &kernel.cubin_path())?;
+                        ids.insert(row.kernel.clone(), id);
+                        id
+                    }
+                };
+                let block = kernel.int_list_field("block_shape")?;
+                let Some(&m) = block.first() else {
+                    return Err(Error::new(format!("{}: empty block_shape", row.kernel)));
+                };
+                values.extend([row.lo, row.hi, id, row.num_sms]);
+                block_m.push((row.lo, row.hi, m));
+            }
+            let n = values.len() as i64;
+            Ok(LauncherTable {
+                configs: Tensor::from_slice(&values, &[n], Device::Cpu)?,
+                block_m,
+            })
+        };
+        let w13 = gemm(&tables.w13)?;
+        let w2 = gemm(&tables.w2)?;
+        let mut values = Vec::with_capacity(tables.process_input.len() * 4);
+        for row in &tables.process_input {
+            let id_of = |hash: &str| -> Result<i64> {
+                let kernel = kernels.by_hash(PROCESS_INPUT_CLASS, hash)?;
+                register(
+                    "humming::register_process_input_kernel",
+                    &kernel.cubin_path(),
+                )
+            };
+            let primary = id_of(&row.primary)?;
+            let secondary = match &row.secondary {
+                Some(hash) => id_of(hash)?,
+                None => -1,
+            };
+            values.extend([row.lo, row.hi, primary, secondary]);
+        }
+        let n = values.len() as i64;
+        Ok(Self {
+            w13,
+            w2,
+            process_input: Tensor::from_slice(&values, &[n], Device::Cpu)?,
+        })
     }
 }
 
