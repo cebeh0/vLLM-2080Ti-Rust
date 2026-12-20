@@ -5,7 +5,8 @@
 #
 # Greedy results of the parity reference (server.sh) for the 50 prompts:
 # starts the server once, runs reference.py PASSES times against it, writes
-# $RUSTPORT_BASE/parity/<run>/pass-<n>.jsonl and stops the server.
+# $RUSTPORT_BASE/parity/<run>/pass-<n>.jsonl and stops the server. Prompts
+# beyond the route's MAX_MODEL_LEN are skipped (reference.py).
 #
 # Usage: run_reference.sh <run-name> [passes, default 2]
 #
@@ -33,6 +34,7 @@ write_env "$OUT" "run=$RUN passes=$PASSES$hook_note"
 trap 'stop_server "$OUT"' EXIT
 start_server "$OUT"
 for n in $(seq 1 "$PASSES"); do
-  client "$OUT" reference.py --out "$OUT/pass-$n.jsonl" 2>&1 | tee "$OUT/client-$n.log"
+  client "$OUT" reference.py --out "$OUT/pass-$n.jsonl" --max-model-len "$MAX_MODEL_LEN" \
+    2>&1 | tee "$OUT/client-$n.log"
 done
 echo "done: $OUT"

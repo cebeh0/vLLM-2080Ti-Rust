@@ -48,7 +48,6 @@ case $MODE in
 esac
 [[ -f "$FORK/launcher.sh" ]] || { echo "missing trace fork copy: $FORK" >&2; exit 1; }
 grep -q RUSTPORT_TRACE_DIR "$FORK/tools/docker_runtime.sh" || { echo "$FORK lacks the trace hook" >&2; exit 1; }
-MAX_MODEL_LEN=$(sed -n 's/^MAX_MODEL_LEN=//p' "$FORK/profiles/$PROFILE")
 OUT=$BASE/capture/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 

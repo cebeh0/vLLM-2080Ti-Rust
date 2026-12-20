@@ -11,7 +11,8 @@
 #            KV only in mode fast with DFlash2 n=7; the parity copy skips that
 #            check when RUSTPORT_ALLOW_NVFP4_KV_SAFE=1 (allow_nvfp4kv_safe.sh).
 #
-# select_route <fork-copy> sets ROUTE, MODEL, SERVED and PROFILE.
+# select_route <fork-copy> sets ROUTE, MODEL, SERVED, PROFILE and
+# MAX_MODEL_LEN (the profile's).
 select_route() {
   local fork=$1
   ROUTE=${RUSTPORT_ROUTE:-fp8kv}
@@ -27,4 +28,6 @@ select_route() {
     *) echo "unknown route $ROUTE" >&2; return 1 ;;
   esac
   SERVED=$(basename "$MODEL")
+  MAX_MODEL_LEN=$(sed -n 's/^MAX_MODEL_LEN=//p' "$fork/profiles/$PROFILE")
+  [[ $MAX_MODEL_LEN =~ ^[0-9]+$ ]] || { echo "no MAX_MODEL_LEN in $PROFILE" >&2; return 1; }
 }

@@ -16,8 +16,12 @@ position. One JSON line per prompt:
 The Rust runtime writes the same format, so compare.py checks both against
 each other.
 
+With --max-model-len, a prompt whose tokens plus max_tokens exceed the
+route's context is skipped (and named on stdout): the NVFP4-KV route serves
+208896 tokens, less than very-long-256k needs.
+
 Usage: reference.py --model-dir DIR --served-name NAME --out FILE
-                    [--port 8000] [--only ID,...]
+                    [--port 8000] [--only ID,...] [--max-model-len N]
 """
 import argparse
 import json
@@ -88,6 +92,8 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--only", default="")
+    ap.add_argument("--max-model-len", type=int, default=0,
+                    help="skip prompts whose tokens plus max_tokens exceed it (0: none)")
     a = ap.parse_args()
     base = f"http://127.0.0.1:{a.port}"
     tok = AutoTokenizer.from_pretrained(a.model_dir, trust_remote_code=True)
@@ -99,6 +105,10 @@ def main() -> int:
         for p in todo:
             start = time.perf_counter()
             ids = tokenize(base, a.served_name, p)
+            if a.max_model_len and len(ids) + p["max_tokens"] > a.max_model_len:
+                print(f"{p['id']:>22}: {len(ids):>7} + {p['max_tokens']:>4} skipped "
+                      f"(max_model_len {a.max_model_len})", flush=True)
+                continue
             res = generate(base, a.served_name, p, ids)
             rec = {"id": p["id"], "kind": p["kind"], "prompt_token_ids": ids,
                    "max_tokens": p["max_tokens"], "ignore_eos": p["ignore_eos"], **res,
