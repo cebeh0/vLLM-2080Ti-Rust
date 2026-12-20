@@ -3,10 +3,11 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
-# Kernel capture run (kernels-aot). Starts the reference route Qwen4-35B-A3B
-# NVFP4, DFlash2 n=7, FP8 KV, TP2 in the given mode with the same launcher
-# arguments as the Phase-0 measurements (docs/rust-port/phase0/measure.sh),
-# drives it with workload.py and collects:
+# Kernel capture run (kernels-aot). Starts a reference route of
+# parity/routes.sh (RUSTPORT_ROUTE, default Qwen4-35B-A3B NVFP4, DFlash2 n=7,
+# FP8 KV, TP2) in the given mode with the same launcher arguments as the
+# Phase-0 measurements (docs/rust-port/phase0/measure.sh), drives it with
+# workload.py and collects:
 #   trace/triton/<pid>.jsonl  every Triton specialization each server process
 #                             compiled or loaded (capture/sitecustomize.py)
 #   trace/humming/<pid>.jsonl every prepared Humming kernel object and every
@@ -35,11 +36,10 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
 FORK=$BASE/ref-fork
 IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
-MODELS=/opt/ki-server/models
-MODEL=$MODELS/Qwen4-35B-A3B-UNCENSORED-NVFP4
-DRAFT=$MODELS/Qwen4-35B-A3B-Dflash2
-SERVED=Qwen4-35B-A3B-UNCENSORED-NVFP4
-PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
+DRAFT=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
+# shellcheck source=../../parity/routes.sh
+source "$HERE/../../parity/routes.sh"
+select_route "$FORK"
 case $MODE in
   safe|normal|fast|aggressive) ROUTE_ARGS=(--mode "$MODE" --speculative-model "$DRAFT") ;;
   parity) ROUTE_ARGS=(--mode safe --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=
@@ -65,6 +65,7 @@ echo startup >"$TD/PHASE"
 {
   date -Is
   echo "run=$RUN mode=$MODE fork=$FORK phases=${PHASES:-all}"
+  echo "route=$ROUTE profile=$PROFILE model=$MODEL"
   echo "fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
   echo "max_model_len=$MAX_MODEL_LEN"

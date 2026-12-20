@@ -238,7 +238,10 @@ class Workload:
 
     def run_long(self) -> None:
         for n in (131072, 262144):
-            self.complete(f"long-{n}", self.tokens(n), 16)
+            # A route with a shorter max_model_len (NVFP4 KV: 208896) skips
+            # what it cannot serve; max-N below covers its longest prompt.
+            if not self.args.max_model_len or n + 16 <= self.args.max_model_len:
+                self.complete(f"long-{n}", self.tokens(n), 16)
         if self.args.max_model_len:
             n = self.args.max_model_len - 64
             self.complete(f"max-{n}", self.tokens(n), 32)

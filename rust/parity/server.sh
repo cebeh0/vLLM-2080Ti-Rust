@@ -4,8 +4,9 @@
 #
 # Shared by run_reference.sh and run_tape.sh (sourced, not run).
 #
-# The parity reference for Phases 2-5 (PHASENPLAN.md, deviation A2): the route
-# 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image in the same
+# The parity reference for Phases 2-5 (PHASENPLAN.md, deviation A2): a route
+# of routes.sh (RUSTPORT_ROUTE, default the Phase-2 route
+# 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image) in the same
 # image, mode `safe` (eager), without speculative decoding and without prefix
 # caching. Not a validated route. The server runs from the fork copy
 # $RUSTPORT_BASE/ref-fork (docs/rust-port/phase0/prepare_trace_fork.sh), so the
@@ -15,9 +16,9 @@
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
 FORK=$BASE/ref-fork
 IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
-MODEL=/opt/ki-server/models/Qwen4-35B-A3B-UNCENSORED-NVFP4
-SERVED=Qwen4-35B-A3B-UNCENSORED-NVFP4
-PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
+# shellcheck source=routes.sh
+source "$(dirname "${BASH_SOURCE[0]}")/routes.sh"
+select_route "$FORK"
 CID=""
 
 # Fails unless the GPUs are free: llama-swap stopped, under 300 MiB in use.
@@ -36,6 +37,7 @@ write_env() {
     date -Is
     echo "$2"
     echo "fork=$FORK fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
+    echo "route=$ROUTE profile=$PROFILE model=$MODEL"
     echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
     nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
   } >"$1/env.txt" 2>&1
