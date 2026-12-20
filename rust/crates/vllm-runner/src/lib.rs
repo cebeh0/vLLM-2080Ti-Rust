@@ -8,4 +8,7 @@
 pub mod blocks;
 pub mod kv_cache;
 pub mod parity;
+pub mod rank;
+pub mod runner;
 pub mod sample;
+pub mod stop;
