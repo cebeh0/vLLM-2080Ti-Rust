@@ -2,23 +2,38 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The end of the text model: `Qwen4ExpModel.forward` after the last layer
-//! (`qwen4_exp/nvidia/model.py`), where the final hyper-connection mixer
-//! consumes the pending combine and returns the single stream the sampler
-//! reads, and `compute_logits` (`LogitsProcessor` of
+//! The text model on one rank: `Qwen4ExpModel.forward` of the route
+//! (`qwen4_exp/nvidia/model.py`) from the token ids through all decoder
+//! layers to the final hyper-connection mixer, which consumes the pending
+//! combine and returns the single stream the sampler reads, and
+//! `compute_logits` (`LogitsProcessor` of
 //! `model_executor/layers/logits_processor.py`): the LM head on this rank's
-//! vocabulary rows, all-gathered across the TP group.
+//! vocabulary rows, all-gathered across the TP group. The route runs
+//! without pipeline parallelism, HC sequence parallelism, input embeddings,
+//! deepstack embeddings, DFlash auxiliary states and the looped core.
 
+use vllm_loader::Checkpoint;
 use vllm_sys::dist::TpCommunicator;
 use vllm_sys::{DType, Error, Result, Tensor};
 
-use crate::decoder::HcState;
-use crate::hc::GatedResidual;
+use crate::config::TextConfig;
+use crate::decoder::{DecoderLayer, HcState, Mixer, MixerStep, PleStep};
+use crate::embedding::{vocab_parallel_embedding, VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
+use crate::gdn::{GdnLayer, GdnMetadata, GdnState};
+use crate::hc::{GatedResidual, GatedResidualWeights};
+use crate::humming::MoeDispatch;
+use crate::moe::MoeBlock;
+use crate::ngram::{NgramEmbedding, NgramTable};
 use crate::ops;
+use crate::ple::{PleLayer, PleMetadata, PleState};
+use crate::qsa::{QsaCache, QsaLayer, QsaMetadata};
 use crate::runtime::Runtime;
+use crate::weights::{MixerWeights, ModelWeights, TpRank};
 
 /// Module path of the text model in the reference.
 pub const TEXT_MODEL: &str = "language_model.model";
+/// Module path of the token embedding.
+pub const EMBED_TOKENS: &str = "language_model.model.embed_tokens";
 /// Module path of the final mixer.
 pub const FINAL_MIXER: &str = "language_model.model.hyper_connection_mixer";
 /// Module path of the logits processor.
@@ -81,4 +96,252 @@ pub fn compute_logits(
         rt.observe(LOGITS_PROCESSOR, &[&logits])?;
     }
     Ok(logits)
+}
+
+/// A layer's mixer state in the KV-cache pages.
+#[derive(Debug)]
+pub enum MixerCache {
+    /// A GDN layer's conv and SSM state, read with the metadata of GDN
+    /// KV-cache group `group`.
+    Gdn { state: GdnState, group: usize },
+    /// A QSA layer's caches.
+    Qsa(QsaCache),
+}
+
+/// The KV-cache views of one decoder layer.
+#[derive(Debug)]
+pub struct LayerCache {
+    pub mixer: MixerCache,
+    /// The conv state of the layer's PLE, for a layer with one.
+    pub ple: Option<PleState>,
+}
+
+/// The step's inputs to the text model, as the model runner prepares them.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelStep<'a> {
+    /// int32 `[tokens]`.
+    pub input_ids: &'a Tensor,
+    /// int32 `[reqs + 1]`.
+    pub query_start_loc: &'a Tensor,
+    /// int32 `[reqs, ngram_size - 1]`: each request's tokens before the
+    /// step.
+    pub ngram_context: &'a Tensor,
+    /// The int64 `[3, tokens]` view of the rope position buffer.
+    pub positions: &'a Tensor,
+    /// The metadata of each GDN KV-cache group.
+    pub gdn: &'a [GdnMetadata],
+    /// The metadata of the PLE group, for a model with PLE layers.
+    pub ple: Option<&'a PleMetadata>,
+    /// The metadata of the QSA layers, for a model with them.
+    pub qsa: Option<&'a QsaMetadata>,
+}
+
+/// `Qwen4ExpModel` and the LM head on one rank. The hyper-connections hold
+/// handles on the weights; the other modules borrow them.
+#[derive(Debug)]
+pub struct TextModel<'w, 'c> {
+    embed_tokens: &'w Tensor,
+    vocab: VocabShard,
+    vocab_size: i64,
+    hc_count: i64,
+    layers: Vec<DecoderLayer<'w>>,
+    /// The n-gram embedding of each layer with PLE, `None` for the others.
+    ngrams: Vec<Option<NgramEmbedding<'w, 'c>>>,
+    final_mixer: GatedResidual,
+    lm_head: &'w Tensor,
+}
+
+impl<'w, 'c> TextModel<'w, 'c> {
+    /// The model of rank `tp` over `weights`, loaded from `ckpt` (whose FP8
+    /// n-gram tables stay on disk) with the MoE kernels of `dispatch`.
+    pub fn new(
+        config: &TextConfig,
+        tp: TpRank,
+        weights: &'w ModelWeights,
+        ckpt: &'c Checkpoint,
+        dispatch: &'w MoeDispatch,
+        rt: &Runtime,
+    ) -> Result<Self> {
+        if weights.layers.len() != config.layer_types.len() {
+            return Err(Error::new(format!(
+                "{} layers of weights for {} layers",
+                weights.layers.len(),
+                config.layer_types.len()
+            )));
+        }
+        let hc = |name: String, w: &GatedResidualWeights, use_combine: bool| {
+            Ok::<_, Error>(GatedResidual::new(
+                name,
+                config.hc_count,
+                config.hc_lowrank,
+                config.rms_norm_eps,
+                use_combine,
+                w.shallow_clone()?,
+            ))
+        };
+        let mut layers = Vec::with_capacity(weights.layers.len());
+        let mut ngrams = Vec::with_capacity(weights.layers.len());
+        for (l, w) in weights.layers.iter().enumerate() {
+            let name = format!("{TEXT_MODEL}.layers.{l}");
+            let mixer = match &w.mixer {
+                MixerWeights::Gdn(gdn) => Mixer::Gdn(GdnLayer::new(
+                    format!("{name}.linear_attn"),
+                    config,
+                    tp,
+                    gdn,
+                )?),
+                MixerWeights::Qsa(qsa) => {
+                    let cos_sin = weights.rotary_cos_sin.as_ref().ok_or_else(|| {
+                        Error::new(format!("{name}: QSA layer without the rotary cache"))
+                    })?;
+                    Mixer::Qsa(QsaLayer::new(
+                        format!("{name}.self_attn"),
+                        config,
+                        tp,
+                        qsa,
+                        cos_sin,
+                    )?)
+                }
+            };
+            let (ple, ngram) = match &w.ple {
+                Some(p) => {
+                    let table = NgramTable::open(ckpt, config, l, p)?;
+                    (
+                        Some(PleLayer::new(format!("{name}.ple"), config, p)?),
+                        Some(NgramEmbedding::new(
+                            format!("{name}.ple.ple_embedding"),
+                            config,
+                            p,
+                            table,
+                        )?),
+                    )
+                }
+                None => (None, None),
+            };
+            let moe = MoeBlock::new(format!("{name}.mlp"), config, tp, &w.mlp, dispatch, rt)?;
+            let attn_hc = hc(format!("{name}.attn_hyper_connection"), &w.attn_hc, true)?;
+            let mlp_hc = hc(format!("{name}.mlp_hyper_connection"), &w.mlp_hc, true)?;
+            layers.push(DecoderLayer::new(name, attn_hc, mlp_hc, ple, mixer, moe));
+            ngrams.push(ngram);
+        }
+        Ok(Self {
+            embed_tokens: &weights.embed_tokens,
+            vocab: VocabShard::new(
+                config.vocab_size,
+                DEFAULT_VOCAB_PADDING_SIZE,
+                tp.rank as i64,
+                tp.world as i64,
+            )?,
+            vocab_size: config.vocab_size,
+            hc_count: config.hc_count,
+            layers,
+            ngrams,
+            final_mixer: hc(FINAL_MIXER.to_owned(), &weights.final_mixer, false)?,
+            lm_head: &weights.lm_head,
+        })
+    }
+
+    pub fn layers(&self) -> &[DecoderLayer<'w>] {
+        &self.layers
+    }
+
+    /// `Qwen4ExpModel.forward` of one step: the sampled single stream
+    /// `[tokens, hidden]`, with the layers' states and caches in `caches`
+    /// (one per layer) updated.
+    pub fn forward(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        caches: &[LayerCache],
+        step: &ModelStep<'_>,
+    ) -> Result<Tensor> {
+        if caches.len() != self.layers.len() {
+            return Err(Error::new(format!(
+                "{} layer caches for {} layers",
+                caches.len(),
+                self.layers.len()
+            )));
+        }
+        let embeds =
+            vocab_parallel_embedding(comm, step.input_ids, self.embed_tokens, &self.vocab)?;
+        if rt.observing() {
+            rt.observe(EMBED_TOKENS, &[&embeds])?;
+        }
+        // Qwen4ExpPLELayer.start_prefetch, which the reference starts one
+        // layer ahead: the staged rows depend only on the step's inputs.
+        let ple_embeddings = self
+            .ngrams
+            .iter()
+            .map(|ngram| {
+                ngram
+                    .as_ref()
+                    .map(|n| n.lookup(rt, step.input_ids, step.query_start_loc, step.ngram_context))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut hc_state = HcState::new(ops::repeat(&embeds, &[1, self.hc_count])?);
+        for ((layer, cache), embeddings) in self.layers.iter().zip(caches).zip(&ple_embeddings) {
+            let mixer_step = match &cache.mixer {
+                MixerCache::Gdn { state, group } => MixerStep::Gdn {
+                    state,
+                    meta: step.gdn.get(*group).ok_or_else(|| {
+                        Error::new(format!(
+                            "{}: no metadata for GDN group {group}",
+                            layer.name()
+                        ))
+                    })?,
+                },
+                MixerCache::Qsa(cache) => MixerStep::Qsa {
+                    cache,
+                    meta: step
+                        .qsa
+                        .ok_or_else(|| Error::new(format!("{}: no QSA metadata", layer.name())))?,
+                    positions: step.positions,
+                },
+            };
+            let ple_step = match (embeddings, &cache.ple) {
+                (Some(embeddings), Some(state)) => Some(PleStep {
+                    embeddings,
+                    state,
+                    meta: step
+                        .ple
+                        .ok_or_else(|| Error::new(format!("{}: no PLE metadata", layer.name())))?,
+                }),
+                (None, None) => None,
+                (Some(_), None) => {
+                    return Err(Error::new(format!(
+                        "{}: no PLE state in the layer's cache",
+                        layer.name()
+                    )))
+                }
+                (None, Some(_)) => {
+                    return Err(Error::new(format!(
+                        "{}: a PLE state for a layer without PLE",
+                        layer.name()
+                    )))
+                }
+            };
+            hc_state = layer.forward(rt, comm, hc_state, mixer_step, ple_step)?;
+        }
+        final_mix(rt, &self.final_mixer, hc_state)
+    }
+
+    /// The logits `[rows, vocab_size]` of the int64 `logits_indices` rows
+    /// of the forward's output.
+    pub fn compute_logits(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        hidden_states: &Tensor,
+        logits_indices: &Tensor,
+    ) -> Result<Tensor> {
+        compute_logits(
+            rt,
+            comm,
+            self.lm_head,
+            hidden_states,
+            logits_indices,
+            self.vocab_size,
+        )
+    }
 }

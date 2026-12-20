@@ -109,6 +109,10 @@ impl<'w> DecoderLayer<'w> {
         }
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn has_ple(&self) -> bool {
         self.ple.is_some()
     }

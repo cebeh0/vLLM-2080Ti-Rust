@@ -285,6 +285,18 @@ pub struct GatedResidualWeights {
     pub up: Tensor,
 }
 
+impl GatedResidualWeights {
+    /// New handles on the same tensors, for a `GatedResidual` built from
+    /// weights another owner keeps.
+    pub fn shallow_clone(&self) -> Result<Self> {
+        Ok(Self {
+            hc_norm: self.hc_norm.shallow_clone()?,
+            down: self.down.shallow_clone()?,
+            up: self.up.shallow_clone()?,
+        })
+    }
+}
+
 /// `GatedResidual` (`hyperconnection.py`).
 #[derive(Debug)]
 pub struct GatedResidual {
