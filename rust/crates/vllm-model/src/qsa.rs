@@ -667,6 +667,30 @@ fn persistent_topk(
     )
 }
 
+/// `qsa_indexer._topk`: `persistent_topk`, unless the runtime replays a
+/// recorded selection (the A6 replay test).
+fn select_top_blocks(
+    rt: &Runtime,
+    logits: &Tensor,
+    visible_blocks: &Tensor,
+    block_indices: &Tensor,
+    workspace: &Tensor,
+    k: i64,
+    max_seq_len: i64,
+) -> Result<()> {
+    if rt.replay_topk(visible_blocks, block_indices)? {
+        return Ok(());
+    }
+    persistent_topk(
+        logits,
+        visible_blocks,
+        block_indices,
+        workspace,
+        k,
+        max_seq_len,
+    )
+}
+
 /// One rank's `Qwen4ExpQSAAttention` of a layer.
 #[derive(Debug)]
 pub struct QsaLayer<'w> {
@@ -1107,7 +1131,8 @@ impl<'w> QsaLayer<'w> {
             },
         )?;
         let workspace = ops::empty(&[TOPK_WORKSPACE_BYTES], DType::U8, rt.device())?;
-        persistent_topk(
+        select_top_blocks(
+            rt,
             &logits,
             &meta.visible_blocks,
             block_indices,
@@ -1203,7 +1228,8 @@ impl<'w> QsaLayer<'w> {
                     TritonArg::Int(stages),
                 ],
             )?;
-            persistent_topk(
+            select_top_blocks(
+                rt,
                 &logits,
                 &ops::slice(&meta.visible_blocks, 0, Some(start), Some(end))?,
                 &ops::slice(block_indices, 0, Some(start), Some(end))?,

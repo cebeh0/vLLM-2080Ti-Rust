@@ -17,6 +17,13 @@ use vllm_sys::{cuda, Device, Result, Tensor};
 /// in the tape's module dumps): what parity tests and diagnosis compare.
 pub type Observer = Box<dyn FnMut(&str, &[&Tensor]) -> Result<()>>;
 
+/// Supplies a recorded QSA block selection in place of `persistent_topk`'s,
+/// for the replay test of deviation A6 (the reference's selection is not
+/// deterministic above the indexer budget): called with each selection's
+/// visible block counts (`[rows]`) and the `block_indices` rows to fill;
+/// returns `false` to let `persistent_topk` select.
+pub type TopkReplay = Box<dyn FnMut(&Tensor, &Tensor) -> Result<bool>>;
+
 /// The kernels of one rank. A rank's thread owns it: the Triton cache keeps
 /// per-device modules and is not shared between threads.
 pub struct Runtime {
@@ -24,6 +31,7 @@ pub struct Runtime {
     multi_processor_count: i64,
     triton: TritonCache,
     observer: RefCell<Option<Observer>>,
+    topk_replay: RefCell<Option<TopkReplay>>,
 }
 
 impl fmt::Debug for Runtime {
@@ -33,6 +41,10 @@ impl fmt::Debug for Runtime {
             .field("multi_processor_count", &self.multi_processor_count)
             .field("triton", &self.triton)
             .field("observing", &self.observing())
+            .field(
+                "replaying_topk",
+                &self.topk_replay.try_borrow().map_or(true, |r| r.is_some()),
+            )
             .finish()
     }
 }
@@ -48,7 +60,27 @@ impl Runtime {
             multi_processor_count: i64::from(cuda::multi_processor_count(device)?),
             triton: TritonCache::open(triton_dir)?,
             observer: RefCell::new(None),
+            topk_replay: RefCell::new(None),
         })
+    }
+
+    /// Installs (or with `None` removes) a replay of QSA block selections.
+    pub fn set_topk_replay(&self, replay: Option<TopkReplay>) {
+        *self.topk_replay.borrow_mut() = replay;
+    }
+
+    /// Fills `block_indices` from the replay, if one is installed and has
+    /// a selection for this call; `false` when `persistent_topk` must
+    /// select.
+    pub fn replay_topk(&self, visible_blocks: &Tensor, block_indices: &Tensor) -> Result<bool> {
+        let mut slot = self
+            .topk_replay
+            .try_borrow_mut()
+            .map_err(|_| vllm_sys::Error::new("the top-k replay ran the forward"))?;
+        match slot.as_mut() {
+            Some(replay) => replay(visible_blocks, block_indices),
+            None => Ok(false),
+        }
     }
 
     /// Installs (or with `None` removes) the observer of module outputs.

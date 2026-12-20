@@ -126,6 +126,11 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
 
     /// Generates greedily until a stop token, `max_tokens` or the model
     /// length; the request's blocks go back to the pool afterwards.
+    /// The rank's kernels (for observers and replays).
+    pub fn runtime(&self) -> &'m Runtime {
+        self.rt
+    }
+
     pub fn generate(&mut self, request: &GenerateRequest<'_>) -> Result<Generation> {
         let start = Instant::now();
         let prompt_len = request.prompt_token_ids.len() as i64;

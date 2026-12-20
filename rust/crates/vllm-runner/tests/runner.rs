@@ -12,6 +12,7 @@
 
 #[path = "../../vllm-model/tests/common/mod.rs"]
 mod common;
+mod support;
 
 use std::path::Path;
 
@@ -19,23 +20,22 @@ use vllm_loader::Checkpoint;
 use vllm_model::{TextConfig, TpRank};
 use vllm_runner::kv_cache::{GroupRole, KvLayout, MixerPlacement};
 use vllm_runner::parity::FinishReason;
-use vllm_runner::rank::{RankSetup, RouteFiles};
+use vllm_runner::rank::RankSetup;
 use vllm_runner::runner::{GenerateRequest, Generation};
 use vllm_sys::dist::ThreadGroup;
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 
-const WORLD: usize = 2;
-const DEVICES: [i32; WORLD] = [0, 1];
+use support::{
+    route_files, served, Served, DEVICES, MAX_MODEL_LEN, MAX_NUM_BATCHED_TOKENS, NUM_BLOCKS,
+    NUM_LOGPROBS, WORLD,
+};
+
 const PROMPTS: [&str; 4] = [
     "short-sky-blue",
     "medium-04",
     "raw-repeat-9k",
     "very-long-64k",
 ];
-const NUM_BLOCKS: usize = 668;
-const MAX_MODEL_LEN: i64 = 1_048_576;
-const MAX_NUM_BATCHED_TOKENS: i64 = 4096;
-const NUM_LOGPROBS: i64 = 20;
 
 /// The tape's layout: see `vllm-model/tests/model.rs`, whose constants come
 /// from the tape's cache arguments.
@@ -91,45 +91,6 @@ fn layout_matches_the_tape_run() {
     }
 }
 
-/// The served record of a prompt of the tape run.
-struct Served {
-    label: &'static str,
-    prompt: Vec<i64>,
-    tokens: Vec<i64>,
-    top_logprobs: Vec<Vec<(i64, f64)>>,
-}
-
-fn served(label: &'static str) -> Served {
-    let record = common::served_record(label);
-    let ints = |v: &serde_json::Value| -> Vec<i64> {
-        v.as_array()
-            .unwrap()
-            .iter()
-            .map(|t| t.as_i64().unwrap())
-            .collect()
-    };
-    let top_logprobs = record["top_logprobs"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|position| {
-            position
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|e| (e[0].as_i64().unwrap(), e[1].as_f64().unwrap()))
-                .collect()
-        })
-        .collect();
-    assert_eq!(record["finish_reason"], "length", "{label}");
-    Served {
-        label,
-        prompt: ints(&record["prompt_token_ids"]),
-        tokens: ints(&record["output_token_ids"]),
-        top_logprobs,
-    }
-}
-
 /// The largest |Δlogprob| over the tokens both top-20 lists hold.
 fn max_logprob_diff(ours: &[(i64, f64)], theirs: &[(i64, f64)]) -> f64 {
     ours.iter()
@@ -145,11 +106,7 @@ fn max_logprob_diff(ours: &[(i64, f64)], theirs: &[(i64, f64)]) -> f64 {
 #[test]
 fn runner_reproduces_the_tape_run() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let files = RouteFiles {
-        model_dir: common::model_dir(),
-        triton_aot: common::triton_aot_dir(),
-        humming_aot: common::humming_aot_dir(),
-    };
+    let files = route_files();
     let ckpt = Checkpoint::open(&files.model_dir).unwrap();
     let config = TextConfig::from_checkpoint(&files.model_dir).unwrap();
     let budget = config
