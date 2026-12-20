@@ -111,12 +111,12 @@ rust/
   kernels-aot/                  Build-Rezept + Manifest der vorkompilierten Triton-/Humming-Cubins
 ```
 
-Prozessmodell: ein Prozess mit einem Thread pro GPU-Rang und eigenem Stream. Die Referenz nutzt dagegen API-Server, EngineCore und je einen Worker-Prozess pro Rang. Das reine Warten über Shared-Memory-Broadcast entfällt. In der Referenz belegt es drei Kerne vollständig, auch im Leerlauf zwischen Schritten (Server-CPU ≈ 3,0 Kerne bei 443 tok/s).
+Prozessmodell: ein Prozess mit einem Thread pro GPU-Rang und eigenem Stream (vom Nutzer am 2026-12-20 bestätigt, vor dem Bau der TP2-Kommunikation). Die Referenz nutzt dagegen API-Server, EngineCore und je einen Worker-Prozess pro Rang. Das reine Warten über Shared-Memory-Broadcast entfällt. In der Referenz belegt es drei Kerne vollständig, auch im Leerlauf zwischen Schritten (Server-CPU ≈ 3,0 Kerne bei 443 tok/s).
 
 Die TP-Kommunikation läuft wie in der Referenz über:
 - vLLM-Custom-All-Reduce
 - FlashInfer-PCIe-IPC (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`, nur TP2)
-- NCCL (AllGather)
+- NCCL (AllGather; in der Paritätsreferenz im Modus `safe` auch das All-Reduce ab 8 MiB, siehe [BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 4)
 
 Im Einzelprozess sind die Puffer direkte Peer-Zeiger statt IPC-Handles; Kernel und Reduktionsreihenfolge bleiben gleich.
 
