@@ -5,12 +5,14 @@
 //! The first decoder layers on both TP2 ranks against the module dumps of
 //! the tape run (prompt `short-sky-blue`), chained as the reference chains
 //! them: from the dumped embedding, layer after layer with the delayed
-//! hyper-connection combine between them. The layers are GDN linear
-//! attention with their state in KV-cache pages laid out as the reference's,
-//! layer 1 with the PLE layer and its n-gram embedding (ids hashed on the
-//! device, rows read from the checkpoint shards), each with the
-//! hyper-connections and the MoE block. First the prefill step (28
-//! tokens), then the first decode step on the states the prefill left. Same kernels on the same inputs, so every
+//! hyper-connection combine between them. Layers 0 to 2 are GDN linear
+//! attention, layer 1 with the PLE layer and its n-gram embedding (ids
+//! hashed on the device, rows read from the checkpoint shards); layer 3 is
+//! QSA sparse attention with its indexer. Their states and caches sit in
+//! KV-cache pages laid out as the reference's; each layer has the
+//! hyper-connections and the MoE block. All four steps of the tape: the
+//! prefill (28 tokens), then three decode steps, each on the states and
+//! caches the steps before left. Same kernels on the same inputs, so every
 //! dumped module output of these layers must agree bit for bit.
 
 mod common;
@@ -27,8 +29,11 @@ use vllm_model::humming::{Fp4WeightRepack, HummingKernels, MoeDispatch, MoeTable
 use vllm_model::moe::MoeBlock;
 use vllm_model::ngram::{ngram_context, ngram_eos_token_id, NgramEmbedding, NgramTable};
 use vllm_model::ple::{PleDims, PleLayer, PleMetadata, PleRequest, PleState};
+use vllm_model::qsa::{
+    text_rope_positions, QsaCache, QsaCacheLayout, QsaDims, QsaLayer, QsaMetadata, QsaRequest,
+};
 use vllm_model::weights::{LayerWeights, MixerWeights};
-use vllm_model::{ops, Runtime, TextConfig, TpRank, WeightLoader};
+use vllm_model::{ops, LayerType, Runtime, TextConfig, TpRank, WeightLoader};
 use vllm_sys::dist::{ThreadGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
@@ -37,8 +42,8 @@ const WORLD: usize = 2;
 const DEVICES: [i32; WORLD] = [0, 1];
 const PROMPT: &str = "short-sky-blue";
 const MODEL: &str = "language_model.model.";
-/// Layers 0 to 2: GDN, layer 1 with PLE.
-const LAYERS: usize = 3;
+/// Layers 0 to 3: GDN, layer 1 with PLE, then QSA.
+const LAYERS: usize = 4;
 
 /// The KV cache of the tape run: 668 pages of 12 165 120 bytes. Each GDN
 /// layer group (layers 0, 4, …; 1, 5, …; 2, 6, …) holds one block per
@@ -57,6 +62,43 @@ fn gdn_slot(layer: usize) -> (i64, i32) {
     let group = layer % 4;
     assert!(group < 3, "layer {layer} is not a GDN layer");
     ((layer / 4) as i64 * GDN_LAYER_BYTES, group as i32 + 1)
+}
+
+/// The QSA layers (3, 7, …) share a block group of 2112 tokens: a block
+/// holds the compressed keys of all ten layers (135 168 bytes each), then
+/// their main K/V rows (1 081 344 bytes each). Their raw-key rings share a
+/// group of 4-row blocks, 1120 bytes per layer. The tape's request has
+/// block 6 of the first and block 5 of the second; its block table rows
+/// are 498 wide (`cdiv(max_model_len 1048576, 2112)`, aligned to 2).
+const QSA_BLOCK_SIZE: i64 = 2112;
+const QSA_RING_SIZE: i64 = 4;
+const QSA_COMPRESSED_BYTES: i64 = 135_168;
+const QSA_KV_START: i64 = 10 * QSA_COMPRESSED_BYTES;
+const QSA_KV_BYTES: i64 = 1_081_344;
+const QSA_RING_BYTES: i64 = 1120;
+const QSA_BLOCKS: [i32; 1] = [6];
+const QSA_RING_BLOCK: i32 = 5;
+const QSA_TABLE_WIDTH: i64 = 498;
+/// `max_num_batched_tokens`: the rope position buffer holds one more.
+const MAX_NUM_TOKENS: i64 = 4096;
+
+/// The cache layout of QSA layer `layer`.
+fn qsa_layout(layer: usize) -> QsaCacheLayout {
+    assert_eq!(layer % 4, 3, "layer {layer} is not a QSA layer");
+    let j = (layer / 4) as i64;
+    QsaCacheLayout {
+        block_size: QSA_BLOCK_SIZE,
+        ring_size: QSA_RING_SIZE,
+        kv_offset: QSA_KV_START + j * QSA_KV_BYTES,
+        compressed_offset: j * QSA_COMPRESSED_BYTES,
+        ring_offset: j * QSA_RING_BYTES,
+    }
+}
+
+/// A layer's state in the KV-cache pages.
+enum LayerCache {
+    Gdn(GdnState),
+    Qsa(QsaCache),
 }
 
 type Observed = Rc<RefCell<Vec<(String, Vec<Tensor>)>>>;
@@ -119,17 +161,22 @@ fn run_rank(
         ));
         kept.push((mixer, ple, mlp));
     }
+    let cos_sin_cache = loader.rotary_cos_sin().unwrap();
     let layers: Vec<DecoderLayer> = hcs
         .into_iter()
         .zip(&kept)
         .enumerate()
         .map(|(layer, ((attn_hc, mlp_hc), (mixer, ple, mlp)))| {
             let name = format!("{MODEL}layers.{layer}");
-            let MixerWeights::Gdn(gdn) = mixer else {
-                panic!("layer {layer} of the route is a GDN layer")
+            let mixer = match mixer {
+                MixerWeights::Gdn(gdn) => Mixer::Gdn(
+                    GdnLayer::new(format!("{name}.linear_attn"), config, tp, gdn).unwrap(),
+                ),
+                MixerWeights::Qsa(qsa) => Mixer::Qsa(
+                    QsaLayer::new(format!("{name}.self_attn"), config, tp, qsa, &cos_sin_cache)
+                        .unwrap(),
+                ),
             };
-            let mixer =
-                Mixer::Gdn(GdnLayer::new(format!("{name}.linear_attn"), config, tp, gdn).unwrap());
             let ple = ple
                 .as_ref()
                 .map(|p| PleLayer::new(format!("{name}.ple"), config, p).unwrap());
@@ -160,8 +207,16 @@ fn run_rank(
 
     let pages = Tensor::empty(&[NUM_BLOCKS * PAGE_BYTES], DType::U8, device).unwrap();
     let gdn_dims = GdnDims::new(config, tp).unwrap();
-    let gdn_states: Vec<GdnState> = (0..LAYERS)
-        .map(|layer| GdnState::in_pages(&pages, PAGE_BYTES, gdn_slot(layer).0, &gdn_dims).unwrap())
+    let qsa_dims = QsaDims::new(config, tp).unwrap();
+    let caches: Vec<LayerCache> = (0..LAYERS)
+        .map(|layer| match config.layer_types[layer] {
+            LayerType::LinearAttention => LayerCache::Gdn(
+                GdnState::in_pages(&pages, PAGE_BYTES, gdn_slot(layer).0, &gdn_dims).unwrap(),
+            ),
+            LayerType::IndexedAttention => LayerCache::Qsa(
+                QsaCache::in_pages(&pages, PAGE_BYTES, &qsa_layout(layer), &qsa_dims).unwrap(),
+            ),
+        })
         .collect();
     let ple_dims = PleDims::new(config).unwrap();
     let ple_state = PleState::in_pages(&pages, PAGE_BYTES, PLE_OFFSET, &ple_dims).unwrap();
@@ -178,13 +233,21 @@ fn run_rank(
         Ok(())
     })));
 
-    let prompt = common::step_input_ids(PROMPT, rank, "step1");
-    let prompt_len = prompt.len() as i64;
-    // (step, query_len, num_computed_tokens)
-    let steps = [("step1", prompt_len, 0), ("step2", 1, prompt_len)];
+    // The request's tokens: the prompt, then each decode step's input (the
+    // token the step before sampled).
+    let step_names = ["step1", "step2", "step3", "step4"];
+    let step_ids: Vec<Vec<i64>> = step_names
+        .iter()
+        .map(|step| common::step_input_ids(PROMPT, rank, step))
+        .collect();
+    let tokens: Vec<i64> = step_ids.concat();
     let mut compared = Vec::new();
     let mut problems = Vec::new();
-    for (step, query_len, num_computed_tokens) in steps {
+    let mut num_computed_tokens = 0;
+    for (step, ids) in step_names.into_iter().zip(&step_ids) {
+        let query_len = ids.len() as i64;
+        let decode = step != "step1";
+        assert_eq!(query_len == 1, decode, "{step}: {query_len} tokens");
         let dumps = common::StepDumps::open(PROMPT, rank, step);
         let gdn_meta: Vec<GdnMetadata> = (0..3)
             .map(|group| {
@@ -206,18 +269,30 @@ fn run_rank(
             device,
         )
         .unwrap();
-        assert_eq!(ple_meta.is_decode(), step == "step2");
+        assert_eq!(ple_meta.is_decode(), decode);
+        let qsa_meta = QsaMetadata::new(
+            &QsaRequest {
+                query_len,
+                num_computed_tokens,
+                blocks: &QSA_BLOCKS,
+                ring_block: QSA_RING_BLOCK,
+            },
+            &qsa_layout(3),
+            &qsa_dims,
+            QSA_TABLE_WIDTH,
+            device,
+        )
+        .unwrap();
+        assert_eq!(qsa_meta.is_decode(), decode);
+        let positions =
+            text_rope_positions(num_computed_tokens, query_len, MAX_NUM_TOKENS, device).unwrap();
         // Qwen4ExpModelState.prepare_inputs: one request; its n-gram context
-        // is the prompt tokens before the step.
-        let ids: Vec<i32> = common::step_input_ids(PROMPT, rank, step)
-            .iter()
-            .map(|&t| i32::try_from(t).unwrap())
-            .collect();
-        assert_eq!(ids.len() as i64, query_len);
+        // is the request's tokens before the step.
+        let ids: Vec<i32> = ids.iter().map(|&t| i32::try_from(t).unwrap()).collect();
         let input_ids = Tensor::from_slice(&ids, &[query_len], device).unwrap();
         let query_start_loc = Tensor::from_slice(&[0, query_len as i32], &[2], device).unwrap();
         let context =
-            ngram_context(&prompt, num_computed_tokens as usize, context_len, eos).unwrap();
+            ngram_context(&tokens, num_computed_tokens as usize, context_len, eos).unwrap();
         let context = Tensor::from_slice(&context, &[1, context_len as i64], device).unwrap();
         // stage_checkpoint_rows, before the model's forward.
         let ple_embeddings: Vec<Option<Tensor>> = ngrams
@@ -241,9 +316,16 @@ fn run_rank(
                 state: &ple_state,
                 meta: &ple_meta,
             });
-            let mixer_step = MixerStep::Gdn {
-                state: &gdn_states[layer],
-                meta: &gdn_meta[layer % 4],
+            let mixer_step = match &caches[layer] {
+                LayerCache::Gdn(state) => MixerStep::Gdn {
+                    state,
+                    meta: &gdn_meta[layer % 4],
+                },
+                LayerCache::Qsa(cache) => MixerStep::Qsa {
+                    cache,
+                    meta: &qsa_meta,
+                    positions: &positions,
+                },
             };
             state = decoder
                 .forward(&rt, &comm, state, mixer_step, ple_step)
@@ -273,6 +355,7 @@ fn run_rank(
         expected.sort();
         assert_eq!(modules, expected, "rank {rank} {step}: compared modules");
         compared.push(modules);
+        num_computed_tokens += query_len;
     }
     rt.set_observer(None);
     (compared, problems)
