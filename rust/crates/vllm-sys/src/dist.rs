@@ -801,6 +801,7 @@ impl TpCommunicator {
             )));
         }
         let device = devices[rank];
+        crate::cuda::require_current_device(device, &format!("TP rank {rank}"))?;
         let pynccl = if world_size > 1 {
             Some(PyNccl::new(group, rank, device)?)
         } else {

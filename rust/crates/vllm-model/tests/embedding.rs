@@ -15,7 +15,7 @@ use vllm_model::embedding::{vocab_parallel_embedding, VocabShard, DEFAULT_VOCAB_
 use vllm_model::{TextConfig, TpRank, WeightLoader};
 use vllm_sys::dist::{ThreadGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
-use vllm_sys::{DType, Device, Tensor};
+use vllm_sys::{cuda, DType, Device, Tensor};
 
 const WORLD: usize = 2;
 const DEVICES: [i32; WORLD] = [0, 1];
@@ -28,6 +28,8 @@ fn run_rank(
     config: &TextConfig,
     rank: usize,
 ) -> Option<String> {
+    // The reference worker's torch.cuda.set_device, per rank thread here.
+    cuda::set_device(DEVICES[rank]).unwrap();
     let comm = TpCommunicator::new(group, rank, &DEVICES).unwrap();
     let device = Device::Cuda(DEVICES[rank]);
     let loader =

@@ -22,6 +22,48 @@ pub fn synchronize(device: i32) -> Result<()> {
     check(unsafe { ffi::vs_cuda_synchronize(device) })
 }
 
+/// `torch.cuda.set_device(device)` for the calling thread: the device that
+/// work without a device of its own goes to. Operators without a device
+/// guard (the fork's FlashQLA prefill, for one) launch on it, so every TP
+/// rank's thread sets its rank's device first, as each reference worker
+/// does for its process.
+pub fn set_device(device: i32) -> Result<()> {
+    // SAFETY: plain value argument; the shim checks the device index.
+    check(unsafe { ffi::vs_cuda_set_device(device) })
+}
+
+/// `torch.cuda.current_device()` of the calling thread.
+pub fn current_device() -> Result<i32> {
+    let mut out = 0;
+    // SAFETY: out is a valid out-pointer.
+    let status = unsafe { ffi::vs_cuda_current_device(&mut out) };
+    check(status)?;
+    Ok(out)
+}
+
+/// Fails unless `device` is the calling thread's current device.
+pub fn require_current_device(device: i32, what: &str) -> Result<()> {
+    let current = current_device()?;
+    if current != device {
+        return Err(crate::Error::new(format!(
+            "{what} needs cuda:{device} as the thread's current device, it is cuda:{current} \
+             (call cuda::set_device in the rank's thread first)"
+        )));
+    }
+    Ok(())
+}
+
+/// Number of streaming multiprocessors of `device`
+/// (`torch.cuda.get_device_properties(device).multi_processor_count`, which
+/// vLLM's `num_compute_units` returns).
+pub fn multi_processor_count(device: i32) -> Result<i32> {
+    let mut out = 0;
+    // SAFETY: out is a valid out-pointer; the shim checks the device index.
+    let status = unsafe { ffi::vs_cuda_multi_processor_count(device, &mut out) };
+    check(status)?;
+    Ok(out)
+}
+
 /// Counters of the libtorch CUDA caching allocator for one device (all pools).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryStats {

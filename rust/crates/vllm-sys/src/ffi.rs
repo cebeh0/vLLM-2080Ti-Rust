@@ -164,6 +164,9 @@ extern "C" {
 
     pub(crate) fn vs_cuda_device_count(out: *mut i32) -> i32;
     pub(crate) fn vs_cuda_synchronize(device: i32) -> i32;
+    pub(crate) fn vs_cuda_set_device(device: i32) -> i32;
+    pub(crate) fn vs_cuda_current_device(out: *mut i32) -> i32;
+    pub(crate) fn vs_cuda_multi_processor_count(device: i32, out: *mut i32) -> i32;
     pub(crate) fn vs_cuda_memory_stats(device: i32, out: *mut VsMemoryStats) -> i32;
     pub(crate) fn vs_cuda_reset_peak_memory_stats(device: i32) -> i32;
     pub(crate) fn vs_cuda_sleep(cycles: i64) -> i32;

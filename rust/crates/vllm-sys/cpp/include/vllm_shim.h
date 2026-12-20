@@ -78,6 +78,12 @@ int32_t vs_load_library(const char* path);
 
 int32_t vs_cuda_device_count(int32_t* out);
 int32_t vs_cuda_synchronize(int32_t device);
+// The calling thread's current CUDA device (torch.cuda.set_device /
+// torch.cuda.current_device). Per thread, as CUDA keeps it.
+int32_t vs_cuda_set_device(int32_t device);
+int32_t vs_cuda_current_device(int32_t* out);
+// torch.cuda.get_device_properties(device).multi_processor_count.
+int32_t vs_cuda_multi_processor_count(int32_t device, int32_t* out);
 int32_t vs_cuda_memory_stats(int32_t device, vs_memory_stats* out);
 int32_t vs_cuda_reset_peak_memory_stats(int32_t device);
 // at::cuda::sleep: launches a kernel that spins for the given number of GPU

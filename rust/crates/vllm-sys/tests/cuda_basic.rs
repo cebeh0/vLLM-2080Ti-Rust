@@ -45,9 +45,39 @@ fn aten_matmul_on_gpu_matches_host() {
 }
 
 #[test]
+fn multiprocessor_count_of_the_reference_gpus() {
+    // RTX 2080 Ti (TU102 as shipped): 68 SMs. vLLM sizes grids from this
+    // (num_compute_units), e.g. the rows per block of the FLA layer norm.
+    for device in devices() {
+        assert_eq!(cuda::multi_processor_count(device).unwrap(), 68);
+    }
+}
+
+#[test]
+fn current_device_is_per_thread() {
+    let last = *devices().last().unwrap();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            cuda::set_device(last).unwrap();
+            assert_eq!(cuda::current_device().unwrap(), last);
+            cuda::require_current_device(last, "test").unwrap();
+        });
+        // A fresh thread starts on device 0, whatever other threads chose.
+        s.spawn(|| {
+            assert_eq!(cuda::current_device().unwrap(), 0);
+            if last != 0 {
+                assert!(cuda::require_current_device(last, "test").is_err());
+            }
+        });
+    });
+}
+
+#[test]
 fn invalid_device_index_is_an_error() {
     let n = cuda::device_count().unwrap();
     assert!(cuda::synchronize(n).is_err());
+    assert!(cuda::multi_processor_count(n).is_err());
+    assert!(cuda::set_device(n).is_err());
     assert!(cuda::memory_stats(-1).is_err());
     assert!(Tensor::empty(&[1], DType::F32, Device::Cuda(n)).is_err());
 }

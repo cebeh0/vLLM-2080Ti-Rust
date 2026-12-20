@@ -519,6 +519,30 @@ int32_t vs_cuda_synchronize(int32_t device) {
   });
 }
 
+int32_t vs_cuda_set_device(int32_t device) {
+  return guarded([&] { c10::cuda::set_device(cuda_index(device)); });
+}
+
+int32_t vs_cuda_current_device(int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = static_cast<int32_t>(c10::cuda::current_device());
+  });
+}
+
+int32_t vs_cuda_multi_processor_count(int32_t device, int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    // The same field torch reads into multi_processor_count (cudaDeviceProp
+    // ::multiProcessorCount); the attribute query avoids filling the whole
+    // property struct.
+    int count = 0;
+    cuda_check(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, cuda_index(device)),
+               "cudaDeviceGetAttribute(cudaDevAttrMultiProcessorCount)");
+    *out = static_cast<int32_t>(count);
+  });
+}
+
 int32_t vs_cuda_memory_stats(int32_t device, vs_memory_stats* out) {
   return guarded([&] {
     require(out != nullptr, "out is null");
