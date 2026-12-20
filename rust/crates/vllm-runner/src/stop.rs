@@ -7,10 +7,16 @@
 //! which the input processor sets as the request's eos, and the other eos
 //! ids of `generation_config.json`, which `update_from_generation_config`
 //! adds as stop token ids. A request with `ignore_eos` stops at neither.
+//!
+//! [`check_stop`] is the engine's per-token stop check
+//! (`v1/core/sched/utils.py`); stop strings need the detokenizer and are
+//! checked outside the engine core.
 
 use std::path::Path;
 
 use serde_json::Value as Json;
+use vllm_model::sampler::params::RepetitionDetection;
+use vllm_model::sampler::SamplingParams;
 use vllm_sys::{Error, Result};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,9 +86,169 @@ impl StopTokens {
     }
 }
 
+/// Why `check_stop` finished a request (`RequestStatus` and
+/// `stop_reason`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finished {
+    /// `FINISHED_STOPPED` at the request's eos (no stop reason).
+    Eos,
+    /// `FINISHED_STOPPED` at one of its stop token ids (the stop reason).
+    StopToken(i64),
+    /// `FINISHED_LENGTH_CAPPED`.
+    Length,
+    /// `FINISHED_REPETITION`, stop reason `"repetition_detected"`.
+    Repetition,
+}
+
+/// `_has_repeating_pattern`: whether the last `pattern_len` tokens repeat
+/// `min_count` times at the tail.
+fn has_repeating_pattern(token_ids: &[i64], pattern_len: usize, min_count: usize) -> bool {
+    let n = token_ids.len();
+    (1..=pattern_len).all(|k| {
+        let target = token_ids[n - k];
+        (1..min_count).all(|m| token_ids[n - (pattern_len * m + k)] == target)
+    })
+}
+
+/// `check_sequence_repetition`.
+pub fn check_sequence_repetition(token_ids: &[i64], params: &RepetitionDetection) -> bool {
+    let min_pattern_size = params.min_pattern_size.max(1);
+    let (max_pattern_size, min_count) = (params.max_pattern_size, params.min_count);
+    if max_pattern_size <= 0 || min_count < 2 || min_pattern_size > max_pattern_size {
+        return false;
+    }
+    let (Ok(lo), Ok(hi), Ok(count)) = (
+        usize::try_from(min_pattern_size),
+        usize::try_from(max_pattern_size),
+        usize::try_from(min_count),
+    ) else {
+        return false;
+    };
+    for pattern_len in lo..=hi {
+        if pattern_len.saturating_mul(count) > token_ids.len() {
+            return false;
+        }
+        if has_repeating_pattern(token_ids, pattern_len, count) {
+            return true;
+        }
+    }
+    false
+}
+
+/// `check_stop(request, max_model_len)` after a token was appended:
+/// `output_token_ids` holds the request's outputs including that token,
+/// `num_tokens` its prompt plus outputs, `max_tokens` the request's limit
+/// (the input processor sets `max_model_len - prompt_len` when the request
+/// left it unset). The checks run in the reference's order, with
+/// `min_tokens` holding back only the repetition check.
+pub fn check_stop(
+    params: &SamplingParams,
+    output_token_ids: &[i64],
+    num_tokens: usize,
+    max_tokens: i64,
+    max_model_len: usize,
+) -> Option<Finished> {
+    let &last = output_token_ids.last()?;
+    if Some(last) == params.eos_token_id() {
+        return Some(Finished::Eos);
+    }
+    if params.stop_token_ids.contains(&last) {
+        return Some(Finished::StopToken(last));
+    }
+    let num_output_tokens = i64::try_from(output_token_ids.len()).unwrap_or(i64::MAX);
+    if num_tokens >= max_model_len || num_output_tokens >= max_tokens {
+        return Some(Finished::Length);
+    }
+    if num_output_tokens < params.min_tokens {
+        return None;
+    }
+    match &params.repetition_detection {
+        Some(detection) if check_sequence_repetition(output_token_ids, detection) => {
+            Some(Finished::Repetition)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn params(json: &str) -> SamplingParams {
+        let mut p = SamplingParams::default();
+        p.min_tokens = 2;
+        p.repetition_detection = Some(RepetitionDetection::new(2, 1, 3).unwrap());
+        let mut p = p.finalize().unwrap();
+        p.update_from_generation_config(&serde_json::from_str(json).unwrap(), Some(248_046))
+            .unwrap();
+        p
+    }
+
+    #[test]
+    fn stop_checks_run_in_the_reference_order() {
+        let p = params(r#"{"eos_token_id": [248046, 248044]}"#);
+        // eos and stop tokens stop before min_tokens.
+        assert_eq!(check_stop(&p, &[248_046], 10, 16, 100), Some(Finished::Eos));
+        assert_eq!(
+            check_stop(&p, &[248_044], 10, 16, 100),
+            Some(Finished::StopToken(248_044))
+        );
+        // So do the length limits.
+        assert_eq!(check_stop(&p, &[5], 100, 16, 100), Some(Finished::Length));
+        assert_eq!(check_stop(&p, &[5], 10, 1, 100), Some(Finished::Length));
+        // min_tokens holds back the repetition check only.
+        assert_eq!(check_stop(&p, &[7], 10, 16, 100), None);
+        assert_eq!(
+            check_stop(&p, &[7, 7, 7], 12, 16, 100),
+            Some(Finished::Repetition)
+        );
+        assert_eq!(
+            check_stop(&p, &[1, 2, 1, 2, 1, 2], 15, 16, 100),
+            Some(Finished::Repetition)
+        );
+        assert_eq!(check_stop(&p, &[1, 2, 1, 2, 3], 15, 16, 100), None);
+        assert_eq!(check_stop(&p, &[], 10, 16, 100), None);
+    }
+
+    #[test]
+    fn ignore_eos_keeps_only_the_explicit_stop_tokens() {
+        let mut p = SamplingParams::default();
+        p.ignore_eos = true;
+        p.stop_token_ids = vec![9];
+        let mut p = p.finalize().unwrap();
+        p.update_from_generation_config(
+            &serde_json::from_str(r#"{"eos_token_id": [248046, 248044]}"#).unwrap(),
+            Some(248_046),
+        )
+        .unwrap();
+        assert_eq!(check_stop(&p, &[248_046], 10, 16, 100), None);
+        assert_eq!(check_stop(&p, &[248_044], 10, 16, 100), None);
+        assert_eq!(
+            check_stop(&p, &[9], 10, 16, 100),
+            Some(Finished::StopToken(9))
+        );
+    }
+
+    #[test]
+    fn repetition_patterns_follow_the_reference() {
+        let rd = |max, min, count| RepetitionDetection::new(max, min, count).unwrap();
+        // Pattern [3, 4] three times at the tail.
+        assert!(check_sequence_repetition(
+            &[9, 3, 4, 3, 4, 3, 4],
+            &rd(3, 2, 3)
+        ));
+        // Two repetitions are not enough for min_count 3.
+        assert!(!check_sequence_repetition(
+            &[9, 9, 3, 4, 3, 4],
+            &rd(3, 2, 3)
+        ));
+        // Pattern lengths are tried upwards until one would not fit.
+        assert!(check_sequence_repetition(&[1, 2, 3, 1, 2, 3], &rd(4, 2, 2)));
+        assert!(!check_sequence_repetition(
+            &[1, 2, 3, 1, 2, 3],
+            &rd(4, 4, 2)
+        ));
+    }
 
     #[test]
     fn the_route_stops_at_im_end_and_endoftext() {
