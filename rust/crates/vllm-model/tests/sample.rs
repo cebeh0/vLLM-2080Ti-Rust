@@ -12,7 +12,6 @@ mod common;
 
 use std::path::Path;
 
-use serde_json::Value as Json;
 use vllm_model::model::LOGITS_PROCESSOR;
 use vllm_model::sampler::{compute_topk_scores, gumbel_sample};
 use vllm_model::Runtime;
@@ -22,23 +21,10 @@ use vllm_sys::{cuda, Device, Tensor};
 const PROMPT: &str = "short-sky-blue";
 const NUM_LOGPROBS: i64 = 20;
 
-/// The served record of the prompt in the tape run.
-fn served() -> Json {
-    let path = common::tape_trace_dir()
-        .parent()
-        .expect("tape run directory")
-        .join("requests.jsonl");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    text.lines()
-        .map(|line| serde_json::from_str::<Json>(line).unwrap())
-        .find(|r| r["id"] == PROMPT)
-        .unwrap_or_else(|| panic!("{PROMPT} not in {}", path.display()))
-}
-
 #[test]
 fn greedy_tokens_and_logprobs_match_the_served_ones() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let record = served();
+    let record = common::served_record(PROMPT);
     let outputs: Vec<i64> = record["output_token_ids"]
         .as_array()
         .unwrap()

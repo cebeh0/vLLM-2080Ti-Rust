@@ -234,3 +234,17 @@ pub fn step_input_ids(label: &str, rank: usize, step: &str) -> Vec<i64> {
     }
     panic!("{}: no vocab_parallel_embedding call", path.display());
 }
+
+/// The served record of prompt `label` in the tape run (`requests.jsonl`
+/// next to the trace directory).
+pub fn served_record(label: &str) -> Json {
+    let path = tape_trace_dir()
+        .parent()
+        .expect("tape run directory")
+        .join("requests.jsonl");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    text.lines()
+        .map(|line| serde_json::from_str::<Json>(line).unwrap())
+        .find(|r| r["id"] == label)
+        .unwrap_or_else(|| panic!("{label} not in {}", path.display()))
+}
