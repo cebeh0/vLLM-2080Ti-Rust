@@ -2,15 +2,16 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Decoder layer 0 on both TP2 ranks against the module dumps of the tape run
-//! (prompt `short-sky-blue`): from the dumped embedding the attention
-//! hyper-connection mix, the GDN linear attention with its state in KV-cache
-//! pages laid out as the reference's, the MLP hyper-connection's
-//! combine-and-mix and the MoE block (shared expert, router, routed NVFP4
-//! experts through Humming). First the prefill step (28 tokens, FlashQLA),
-//! then the first decode step (conv update and packed recurrent decode) on
-//! the state the prefill left. Same kernels on the same inputs, so every
-//! module output must agree bit for bit.
+//! The first decoder layers on both TP2 ranks against the module dumps of
+//! the tape run (prompt `short-sky-blue`), chained as the reference chains
+//! them: from the dumped embedding, layer after layer with the delayed
+//! hyper-connection combine between them. The layers are GDN linear
+//! attention with their state in KV-cache pages laid out as the reference's,
+//! layer 1 with the PLE layer (from its dumped n-gram embedding: the lookup
+//! is not ported yet), each with the hyper-connections and the MoE block.
+//! First the prefill step (28 tokens), then the first decode step on the
+//! states the prefill left. Same kernels on the same inputs, so every
+//! dumped module output of these layers must agree bit for bit.
 
 mod common;
 
@@ -19,10 +20,12 @@ use std::path::Path;
 use std::rc::Rc;
 
 use vllm_loader::Checkpoint;
+use vllm_model::decoder::{DecoderLayer, HcState, Mixer, MixerStep, PleStep};
 use vllm_model::gdn::{GdnDims, GdnLayer, GdnMetadata, GdnRequest, GdnState};
 use vllm_model::hc::GatedResidual;
 use vllm_model::humming::{Fp4WeightRepack, HummingKernels, MoeDispatch, MoeTables};
 use vllm_model::moe::MoeBlock;
+use vllm_model::ple::{PleDims, PleLayer, PleMetadata, PleRequest, PleState};
 use vllm_model::weights::{LayerWeights, MixerWeights};
 use vllm_model::{ops, Runtime, TextConfig, TpRank, WeightLoader};
 use vllm_sys::dist::{ThreadGroup, TpCommunicator};
@@ -33,17 +36,39 @@ const WORLD: usize = 2;
 const DEVICES: [i32; WORLD] = [0, 1];
 const PROMPT: &str = "short-sky-blue";
 const MODEL: &str = "language_model.model.";
+/// Layers 0 to 2: GDN, layer 1 with PLE.
+const LAYERS: usize = 3;
+/// The dumped input of the PLE layer (its n-gram lookup is not ported yet).
+const PLE_EMBEDDING: &str = "ple.ple_embedding";
 
-/// The KV cache of the tape run: 668 blocks of 12 165 120-byte pages (the
-/// tape's conv state of layer 0 is float16 `[668, 3, 4096]` with a block
-/// stride of 6 082 560 halves). Layer 0's states start each page; the
-/// request's state sits in block 1 (`cache_indices` `[1]`).
+/// The KV cache of the tape run: 668 pages of 12 165 120 bytes. Each GDN
+/// layer group (layers 0, 4, …; 1, 5, …; 2, 6, …) holds one block per
+/// request, and the layers of a group sit one after another in its page,
+/// 1 081 344 bytes apart (conv state, then SSM state). The tape's state
+/// indices of the request: block 1, 2 and 3 for the three GDN groups and
+/// block 4 for the PLE group, whose conv state starts the page.
 const NUM_BLOCKS: i64 = 668;
 const PAGE_BYTES: i64 = 12_165_120;
-const LAYER0_OFFSET: i64 = 0;
-const STATE_INDEX: i32 = 1;
+const GDN_LAYER_BYTES: i64 = 1_081_344;
+const PLE_OFFSET: i64 = 0;
+const PLE_STATE_INDEX: i32 = 4;
+
+/// The page offset and state index of GDN layer `layer`.
+fn gdn_slot(layer: usize) -> (i64, i32) {
+    let group = layer % 4;
+    assert!(group < 3, "layer {layer} is not a GDN layer");
+    ((layer / 4) as i64 * GDN_LAYER_BYTES, group as i32 + 1)
+}
 
 type Observed = Rc<RefCell<Vec<(String, Vec<Tensor>)>>>;
+
+/// Whether `module` belongs to one of the first `LAYERS` layers.
+fn in_tested_layers(module: &str) -> bool {
+    (0..LAYERS).any(|layer| {
+        let prefix = format!("{MODEL}layers.{layer}");
+        module == prefix || module.starts_with(&format!("{prefix}."))
+    })
+}
 
 /// Runs the two steps on one rank; returns the modules compared per step
 /// and the mismatches.
@@ -63,51 +88,72 @@ fn run_rank(
     let kernels = HummingKernels::open(&common::humming_aot_dir()).unwrap();
     let repack = Fp4WeightRepack::load(&kernels, device_index).unwrap();
     let loader = WeightLoader::new(ckpt, config, tp, device).unwrap();
-    let LayerWeights {
-        attn_hc,
-        mlp_hc,
-        mixer,
-        mlp,
-        ..
-    } = loader.layer(0, &repack).unwrap();
-    let MixerWeights::Gdn(gdn_weights) = mixer else {
-        panic!("layer 0 of the route is a GDN layer")
-    };
-    let hc = |part: &str, w| {
-        GatedResidual::new(
-            format!("{MODEL}layers.0.{part}"),
-            config.hc_count,
-            config.hc_lowrank,
-            config.rms_norm_eps,
-            true,
-            w,
-        )
-    };
-    let attn_hc = hc("attn_hyper_connection", attn_hc);
-    let mlp_hc = hc("mlp_hyper_connection", mlp_hc);
-    let gdn = GdnLayer::new(
-        format!("{MODEL}layers.0.linear_attn"),
-        config,
-        tp,
-        &gdn_weights,
-    )
-    .unwrap();
-    let dims = GdnDims::new(config, tp).unwrap();
-    let pages = Tensor::empty(&[NUM_BLOCKS * PAGE_BYTES], DType::U8, device).unwrap();
-    let state = GdnState::in_pages(&pages, PAGE_BYTES, LAYER0_OFFSET, &dims).unwrap();
-
     let rt = Runtime::new(device_index, &common::triton_aot_dir()).unwrap();
     let tables = MoeTables::open(&common::humming_aot_dir()).unwrap();
     let dispatch = MoeDispatch::register(&kernels, &tables).unwrap();
-    let moe = MoeBlock::new(
-        format!("{MODEL}layers.0.mlp"),
-        config,
-        tp,
-        &mlp,
-        &dispatch,
-        &rt,
-    )
-    .unwrap();
+
+    // The hyper-connections own their weights; the other modules borrow.
+    let mut hcs = Vec::new();
+    let mut kept = Vec::new();
+    for layer in 0..LAYERS {
+        let LayerWeights {
+            attn_hc,
+            mlp_hc,
+            mixer,
+            ple,
+            mlp,
+        } = loader.layer(layer, &repack).unwrap();
+        let name = format!("{MODEL}layers.{layer}");
+        let hc = |part: &str, w| {
+            GatedResidual::new(
+                format!("{name}.{part}"),
+                config.hc_count,
+                config.hc_lowrank,
+                config.rms_norm_eps,
+                true,
+                w,
+            )
+        };
+        hcs.push((
+            hc("attn_hyper_connection", attn_hc),
+            hc("mlp_hyper_connection", mlp_hc),
+        ));
+        kept.push((mixer, ple, mlp));
+    }
+    let layers: Vec<DecoderLayer> = hcs
+        .into_iter()
+        .zip(&kept)
+        .enumerate()
+        .map(|(layer, ((attn_hc, mlp_hc), (mixer, ple, mlp)))| {
+            let name = format!("{MODEL}layers.{layer}");
+            let MixerWeights::Gdn(gdn) = mixer else {
+                panic!("layer {layer} of the route is a GDN layer")
+            };
+            let mixer =
+                Mixer::Gdn(GdnLayer::new(format!("{name}.linear_attn"), config, tp, gdn).unwrap());
+            let ple = ple
+                .as_ref()
+                .map(|p| PleLayer::new(format!("{name}.ple"), config, p).unwrap());
+            let moe =
+                MoeBlock::new(format!("{name}.mlp"), config, tp, mlp, &dispatch, &rt).unwrap();
+            DecoderLayer::new(name, attn_hc, mlp_hc, ple, mixer, moe)
+        })
+        .collect();
+    assert_eq!(
+        layers.iter().map(DecoderLayer::has_ple).collect::<Vec<_>>(),
+        (0..LAYERS)
+            .map(|l| config.ple_dense_layer_id(l).is_some())
+            .collect::<Vec<_>>()
+    );
+
+    let pages = Tensor::empty(&[NUM_BLOCKS * PAGE_BYTES], DType::U8, device).unwrap();
+    let gdn_dims = GdnDims::new(config, tp).unwrap();
+    let gdn_states: Vec<GdnState> = (0..LAYERS)
+        .map(|layer| GdnState::in_pages(&pages, PAGE_BYTES, gdn_slot(layer).0, &gdn_dims).unwrap())
+        .collect();
+    let ple_dims = PleDims::new(config).unwrap();
+    let ple_state = PleState::in_pages(&pages, PAGE_BYTES, PLE_OFFSET, &ple_dims).unwrap();
+
     let observed: Observed = Rc::default();
     let sink = Rc::clone(&observed);
     // Clones: the decode's conv update overwrites in_proj_qkvz in place.
@@ -121,60 +167,56 @@ fn run_rank(
     })));
 
     let prompt_len = common::step_input_ids(PROMPT, rank, "step1").len() as i64;
-    let steps = [
-        (
-            "step1",
-            GdnRequest {
-                query_len: prompt_len,
-                num_computed_tokens: 0,
-                is_prefilling: true,
-                state_index: STATE_INDEX,
-            },
-        ),
-        (
-            "step2",
-            GdnRequest {
-                query_len: 1,
-                num_computed_tokens: prompt_len,
-                is_prefilling: false,
-                state_index: STATE_INDEX,
-            },
-        ),
-    ];
+    // (step, query_len, num_computed_tokens)
+    let steps = [("step1", prompt_len, 0), ("step2", 1, prompt_len)];
     let mut compared = Vec::new();
     let mut problems = Vec::new();
-    for (step, request) in steps {
+    for (step, query_len, num_computed_tokens) in steps {
         let dumps = common::StepDumps::open(PROMPT, rank, step);
+        let gdn_meta: Vec<GdnMetadata> = (0..3)
+            .map(|group| {
+                let request = GdnRequest {
+                    query_len,
+                    num_computed_tokens,
+                    is_prefilling: num_computed_tokens == 0,
+                    state_index: gdn_slot(group).1,
+                };
+                GdnMetadata::new(&[request], device).unwrap()
+            })
+            .collect();
+        let ple_meta = PleMetadata::new(
+            &[PleRequest {
+                query_len,
+                num_computed_tokens,
+                state_index: PLE_STATE_INDEX,
+            }],
+            device,
+        )
+        .unwrap();
+        assert_eq!(ple_meta.is_decode(), step == "step2");
+
         let embed =
             common::dump_tensor(&dumps.one(&format!("{MODEL}embed_tokens")), "out.0", device);
         // Qwen4ExpModel.forward: hidden_states = embeds.repeat(1, hc_count).
-        let hidden = ops::repeat(&embed, &[1, config.hc_count]).unwrap();
-        let mixed = attn_hc.mix(&rt, hidden).unwrap();
-        let meta = GdnMetadata::new(&[request], device).unwrap();
-        assert_eq!(meta.is_prefill(), step == "step1");
-        let attn_out = gdn
-            .forward(&rt, &comm, &mixed.block_input, &state, &meta)
-            .unwrap();
-        // Qwen4ExpDecoderLayer.forward after the mixer (no PLE in layer 0,
-        // no HC sequence parallelism on the route).
-        let mlp_mixed = mlp_hc
-            .combine_and_mix(
-                &rt,
-                &mixed.hidden_states,
-                &attn_out,
-                mixed.injection.as_ref(),
-            )
-            .unwrap();
-        let mlp_out = moe.forward(&rt, &comm, &mlp_mixed.block_input).unwrap();
-        let injection = mlp_mixed
-            .injection
-            .as_ref()
-            .expect("combine has an injection");
-        rt.observe(
-            &format!("{MODEL}layers.0"),
-            &[&mlp_mixed.hidden_states, &mlp_out, injection],
-        )
-        .unwrap();
+        let mut state = HcState::new(ops::repeat(&embed, &[1, config.hc_count]).unwrap());
+        for (layer, decoder) in layers.iter().enumerate() {
+            let embeddings = decoder.has_ple().then(|| {
+                let file = dumps.one(&format!("{MODEL}layers.{layer}.{PLE_EMBEDDING}"));
+                common::dump_tensor(&file, "out.0", device)
+            });
+            let ple_step = embeddings.as_ref().map(|embeddings| PleStep {
+                embeddings,
+                state: &ple_state,
+                meta: &ple_meta,
+            });
+            let mixer_step = MixerStep::Gdn {
+                state: &gdn_states[layer],
+                meta: &gdn_meta[layer % 4],
+            };
+            state = decoder
+                .forward(&rt, &comm, state, mixer_step, ple_step)
+                .unwrap();
+        }
 
         let mut modules = Vec::new();
         for (module, outputs) in observed.borrow_mut().drain(..) {
@@ -189,6 +231,15 @@ fn run_rank(
             }
             modules.push(module);
         }
+        modules.sort();
+        let mut expected: Vec<String> = dumps
+            .files
+            .iter()
+            .map(|(_, module, _)| module.clone())
+            .filter(|m| in_tested_layers(m) && !m.ends_with(PLE_EMBEDDING))
+            .collect();
+        expected.sort();
+        assert_eq!(modules, expected, "rank {rank} {step}: compared modules");
         compared.push(modules);
     }
     rt.set_observer(None);
@@ -196,7 +247,7 @@ fn run_rank(
 }
 
 #[test]
-fn layer0_matches_reference_on_both_ranks() {
+fn first_layers_match_reference_on_both_ranks() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     let dir = common::model_dir();
     let ckpt = Checkpoint::open(&dir).unwrap();
@@ -212,44 +263,15 @@ fn layer0_matches_reference_on_both_ranks() {
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
 
-    let gdn = |part: &str| format!("{MODEL}layers.0.linear_attn{part}");
-    let hc = |which: &str, part: &str| format!("{MODEL}layers.0.{which}_hyper_connection.{part}");
-    let mlp = |part: &str| format!("{MODEL}layers.0.mlp{part}");
-    let mut prefill = vec![
-        hc("attn", "input_mix_weight_down_block_inject"),
-        hc("attn", "input_mix_weight_up"),
-        gdn(".in_proj_qkvz"),
-        gdn(".in_proj_ba"),
-        gdn(".chunk_gated_delta_rule"),
-        gdn(".norm"),
-        gdn(".out_proj"),
-        gdn(""),
-        hc("mlp", "input_mix_weight_down_block_inject"),
-        hc("mlp", "input_mix_weight_up"),
-        mlp(".shared_expert.gate_up_proj"),
-        mlp(".shared_expert.act_fn"),
-        mlp(".shared_expert.down_proj"),
-        mlp(".shared_expert_gate"),
-        mlp(".shared_expert"),
-        mlp(".gate"),
-        mlp(".experts"),
-        mlp(""),
-        format!("{MODEL}layers.0"),
-    ];
-    let mut decode: Vec<String> = prefill
-        .iter()
-        .filter(|m| !m.ends_with("chunk_gated_delta_rule"))
-        .cloned()
-        .collect();
-    prefill.sort();
-    decode.sort();
     let mut problems = Vec::new();
-    for (rank, (mut compared, rank_problems)) in results.into_iter().enumerate() {
-        for modules in &mut compared {
-            modules.sort();
+    for (rank, (compared, rank_problems)) in results.into_iter().enumerate() {
+        for (step, modules) in compared.iter().enumerate() {
+            eprintln!(
+                "rank {rank} step {} compared {} modules",
+                step + 1,
+                modules.len()
+            );
         }
-        eprintln!("rank {rank} compared: {compared:#?}");
-        assert_eq!(compared, [prefill.clone(), decode.clone()], "rank {rank}");
         problems.extend(rank_problems);
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
