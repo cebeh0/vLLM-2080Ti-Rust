@@ -20,7 +20,12 @@
 # container and puts $RUSTPORT_TRACE_DIR/site on PYTHONPATH. The production
 # checkout and its caches are not touched. Stops the container afterwards.
 #
-# Usage: capture.sh <run-name> <safe|normal|fast|aggressive>
+# Mode `parity` starts the parity reference of Phases 2-5 instead (mode safe
+# without speculative decoding and prefix caching, deviation A2 in
+# PHASENPLAN.md, same arguments as parity/server.sh). Its decode path uses
+# kernels and Humming shapes that no DFlash2 mode reaches.
+#
+# Usage: capture.sh <run-name> <safe|normal|fast|aggressive|parity>
 set -euo pipefail
 RUN=$1 MODE=$2
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -32,7 +37,12 @@ MODEL=$MODELS/Qwen4-35B-A3B-UNCENSORED-NVFP4
 DRAFT=$MODELS/Qwen4-35B-A3B-Dflash2
 SERVED=Qwen4-35B-A3B-UNCENSORED-NVFP4
 PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
-case $MODE in safe|normal|fast|aggressive) ;; *) echo "unknown mode $MODE" >&2; exit 64 ;; esac
+case $MODE in
+  safe|normal|fast|aggressive) ROUTE_ARGS=(--mode "$MODE" --speculative-model "$DRAFT") ;;
+  parity) ROUTE_ARGS=(--mode safe --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=
+                      --set DISABLE_PREFIX_CACHING=1) ;;
+  *) echo "unknown mode $MODE" >&2; exit 64 ;;
+esac
 [[ -f "$FORK/launcher.sh" ]] || { echo "missing trace fork copy: $FORK" >&2; exit 1; }
 grep -q RUSTPORT_TRACE_DIR "$FORK/tools/docker_runtime.sh" || { echo "$FORK lacks the trace hook" >&2; exit 1; }
 MAX_MODEL_LEN=$(sed -n 's/^MAX_MODEL_LEN=//p' "$FORK/profiles/$PROFILE")
@@ -72,9 +82,9 @@ export SKIP_STARTUP_SMOKE=1
 export RUSTPORT_TRACE_DIR=$TD
 cd "$FORK"
 if ! ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
-    --mode "$MODE" --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
+    "${ROUTE_ARGS[@]}" --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
     --service-scope local --port 8000 --start-timeout 2400 \
-    --set ENABLE_AUTO_TOOL_CHOICE=1 --speculative-model "$DRAFT" --ple-placement ssd \
+    --set ENABLE_AUTO_TOOL_CHOICE=1 --ple-placement ssd \
     </dev/null >"$OUT/launcher.log" 2>&1; then
   echo "launcher failed" >&2; tail -n 40 "$OUT/launcher.log" >&2
   CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container" 2>/dev/null || true)
