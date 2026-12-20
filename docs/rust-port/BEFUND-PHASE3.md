@@ -297,12 +297,129 @@ Geprüft am 2026-12-20 auf ki-rig mit `launcher.sh --print-config` der Referenzk
    - Routenparameter (`max_model_len`, Chunkgröße, KV-Typ) im Paritätsläufer.
 4. Modultests gegen das Tape, dann die 50 Prompts wie in Phase 2. Prompts über 208 896 Token entfallen.
 
+### Ergebnis Baustein 9
+
+Status: „Parität gemessen in `safe` ohne Spec-Decode; diese Einstellung lässt
+der Launcher der Referenz nicht zu“, gemessen auf 2 × 2080 Ti, auf 2 × T10
+nicht validiert.
+
+**Mitschnitt und Kernel-Rezept** (Lauf `c5-nvfp4kv`, Modus `parity`):
+- 110 Anfragen, keine mit Fehler. Die Langkontext-Phase lässt Prompts über
+  208 896 Token aus; der längste lief mit 208 832 + 32 Token.
+- Rezept `kernels-aot/routes/2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image`:
+  114 Triton-Spezialisierungen in 61 Kerneln, alle byte-identisch mit dem
+  Referenz-Cache.
+  - Neu ist nur der Kernel `_store_nvfp4`.
+  - 19 Spezialisierungen bekannter Kernel kommen wegen anderer Seiten-Strides
+    dazu, darunter 6 des Split-K-Kernels mit `NVFP4=True`.
+- Humming: dieselben 25 Kernel wie die FP8-KV-Route. Auch die MoE-Tabellen
+  aus dem Tape sind dieselben.
+- `kernels-aot/build.sh` baut 136 Triton-Varianten (22 davon ergänzt) und
+  die 25 Humming-Cubins nach `target/aot-nvfp4kv`. Die 114 erfassten
+  Varianten und die 25 Cubins sind byte-identisch mit der Referenz.
+
+**Tape-Lauf** `p3-tape-nvfp4kv`, mit Chunks von 2 048 Token:
+- short-sky-blue: 4 Schritte, mit Moduldumps.
+- medium-04: 2 689 Token, 2 Chunks und 3 Decodes. Der erste Lauf hatte nur 4
+  Schritte aufgezeichnet, wie in der FP8-KV-Route mit Chunks von 4 096. Der
+  Replay-Test fand das („the forward selects more often than the tape
+  recorded“), also lief das Tape mit 5 Schritten neu.
+- raw-repeat-9k: 9 280 Token, 5 Chunks und 2 Decodes.
+- very-long-64k: aufgezeichnet ab Chunk 31 von 32.
+
+**Port:**
+- `vllm-model`:
+  - `KvCacheDtype` (`Fp8`, `Nvfp4`) bestimmt die Zeilenbreite der
+    QSA-Hauptschicht: 512 oder 288 Byte je Token und Kopf.
+  - Schreiben über `_store_nvfp4`, Lesen über den Split-K-Kernel mit
+    `NVFP4=True`, Skalen `head_dim^-0.5` und 1.
+  - `Pages` beschreibt einen Pool von Seiten in einem Byte-Puffer. Die
+    Zustandsansichten von GDN, PLE und QSA nehmen ihren Pool statt des ganzen
+    Puffers.
+- `vllm-runner`:
+  - `route.rs` hält die Parameter der beiden Paritätsrouten.
+  - `KvPlan::Compact` legt einen Pool je Gruppe hintereinander, den
+    QSA-Verlauf zuletzt. Jeder Pool hat `1 + max_num_seqs · cdiv(Bedarf,
+    Seite)` Blöcke: 2 je Zustandsgruppe, 100 für den Verlauf.
+  - `BlockPools` vergibt die Block-IDs je Pool, und ein Zeroer je Gruppe
+    nullt nur Attention-Schichten. Den Ring nullt der Port wie die Referenz
+    in `safe` nie (Befund unten).
+  - Der Test `compact_layout_matches_the_nvfp4_server_log` prüft das Layout
+    gegen das Serverlog: Seitengrößen, Blockzahlen und 810 489 728 Byte.
+  - `rustport-parity --route nvfp4kv` wählt die Route.
+- Der Referenzclient lässt Prompts über `MAX_MODEL_LEN` der Route aus
+  (`reference.py --max-model-len`). Damit entfällt very-long-256k, und der
+  Satz hat 49 Prompts.
+
+**Befund beim ersten Testlauf: kein Nullen von Block 0 beim Aufwärmen.**
+- Der Port nullte nach dem Anlegen des KV-Puffers Block 0 jeder Gruppe, wie
+  `KVBlockZeroer.warmup`. Auf der NVFP4-Route verlangte das für den Ring eine
+  Variante mit `BLOCK_SIZE` 512, die im Rezept fehlt.
+- Die Referenz ruft `warmup` nur aus `warmup_kernels` auf. Das läuft mit
+  `enforce_eager` nicht: Das Serverlog meldet „disabling … JIT kernel
+  warmup“. In `safe` startet die Referenz also ohne dieses Nullen. Der Puffer
+  ist ohnehin genullt (`torch.zeros`).
+- Der Port nullt deshalb beim Start nichts mehr. Den Ring-Zeroer legt er an
+  wie die Referenz, startet ihn aber nie: Ringblöcke stehen nicht in
+  `new_block_ids_to_zero`. Für die FP8-KV-Route war das Nullen ein
+  numerisch neutraler Aufruf derselben Variante.
+- Das Aufwärmen der Modi mit Graphen kommt in Phase 6.
+
+**Modultest** `runner_modules_match_the_nvfp4_tape`
+(`vllm-runner/tests/modules.rs`):
+- Der Runner erzeugt short-sky-blue auf den kompakten Pools. Je Schritt
+  vergleicht der Test jede Modulausgabe mit den Dumps des Tapes.
+- Ergebnis auf beiden Rängen: alle Ausgaben bitgleich, 748 Module im
+  Prefill und je 718 in den drei Decodes, Logits eingeschlossen. Die Tokens
+  sind die servierten.
+
+**Runner und Replay gegen das Tape** (`tests/runner.rs`, `tests/replay.rs`):
+- `runner_reproduces_the_nvfp4_tape_run`: Die vier Prompts geben die
+  servierten Tokens. Bis 2 048 Token sind auch die Logprobs bitgleich,
+  darüber gilt A6.
+- `runner_reproduces_the_nvfp4_tape_run_with_its_block_selections`: Mit den
+  aufgezeichneten Auswahlen (40, 50 und 70) sind short-sky-blue, medium-04
+  und raw-repeat-9k auf beiden Rängen bitgleich, Tokens und Logprobs.
+- GPU-Tests einer Testdatei laufen jetzt nacheinander (`support::gpus()`).
+  Parallel reichte der Speicher nicht: Ein Rang brach mit CUDA-OOM ab, der
+  andere hing im All-Reduce.
+- Volle Workspace-Prüfung: fmt, clippy mit `-D warnings`, 122 Tests, alle
+  grün. Die Tests der FP8-KV-Route laufen unverändert.
+
+**Paritätssatz** (2026-12-20/21, `~/rustport/p3-nvfp4kv-runs.sh`): 49
+Prompts, ohne very-long-256k.
+- Referenz A (`p3-nvfp4kv-ref-a`, zwei Durchgänge auf einem Server) und B
+  (`p3-nvfp4kv-ref-b`, nach Neustart):
+  - A1 gegen A2 und A1 gegen B: bis 2 048 Token Kontext alle 32 Prompts
+    bitgleich;
+  - darüber streuen alle 17 gegen sich selbst, wie auf der FP8-KV-Route
+    (A6). Gleiche Tokens: 9 398 bzw. 9 539 von 11 096.
+- Port (`rustport-parity --route nvfp4kv`) über die Anfragen von A1, Prüfung
+  mit `spread.py` gegen A1, A2 und B:
+  - bis 2 048 Token: 32/32 bitgleich mit jedem Referenzlauf;
+  - darüber: 17/17 im Streubereich. Das Top-1-Token an Position 0 gleicht
+    in allen 17 jedem Referenzlauf. Der Port ist in 7 von 17 Prompts der
+    entfernteste Lauf nach `dlogp0`; bei einer weiteren Stichprobe wären 8,5
+    zu erwarten (P(≥ 7) = 0,83). Er trennt sich in 1 von 17 Prompts zuerst.
+  - `result=PASS`.
+- Ergebnisse auf ki-rig: `~/rustport/parity/p3-nvfp4kv-ref-{a,b}/`,
+  `~/rustport/src/rust/target/parity/p3-nvfp4kv-port.jsonl`, Vergleich in
+  `~/rustport/logs/p3-nvfp4kv-compare.txt`. Nicht eingecheckt.
+
+**Damit ist Baustein 9 abgeschlossen.** Status: „Parität gemessen in `safe`
+ohne Spec-Decode; diese Einstellung lässt der Launcher der Referenz nicht
+zu“, auf 2 × 2080 Ti; auf 2 × T10 nicht validiert. Offen für Phase 6:
+- der Abgleich mit der freigegebenen Einstellung (`fast`, DFlash2 n = 7,
+  FULL-decode-Graphen);
+- der Kurz-Prefill und der WMMA-Weg der NVFP4-QSA, die nur in `fast` laufen;
+- das Nullen von Block 0 beim JIT-Aufwärmen.
+
 ### Reihenfolge
 
 1. ~~Baustein 1 (braucht GPU-Zeit).~~ Erledigt am 2026-12-20.
 2. ~~Bausteine 2 bis 7, je mit Golden-Test.~~ Erledigt am 2026-12-20.
 3. ~~Baustein 8.~~ Erledigt am 2026-12-20.
-4. Bausteine 9 und 10, sobald der INT4-Checkpoint geladen ist.
+4. ~~Baustein 9.~~ Erledigt am 2026-12-21. Baustein 10 (INT4) folgt.
 5. Baustein 11.
 
 Der INT4-Checkpoint (Revision `4ffea364`, 37 Dateien, 42,3 GB) liegt seit dem 2026-12-20 vollständig in `~/rustport/models/` auf ki-rig, nicht im Produktivverzeichnis.
