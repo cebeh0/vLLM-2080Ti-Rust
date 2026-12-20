@@ -261,6 +261,24 @@ pub fn cat(tensors: &[&Tensor], dim: i64) -> Result<Tensor> {
     call_tensor("aten::cat", "", &[Arg::TensorList(tensors), Arg::Int(dim)])
 }
 
+/// `torch.topk(x, k, dim)` (largest, sorted): (values, indices).
+pub fn topk(x: &Tensor, k: i64, dim: i64) -> Result<(Tensor, Tensor)> {
+    let values = op("aten::topk", "")?.call(&[
+        Arg::Tensor(x),
+        Arg::Int(k),
+        Arg::Int(dim),
+        Arg::Bool(true),
+        Arg::Bool(true),
+    ])?;
+    let mut values = values.into_iter();
+    match (values.next(), values.next(), values.next()) {
+        (Some(Value::Tensor(top)), Some(Value::Tensor(indices)), None) => Ok((top, indices)),
+        (first, _, _) => Err(Error::new(format!(
+            "aten::topk returned {first:?}, expected two tensors"
+        ))),
+    }
+}
+
 /// `x[indices]` with an int64 index tensor per leading dimension
 /// (`aten::index.Tensor`; `None` keeps a dimension whole).
 pub fn index(x: &Tensor, indices: &[Option<&Tensor>]) -> Result<Tensor> {

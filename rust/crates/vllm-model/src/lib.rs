@@ -18,6 +18,7 @@ pub mod ngram;
 pub mod ops;
 pub mod ple;
 pub mod runtime;
+pub mod sampler;
 pub mod weights;
 
 pub use config::{LayerType, RopeParameters, TextConfig};
