@@ -116,6 +116,16 @@ impl PleState {
     }
 }
 
+/// `split_decodes_and_prefills` of the short-conv builder with the
+/// runner's `is_prefilling` (`num_computed_tokens < prefill_len`), which
+/// `prefill_to_decode` clears for a last prompt chunk of one token after
+/// earlier ones: prefill when more than one token or still prefilling. A
+/// one-token step is a decode unless it is a whole one-token prompt (no
+/// computed tokens; such a request is always prefilling).
+fn is_decode(query_len: i64, num_computed_tokens: i64) -> bool {
+    query_len == 1 && num_computed_tokens > 0
+}
+
 /// The PLE layer's part of one request in a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PleRequest {
@@ -129,7 +139,7 @@ pub struct PleRequest {
 #[derive(Debug)]
 pub struct PleMetadata {
     num_tokens: i64,
-    /// Decode: one token (`query_len == 1`, the builder's split).
+    /// Decode ([`is_decode`]).
     decode: bool,
     state_indices: Tensor,
     /// `query_start_loc_p`, prefill only.
@@ -154,7 +164,7 @@ impl PleMetadata {
         }
         let query_len = i32::try_from(request.query_len)
             .map_err(|_| Error::new(format!("{} tokens in one step", request.query_len)))?;
-        let decode = request.query_len == 1;
+        let decode = is_decode(request.query_len, request.num_computed_tokens);
         Ok(Self {
             num_tokens: request.query_len,
             decode,
@@ -422,6 +432,17 @@ impl<'w> PleLayer<'w> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_token_steps_after_computed_tokens_are_decodes() {
+        // Prefill chunks, a whole one-token prompt (raw-single), a last
+        // prompt chunk of one token after a 4096-token chunk, and decode.
+        assert!(!is_decode(28, 0));
+        assert!(!is_decode(1088, 8192));
+        assert!(!is_decode(1, 0));
+        assert!(is_decode(1, 4096));
+        assert!(is_decode(1, 28));
+    }
 
     #[test]
     fn state_len_follows_the_dilated_kernel() {
