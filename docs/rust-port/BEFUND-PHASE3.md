@@ -191,11 +191,72 @@ Der Port liegt in `rust/crates/vllm-model/src/sampler/`, ein Modul je Datei der 
 - `ignore_eos`;
 - die Musterlängen der Wiederholungserkennung.
 
+### Ergebnis Baustein 8
+
+**Aufbau.** Der Satz `rust/parity/sampling_set.py` hat 1 870 Anfragen in drei Teilen, in dieser Reihenfolge:
+- **forced:** 20 kurze Prompts ohne Seed, je eine der neun Konfigurationen (Standard der Route, Temperatur 0,7 mit Top-p 0,9, Top-k 40, `min_p` 0,05, Penalties, Temperatur 1,3, Logit-Bias, `min_tokens` 48, Denkbudget 32). Der Port übernimmt die Token der Referenz (teacher forcing) und zieht an jeder Stelle trotzdem selbst.
+- **distribution:** der Rohprompt „Fruits: apple, banana,“ je 600-mal für drei Konfigurationen, ein Token, ohne Seed:
+  - Standard (Top-k 20, Top-p 0,95; FlashInfer-Weg);
+  - Top-p 0,9 (FlashInfer-Weg);
+  - Temperatur 0,8 mit `min_p` 0,02 (Gumbel-Weg).
+- **exact:** die 50 Prompts von Phase 2 mit Seed 1000 + i, die Konfigurationen reihum.
+
+Zur Wahl des Prompts:
+- Der erste Prompt des Verteilungsteils („raw-story“, Lauf `p3-smoke`) war fast deterministisch: Der behaltene Satz hatte in allen drei Konfigurationen nur ein Token.
+- Der Ersatz wurde aus acht Kandidaten mit dem Port gemessen; bis 2 048 Token ist er bitgleich zur Referenz.
+- Die Top 20 decken 0,915 der Masse ab, Top-p 0,9 behält 18 Token und `min_p` 10. Damit lässt sich die erwartete Verteilung aller drei Konfigurationen aus den Top-20-Logprobs berechnen.
+
+**Referenz.** Lauf `p3-sampling` (2026-12-20, ki-rig, beide GPUs bei 260 W) im Referenz-Image, Route und Modus wie in Phase 2 (A2):
+- Server a mit zwei Durchgängen, dann Server b nach frischem Start mit einem Durchgang (`rust/parity/run_sampling.sh`).
+- Die Sonde `rust/parity/sampling_probe/sitecustomize.py` schreibt je Aufruf des Samplers Position, Token, Weg (FlashInfer oder Gumbel) und den SHA-256 der verarbeiteten Logits mit.
+
+**Port.** `rustport-parity --record` über dieselben Anfragen, TP2, ein Prozess je Rang:
+- Die Parameter entstehen wie im Server: `SamplingDefaults::completion_params`, dann `generation_config.json`, Engine-Seed 0, FlashInfer-Sampler an, Denkbudget mit den Markern von Qwen4.
+- Je Schritt zeichnet der Port Weg, eigenes Token und den SHA-256 der verarbeiteten Logits auf.
+
+Ausgewertet hat `rust/parity/sampling_compare.py`.
+
+**Ergebnis: bestanden.**
+
+| Teil | Prüfung | Ergebnis |
+|---|---|---|
+| exact, bis 2 048 Token Kontext | Token, Logprobs und Endgrund bitgleich zu allen drei Referenzläufen; verarbeitete Logits an jeder Position gleich | 32/32, 32/32 |
+| exact, über 2 048 Token | wie A6 (`spread.py`): Top-1 an Position 0 gleich, Port nicht weiter entfernt als Referenz gegen Referenz | 18/18; am weitesten entfernt 11/18 (P(≥ 11) = 0,240), trennt sich zuerst 3/18 (P(≥ 3) = 0,999) |
+| forced | Länge und Endgrund, Top-20-Logprobs bitgleich, verarbeitete Logits und Weg an jeder Position gleich | 20/20 |
+| distribution | verarbeitete Logits und Weg gleich, kein Token außerhalb des behaltenen Satzes, Homogenität Port gegen Referenz | 3/3; siehe unten |
+
+**Determinismus der Referenz:**
+- **Mit Seed:** Die 32 Anfragen bis 2 048 Token sind über beide Durchgänge und den Neustart bitgleich. Die 18 darüber weichen schon in den Logits des Prefills ab (Position 0), wie in Phase 2.
+- **Ohne Seed:** Der frisch gestartete Server b gibt dieselben Token wie a im ersten Durchgang, 20/20 bei forced und 1 800/1 800 bei distribution. Der zweite Durchgang auf demselben Server liegt auf Zufallsniveau (0/20 und 408/1 800).
+- Das bestätigt Abschnitt 2: Die Seeds und der Philox-Stand hängen nur von der Folge der Anfragen seit dem Start ab. Der Probelauf beim Start verschiebt sie nicht, weil `gpu_worker.py` den Seed danach neu setzt.
+
+**Verteilung ohne Seed** (je 600 Anfragen):
+
+| Konfiguration | Weg | behaltener Satz | Anpassung Referenz (p) | Anpassung Port (p) | Homogenität (p) | Port um k Anfragen versetzt gleich |
+|---|---|---|---|---|---|---|
+| Standard | FlashInfer | 14 Token | 0,765 | 0,769 | 1,000 | k = 8: 592/592 |
+| Top-p 0,9 | FlashInfer | 18 Token | 0,444 | 0,436 | 1,000 | k = 8: 592/592 |
+| Temperatur 0,8, `min_p` 0,02 | Gumbel | 10 Token | 0,920 | 0,908 | 0,913 | Zufallsniveau (192/592) |
+
+**Befund: Der FlashInfer-Weg trifft die Referenz auch ohne Seed tokengenau.**
+- Port und Referenz ziehen aus demselben Philox-Strom: Seed 0, Offset 32 je Schritt.
+- Die Referenz rechnet nach jeder Anfrage, die auf ein Stopp-Token endet, noch einen Schritt; das kommt vom asynchronen Scheduling. Dessen Token verwirft sie, sein Aufruf des Samplers schiebt den Offset aber weiter.
+- Vor dem Verteilungsteil waren das acht solche Aufrufe auf dem FlashInfer-Weg. Um genau diese acht Anfragen versetzt sind die Token des Ports gleich denen der Referenz, 592/592.
+- Dazu passt der forced-Teil: Bis zum ersten solchen Schritt (nach „sheep“) zieht der Port an allen 2 211 Stellen der ersten sechs FlashInfer-Anfragen selbst dasselbe Token wie die Referenz. Danach ist der Offset versetzt.
+- Der Homogenitätstest vergleicht auf dem FlashInfer-Weg deshalb zwei Ausschnitte desselben Stroms, keine unabhängigen Stichproben. Aussagekräftig sind dort der Versatz und die Anpassungstests je Seite.
+- Der Gumbel-Weg ohne Seed zieht im Port andere Seeds (SplitMix64 statt numpy, Entscheidung 1). Dort ist die Verteilung unabhängig gezogen und gleich (p = 0,913).
+
+**Abweichungen, bewusst und dokumentiert:**
+- **Extraschritt nach dem Stopp:** Der Runner des Ports hält synchron an und rechnet ihn nicht. Ob der Port ihn nachbildet, entscheidet sich mit dem Scheduler in Phase 5. Für Entscheidung 1 ändert sich nichts.
+- **`bad_words`:** Der Paritätsläufer lehnt Anfragen mit `bad_words` ab, weil die Umwandlung in Token den Tokenizer des Servers braucht (Phase 5). Die Stufe selbst ist im Golden-Test geprüft.
+
+**Prüfungen auf ki-rig:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` und `cargo test --workspace` sind grün: 116 Tests. Darunter sind die Greedy-Paritätstests von Phase 2, die jetzt über den Runner mit dem Sampler laufen.
+
 ### Reihenfolge
 
 1. ~~Baustein 1 (braucht GPU-Zeit).~~ Erledigt am 2026-12-20.
 2. ~~Bausteine 2 bis 7, je mit Golden-Test.~~ Erledigt am 2026-12-20.
-3. Baustein 8.
+3. ~~Baustein 8.~~ Erledigt am 2026-12-20.
 4. Bausteine 9 und 10, sobald der INT4-Checkpoint geladen ist.
 5. Baustein 11.
 
