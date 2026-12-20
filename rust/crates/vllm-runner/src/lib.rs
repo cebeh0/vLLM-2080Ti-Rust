@@ -3,12 +3,13 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The model runner of the parity route: the KV cache, the inputs of each
-//! step, greedy generation and the runner of the parity set.
+//! step, generation with the sampler and the runner of the parity set.
 
 pub mod blocks;
 pub mod kv_cache;
 pub mod parity;
 pub mod rank;
+pub mod request;
 pub mod runner;
 pub mod sample;
 pub mod stop;

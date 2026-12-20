@@ -564,6 +564,130 @@ impl SamplingDefaults {
             ..SamplingParams::default()
         }
     }
+
+    /// `CompletionRequest.to_sampling_params` and
+    /// `SamplingParams.from_optional` for the sampling fields of a
+    /// completions request body, then `__post_init__`
+    /// ([`SamplingParams::finalize`]). `max_tokens` is what the server's
+    /// `get_max_tokens` made of the request's. A field outside this list
+    /// is an error, so no request field is dropped unnoticed; bad words
+    /// still need [`SamplingParams::update_from_tokenizer`].
+    pub fn completion_params(&self, request: &Json, max_tokens: i64) -> Result<SamplingParams> {
+        let fields = request
+            .as_object()
+            .ok_or_else(|| Error::new(format!("sampling fields {request} are not an object")))?;
+        let mut requested = RequestedSampling::default();
+        let mut rest = SamplingParams::default();
+        let bad = |key: &str, value: &Json| Error::new(format!("sampling field {key} = {value}"));
+        for (key, value) in fields {
+            let float = || -> Result<Option<f64>> {
+                match value {
+                    Json::Null => Ok(None),
+                    v => v.as_f64().map(Some).ok_or_else(|| bad(key, v)),
+                }
+            };
+            let int = || -> Result<Option<i64>> {
+                match value {
+                    Json::Null => Ok(None),
+                    v => v.as_i64().map(Some).ok_or_else(|| bad(key, v)),
+                }
+            };
+            let ids = || -> Result<Option<Vec<i64>>> {
+                match value {
+                    Json::Null => Ok(None),
+                    Json::Array(list) => list
+                        .iter()
+                        .map(|t| t.as_i64().ok_or_else(|| bad(key, value)))
+                        .collect::<Result<Vec<_>>>()
+                        .map(Some),
+                    v => Err(bad(key, v)),
+                }
+            };
+            match key.as_str() {
+                "temperature" => requested.temperature = float()?,
+                "top_p" => requested.top_p = float()?,
+                "top_k" => requested.top_k = int()?,
+                "min_p" => requested.min_p = float()?,
+                "repetition_penalty" => requested.repetition_penalty = float()?,
+                "presence_penalty" => requested.presence_penalty = float()?,
+                "frequency_penalty" => requested.frequency_penalty = float()?,
+                "seed" => rest.seed = int()?,
+                "stop_token_ids" => rest.stop_token_ids = ids()?.unwrap_or_default(),
+                "logprobs" => rest.logprobs = int()?,
+                "prompt_logprobs" => rest.prompt_logprobs = int()?,
+                "logprob_token_ids" => rest.logprob_token_ids = ids()?,
+                "allowed_token_ids" => rest.allowed_token_ids = ids()?,
+                "thinking_token_budget" => rest.thinking_token_budget = int()?,
+                "min_tokens" => rest.min_tokens = int()?.unwrap_or(0),
+                "ignore_eos" => rest.ignore_eos = value.as_bool().ok_or_else(|| bad(key, value))?,
+                // The caller passes the server's value.
+                "max_tokens" => {}
+                "logit_bias" => {
+                    // from_optional: int keys, biases clamped to [-100, 100],
+                    // dict semantics (a repeated id keeps its first place).
+                    let Json::Object(map) = value else {
+                        if value.is_null() {
+                            continue;
+                        }
+                        return Err(bad(key, value));
+                    };
+                    let mut bias: Vec<(i64, f64)> = Vec::with_capacity(map.len());
+                    for (token, b) in map {
+                        let token: i64 = token.trim().parse().map_err(|_| {
+                            Error::new(format!(
+                                "logit_bias contains key(s) that cannot be converted to \
+                                 integer token IDs: [{token:?}]"
+                            ))
+                        })?;
+                        let b = b
+                            .as_f64()
+                            .ok_or_else(|| bad(key, value))?
+                            .clamp(-100.0, 100.0);
+                        match bias.iter_mut().find(|(t, _)| *t == token) {
+                            Some(entry) => entry.1 = b,
+                            None => bias.push((token, b)),
+                        }
+                    }
+                    rest.logit_bias = bias;
+                }
+                "bad_words" => {
+                    rest.bad_words = match value {
+                        Json::Null => Vec::new(),
+                        Json::Array(list) => list
+                            .iter()
+                            .map(|w| w.as_str().map(str::to_owned).ok_or_else(|| bad(key, value)))
+                            .collect::<Result<_>>()?,
+                        v => return Err(bad(key, v)),
+                    }
+                }
+                other => {
+                    return Err(Error::new(format!(
+                        "sampling field {other:?} is not supported here"
+                    )))
+                }
+            }
+        }
+        SamplingParams {
+            seed: rest.seed,
+            stop_token_ids: rest.stop_token_ids,
+            logprobs: if rest.logprob_token_ids.is_some() {
+                None
+            } else {
+                rest.logprobs
+            },
+            prompt_logprobs: rest.prompt_logprobs,
+            logprob_token_ids: rest.logprob_token_ids,
+            ignore_eos: rest.ignore_eos,
+            max_tokens: Some(max_tokens),
+            min_tokens: rest.min_tokens,
+            logit_bias: rest.logit_bias,
+            allowed_token_ids: rest.allowed_token_ids,
+            bad_words: rest.bad_words,
+            thinking_token_budget: rest.thinking_token_budget,
+            ..self.params(&requested)
+        }
+        .finalize()
+    }
 }
 
 #[cfg(test)]
@@ -598,6 +722,57 @@ mod tests {
         });
         assert_eq!((p.top_k, p.top_p), (0, 0.9));
         assert_eq!(p.repetition_penalty, 1.0);
+    }
+
+    #[test]
+    fn completion_requests_map_like_to_sampling_params() {
+        let defaults =
+            SamplingDefaults::from_generation_config(&route_generation_config()).unwrap();
+        let body = |s: &str| serde_json::from_str::<Json>(s).unwrap();
+        // The greedy body of the Phase-2 parity client: the filters of the
+        // checkpoint are dropped again by __post_init__.
+        let p = defaults
+            .completion_params(
+                &body(r#"{"temperature": 0.0, "logprobs": 20, "ignore_eos": true}"#),
+                256,
+            )
+            .unwrap();
+        assert!(p.is_greedy());
+        assert_eq!((p.top_k, p.top_p), (0, 1.0));
+        assert_eq!(
+            (p.logprobs, p.max_tokens, p.ignore_eos),
+            (Some(20), Some(256), true)
+        );
+        // Seed, biases clamped and keyed by int, the checkpoint's top-k.
+        let p = defaults
+            .completion_params(
+                &body(
+                    r#"{"seed": 7, "top_p": 0.9, "logit_bias": {"5": 250, "9": -1.5, "05": 2},
+                        "min_tokens": 3, "thinking_token_budget": 64,
+                        "stop_token_ids": [11, 11]}"#,
+                ),
+                16,
+            )
+            .unwrap();
+        assert_eq!((p.seed, p.top_k, p.top_p), (Some(7), 20, 0.9));
+        assert_eq!(p.logit_bias, vec![(5, 2.0), (9, -1.5)]);
+        assert_eq!((p.min_tokens, p.thinking_token_budget), (3, Some(64)));
+        assert_eq!(p.stop_token_ids, vec![11]);
+        // logprob_token_ids replace logprobs.
+        let p = defaults
+            .completion_params(&body(r#"{"logprobs": 5, "logprob_token_ids": [1, 2]}"#), 4)
+            .unwrap();
+        assert_eq!((p.logprobs, p.logprob_token_ids), (None, Some(vec![1, 2])));
+        // Unknown fields and bad values are errors.
+        assert!(defaults
+            .completion_params(&body(r#"{"stop": ["x"]}"#), 4)
+            .is_err());
+        assert!(defaults
+            .completion_params(&body(r#"{"logit_bias": {"x": 1}}"#), 4)
+            .is_err());
+        assert!(defaults
+            .completion_params(&body(r#"{"top_k": 0.5}"#), 4)
+            .is_err());
     }
 
     #[test]

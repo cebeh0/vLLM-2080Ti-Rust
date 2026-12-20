@@ -12,13 +12,14 @@ use vllm_loader::Checkpoint;
 use vllm_model::humming::{Fp4WeightRepack, HummingKernels, MoeDispatch, MoeTables};
 use vllm_model::model::TextModel;
 use vllm_model::ngram::ngram_eos_token_id;
+use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
 use vllm_model::{ModelWeights, Runtime, TextConfig, TpRank};
 use vllm_sys::dist::{ProcessGroup, TpCommunicator};
 use vllm_sys::{cuda, Device, Result};
 
 use crate::kv_cache::{KvCache, KvLayout};
+use crate::request::RouteSampling;
 use crate::runner::{Runner, RunnerConfig};
-use crate::stop::StopTokens;
 
 /// Where the route's files are.
 #[derive(Debug, Clone)]
@@ -41,8 +42,11 @@ pub struct RankSetup<'a> {
     pub num_blocks: usize,
     pub max_num_batched_tokens: i64,
     pub max_model_len: i64,
-    pub num_logprobs: i64,
 }
+
+/// `ModelConfig.seed`: the route keeps vLLM's default 0 (server log of
+/// `p2-ref-a`, "seed=0").
+const ENGINE_SEED: u64 = 0;
 
 impl RankSetup<'_> {
     /// The runner settings of the route for this checkpoint.
@@ -50,12 +54,31 @@ impl RankSetup<'_> {
         Ok(RunnerConfig {
             max_num_batched_tokens: self.max_num_batched_tokens,
             max_model_len: self.max_model_len,
-            num_logprobs: self.num_logprobs,
-            stop: StopTokens::from_model_dir(&self.files.model_dir)?,
             ngram_eos_token_id: ngram_eos_token_id(self.config)?,
             ngram_context_len: usize::try_from(self.config.ngram_size - 1)
                 .map_err(|_| vllm_sys::Error::new("ngram_size 0"))?,
+            // max_num_seqs 1; the FlashInfer sampler is on for the FP8-KV
+            // route (docker_runtime.sh turns it off only for NVFP4-KV); the
+            // route's reasoning parser is qwen4.
+            sampler: SamplerConfig {
+                max_num_reqs: 1,
+                max_model_len: usize::try_from(self.max_model_len)
+                    .map_err(|_| vllm_sys::Error::new("negative max_model_len"))?,
+                vocab_size: self.config.vocab_size,
+                engine_seed: ENGINE_SEED,
+                use_flashinfer: true,
+                reasoning: Some(ReasoningMarkers::qwen4(&self.files.model_dir)?),
+            },
         })
+    }
+
+    /// How the route turns request bodies into sampling parameters.
+    pub fn route_sampling(&self) -> Result<RouteSampling> {
+        RouteSampling::from_model_dir(
+            &self.files.model_dir,
+            self.config.vocab_size,
+            self.max_model_len,
+        )
     }
 
     /// Builds this process's rank and runs `f` with its runner. Every rank

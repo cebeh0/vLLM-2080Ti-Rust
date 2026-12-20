@@ -50,7 +50,7 @@ use crate::ops;
 use crate::runtime::Runtime;
 
 /// What the sampler of one rank is built for.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SamplerConfig {
     pub max_num_reqs: usize,
     pub max_model_len: usize,
@@ -121,6 +121,9 @@ pub struct SamplerOutput {
     /// request needs processing, else float32 after processing, and on the
     /// Gumbel path also after top-k/top-p masking.
     pub processed_logits: Tensor,
+    /// Whether the FlashInfer sampler drew the tokens (else the Gumbel
+    /// path).
+    pub fused: bool,
 }
 
 #[derive(Debug)]
@@ -257,10 +260,10 @@ impl Sampler {
         let fused_eligible = !((top_k.is_none() && top_p.is_none())
             || self.states.any_greedy(&rows.slots)
             || self.states.any_explicit_seed(&rows.slots));
-        let (sampled, processed) = match (&mut self.flashinfer, fused_eligible) {
+        let (sampled, processed, fused) = match (&mut self.flashinfer, fused_eligible) {
             (Some(fused), true) => {
                 let sampled = fused.sample(&processed, top_k.as_ref(), top_p.as_ref())?;
-                (sampled, processed)
+                (sampled, processed, true)
             }
             _ => {
                 let processed = topk_topp::apply_top_k_top_p(
@@ -279,7 +282,7 @@ impl Sampler {
                     self.states.seeds.gpu(),
                     &rows.pos,
                 )?;
-                (sampled, processed)
+                (sampled, processed, false)
             }
         };
         let logprobs = match dims {
@@ -300,6 +303,7 @@ impl Sampler {
             sampled,
             logprobs,
             processed_logits: processed,
+            fused,
         })
     }
 

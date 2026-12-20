@@ -16,6 +16,7 @@ mod support;
 
 use std::path::Path;
 
+use serde_json::json;
 use vllm_loader::Checkpoint;
 use vllm_model::{TextConfig, TpRank};
 use vllm_runner::kv_cache::{GroupRole, KvLayout, MixerPlacement};
@@ -126,17 +127,28 @@ fn runner_reproduces_the_tape_run() {
                 num_blocks: NUM_BLOCKS,
                 max_num_batched_tokens: MAX_NUM_BATCHED_TOKENS,
                 max_model_len: MAX_MODEL_LEN,
-                num_logprobs: NUM_LOGPROBS,
             };
             let rank = group.rank();
+            let route = setup.route_sampling()?;
             let generations: Vec<Generation> = setup.with_runner(|runner| {
                 requests
                     .iter()
                     .map(|r| {
+                        // The Phase-2 parity client's body: greedy, 20 logprobs.
+                        let params = route.params(
+                            &json!({
+                                "max_tokens": r.tokens.len(),
+                                "ignore_eos": true,
+                                "temperature": 0.0,
+                                "logprobs": NUM_LOGPROBS,
+                            }),
+                            r.prompt.len(),
+                        )?;
                         let g = runner.generate(&GenerateRequest {
                             prompt_token_ids: &r.prompt,
-                            max_tokens: r.tokens.len(),
-                            ignore_eos: true,
+                            params: &params,
+                            forced_output: None,
+                            record: false,
                         })?;
                         eprintln!(
                             "rank {rank} {}: {} + {} tokens in {:.1} s",

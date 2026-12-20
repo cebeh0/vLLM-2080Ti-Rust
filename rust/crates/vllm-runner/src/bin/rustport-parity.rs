@@ -2,21 +2,29 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Greedy results of the Rust runtime for the parity set, in the format of
-//! `rust/parity/reference.py`, so `compare.py` checks them against the
-//! reference's.
+//! Results of the Rust runtime for the parity sets, in the format of
+//! `rust/parity/reference.py`, so `compare.py` and `spread.py` check them
+//! against the reference's.
 //!
-//! The requests (prompt token ids, `max_tokens`, `ignore_eos`) come from a
-//! result file of `reference.py`: the reference server tokenized them. The
-//! route is the parity server's (`rust/parity/server.sh`): TP over the
+//! The requests come from a result file of the reference: prompt token ids
+//! (the reference server tokenized them), `max_tokens`, `ignore_eos` and,
+//! for the sampling set (`sampling.py`), the request body's sampling fields
+//! and the check (`exact`, `forced`, `distribution`). A Phase-2 record is a
+//! greedy request with 20 logprobs. The port turns the fields into sampling
+//! parameters as the reference's server does (`RouteSampling`). Forced
+//! requests commit the reference's output tokens. With `--record` every
+//! result also carries per position the port's own token, its sampling
+//! path and the sha256 of the logits it drew from.
+//!
+//! The route is the parity server's (`rust/parity/server.sh`): TP over the
 //! given devices, one request at a time, chunked prefill of 4096 tokens,
-//! `max_model_len` 1048576, 20 logprobs, one process per rank. This process
-//! is rank 0 and writes the results; it starts the other ranks as copies of
-//! itself with the same arguments.
+//! `max_model_len` 1048576, one process per rank. This process is rank 0
+//! and writes the results; it starts the other ranks as copies of itself
+//! with the same arguments.
 //!
 //! Usage: rustport-parity --requests REF.jsonl --out OUT.jsonl
 //!            [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR]
-//!            [--devices 0,1] [--num-blocks 668] [--only ID,...]
+//!            [--devices 0,1] [--num-blocks 668] [--only ID,...] [--record]
 //!
 //! The directories default to `RUSTPORT_MODEL_DIR`, `RUSTPORT_TRITON_AOT`
 //! and `RUSTPORT_HUMMING_AOT` (as `scripts/cargo-in-reference.sh` sets
@@ -30,7 +38,7 @@ use std::process::ExitCode;
 
 use vllm_loader::Checkpoint;
 use vllm_model::TextConfig;
-use vllm_runner::parity::{read_requests, ParityRequest, ParityResult};
+use vllm_runner::parity::{read_requests, Check, ParityRequest, ParityResult};
 use vllm_runner::rank::{RankSetup, RouteFiles};
 use vllm_runner::runner::GenerateRequest;
 use vllm_sys::dist::{run_ranks, ProcessGroup};
@@ -39,7 +47,6 @@ use vllm_sys::{Error, Result};
 
 const MAX_NUM_BATCHED_TOKENS: i64 = 4096;
 const MAX_MODEL_LEN: i64 = 1_048_576;
-const NUM_LOGPROBS: i64 = 20;
 const NUM_BLOCKS: usize = 668;
 
 #[derive(Debug)]
@@ -50,11 +57,12 @@ struct Args {
     devices: Vec<i32>,
     num_blocks: usize,
     only: Vec<String>,
+    record: bool,
 }
 
 const USAGE: &str = "usage: rustport-parity --requests REF.jsonl --out OUT.jsonl \
 [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1] \
-[--num-blocks 668] [--only ID,...]";
+[--num-blocks 668] [--only ID,...] [--record]";
 
 fn parse_args() -> Result<Args> {
     let mut requests = None;
@@ -66,6 +74,7 @@ fn parse_args() -> Result<Args> {
     let mut devices = vec![0, 1];
     let mut num_blocks = NUM_BLOCKS;
     let mut only = Vec::new();
+    let mut record = false;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let mut value = || {
@@ -95,6 +104,7 @@ fn parse_args() -> Result<Args> {
                     .map_err(|_| Error::new(format!("--num-blocks {v:?}")))?
             }
             "--only" => only = value()?.split(',').map(str::to_owned).collect(),
+            "--record" => record = true,
             "-h" | "--help" => return Err(Error::new(USAGE)),
             other => return Err(Error::new(format!("unknown argument {other:?}\n{USAGE}"))),
         }
@@ -113,23 +123,42 @@ fn parse_args() -> Result<Args> {
         devices,
         num_blocks,
         only,
+        record,
     })
 }
 
 /// Runs the requests on this process's rank; rank 0 writes the results.
-fn run_rank(setup: &RankSetup<'_>, requests: &[ParityRequest], out: &Path) -> Result<()> {
+fn run_rank(
+    setup: &RankSetup<'_>,
+    requests: &[ParityRequest],
+    out: &Path,
+    record: bool,
+) -> Result<()> {
     let mut writer = if setup.group.rank() == 0 {
         let file = File::create(out).map_err(|e| Error::new(format!("{}: {e}", out.display())))?;
         Some(BufWriter::new(file))
     } else {
         None
     };
+    let route = setup.route_sampling()?;
+    // Every request's parameters first: a body the port cannot serve stops
+    // the run before the model loads.
+    let params = requests
+        .iter()
+        .map(|r| {
+            route
+                .params(&r.sampling_body(), r.prompt_token_ids.len())
+                .map_err(|e| Error::new(format!("{}: {e}", r.id)))
+        })
+        .collect::<Result<Vec<_>>>()?;
     setup.with_runner(|runner| {
-        for request in requests {
+        for (request, params) in requests.iter().zip(&params) {
             let generation = runner.generate(&GenerateRequest {
                 prompt_token_ids: &request.prompt_token_ids,
-                max_tokens: request.max_tokens,
-                ignore_eos: request.ignore_eos,
+                params,
+                forced_output: (request.check == Check::Forced)
+                    .then_some(request.reference_output.as_slice()),
+                record,
             })?;
             let Some(writer) = writer.as_mut() else {
                 continue;
@@ -140,6 +169,7 @@ fn run_rank(setup: &RankSetup<'_>, requests: &[ParityRequest], out: &Path) -> Re
                 finish_reason: generation.finish_reason,
                 top_logprobs: generation.top_logprobs,
                 wall_s: generation.wall_s,
+                steps: generation.steps,
             };
             writeln!(writer, "{}", result.to_json_line())
                 .and_then(|()| writer.flush())
@@ -190,9 +220,8 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
         num_blocks: args.num_blocks,
         max_num_batched_tokens: MAX_NUM_BATCHED_TOKENS,
         max_model_len: MAX_MODEL_LEN,
-        num_logprobs: NUM_LOGPROBS,
     };
-    run_rank(&setup, &requests, &args.out)
+    run_rank(&setup, &requests, &args.out, args.record)
 }
 
 fn main() -> ExitCode {

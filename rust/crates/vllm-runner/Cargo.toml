@@ -4,7 +4,7 @@
 
 [package]
 name = "vllm-runner"
-description = "Model runner of the route: KV cache, step inputs, greedy generation and the parity runner"
+description = "Model runner of the route: KV cache, step inputs, generation with the sampler and the parity runner"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ rust-version.workspace = true
 
 [dependencies]
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+sha2 = "0.10"
 vllm-loader = { path = "../vllm-loader" }
 vllm-model = { path = "../vllm-model" }
 vllm-sys = { path = "../vllm-sys" }
