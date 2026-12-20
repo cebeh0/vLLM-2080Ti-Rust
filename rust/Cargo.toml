@@ -4,7 +4,7 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/vllm-sys", "crates/vllm-loader"]
+members = ["crates/vllm-sys", "crates/vllm-loader", "crates/vllm-model"]
 
 [workspace.package]
 version = "0.1.0"
@@ -26,3 +26,8 @@ unimplemented = "deny"
 
 [profile.release]
 debug = 1
+
+# The weight tests hash gigabytes of parameters; unoptimized SHA-256 would
+# dominate their run time.
+[profile.dev.package.sha2]
+opt-level = 3

@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The Qwen4-Exp text model of the parity route (`vllm/models/qwen4_exp/nvidia`
+//! of the reference image) on one tensor-parallel rank: configuration,
+//! weights as the reference holds them after loading, and the forward.
+
+pub mod config;
+pub mod embedding;
+pub mod hc;
+pub mod humming;
+pub mod ops;
+pub mod runtime;
+pub mod weights;
+
+pub use config::{LayerType, RopeParameters, TextConfig};
+pub use runtime::Runtime;
+pub use weights::{ModelWeights, TpRank, WeightLoader};

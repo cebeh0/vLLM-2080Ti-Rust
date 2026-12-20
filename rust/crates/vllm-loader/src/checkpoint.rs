@@ -34,6 +34,74 @@ impl HostTensor {
     pub fn to_tensor(&self, device: Device) -> Result<Tensor> {
         Tensor::from_bytes(&self.bytes, &self.sizes(), self.dtype, device)
     }
+
+    /// `tensor.narrow(dim, start, len)`, copied into a new row-major tensor.
+    pub fn narrow(&self, dim: usize, start: usize, len: usize) -> Result<HostTensor> {
+        let in_range = start
+            .checked_add(len)
+            .is_some_and(|end| dim < self.shape.len() && end <= self.shape[dim]);
+        if !in_range {
+            return Err(Error::new(format!(
+                "narrow({dim}, {start}, {len}) out of range for shape {:?}",
+                self.shape
+            )));
+        }
+        let elem = self.dtype.size_in_bytes();
+        let inner = self.shape[dim + 1..].iter().product::<usize>() * elem;
+        let outer: usize = self.shape[..dim].iter().product();
+        if outer * self.shape[dim] * inner != self.bytes.len() {
+            return Err(Error::new(format!(
+                "{} bytes for shape {:?} of {:?}",
+                self.bytes.len(),
+                self.shape,
+                self.dtype
+            )));
+        }
+        let run = len * inner;
+        let stride = self.shape[dim] * inner;
+        let mut bytes = Vec::with_capacity(outer * run);
+        for o in 0..outer {
+            let from = o * stride + start * inner;
+            bytes.extend_from_slice(&self.bytes[from..from + run]);
+        }
+        let mut shape = self.shape.clone();
+        shape[dim] = len;
+        Ok(HostTensor {
+            dtype: self.dtype,
+            shape,
+            bytes,
+        })
+    }
+
+    /// `torch.cat(parts, dim=0)`: parts of one dtype whose shapes agree after
+    /// dimension 0.
+    pub fn cat_rows(parts: &[HostTensor]) -> Result<HostTensor> {
+        let first = parts
+            .first()
+            .ok_or_else(|| Error::new("cat_rows of no tensors"))?;
+        if first.shape.is_empty() {
+            return Err(Error::new("cat_rows of zero-dimensional tensors"));
+        }
+        let mut rows = 0;
+        let mut bytes = Vec::with_capacity(parts.iter().map(|p| p.bytes.len()).sum());
+        for part in parts {
+            if part.dtype != first.dtype || part.shape.get(1..) != first.shape.get(1..) {
+                return Err(Error::new(format!(
+                    "cat_rows: {:?} {:?} does not fit {:?} {:?}",
+                    part.dtype, part.shape, first.dtype, first.shape
+                )));
+            }
+            rows += part.shape[0];
+            bytes.extend_from_slice(&part.bytes);
+        }
+        let mut shape = first.shape.clone();
+        shape[0] = rows;
+        Ok(HostTensor {
+            dtype: first.dtype,
+            shape,
+            bytes,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -184,4 +252,45 @@ fn files_name(files: &[SafetensorsFile], i: usize) -> String {
         .get(i)
         .map(|f| f.path().display().to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn iota(shape: &[usize]) -> HostTensor {
+        let n: usize = shape.iter().product();
+        HostTensor {
+            dtype: DType::U8,
+            shape: shape.to_vec(),
+            bytes: (0..n).map(|i| i as u8).collect(),
+        }
+    }
+
+    #[test]
+    fn narrow_takes_the_torch_slice() {
+        let t = iota(&[2, 3, 4]);
+        let rows = t.narrow(1, 1, 2).unwrap();
+        assert_eq!(rows.shape, [2, 2, 4]);
+        assert_eq!(
+            rows.bytes,
+            [4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 18, 19, 20, 21, 22, 23]
+        );
+        let cols = t.narrow(2, 3, 1).unwrap();
+        assert_eq!(cols.shape, [2, 3, 1]);
+        assert_eq!(cols.bytes, [3, 7, 11, 15, 19, 23]);
+        assert!(t.narrow(1, 2, 2).is_err());
+        assert!(t.narrow(3, 0, 1).is_err());
+    }
+
+    #[test]
+    fn cat_rows_appends_along_dim_zero() {
+        let a = iota(&[1, 2]);
+        let b = iota(&[2, 2]);
+        let c = HostTensor::cat_rows(&[a.clone(), b]).unwrap();
+        assert_eq!(c.shape, [3, 2]);
+        assert_eq!(c.bytes, [0, 1, 0, 1, 2, 3]);
+        assert!(HostTensor::cat_rows(&[a, iota(&[1, 3])]).is_err());
+        assert!(HostTensor::cat_rows(&[]).is_err());
+    }
 }

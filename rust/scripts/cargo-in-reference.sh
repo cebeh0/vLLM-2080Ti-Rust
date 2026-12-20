@@ -25,6 +25,10 @@
 #   RUSTPORT_TRITON_AOT kernels-aot Triton output of the route, mounted
 #                       read-only at the same path and passed on (default
 #                       target/aot-route/triton of this workspace)
+#   RUSTPORT_HUMMING_AOT
+#                       kernels-aot Humming output of the route, mounted
+#                       read-only at the same path and passed on (default
+#                       target/aot-route/humming of this workspace)
 #   RUSTPORT_REFERENCE_CACHE
 #                       cache directory of the reference run (Triton cache,
 #                       FlashInfer JIT modules), mounted read-only at
@@ -59,6 +63,10 @@ fi
 triton_aot=${RUSTPORT_TRITON_AOT:-$workspace/target/aot-route/triton}
 if [[ -d $triton_aot ]]; then
     cache_args+=(-v "$triton_aot:$triton_aot:ro" -e RUSTPORT_TRITON_AOT="$triton_aot")
+fi
+humming_aot=${RUSTPORT_HUMMING_AOT:-$workspace/target/aot-route/humming}
+if [[ -d $humming_aot ]]; then
+    cache_args+=(-v "$humming_aot:$humming_aot:ro" -e RUSTPORT_HUMMING_AOT="$humming_aot")
 fi
 parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
 if [[ -d $parity_dir ]]; then

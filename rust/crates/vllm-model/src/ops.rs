@@ -1,0 +1,331 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The aten operators the model calls, through the libtorch dispatcher of
+//! the reference image, with the argument lists of their schemas (defaults
+//! written out). Views stay views: the Triton kernels after them specialize
+//! on strides and pointer alignment, so the port takes the same views the
+//! reference takes.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use vllm_sys::{Arg, DType, Device, Error, Operator, Result, Tensor, Value};
+
+/// The operator `name.overload`, looked up once per process.
+pub fn op(name: &str, overload: &str) -> Result<&'static Operator> {
+    static OPS: OnceLock<Mutex<HashMap<(String, String), &'static Operator>>> = OnceLock::new();
+    let ops = OPS.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (name.to_owned(), overload.to_owned());
+    let mut map = ops
+        .lock()
+        .map_err(|_| Error::new("operator table lock poisoned"))?;
+    if let Some(&found) = map.get(&key) {
+        return Ok(found);
+    }
+    // Operator handles live for the whole process (the dispatcher's table
+    // does too); leaking one per distinct operator bounds the memory.
+    let found: &'static Operator = Box::leak(Box::new(Operator::find(name, overload)?));
+    map.insert(key, found);
+    Ok(found)
+}
+
+/// Calls `name.overload` and returns its single tensor result.
+pub fn call_tensor(name: &str, overload: &str, args: &[Arg<'_>]) -> Result<Tensor> {
+    let values = op(name, overload)?.call(args)?;
+    let mut values = values.into_iter();
+    match (values.next(), values.next()) {
+        (Some(Value::Tensor(t)), None) => Ok(t),
+        (first, _) => Err(Error::new(format!(
+            "{name}.{overload} returned {first:?}, expected one tensor"
+        ))),
+    }
+}
+
+/// Calls `name.overload` and returns its tensor-list result.
+pub fn call_tensors(name: &str, overload: &str, args: &[Arg<'_>]) -> Result<Vec<Tensor>> {
+    let values = op(name, overload)?.call(args)?;
+    let mut values = values.into_iter();
+    match (values.next(), values.next()) {
+        (Some(Value::TensorList(t)), None) => Ok(t),
+        (first, _) => Err(Error::new(format!(
+            "{name}.{overload} returned {first:?}, expected a tensor list"
+        ))),
+    }
+}
+
+/// Calls an operator whose results are not needed (in-place and out ops).
+pub fn call_void(name: &str, overload: &str, args: &[Arg<'_>]) -> Result<()> {
+    op(name, overload)?.call(args).map(drop)
+}
+
+/// `torch.empty(sizes, dtype=, device=)`.
+pub fn empty(sizes: &[i64], dtype: DType, device: Device) -> Result<Tensor> {
+    Tensor::empty(sizes, dtype, device)
+}
+
+/// `x.new_empty(sizes)`: dtype and device of `x`.
+pub fn new_empty(x: &Tensor, sizes: &[i64]) -> Result<Tensor> {
+    Tensor::empty(sizes, x.dtype()?, x.device()?)
+}
+
+/// `F.linear(x, weight)` without bias (`aten::linear`, cuBLAS/cuBLASLt).
+pub fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::linear",
+        "",
+        &[Arg::Tensor(x), Arg::Tensor(weight), Arg::None],
+    )
+}
+
+/// `x.split(sizes, dim)` (`aten::split_with_sizes`): views.
+pub fn split_with_sizes(x: &Tensor, sizes: &[i64], dim: i64) -> Result<Vec<Tensor>> {
+    call_tensors(
+        "aten::split_with_sizes",
+        "",
+        &[Arg::Tensor(x), Arg::IntList(sizes), Arg::Int(dim)],
+    )
+}
+
+/// `x.chunk(chunks, dim)`: views.
+pub fn chunk(x: &Tensor, chunks: i64, dim: i64) -> Result<Vec<Tensor>> {
+    call_tensors(
+        "aten::chunk",
+        "",
+        &[Arg::Tensor(x), Arg::Int(chunks), Arg::Int(dim)],
+    )
+}
+
+/// `x.reshape(shape)`: a view where possible.
+pub fn reshape(x: &Tensor, shape: &[i64]) -> Result<Tensor> {
+    call_tensor("aten::reshape", "", &[Arg::Tensor(x), Arg::IntList(shape)])
+}
+
+/// `x.view(shape)`.
+pub fn view(x: &Tensor, shape: &[i64]) -> Result<Tensor> {
+    call_tensor("aten::view", "", &[Arg::Tensor(x), Arg::IntList(shape)])
+}
+
+/// `x.view(dtype)`.
+pub fn view_dtype(x: &Tensor, dtype: DType) -> Result<Tensor> {
+    call_tensor(
+        "aten::view",
+        "dtype",
+        &[Arg::Tensor(x), Arg::ScalarType(dtype)],
+    )
+}
+
+/// `x.transpose(dim0, dim1)`.
+pub fn transpose(x: &Tensor, dim0: i64, dim1: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::transpose",
+        "int",
+        &[Arg::Tensor(x), Arg::Int(dim0), Arg::Int(dim1)],
+    )
+}
+
+/// `x.to(dtype)` (`aten::to.dtype`; returns `x` itself when it already has
+/// the dtype).
+pub fn to_dtype(x: &Tensor, dtype: DType) -> Result<Tensor> {
+    call_tensor(
+        "aten::to",
+        "dtype",
+        &[
+            Arg::Tensor(x),
+            Arg::ScalarType(dtype),
+            Arg::Bool(false),
+            Arg::Bool(false),
+            Arg::None,
+        ],
+    )
+}
+
+/// `x.unsqueeze(dim)`.
+pub fn unsqueeze(x: &Tensor, dim: i64) -> Result<Tensor> {
+    call_tensor("aten::unsqueeze", "", &[Arg::Tensor(x), Arg::Int(dim)])
+}
+
+/// `x.squeeze(dim)`.
+pub fn squeeze_dim(x: &Tensor, dim: i64) -> Result<Tensor> {
+    call_tensor("aten::squeeze", "dim", &[Arg::Tensor(x), Arg::Int(dim)])
+}
+
+/// `x.select(dim, index)` (`x[index]` along `dim`).
+pub fn select(x: &Tensor, dim: i64, index: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::select",
+        "int",
+        &[Arg::Tensor(x), Arg::Int(dim), Arg::Int(index)],
+    )
+}
+
+/// `x[start:end]` along `dim` (`aten::slice.Tensor`, step 1); `None` bounds
+/// as in Python.
+pub fn slice(x: &Tensor, dim: i64, start: Option<i64>, end: Option<i64>) -> Result<Tensor> {
+    let bound = |b: Option<i64>| b.map_or(Arg::None, Arg::Int);
+    call_tensor(
+        "aten::slice",
+        "Tensor",
+        &[
+            Arg::Tensor(x),
+            Arg::Int(dim),
+            bound(start),
+            bound(end),
+            Arg::Int(1),
+        ],
+    )
+}
+
+/// `x.flatten(start_dim, end_dim)`.
+pub fn flatten(x: &Tensor, start_dim: i64, end_dim: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::flatten",
+        "using_ints",
+        &[Arg::Tensor(x), Arg::Int(start_dim), Arg::Int(end_dim)],
+    )
+}
+
+/// `dst.copy_(src, non_blocking)`.
+pub fn copy_(dst: &Tensor, src: &Tensor, non_blocking: bool) -> Result<()> {
+    call_void(
+        "aten::copy_",
+        "",
+        &[Arg::Tensor(dst), Arg::Tensor(src), Arg::Bool(non_blocking)],
+    )
+}
+
+/// `c10::MemoryFormat::Contiguous`, passed as int like every enum IValue.
+const MEMORY_FORMAT_CONTIGUOUS: i64 = 0;
+
+/// `x.contiguous()`: `x` itself when already contiguous.
+pub fn contiguous(x: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::contiguous",
+        "",
+        &[Arg::Tensor(x), Arg::Int(MEMORY_FORMAT_CONTIGUOUS)],
+    )
+}
+
+/// `x.repeat(repeats)`.
+pub fn repeat(x: &Tensor, repeats: &[i64]) -> Result<Tensor> {
+    call_tensor("aten::repeat", "", &[Arg::Tensor(x), Arg::IntList(repeats)])
+}
+
+/// `torch.cat(tensors, dim)`.
+pub fn cat(tensors: &[&Tensor], dim: i64) -> Result<Tensor> {
+    call_tensor("aten::cat", "", &[Arg::TensorList(tensors), Arg::Int(dim)])
+}
+
+/// `x.narrow(dim, start, length)`: a view.
+pub fn narrow(x: &Tensor, dim: i64, start: i64, length: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::narrow",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::Int(dim),
+            Arg::Int(start),
+            Arg::Int(length),
+        ],
+    )
+}
+
+/// `torch.arange(start, end, step, dtype=, device=)`
+/// (`aten::arange.start_step`).
+pub fn arange_start_step(
+    start: i64,
+    end: i64,
+    step: i64,
+    dtype: DType,
+    device: Device,
+) -> Result<Tensor> {
+    call_tensor(
+        "aten::arange",
+        "start_step",
+        &[
+            Arg::Int(start),
+            Arg::Int(end),
+            Arg::Int(step),
+            Arg::ScalarType(dtype),
+            Arg::None,
+            Arg::Device(device),
+            Arg::None,
+        ],
+    )
+}
+
+/// `torch.arange(end, dtype=, device=)`.
+pub fn arange(end: i64, dtype: DType, device: Device) -> Result<Tensor> {
+    call_tensor(
+        "aten::arange",
+        "",
+        &[
+            Arg::Int(end),
+            Arg::ScalarType(dtype),
+            Arg::None,
+            Arg::Device(device),
+            Arg::None,
+        ],
+    )
+}
+
+/// `x / other` for a Python number (`aten::div.Scalar`).
+pub fn div_scalar(x: &Tensor, other: f64) -> Result<Tensor> {
+    call_tensor("aten::div", "Scalar", &[Arg::Tensor(x), Arg::Double(other)])
+}
+
+/// `x * other` for a Python number (`aten::mul.Scalar`).
+pub fn mul_scalar(x: &Tensor, other: f64) -> Result<Tensor> {
+    call_tensor("aten::mul", "Scalar", &[Arg::Tensor(x), Arg::Double(other)])
+}
+
+/// `base ** exponent` for a Python number `base` (`aten::pow.Scalar`).
+pub fn scalar_pow(base: f64, exponent: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::pow",
+        "Scalar",
+        &[Arg::Double(base), Arg::Tensor(exponent)],
+    )
+}
+
+/// `x.reciprocal()`.
+pub fn reciprocal(x: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::reciprocal", "", &[Arg::Tensor(x)])
+}
+
+/// `x.cos()`.
+pub fn cos(x: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::cos", "", &[Arg::Tensor(x)])
+}
+
+/// `x.sin()`.
+pub fn sin(x: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::sin", "", &[Arg::Tensor(x)])
+}
+
+/// `torch.einsum(equation, *operands)` with two operands: what
+/// `torch.functional.einsum` passes to `_VF.einsum` (no contraction path).
+pub fn einsum(equation: &str, operands: &[&Tensor]) -> Result<Tensor> {
+    call_tensor(
+        "aten::einsum",
+        "",
+        &[Arg::Str(equation), Arg::TensorList(operands), Arg::None],
+    )
+}
+
+/// `torch.full(sizes, value, dtype=, device=)` (`aten::full`).
+pub fn full(sizes: &[i64], value: f64, dtype: DType, device: Device) -> Result<Tensor> {
+    call_tensor(
+        "aten::full",
+        "",
+        &[
+            Arg::IntList(sizes),
+            Arg::Double(value),
+            Arg::ScalarType(dtype),
+            Arg::None,
+            Arg::Device(device),
+            Arg::None,
+        ],
+    )
+}

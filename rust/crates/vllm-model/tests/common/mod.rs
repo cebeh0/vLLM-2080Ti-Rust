@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! Helpers shared by the model tests: the checkpoint of the route and the
+//! tape run of the parity reference (`rust/parity/run_tape.sh`, run
+//! `p2-tape`), whose weight manifest and module outputs the tests compare
+//! against.
+
+// Each test binary uses a subset of these helpers.
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value as Json;
+use vllm_loader::SafetensorsFile;
+
+/// The checkpoint of the route (`RUSTPORT_MODEL_DIR`, set by
+/// `scripts/cargo-in-reference.sh`).
+pub fn model_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_MODEL_DIR")
+            .expect("RUSTPORT_MODEL_DIR (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
+/// The kernels-aot Humming output of the route (`RUSTPORT_HUMMING_AOT`).
+pub fn humming_aot_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_HUMMING_AOT")
+            .expect("RUSTPORT_HUMMING_AOT (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
+/// The kernels-aot Triton output of the route (`RUSTPORT_TRITON_AOT`).
+pub fn triton_aot_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_TRITON_AOT")
+            .expect("RUSTPORT_TRITON_AOT (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
+/// The trace directory of the tape run `p2-tape` under
+/// `RUSTPORT_PARITY_DIR`.
+pub fn tape_trace_dir() -> PathBuf {
+    let parity = std::env::var("RUSTPORT_PARITY_DIR")
+        .expect("RUSTPORT_PARITY_DIR (run through scripts/cargo-in-reference.sh)");
+    Path::new(&parity).join("p2-tape").join("trace")
+}
+
+/// One record of the tape's weight manifest (`weights/rank<r>.jsonl`): a
+/// parameter or buffer of the reference model after loading.
+#[derive(Debug, Clone)]
+pub struct ManifestEntry {
+    pub kind: String,
+    pub name: String,
+    pub shape: Vec<i64>,
+    pub strides: Vec<i64>,
+    pub dtype: String,
+    pub alias: bool,
+    pub sha256: String,
+}
+
+/// The weight manifest of `rank`, by name.
+pub fn weight_manifest(rank: usize) -> BTreeMap<String, ManifestEntry> {
+    let path = tape_trace_dir()
+        .join("weights")
+        .join(format!("rank{rank}.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let ints = |v: &Json| -> Vec<i64> {
+        v.as_array()
+            .map(|a| a.iter().map(|x| x.as_i64().unwrap()).collect())
+            .unwrap_or_default()
+    };
+    text.lines()
+        .map(|line| {
+            let r: Json = serde_json::from_str(line).unwrap();
+            let e = ManifestEntry {
+                kind: r["kind"].as_str().unwrap().to_owned(),
+                name: r["name"].as_str().unwrap().to_owned(),
+                shape: ints(&r["T"]),
+                strides: ints(&r["s"]),
+                dtype: r["dt"].as_str().unwrap().to_owned(),
+                alias: r["alias"].as_bool().unwrap_or(false),
+                sha256: r["sha256"].as_str().unwrap_or_default().to_owned(),
+            };
+            (e.name.clone(), e)
+        })
+        .collect()
+}
+
+/// The module outputs dumped in one recorded step: module name to file, in
+/// event order (`tape/<label>/rank<r>/step<k>/<event>-<module>.safetensors`).
+#[derive(Debug)]
+pub struct StepDumps {
+    pub dir: PathBuf,
+    pub files: Vec<(u64, String, PathBuf)>,
+}
+
+impl StepDumps {
+    pub fn open(label: &str, rank: usize, step: &str) -> Self {
+        let dir = tape_trace_dir()
+            .join("tape")
+            .join(label)
+            .join(format!("rank{rank}"))
+            .join(step);
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let Some(stem) = name.strip_suffix(".safetensors") else {
+                continue;
+            };
+            let (event, module) = stem.split_once('-').unwrap();
+            files.push((event.parse().unwrap(), module.to_owned(), path));
+        }
+        files.sort();
+        Self { dir, files }
+    }
+
+    /// The dumps of `module`, in event order (a module that runs more than
+    /// once per step has several).
+    pub fn of(&self, module: &str) -> Vec<SafetensorsFile> {
+        self.files
+            .iter()
+            .filter(|(_, m, _)| m == module)
+            .map(|(_, _, p)| SafetensorsFile::open(p).unwrap())
+            .collect()
+    }
+
+    /// The single dump of `module`.
+    pub fn one(&self, module: &str) -> SafetensorsFile {
+        let mut all = self.of(module);
+        assert_eq!(
+            all.len(),
+            1,
+            "{module}: {} dumps in {}",
+            all.len(),
+            self.dir.display()
+        );
+        all.remove(0)
+    }
+}
+
+/// Tensor `key` of a dump, uploaded to `device`.
+pub fn dump_tensor(
+    file: &SafetensorsFile,
+    key: &str,
+    device: vllm_sys::Device,
+) -> vllm_sys::Tensor {
+    let info = file.info(key).unwrap();
+    let sizes: Vec<i64> = info.shape.iter().map(|&d| d as i64).collect();
+    vllm_sys::Tensor::from_bytes(&file.read(key).unwrap(), &sizes, info.dtype, device).unwrap()
+}
+
+/// Compares `actual` with tensor `key` of a dump bit for bit; on a mismatch
+/// describes it (shape, number of differing elements, largest absolute
+/// difference).
+pub fn compare_with_dump(
+    what: &str,
+    actual: &vllm_sys::Tensor,
+    file: &SafetensorsFile,
+    key: &str,
+) -> Option<String> {
+    use vllm_sys::DType;
+    let info = file.info(key).unwrap();
+    let sizes: Vec<i64> = info.shape.iter().map(|&d| d as i64).collect();
+    let (actual_sizes, actual_dtype) = (actual.sizes().unwrap(), actual.dtype().unwrap());
+    if actual_sizes != sizes || actual_dtype != info.dtype {
+        return Some(format!(
+            "{what}: {actual_sizes:?} {actual_dtype:?}, reference {sizes:?} {:?}",
+            info.dtype
+        ));
+    }
+    let actual = vllm_model::ops::contiguous(actual).unwrap();
+    let expected_bytes = file.read(key).unwrap();
+    if actual.to_bytes().unwrap() == expected_bytes {
+        return None;
+    }
+    let as_f32 = |t: &vllm_sys::Tensor| -> Vec<f32> {
+        vllm_model::ops::to_dtype(t, DType::F32)
+            .unwrap()
+            .to_vec::<f32>()
+            .unwrap()
+    };
+    let expected = vllm_sys::Tensor::from_bytes(
+        &expected_bytes,
+        &sizes,
+        info.dtype,
+        actual.device().unwrap(),
+    )
+    .unwrap();
+    let (a, e) = (as_f32(&actual), as_f32(&expected));
+    let mut differing = 0usize;
+    let mut max_abs = 0f32;
+    let mut first = None;
+    for (i, (x, y)) in a.iter().zip(&e).enumerate() {
+        if x.to_bits() != y.to_bits() {
+            differing += 1;
+            max_abs = max_abs.max((x - y).abs());
+            first.get_or_insert((i, *x, *y));
+        }
+    }
+    Some(format!(
+        "{what}: {differing} of {} elements differ, max |diff| {max_abs}, first {first:?} (index, port, reference)",
+        a.len()
+    ))
+}
+
+/// The input ids of a recorded step: the ids argument of its
+/// `_C::vocab_parallel_embedding` call in the op tape.
+pub fn step_input_ids(label: &str, rank: usize, step: &str) -> Vec<i64> {
+    let path = tape_trace_dir()
+        .join("tape")
+        .join(label)
+        .join(format!("rank{rank}"))
+        .join(format!("{step}.jsonl"));
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    for line in text.lines() {
+        if !line.contains("\"_C::vocab_parallel_embedding.default\"") {
+            continue;
+        }
+        let r: Json = serde_json::from_str(line).unwrap();
+        if r["k"] != "op" {
+            continue;
+        }
+        return r["args"][1]["v"]
+            .as_array()
+            .expect("ids recorded with values")
+            .iter()
+            .map(|v| v.as_i64().unwrap())
+            .collect();
+    }
+    panic!("{}: no vocab_parallel_embedding call", path.display());
+}
