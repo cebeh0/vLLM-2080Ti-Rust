@@ -9,11 +9,13 @@ the plan's max_tokens) and disarms the hook. Each worker then holds the tape
 of the steps the plan names (tape/sitecustomize.py).
 
 Plan entries: ID[:max_tokens[:skip[:steps[:flags]]]], comma separated; flags
-is a string of d (dump module outputs), v (values of small integer GPU
-tensors) and w (weight manifest and module list, tape/sitecustomize.py). The
-default plan covers a short prefill with decode steps (dumped, with the weight
-manifest), a three-chunk prefill and the last chunk plus decode steps of a
-64K prompt.
+is a string of d (dump module outputs and QSA block selections), k (dump only
+the QSA block selections, small enough for long prompts), v (values of small
+integer GPU tensors) and w (weight manifest and module list,
+tape/sitecustomize.py). The default plan covers a short prefill with decode
+steps (dumped, with the weight manifest), a single-chunk prefill above the
+QSA indexer budget, a three-chunk prefill and the last chunk plus decode
+steps of a 64K prompt; all above the budget with their block selections.
 
 Usage: tape.py --model-dir DIR --served-name NAME --trace-dir DIR --out FILE
                [--plan PLAN] [--port 8000]
@@ -31,8 +33,9 @@ import prompts  # noqa: E402
 import reference  # noqa: E402
 
 DEFAULT_PLAN = ("short-sky-blue:4:0:4:dvw,"
-                "raw-repeat-9k:3:0:5:v,"
-                "very-long-64k:3:14:5:v")
+                "medium-04:4:0:4:vk,"
+                "raw-repeat-9k:3:0:5:vk,"
+                "very-long-64k:3:14:5:vk")
 
 
 def main() -> int:
@@ -61,7 +64,8 @@ def main() -> int:
             label = f"{pid}"
             with open(control, "w") as f:
                 json.dump({"label": label, "skip": skip, "steps": steps, "weights": "w" in flags,
-                           "dump": "d" in flags, "values": "v" in flags}, f)
+                           "dump": "d" in flags, "dump_topk": "k" in flags,
+                           "values": "v" in flags}, f)
             time.sleep(0.5)
             start = time.perf_counter()
             res = reference.generate(base, a.served_name, p, ids)

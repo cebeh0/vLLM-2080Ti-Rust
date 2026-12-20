@@ -12,16 +12,20 @@
 # executed.
 #
 # Recording is armed by the client through $RUSTPORT_TRACE_DIR/TAPE, a JSON
-# object {"label": str, "skip": int, "steps": int, "dump": bool, "values": bool}.
+# object {"label": str, "skip": int, "steps": int, "dump": bool, "dump_topk": bool,
+# "values": bool}.
 # For every new label each worker passes over `skip` calls of execute_model and
 # records the next `steps` calls (with the sample_tokens call that follows
 # each); steps are numbered from 1 including the skipped ones, into
 #   tape/<label>/rank<r>/step<k>.jsonl      one event per line, in call order:
 #     enter/exit  nn.Module forward of the model, by qualified name
 #     op          every dispatcher op (aten, vLLM custom ops, Humming,
-#                 custom all-reduce, c10d), with the ops inside Python-
-#                 implemented custom ops (the mode is re-entered for every
-#                 non-aten op)
+#                 custom all-reduce, c10d), with the ops inside custom ops
+#                 whose kernel is a Python function registered through
+#                 torch.library.Library.impl (vLLM's direct_register_custom_op):
+#                 for those the mode calls the Python function itself, with
+#                 the mode active. Ops with C++ kernels run without the mode
+#                 (re-entering it for the same op would recurse forever)
 #     triton      every Triton launch (CudaLauncher.__call__): kernel name,
 #                 grid, arguments
 #     ext         calls into Python extension modules of the vllm and
@@ -33,7 +37,8 @@
 #                 (qsa_indexer._topk, torch.ops._C.persistent_topk on SM75)
 #   tape/<label>/rank<r>/step<k>/<n>-<module>.safetensors  with "dump": the
 #                 tensors a module returned (out.0, out.1, ...), event n
-#   tape/<label>/rank<r>/step<k>/<n>-qsa_topk.safetensors  with "dump": the
+#   tape/<label>/rank<r>/step<k>/<n>-qsa_topk.safetensors  with "dump" or
+#                 "dump_topk" (without the module outputs, for long prompts): the
 #                 selection of topk event n (block_indices, visible_blocks).
 #                 It is not deterministic above the indexer budget
 #                 (docs/rust-port/BEFUND-PHASE2.md); the Rust forward replays
@@ -102,12 +107,13 @@ def _summ(x, values):
 
 
 class _Recorder:
-    def __init__(self, label, rank, step, dump, values, names):
+    def __init__(self, label, rank, step, dump, values, names, dump_topk=False):
         self.dir = os.path.join(_DIR, "tape", label, f"rank{rank}")
         os.makedirs(self.dir, exist_ok=True)
         self.step = step
         self.f = open(os.path.join(self.dir, f"step{step}.jsonl"), "w")
         self.dump = dump
+        self.dump_topk = dump or dump_topk
         self.values = values
         self.names = names
         self.n = 0
@@ -126,8 +132,30 @@ class _Recorder:
         self.f.close()
 
 
+# (schema name, overload name) -> {dispatch key: Python kernel} registered
+# through torch.library.Library.impl, filled from the moment torch.library
+# executes. Fake/Meta kernels arrive here too (Library._register_fake), so the
+# mode only takes the kernels of _PY_KERNEL_KEYS, in that order.
+_PY_KERNELS = {}
+_PY_KERNEL_KEYS = ("CUDA", "CompositeExplicitAutograd", "CompositeImplicitAutograd")
+
+
+def _install_library_recorder(module) -> None:
+    impl = module.Library.impl
+
+    def recording_impl(self, op_name, fn, dispatch_key="", *args, **kwargs):
+        name = op_name if isinstance(op_name, str) else getattr(op_name, "__name__", "")
+        if callable(fn) and not kwargs.get("with_keyset", False):
+            base, _, overload = name.partition(".")
+            qualified = base if "::" in base else f"{self.ns}::{base}"
+            key = dispatch_key or getattr(self, "dispatch_key", "") or "CompositeImplicitAutograd"
+            _PY_KERNELS.setdefault((qualified, overload or "default"), {})[key] = fn
+        return impl(self, op_name, fn, dispatch_key, *args, **kwargs)
+
+    module.Library.impl = recording_impl
+
+
 def _make_mode():
-    import torch
     from torch.utils._python_dispatch import TorchDispatchMode
 
     passthrough = {"aten", "prims"}
@@ -140,11 +168,15 @@ def _make_mode():
             i = rec.event("op", name, args=rec.summ(args), kwargs=rec.summ(kwargs))
             rec.depth += 1
             try:
-                if func.namespace in passthrough:
+                kernel = None
+                if func.namespace not in passthrough:
+                    kernels = _PY_KERNELS.get((func._schema.name, func._overloadname), {})
+                    kernel = next((kernels[k] for k in _PY_KERNEL_KEYS if k in kernels), None)
+                if kernel is None:
                     out = func(*args, **kwargs)
                 else:
                     with self:
-                        out = func(*args, **kwargs)
+                        out = kernel(*args, **kwargs)
             finally:
                 rec.depth -= 1
             rec.event("ret", name, of=i, out=rec.summ(out))
@@ -273,7 +305,7 @@ def _install_topk_recorder(module) -> None:
                                      block_indices]))
         out = topk(logits, visible_blocks, token_topk, compress_ratio, block_indices,
                    topk_workspace)
-        if rec.dump:
+        if rec.dump_topk:
             from safetensors.torch import save_file
 
             d = os.path.join(rec.dir, f"step{rec.step}")
@@ -381,7 +413,7 @@ def _install_runner(mr) -> None:
         names = {id(m): n for n, m in runner.get_model().named_modules()}
         suffix = "" if what == "execute_model" else ".sample"
         rec = _Recorder(_State.label, rank, f"{_State.step}{suffix}", bool(ctl.get("dump")),
-                        bool(ctl.get("values")), names)
+                        bool(ctl.get("values")), names, bool(ctl.get("dump_topk")))
         return rec
 
     def run(what, orig, runner, args, kwargs):
@@ -416,6 +448,7 @@ def _install_runner(mr) -> None:
 
 
 _AFTER_IMPORT = {
+    "torch.library": _install_library_recorder,
     "vllm.v1.worker.gpu.model_runner": _install_runner,
     "triton.backends.nvidia.driver": _install_triton_launcher,
     "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer": _install_topk_recorder,
