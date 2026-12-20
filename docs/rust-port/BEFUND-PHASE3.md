@@ -252,6 +252,51 @@ Ausgewertet hat `rust/parity/sampling_compare.py`.
 
 **Prüfungen auf ki-rig:** `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` und `cargo test --workspace` sind grün: 116 Tests. Darunter sind die Greedy-Paritätstests von Phase 2, die jetzt über den Runner mit dem Sampler laufen.
 
+### Befund Baustein 9: Der Launcher sperrt NVFP4-KV außerhalb von `fast` mit DFlash2
+
+Geprüft am 2026-12-20 auf ki-rig mit `launcher.sh --print-config` der Referenzkopie (v0.3.5-post8). Profil `2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image.env`, TP2:
+
+| Modus | Spec-Decode | Ergebnis |
+|---|---|---|
+| `safe` | aus | abgelehnt: „NVFP4 KV requires Qwen4 NVFP4, SM75 TP2 x PP1, fast mode and DFlash2 n=7.“ |
+| `safe` | DFlash2 n = 7 | abgelehnt, gleiche Meldung |
+| `fast` | aus | abgelehnt, gleiche Meldung |
+| `fast` | DFlash2 n = 7 (`Qwen4-35B-A3B-Dflash2`) | angenommen: CUDA-Graphen `FULL_DECODE_ONLY`, `--kv-cache-dtype fp8` plus `VLLM_QWEN4_NVFP4_KV=1`, Chunks von 2 048 Token |
+
+- **Woher die Sperre kommt:** Sie steht nur im Launcher (`launcher.sh`, Prüfung vor dem Start). Der Python-Code im Image verlangt weder `fast` noch Spec-Decode:
+  - `qsa.py` schaltet die QSA-Schichten bei `VLLM_QWEN4_NVFP4_KV=1` auf `nvfp4`.
+  - `kv_cache_planning.py` verlangt für die kompakten Pools SM75, PP1, den Runner V2, das Layout BLNHC, kein erweiterbares KV und kein festes Blockbudget.
+- **Wie die Referenz die Route geprüft hat:** Die README der Route nennt Tests auf 2 × T10 mit DFlash2 n = 7 und FULL-decode-Graphen, sonst nichts.
+- **INT4 (Baustein 10) betrifft das nicht:** Dessen Profil startet im Modus `safe` ohne Spec-Decode (`--enforce-eager`, Graphen aus).
+- **Folge für den Bauplan:** Die Paritätsreferenz nach A2 (gleiche Route, `safe`, ohne Spec-Decode) lässt sich für NVFP4-KV mit dem Launcher nicht starten. Das Abnahmekriterium von Baustein 9 ist so nicht erreichbar; das Vorgehen braucht eine Entscheidung.
+
+**Entscheidung (2026-12-20): Sperre umgehen, nur in der Paritätskopie.**
+- `rust/parity/allow_nvfp4kv_safe.sh` ergänzt die Kopie `~/rustport/ref-fork` um den Schalter `RUSTPORT_ALLOW_NVFP4_KV_SAFE=1`. Mit ihm überspringt `launcher.sh` diese eine Prüfung. Das Produktiv-Checkout bleibt unberührt.
+- `rust/parity/routes.sh` wählt die Route über `RUSTPORT_ROUTE` (`fp8kv` wie bisher, `nvfp4kv` neu). `server.sh` und `kernels-aot/capture/capture.sh` lesen sie dort.
+- Mit Schalter nimmt der Launcher die Route im Modus `safe` ohne Spec-Decode an: eager, `--kv-cache-dtype fp8` plus `VLLM_QWEN4_NVFP4_KV=1`, `VLLM_QWEN_AUDIT_COMPACT_KV=1`, Runner V2, FlashInfer-Sampler aus, Chunks von 2 048 Token, `max_model_len` 208 896.
+- Status der Ergebnisse: „Parität gemessen in `safe` ohne Spec-Decode; diese Einstellung lässt der Launcher der Referenz nicht zu“. Der Abgleich mit der freigegebenen Einstellung (`fast`, DFlash2, Graphen) folgt in Phase 6.
+
+**Was NVFP4-KV im Code der Referenz ändert** (Image, `models/qwen4_exp/nvidia/`, `v1/core/kv_cache_planning.py`):
+- **Hauptschicht der QSA:** `qsa.py` setzt den KV-Typ der QSA-Hauptschicht auf `nvfp4`. Eine Zeile je Kopf hat 2 × (128 + 16) Byte: K und V als E2M1, je 16 Werte mit einer E4M3-Skala.
+- **Schreiben:** `_store_nvfp4` (Triton) statt `reshape_and_cache_flash`.
+- **Lesen:** derselbe `_qsa_sparse_paged_gqa_splitk_kernel` mit `NVFP4=True`, ohne K/V-Skalen. Softmax-Skala ist `head_dim^-0.5`, Ausgabeskala 1.
+- **Nur in `fast`:** die kurze Prefill (`qsa_short_prefill`, `unpack_nvfp4_rows`) und der WMMA-Weg (`VLLM_SM75_QSA_ATTN_CUDA`). Beide laufen in `safe` nicht.
+- **KV-Aufteilung:** Mit `VLLM_QWEN_AUDIT_COMPACT_KV=1` plant `_get_compact_qsa_configs` jede KV-Gruppe als eigenen Pool:
+  - eigene Seitengröße und eigene Blockzahl `1 + max_num_seqs · cdiv(max_memory_usage, page_size)`;
+  - die Pools liegen hintereinander in einem Puffer, der QSA-Verlauf als letzter;
+  - je Gruppe gibt es einen eigenen `BlockPool` und einen eigenen Zeroer.
+  - Mit NVFP4 bekommt der Verlauf keinen Restspeicher, die Blockzahlen hängen also nur von der Konfiguration ab.
+  - Serverlog des Mitschnitts: Blockgröße 2 112 Token, acht Gruppen, Seitengrößen [6 488 064 × 5, 1 081 344, 11 200, 7 434 240] Byte, Blockzahlen (2, 2, 2, 2, 2, 2, 2, 100), zusammen 810 489 728 Byte.
+
+**Plan:**
+1. Mitschnitt `c5-nvfp4kv` im Modus `parity`, daraus das AOT-Rezept der Route `routes/2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image`.
+2. Tape-Lauf der Route für die Modultests.
+3. Port:
+   - KV-Typ der QSA-Hauptschicht in `vllm-model` (Schreiben, Lesen, Zeilenbreite);
+   - kompaktes Layout, Pools und Zeroer je Gruppe in `vllm-runner`;
+   - Routenparameter (`max_model_len`, Chunkgröße, KV-Typ) im Paritätsläufer.
+4. Modultests gegen das Tape, dann die 50 Prompts wie in Phase 2. Prompts über 208 896 Token entfallen.
+
 ### Reihenfolge
 
 1. ~~Baustein 1 (braucht GPU-Zeit).~~ Erledigt am 2026-12-20.
