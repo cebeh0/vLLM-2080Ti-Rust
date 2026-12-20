@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-20. Die Parität über 50 Prompts ist erreicht (Abschnitt 6). TP2 läuft jetzt mit einem Prozess je Rang, wie in der Referenz. Damit ist der Deadlock der Rang-Threads beim ersten Laden von Kerneln behoben (Abschnitt 7). Offen ist noch die Entscheidung, ob der Wiedergabetest je Modul nachgeholt wird. Dieser Bericht wird je Arbeitsschritt ergänzt.
+Stand: 2026-12-20. **Phase 2 ist abgeschlossen** (Abschnitt 8). Die Parität über 50 Prompts ist erreicht (Abschnitt 6). TP2 läuft mit einem Prozess je Rang wie in der Referenz; damit ist der Deadlock der Rang-Threads behoben (Abschnitt 7). Der Wiedergabetest je Modul über dem Indexer-Budget wird nach Entscheidung des Nutzers nicht nachgeholt.
 
 Referenz:
 - v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` (`sha256:094fb2f9366d…`)
@@ -366,7 +366,7 @@ Das Rezept hat jetzt 281 erfasste Spezialisierungen in 78 Kerneln. Alle 281 sind
 | 5 | FlashInfer `gemma_rmsnorm` | AOT-Modul `norm` (`vllm_sys::flashinfer`) | vorhanden (Phase 1), Maschinencode geprüft | Modulausgaben |
 | 6 | GDN-Prefill `flash_qla_legacy_gdn` | `tools/flashqla_sm75_patches/gdn_forward.cu` (MIT) ohne pybind11-Block als eigene `libvllm_sm75_flashqla.so`, Operatoren `sm75_flashqla::`. Eine eigene Bibliothek ist nötig, weil `gdn_checkpoints.cu` dieselben Host-Funktionen definiert. Die Python-Hülle `sm_legacy.py` prüft nur Eingaben und setzt den Standardwert von `scale`; sie kommt mit dem GDN-Modul (Baustein 8). | Kernel vorhanden. Maschinencode gleich dem Image; drei Golden-Fälle mit den Formen der Route bitgleich (`tests/fork_ops.rs`). | Maschinencode, Ergebnisse bitgleich mit dem pybind11-Modul, Modulausgaben |
 | 7 | TP2-Kommunikation | Ein Prozess je Rang wie in der Referenz (`vllm_sys::dist::run_ranks`, seit Abschnitt 7; vorher ein Thread je Rang). Der Custom-AR läuft über die `_C_custom_ar`-Operatoren des Image, mit denselben Puffergrößen, `init_custom_ar` und `register_buffer`, die Puffer über CUDA-IPC-Handles wie in der Referenz. NCCL 2.31.2 kommt aus dem Image (sha256 geprüft) und wird wie in pynccl aufgerufen: All-Reduce ab 8 MiB, All-Gather der Logits. Die Wahl des Backends folgt `cuda_communicator.py`. Wegen A1 aus Phase 4 vorgezogen. | vorhanden. Golden-Test gegen die TP-Gruppe der Referenz mit zwei Worker-Prozessen (`tests/tp_comm.rs`): gleiche Backends, gleiche Wahl je Eingabe, alle 15 Fälle auf beiden Rängen bitgleich (All-Reduce unter und ab 8 MiB, FP32, BF16, ungerade Größe, All-Gather der Logits). Der Deadlock der Thread-Variante ist mit einem Prozess je Rang behoben (Abschnitt 7). | Modulausgaben beider Ränge |
-| 8 | Modell-Forward | Port aus `vllm/models/qwen4_exp/…`: HC, PLE, GDN mit Zustandsverwaltung (Gather und Scatter), QSA mit Indexer und Metadaten, MoE-Ablauf. Dazu Laden und Aufbereiten der Gewichte (TP-Aufteilung, NVFP4-Layout). | vorhanden: Gewichte beider Ränge bitgleich zum Manifest. Das ganze Textmodell (`TextModel`) ist bitgleich zu den Dumps in Prefill und drei Decode-Schritten, von der Einbettung bis zu den Logits; die Greedy-Tokens sind die servierten (`tests/model.rs`). Ungeprüft: die Ring-Kompression über eine Schrittgrenze und die MoE-Tabellenzeilen über 230 Token. | Modulausgaben je Modul (Tape-Flag `d`) |
+| 8 | Modell-Forward | Port aus `vllm/models/qwen4_exp/…`: HC, PLE, GDN mit Zustandsverwaltung (Gather und Scatter), QSA mit Indexer und Metadaten, MoE-Ablauf. Dazu Laden und Aufbereiten der Gewichte (TP-Aufteilung, NVFP4-Layout). | vorhanden: Gewichte beider Ränge bitgleich zum Manifest. Das ganze Textmodell (`TextModel`) ist bitgleich zu den Dumps in Prefill und drei Decode-Schritten, von der Einbettung bis zu den Logits; die Greedy-Tokens sind die servierten (`tests/model.rs`). Die Ring-Kompression über eine Schrittgrenze und die MoE-Tabellenzeilen über 230 Token prüft der Wiedergabetest (Abschnitt 3). | Modulausgaben je Modul (Tape-Flag `d`) |
 | 9 | Eingaben des Model Runner v2 | Port (`vllm-runner`): KV-Layout aus der Konfiguration, Blockvergabe, Nullen neuer Blöcke mit dem AOT-Kernel der Referenz, Chunked Prefill, Positionen, Slots und Metadaten auf dem Host statt mit elf Triton-Kerneln (Abschnitt 3) | vorhanden: Layout gleich dem Tape; die vier Tape-Prompts liefern die servierten Token, bis 2 048 Token Kontext auch die Logprobs bitgleich (`tests/runner.rs`) | Layout gegen die Tape-Argumente, Token und Logprobs |
 | 10 | Greedy-Auswahl und Logprobs | Port: Gumbel-Kernel bei Temperatur 0, `topk_log_softmax`, Ränge | vorhanden: Token und Top-20-Logprobs aus den gedumpten Logits exakt gleich der Serverantwort (`tests/sample.rs`). Die Buchhaltung nach der Auswahl (`_post_update_kernel` u. a.) rechnet der Runner auf dem Host (Baustein 9). | Token und Logprobs |
 | 11 | QSA-Blockauswahl über 2 048 Token (A6) | `persistent_topk` wie in der Referenz. Wiedergabetest: die mitgeschnittene Blockauswahl (Tape-Flag `k`) über `Runtime::set_topk_replay` einspielen; nur in Tests. | vorhanden: Mit der Auswahl des Tape-Laufs sind Token und Top-20-Logprobs von medium-04 (2 689 Token) und raw-repeat-9k (9 280 Token) auf beiden Rängen bitgleich (`tests/replay.rs`). | Wiedergabetest |
@@ -506,3 +506,32 @@ Prüfung auf ki-rig:
   - der Port hat in 8 von 18 Prompts den weitesten Abstand (P(≥ 8) = 0,76) und trennt sich in 4 von 18 als Erster (P(≥ 4) = 0,996).
 
   Das Kriterium nach A6 ist damit weiter erfüllt. Die Rechenzeit ohne Bauen betrug 474 s (mit Threads 476 s). Das ist keine Benchmark-Aussage.
+
+## 8. Abschluss der Phase 2
+
+Der Nutzer hat Phase 2 am 2026-12-20 abgeschlossen. Grundlage ist der Stand von Commit a6343c0bcc.
+
+### Kriterien aus dem Phasenplan
+
+| Kriterium | Ergebnis | Beleg |
+|---|---|---|
+| Lader für die Gewichte der Route, gleiche Umformung wie die Referenz | erfüllt: Gewichte beider Ränge bitgleich zum Manifest | `vllm-model/tests/weights.rs` |
+| Qwen4-Forward: GDN, QSA, HC, MoE/Humming, PLE/Engram mit `disk_offload` | erfüllt: ganzes Textmodell bitgleich zu den Modul-Dumps in Prefill und Decode | `vllm-model/tests/model.rs`, Abschnitt 3 |
+| Draft vorerst ohne | wie geplant nicht portiert | Phase 6 |
+| TP2 über Custom-AR, FlashInfer-PCIe-IPC und NCCL wie in der Referenz | Custom-AR und NCCL erfüllt: gleiche Backends, gleiche Wahl je Eingabe, bitgleich. PCIe-IPC ist auf der Paritätsroute nicht aktiv (Abschnitt 4) und deshalb nicht angeschlossen | `vllm-sys/tests/tp_comm.rs` |
+| Bis 2 048 Token: Token exakt, Logits in der FP16-Toleranz | erfüllt, sogar bitgleich: 32 von 32 Prompts, mit Threads (`p2-rust-a`) und mit Prozessen (`p2-rust-b`) | Abschnitte 6 und 7 |
+| Darüber: Wiedergabetest je Modul mit der aufgezeichneten Blockauswahl | **Abweichung:** Der Wiedergabetest vergleicht das Endergebnis statt jedes Moduls; Token und Top-20-Logprobs von medium-04 und raw-repeat-9k sind auf beiden Rängen bitgleich. Einen Tape-Lauf mit Modul-Dumps über dem Budget gibt es nicht. Der Nutzer hat entschieden, ihn nicht nachzuholen | `vllm-runner/tests/replay.rs`, Abschnitt 6 |
+| Darüber: Ende-zu-Ende nicht weiter abweichend als Referenz gegen Referenz | erfüllt: 18 von 18 Prompts innerhalb der Streuung, in beiden Läufen | `rust/parity/spread.py`, Abschnitte 6 und 7 |
+| `cargo fmt --check`, `cargo clippy -- -D warnings`, `cargo test` | grün über den ganzen Workspace, auf ki-rig im Referenz-Container | Abschnitt 7 |
+| Kein `todo!`, `unimplemented!` oder Stub | erfüllt: keine Treffer in `rust/` | Suche am 2026-12-20 |
+| Nachweis mit denselben Skripten wie die Referenz | Die Anfragen kommen aus dem Referenzlauf `p2-ref-a` (gleiche Token-Ids), ausgewertet mit demselben `spread.py` für Port und Referenz. Der Port läuft im Prozess, ohne HTTP-Server; den Server bringt Phase 5 | Abschnitt 6 |
+
+### Übertrag in spätere Phasen
+
+- **FlashInfer-PCIe-IPC als All-Reduce-Backend.** Das AOT-Modul `pcie_ipc_comm` lädt seit Phase 1, ist aber nicht an `TpCommunicator` angeschlossen. Es kommt mit der ersten Route, die `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC` setzt (flash-next-Routen, einige TP4-Profile).
+- **Humming-Dispatch-Tabellen** gibt es nur für den Modus `parity`. Die anderen Modi brauchen eigene Tabellen (Phase 6).
+- **Auf der Route aus, deshalb nicht portiert:** der fusionierte Prepare (nur bf16), DCP (Phase 4) und die Schalter des Modus `fast` (Phase 6).
+- **DFlash2-Draft:** Phase 6.
+- **Wiedergabe von very-long-64k** von vorn ist nicht möglich, weil der Tape-Lauf erst ab Schritt 15 aufzeichnet. Ein neuer Tape-Lauf mit den Flags `dk` würde das und den Vergleich je Modul über dem Budget nachholen, falls eine spätere Phase das braucht.
+- **Offene Frage aus Abschnitt 1:** ob Reihenfolge oder Auswahl die Streuung der Referenz verursacht. Für das Kriterium nach A6 ist das nicht nötig.
+- Der Branch `rust-port/phase2-greedy` ist nicht gepusht.

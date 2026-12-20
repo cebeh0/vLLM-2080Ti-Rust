@@ -78,6 +78,8 @@ Es gibt kleine Commits je Arbeitsschritt auf eigenem Branch.
 
 ### Phase 2 – Greedy mit TP2, eager (Abweichung A1, A2, A6)
 
+Abgeschlossen am 2026-12-20. Ergebnis, Abweichung beim Wiedergabetest und Übertrag in spätere Phasen: [BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 8.
+
 - Lader (safetensors NVFP4/FP8 mit derselben Umformung wie die Referenz), Qwen4-Forward in Rust: GDN, QSA, HC, MoE/Humming, PLE/Engram mit `disk_offload`, Draft vorerst ohne.
 - TP2 über Custom-All-Reduce, FlashInfer-PCIe-IPC und NCCL wie in der Referenz.
 - Parität über 50 Prompts gegen die abgeleitete Referenz (`safe`, ohne Spec-Decode, ohne Prefix-Caching):
