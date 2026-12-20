@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-20. Die Parität über 50 Prompts ist erreicht (Abschnitt 6). Offen sind zwei Punkte. Erstens hängen die Rang-Threads gelegentlich in einem Deadlock, wenn Kernel zum ersten Mal geladen werden (Abschnitt 7). Zweitens ist noch nicht entschieden, ob der Wiedergabetest je Modul nachgeholt wird. Dieser Bericht wird je Arbeitsschritt ergänzt.
+Stand: 2026-12-20. Die Parität über 50 Prompts ist erreicht (Abschnitt 6). TP2 läuft jetzt mit einem Prozess je Rang, wie in der Referenz. Damit ist der Deadlock der Rang-Threads beim ersten Laden von Kerneln behoben (Abschnitt 7). Offen ist noch die Entscheidung, ob der Wiedergabetest je Modul nachgeholt wird. Dieser Bericht wird je Arbeitsschritt ergänzt.
 
 Referenz:
 - v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` (`sha256:094fb2f9366d…`)
@@ -257,7 +257,7 @@ Diese Abweichung kommt zu A2 hinzu und gilt für die Phasen 2 bis 5. Prefix-Cach
   - Modellende (`model.rs`): End-Mixer (`hyper_connection_mixer`, GatedResidual ohne Combine-Gewicht), `hidden[logits_indices]`, `lm_head`, All-Gather der Logits. Test `model_tail_matches_reference_on_both_ranks` (`tests/tail.rs`): ab dem Dump von Schicht 39 sind End-Mixer, `language_model.model` und die Logits (248 320) in Schritt 1 und 2 auf beiden Rängen bitgleich.
   - Greedy-Auswahl und Logprobs (`sampler.rs`): `gumbel_sample` ohne Temperaturanwendung (bei Temperatur 0 das erste Maximum) und `compute_topk_scores` im Modus `raw_logprobs`, mit den vier Triton-Kerneln der Referenz und `aten::topk`. Test `greedy_tokens_and_logprobs_match_the_served_ones` (`tests/sample.rs`): Aus den gedumpten Logits aller vier Schritte stimmen auf beiden Rängen das Token und die 20 Top-Logprobs exakt mit der Serverantwort der Referenz überein.
   - Lücke im Modelltest: Kein Decode-Schritt von short-sky-blue schließt eine 4er-Gruppe ab (Positionen 28 bis 30). Geschlossen durch den Wiedergabetest (`vllm-runner`): medium-04 schließt die Gruppe 2 688 … 2 691 im dritten Decode-Schritt mit Keys früherer Schritte aus dem Ring, bitgleich.
-  - Stolperstelle: Jeder Referenz-Worker setzt mit `torch.cuda.set_device` das Gerät seines Prozesses. Im Port muss jeder Rang-Thread es selbst setzen (`cuda::set_device`). Der FlashQLA-Operator hat keinen Device-Guard; ohne gesetztes Gerät lief Rang 1 auf cuda:0, und das All-Reduce danach wartete endlos. `TpCommunicator::new` und `Runtime::new` prüfen das Gerät jetzt.
+  - Stolperstelle: Jeder Referenz-Worker setzt mit `torch.cuda.set_device` das Gerät seines Prozesses. Im Port muss jeder Rang es selbst setzen (`cuda::set_device`); damals liefen die Ränge als Threads eines Prozesses. Der FlashQLA-Operator hat keinen Device-Guard; ohne gesetztes Gerät lief Rang 1 auf cuda:0, und das All-Reduce danach wartete endlos. `TpCommunicator::new` und `Runtime::new` prüfen das Gerät jetzt.
   - MoE-Block (`moe.rs`): Shared Expert mit Sigmoid-Gate, Router, `topk_softmax`, `moe_align_block_size`, die w13- und w2-GEMM und `process_input` über den Humming-Launcher der Referenz, `moe_fused_mul_sum`, Summe mit dem Shared Expert und ein All-Reduce. Die w2-GEMM wendet die Router-Gewichte an (routed output scale, auf SM75 erzwungen), die Summe ist daher ungewichtet.
   - Die Dispatch-Tabellen (Kernel und SM-Zahl je Bereich von `valid_shape_m`) baut Humming beim Start mit seiner SM75-Heuristik. Der Port übernimmt sie als Routendaten (`kernels-aot/…/humming/moe-tables.json`), gelesen aus den Op-Tapes mit `kernels-aot/humming/moe_tables.py`: 4080 Starts, überall dieselben Tabellen. Erfasst ist nur der Modus `parity`; die Heuristik selbst ist nicht portiert. Für andere Modi braucht es eigene Tabellen (Phase 6).
   - MoE über 230 Token: Ab `valid_shape_m` > 1840, also mehr als 230 Token je Schritt, nehmen die Tabellen andere Kernel mit Blockgrößen 16 bis 64. Der Modelltest deckt nur 28 und 1 Token ab; der Wiedergabetest (`vllm-runner`) deckt Schritte von 2 689, 4 096 und 1 088 Token bitgleich ab. Der Shared Expert läuft im Port auf dem Hauptstrom, in der Referenz bis 256 Token auf einem Nebenstrom; gleiche Kernel, gleiche Bits.
@@ -365,7 +365,7 @@ Das Rezept hat jetzt 281 erfasste Spezialisierungen in 78 Kerneln. Alle 281 sind
 | 4 | Triton, 41 Kernel | `TritonCache` | vorhanden, Rezept um `c3-parity` ergänzt | Golden-Test der Variantenwahl gegen Python |
 | 5 | FlashInfer `gemma_rmsnorm` | AOT-Modul `norm` (`vllm_sys::flashinfer`) | vorhanden (Phase 1), Maschinencode geprüft | Modulausgaben |
 | 6 | GDN-Prefill `flash_qla_legacy_gdn` | `tools/flashqla_sm75_patches/gdn_forward.cu` (MIT) ohne pybind11-Block als eigene `libvllm_sm75_flashqla.so`, Operatoren `sm75_flashqla::`. Eine eigene Bibliothek ist nötig, weil `gdn_checkpoints.cu` dieselben Host-Funktionen definiert. Die Python-Hülle `sm_legacy.py` prüft nur Eingaben und setzt den Standardwert von `scale`; sie kommt mit dem GDN-Modul (Baustein 8). | Kernel vorhanden. Maschinencode gleich dem Image; drei Golden-Fälle mit den Formen der Route bitgleich (`tests/fork_ops.rs`). | Maschinencode, Ergebnisse bitgleich mit dem pybind11-Modul, Modulausgaben |
-| 7 | TP2-Kommunikation | Ein Prozess mit einem Thread je Rang (`vllm_sys::dist`). Der Custom-AR läuft über die `_C_custom_ar`-Operatoren des Image, mit denselben Puffergrößen, `init_custom_ar` und `register_buffer`. Statt IPC-Handles tauschen die Rang-Threads die Gerätezeiger aus und schalten den Peer-Zugriff ein. NCCL 2.31.2 kommt aus dem Image (sha256 geprüft) und wird wie in pynccl aufgerufen: All-Reduce ab 8 MiB, All-Gather der Logits. Die Wahl des Backends folgt `cuda_communicator.py`. Wegen A1 aus Phase 4 vorgezogen. | vorhanden. Golden-Test gegen die TP-Gruppe der Referenz mit zwei Worker-Prozessen (`tests/tp_comm.rs`): gleiche Backends, gleiche Wahl je Eingabe, alle 15 Fälle auf beiden Rängen bitgleich (All-Reduce unter und ab 8 MiB, FP32, BF16, ungerade Größe, All-Gather der Logits). Offen: Deadlock der Rang-Threads beim ersten Laden von Kerneln (Abschnitt 7). | Modulausgaben beider Ränge |
+| 7 | TP2-Kommunikation | Ein Prozess je Rang wie in der Referenz (`vllm_sys::dist::run_ranks`, seit Abschnitt 7; vorher ein Thread je Rang). Der Custom-AR läuft über die `_C_custom_ar`-Operatoren des Image, mit denselben Puffergrößen, `init_custom_ar` und `register_buffer`, die Puffer über CUDA-IPC-Handles wie in der Referenz. NCCL 2.31.2 kommt aus dem Image (sha256 geprüft) und wird wie in pynccl aufgerufen: All-Reduce ab 8 MiB, All-Gather der Logits. Die Wahl des Backends folgt `cuda_communicator.py`. Wegen A1 aus Phase 4 vorgezogen. | vorhanden. Golden-Test gegen die TP-Gruppe der Referenz mit zwei Worker-Prozessen (`tests/tp_comm.rs`): gleiche Backends, gleiche Wahl je Eingabe, alle 15 Fälle auf beiden Rängen bitgleich (All-Reduce unter und ab 8 MiB, FP32, BF16, ungerade Größe, All-Gather der Logits). Der Deadlock der Thread-Variante ist mit einem Prozess je Rang behoben (Abschnitt 7). | Modulausgaben beider Ränge |
 | 8 | Modell-Forward | Port aus `vllm/models/qwen4_exp/…`: HC, PLE, GDN mit Zustandsverwaltung (Gather und Scatter), QSA mit Indexer und Metadaten, MoE-Ablauf. Dazu Laden und Aufbereiten der Gewichte (TP-Aufteilung, NVFP4-Layout). | vorhanden: Gewichte beider Ränge bitgleich zum Manifest. Das ganze Textmodell (`TextModel`) ist bitgleich zu den Dumps in Prefill und drei Decode-Schritten, von der Einbettung bis zu den Logits; die Greedy-Tokens sind die servierten (`tests/model.rs`). Ungeprüft: die Ring-Kompression über eine Schrittgrenze und die MoE-Tabellenzeilen über 230 Token. | Modulausgaben je Modul (Tape-Flag `d`) |
 | 9 | Eingaben des Model Runner v2 | Port (`vllm-runner`): KV-Layout aus der Konfiguration, Blockvergabe, Nullen neuer Blöcke mit dem AOT-Kernel der Referenz, Chunked Prefill, Positionen, Slots und Metadaten auf dem Host statt mit elf Triton-Kerneln (Abschnitt 3) | vorhanden: Layout gleich dem Tape; die vier Tape-Prompts liefern die servierten Token, bis 2 048 Token Kontext auch die Logprobs bitgleich (`tests/runner.rs`) | Layout gegen die Tape-Argumente, Token und Logprobs |
 | 10 | Greedy-Auswahl und Logprobs | Port: Gumbel-Kernel bei Temperatur 0, `topk_log_softmax`, Ränge | vorhanden: Token und Top-20-Logprobs aus den gedumpten Logits exakt gleich der Serverantwort (`tests/sample.rs`). Die Buchhaltung nach der Auswahl (`_post_update_kernel` u. a.) rechnet der Runner auf dem Host (Baustein 9). | Token und Logprobs |
@@ -377,7 +377,7 @@ Das Rezept hat jetzt 281 erfasste Spezialisierungen in 78 Kerneln. Alle 281 sind
 2. ~~TP2-Kommunikation (Baustein 7), denn jede Schicht braucht sie.~~ Erledigt am 2026-12-20.
 3. ~~Gewichte laden und den Forward Modul für Modul gegen die Ausgaben von short-sky-blue prüfen, im Prefill und im Decode.~~ Erledigt am 2026-12-20: alle Modularten, dann das ganze Textmodell über alle 40 Schichten bis zum Greedy-Token.
 4. ~~Runner-Eingaben und Greedy-Schleife, dann die Parität über 50 Prompts und der Wiedergabetest.~~ Erledigt am 2026-12-20 (Abschnitt 6).
-5. Den Deadlock der Rang-Threads beheben (Abschnitt 7). Der Weg ist noch nicht entschieden.
+5. ~~Den Deadlock der Rang-Threads beheben (Abschnitt 7).~~ Erledigt am 2026-12-20 mit einem Prozess je Rang.
 
 ## 6. Parität über 50 Prompts (Lauf `p2-rust-a`)
 
@@ -427,7 +427,7 @@ Auswertung:
 
 **Laufzeit, keine Benchmark-Aussage.** Die 50 Anfragen brauchten 476 s, einschließlich Laden der Gewichte. Ein Durchgang von Lauf A brauchte 1 174 s. Die Werte sind nicht vergleichbar: Die Referenz lief über den HTTP-Server mit Client und Python-Overhead je Schritt, der Port im Prozess ohne Server. Messverfahren und Leistungsfenster des Repositorys wurden nicht angewandt.
 
-## 7. Deadlock der Rang-Threads beim ersten Laden von Kerneln (offen)
+## 7. Deadlock der Rang-Threads beim ersten Laden von Kerneln (behoben)
 
 ### Beobachtung
 
@@ -484,3 +484,25 @@ Auf die Rechenergebnisse hat das keinen Einfluss. Ein Hänger ändert keine Wert
 - Zu laden sind die Triton-Varianten des Rezepts (281 Spezialisierungen statt aller 8 422 Varianten) und die 25 Humming-Kernel. Der Launcher bietet dafür keine Schnittstelle; es bliebe nur ein Aufruf jedes Kernels oder das eigene Laden der Cubins.
 - Für die Bibliotheken käme `CUDA_MODULE_LOADING=EAGER` dazu. Das kostet Gerätespeicher in unbekannter Höhe (zu messen), und die Referenz lädt bei Bedarf.
 - Andere Treiberaufrufe, die auf die GPU warten, deckt B nicht ab. Dieses Restrisiko lässt sich nicht wegtesten.
+
+### Entscheidung und Umsetzung
+
+Der Nutzer hat am 2026-12-20 Weg A gewählt: ein Prozess je Rang. Umgesetzt in Commit a6343c0bcc:
+- **Start der Ränge.** `vllm_sys::dist::run_ranks` (`vllm-sys/src/group.rs`) macht den aufrufenden Prozess zu Rang 0. Die übrigen Ränge startet er als Kopien des eigenen Programms: ein Programm mit denselben Argumenten, ein Test nur mit diesem Test (`test_args`).
+- **Host-Austausch.** Die Ränge treffen sich über einen Unix-Socket im temporären Verzeichnis. `ProcessGroup` tauscht Host-Bytes blockierend über Rang 0 aus und ersetzt `ThreadGroup`. Sie steht an der Stelle der Gloo-Gruppe der Referenz.
+- **Fehlerfälle.**
+  - Endet der Prozess von Rang 0, enden die anderen: Rang 0 hält das Schreibende ihrer Standardeingabe.
+  - Scheitert ein anderer Rang, hat Rang 0 30 s, um selbst zu enden. Danach bricht der Prozess ab, weil ein Kollektiv, das auf der GPU auf den gescheiterten Rang wartet, nie zurückkehrt.
+  - Scheitert Rang 0, beendet er die anderen.
+- **Custom-AR.** Er teilt seine Puffer wie `custom_all_reduce.py` über CUDA-IPC-Handles (`allocate_shared_buffer_and_handle`, Austausch der Handles, `open_mem_handle`). Das eigene Einschalten des Peer-Zugriffs entfällt.
+- **Umgestellt:** `RankSetup`, `rustport-parity` und alle TP2-Tests (`tp_comm`, embedding, tail, model, runner, replay). Jeder Rang prüft seine eigenen Ergebnisse, Rang 0 sammelt die Befunde. `tests/weights.rs` lädt beide Ränge weiter in Threads; dort gibt es keine Kollektive.
+
+Prüfung auf ki-rig:
+- fmt, clippy `-D warnings` und `cargo test --workspace` sind grün. `tp_comm` ist weiter bitgleich zur TP-Gruppe der Referenz, alle 15 Fälle auf beiden Rängen. model, tail, embedding, runner und replay liefern dieselben Ergebnisse wie mit Threads.
+- `tests/runner.rs` lief danach fünfmal hintereinander, je 54–55 s, ohne Hänger. Das belegt allein nicht, dass der Hänger fehlt; er war selten. Nach dem Stacktrace kann der Zyklus aber nicht mehr entstehen: Die Treibersperre gilt je Prozess, und jeder Prozess hat nur noch einen Rang.
+- Lauf `p2-rust-b` über die 50 Prompts, wie `p2-rust-a` (Abschnitt 6), aber mit einem Prozess je Rang. Ergebnis von `spread.py` gegen A1, A2 und B:
+  - bis 2 048 Token Kontext 32 von 32 Prompts bitgleich;
+  - darüber Top-1-Token an Position 0 in 18 von 18 Prompts gleich allen Referenzen;
+  - der Port hat in 8 von 18 Prompts den weitesten Abstand (P(≥ 8) = 0,76) und trennt sich in 4 von 18 als Erster (P(≥ 4) = 0,996).
+
+  Das Kriterium nach A6 ist damit weiter erfüllt. Die Rechenzeit ohne Bauen betrug 474 s (mit Threads 476 s). Das ist keine Benchmark-Aussage.

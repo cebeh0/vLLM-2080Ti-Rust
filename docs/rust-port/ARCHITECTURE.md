@@ -111,14 +111,17 @@ rust/
   kernels-aot/                  Build-Rezept + Manifest der vorkompilierten Triton-/Humming-Cubins
 ```
 
-Prozessmodell: ein Prozess mit einem Thread pro GPU-Rang und eigenem Stream (vom Nutzer am 2026-12-20 bestätigt, vor dem Bau der TP2-Kommunikation). Die Referenz nutzt dagegen API-Server, EngineCore und je einen Worker-Prozess pro Rang. Das reine Warten über Shared-Memory-Broadcast entfällt. In der Referenz belegt es drei Kerne vollständig, auch im Leerlauf zwischen Schritten (Server-CPU ≈ 3,0 Kerne bei 443 tok/s).
+Prozessmodell: ein Prozess je GPU-Rang, wie die Worker-Prozesse der Referenz. Der Nutzer hat das am 2026-12-20 entschieden ([BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 7). Damit ist die frühere Entscheidung für einen Prozess mit einem Thread je Rang vom selben Tag ersetzt.
+- **Grund:** Mit Threads teilten sich die Ränge die Sperren des CUDA-Treibers. Ein Rang, der beim ersten Gebrauch ein Modul lud, während sein All-Reduce auf die andere GPU wartete, blockierte den anderen Rang. Daraus entstand ein Deadlock.
+- **Start:** `vllm_sys::dist::run_ranks` macht den aufrufenden Prozess zu Rang 0. Die übrigen Ränge startet er als Kopien des eigenen Programms. Die Ränge tauschen Host-Werte blockierend über einen Unix-Socket aus, an Stelle der Gloo-Gruppe.
+- **Leerlauf:** Das Warten über Shared-Memory-Broadcast entfällt. In der Referenz belegt es drei Kerne vollständig, auch im Leerlauf zwischen Schritten (Server-CPU ≈ 3,0 Kerne bei 443 tok/s). Den Nachrichtenweg vom Scheduler zu den Rängen legt Phase 5 fest, ebenfalls ohne aktives Warten.
 
 Die TP-Kommunikation läuft wie in der Referenz über:
 - vLLM-Custom-All-Reduce
 - FlashInfer-PCIe-IPC (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`, nur TP2)
 - NCCL (AllGather; in der Paritätsreferenz im Modus `safe` auch das All-Reduce ab 8 MiB, siehe [BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 4)
 
-Im Einzelprozess sind die Puffer direkte Peer-Zeiger statt IPC-Handles; Kernel und Reduktionsreihenfolge bleiben gleich.
+Die Puffer des Custom-All-Reduce teilen die Ränge wie die Referenz über CUDA-IPC-Handles (`allocate_shared_buffer_and_handle`, `open_mem_handle`).
 
 Frontend: Wiederverwendet wird `vllm-frontend-rs` aus Upstream-vLLM (Zweig `0.2.x` dieses Forks unter `rust/`, Apache-2.0).
 - Übernommen werden Struktur und Bausteine: axum-Server, minijinja-Templates, Tokenizer/Detokenizer.
