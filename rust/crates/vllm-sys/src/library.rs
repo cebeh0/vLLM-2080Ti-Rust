@@ -70,8 +70,9 @@ pub const FORK_IMAGE_LIBRARIES: [ReferenceLibrary; 3] = [
 ];
 
 /// Fork extensions that the image ships as pybind11 modules, for comparison
-/// with [`SM75_FORK_LIBRARY`] (same kernels, built without the pybind11 block).
-pub const FORK_PYBIND_LIBRARIES: [ReferenceLibrary; 2] = [
+/// with [`SM75_FORK_LIBRARY`] and [`SM75_FLASHQLA_LIBRARY`] (same kernels,
+/// built without the pybind11 block).
+pub const FORK_PYBIND_LIBRARIES: [ReferenceLibrary; 3] = [
     ReferenceLibrary {
         relative_path: "qwen4_sm75_gdn.so",
         sha256: "b5c3bf1d5da0e201e5ef77dcd269d47c4d4dd109d733a794974a5b425a3bb3ad",
@@ -80,6 +81,10 @@ pub const FORK_PYBIND_LIBRARIES: [ReferenceLibrary; 2] = [
         relative_path: "vllm/models/qwen4_exp/nvidia/ops/qwen4_sm75_qsa_paged.so",
         sha256: "9b616dc6f5a0c9799a44173a24c5fd3cda85f54fbbbb065fe611ed0ac6864ae7",
     },
+    ReferenceLibrary {
+        relative_path: "flash_qla_legacy_gdn.so",
+        sha256: "33cfeb89f0d0d32f7fcdf2b7f077e087174e21096cff5d8894bc07b61068faa1",
+    },
 ];
 
 /// `libvllm_sm75_fork.so` as built by this crate: the fork's GDN and QSA-paged
@@ -87,6 +92,13 @@ pub const FORK_PYBIND_LIBRARIES: [ReferenceLibrary; 2] = [
 pub const SM75_FORK_LIBRARY: &str = env!("VLLM_SM75_FORK_LIBRARY");
 /// SHA-256 of [`SM75_FORK_LIBRARY`], taken when it was built.
 pub const SM75_FORK_SHA256: &str = env!("VLLM_SM75_FORK_SHA256");
+
+/// `libvllm_sm75_flashqla.so` as built by this crate: the fork's legacy
+/// FlashQLA GDN extension (`flash_qla_legacy_gdn`, GDN prefill of the parity
+/// reference) without its pybind11 block, operators in `sm75_flashqla::`.
+pub const SM75_FLASHQLA_LIBRARY: &str = env!("VLLM_SM75_FLASHQLA_LIBRARY");
+/// SHA-256 of [`SM75_FLASHQLA_LIBRARY`], taken when it was built.
+pub const SM75_FLASHQLA_SHA256: &str = env!("VLLM_SM75_FLASHQLA_SHA256");
 
 /// Lower-case hex SHA-256 of a file.
 pub fn sha256_file(path: &Path) -> Result<String> {
@@ -145,4 +157,10 @@ pub fn load_fork_image_libraries(site_packages: &Path) -> Result<Vec<PathBuf>> {
 pub fn load_sm75_fork() -> Result<PathBuf> {
     let path = PathBuf::from(SM75_FORK_LIBRARY);
     load_verified(&path, SM75_FORK_SHA256).map(|()| path)
+}
+
+/// Loads [`SM75_FLASHQLA_LIBRARY`] after checking [`SM75_FLASHQLA_SHA256`].
+pub fn load_sm75_flashqla() -> Result<PathBuf> {
+    let path = PathBuf::from(SM75_FLASHQLA_LIBRARY);
+    load_verified(&path, SM75_FLASHQLA_SHA256).map(|()| path)
 }

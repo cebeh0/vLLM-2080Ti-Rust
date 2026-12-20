@@ -6,11 +6,16 @@
 #   libvllm_shim.so       C ABI between Rust and libtorch
 #   libvllm_sm75_fork.so  the fork's SM75 GDN and QSA-paged extensions without
 #                         their pybind11 block, registered as torch operators
+#   libvllm_sm75_flashqla.so  the fork's legacy FlashQLA GDN extension
+#                         (flash_qla_legacy_gdn) the same way; a library of its
+#                         own because it defines the same host functions
+#                         (gdn_forward, gdn_forward_varlen) as the GDN above
 #   libflashinfer_<m>.so  FlashInfer 0.7.3 TVM-FFI modules norm, sampling, topk,
 #                         pcie_ipc_comm, built ahead of time from the sources
 #                         FlashInfer JIT-compiles in the reference
-# CMAKE_PREFIX_PATH must point to <torch>/share/cmake and VLLM_FORK_SOURCE_DIR
-# to docker/sm75/qwen4 of the fork; vllm-sys/build.rs sets both.
+# CMAKE_PREFIX_PATH must point to <torch>/share/cmake, VLLM_FORK_SOURCE_DIR
+# to docker/sm75/qwen4 and VLLM_FLASHQLA_SOURCE_DIR to
+# tools/flashqla_sm75_patches of the fork; vllm-sys/build.rs sets all three.
 
 cmake_minimum_required(VERSION 3.26)
 project(vllm_shim LANGUAGES CXX)
@@ -61,12 +66,14 @@ install(TARGETS vllm_shim LIBRARY DESTINATION lib)
 # vllm-sys/tests/fork_ops.rs.
 
 set(VLLM_FORK_SOURCE_DIR "" CACHE PATH "docker/sm75/qwen4 directory of the fork")
+set(VLLM_FLASHQLA_SOURCE_DIR "" CACHE PATH "tools/flashqla_sm75_patches directory of the fork")
 find_package(Python3 3.12 EXACT REQUIRED COMPONENTS Development.Module)
 
-function(vllm_fork_cuda_object out_var source expected_sha256 extension_name)
-  set(src "${VLLM_FORK_SOURCE_DIR}/${source}")
+# vllm_fork_cuda_object(<out_var> <source_dir> <source> <sha256> <extension> [nvcc flags...])
+function(vllm_fork_cuda_object out_var source_dir source expected_sha256 extension_name)
+  set(src "${source_dir}/${source}")
   if(NOT EXISTS "${src}")
-    message(FATAL_ERROR "fork source ${src} not found; set VLLM_FORK_SOURCE_DIR")
+    message(FATAL_ERROR "fork source ${src} not found; set VLLM_FORK_SOURCE_DIR and VLLM_FLASHQLA_SOURCE_DIR")
   endif()
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}")
   file(SHA256 "${src}" actual_sha256)
@@ -108,10 +115,10 @@ function(vllm_fork_cuda_object out_var source expected_sha256 extension_name)
   set(${out_var} "${object}" PARENT_SCOPE)
 endfunction()
 
-vllm_fork_cuda_object(gdn_object gdn_checkpoints.cu
+vllm_fork_cuda_object(gdn_object "${VLLM_FORK_SOURCE_DIR}" gdn_checkpoints.cu
   42d59d6ab90f98db82b7cf13b1370e80cfbaac17215fc7bf1faa104dc0d25744
   qwen4_sm75_gdn -DQWEN4_SM75_GDN_COLS=1)
-vllm_fork_cuda_object(qsa_paged_object qsa_sm75_paged.cu
+vllm_fork_cuda_object(qsa_paged_object "${VLLM_FORK_SOURCE_DIR}" qsa_sm75_paged.cu
   6052e5730b641ae05988e6e09a35af6dca68fa72203356fdc61cc4774b2e246d
   qwen4_sm75_qsa_paged --use_fast_math)
 
@@ -123,6 +130,21 @@ target_link_libraries(vllm_sm75_fork PRIVATE ${TORCH_LIBRARIES} CUDA::cudart)
 target_link_options(vllm_sm75_fork PRIVATE -Wl,--no-undefined)
 set_target_properties(vllm_sm75_fork PROPERTIES INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib")
 install(TARGETS vllm_sm75_fork LIBRARY DESTINATION lib)
+
+# docker/sm75/Dockerfile builds flash_qla_legacy_gdn with
+# torch.utils.cpp_extension.load(extra_cuda_cflags=["-O3"]) and
+# TORCH_CUDA_ARCH_LIST=7.5: the same nvcc command as above without extra flags.
+vllm_fork_cuda_object(flashqla_gdn_object "${VLLM_FLASHQLA_SOURCE_DIR}" gdn_forward.cu
+  b18d37807e7fa7f31a6026028c49d33e41510613f885f4141525eeeeb384bd79
+  flash_qla_legacy_gdn)
+
+add_library(vllm_sm75_flashqla SHARED src/sm75_flashqla_ops.cpp "${flashqla_gdn_object}")
+target_compile_features(vllm_sm75_flashqla PRIVATE cxx_std_20)
+target_compile_options(vllm_sm75_flashqla PRIVATE -Wall -Wextra -Werror ${VLLM_TORCH_CXX_FLAGS})
+target_link_libraries(vllm_sm75_flashqla PRIVATE ${TORCH_LIBRARIES} CUDA::cudart)
+target_link_options(vllm_sm75_flashqla PRIVATE -Wl,--no-undefined)
+set_target_properties(vllm_sm75_flashqla PROPERTIES INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib")
+install(TARGETS vllm_sm75_flashqla LIBRARY DESTINATION lib)
 
 # --- FlashInfer 0.7.3 modules --------------------------------------------------
 #

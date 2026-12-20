@@ -3,8 +3,9 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The fork's SM75 extensions: the self-built `libvllm_sm75_fork.so` (GDN,
-//! QSA paged) against the pybind11 modules of the reference image, and the
-//! Python-free fork libraries loaded from the image. Runs inside
+//! QSA paged) and `libvllm_sm75_flashqla.so` (legacy FlashQLA GDN) against the
+//! pybind11 modules of the reference image, and the Python-free fork libraries
+//! loaded from the image. Runs inside
 //! `vllm-2080ti:0.3.5-post8-vllm0.34.0` with GPUs.
 
 mod common;
@@ -17,16 +18,26 @@ use common::{
     normalize_module_ids, read_manifest, run_golden_script, scratch_dir, tensor_from_file,
 };
 use vllm_sys::library::{
-    self, DEFAULT_SITE_PACKAGES, FORK_IMAGE_LIBRARIES, FORK_PYBIND_LIBRARIES, SM75_FORK_LIBRARY,
+    self, DEFAULT_SITE_PACKAGES, FORK_IMAGE_LIBRARIES, FORK_PYBIND_LIBRARIES,
+    SM75_FLASHQLA_LIBRARY, SM75_FORK_LIBRARY,
 };
 use vllm_sys::{Arg, Device, Operator, Tensor, Value};
 
 // --- Machine code ----------------------------------------------------------
 
+/// The libraries this crate builds from the fork's pybind11 extensions.
+const OUR_FORK_LIBRARIES: [&str; 2] = [SM75_FORK_LIBRARY, SM75_FLASHQLA_LIBRARY];
+
 #[test]
 fn fork_kernels_are_identical_to_the_image() {
     let site = Path::new(DEFAULT_SITE_PACKAGES);
-    let ours = extract_cubins(Path::new(SM75_FORK_LIBRARY), &scratch_dir("cubins-ours"));
+    let ours: Vec<(String, Vec<u8>)> = OUR_FORK_LIBRARIES
+        .iter()
+        .enumerate()
+        .flat_map(|(n, lib)| {
+            extract_cubins(Path::new(lib), &scratch_dir(&format!("cubins-ours-{n}")))
+        })
+        .collect();
     assert_eq!(
         ours.len(),
         FORK_PYBIND_LIBRARIES.len(),
@@ -53,7 +64,7 @@ fn fork_kernels_are_identical_to_the_image() {
         assert_eq!(normalize_module_ids(&mut image).len(), 1);
         let position = ours.iter().position(|c| *c == image).unwrap_or_else(|| {
             panic!(
-                "no cubin of {SM75_FORK_LIBRARY} equals the cubin of {} (module ids normalized)",
+                "no cubin of {OUR_FORK_LIBRARIES:?} equals the cubin of {} (module ids normalized)",
                 lib.relative_path
             )
         });
@@ -64,13 +75,15 @@ fn fork_kernels_are_identical_to_the_image() {
 
 #[test]
 fn kernel_names_match_humming_for_fork_cubins() {
-    let dir = scratch_dir("cubins-names");
-    let cubins = extract_cubins(Path::new(SM75_FORK_LIBRARY), &dir);
-    assert!(!cubins.is_empty());
-    for (file, bytes) in &cubins {
-        let names = vllm_sys::cubin::kernel_names(bytes).unwrap();
-        assert!(!names.is_empty(), "{file}: no kernels");
-        assert_eq!(names, humming_kernel_names(&dir.join(file)), "{file}");
+    for (n, lib) in OUR_FORK_LIBRARIES.iter().enumerate() {
+        let dir = scratch_dir(&format!("cubins-names-{n}"));
+        let cubins = extract_cubins(Path::new(lib), &dir);
+        assert!(!cubins.is_empty(), "{lib}");
+        for (file, bytes) in &cubins {
+            let names = vllm_sys::cubin::kernel_names(bytes).unwrap();
+            assert!(!names.is_empty(), "{file}: no kernels");
+            assert_eq!(names, humming_kernel_names(&dir.join(file)), "{file}");
+        }
     }
 }
 
@@ -81,6 +94,11 @@ const SM75_FORK_SCHEMAS: &[(&str, &str)] = &[
     ("sm75_fork::gdn_forward_varlen", "sm75_fork::gdn_forward_varlen(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!)? initial_state, float scale, Tensor cu_seqlens) -> Tensor[]"),
     ("sm75_fork::gdn_forward_varlen_checkpoints", "sm75_fork::gdn_forward_varlen_checkpoints(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) initial_state, float scale, Tensor cu_seqlens, Tensor(b!) checkpoints, Tensor checkpoint_starts, int checkpoint_interval) -> Tensor[]"),
     ("sm75_fork::qsa_attn_wmma_launch", "sm75_fork::qsa_attn_wmma_launch(Tensor q, Tensor k_cache, Tensor v_cache, Tensor indices, Tensor block_table, Tensor token_to_req, Tensor(a!) partial_output, Tensor(b!) partial_lse, Tensor(c!) output, Tensor output_gate, float softmax_scale, float output_scale, int num_splits, bool return_lse, Tensor lut) -> ()"),
+];
+
+const SM75_FLASHQLA_SCHEMAS: &[(&str, &str)] = &[
+    ("sm75_flashqla::gdn_forward", "sm75_flashqla::gdn_forward(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!)? initial_state, float scale) -> Tensor[]"),
+    ("sm75_flashqla::gdn_forward_varlen", "sm75_flashqla::gdn_forward_varlen(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!)? initial_state, float scale, Tensor cu_seqlens) -> Tensor[]"),
 ];
 
 /// As `str(torch.ops.<ns>.<op>.default._schema)` prints them in the reference
@@ -105,6 +123,12 @@ fn sm75_fork_operators_are_registered() {
 }
 
 #[test]
+fn sm75_flashqla_operators_are_registered() {
+    library::load_sm75_flashqla().unwrap();
+    assert_schemas(SM75_FLASHQLA_SCHEMAS);
+}
+
+#[test]
 fn python_free_fork_libraries_load_from_the_image() {
     let paths = library::load_fork_image_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     assert_eq!(paths.len(), FORK_IMAGE_LIBRARIES.len());
@@ -118,11 +142,12 @@ fn python_free_fork_libraries_load_from_the_image() {
 #[test]
 fn fork_ops_match_the_image_pybind_modules_bitwise() {
     library::load_sm75_fork().unwrap();
+    library::load_sm75_flashqla().unwrap();
     let dir = scratch_dir("golden");
     run_golden_script("fork_ops_reference.py", &[&dir]);
     let manifest = read_manifest(&dir);
     let cases = manifest["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 8);
+    assert_eq!(cases.len(), 11);
 
     for case in cases {
         let name = case["name"].as_str().unwrap();
@@ -145,8 +170,7 @@ fn fork_ops_match_the_image_pybind_modules_bitwise() {
                 None => Arg::Double(spec["float"].as_f64().unwrap()),
             })
             .collect();
-        let op =
-            Operator::find(&format!("sm75_fork::{}", case["op"].as_str().unwrap()), "").unwrap();
+        let op = Operator::find(case["op"].as_str().unwrap(), "").unwrap();
         let returned = op.call(&args).unwrap();
 
         let expected_returns = case["returns"].as_array().unwrap();

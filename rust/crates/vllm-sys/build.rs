@@ -2,7 +2,8 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 //
-// Builds libvllm_shim.so, libvllm_sm75_fork.so and the FlashInfer modules
+// Builds libvllm_shim.so, libvllm_sm75_fork.so, libvllm_sm75_flashqla.so and the
+// FlashInfer modules
 // libflashinfer_{norm,sampling,topk,pcie_ipc_comm}.so with CMake against
 // libtorch, tvm_ffi and FlashInfer of the reference image.
 //
@@ -10,6 +11,8 @@
 //                       reference image vllm-2080ti:0.3.5-post8-vllm0.34.0)
 // VLLM_FORK_SOURCE_DIR  docker/sm75/qwen4 of the fork (default: relative to
 //                       this crate inside the repository)
+// VLLM_FLASHQLA_SOURCE_DIR  tools/flashqla_sm75_patches of the fork (default:
+//                       relative to this crate inside the repository)
 
 use std::env;
 use std::fs::File;
@@ -35,9 +38,28 @@ fn sha256_hex(path: &Path) -> String {
     hex
 }
 
+/// Directory of fork sources: `$var`, or `<repository>/<default>` relative to
+/// this crate. Registers each of `sources` for rebuilds.
+fn source_dir(manifest_dir: &Path, var: &str, default: &str, sources: &[&str]) -> PathBuf {
+    let dir = env::var(var)
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| manifest_dir.join("../../..").join(default));
+    let dir = dir.canonicalize().unwrap_or_else(|e| {
+        panic!(
+            "fork sources not found at {} ({e}); build inside the repository or set {var}",
+            dir.display()
+        )
+    });
+    for source in sources {
+        println!("cargo:rerun-if-changed={}", dir.join(source).display());
+    }
+    dir
+}
+
 fn main() {
     println!("cargo:rerun-if-env-changed=VLLM_TORCH_DIR");
     println!("cargo:rerun-if-env-changed=VLLM_FORK_SOURCE_DIR");
+    println!("cargo:rerun-if-env-changed=VLLM_FLASHQLA_SOURCE_DIR");
     println!("cargo:rerun-if-changed=cpp");
 
     let torch_dir =
@@ -53,37 +75,37 @@ fn main() {
     );
 
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    let fork_dir = env::var("VLLM_FORK_SOURCE_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| manifest_dir.join("../../../docker/sm75/qwen4"));
-    let fork_dir = fork_dir.canonicalize().unwrap_or_else(|e| {
-        panic!(
-            "fork sources not found at {} ({e}); build inside the repository or set VLLM_FORK_SOURCE_DIR",
-            fork_dir.display()
-        )
-    });
-    for source in ["gdn_checkpoints.cu", "qsa_sm75_paged.cu"] {
-        println!("cargo:rerun-if-changed={}", fork_dir.join(source).display());
-    }
+    let fork_dir = source_dir(
+        &manifest_dir,
+        "VLLM_FORK_SOURCE_DIR",
+        "docker/sm75/qwen4",
+        &["gdn_checkpoints.cu", "qsa_sm75_paged.cu"],
+    );
+    let flashqla_dir = source_dir(
+        &manifest_dir,
+        "VLLM_FLASHQLA_SOURCE_DIR",
+        "tools/flashqla_sm75_patches",
+        &["gdn_forward.cu"],
+    );
 
     let dst = cmake::Config::new("cpp")
         .define("CMAKE_PREFIX_PATH", &cmake_prefix)
         .define("VLLM_FORK_SOURCE_DIR", &fork_dir)
+        .define("VLLM_FLASHQLA_SOURCE_DIR", &flashqla_dir)
         .profile("Release")
         .build();
     let lib_dir = dst.join("lib");
     let torch_lib = torch_dir.join("lib");
 
-    // The fork library is loaded at run time (vllm_sys::library), not linked.
-    let fork_lib = lib_dir.join("libvllm_sm75_fork.so");
-    println!(
-        "cargo:rustc-env=VLLM_SM75_FORK_LIBRARY={}",
-        fork_lib.display()
-    );
-    println!(
-        "cargo:rustc-env=VLLM_SM75_FORK_SHA256={}",
-        sha256_hex(&fork_lib)
-    );
+    // The fork libraries are loaded at run time (vllm_sys::library), not linked.
+    for (name, key) in [
+        ("vllm_sm75_fork", "SM75_FORK"),
+        ("vllm_sm75_flashqla", "SM75_FLASHQLA"),
+    ] {
+        let lib = lib_dir.join(format!("lib{name}.so"));
+        println!("cargo:rustc-env=VLLM_{key}_LIBRARY={}", lib.display());
+        println!("cargo:rustc-env=VLLM_{key}_SHA256={}", sha256_hex(&lib));
+    }
 
     // FlashInfer modules, loaded at run time through TVM-FFI (vllm_sys::flashinfer).
     for module in ["norm", "sampling", "topk", "pcie_ipc_comm"] {
