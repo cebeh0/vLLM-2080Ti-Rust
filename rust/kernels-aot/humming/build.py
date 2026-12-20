@@ -13,6 +13,8 @@ Input is the directory collect.py writes:
   kernels/<hash>/runtime.json  the Humming kernel objects using the cubin
   shims/                       the header shims named in cmdline.json
   expected.jsonl               SHA-256 and size of each reference cubin
+  moe-tables.json              optional: the MoE dispatch tables by <hash>
+                               (moe_tables.py), copied to DIR unchanged
 Per kernel the build replays cmdline.json at the paths it names (NVRTC gets
 the source path as program name, so the paths must match), applies the patch
 modes in order, checking the number of patched sites, and compares the
@@ -109,7 +111,16 @@ def main() -> int:
     present = {p.name for p in (args.kernels / "kernels").iterdir()}
     if present != set(expected):
         raise SystemExit(f"kernels/ and expected.jsonl disagree: {sorted(present ^ set(expected))}")
+    tables_path = args.kernels / "moe-tables.json"
+    if tables_path.exists():
+        tables = json.loads(tables_path.read_text(encoding="utf-8"))
+        named = {r["kernel"] for kind in ("w13", "w2") for r in tables[kind]}
+        named |= {r[k] for r in tables["process_input"] for k in ("primary", "secondary") if r[k]}
+        if not named <= set(expected):
+            raise SystemExit(f"moe-tables.json names kernels outside kernels/: {sorted(named - set(expected))}")
     args.out.mkdir(parents=True, exist_ok=True)
+    if tables_path.exists():
+        shutil.copyfile(tables_path, args.out / "moe-tables.json")
     start = time.perf_counter()
     # Each kernel is one nvrtc_compile subprocess; threads only wait for them.
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:

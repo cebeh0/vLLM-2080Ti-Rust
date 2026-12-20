@@ -93,3 +93,17 @@ Zur Prüfung auf dem Zielrechner laden beide Beispiele alles:
 5. `triton/analyze.py` zeigt je Kernel, welche Teile der Spezialisierung
    zwischen Varianten wechseln. Damit lassen sich `rules.json` und die
    Ergänzung prüfen.
+6. `humming/moe_tables.py` liest aus Op-Tapes eines Laufs die
+   MoE-Dispatch-Tabellen, die Humming beim Start je MoE-Schicht baut: für die
+   w13- und die w2-GEMM je Zeile `lo < m <= hi`, Kernel und SM-Zahl, für
+   process_input die Kernel je Zeilenzahl.
+   - Die Kernel-IDs im Tape sind CRC-64 über Cache-Pfad und Kernelnamen. Das
+     Skript ordnet sie über die gebauten Cubins dem Humming-Hash zu.
+   - Es prüft, dass alle Schichten und Schritte dieselben Tabellen nutzen.
+   - Es schreibt `humming/moe-tables.json` der Route. `humming/build.py`
+     kopiert die Datei in die Ausgabe.
+
+   Die Tabellen stammen aus Hummings SM75-Heuristik und vLLMs
+   Stream-K-Abschaltung. Der Port übernimmt sie als Routendaten, wie die
+   Cubins selbst; die Heuristik ist nicht portiert. Die Tabellen der Route
+   sind bisher nur für den Modus `parity` (`safe`) erfasst.

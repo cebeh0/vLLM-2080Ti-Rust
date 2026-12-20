@@ -17,3 +17,9 @@ Je Kernel:
 `expected.jsonl` hält SHA-256 und Größe der Cubins, die die Referenz geladen
 hat. `kernels-aot/humming/build.py` baut daraus ohne GPU und prüft gegen
 diese Werte.
+
+`moe-tables.json` hält die MoE-Dispatch-Tabellen der Referenz (w13, w2,
+process_input) mit den Kerneln als Hash. `kernels-aot/humming/moe_tables.py`
+hat sie aus den Op-Tapes des Paritätslaufs gelesen: Modus `parity`, alle 40
+MoE-Schichten, Prefill und Decode, vier Prompts. `build.py` kopiert die
+Datei in die Ausgabe.
