@@ -49,7 +49,7 @@ fn greedy_tokens_and_logprobs_match_the_served_ones() {
             let pos = Tensor::from_slice(&[prompt_len - 1 + step as i64], &[1], device).unwrap();
             let sampled =
                 gumbel_sample(&rt, &logits, &idx_mapping, &temperature, &seeds, &pos).unwrap();
-            let scores = compute_topk_scores(&rt, &logits, NUM_LOGPROBS, &sampled).unwrap();
+            let scores = compute_topk_scores(&rt, &logits, NUM_LOGPROBS, &sampled, None).unwrap();
             let what = format!("rank {rank} step {}", step + 1);
             let token = sampled.to_vec::<i64>().unwrap()[0];
             if token != *served_token {

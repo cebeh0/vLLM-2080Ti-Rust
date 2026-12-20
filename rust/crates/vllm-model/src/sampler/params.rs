@@ -1,0 +1,768 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! `SamplingParams` (`vllm/sampling_params.py`) with the fields the sampler
+//! and the engine read: their normalization (`__post_init__`), checks
+//! (`_verify_args` and the vocabulary checks of `verify`), the eos update
+//! (`update_from_generation_config`) and the bad-word tokenization
+//! (`update_from_tokenizer`). Stop strings, detokenizer flags, structured
+//! outputs and `n` belong to the API server.
+//!
+//! [`SamplingDefaults`] are the defaults the completions and chat APIs take
+//! from `generation_config.json` with `--generation-config auto`
+//! (`ModelConfig.get_diff_sampling_param`, `to_sampling_params`): user
+//! value, else the checkpoint's, else the OpenAI default.
+
+use std::collections::BTreeSet;
+
+use serde_json::Value as Json;
+use vllm_sys::{Error, Result};
+
+/// `_SAMPLING_EPS`: below this temperature a request is greedy.
+const SAMPLING_EPS: f64 = 1e-5;
+/// `_MAX_TEMP`: smaller positive temperatures are raised to it.
+const MAX_TEMP: f64 = 1e-2;
+/// `MAX_LOGPROB_TOKEN_IDS`.
+pub const MAX_LOGPROB_TOKEN_IDS: usize = 128;
+/// `envs.VLLM_MAX_NUM_BAD_WORDS` (not set on the route).
+pub const MAX_NUM_BAD_WORDS: usize = 128;
+/// `envs.VLLM_MAX_BAD_WORDS_TOTAL_TOKENS` (not set on the route).
+pub const MAX_BAD_WORDS_TOTAL_TOKENS: usize = 1024;
+/// `ModelConfig.max_logprobs` (default, not set on the route).
+pub const MAX_LOGPROBS: i64 = 20;
+
+/// `RepetitionDetectionParams`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepetitionDetection {
+    pub max_pattern_size: i64,
+    pub min_pattern_size: i64,
+    pub min_count: i64,
+}
+
+impl RepetitionDetection {
+    /// `RepetitionDetectionParams(...)` with its `__post_init__` checks.
+    pub fn new(max_pattern_size: i64, min_pattern_size: i64, min_count: i64) -> Result<Self> {
+        if max_pattern_size < 0 || min_pattern_size < 0 || min_pattern_size > max_pattern_size {
+            return Err(Error::new(
+                "max_pattern_size, min_pattern_size must be >=0, with min_pattern_size <= \
+                 max_pattern_size. Set both to 0 to disable repetitive pattern detection.",
+            ));
+        }
+        if max_pattern_size > 0 && min_count < 2 {
+            return Err(Error::new(
+                "min_count must be >= 2 to detect repetitive patterns in engine output. If you \
+                 do not wish to detect repetitive patterns, set max_pattern_size to 0.",
+            ));
+        }
+        Ok(Self {
+            max_pattern_size,
+            min_pattern_size,
+            min_count,
+        })
+    }
+}
+
+/// The sampler and engine fields of `SamplingParams`. Build one with the
+/// Python defaults (`Default`), set the request's fields and call
+/// [`SamplingParams::finalize`], which runs `__post_init__`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SamplingParams {
+    pub presence_penalty: f64,
+    pub frequency_penalty: f64,
+    pub repetition_penalty: f64,
+    pub temperature: f64,
+    pub top_p: f64,
+    /// 0 (or -1) disables top-k.
+    pub top_k: i64,
+    pub min_p: f64,
+    /// -1 means unset, as in Python.
+    pub seed: Option<i64>,
+    pub stop_token_ids: Vec<i64>,
+    pub ignore_eos: bool,
+    pub max_tokens: Option<i64>,
+    pub min_tokens: i64,
+    /// -1 means the whole vocabulary.
+    pub logprobs: Option<i64>,
+    pub prompt_logprobs: Option<i64>,
+    pub logprob_token_ids: Option<Vec<i64>>,
+    /// `logit_bias` in the request's key order; empty means none.
+    pub logit_bias: Vec<(i64, f64)>,
+    pub allowed_token_ids: Option<Vec<i64>>,
+    pub bad_words: Vec<String>,
+    /// `-1` means unlimited, as in Python.
+    pub thinking_token_budget: Option<i64>,
+    pub repetition_detection: Option<RepetitionDetection>,
+    bad_words_token_ids: Vec<Vec<i64>>,
+    eos_token_id: Option<i64>,
+    all_stop_token_ids: BTreeSet<i64>,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            seed: None,
+            stop_token_ids: Vec::new(),
+            ignore_eos: false,
+            max_tokens: Some(16),
+            min_tokens: 0,
+            logprobs: None,
+            prompt_logprobs: None,
+            logprob_token_ids: None,
+            logit_bias: Vec::new(),
+            allowed_token_ids: None,
+            bad_words: Vec::new(),
+            thinking_token_budget: None,
+            repetition_detection: None,
+            bad_words_token_ids: Vec::new(),
+            eos_token_id: None,
+            all_stop_token_ids: BTreeSet::new(),
+        }
+    }
+}
+
+fn dedup<T: PartialEq + Clone>(items: &[T]) -> Vec<T> {
+    let mut out: Vec<T> = Vec::with_capacity(items.len());
+    for item in items {
+        if !out.contains(item) {
+            out.push(item.clone());
+        }
+    }
+    out
+}
+
+impl SamplingParams {
+    /// `__post_init__`: normalizes the fields and checks them
+    /// (`_verify_args`).
+    pub fn finalize(mut self) -> Result<Self> {
+        if 0.0 < self.temperature && self.temperature < MAX_TEMP {
+            self.temperature = self.temperature.max(MAX_TEMP);
+        }
+        if self.seed == Some(-1) {
+            self.seed = None;
+        }
+        self.thinking_token_budget =
+            match self.thinking_token_budget {
+                None | Some(-1) => None,
+                Some(b) if b < 0 => return Err(Error::new(
+                    "`thinking_token_budget` must be a non-negative integer or -1 for unlimited.",
+                )),
+                Some(b) => Some(b),
+            };
+        self.stop_token_ids = dedup(&self.stop_token_ids);
+        self.bad_words = dedup(&self.bad_words);
+        self.verify_args()?;
+        if self.temperature < SAMPLING_EPS {
+            // Zero temperature means greedy sampling.
+            self.top_p = 1.0;
+            self.top_k = 0;
+            self.min_p = 0.0;
+        }
+        self.all_stop_token_ids
+            .extend(self.stop_token_ids.iter().copied());
+        Ok(self)
+    }
+
+    fn verify_args(&self) -> Result<()> {
+        let fail = |m: String| Err(Error::new(m));
+        if !(-2.0..=2.0).contains(&self.presence_penalty) {
+            return fail(format!(
+                "presence_penalty must be in [-2, 2], got {}.",
+                self.presence_penalty
+            ));
+        }
+        if !(-2.0..=2.0).contains(&self.frequency_penalty) {
+            return fail(format!(
+                "frequency_penalty must be in [-2, 2], got {}.",
+                self.frequency_penalty
+            ));
+        }
+        if !self.repetition_penalty.is_finite() {
+            return fail(format!(
+                "repetition_penalty must be a finite number, got {}.",
+                self.repetition_penalty
+            ));
+        }
+        if self.repetition_penalty <= 0.0 {
+            return fail(format!(
+                "repetition_penalty must be greater than zero, got {}.",
+                self.repetition_penalty
+            ));
+        }
+        if !self.temperature.is_finite() {
+            return fail(format!(
+                "temperature must be a finite number, got {}.",
+                self.temperature
+            ));
+        }
+        if self.temperature < 0.0 {
+            return fail(format!(
+                "temperature must be non-negative, got {}.",
+                self.temperature
+            ));
+        }
+        if self.temperature > 2.0 {
+            return fail(format!(
+                "temperature must be in [0, 2], got {}.",
+                self.temperature
+            ));
+        }
+        if !(0.0 < self.top_p && self.top_p <= 1.0) {
+            return fail(format!("top_p must be in (0, 1], got {}.", self.top_p));
+        }
+        if self.top_k < -1 {
+            return fail(format!(
+                "top_k must be 0 (disable), or at least 1, got {}.",
+                self.top_k
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.min_p) {
+            return fail(format!("min_p must be in [0, 1], got {}.", self.min_p));
+        }
+        if let Some(max_tokens) = self.max_tokens {
+            if max_tokens < 1 {
+                return fail(format!("max_tokens must be at least 1, got {max_tokens}."));
+            }
+        }
+        if self.min_tokens < 0 {
+            return fail(format!(
+                "min_tokens must be greater than or equal to 0, got {}.",
+                self.min_tokens
+            ));
+        }
+        if let Some(max_tokens) = self.max_tokens {
+            if self.min_tokens > max_tokens {
+                return fail(format!(
+                    "min_tokens must be less than or equal to max_tokens={max_tokens}, got {}.",
+                    self.min_tokens
+                ));
+            }
+        }
+        if let Some(n) = self.logprobs {
+            if n != -1 && n < 0 {
+                return fail(format!("logprobs must be non-negative or -1, got {n}."));
+            }
+        }
+        if let Some(n) = self.prompt_logprobs {
+            if n != -1 && n < 0 {
+                return fail(format!(
+                    "prompt_logprobs must be non-negative or -1, got {n}."
+                ));
+            }
+        }
+        if self.bad_words.iter().any(String::is_empty) {
+            return fail(format!(
+                "bad_words cannot contain an empty string. Got bad_words={:?}",
+                self.bad_words
+            ));
+        }
+        Ok(())
+    }
+
+    /// The vocabulary checks of `verify` (`_validate_logprobs`,
+    /// `_validate_logit_bias`, `_validate_stop_token_ids`,
+    /// `_validate_allowed_token_ids`) for a model with `vocab_size` entries
+    /// (`ModelConfig.get_vocab_size()`).
+    pub fn verify(&self, vocab_size: i64) -> Result<()> {
+        let max_logprobs = MAX_LOGPROBS;
+        let out_of_vocab = |ids: &mut dyn Iterator<Item = i64>| -> Vec<i64> {
+            ids.filter(|&t| t < 0 || t >= vocab_size).collect()
+        };
+        if let Some(n) = self.logprobs.filter(|&n| n != 0) {
+            let n = if n == -1 { vocab_size } else { n };
+            if n > max_logprobs {
+                return Err(Error::new(format!(
+                    "Requested sample logprobs of {n}, which is greater than max allowed: \
+                     {max_logprobs}"
+                )));
+            }
+        }
+        if let Some(ids) = &self.logprob_token_ids {
+            let n = ids.len();
+            if n > MAX_LOGPROB_TOKEN_IDS {
+                return Err(Error::new(format!(
+                    "Requested logprob_token_ids of length {n}, which is greater than max \
+                     allowed: {MAX_LOGPROB_TOKEN_IDS}"
+                )));
+            }
+            let invalid = out_of_vocab(&mut ids.iter().copied());
+            if !invalid.is_empty() {
+                return Err(Error::new(format!(
+                    "token_id(s) {invalid:?} in logprob_token_ids contain out-of-vocab token \
+                     ids. Vocabulary size: {vocab_size}"
+                )));
+            }
+            if let Some(logprobs) = self.logprobs {
+                if usize::try_from(logprobs).ok() != Some(n) {
+                    return Err(Error::new(format!(
+                        "When both logprobs and logprob_token_ids are set, logprobs must equal \
+                         len(logprob_token_ids). Got logprobs={logprobs}, \
+                         len(logprob_token_ids)={n}."
+                    )));
+                }
+            }
+        }
+        if let Some(n) = self.prompt_logprobs.filter(|&n| n != 0) {
+            let n = if n == -1 { vocab_size } else { n };
+            if n > max_logprobs {
+                return Err(Error::new(format!(
+                    "Requested prompt logprobs of {n}, which is greater than max allowed: \
+                     {max_logprobs}"
+                )));
+            }
+        }
+        let invalid = out_of_vocab(&mut self.logit_bias.iter().map(|&(t, _)| t));
+        if !invalid.is_empty() {
+            return Err(Error::new(format!(
+                "token_id(s) {invalid:?} in logit_bias contain out-of-vocab token ids. \
+                 Vocabulary size: {vocab_size}"
+            )));
+        }
+        let invalid = out_of_vocab(&mut self.stop_token_ids.iter().copied());
+        if !invalid.is_empty() {
+            return Err(Error::new(format!(
+                "token_id(s) {invalid:?} in stop_token_ids contain out-of-vocab token ids. \
+                 Vocabulary size: {vocab_size}"
+            )));
+        }
+        if let Some(allowed) = &self.allowed_token_ids {
+            if allowed.is_empty() {
+                return Err(Error::new("allowed_token_ids is not None and empty!"));
+            }
+            if !out_of_vocab(&mut allowed.iter().copied()).is_empty() {
+                return Err(Error::new(
+                    "allowed_token_ids contains out-of-vocab token id!",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// `update_from_generation_config(generation_config, eos_token_id)`:
+    /// the request's eos (unless it ignores eos) and the other eos ids of
+    /// `generation_config.json` as stop tokens.
+    pub fn update_from_generation_config(
+        &mut self,
+        generation_config: &Json,
+        eos_token_id: Option<i64>,
+    ) -> Result<()> {
+        if !self.ignore_eos {
+            self.eos_token_id = eos_token_id;
+        }
+        if let Some(eos) = eos_token_id {
+            self.all_stop_token_ids.insert(eos);
+        }
+        let mut eos_ids: Vec<i64> = match &generation_config["eos_token_id"] {
+            Json::Null => return Ok(()),
+            Json::Number(n) => vec![n
+                .as_i64()
+                .ok_or_else(|| Error::new("generation eos_token_id is not an integer"))?],
+            Json::Array(list) => list
+                .iter()
+                .map(|v| {
+                    v.as_i64()
+                        .ok_or_else(|| Error::new("generation eos_token_id is not an integer"))
+                })
+                .collect::<Result<_>>()?,
+            other => return Err(Error::new(format!("generation eos_token_id {other}"))),
+        };
+        // A Python set: the order of `stop_token_ids` is that of the set,
+        // which the engine's stop check does not depend on.
+        eos_ids.sort_unstable();
+        eos_ids.dedup();
+        if let Some(eos) = eos_token_id {
+            eos_ids.retain(|&id| id != eos);
+        }
+        if !eos_ids.is_empty() {
+            self.all_stop_token_ids.extend(eos_ids.iter().copied());
+            if !self.ignore_eos {
+                let mut ids: BTreeSet<i64> = eos_ids.into_iter().collect();
+                ids.extend(self.stop_token_ids.iter().copied());
+                self.stop_token_ids = ids.into_iter().collect();
+            }
+        }
+        Ok(())
+    }
+
+    /// `update_from_tokenizer`: the token ids of each bad word, with and
+    /// without a leading space. `encode` is `tokenizer.encode(text,
+    /// add_special_tokens=False)`; `max_token_id` is the tokenizer's.
+    pub fn update_from_tokenizer(
+        &mut self,
+        mut encode: impl FnMut(&str) -> Result<Vec<i64>>,
+        max_token_id: i64,
+    ) -> Result<()> {
+        if self.bad_words.is_empty() {
+            return Ok(());
+        }
+        let mut ids: Vec<Vec<i64>> = Vec::new();
+        for bad_word in &self.bad_words {
+            for add_prefix_space in [false, true] {
+                let prefix = if add_prefix_space { " " } else { "" };
+                let prompt = format!("{prefix}{}", bad_word.trim_start());
+                let tokens = encode(&prompt)?;
+                if tokens.is_empty() {
+                    if !add_prefix_space {
+                        return Err(Error::new(
+                            "bad_words entries must tokenize to at least one token.",
+                        ));
+                    }
+                    continue;
+                }
+                let new_word = match ids.last() {
+                    Some(last) if add_prefix_space => {
+                        tokens[0] != last[0] && tokens.len() == last.len()
+                    }
+                    _ => true,
+                };
+                if !add_prefix_space || new_word {
+                    ids.push(tokens);
+                    if ids.len() > MAX_NUM_BAD_WORDS {
+                        return Err(Error::new(format!(
+                            "Too many bad words after tokenization: {}. The max number is \
+                             {MAX_NUM_BAD_WORDS}.",
+                            ids.len()
+                        )));
+                    }
+                }
+            }
+        }
+        let invalid: Vec<i64> = ids
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&t| t < 0 || t > max_token_id)
+            .collect();
+        if !invalid.is_empty() {
+            return Err(Error::new(format!(
+                "The model vocabulary size is {}, but the following tokens were specified as \
+                 bad: {invalid:?}. All token id values should be integers satisfying: 0 <= \
+                 token_id <= {max_token_id}.",
+                max_token_id + 1
+            )));
+        }
+        self.bad_words_token_ids = ids;
+        Ok(())
+    }
+
+    pub fn is_greedy(&self) -> bool {
+        self.temperature < SAMPLING_EPS
+    }
+
+    pub fn eos_token_id(&self) -> Option<i64> {
+        self.eos_token_id
+    }
+
+    /// The stop tokens `min_tokens` masks: eos and every stop token id.
+    pub fn all_stop_token_ids(&self) -> &BTreeSet<i64> {
+        &self.all_stop_token_ids
+    }
+
+    pub fn bad_words_token_ids(&self) -> &[Vec<i64>] {
+        &self.bad_words_token_ids
+    }
+
+    /// `num_logprobs`: `logprobs`, else the number of `logprob_token_ids`.
+    pub fn num_logprobs(&self) -> Option<i64> {
+        self.logprobs.or_else(|| {
+            self.logprob_token_ids
+                .as_ref()
+                .filter(|ids| !ids.is_empty())
+                .and_then(|ids| i64::try_from(ids.len()).ok())
+        })
+    }
+}
+
+/// The sampling fields a request may leave unset; `None` takes the
+/// default.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct RequestedSampling {
+    pub repetition_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
+    pub top_k: Option<i64>,
+    pub min_p: Option<f64>,
+}
+
+/// The non-default sampling parameters of `generation_config.json`
+/// (`get_diff_sampling_param` with `--generation-config auto`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SamplingDefaults {
+    pub repetition_penalty: Option<f64>,
+    pub presence_penalty: Option<f64>,
+    pub frequency_penalty: Option<f64>,
+    pub temperature: Option<f64>,
+    pub top_k: Option<i64>,
+    pub top_p: Option<f64>,
+    pub min_p: Option<f64>,
+    /// `max_new_tokens`, which the server uses as `max_tokens`.
+    pub max_tokens: Option<i64>,
+}
+
+impl SamplingDefaults {
+    pub fn from_generation_config(config: &Json) -> Result<Self> {
+        let float = |name: &str| -> Result<Option<f64>> {
+            match &config[name] {
+                Json::Null => Ok(None),
+                v => v
+                    .as_f64()
+                    .map(Some)
+                    .ok_or_else(|| Error::new(format!("generation_config {name} = {v}"))),
+            }
+        };
+        let int = |name: &str| -> Result<Option<i64>> {
+            match &config[name] {
+                Json::Null => Ok(None),
+                v => v
+                    .as_i64()
+                    .map(Some)
+                    .ok_or_else(|| Error::new(format!("generation_config {name} = {v}"))),
+            }
+        };
+        Ok(Self {
+            repetition_penalty: float("repetition_penalty")?,
+            presence_penalty: float("presence_penalty")?,
+            frequency_penalty: float("frequency_penalty")?,
+            temperature: float("temperature")?,
+            top_k: int("top_k")?,
+            top_p: float("top_p")?,
+            min_p: float("min_p")?,
+            max_tokens: int("max_new_tokens")?,
+        })
+    }
+
+    /// `to_sampling_params`' priority for the seven defaulted fields: the
+    /// request's value, else the server default, else the OpenAI default.
+    /// The other fields keep their `SamplingParams` defaults.
+    pub fn params(&self, requested: &RequestedSampling) -> SamplingParams {
+        SamplingParams {
+            repetition_penalty: requested
+                .repetition_penalty
+                .or(self.repetition_penalty)
+                .unwrap_or(1.0),
+            presence_penalty: requested
+                .presence_penalty
+                .or(self.presence_penalty)
+                .unwrap_or(0.0),
+            frequency_penalty: requested
+                .frequency_penalty
+                .or(self.frequency_penalty)
+                .unwrap_or(0.0),
+            temperature: requested.temperature.or(self.temperature).unwrap_or(1.0),
+            top_p: requested.top_p.or(self.top_p).unwrap_or(1.0),
+            top_k: requested.top_k.or(self.top_k).unwrap_or(0),
+            min_p: requested.min_p.or(self.min_p).unwrap_or(0.0),
+            ..SamplingParams::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn route_generation_config() -> Json {
+        serde_json::from_str(
+            r#"{"bos_token_id": 248044, "do_sample": true, "eos_token_id": [248046, 248044],
+                "pad_token_id": 248044, "temperature": 1.0, "top_k": 20, "top_p": 0.95}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn unset_fields_take_the_checkpoint_defaults() {
+        let defaults =
+            SamplingDefaults::from_generation_config(&route_generation_config()).unwrap();
+        assert_eq!(defaults.top_k, Some(20));
+        assert_eq!(defaults.top_p, Some(0.95));
+        assert_eq!(defaults.max_tokens, None);
+        let p = defaults.params(&RequestedSampling::default());
+        assert_eq!(
+            (p.temperature, p.top_k, p.top_p, p.min_p),
+            (1.0, 20, 0.95, 0.0)
+        );
+        // Top-p alone needs top_k=0 on this route.
+        let p = defaults.params(&RequestedSampling {
+            top_p: Some(0.9),
+            top_k: Some(0),
+            ..RequestedSampling::default()
+        });
+        assert_eq!((p.top_k, p.top_p), (0, 0.9));
+        assert_eq!(p.repetition_penalty, 1.0);
+    }
+
+    #[test]
+    fn post_init_normalizes_like_python() {
+        let p = SamplingParams {
+            temperature: 0.001,
+            seed: Some(-1),
+            stop_token_ids: vec![5, 3, 5],
+            thinking_token_budget: Some(-1),
+            ..SamplingParams::default()
+        }
+        .finalize()
+        .unwrap();
+        assert_eq!(p.temperature, MAX_TEMP);
+        assert_eq!(p.seed, None);
+        assert_eq!(p.stop_token_ids, vec![5, 3]);
+        assert_eq!(p.thinking_token_budget, None);
+        assert_eq!(
+            p.all_stop_token_ids().iter().copied().collect::<Vec<_>>(),
+            vec![3, 5]
+        );
+        // Greedy resets the filters.
+        let p = SamplingParams {
+            temperature: 0.0,
+            top_k: 20,
+            top_p: 0.5,
+            min_p: 0.1,
+            ..SamplingParams::default()
+        }
+        .finalize()
+        .unwrap();
+        assert!(p.is_greedy());
+        assert_eq!((p.top_k, p.top_p, p.min_p), (0, 1.0, 0.0));
+        for bad in [
+            SamplingParams {
+                top_p: 0.0,
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                temperature: 2.5,
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                top_k: -2,
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                min_tokens: 20,
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                thinking_token_budget: Some(-2),
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                repetition_penalty: 0.0,
+                ..SamplingParams::default()
+            },
+        ] {
+            assert!(bad.finalize().is_err());
+        }
+    }
+
+    #[test]
+    fn generation_config_adds_the_other_eos_as_stop_token() {
+        let mut p = SamplingParams::default().finalize().unwrap();
+        p.update_from_generation_config(&route_generation_config(), Some(248_046))
+            .unwrap();
+        assert_eq!(p.eos_token_id(), Some(248_046));
+        assert_eq!(p.stop_token_ids, vec![248_044]);
+        assert_eq!(
+            p.all_stop_token_ids().iter().copied().collect::<Vec<_>>(),
+            vec![248_044, 248_046]
+        );
+        let mut p = SamplingParams {
+            ignore_eos: true,
+            ..SamplingParams::default()
+        }
+        .finalize()
+        .unwrap();
+        p.update_from_generation_config(&route_generation_config(), Some(248_046))
+            .unwrap();
+        assert_eq!(p.eos_token_id(), None);
+        assert!(p.stop_token_ids.is_empty());
+        assert_eq!(p.all_stop_token_ids().len(), 2);
+    }
+
+    #[test]
+    fn verify_rejects_out_of_vocab_ids() {
+        let vocab = 100;
+        let ok = SamplingParams {
+            logprobs: Some(2),
+            logprob_token_ids: Some(vec![1, 2]),
+            logit_bias: vec![(3, 1.5)],
+            allowed_token_ids: Some(vec![0, 99]),
+            ..SamplingParams::default()
+        };
+        ok.verify(vocab).unwrap();
+        for bad in [
+            SamplingParams {
+                logprobs: Some(21),
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                logprobs: Some(3),
+                logprob_token_ids: Some(vec![1, 2]),
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                logit_bias: vec![(100, 1.0)],
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                stop_token_ids: vec![-1],
+                ..SamplingParams::default()
+            },
+            SamplingParams {
+                allowed_token_ids: Some(vec![]),
+                ..SamplingParams::default()
+            },
+        ] {
+            assert!(bad.verify(vocab).is_err());
+        }
+        assert_eq!(
+            SamplingParams {
+                logprob_token_ids: Some(vec![4, 5, 6]),
+                ..SamplingParams::default()
+            }
+            .num_logprobs(),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn bad_words_take_the_prefixed_form_only_if_it_is_a_new_word() {
+        // " the" is one new token: both forms are kept.
+        let mut p = SamplingParams {
+            bad_words: vec!["the".to_owned(), "hello world".to_owned()],
+            ..SamplingParams::default()
+        }
+        .finalize()
+        .unwrap();
+        let encode = |text: &str| -> Result<Vec<i64>> {
+            Ok(match text {
+                "the" => vec![1820],
+                " the" => vec![279],
+                "hello world" => vec![14990, 1879],
+                // Same first token as without the space: dropped.
+                " hello world" => vec![14990, 1879],
+                other => panic!("{other:?}"),
+            })
+        };
+        p.update_from_tokenizer(encode, 248_319).unwrap();
+        assert_eq!(
+            p.bad_words_token_ids(),
+            &[vec![1820], vec![279], vec![14990, 1879]]
+        );
+        let mut p = SamplingParams {
+            bad_words: vec!["x".to_owned()],
+            ..SamplingParams::default()
+        }
+        .finalize()
+        .unwrap();
+        assert!(p
+            .update_from_tokenizer(|_| Ok(vec![300_000]), 248_319)
+            .is_err());
+    }
+}

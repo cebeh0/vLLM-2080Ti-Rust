@@ -60,7 +60,7 @@ impl GreedySampler {
             &self.seeds,
             &pos,
         )?;
-        let scores = compute_topk_scores(rt, logits, self.num_logprobs, &sampled)?;
+        let scores = compute_topk_scores(rt, logits, self.num_logprobs, &sampled, None)?;
         let ids = scores.token_ids.to_vec::<i64>()?;
         let logprobs = scores.logprobs.to_vec::<f32>()?;
         let token = *ids

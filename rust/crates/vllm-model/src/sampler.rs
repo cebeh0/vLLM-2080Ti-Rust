@@ -2,178 +2,336 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Token selection and logprobs of the GPU model runner's `Sampler`
-//! (`v1/worker/gpu/sample/{sampler,gumbel,logprob}.py`) on logits that need
-//! no processing: `gumbel_sample` without temperature (a request at
-//! temperature 0 takes the plain argmax, the first maximum), and
-//! `compute_topk_scores` without per-request logprob token ids, with the
-//! logprobs of the raw logits (`logprobs_mode` `raw_logprobs`). Logits
-//! processing for sampled requests (temperature, top-k/top-p, penalties)
-//! is not part of this module.
+//! The GPU model runner's sampler (`v1/worker/gpu/sample/sampler.py`) as
+//! the route configures it: `raw_logprobs`, float32 Gumbel noise, no
+//! sampling mask, no trace replay, no custom logits processors, no
+//! watermark, no NaN count.
+//!
+//! One step: if any request of the batch needs it, copy the logits to
+//! float32 and apply logit bias (with allowed tokens and the min-tokens
+//! mask), penalties, bad words and the thinking budget, then temperature
+//! and min-p. Then either FlashInfer's top-k/top-p sampler (when the route
+//! uses it and every request of the batch is random, unseeded and filtered)
+//! or top-k/top-p masking and Gumbel-max sampling. Logprobs come from the
+//! raw logits.
 
-use vllm_sys::triton::TritonArg;
-use vllm_sys::{DType, Error, Result, Tensor};
+pub mod bad_words;
+pub mod buffers;
+pub mod flashinfer;
+pub mod gumbel;
+pub mod logit_bias;
+pub mod logprob;
+pub mod params;
+pub mod penalties;
+pub mod requests;
+pub mod states;
+pub mod thinking_budget;
+pub mod topk_topp;
+
+use vllm_sys::{Arg, DType, Device, Error, Result, Tensor};
+
+pub use gumbel::gumbel_sample;
+pub use logprob::{compute_topk_scores, Logprobs, TokenIdColumns};
+pub use params::{RequestedSampling, SamplingDefaults, SamplingParams};
+pub use thinking_budget::ReasoningMarkers;
+
+use bad_words::BadWordsState;
+use buffers::len_i64;
+use flashinfer::{FlashInferSampler, PhiloxGenerator};
+use logit_bias::LogitBiasState;
+use logprob::LogprobTokenIdsState;
+use penalties::PenaltiesState;
+use requests::RequestTokens;
+use states::{SamplingStates, NO_LOGPROBS};
+use thinking_budget::ThinkingBudgetState;
+use topk_topp::TopKTopPCache;
 
 use crate::ops;
-use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
+use crate::runtime::Runtime;
 
-const GUMBEL_SAMPLE: &str = "vllm.v1.worker.gpu.sample.gumbel._gumbel_sample_kernel";
-const GUMBEL_COMBINE: &str = "vllm.v1.worker.gpu.sample.gumbel._gumbel_combine_kernel";
-const TOPK_LOG_SOFTMAX: &str = "vllm.v1.worker.gpu.sample.logprob._topk_log_softmax_kernel";
-const RANKS: &str = "vllm.v1.worker.gpu.sample.logprob._ranks_kernel";
-/// `gumbel_sample`'s vocabulary block.
-const SAMPLE_BLOCK: i64 = 1024;
-/// `compute_token_logprobs`'s vocabulary block and largest top-k block.
-const LOGPROB_BLOCK: i64 = 1024;
-const MAX_TOPK_BLOCK: i64 = 1024;
-/// `_ranks_kernel`'s vocabulary block.
-const RANKS_BLOCK: i64 = 8192;
-
-/// `gumbel_sample(logits, expanded_idx_mapping, temperature, seeds, pos,
-/// apply_temperature=False, is_drafting=False)` without a logits cache or
-/// bias: the int64 token of each logits row. `temperature` (float32) and
-/// `seeds` (int64) are per request state, `expanded_idx_mapping` maps each
-/// row to its request state, `pos` (int64) is each row's position.
-pub fn gumbel_sample(
-    rt: &Runtime,
-    logits: &Tensor,
-    expanded_idx_mapping: &Tensor,
-    temperature: &Tensor,
-    seeds: &Tensor,
-    pos: &Tensor,
-) -> Result<Tensor> {
-    let [rows, vocab_size] = logits.sizes()?[..] else {
-        return Err(Error::new("logits must be [rows, vocab]"));
-    };
-    let device = rt.device();
-    let num_blocks = cdiv(vocab_size, SAMPLE_BLOCK);
-    let local_argmax = Tensor::empty(&[rows, num_blocks], DType::I64, device)?;
-    let local_max = Tensor::empty(&[rows, num_blocks], DType::F32, device)?;
-    // .contiguous() of the non-strided inputs.
-    let expanded_idx_mapping = ops::contiguous(expanded_idx_mapping)?;
-    let pos = ops::contiguous(pos)?;
-    rt.triton(
-        GUMBEL_SAMPLE,
-        [grid_dim(rows)?, grid_dim(num_blocks)?, 1],
-        &[
-            TritonArg::Tensor(&local_argmax),
-            TritonArg::Int(local_argmax.strides()?[0]),
-            TritonArg::Tensor(&local_max),
-            TritonArg::Int(local_max.strides()?[0]),
-            // logits cache, its strides, column, source, source stride and
-            // row mapping
-            TritonArg::None,
-            TritonArg::Int(0),
-            TritonArg::Int(0),
-            TritonArg::None,
-            TritonArg::None,
-            TritonArg::Int(0),
-            TritonArg::None,
-            TritonArg::Tensor(logits),
-            TritonArg::Int(logits.strides()?[0]),
-            // bias and its stride
-            TritonArg::None,
-            TritonArg::Int(0),
-            TritonArg::Tensor(&expanded_idx_mapping),
-            TritonArg::Tensor(seeds),
-            TritonArg::Tensor(&pos),
-            TritonArg::Tensor(temperature),
-            TritonArg::Int(vocab_size),
-            TritonArg::Int(SAMPLE_BLOCK),
-            // IS_DRAFTING, APPLY_TEMPERATURE, USE_FP64, PER_TOKEN_COL, HAS_BIAS
-            TritonArg::Bool(false),
-            TritonArg::Bool(false),
-            TritonArg::Bool(false),
-            TritonArg::Bool(false),
-            TritonArg::Bool(false),
-        ],
-    )?;
-    let sampled = Tensor::empty(&[rows], DType::I64, device)?;
-    rt.triton(
-        GUMBEL_COMBINE,
-        [grid_dim(rows)?, 1, 1],
-        &[
-            TritonArg::Tensor(&local_argmax),
-            TritonArg::Int(local_argmax.strides()?[0]),
-            TritonArg::Tensor(&local_max),
-            TritonArg::Int(local_max.strides()?[0]),
-            TritonArg::Tensor(&sampled),
-            TritonArg::Int(num_blocks),
-            TritonArg::Int(next_power_of_2(num_blocks)),
-        ],
-    )?;
-    Ok(sampled)
+/// What the sampler of one rank is built for.
+#[derive(Debug, Clone)]
+pub struct SamplerConfig {
+    pub max_num_reqs: usize,
+    pub max_model_len: usize,
+    pub vocab_size: i64,
+    /// `ModelConfig.seed` (0 on the route): seeds unseeded requests and the
+    /// FlashInfer generator.
+    pub engine_seed: u64,
+    /// `flashinfer_sampler_supported()`: on for the FP8-KV route, off where
+    /// the route sets `VLLM_USE_FLASHINFER_SAMPLER=0` (NVFP4-KV).
+    pub use_flashinfer: bool,
+    /// The reasoning parser's markers; `None` disables the thinking budget.
+    pub reasoning: Option<ReasoningMarkers>,
 }
 
-/// `LogprobsTensors` of a step: per logits row the sampled token and the
-/// top tokens, their logprobs, and the rank of the sampled token.
+/// One step's logits rows, without speculative decoding: one row per
+/// request, so `expanded_idx_mapping` is `idx_mapping`.
 #[derive(Debug)]
-pub struct Logprobs {
-    /// int64 `[rows, 1 + num_logprobs]`: the sampled token, then the top
-    /// tokens by logit.
-    pub token_ids: Tensor,
-    /// float32 `[rows, 1 + num_logprobs]`.
-    pub logprobs: Tensor,
-    /// int64 `[rows]`: how many logits are at least the sampled token's.
-    pub ranks: Tensor,
+pub struct StepRows {
+    /// The requests' slots in batch order (`idx_mapping_np`).
+    pub slots: Vec<usize>,
+    /// int64 `[rows]`.
+    pub idx_mapping: Tensor,
+    /// int32 `[rows]` of zeros.
+    pub expanded_local_pos: Tensor,
+    /// int64 `[rows]`: `positions[logits_indices]`.
+    pub pos: Tensor,
+    /// int32 `[rows]`: `input_ids[logits_indices]`.
+    pub input_ids: Tensor,
 }
 
-/// `compute_topk_scores(logits, num_logprobs, sampled)` without
-/// per-request logprob token ids, in the raw-logprobs mode.
-pub fn compute_topk_scores(
-    rt: &Runtime,
-    logits: &Tensor,
-    num_logprobs: i64,
-    sampled: &Tensor,
-) -> Result<Logprobs> {
-    if num_logprobs < 0 {
-        return Err(Error::new(format!("{num_logprobs} logprobs")));
+impl StepRows {
+    /// The rows of `slots`, whose last scheduled tokens are `input_ids` at
+    /// `positions`.
+    pub fn new(
+        slots: Vec<usize>,
+        positions: &[i64],
+        input_ids: &[i64],
+        device: Device,
+    ) -> Result<Self> {
+        if positions.len() != slots.len() || input_ids.len() != slots.len() {
+            return Err(Error::new("one position and input token per request"));
+        }
+        let rows = len_i64(slots.len())?;
+        let idx: Vec<i64> = slots.iter().map(|&s| len_i64(s)).collect::<Result<_>>()?;
+        let ids = input_ids
+            .iter()
+            .map(|&t| {
+                i32::try_from(t).map_err(|_| Error::new(format!("token id {t} out of range")))
+            })
+            .collect::<Result<Vec<i32>>>()?;
+        Ok(Self {
+            slots,
+            idx_mapping: Tensor::from_slice(&idx, &[rows], device)?,
+            expanded_local_pos: ops::full(&[rows], 0.0, DType::I32, device)?,
+            pos: Tensor::from_slice(positions, &[rows], device)?,
+            input_ids: Tensor::from_slice(&ids, &[rows], device)?,
+        })
     }
-    let [rows, vocab_size] = logits.sizes()?[..] else {
-        return Err(Error::new("logits must be [rows, vocab]"));
-    };
-    let first = ops::unsqueeze(sampled, -1)?;
-    let token_ids = if num_logprobs > 0 {
-        let (_, top) = ops::topk(logits, num_logprobs, -1)?;
-        ops::cat(&[&first, &top], 1)?
-    } else {
-        first
-    };
-    // compute_token_logprobs
-    let token_ids = ops::to_dtype(&token_ids, DType::I64)?;
-    let columns = 1 + num_logprobs;
-    let logprobs = Tensor::empty(&[rows, columns], DType::F32, rt.device())?;
-    rt.triton(
-        TOPK_LOG_SOFTMAX,
-        [grid_dim(rows)?, 1, 1],
+}
+
+/// `SamplerOutput` of one step.
+#[derive(Debug)]
+pub struct SamplerOutput {
+    /// int64 `[rows]`.
+    pub sampled: Tensor,
+    pub logprobs: Option<Logprobs>,
+    /// The logits the token was sampled from: the raw logits when no
+    /// request needs processing, else float32 after processing, and on the
+    /// Gumbel path also after top-k/top-p masking.
+    pub processed_logits: Tensor,
+}
+
+#[derive(Debug)]
+pub struct Sampler {
+    pub requests: RequestTokens,
+    pub states: SamplingStates,
+    logit_bias: LogitBiasState,
+    penalties: PenaltiesState,
+    bad_words: BadWordsState,
+    thinking_budget: ThinkingBudgetState,
+    logprob_token_ids: LogprobTokenIdsState,
+    needs_logits_processing: Vec<bool>,
+    topk_topp: TopKTopPCache,
+    flashinfer: Option<FlashInferSampler>,
+}
+
+/// `torch.empty_like(logits, dtype=torch.float32).copy_(logits)`.
+fn float32_copy(logits: &Tensor) -> Result<Tensor> {
+    let out = ops::call_tensor(
+        "aten::empty_like",
+        "",
         &[
-            TritonArg::Tensor(&logprobs),
-            TritonArg::Tensor(logits),
-            TritonArg::Int(logits.strides()?[0]),
-            TritonArg::Tensor(&token_ids),
-            TritonArg::Int(token_ids.strides()?[0]),
-            TritonArg::Int(columns),
-            TritonArg::Int(vocab_size),
-            TritonArg::Int(LOGPROB_BLOCK),
-            TritonArg::Int(next_power_of_2(columns).min(MAX_TOPK_BLOCK)),
+            Arg::Tensor(logits),
+            Arg::ScalarType(DType::F32),
+            Arg::None,
+            Arg::None,
+            Arg::None,
+            Arg::None,
         ],
     )?;
-    let ranks = Tensor::empty(&[rows], DType::I64, rt.device())?;
-    rt.triton(
-        RANKS,
-        [grid_dim(rows)?, 1, 1],
-        &[
-            TritonArg::Tensor(&ranks),
-            TritonArg::Tensor(logits),
-            TritonArg::Int(logits.strides()?[0]),
-            TritonArg::Tensor(sampled),
-            TritonArg::Int(vocab_size),
-            TritonArg::Int(RANKS_BLOCK),
-        ],
-    )?;
-    Ok(Logprobs {
-        token_ids,
-        logprobs,
-        ranks,
-    })
+    ops::copy_(&out, logits, false)?;
+    Ok(out)
+}
+
+impl Sampler {
+    pub fn new(config: &SamplerConfig, device: Device) -> Result<Self> {
+        let slots = config.max_num_reqs;
+        let flashinfer = config.use_flashinfer.then(|| {
+            FlashInferSampler::new(PhiloxGenerator::new(i64::from_ne_bytes(
+                config.engine_seed.to_ne_bytes(),
+            )))
+        });
+        Ok(Self {
+            requests: RequestTokens::new(slots, config.max_model_len, device)?,
+            states: SamplingStates::new(slots, config.vocab_size, config.engine_seed, device)?,
+            logit_bias: LogitBiasState::new(slots, device)?,
+            penalties: PenaltiesState::new(slots, config.vocab_size, device)?,
+            bad_words: BadWordsState::new(slots, device)?,
+            thinking_budget: ThinkingBudgetState::new(slots, config.reasoning.as_ref(), device)?,
+            logprob_token_ids: LogprobTokenIdsState::new(slots, device)?,
+            needs_logits_processing: vec![false; slots],
+            topk_topp: TopKTopPCache::default(),
+            flashinfer,
+        })
+    }
+
+    /// `RequestState.add_request` and `Sampler.add_request` of a request in
+    /// `slot`: `all_token_ids` are its prefill (prompt plus any earlier
+    /// output), of which the first `prompt_len` are the prompt. `params`
+    /// must be finalized.
+    pub fn add_request(
+        &mut self,
+        slot: usize,
+        params: &SamplingParams,
+        prompt_len: usize,
+        all_token_ids: &[i64],
+    ) -> Result<()> {
+        self.requests.add_request(slot, prompt_len, all_token_ids)?;
+        let needs_processing = self.states.add_request(slot, params)?;
+        let mut may_mask = self.states.masks_logits(slot);
+        may_mask |= self.thinking_budget.add_request(slot, params);
+        // The built-in processors in pipeline order.
+        may_mask |= self.logit_bias.add_request(slot, params, &self.requests)?;
+        may_mask |= self.penalties.add_request(slot, params);
+        may_mask |= self.bad_words.add_request(slot, params)?;
+        self.needs_logits_processing[slot] = needs_processing || may_mask;
+        self.logprob_token_ids.add_request(slot, params)
+    }
+
+    /// `RequestState.apply_staged_writes` and `Sampler.apply_staged_writes`,
+    /// before the step's forward.
+    pub fn apply_staged_writes(&mut self, rt: &Runtime) -> Result<()> {
+        self.requests.apply_staged_writes()?;
+        self.states.apply_staged_writes()?;
+        self.logit_bias.apply_staged_writes()?;
+        self.penalties.apply_staged_writes(rt, &self.requests)?;
+        self.bad_words.apply_staged_writes()?;
+        self.thinking_budget.apply_staged_writes()?;
+        self.logprob_token_ids.apply_staged_writes()
+    }
+
+    /// The sampler's part of `_post_update_kernel` once a request's token
+    /// is final: appends it to the slot's tokens and output counts.
+    pub fn commit(&mut self, slot: usize, token: i64) -> Result<()> {
+        self.requests.commit(slot, token)?;
+        self.penalties.commit(slot, token)
+    }
+
+    /// `get_logprobs_dims`: `(num_logprobs, max_per_req_token_ids)`, or
+    /// `None` when no request of the batch wants logprobs.
+    fn logprobs_dims(&self, slots: &[usize]) -> Option<(i64, i32)> {
+        let max_num_logprobs = self.states.max_num_logprobs(slots);
+        let max_token_ids = self.logprob_token_ids.max_num_token_ids(slots);
+        if max_num_logprobs == NO_LOGPROBS && max_token_ids == 0 {
+            return None;
+        }
+        let num_logprobs = if max_num_logprobs == NO_LOGPROBS {
+            0
+        } else {
+            i64::from(max_num_logprobs)
+        };
+        Some((num_logprobs, max_token_ids))
+    }
+
+    /// `Sampler.__call__`: the token of each row of `logits` `[rows,
+    /// vocab]` and, if any request asked, their logprobs.
+    pub fn sample(
+        &mut self,
+        rt: &Runtime,
+        logits: &Tensor,
+        rows: &StepRows,
+    ) -> Result<SamplerOutput> {
+        let dims = self.logprobs_dims(&rows.slots);
+        let processed = self.apply_sampling_params(rt, logits, rows)?;
+        let vocab_size = *logits
+            .sizes()?
+            .last()
+            .ok_or_else(|| Error::new("logits without a vocabulary dimension"))?;
+        let (top_k, top_p, has_topp_only_rows) =
+            self.states
+                .get_top_k_top_p(&rows.idx_mapping, &rows.slots, vocab_size)?;
+        // No fused sampler if no request filters, any is greedy or any has
+        // its own seed (raw logprobs never rule it out).
+        let fused_eligible = !((top_k.is_none() && top_p.is_none())
+            || self.states.any_greedy(&rows.slots)
+            || self.states.any_explicit_seed(&rows.slots));
+        let (sampled, processed) = match (&mut self.flashinfer, fused_eligible) {
+            (Some(fused), true) => {
+                let sampled = fused.sample(&processed, top_k.as_ref(), top_p.as_ref())?;
+                (sampled, processed)
+            }
+            _ => {
+                let processed = topk_topp::apply_top_k_top_p(
+                    rt,
+                    &mut self.topk_topp,
+                    &processed,
+                    top_k.as_ref(),
+                    top_p.as_ref(),
+                    has_topp_only_rows,
+                )?;
+                let sampled = gumbel_sample(
+                    rt,
+                    &processed,
+                    &rows.idx_mapping,
+                    self.states.temperature.gpu(),
+                    self.states.seeds.gpu(),
+                    &rows.pos,
+                )?;
+                (sampled, processed)
+            }
+        };
+        let logprobs = match dims {
+            None => None,
+            Some((num_logprobs, max_per_req_token_ids)) => Some(compute_topk_scores(
+                rt,
+                logits,
+                num_logprobs,
+                &sampled,
+                Some(TokenIdColumns {
+                    state: &self.logprob_token_ids,
+                    expanded_idx_mapping: &rows.idx_mapping,
+                    max_per_req_token_ids,
+                }),
+            )?),
+        };
+        Ok(SamplerOutput {
+            sampled,
+            logprobs,
+            processed_logits: processed,
+        })
+    }
+
+    /// `apply_sampling_params(..., skip_top_k_top_p=True)`: the logits with
+    /// every stage before top-k/top-p applied, or `logits` itself when no
+    /// request needs processing.
+    pub fn apply_sampling_params(
+        &self,
+        rt: &Runtime,
+        logits: &Tensor,
+        rows: &StepRows,
+    ) -> Result<Tensor> {
+        let slots = &rows.slots;
+        if !slots.iter().any(|&s| self.needs_logits_processing[s]) {
+            return logits.shallow_clone();
+        }
+        let logits = float32_copy(logits)?;
+        let idx = &rows.idx_mapping;
+        self.logit_bias.apply(rt, &logits, rows)?;
+        self.penalties.apply(rt, &logits, rows)?;
+        self.bad_words.apply(rt, &logits, rows, &self.requests)?;
+        // Forcing runs last so no processor can overwrite the forced end
+        // marker.
+        self.thinking_budget
+            .apply(rt, &logits, rows, &self.requests)?;
+        self.states.apply_temperature(rt, &logits, idx, slots)?;
+        self.states.apply_min_p(rt, &logits, idx, slots)?;
+        Ok(logits)
+    }
+
+    /// The FlashInfer generator, if the sampler uses FlashInfer.
+    pub fn flashinfer_generator(&mut self) -> Option<&mut PhiloxGenerator> {
+        self.flashinfer.as_mut().map(|f| &mut f.generator)
+    }
 }
