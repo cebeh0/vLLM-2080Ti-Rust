@@ -17,6 +17,7 @@ pub mod moe;
 pub mod ngram;
 pub mod ops;
 pub mod ple;
+pub mod qsa;
 pub mod runtime;
 pub mod sampler;
 pub mod weights;

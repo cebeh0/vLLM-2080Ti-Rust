@@ -17,6 +17,7 @@ use crate::gdn::{GdnLayer, GdnMetadata, GdnState};
 use crate::hc::GatedResidual;
 use crate::moe::MoeBlock;
 use crate::ple::{PleLayer, PleMetadata, PleState};
+use crate::qsa::{QsaCache, QsaLayer, QsaMetadata};
 use crate::runtime::Runtime;
 
 /// The multi-stream state between layers: `(hidden_states, block_output,
@@ -49,6 +50,7 @@ impl HcState {
 #[derive(Debug)]
 pub enum Mixer<'w> {
     Gdn(GdnLayer<'w>),
+    Qsa(QsaLayer<'w>),
 }
 
 /// The step's inputs of a layer's mixer.
@@ -57,6 +59,13 @@ pub enum MixerStep<'a> {
     Gdn {
         state: &'a GdnState,
         meta: &'a GdnMetadata,
+    },
+    /// The layer's caches, the step's metadata and the int64 `[3, n]` view
+    /// of the rope positions.
+    Qsa {
+        cache: &'a QsaCache,
+        meta: &'a QsaMetadata,
+        positions: &'a Tensor,
     },
 }
 
@@ -154,6 +163,20 @@ impl<'w> DecoderLayer<'w> {
         let attn_out = match (&self.mixer, mixer_step) {
             (Mixer::Gdn(gdn), MixerStep::Gdn { state, meta }) => {
                 gdn.forward(rt, comm, &mixed.block_input, state, meta)?
+            }
+            (
+                Mixer::Qsa(qsa),
+                MixerStep::Qsa {
+                    cache,
+                    meta,
+                    positions,
+                },
+            ) => qsa.forward(rt, comm, &mixed.block_input, positions, cache, meta)?,
+            (Mixer::Gdn(_), MixerStep::Qsa { .. }) | (Mixer::Qsa(_), MixerStep::Gdn { .. }) => {
+                return Err(Error::new(format!(
+                    "{}: the step's mixer inputs are for the other mixer",
+                    self.name
+                )))
             }
         };
         let mlp_mixed = self.mlp_hc.combine_and_mix(

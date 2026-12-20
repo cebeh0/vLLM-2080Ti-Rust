@@ -1,0 +1,1429 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! `Qwen4ExpQSAAttention`, the indexed sparse attention of the QSA layers
+//! (`models/qwen4_exp/nvidia/qsa.py`), on the path the reference takes on
+//! SM75 with fp16 activations and the fp8 KV cache:
+//!
+//! - `qkv_proj` with the indexer projection fused in, then
+//!   `fused_qk_rmsnorm_rope_gate` (Gemma RMSNorm of q and k, partial NeoX
+//!   M-RoPE, the raw output gate);
+//! - the unfused indexer (`QSAIndexer.forward`, `nvidia/qsa_indexer.py`):
+//!   FlashInfer `gemma_rmsnorm` and `triton_mrope` on its queries, the
+//!   4-token compression of its keys through the raw-key ring, the cache
+//!   stores, the block scores (`_qsa_mqa_paged_{prefill,uniform}_kernel`),
+//!   `persistent_topk` and the expansion to token indices;
+//! - `reshape_and_cache_flash` into the e4m3 cache and the split-k sparse
+//!   attention over the selected tokens with the sigmoid gate
+//!   (`qsa_sparse_paged_attention`, `nvidia/ops/qsa.py`);
+//! - `o_proj` and the all-reduce.
+//!
+//! The kernel configurations are those the reference selects on SM75
+//! (`_select_config`, `_prefill_logits`, `_decode_kernel_launch`). Not part
+//! of this path: the fused prepare (`use_fused_qsa_prepare`, bf16 only on
+//! SM75), decode context parallelism, and the environment switches of mode
+//! `fast` (`VLLM_QWEN4_SM75_TUNING`, `VLLM_SM75_QSA_ATTN_CUDA`,
+//! `VLLM_SM75_QSA_INDEXER_CUBLAS`), which the parity route leaves unset.
+
+use std::cell::OnceCell;
+
+use vllm_sys::dist::TpCommunicator;
+use vllm_sys::flashinfer::{self, FlashInferModule, SM75_ENABLE_PDL};
+use vllm_sys::triton::{TritonArg, TritonOptions};
+use vllm_sys::tvm::{TvmArg, TvmFunction};
+use vllm_sys::{Arg, DType, Device, Error, Result, Tensor};
+
+use crate::config::TextConfig;
+use crate::ops;
+use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
+use crate::weights::{QsaWeights, TpRank, PARAM_DTYPE};
+
+const FUSED_QK_NORM_ROPE_GATE: &str =
+    "vllm.model_executor.layers.fused_qk_norm_rope._fused_qk_rmsnorm_rope_gate_kernel";
+const MROPE: &str = "vllm.model_executor.layers.rotary_embedding.mrope._triton_mrope_forward";
+const COMPRESS_GROUPS: &str = "vllm.models.qwen4_exp.nvidia.ops.qsa._compress_qsa_groups_kernel";
+const STORE_ROWS: &str = "vllm.models.qwen4_exp.nvidia.ops.qsa._store_qsa_rows_kernel";
+const SPARSE_SPLITK: &str =
+    "vllm.models.qwen4_exp.nvidia.ops.qsa._qsa_sparse_paged_gqa_splitk_kernel";
+const MERGE_SPLITK: &str = "vllm.models.qwen4_exp.nvidia.ops.qsa._qsa_merge_splitk_kernel";
+const PREFILL_LOGITS: &str =
+    "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer._qsa_mqa_paged_prefill_kernel";
+const DECODE_LOGITS: &str =
+    "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer._qsa_mqa_paged_uniform_kernel";
+const EXPAND_INDICES: &str =
+    "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer._expand_qsa_indices_kernel";
+
+/// The cache dtype string `reshape_and_cache_flash` gets: the route's
+/// `--kv-cache-dtype fp8`, e4m3 bytes in uint8 storage.
+const KV_CACHE_DTYPE: &str = "fp8";
+/// `_max_decode_query_len = 1 + num_speculative_tokens`, without
+/// speculative decoding.
+const MAX_DECODE_QUERY_LEN: i64 = 1;
+/// `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (default 32, unset on the route),
+/// in bytes.
+const MAX_LOGITS_BYTES: i64 = 32 * 1024 * 1024;
+/// `_TOPK_WORKSPACE_BYTES`.
+const TOPK_WORKSPACE_BYTES: i64 = 1024 * 1024;
+/// `_DECODE_BLOCK_N`.
+const DECODE_BLOCK_N: i64 = 64;
+/// `expand_qsa_block_indices`'s column block.
+const EXPAND_COLUMN_BLOCK: i64 = 256;
+/// The rope positions a raw-ring row keeps after its key: three int64
+/// (t, h, w), stored as twelve fp16 elements.
+const RING_POSITION_AXES: i64 = 3;
+const RING_POSITION_HALVES: i64 = RING_POSITION_AXES * 4;
+/// The indexer's `tune_sm75`: set on SM75, the only target of the port.
+const TUNE_SM75: bool = true;
+
+/// The sizes of one rank's QSA layer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QsaDims {
+    pub hidden: i64,
+    /// Query heads of this rank.
+    pub heads: i64,
+    /// Key/value heads of this rank.
+    pub kv_heads: i64,
+    pub head_dim: i64,
+    pub rotary_dim: i64,
+    /// `mrope_section` (t, h, w), interleaved or not.
+    pub mrope_section: [i64; 3],
+    pub mrope_interleaved: bool,
+    pub eps: f64,
+    /// The indexer's query heads and head size (replicated on all ranks).
+    pub index_heads: i64,
+    pub index_head_dim: i64,
+    /// Tokens the indexer selects per query (`indexer_budget`).
+    pub token_topk: i64,
+    /// Raw keys pooled into one compressed key.
+    pub compress_ratio: i64,
+}
+
+impl QsaDims {
+    pub fn new(config: &TextConfig, tp: TpRank) -> Result<Self> {
+        let need = |value: Option<i64>, what: &str| {
+            value.ok_or_else(|| Error::new(format!("QSA needs {what} in the config")))
+        };
+        let world = tp.world as i64;
+        if config.num_attention_heads % world != 0 {
+            return Err(Error::new(format!(
+                "{} attention heads over {world} ranks",
+                config.num_attention_heads
+            )));
+        }
+        let kv = config.num_key_value_heads;
+        let kv_heads = if world >= kv {
+            if world % kv != 0 {
+                return Err(Error::new(format!("{kv} kv heads over {world} ranks")));
+            }
+            1
+        } else {
+            if kv % world != 0 {
+                return Err(Error::new(format!("{kv} kv heads over {world} ranks")));
+            }
+            kv / world
+        };
+        // The cache layout below stores one kv head per token row.
+        if kv_heads != 1 {
+            return Err(Error::new(format!(
+                "QSA with {kv_heads} kv heads per rank is not supported"
+            )));
+        }
+        let rope = config
+            .rope_parameters
+            .as_ref()
+            .ok_or_else(|| Error::new("QSA needs rope_parameters"))?;
+        let [t, h, w] = rope.mrope_section[..] else {
+            return Err(Error::new("QSA needs a three-part mrope_section"));
+        };
+        let rotary_dim = config.rotary_dim();
+        if rotary_dim <= 0 || rotary_dim % 2 != 0 || rotary_dim > config.head_dim {
+            return Err(Error::new(format!("rotary_dim {rotary_dim}")));
+        }
+        if t + h + w != rotary_dim / 2 {
+            return Err(Error::new(format!(
+                "mrope_section {:?} does not sum to rotary_dim / 2",
+                rope.mrope_section
+            )));
+        }
+        if config.output_gate_activation() != "sigmoid" {
+            return Err(Error::new(format!(
+                "QSA applies a sigmoid output gate, not {}",
+                config.output_gate_activation()
+            )));
+        }
+        // raw_keys.reshape(-1, 1, index_head_dim): one indexer key head.
+        let index_kv_heads = need(config.indexer_kv_heads, "indexer_kv_heads")?;
+        if index_kv_heads != 1 {
+            return Err(Error::new(format!(
+                "{index_kv_heads} indexer key heads (the indexer pools one)"
+            )));
+        }
+        let token_topk = need(config.indexer_budget, "indexer_budget")?;
+        let compress_ratio = need(config.indexer_compress_ratio, "indexer_compress_ratio")?;
+        if compress_ratio <= 0 || token_topk % compress_ratio != 0 {
+            return Err(Error::new(format!(
+                "indexer budget {token_topk} with compress ratio {compress_ratio}"
+            )));
+        }
+        Ok(Self {
+            hidden: config.hidden_size,
+            heads: config.num_attention_heads / world,
+            kv_heads,
+            head_dim: config.head_dim,
+            rotary_dim,
+            mrope_section: [t, h, w],
+            mrope_interleaved: rope.mrope_interleaved,
+            eps: config.rms_norm_eps,
+            index_heads: need(config.indexer_n_heads, "indexer_n_heads")?,
+            index_head_dim: need(config.indexer_head_dim, "indexer_head_dim")?,
+            token_topk,
+            compress_ratio,
+        })
+    }
+
+    pub fn q_size(&self) -> i64 {
+        self.heads * self.head_dim
+    }
+
+    pub fn kv_size(&self) -> i64 {
+        self.kv_heads * self.head_dim
+    }
+
+    /// The indexer columns of `qkv_proj`: its queries, then its key.
+    pub fn index_qk_size(&self) -> i64 {
+        (self.index_heads + 1) * self.index_head_dim
+    }
+
+    /// Compressed keys selected per query.
+    pub fn block_topk(&self) -> i64 {
+        self.token_topk / self.compress_ratio
+    }
+
+    /// Token indices per selection row: the expanded blocks and the causal
+    /// tail of the open group (`token_topk + compress_ratio - 1`).
+    pub fn selection_width(&self) -> i64 {
+        self.token_topk + self.compress_ratio - 1
+    }
+}
+
+/// Where one QSA layer's caches sit in the KV-cache pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QsaCacheLayout {
+    /// Tokens per block of the main KV cache; the compressed keys of a block
+    /// are `block_size / compress_ratio` rows of the same block.
+    pub block_size: i64,
+    /// Rows of the raw-key ring per block.
+    pub ring_size: i64,
+    /// Byte offsets of the layer's main K/V rows, compressed keys and ring
+    /// rows inside their pages.
+    pub kv_offset: i64,
+    pub compressed_offset: i64,
+    pub ring_offset: i64,
+}
+
+/// One QSA layer's caches, views of the shared KV-cache pages.
+#[derive(Debug)]
+pub struct QsaCache {
+    /// uint8 (e4m3) `[blocks, block_size, 1, head_dim]`: K and V halves of
+    /// one token row (`kv_cache.transpose(1, 2).split(head_dim, -1)`).
+    key: Tensor,
+    value: Tensor,
+    /// fp16 `[blocks, block_size / compress_ratio, 1, index_head_dim]`.
+    compressed: Tensor,
+    /// fp16 `[blocks, ring_size, 1, index_head_dim]` and int64
+    /// `[blocks, ring_size, 1, 3]` (`QSARawKeyCache.key_cache` and
+    /// `.rope_position_cache`).
+    ring_keys: Tensor,
+    ring_positions: Tensor,
+}
+
+impl QsaCache {
+    pub fn in_pages(
+        pages: &Tensor,
+        page_bytes: i64,
+        layout: &QsaCacheLayout,
+        dims: &QsaDims,
+    ) -> Result<Self> {
+        if pages.dtype()? != DType::U8 || pages.sizes()?.len() != 1 {
+            return Err(Error::new("KV-cache pages must be 1-D uint8"));
+        }
+        let bytes = pages.numel()?;
+        if page_bytes <= 0 || bytes % page_bytes != 0 || page_bytes % 8 != 0 {
+            return Err(Error::new(format!(
+                "{bytes} cache bytes in pages of {page_bytes}"
+            )));
+        }
+        let blocks = bytes / page_bytes;
+        let QsaCacheLayout {
+            block_size,
+            ring_size,
+            kv_offset,
+            compressed_offset,
+            ring_offset,
+        } = *layout;
+        if block_size <= 0 || block_size % dims.compress_ratio != 0 {
+            return Err(Error::new(format!(
+                "QSA block size {block_size} with compress ratio {}",
+                dims.compress_ratio
+            )));
+        }
+        if ring_size < dims.compress_ratio {
+            return Err(Error::new(format!(
+                "a raw-key ring of {ring_size} rows cannot hold a group of {}",
+                dims.compress_ratio
+            )));
+        }
+        let (hd, ihd) = (dims.head_dim, dims.index_head_dim);
+        let compressed_rows = block_size / dims.compress_ratio;
+        let ring_row = ihd + RING_POSITION_HALVES;
+        let regions = [
+            ("main K/V", kv_offset, block_size * 2 * hd, 1),
+            (
+                "compressed keys",
+                compressed_offset,
+                compressed_rows * ihd * 2,
+                2,
+            ),
+            ("raw-key ring", ring_offset, ring_size * ring_row * 2, 8),
+        ];
+        for (what, offset, len, align) in regions {
+            if offset < 0 || offset % align != 0 || offset + len > page_bytes {
+                return Err(Error::new(format!(
+                    "QSA {what} [{offset}, {}) outside a page of {page_bytes} bytes",
+                    offset + len
+                )));
+            }
+        }
+        if (2 * ihd) % 8 != 0 {
+            return Err(Error::new(format!("indexer head size {ihd}")));
+        }
+        let kv = |offset| {
+            ops::as_strided(
+                pages,
+                &[blocks, block_size, 1, hd],
+                &[page_bytes, 2 * hd, 2 * hd, 1],
+                offset,
+            )
+        };
+        let halves = ops::view_dtype(pages, PARAM_DTYPE)?;
+        let compressed = ops::as_strided(
+            &halves,
+            &[blocks, compressed_rows, 1, ihd],
+            &[page_bytes / 2, ihd, ihd, 1],
+            compressed_offset / 2,
+        )?;
+        let ring_keys = ops::as_strided(
+            &halves,
+            &[blocks, ring_size, 1, ihd],
+            &[page_bytes / 2, ring_row, ring_row, 1],
+            ring_offset / 2,
+        )?;
+        // rope_position_cache: the row's tail after the key, viewed as int64.
+        let ring_positions = ops::as_strided(
+            &ops::view_dtype(pages, DType::I64)?,
+            &[blocks, ring_size, 1, RING_POSITION_AXES],
+            &[page_bytes / 8, ring_row / 4, ring_row / 4, 1],
+            (ring_offset + 2 * ihd) / 8,
+        )?;
+        Ok(Self {
+            key: kv(kv_offset)?,
+            value: kv(kv_offset + hd)?,
+            compressed,
+            ring_keys,
+            ring_positions,
+        })
+    }
+}
+
+/// One request's part of a step, for the QSA metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct QsaRequest<'a> {
+    pub query_len: i64,
+    pub num_computed_tokens: i64,
+    /// The request's blocks of the main KV group, in order.
+    pub blocks: &'a [i32],
+    /// The request's block of the raw-key ring.
+    pub ring_block: i32,
+}
+
+/// The attention metadata a QSA layer reads, for one request: the main
+/// (`Qwen4ExpQSAMetadata`), raw-ring and compressed (`QSAIndexerMetadata`)
+/// entries, with the values `_compute_slot_mappings_kernel` and
+/// `_build_qsa_metadata_kernel` give them.
+#[derive(Debug)]
+pub struct QsaMetadata {
+    num_tokens: i64,
+    max_query_len: i64,
+    max_seq_len: i64,
+    /// `split_decodes_and_prefills` with threshold 1.
+    is_decode: bool,
+    /// int32 `[1, width]`: the main group's block table row (also the
+    /// compressed keys' table).
+    block_table: Tensor,
+    /// int64 `[n]`: `block * block_size + position % block_size`.
+    slot_mapping: Tensor,
+    /// int32 `[n]` and `[2]`.
+    token_to_req: Tensor,
+    query_start_loc: Tensor,
+    /// int64 `[n]`.
+    logical_positions: Tensor,
+    /// int32 `[1, 1]`: the ring block.
+    ring_block_table: Tensor,
+    /// int64 `[n]`: the ring slots of the last `ring_size` tokens, else -1.
+    ring_slots: Tensor,
+    /// int64 `[n]`: the compressed slot of each token ending a group, else -1.
+    compressed_slots: Tensor,
+    /// int32 `[n]`: compressed keys a token's query may see.
+    visible_blocks: Tensor,
+}
+
+impl QsaMetadata {
+    pub fn new(
+        request: &QsaRequest<'_>,
+        layout: &QsaCacheLayout,
+        dims: &QsaDims,
+        block_table_width: i64,
+        device: Device,
+    ) -> Result<Self> {
+        let QsaRequest {
+            query_len,
+            num_computed_tokens,
+            blocks,
+            ring_block,
+        } = *request;
+        if query_len <= 0 || num_computed_tokens < 0 {
+            return Err(Error::new(format!(
+                "QSA request of {query_len} tokens after {num_computed_tokens}"
+            )));
+        }
+        let width = usize::try_from(block_table_width)
+            .map_err(|_| Error::new(format!("block table width {block_table_width}")))?;
+        if blocks.len() > width {
+            return Err(Error::new(format!(
+                "{} blocks in a block table of {width}",
+                blocks.len()
+            )));
+        }
+        let seq_len = num_computed_tokens + query_len;
+        let (block_size, ring, ratio) = (layout.block_size, layout.ring_size, dims.compress_ratio);
+        let compressed_rows = block_size / ratio;
+        // The block table row; columns past the request's blocks hold the
+        // null block.
+        let mut table = vec![0i32; width];
+        table[..blocks.len()].copy_from_slice(blocks);
+        let block_of = |logical: i64| -> Result<i64> {
+            usize::try_from(logical)
+                .ok()
+                .and_then(|b| blocks.get(b))
+                .map(|&b| i64::from(b))
+                .ok_or_else(|| Error::new(format!("no block {logical} in the request's table")))
+        };
+        let mut slots = Vec::new();
+        let mut logical = Vec::new();
+        let mut ring_slots = Vec::new();
+        let mut compressed_slots = Vec::new();
+        let mut visible = Vec::new();
+        for i in 0..query_len {
+            let p = num_computed_tokens + i;
+            slots.push(block_of(p / block_size)? * block_size + p % block_size);
+            logical.push(p);
+            let in_ring = i + ring >= query_len && ring_block > 0;
+            ring_slots.push(if in_ring {
+                i64::from(ring_block) * ring + p % ring
+            } else {
+                -1
+            });
+            // A token ending a group stores its compressed key, unless its
+            // block is past the table or the null block.
+            let group = p / ratio;
+            let block = usize::try_from(group / compressed_rows)
+                .ok()
+                .and_then(|b| table.get(b))
+                .map_or(0, |&b| i64::from(b));
+            compressed_slots.push(if (p + 1) % ratio == 0 && block > 0 {
+                block * compressed_rows + group % compressed_rows
+            } else {
+                -1
+            });
+            let seen = ((p + 1) / ratio).min(seq_len / ratio).max(0);
+            visible.push(i32::try_from(seen).map_err(|_| Error::new("visible blocks"))?);
+        }
+        let n = query_len;
+        let n_i32 = i32::try_from(n).map_err(|_| Error::new(format!("{n} tokens")))?;
+        Ok(Self {
+            num_tokens: n,
+            max_query_len: query_len,
+            max_seq_len: seq_len,
+            is_decode: query_len <= MAX_DECODE_QUERY_LEN,
+            block_table: Tensor::from_slice(&table, &[1, block_table_width], device)?,
+            slot_mapping: Tensor::from_slice(&slots, &[n], device)?,
+            token_to_req: Tensor::from_slice(&vec![0i32; n as usize], &[n], device)?,
+            query_start_loc: Tensor::from_slice(&[0, n_i32], &[2], device)?,
+            logical_positions: Tensor::from_slice(&logical, &[n], device)?,
+            ring_block_table: Tensor::from_slice(&[ring_block], &[1, 1], device)?,
+            ring_slots: Tensor::from_slice(&ring_slots, &[n], device)?,
+            compressed_slots: Tensor::from_slice(&compressed_slots, &[n], device)?,
+            visible_blocks: Tensor::from_slice(&visible, &[n], device)?,
+        })
+    }
+
+    pub fn num_tokens(&self) -> i64 {
+        self.num_tokens
+    }
+
+    pub fn is_decode(&self) -> bool {
+        self.is_decode
+    }
+}
+
+/// The positions of a text step as the model sees them: the int64
+/// `[3, n]` view of `RopeState.positions` (`[3, max_num_tokens + 1]`),
+/// all three rows `first, first + 1, ...`. The view's row stride is part
+/// of the kernels' specialization.
+pub fn text_rope_positions(
+    first: i64,
+    num_tokens: i64,
+    max_num_tokens: i64,
+    device: Device,
+) -> Result<Tensor> {
+    if num_tokens <= 0 || num_tokens > max_num_tokens {
+        return Err(Error::new(format!(
+            "{num_tokens} positions in a buffer of {max_num_tokens}"
+        )));
+    }
+    let columns = max_num_tokens + 1;
+    let mut buffer = vec![0i64; 3 * columns as usize];
+    for row in buffer.chunks_mut(columns as usize) {
+        for (i, slot) in row.iter_mut().take(num_tokens as usize).enumerate() {
+            *slot = first + i as i64;
+        }
+    }
+    let buffer = Tensor::from_slice(&buffer, &[3, columns], device)?;
+    ops::slice(&buffer, 1, Some(0), Some(num_tokens))
+}
+
+/// `_select_config(num_rows, num_kv_heads, use_prefill_config, num_columns,
+/// is_fp8)` on SM75: (BLOCK_N, num_warps, num_tiles, num_splits).
+pub fn sparse_attention_config(
+    num_rows: i64,
+    num_kv_heads: i64,
+    use_prefill_config: bool,
+    num_columns: i64,
+    is_fp8: bool,
+) -> (i64, u32, i64, i64) {
+    let base_programs = num_rows * num_kv_heads;
+    let (_, target_splits, mut num_warps) = match base_programs {
+        b if b > 2048 => {
+            if use_prefill_config {
+                (32, 1, 1)
+            } else {
+                (64, 1, 2)
+            }
+        }
+        b if b <= 24 => (32, 64, 4),
+        b if b <= 32 => (32, 16, 1),
+        b if b <= 64 => (32, 8, 1),
+        b if b <= 128 => (32, 4, 1),
+        b if b <= 256 => (32, 8, 1),
+        b if b <= 512 => (64, 4, 2),
+        _ => (64, 1, 2),
+    };
+    // Head dimension 256 with N64 needs more than 64 KiB per CTA on Turing.
+    let mut block_n = 32;
+    if use_prefill_config && base_programs > 2048 {
+        num_warps = 2;
+        if is_fp8 {
+            block_n = 16;
+        }
+    }
+    let num_tiles = cdiv(num_columns, block_n);
+    (block_n, num_warps, num_tiles, target_splits.min(num_tiles))
+}
+
+/// `_decode_tiles_per_program(num_requests, columns)`.
+pub fn decode_tiles_per_program(num_requests: i64, columns: i64) -> i64 {
+    match num_requests * cdiv(columns, DECODE_BLOCK_N) {
+        p if p < 16384 => 1,
+        p if p < 32768 => 2,
+        p if p < 131072 => 4,
+        _ => 8,
+    }
+}
+
+/// `_decode_kernel_launch` for fp16 queries on SM75: (BLOCK_N, num_warps).
+pub fn decode_kernel_launch(num_heads: i64, head_dim: i64, query_len: i64) -> (i64, u32) {
+    if TUNE_SM75 && (num_heads, head_dim) == (4, 128) && matches!(query_len, 4 | 8) {
+        (32, 4)
+    } else {
+        (DECODE_BLOCK_N, 2)
+    }
+}
+
+/// `qsa_select_paged_prefill`'s logits width: the compressed columns of the
+/// longest context, rounded up to 64, at least 64, at most all columns.
+pub fn prefill_logits_width(max_seq_len: i64, compress_ratio: i64, columns: i64) -> i64 {
+    let width = cdiv(cdiv(max_seq_len, compress_ratio), 64) * 64;
+    width.max(64).min(columns)
+}
+
+thread_local! {
+    /// FlashInfer's `norm.gemma_rmsnorm`, loaded once per rank thread (TVM
+    /// modules stay on the thread that loaded them).
+    static GEMMA_RMSNORM: OnceCell<TvmFunction> = const { OnceCell::new() };
+}
+
+/// `flashinfer.norm.gemma_rmsnorm(x, weight, eps)`: a new tensor like `x`.
+pub fn gemma_rmsnorm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    let out = ops::empty_like(x)?;
+    GEMMA_RMSNORM.with(|cell| -> Result<()> {
+        if cell.get().is_none() {
+            let function = flashinfer::load(FlashInferModule::Norm)?.function("gemma_rmsnorm")?;
+            // Unset just above, on this thread.
+            let _ = cell.set(function);
+        }
+        let function = cell
+            .get()
+            .ok_or_else(|| Error::new("gemma_rmsnorm did not load"))?;
+        function.call(&[
+            TvmArg::Tensor(&out),
+            TvmArg::Tensor(x),
+            TvmArg::Tensor(weight),
+            TvmArg::Float(eps),
+            TvmArg::Bool(SM75_ENABLE_PDL),
+        ])?;
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn two(mut parts: Vec<Tensor>, what: &str) -> Result<(Tensor, Tensor)> {
+    match (parts.pop(), parts.pop(), parts.pop()) {
+        (Some(b), Some(a), None) => Ok((a, b)),
+        _ => Err(Error::new(format!("{what}: expected two parts"))),
+    }
+}
+
+fn three(mut parts: Vec<Tensor>, what: &str) -> Result<(Tensor, Tensor, Tensor)> {
+    match (parts.pop(), parts.pop(), parts.pop(), parts.pop()) {
+        (Some(c), Some(b), Some(a), None) => Ok((a, b, c)),
+        _ => Err(Error::new(format!("{what}: expected three parts"))),
+    }
+}
+
+fn size(t: &Tensor, dim: usize) -> Result<i64> {
+    t.sizes()?
+        .get(dim)
+        .copied()
+        .ok_or_else(|| Error::new(format!("no dimension {dim}")))
+}
+
+fn stride(t: &Tensor, dim: usize) -> Result<i64> {
+    t.strides()?
+        .get(dim)
+        .copied()
+        .ok_or_else(|| Error::new(format!("no dimension {dim}")))
+}
+
+/// `torch.ops._C.persistent_topk(logits, lengths, output, workspace, k,
+/// max_seq_len)` (`cooperative_topk` needs SM90).
+fn persistent_topk(
+    logits: &Tensor,
+    lengths: &Tensor,
+    output: &Tensor,
+    workspace: &Tensor,
+    k: i64,
+    max_seq_len: i64,
+) -> Result<()> {
+    ops::call_void(
+        "_C::persistent_topk",
+        "",
+        &[
+            Arg::Tensor(logits),
+            Arg::Tensor(lengths),
+            Arg::Tensor(output),
+            Arg::Tensor(workspace),
+            Arg::Int(k),
+            Arg::Int(max_seq_len),
+        ],
+    )
+}
+
+/// One rank's `Qwen4ExpQSAAttention` of a layer.
+#[derive(Debug)]
+pub struct QsaLayer<'w> {
+    /// The reference's module path, e.g. `language_model.model.layers.3.self_attn`.
+    name: String,
+    dims: QsaDims,
+    w: &'w QsaWeights,
+    /// The shared `rotary_emb.cos_sin_cache` (fp16 `[max_position, rotary_dim]`).
+    cos_sin_cache: &'w Tensor,
+    /// `_k_scale_float` and `_v_scale_float`.
+    k_scale: f64,
+    v_scale: f64,
+}
+
+impl<'w> QsaLayer<'w> {
+    pub fn new(
+        name: String,
+        config: &TextConfig,
+        tp: TpRank,
+        w: &'w QsaWeights,
+        cos_sin_cache: &'w Tensor,
+    ) -> Result<Self> {
+        let dims = QsaDims::new(config, tp)?;
+        let host_scale = |t: &Tensor, what: &str| -> Result<f64> {
+            match t.to_vec::<f32>()?[..] {
+                [s] => Ok(f64::from(s)),
+                _ => Err(Error::new(format!("{name}: {what} is not a scalar"))),
+            }
+        };
+        let rows = 2 * dims.q_size() + 2 * dims.kv_size() + dims.index_qk_size();
+        if w.qkv_proj.sizes()? != [rows, dims.hidden] {
+            return Err(Error::new(format!(
+                "{name}: qkv_proj {:?}, expected [{rows}, {}]",
+                w.qkv_proj.sizes()?,
+                dims.hidden
+            )));
+        }
+        let cache_sizes = cos_sin_cache.sizes()?;
+        if cache_sizes.len() != 2 || cache_sizes[1] != dims.rotary_dim {
+            return Err(Error::new(format!("{name}: cos_sin_cache {cache_sizes:?}")));
+        }
+        Ok(Self {
+            k_scale: host_scale(&w.k_scale, "k_scale")?,
+            v_scale: host_scale(&w.v_scale, "v_scale")?,
+            name,
+            dims,
+            w,
+            cos_sin_cache,
+        })
+    }
+
+    pub fn dims(&self) -> &QsaDims {
+        &self.dims
+    }
+
+    fn observe(&self, rt: &Runtime, part: &str, outputs: &[&Tensor]) -> Result<()> {
+        if !rt.observing() {
+            Ok(())
+        } else if part.is_empty() {
+            rt.observe(&self.name, outputs)
+        } else {
+            rt.observe(&format!("{}.{part}", self.name), outputs)
+        }
+    }
+
+    /// `Qwen4ExpQSAAttention.forward(positions, hidden_states)`: fp16
+    /// `[n, hidden]`, reduced over the ranks. `positions` is the int64
+    /// `[3, n]` view of the rope position buffer.
+    pub fn forward(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        hidden: &Tensor,
+        positions: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+    ) -> Result<Tensor> {
+        let d = &self.dims;
+        let n = meta.num_tokens;
+        if hidden.sizes()? != [n, d.hidden] || positions.sizes()? != [3, n] {
+            return Err(Error::new(format!(
+                "{}: hidden {:?} and positions {:?} for {n} tokens",
+                self.name,
+                hidden.sizes()?,
+                positions.sizes()?
+            )));
+        }
+        let qkv = ops::linear(hidden, &self.w.qkv_proj)?;
+        self.observe(rt, "qkv_proj", &[&qkv])?;
+        let (qkv_main, projected_qk) = two(
+            ops::split_with_sizes(
+                &qkv,
+                &[2 * d.q_size() + 2 * d.kv_size(), d.index_qk_size()],
+                -1,
+            )?,
+            "qkv",
+        )?;
+        let (query, key, value, gate) = self.project_qkv_gate(rt, &qkv_main, positions)?;
+        let attn_output = ops::new_empty(&qkv, &[n, d.heads, d.head_dim])?;
+
+        // _run_qsa: the indexer, the K/V write, the sparse attention.
+        let selected = self.indexer(rt, comm, &projected_qk, positions, cache, meta)?;
+        self.observe(rt, "indexer", &[&selected])?;
+        ops::call_void(
+            "_C_cache_ops::reshape_and_cache_flash",
+            "",
+            &[
+                Arg::Tensor(&key),
+                Arg::Tensor(&value),
+                Arg::Tensor(&cache.key),
+                Arg::Tensor(&cache.value),
+                Arg::Tensor(&meta.slot_mapping),
+                Arg::Str(KV_CACHE_DTYPE),
+                Arg::Tensor(&self.w.k_scale),
+                Arg::Tensor(&self.w.v_scale),
+            ],
+        )?;
+        ops::call_void("aten::zero_", "", &[Arg::Tensor(&attn_output)])?;
+        self.sparse_attention(rt, &query, cache, &selected, meta, &attn_output, &gate)?;
+
+        let flat = ops::view(&attn_output, &[n, -1])?;
+        let partial = ops::linear(&flat, &self.w.o_proj)?;
+        let out = comm.all_reduce(&partial)?;
+        self.observe(rt, "o_proj", &[&out])?;
+        self.observe(rt, "", &[&out])?;
+        Ok(out)
+    }
+
+    /// `_project_qkv_gate`, fused branch: (query `[n, heads, head_dim]`,
+    /// key and value `[n, kv_heads, head_dim]`, raw gate `[n, q_size]`).
+    fn project_qkv_gate(
+        &self,
+        rt: &Runtime,
+        qkv: &Tensor,
+        positions: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let d = &self.dims;
+        let n = size(qkv, 0)?;
+        let (q_gate, k, v) = three(
+            ops::split_with_sizes(qkv, &[2 * d.q_size(), d.kv_size(), d.kv_size()], -1)?,
+            "q/k/v",
+        )?;
+        let device = rt.device();
+        let q_out = ops::empty(&[n, d.q_size()], PARAM_DTYPE, device)?;
+        let k_out = ops::empty(&[n, d.kv_size()], PARAM_DTYPE, device)?;
+        let gate_out = ops::empty_like(&q_out)?;
+        let half_rotary = d.rotary_dim / 2;
+        let head_block = next_power_of_2(d.head_dim);
+        rt.triton_with(
+            FUSED_QK_NORM_ROPE_GATE,
+            [grid_dim(n)?, grid_dim(d.heads + d.kv_heads)?, 1],
+            &[
+                TritonArg::Tensor(&q_gate),
+                TritonArg::Tensor(&k),
+                TritonArg::Tensor(&q_out),
+                TritonArg::Tensor(&k_out),
+                TritonArg::Tensor(&gate_out),
+                TritonArg::Tensor(&self.w.q_norm),
+                TritonArg::Tensor(&self.w.k_norm),
+                TritonArg::Tensor(self.cos_sin_cache),
+                TritonArg::Tensor(positions),
+                TritonArg::Int(stride(&q_gate, 0)?),
+                TritonArg::Int(stride(&k, 0)?),
+                TritonArg::Int(stride(&q_out, 0)?),
+                TritonArg::Int(stride(&k_out, 0)?),
+                TritonArg::Int(stride(&gate_out, 0)?),
+                TritonArg::Int(stride(self.cos_sin_cache, 0)?),
+                TritonArg::Int(stride(positions, 0)?),
+                TritonArg::Int(stride(positions, 1)?),
+                TritonArg::Int(d.heads),
+                TritonArg::Int(d.kv_heads),
+                TritonArg::Int(d.head_dim),
+                TritonArg::Int(d.rotary_dim),
+                TritonArg::Int(half_rotary),
+                TritonArg::Float(d.eps),
+                // norm_beta: GemmaRMSNorm's 1 + w.
+                TritonArg::Float(1.0),
+                TritonArg::Dtype("fp16"),
+                TritonArg::Int(head_block),
+                TritonArg::Int(next_power_of_2(half_rotary)),
+                TritonArg::Bool(d.rotary_dim < d.head_dim),
+                // HAS_MROPE with MROPE_SECTION_H, MROPE_SECTION_W
+                TritonArg::Bool(true),
+                TritonArg::Int(d.mrope_section[1]),
+                TritonArg::Int(d.mrope_section[2]),
+            ],
+            TritonOptions {
+                num_warps: (head_block / 64).max(1) as u32,
+                num_stages: 2,
+            },
+        )?;
+        Ok((
+            ops::view(&q_out, &[n, d.heads, d.head_dim])?,
+            ops::view(&k_out, &[n, d.kv_heads, d.head_dim])?,
+            ops::view(&v, &[n, d.kv_heads, d.head_dim])?,
+            gate_out,
+        ))
+    }
+
+    /// `apply_qsa_rope(rotary_emb, positions, x)` with 2-D positions: M-RoPE
+    /// of `x` (`[n, heads, head]`) in place through `triton_mrope`.
+    fn apply_rope(&self, rt: &Runtime, positions: &Tensor, x: &Tensor) -> Result<Tensor> {
+        let d = &self.dims;
+        let sizes = x.sizes()?;
+        let [n, heads, head] = sizes[..] else {
+            return Err(Error::new("QSA rope input must be [n, heads, head]"));
+        };
+        let cos_sin = ops::index(self.cos_sin_cache, &[Some(positions)])?;
+        let (cos, sin) = two(ops::chunk(&cos_sin, 2, -1)?, "cos_sin")?;
+        let flat = ops::reshape(x, &[n, -1])?;
+        // The kernel rotates a key too; apply_qsa_rope passes a scratch one.
+        let scratch = ops::new_empty(x, &[n, head])?;
+        let cos = ops::contiguous(&cos)?;
+        let sin = ops::contiguous(&sin)?;
+        let rd = d.rotary_dim;
+        rt.triton(
+            MROPE,
+            [grid_dim(n)?, 1, 1],
+            &[
+                TritonArg::Tensor(&flat),
+                TritonArg::Tensor(&scratch),
+                TritonArg::Tensor(&cos),
+                TritonArg::Tensor(&sin),
+                TritonArg::Int(n),
+                TritonArg::Int(stride(&flat, 0)?),
+                TritonArg::Int(stride(&scratch, 0)?),
+                TritonArg::Int(heads),
+                TritonArg::Int(1),
+                TritonArg::Int(head),
+                TritonArg::Int(rd),
+                TritonArg::Int(next_power_of_2(heads)),
+                TritonArg::Int(1),
+                TritonArg::Int(next_power_of_2(rd)),
+                TritonArg::Int(d.mrope_section[0]),
+                TritonArg::Int(d.mrope_section[1]),
+                TritonArg::Int(d.mrope_section[2]),
+                TritonArg::Bool(d.mrope_interleaved),
+                // is_neox_style (get_rope's default)
+                TritonArg::Bool(true),
+            ],
+        )?;
+        ops::reshape(&flat, &[n, heads, head])
+    }
+
+    /// `QSAIndexer.forward`, unfused branch: updates the indexer caches and
+    /// returns the int32 selection `[n, selection_width + 1]` (token indices,
+    /// -1 padded, then the count).
+    fn indexer(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        projected_qk: &Tensor,
+        positions: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+    ) -> Result<Tensor> {
+        let d = &self.dims;
+        let n = meta.num_tokens;
+        let ihd = d.index_head_dim;
+        let (projected_q, raw_keys) = two(
+            ops::split_with_sizes(projected_qk, &[d.index_heads * ihd, ihd], -1)?,
+            "indexer q/k",
+        )?;
+        let q = ops::reshape(&projected_q, &[-1, d.index_heads, ihd])?;
+        let normed = gemma_rmsnorm(
+            &ops::reshape(&q, &[-1, ihd])?,
+            &self.w.indexer_q_layernorm,
+            d.eps,
+        )?;
+        let q = ops::reshape(&normed, &q.sizes()?)?;
+        let q = self.apply_rope(rt, positions, &q)?;
+
+        // canonical_qsa_rope_positions: [n, 1, 3], a view.
+        let position_rows = ops::unsqueeze(&ops::transpose(positions, 0, 1)?, 1)?;
+        let raw_rows = ops::reshape(&raw_keys, &[-1, 1, ihd])?;
+        let (pooled, first_positions) =
+            self.compress(rt, &raw_rows, &position_rows, cache, meta)?;
+        let compressed = gemma_rmsnorm(
+            &ops::reshape(&pooled, &[-1, ihd])?,
+            &self.w.indexer_k_layernorm,
+            d.eps,
+        )?;
+        let compressed = ops::reshape(&compressed, &[-1, 1, ihd])?;
+        let first_positions = ops::transpose(&first_positions, 0, 1)?;
+        let compressed = self.apply_rope(rt, &first_positions, &compressed)?;
+        store_rows(rt, &cache.compressed, &meta.compressed_slots, &compressed)?;
+        store_rows(rt, &cache.ring_keys, &meta.ring_slots, &raw_rows)?;
+        store_rows(rt, &cache.ring_positions, &meta.ring_slots, &position_rows)?;
+
+        let device = rt.device();
+        let out = ops::empty(&[n, d.selection_width() + 1], DType::I32, device)?;
+        let block_indices = ops::empty(&[n, d.block_topk()], DType::I32, device)?;
+        // One request: all decode rows or all prefill rows.
+        if meta.is_decode {
+            self.select_decode(rt, &q, cache, meta, &block_indices)?;
+        } else {
+            self.select_prefill(rt, comm, &q, cache, meta, &block_indices)?;
+        }
+        rt.triton(
+            EXPAND_INDICES,
+            [
+                grid_dim(n)?,
+                grid_dim(cdiv(d.selection_width(), EXPAND_COLUMN_BLOCK))?,
+                1,
+            ],
+            &[
+                TritonArg::Tensor(&block_indices),
+                TritonArg::Tensor(&meta.logical_positions),
+                TritonArg::Tensor(&meta.visible_blocks),
+                TritonArg::Tensor(&out),
+                TritonArg::Int(stride(&block_indices, 0)?),
+                TritonArg::Int(stride(&block_indices, 1)?),
+                TritonArg::Int(stride(&out, 0)?),
+                TritonArg::Int(stride(&out, 1)?),
+                TritonArg::Int(d.block_topk()),
+                TritonArg::Int(d.compress_ratio),
+                TritonArg::Int(EXPAND_COLUMN_BLOCK),
+            ],
+        )?;
+        Ok(out)
+    }
+
+    /// `qsa_compress_groups_with_ratio`: (pooled fp16 `[n, 1, head]`, the
+    /// first positions of the groups int64 `[n, 3]`).
+    fn compress(
+        &self,
+        rt: &Runtime,
+        raw_rows: &Tensor,
+        position_rows: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+    ) -> Result<(Tensor, Tensor)> {
+        let rows = meta.num_tokens;
+        let head = self.dims.index_head_dim;
+        let device = rt.device();
+        let pooled = ops::empty(&[rows, 1, head], PARAM_DTYPE, device)?;
+        let first_positions = ops::empty(&[rows, 3], DType::I64, device)?;
+        let ring = &cache.ring_keys;
+        let rope = &cache.ring_positions;
+        let table = &meta.ring_block_table;
+        rt.triton(
+            COMPRESS_GROUPS,
+            [grid_dim(rows)?, 1, 1],
+            &[
+                TritonArg::Tensor(raw_rows),
+                TritonArg::Tensor(position_rows),
+                TritonArg::Tensor(ring),
+                TritonArg::Tensor(rope),
+                TritonArg::Tensor(table),
+                TritonArg::Tensor(&meta.token_to_req),
+                TritonArg::Tensor(&meta.query_start_loc),
+                TritonArg::Tensor(&meta.logical_positions),
+                TritonArg::Tensor(&meta.compressed_slots),
+                TritonArg::Tensor(&pooled),
+                TritonArg::Tensor(&first_positions),
+                TritonArg::Int(stride(raw_rows, 0)?),
+                TritonArg::Int(stride(raw_rows, 2)?),
+                TritonArg::Int(stride(position_rows, 0)?),
+                TritonArg::Int(stride(position_rows, 2)?),
+                TritonArg::Int(stride(ring, 0)?),
+                TritonArg::Int(stride(ring, 1)?),
+                TritonArg::Int(stride(ring, 3)?),
+                TritonArg::Int(stride(rope, 0)?),
+                TritonArg::Int(stride(rope, 1)?),
+                TritonArg::Int(stride(rope, 3)?),
+                TritonArg::Int(stride(table, 0)?),
+                TritonArg::Int(stride(&pooled, 0)?),
+                TritonArg::Int(stride(&pooled, 2)?),
+                TritonArg::Int(stride(&first_positions, 0)?),
+                TritonArg::Int(stride(&first_positions, 1)?),
+                TritonArg::Int(rows),
+                TritonArg::Int(size(ring, 0)?),
+                TritonArg::Int(size(&meta.query_start_loc, 0)? - 1),
+                TritonArg::Int(size(ring, 1)?),
+                TritonArg::Int(self.dims.compress_ratio),
+                TritonArg::Int(head),
+                TritonArg::Int(next_power_of_2(head)),
+                // LOAD_ROPE_POSITIONS: the ring keeps the rope positions.
+                TritonArg::Bool(true),
+            ],
+        )?;
+        Ok((pooled, first_positions))
+    }
+
+    /// `qsa_select_paged_decode` for one request of `decode_query_len` rows.
+    fn select_decode(
+        &self,
+        rt: &Runtime,
+        q: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+        block_indices: &Tensor,
+    ) -> Result<()> {
+        let d = &self.dims;
+        let decode_query_len = meta.max_query_len;
+        let num_requests = meta.num_tokens / decode_query_len;
+        let k_cache = &cache.compressed;
+        let page_table = &meta.block_table;
+        let page_size = size(k_cache, 1)?;
+        let page_table_width = size(page_table, 1)?;
+        let columns = page_table_width * page_size;
+        let logits = ops::empty(&[meta.num_tokens, columns], DType::F32, rt.device())?;
+        let tiles_per_program = decode_tiles_per_program(num_requests, columns);
+        let (block_n, num_warps) =
+            decode_kernel_launch(d.index_heads, d.index_head_dim, decode_query_len);
+        rt.triton_with(
+            DECODE_LOGITS,
+            [
+                grid_dim(num_requests)?,
+                grid_dim(cdiv(columns, block_n * tiles_per_program))?,
+                1,
+            ],
+            &[
+                TritonArg::Tensor(q),
+                TritonArg::Tensor(k_cache),
+                TritonArg::Tensor(page_table),
+                TritonArg::Tensor(&meta.visible_blocks),
+                TritonArg::Tensor(&logits),
+                TritonArg::Int(stride(q, 0)?),
+                TritonArg::Int(stride(q, 1)?),
+                TritonArg::Int(stride(k_cache, 0)?),
+                TritonArg::Int(stride(k_cache, 1)?),
+                TritonArg::Int(stride(page_table, 0)?),
+                TritonArg::Int(stride(&logits, 0)?),
+                TritonArg::Int(page_size),
+                TritonArg::Int(page_table_width),
+                TritonArg::Int(d.index_heads),
+                TritonArg::Int(d.index_head_dim),
+                TritonArg::Int(decode_query_len),
+                TritonArg::Int(block_n),
+                TritonArg::Int(tiles_per_program),
+                // STAGES
+                TritonArg::Int(2),
+            ],
+            TritonOptions {
+                num_warps,
+                ..TritonOptions::default()
+            },
+        )?;
+        let workspace = ops::empty(&[TOPK_WORKSPACE_BYTES], DType::U8, rt.device())?;
+        persistent_topk(
+            &logits,
+            &meta.visible_blocks,
+            block_indices,
+            &workspace,
+            d.block_topk(),
+            columns,
+        )
+    }
+
+    /// `qsa_select_paged_prefill`: scores in row chunks that keep the logits
+    /// under the workspace budget; with long contexts each rank scores its
+    /// share of the rows and the ranks gather the selections.
+    fn select_prefill(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        q: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+        block_indices: &Tensor,
+    ) -> Result<()> {
+        let d = &self.dims;
+        let rows = meta.num_tokens;
+        let k_cache = &cache.compressed;
+        let page_table = &meta.block_table;
+        let page_size = size(k_cache, 1)?;
+        let page_table_width = size(page_table, 1)?;
+        let columns = page_table_width * page_size;
+        let logits_width = prefill_logits_width(meta.max_seq_len, d.compress_ratio, columns);
+        let rows_per_chunk = (MAX_LOGITS_BYTES / (logits_width * 4)).max(1);
+        let budget_bytes = MAX_LOGITS_BYTES.max(columns * 4);
+        let device = rt.device();
+        let workspace = ops::empty(&[budget_bytes / 4], DType::F32, device)?;
+        let topk_workspace = ops::empty(&[TOPK_WORKSPACE_BYTES], DType::U8, device)?;
+        let world = comm.world_size() as i64;
+        let sharded = TUNE_SM75
+            && (d.index_heads, d.index_head_dim) == (4, 128)
+            && rows >= 1024
+            && rows % 64 == 0
+            && meta.max_seq_len >= 16384
+            && matches!(world, 2 | 4);
+        let (shard_start, shard_end) = if sharded {
+            let shard_rows = rows / world;
+            let start = comm.rank() as i64 * shard_rows;
+            (start, start + shard_rows)
+        } else {
+            (0, rows)
+        };
+        // SM75: bounded shared memory for fp16 indexer queries and keys.
+        let tile_r = if TUNE_SM75 && (d.index_heads, d.index_head_dim) == (4, 128) {
+            8
+        } else {
+            16
+        };
+        let (block_n, k_tiles, stages) = (32, 8, 1);
+        let mut start = shard_start;
+        while start < shard_end {
+            let end = (start + rows_per_chunk).min(shard_end);
+            let num_queries = end - start;
+            let logits = ops::view(
+                &ops::slice(&workspace, 0, Some(0), Some(num_queries * logits_width))?,
+                &[num_queries, logits_width],
+            )?;
+            rt.triton(
+                PREFILL_LOGITS,
+                [
+                    grid_dim(size(page_table, 0)?)?,
+                    grid_dim(cdiv(num_queries.min(meta.max_query_len), tile_r))?,
+                    grid_dim(cdiv(logits_width, block_n * k_tiles))?,
+                ],
+                &[
+                    TritonArg::Tensor(q),
+                    TritonArg::Tensor(k_cache),
+                    TritonArg::Tensor(page_table),
+                    TritonArg::Tensor(&meta.query_start_loc),
+                    TritonArg::Tensor(&meta.visible_blocks),
+                    TritonArg::Tensor(&logits),
+                    TritonArg::Int(stride(q, 0)?),
+                    TritonArg::Int(stride(q, 1)?),
+                    TritonArg::Int(stride(k_cache, 0)?),
+                    TritonArg::Int(stride(k_cache, 1)?),
+                    TritonArg::Int(stride(page_table, 0)?),
+                    TritonArg::Int(stride(&logits, 0)?),
+                    TritonArg::Int(num_queries),
+                    TritonArg::Int(start),
+                    TritonArg::Int(page_table_width),
+                    TritonArg::Int(page_size),
+                    TritonArg::Int(d.index_heads),
+                    TritonArg::Int(d.index_head_dim),
+                    TritonArg::Int(tile_r),
+                    TritonArg::Int(block_n),
+                    TritonArg::Int(k_tiles),
+                    TritonArg::Int(stages),
+                ],
+            )?;
+            persistent_topk(
+                &logits,
+                &ops::slice(&meta.visible_blocks, 0, Some(start), Some(end))?,
+                &ops::slice(block_indices, 0, Some(start), Some(end))?,
+                &topk_workspace,
+                d.block_topk(),
+                logits_width,
+            )?;
+            start = end;
+        }
+        if sharded {
+            let local = ops::slice(block_indices, 0, Some(shard_start), Some(shard_end))?;
+            let gathered = comm.all_gather(&local, 0)?;
+            ops::copy_(block_indices, &gathered, false)?;
+        }
+        Ok(())
+    }
+
+    /// `Qwen4ExpQSAImpl.forward` → `qsa_sparse_paged_attention` into `out`
+    /// (`[n, heads, head_dim]`), gated by `sigmoid(gate)`.
+    #[allow(clippy::too_many_arguments)]
+    fn sparse_attention(
+        &self,
+        rt: &Runtime,
+        q: &Tensor,
+        cache: &QsaCache,
+        selected: &Tensor,
+        meta: &QsaMetadata,
+        out: &Tensor,
+        gate: &Tensor,
+    ) -> Result<()> {
+        let d = &self.dims;
+        let n = meta.num_tokens;
+        let (k_cache, v_cache) = (&cache.key, &cache.value);
+        let kv_heads = size(k_cache, 2)?;
+        let group_size = d.heads / kv_heads;
+        let selection_width = size(selected, 1)? - 1;
+        let use_prefill_config = meta.max_query_len > MAX_DECODE_QUERY_LEN;
+        let (block_n, num_warps, num_tiles, num_splits) =
+            sparse_attention_config(n, kv_heads, use_prefill_config, selection_width, true);
+        // Host scales: k_scale folded into the softmax scale, v_scale as the
+        // output scale, both times 2^8 for the uint8 byte decode (x * 2^-8).
+        let softmax_scale = (d.head_dim as f64).powf(-0.5) * self.k_scale * 256.0;
+        let output_scale = self.v_scale * 256.0;
+        let gate_view = ops::view(gate, &q.sizes()?)?;
+        let partials;
+        let (partial_output, partial_lse) = if num_splits == 1 {
+            (out, out)
+        } else {
+            let device = rt.device();
+            partials = (
+                ops::empty(&[num_splits, n, d.heads, d.head_dim], DType::F32, device)?,
+                ops::empty(&[num_splits, n, d.heads], DType::F32, device)?,
+            );
+            (&partials.0, &partials.1)
+        };
+        let table = &meta.block_table;
+        rt.triton_with(
+            SPARSE_SPLITK,
+            [grid_dim(n)?, grid_dim(kv_heads)?, grid_dim(num_splits)?],
+            &[
+                TritonArg::Tensor(q),
+                TritonArg::Tensor(k_cache),
+                TritonArg::Tensor(v_cache),
+                TritonArg::Tensor(selected),
+                TritonArg::Tensor(table),
+                TritonArg::Tensor(&meta.token_to_req),
+                TritonArg::Tensor(partial_output),
+                TritonArg::Tensor(partial_lse),
+                TritonArg::Tensor(out),
+                TritonArg::Float(softmax_scale),
+                TritonArg::Float(output_scale),
+                TritonArg::Tensor(&gate_view),
+                TritonArg::Int(stride(q, 0)?),
+                TritonArg::Int(stride(q, 1)?),
+                TritonArg::Int(stride(k_cache, 0)?),
+                TritonArg::Int(stride(k_cache, 1)?),
+                TritonArg::Int(stride(k_cache, 2)?),
+                TritonArg::Int(stride(v_cache, 0)?),
+                TritonArg::Int(stride(v_cache, 1)?),
+                TritonArg::Int(stride(v_cache, 2)?),
+                TritonArg::Int(stride(selected, 0)?),
+                TritonArg::Int(stride(table, 0)?),
+                TritonArg::Int(stride(out, 0)?),
+                TritonArg::Int(stride(out, 1)?),
+                TritonArg::Int(stride(&gate_view, 0)?),
+                TritonArg::Int(stride(&gate_view, 1)?),
+                TritonArg::Int(n),
+                TritonArg::Int(size(k_cache, 0)?),
+                TritonArg::Int(size(table, 0)?),
+                TritonArg::Int(selection_width),
+                TritonArg::Int(size(k_cache, 1)?),
+                TritonArg::Int(size(table, 1)?),
+                TritonArg::Int(group_size),
+                TritonArg::Int(d.head_dim),
+                TritonArg::Int(d.heads),
+                TritonArg::Int(num_splits),
+                // RETURN_LSE
+                TritonArg::Bool(false),
+                TritonArg::Int(num_tiles),
+                TritonArg::Int(next_power_of_2(group_size)),
+                TritonArg::Int(block_n),
+                // NVFP4
+                TritonArg::Bool(false),
+            ],
+            TritonOptions {
+                num_warps,
+                num_stages: 2,
+            },
+        )?;
+        if num_splits == 1 {
+            return Ok(());
+        }
+        rt.triton_with(
+            MERGE_SPLITK,
+            [grid_dim(n)?, grid_dim(d.heads)?, 1],
+            &[
+                TritonArg::Tensor(partial_output),
+                TritonArg::Tensor(partial_lse),
+                TritonArg::Tensor(out),
+                TritonArg::Tensor(&gate_view),
+                TritonArg::Int(stride(out, 0)?),
+                TritonArg::Int(stride(out, 1)?),
+                TritonArg::Int(stride(&gate_view, 0)?),
+                TritonArg::Int(stride(&gate_view, 1)?),
+                TritonArg::Int(n),
+                TritonArg::None,
+                TritonArg::Int(d.head_dim),
+                TritonArg::Int(d.heads),
+                TritonArg::Int(num_splits),
+                TritonArg::Int(next_power_of_2(num_splits)),
+                // APPLY_GATE
+                TritonArg::Bool(true),
+            ],
+            TritonOptions {
+                num_warps: 2,
+                num_stages: 1,
+            },
+        )
+    }
+}
+
+/// `qsa_store_cache_rows(cache, slot_mapping, rows)`: rows with a slot
+/// `>= 0` into a `[blocks, page, 1, width]` cache.
+fn store_rows(rt: &Runtime, cache: &Tensor, slots: &Tensor, rows: &Tensor) -> Result<()> {
+    let head;
+    let rows = if rows.dim()? == 3 {
+        // rows[:, 0]
+        head = ops::select(rows, 1, 0)?;
+        &head
+    } else {
+        rows
+    };
+    let num_rows = size(rows, 0)?;
+    let width = size(cache, 3)?;
+    if size(rows, 1)? != width || size(slots, 0)? != num_rows {
+        return Err(Error::new(format!(
+            "QSA cache rows {:?} with {:?} slots for width {width}",
+            rows.sizes()?,
+            slots.sizes()?
+        )));
+    }
+    if num_rows == 0 {
+        return Ok(());
+    }
+    rt.triton(
+        STORE_ROWS,
+        [grid_dim(num_rows)?, 1, 1],
+        &[
+            TritonArg::Tensor(cache),
+            TritonArg::Tensor(slots),
+            TritonArg::Tensor(rows),
+            TritonArg::Int(stride(cache, 0)?),
+            TritonArg::Int(stride(cache, 1)?),
+            TritonArg::Int(stride(cache, 3)?),
+            TritonArg::Int(stride(rows, 0)?),
+            TritonArg::Int(stride(rows, 1)?),
+            TritonArg::Int(num_rows),
+            TritonArg::Int(size(cache, 0)?),
+            TritonArg::Int(size(cache, 1)?),
+            TritonArg::Int(width),
+            TritonArg::Int(next_power_of_2(width)),
+        ],
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The configurations the tape runs recorded for layer 3 (2051 columns).
+    #[test]
+    fn sparse_attention_config_follows_the_sm75_table() {
+        // short-sky-blue prefill and decode
+        assert_eq!(
+            sparse_attention_config(28, 1, true, 2051, true),
+            (32, 1, 65, 16)
+        );
+        assert_eq!(
+            sparse_attention_config(1, 1, false, 2051, true),
+            (32, 4, 65, 64)
+        );
+        // raw-repeat-9k step 3, medium-04 step 1
+        assert_eq!(
+            sparse_attention_config(1088, 1, true, 2051, true),
+            (32, 2, 65, 1)
+        );
+        assert_eq!(
+            sparse_attention_config(2689, 1, true, 2051, true),
+            (16, 2, 129, 1)
+        );
+        assert_eq!(
+            sparse_attention_config(300, 1, true, 2051, true),
+            (32, 2, 65, 4)
+        );
+    }
+
+    #[test]
+    fn decode_scoring_launch_follows_the_reference() {
+        assert_eq!(decode_tiles_per_program(1, 498 * 528), 1);
+        assert_eq!(decode_kernel_launch(4, 128, 1), (64, 2));
+        assert_eq!(decode_kernel_launch(4, 128, 8), (32, 4));
+    }
+
+    /// The logits widths the tape runs recorded.
+    #[test]
+    fn prefill_logits_width_matches_the_tapes() {
+        let columns = 498 * 528;
+        for (max_seq_len, width) in [
+            (28, 64),
+            (2689, 704),
+            (4096, 1024),
+            (8192, 2048),
+            (9280, 2368),
+            (61440, 15360),
+        ] {
+            assert_eq!(prefill_logits_width(max_seq_len, 4, columns), width);
+        }
+        assert_eq!(MAX_LOGITS_BYTES / (15360 * 4), 546);
+        assert_eq!(MAX_LOGITS_BYTES / (16064 * 4), 522);
+    }
+}
