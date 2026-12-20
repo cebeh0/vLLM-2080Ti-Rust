@@ -205,6 +205,24 @@ impl QsaDims {
     pub fn selection_width(&self) -> i64 {
         self.token_topk + self.compress_ratio - 1
     }
+
+    /// Bytes of one token row of the main cache: K and V of the rank's kv
+    /// head, one byte per element (e4m3 stored as uint8).
+    pub fn kv_row_bytes(&self) -> i64 {
+        2 * self.head_dim * self.kv_heads
+    }
+
+    /// Bytes of one compressed key (float16).
+    pub fn compressed_row_bytes(&self) -> i64 {
+        self.index_head_dim * 2
+    }
+
+    /// Bytes of one raw-key ring row: the float16 key and its three int64
+    /// rope positions (`round_up(index_head_dim, 4) + 3 * 4` halves; the
+    /// position view needs `index_head_dim % 4 == 0`).
+    pub fn ring_row_bytes(&self) -> i64 {
+        (self.index_head_dim + RING_POSITION_HALVES) * 2
+    }
 }
 
 /// Where one QSA layer's caches sit in the KV-cache pages.

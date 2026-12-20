@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The KV cache of one rank, laid out as the reference's planner lays it
+//! out for the route: fp8 attention KV (stored as uint8), no prefix
+//! caching, no speculative tokens.
+//!
+//! - Block size: the smallest attention block whose page holds the largest
+//!   Mamba state (`Platform._align_hybrid_block_size`); the Mamba pages
+//!   are padded to the attention page.
+//! - Groups: `_get_packed_kv_cache_groups`. The layer specs are bucketed by
+//!   type (GDN states, the PLE state, the QSA raw-key rings, the QSA
+//!   compressed and main caches). The buckets are split into groups of
+//!   equal repeats of their layer pattern, and the state buckets are capped
+//!   at the states a block holds.
+//! - Placement: `_place_cache_groups`. Every group's layers lie in the same
+//!   blocks of one buffer from byte 0, layers of equal spec back to back,
+//!   in first-seen order. A block is as wide as the widest group.
+//! - Zeroing: `KVBlockZeroer`. New blocks of the attention groups are
+//!   zeroed whole by `_zero_kv_blocks_kernel` before the step that first
+//!   uses them, since all groups share one pool of block ids.
+//!
+//! `num_blocks` is the caller's: the reference measures it from the memory
+//! left after profiling. Nothing in the layout depends on it.
+
+use std::collections::BTreeMap;
+
+use vllm_model::gdn::{GdnDims, GdnState};
+use vllm_model::model::{LayerCache, MixerCache};
+use vllm_model::ops;
+use vllm_model::ple::{PleDims, PleState};
+use vllm_model::qsa::{QsaCache, QsaCacheLayout, QsaDims};
+use vllm_model::runtime::{cdiv, grid_dim, next_power_of_2};
+use vllm_model::{LayerType, Runtime, TextConfig, TpRank};
+use vllm_sys::triton::TritonArg;
+use vllm_sys::{DType, Error, Result, Tensor};
+
+use crate::blocks::GroupKind;
+
+/// `CacheConfig.block_size` before the hybrid alignment (`DEFAULT_BLOCK_SIZE`).
+const DEFAULT_BLOCK_SIZE: i64 = 64;
+/// The smallest kernel block of the QSA attention backend (`MultipleOf(16)`)
+/// and of the indexer backend (any size).
+const QSA_KERNEL_BLOCK: i64 = 16;
+const INDEXER_KERNEL_BLOCK: i64 = 1;
+/// The token alignment of block-table rows (`get_block_table_width`).
+const TABLE_TOKEN_ALIGNMENT: i64 = 128;
+/// The largest chunk one program of `_zero_kv_blocks_kernel` clears.
+const ZERO_CHUNK: i64 = 1024;
+const ZERO_KERNEL: &str = "vllm.v1.worker.utils._zero_kv_blocks_kernel";
+/// The route runs without speculative decoding; the ring, the conv states
+/// and the Mamba pages grow with speculative tokens.
+const NUM_SPECULATIVE_TOKENS: i64 = 0;
+
+/// What a KV-cache group holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GroupRole {
+    /// GDN conv and SSM states of some linear-attention layers.
+    Gdn,
+    /// The PLE short-conv state.
+    Ple,
+    /// The QSA raw-key rings.
+    QsaRing,
+    /// The QSA compressed keys and main K/V.
+    QsaMain,
+}
+
+impl GroupRole {
+    pub fn kind(self, block_size: i64) -> GroupKind {
+        match self {
+            Self::QsaMain => GroupKind::Paged { block_size },
+            Self::Gdn | Self::Ple | Self::QsaRing => GroupKind::State,
+        }
+    }
+}
+
+/// One layer's KV-cache spec, in registration order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Spec {
+    Gdn,
+    Ple,
+    Ring,
+    Compressed,
+    Main,
+}
+
+impl Spec {
+    /// The uniform-type bucket: the compressed keys join the main KV
+    /// (MLA under the full-attention base spec, same token span).
+    fn bucket(self) -> GroupRole {
+        match self {
+            Self::Gdn => GroupRole::Gdn,
+            Self::Ple => GroupRole::Ple,
+            Self::Ring => GroupRole::QsaRing,
+            Self::Compressed | Self::Main => GroupRole::QsaMain,
+        }
+    }
+
+    fn is_state(self) -> bool {
+        matches!(self, Self::Gdn | Self::Ple | Self::Ring)
+    }
+}
+
+/// Where a layer's mixer state lives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MixerPlacement {
+    /// In GDN group `group` (counted among the GDN groups) at `offset`.
+    Gdn {
+        group: usize,
+        offset: i64,
+    },
+    Qsa(QsaCacheLayout),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayerPlacement {
+    pub mixer: MixerPlacement,
+    /// The PLE state's offset in the PLE group's block, for the PLE layer.
+    pub ple_offset: Option<i64>,
+}
+
+/// The layout of the KV cache, from the config alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct KvLayout {
+    /// Tokens per block of the attention group.
+    pub block_size: i64,
+    /// Bytes of a block of the buffer (all groups).
+    pub page_bytes: i64,
+    /// The page of a QSA main layer and the padded page of a Mamba layer.
+    pub layer_page_bytes: i64,
+    /// Rows of the raw-key ring.
+    pub ring_size: i64,
+    /// Columns of the attention group's block table.
+    pub table_width: i64,
+    pub groups: Vec<GroupRole>,
+    pub layers: Vec<LayerPlacement>,
+    gdn: GdnDims,
+    ple: PleDims,
+    qsa: QsaDims,
+}
+
+/// `_approximate_gcd`: the chunk size in `[lower_bound, max(values)]` with
+/// the least upward padding, the larger one on ties.
+fn approximate_gcd(values: &[i64], lower_bound: i64) -> Result<i64> {
+    let max = values
+        .iter()
+        .copied()
+        .max()
+        .ok_or_else(|| Error::new("no values"))?;
+    if values.iter().any(|&x| x <= 0) {
+        return Err(Error::new(format!("values must be positive: {values:?}")));
+    }
+    let min = lower_bound.max(1);
+    if min > max {
+        return Ok(min);
+    }
+    let mut best = (min, i64::MAX);
+    for d in min..=max {
+        let pad: i64 = values.iter().map(|&x| (d - x % d) % d).sum();
+        if pad < best.1 || (pad == best.1 && d > best.0) {
+            best = (d, pad);
+        }
+    }
+    Ok(best.0)
+}
+
+fn gcd(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+fn lcm(a: i64, b: i64) -> i64 {
+    a / gcd(a, b) * b
+}
+
+/// A layer in a group: its spec, page bytes and index.
+type Member = (Spec, i64, usize);
+
+/// A bucket of layers of one uniform type.
+struct Bucket {
+    role: GroupRole,
+    /// (spec, page bytes, layers) per page size, in first-seen order.
+    by_page: Vec<(Spec, i64, Vec<usize>)>,
+    num_layers: usize,
+}
+
+impl Bucket {
+    fn balanced(&self) -> bool {
+        self.by_page
+            .windows(2)
+            .all(|w| w[0].2.len() == w[1].2.len())
+    }
+
+    fn max_layers_per_page_size(&self) -> i64 {
+        self.by_page
+            .iter()
+            .map(|(_, _, l)| l.len() as i64)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn is_state(&self) -> bool {
+        self.by_page[0].0.is_state()
+    }
+
+    /// Page bytes of the widest of `n` groups.
+    fn widest_group_bytes(&self, n: i64) -> i64 {
+        self.by_page
+            .iter()
+            .map(|(_, page, layers)| cdiv(layers.len() as i64, n) * page)
+            .sum()
+    }
+}
+
+impl KvLayout {
+    pub fn new(config: &TextConfig, tp: TpRank, max_model_len: i64) -> Result<Self> {
+        let gdn = GdnDims::new(config, tp)?;
+        let ple = PleDims::new(config)?;
+        let qsa = QsaDims::new(config, tp)?;
+        if max_model_len <= 0 {
+            return Err(Error::new(format!("max_model_len {max_model_len}")));
+        }
+        // Registration order: a layer's PLE state, then its mixer; a QSA
+        // layer registers its ring, its compressed keys, then its KV.
+        let mut specs = Vec::new();
+        for (layer, layer_type) in config.layer_types.iter().enumerate() {
+            if config.ple_dense_layer_id(layer).is_some() {
+                specs.push((Spec::Ple, layer));
+            }
+            match layer_type {
+                LayerType::LinearAttention => specs.push((Spec::Gdn, layer)),
+                LayerType::IndexedAttention => {
+                    specs.extend([Spec::Ring, Spec::Compressed, Spec::Main].map(|s| (s, layer)))
+                }
+            }
+        }
+        if !specs.iter().any(|(s, _)| *s == Spec::Main) {
+            return Err(Error::new("the route's layout needs QSA layers"));
+        }
+
+        // _align_hybrid_block_size, without speculative tokens.
+        let attn_page_1tok = qsa.kv_row_bytes();
+        let mamba_page = (gdn.conv_state_bytes() + gdn.ssm_state_bytes()).max(ple.state_bytes());
+        let kernel_alignment = QSA_KERNEL_BLOCK.max(DEFAULT_BLOCK_SIZE);
+        let backend_alignment = lcm(QSA_KERNEL_BLOCK, INDEXER_KERNEL_BLOCK);
+        let mut block_size = kernel_alignment * cdiv(mamba_page, kernel_alignment * attn_page_1tok);
+        block_size = backend_alignment * cdiv(block_size, backend_alignment);
+        let ratio = qsa.compress_ratio;
+        let ring_size = ratio * cdiv(ratio + NUM_SPECULATIVE_TOKENS, ratio);
+        if block_size % ring_size != 0 {
+            let alignment = lcm(lcm(backend_alignment, kernel_alignment), ring_size);
+            block_size = alignment * cdiv(block_size, alignment);
+        }
+        let block_size = block_size.max(DEFAULT_BLOCK_SIZE);
+        let layer_page_bytes = block_size * attn_page_1tok;
+        let page_of = |spec: Spec| match spec {
+            Spec::Gdn | Spec::Ple | Spec::Main => layer_page_bytes,
+            Spec::Ring => ring_size * qsa.ring_row_bytes(),
+            Spec::Compressed => block_size / ratio * qsa.compressed_row_bytes(),
+        };
+
+        // _get_packed_kv_cache_groups.
+        let mut buckets: Vec<Bucket> = Vec::new();
+        for &(spec, layer) in &specs {
+            let page = page_of(spec);
+            let i = match buckets.iter().position(|b| b.role == spec.bucket()) {
+                Some(i) => i,
+                None => {
+                    buckets.push(Bucket {
+                        role: spec.bucket(),
+                        by_page: Vec::new(),
+                        num_layers: 0,
+                    });
+                    buckets.len() - 1
+                }
+            };
+            let bucket = &mut buckets[i];
+            match bucket.by_page.iter_mut().find(|(_, p, _)| *p == page) {
+                Some((_, _, layers)) => layers.push(layer),
+                None => bucket.by_page.push((spec, page, vec![layer])),
+            }
+            bucket.num_layers += 1;
+        }
+        let min_repeats = buckets
+            .iter()
+            .filter(|b| b.balanced() && b.by_page.len() > 1)
+            .map(Bucket::max_layers_per_page_size)
+            .max()
+            .unwrap_or(0);
+        let repeats = if min_repeats > 0 {
+            let counts: Vec<i64> = buckets
+                .iter()
+                .filter(|b| b.balanced())
+                .map(Bucket::max_layers_per_page_size)
+                .collect();
+            Some(approximate_gcd(&counts, min_repeats)?)
+        } else {
+            None
+        };
+        let groups_for = |b: &Bucket| match repeats {
+            Some(r) if b.balanced() => cdiv(b.max_layers_per_page_size(), r),
+            _ => 1,
+        };
+        let anchor = buckets
+            .iter()
+            .map(|b| {
+                let n = if b.is_state() {
+                    b.num_layers as i64
+                } else {
+                    groups_for(b)
+                };
+                b.widest_group_bytes(n)
+            })
+            .max()
+            .unwrap_or(0);
+        // (role, [(spec, page, layer)] in the group's layer order)
+        let mut groups: Vec<(GroupRole, Vec<Member>)> = Vec::new();
+        for b in &buckets {
+            let mut n = groups_for(b);
+            if anchor > 0 && b.is_state() {
+                let states_per_block = (anchor / b.by_page[0].1).max(1);
+                n = n.max(cdiv(b.num_layers as i64, states_per_block));
+            }
+            let repeats_of = |k: usize| -> Vec<Member> {
+                b.by_page
+                    .iter()
+                    .filter_map(|(spec, page, layers)| layers.get(k).map(|&l| (*spec, *page, l)))
+                    .collect()
+            };
+            let num_repeats = b.by_page.iter().map(|(_, _, l)| l.len()).min().unwrap_or(0);
+            if n == 1 {
+                // The bucket's layers in registration order.
+                let mut members: Vec<Member> = b
+                    .by_page
+                    .iter()
+                    .flat_map(|(spec, page, layers)| layers.iter().map(|&l| (*spec, *page, l)))
+                    .collect();
+                members.sort_by_key(|&(spec, _, layer)| (layer, spec));
+                groups.push((b.role, members));
+                continue;
+            }
+            let n = n as usize;
+            for i in 0..n {
+                let members = (i..num_repeats).step_by(n).flat_map(repeats_of).collect();
+                groups.push((b.role, members));
+            }
+        }
+
+        // _place_cache_groups: per group, specs back to back in first-seen
+        // order; the block is as wide as the widest group.
+        let num_layers = config.layer_types.len();
+        let mut mixers: Vec<Option<MixerPlacement>> = vec![None; num_layers];
+        let mut ple_offsets: Vec<Option<i64>> = vec![None; num_layers];
+        // Ring, compressed and main offsets of each QSA layer.
+        let mut qsa_parts: BTreeMap<usize, [Option<i64>; 3]> = BTreeMap::new();
+        let mut page_bytes = 0;
+        let mut gdn_groups = 0;
+        for (role, members) in &groups {
+            let mut order: Vec<Spec> = Vec::new();
+            for (spec, _, _) in members {
+                if !order.contains(spec) {
+                    order.push(*spec);
+                }
+            }
+            let mut offset = 0;
+            for spec in &order {
+                for &(s, page, layer) in members.iter().filter(|(s, _, _)| s == spec) {
+                    match s {
+                        Spec::Gdn => {
+                            mixers[layer] = Some(MixerPlacement::Gdn {
+                                group: gdn_groups,
+                                offset,
+                            })
+                        }
+                        Spec::Ple => ple_offsets[layer] = Some(offset),
+                        Spec::Ring => qsa_parts.entry(layer).or_default()[0] = Some(offset),
+                        Spec::Compressed => qsa_parts.entry(layer).or_default()[1] = Some(offset),
+                        Spec::Main => qsa_parts.entry(layer).or_default()[2] = Some(offset),
+                    }
+                    offset += page;
+                }
+            }
+            page_bytes = page_bytes.max(offset);
+            if *role == GroupRole::Gdn {
+                gdn_groups += 1;
+            }
+        }
+        for (layer, parts) in qsa_parts {
+            let [Some(ring_offset), Some(compressed_offset), Some(kv_offset)] = parts else {
+                return Err(Error::new(format!("QSA layer {layer} lacks a cache")));
+            };
+            mixers[layer] = Some(MixerPlacement::Qsa(QsaCacheLayout {
+                block_size,
+                ring_size,
+                kv_offset,
+                compressed_offset,
+                ring_offset,
+            }));
+        }
+        let layers = mixers
+            .into_iter()
+            .zip(ple_offsets)
+            .enumerate()
+            .map(|(l, (mixer, ple_offset))| {
+                let mixer =
+                    mixer.ok_or_else(|| Error::new(format!("layer {l} has no mixer state")))?;
+                Ok(LayerPlacement { mixer, ple_offset })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // The ring positions are int64 views of the buffer.
+        if page_bytes % 8 != 0 {
+            return Err(Error::new(format!("a block of {page_bytes} bytes")));
+        }
+        let roles: Vec<GroupRole> = groups.iter().map(|(r, _)| *r).collect();
+        for role in [GroupRole::Ple, GroupRole::QsaRing, GroupRole::QsaMain] {
+            if roles.iter().filter(|&&r| r == role).count() > 1 {
+                return Err(Error::new(format!("more than one {role:?} group")));
+            }
+        }
+        let max_blocks = cdiv(max_model_len, block_size);
+        let alignment = TABLE_TOKEN_ALIGNMENT / gcd(TABLE_TOKEN_ALIGNMENT, block_size);
+        Ok(Self {
+            block_size,
+            page_bytes,
+            layer_page_bytes,
+            ring_size,
+            table_width: cdiv(max_blocks, alignment) * alignment,
+            groups: roles,
+            layers,
+            gdn,
+            ple,
+            qsa,
+        })
+    }
+
+    /// The blocks a request of `max_model_len` tokens holds, over all
+    /// groups: a pool needs one more for the null block.
+    pub fn blocks_per_request(&self, max_model_len: i64) -> usize {
+        self.groups
+            .iter()
+            .map(|role| role.kind(self.block_size).blocks_for(max_model_len))
+            .sum()
+    }
+
+    /// The zeroing segments of the attention groups' layers
+    /// (`KVBlockZeroer`): (byte offset in a block, int32 elements), the
+    /// rings first, then the compressed keys, then the main KV; layers at
+    /// the same offset share a segment of the widest page.
+    pub fn zero_segments(&self) -> Vec<(i64, i64)> {
+        let qsa: Vec<QsaCacheLayout> = self
+            .layers
+            .iter()
+            .filter_map(|p| match p.mixer {
+                MixerPlacement::Qsa(q) => Some(q),
+                MixerPlacement::Gdn { .. } => None,
+            })
+            .collect();
+        let ring = self.ring_size * self.qsa.ring_row_bytes();
+        let compressed =
+            self.block_size / self.qsa.compress_ratio * self.qsa.compressed_row_bytes();
+        let mut segments: Vec<(i64, i64)> = Vec::new();
+        let parts = [
+            (qsa.iter().map(|q| q.ring_offset).collect::<Vec<_>>(), ring),
+            (
+                qsa.iter().map(|q| q.compressed_offset).collect(),
+                compressed,
+            ),
+            (
+                qsa.iter().map(|q| q.kv_offset).collect(),
+                self.layer_page_bytes,
+            ),
+        ];
+        for (offsets, bytes) in parts {
+            for offset in offsets {
+                match segments.iter_mut().find(|(o, _)| *o == offset) {
+                    Some(seg) => seg.1 = seg.1.max(bytes / 4),
+                    None => segments.push((offset, bytes / 4)),
+                }
+            }
+        }
+        segments
+    }
+}
+
+/// `KVBlockZeroer`'s tables.
+#[derive(Debug)]
+struct BlockZeroer {
+    addresses: Tensor,
+    block_strides: Tensor,
+    page_sizes: Tensor,
+    num_segments: u32,
+    num_chunks: u32,
+    chunk: i64,
+}
+
+/// The KV-cache buffer of one rank and every layer's views of it.
+#[derive(Debug)]
+pub struct KvCache {
+    layout: KvLayout,
+    num_blocks: usize,
+    pages: Tensor,
+    caches: Vec<LayerCache>,
+    zeroer: BlockZeroer,
+}
+
+impl KvCache {
+    /// Allocates `num_blocks` zeroed blocks (`torch.zeros`) and binds the
+    /// layers' views.
+    pub fn new(rt: &Runtime, layout: KvLayout, num_blocks: usize) -> Result<Self> {
+        let n = i64::try_from(num_blocks).map_err(|_| Error::new("too many blocks"))?;
+        let pages = Tensor::empty(&[n * layout.page_bytes], DType::U8, rt.device())?;
+        ops::zero_(&pages)?;
+        let caches = layout
+            .layers
+            .iter()
+            .map(|p| {
+                let mixer = match p.mixer {
+                    MixerPlacement::Gdn { group, offset } => MixerCache::Gdn {
+                        state: GdnState::in_pages(&pages, layout.page_bytes, offset, &layout.gdn)?,
+                        group,
+                    },
+                    MixerPlacement::Qsa(q) => MixerCache::Qsa(QsaCache::in_pages(
+                        &pages,
+                        layout.page_bytes,
+                        &q,
+                        &layout.qsa,
+                    )?),
+                };
+                let ple = p
+                    .ple_offset
+                    .map(|o| PleState::in_pages(&pages, layout.page_bytes, o, &layout.ple))
+                    .transpose()?;
+                Ok(LayerCache { mixer, ple })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let segments = layout.zero_segments();
+        let base = pages.data_ptr()?;
+        let addresses: Vec<i64> = segments
+            .iter()
+            .map(|&(offset, _)| {
+                i64::try_from(base + offset as u64).map_err(|_| Error::new("device address"))
+            })
+            .collect::<Result<_>>()?;
+        let max_page = segments.iter().map(|s| s.1).max().unwrap_or(1);
+        let chunk = next_power_of_2(max_page).min(ZERO_CHUNK);
+        let device = rt.device();
+        let k = segments.len() as i64;
+        let zeroer = BlockZeroer {
+            addresses: ops::view_dtype(&Tensor::from_slice(&addresses, &[k], device)?, DType::U64)?,
+            block_strides: Tensor::from_slice(
+                &vec![layout.page_bytes / 4; segments.len()],
+                &[k],
+                device,
+            )?,
+            page_sizes: Tensor::from_slice(
+                &segments.iter().map(|s| s.1).collect::<Vec<_>>(),
+                &[k],
+                device,
+            )?,
+            num_segments: grid_dim(k)?,
+            num_chunks: grid_dim(cdiv(max_page, chunk))?,
+            chunk,
+        };
+        let cache = Self {
+            layout,
+            num_blocks,
+            pages,
+            caches,
+            zeroer,
+        };
+        // KVBlockZeroer.warmup: the null block.
+        cache.zero_blocks(rt, &[0])?;
+        Ok(cache)
+    }
+
+    pub fn layout(&self) -> &KvLayout {
+        &self.layout
+    }
+
+    pub fn num_blocks(&self) -> usize {
+        self.num_blocks
+    }
+
+    pub fn pages(&self) -> &Tensor {
+        &self.pages
+    }
+
+    pub fn layer_caches(&self) -> &[LayerCache] {
+        &self.caches
+    }
+
+    pub fn group_roles(&self) -> &[GroupRole] {
+        &self.layout.groups
+    }
+
+    pub fn group_kinds(&self) -> Vec<GroupKind> {
+        self.layout
+            .groups
+            .iter()
+            .map(|r| r.kind(self.layout.block_size))
+            .collect()
+    }
+
+    pub fn qsa_dims(&self) -> &QsaDims {
+        &self.layout.qsa
+    }
+
+    /// The layout the QSA metadata builder takes (block and ring sizes are
+    /// those of every QSA layer).
+    pub fn qsa_layout(&self) -> Result<&QsaCacheLayout> {
+        self.layout
+            .layers
+            .iter()
+            .find_map(|p| match &p.mixer {
+                MixerPlacement::Qsa(q) => Some(q),
+                MixerPlacement::Gdn { .. } => None,
+            })
+            .ok_or_else(|| Error::new("no QSA layer"))
+    }
+
+    /// `zero_block_ids`: clears the attention pages of `blocks`.
+    pub fn zero_blocks(&self, rt: &Runtime, blocks: &[i32]) -> Result<()> {
+        if blocks.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<i64> = blocks.iter().map(|&b| i64::from(b)).collect();
+        let ids = Tensor::from_slice(&ids, &[ids.len() as i64], rt.device())?;
+        let z = &self.zeroer;
+        rt.triton(
+            ZERO_KERNEL,
+            [grid_dim(blocks.len() as i64)?, z.num_segments, z.num_chunks],
+            &[
+                TritonArg::Tensor(&z.addresses),
+                TritonArg::Tensor(&z.block_strides),
+                TritonArg::Tensor(&z.page_sizes),
+                TritonArg::Tensor(&ids),
+                TritonArg::Int(z.chunk),
+            ],
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approximate_gcd_prefers_least_padding_then_larger() {
+        // The route: 30 GDN layers, 1 PLE layer, 10 rings, 10 + 10 QSA.
+        assert_eq!(approximate_gcd(&[30, 1, 10, 10], 10).unwrap(), 10);
+        assert_eq!(approximate_gcd(&[12, 8], 1).unwrap(), 4);
+        assert_eq!(approximate_gcd(&[6], 9).unwrap(), 9);
+    }
+}

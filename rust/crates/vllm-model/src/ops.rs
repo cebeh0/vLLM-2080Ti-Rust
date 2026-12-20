@@ -102,6 +102,11 @@ pub fn reshape(x: &Tensor, shape: &[i64]) -> Result<Tensor> {
     call_tensor("aten::reshape", "", &[Arg::Tensor(x), Arg::IntList(shape)])
 }
 
+/// `x.zero_()`.
+pub fn zero_(x: &Tensor) -> Result<()> {
+    call_tensor("aten::zero_", "", &[Arg::Tensor(x)]).map(drop)
+}
+
 /// `x.view(shape)`.
 pub fn view(x: &Tensor, shape: &[i64]) -> Result<Tensor> {
     call_tensor("aten::view", "", &[Arg::Tensor(x), Arg::IntList(shape)])

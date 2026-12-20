@@ -6,5 +6,6 @@
 //! step, greedy generation and the runner of the parity set.
 
 pub mod blocks;
+pub mod kv_cache;
 pub mod parity;
 pub mod sample;
