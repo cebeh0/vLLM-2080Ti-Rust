@@ -151,10 +151,50 @@ Lauf `c4-sampling` (2026-12-20) im Modus `parity`, nur die Workload-Phasen `samp
   - Die zwei neuen unerreichbaren sind Artefakte der Aufzählung, wie das bisherige: eine „durch 16 teilbar“-Variante für die Ganzzahlparameter `BATCH_SIZE` (`_topk_topp_kernel`) und `ROUND` (`_topp_sb_step_kernel`), die Triton wegen `do_not_specialize` nie spezialisiert.
 - **Für Phase 5 vorgemerkt:** `_topk_topp_kernel` unterscheidet Batchgröße 1 von größeren Batches. Bei einer Sequenz je Schritt genügen die erfassten Varianten.
 
+### Ergebnis Bausteine 2 bis 7
+
+Der Port liegt in `rust/crates/vllm-model/src/sampler/`, ein Modul je Datei der Referenz (`params`, `states`, `logit_bias`, `penalties`, `bad_words`, `thinking_budget`, `gumbel`, `topk_topp`, `flashinfer`, `logprob`). `sampler.rs` setzt die Stufen in der Reihenfolge von `Sampler.sample` zusammen. `check_stop` steht in `rust/crates/vllm-runner/src/stop.rs`.
+
+**Golden-Test** `crates/vllm-model/tests/sampling.rs` gegen `rust/parity/sampling_golden.py`, Lauf `p3-golden` (2026-12-20, ki-rig, GPU 0):
+- Das Skript treibt im Referenz-Image den Sampler der Referenz selbst: `Sampler` mit `RequestState`, das Token übernimmt `post_update` des Runners. Eingaben sind float16-Logits über 248 320 Token, Zufall mit festem Seed. 23 Fälle mit je 5 Schritten, eine Anfrage je Schritt.
+- Die Fälle folgen dem Mitschnitt c4, damit alle Spezialisierungen im Rezept liegen:
+  - greedy mit 5 und 20 Logprobs;
+  - Penalties (Wiederholung; Präsenz und Frequenz);
+  - Temperatur;
+  - Top-p allein, Top-k allein, beides, `min_p`, je ohne und mit Seed;
+  - Logit-Bias, `allowed_token_ids`, `min_tokens`;
+  - `bad_words` mit einem Wort aus einem und einem aus zwei Token;
+  - Denkbudget 2 (erzwingt `</think>` im dritten Schritt);
+  - `logprob_token_ids`.
+- Die Fälle ohne Seed laufen einmal mit dem FlashInfer-Weg (wie FP8-KV) und einmal mit dem Gumbel-Weg (wie NVFP4-KV).
+- Dazu kommen:
+  - Prompt-Logprobs über zwei Chunks: 1100 Zeilen, `prompt_logprobs=20`, Logits = `hidden * base`;
+  - die nächsten Prompt-Token eines Prefills (`get_prompt_logprobs_token_ids`).
+- Verglichen werden je Schritt:
+  - die Logits nach der Verarbeitung, vor Top-k/Top-p;
+  - die Logits, aus denen gezogen wurde;
+  - das Token;
+  - die Logprobs (IDs, Werte, Rang);
+  - beim FlashInfer-Weg der Stand des Generators danach.
+- **Ergebnis:** alle 409 aufgezeichneten Ausgaben bitgleich. Der Test prüft auch, dass er jede aufgezeichnete Ausgabe verglichen hat.
+- **Gegenprobe:** Ohne den Seed der Referenz weichen die Gumbel-Fälle ohne Seed ab (21 Abweichungen in 5 Fällen).
+
+**Abweichungen, bewusst und dokumentiert:**
+- **Anfragen ohne Seed:** Der Port zieht die Gumbel-Seeds mit SplitMix64 aus dem Engine-Seed, nicht mit numpy `randint`. Den Philox-Zustand für FlashInfer (Seed, Offset) führt er selbst. Der Golden-Test übernimmt deshalb Seed und Generatorstand der Referenz (Entscheidung 1). Der Offset wächst wie in der Referenz um 32 je Schritt mit einer Anfrage.
+- **Prompt-Logprobs:** Die Rechenwege sind portiert und geprüft. Die Einbindung in den Runner braucht die Hidden States aller Prompt-Positionen und folgt in Phase 5.
+- **Stopp-Strings:** folgen in Phase 5.
+
+**Beobachtung, Referenzverhalten übernommen:** `_bad_words_kernel` sucht das Präfix eines mehrteiligen Bad Words nur in der Ausgabe (ab `prompt_len`), nicht im Prompt. Ein Prompt, der mit dem ersten Token des Worts endet, sperrt das zweite Token deshalb nicht. Der Golden-Fall erzeugt das erste Token darum im ersten Schritt.
+
+**Stoppkriterien (Baustein 7):** Einheitentests nach `v1/core/sched/utils.py` decken ab:
+- die Reihenfolge eos, `stop_token_ids`, Länge, `min_tokens`, Wiederholung;
+- `ignore_eos`;
+- die Musterlängen der Wiederholungserkennung.
+
 ### Reihenfolge
 
 1. ~~Baustein 1 (braucht GPU-Zeit).~~ Erledigt am 2026-12-20.
-2. Bausteine 2 bis 7, je mit Golden-Test.
+2. ~~Bausteine 2 bis 7, je mit Golden-Test.~~ Erledigt am 2026-12-20.
 3. Baustein 8.
 4. Bausteine 9 und 10, sobald der INT4-Checkpoint geladen ist.
 5. Baustein 11.
