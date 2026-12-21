@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5.
+Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5, Baustein 6 (KV und Slot-Mapping mit DCP im Runner) in §6.
 
 Ohne vier GPUs ist hier nichts gemessen. Alles über die Referenz ist aus ihrem Code gelesen.
 
@@ -166,15 +166,15 @@ Alle Zweige mit `VLLM_QWEN4_SM75_TUNING` sind in `safe` aus. Dazu gehören die g
 | Custom-AR-Regel für mehr als 2 GPUs | vorhanden | – |
 | Untergruppen (DCP) | vorhanden: `dcp_group_ranks`, `GroupCommunicator` (§3.1) | 3 |
 | `all_gather` auf dim 1, `reduce_scatter` | vorhanden, bitgleich zur DCP-Gruppe der Referenz (§3.1) | 3 |
-| QSA mit DCP | vorhanden: `forward_qsa_dcp` und `dcp.rs`, bitgleich zur Referenz auf synthetischen Daten (§4). `QsaLayer` leitet noch nicht dorthin, das kommt mit dem DCP-Slot-Mapping in Baustein 6 | 4, 6 |
-| Indexer | vorhanden: komprimierter Cache mit 2B/c Zeilen je Block, Slots, Logits-Budget je TP-Größe (32 MB bei TP2, 512 MB bei TP4), Auswahl mit `tune_sm75`-Teilung für 2 und 4 Ränge; bitgleich zur Referenz bis auf die Gleichstände von `persistent_topk` (§5). Die Verdrahtung im Runner kommt mit Baustein 6 | 5, 6 |
-| Slot-Mapping mit DCP, Blocktabelle mit 2B | fehlt | 6 |
+| QSA mit DCP | vorhanden: `forward_qsa_dcp` und `dcp.rs`, bitgleich zur Referenz auf synthetischen Daten (§4). `QsaLayer` leitet mit DCP dorthin (§6); mit Modellgewichten läuft das erst in Baustein 8 | 4, 6, 8 |
+| Indexer | vorhanden: komprimierter Cache mit 2B/c Zeilen je Block, Slots, Logits-Budget je TP-Größe (32 MB bei TP2, 512 MB bei TP4), Auswahl mit `tune_sm75`-Teilung für 2 und 4 Ränge; bitgleich zur Referenz bis auf die Gleichstände von `persistent_topk` (§5). Im Runner verdrahtet: komprimierte Seite und Slots mit DCP aus dem KV-Layout (§6) | 5, 6 |
+| Slot-Mapping mit DCP, Blocktabelle mit 2B | vorhanden: KV-Layout, Blocktabelle und Slot-Mapping gleich dem Planer und dem Slot-Kernel der Referenz für TP4/DCP2 (§6). Die Blockzahl bleibt vorgegeben (statischer KV) | 6 |
 | Humming-Tabellen TP4 | nur für die TP2-Formen; die FP8-Experten aus Baustein 11 in TP4-Form für 68 SMs | 7 |
-| DCP im Code | Gruppen und Kollektive (§3), QSA-Attention (§4) | 3, 4 |
+| DCP im Code | Gruppen und Kollektive (§3), QSA-Attention (§4), Indexer (§5), KV-Layout, Slot-Mapping, DCP-Gruppe in Rang und Runner (§6) | 3–6 |
 
 ### 1.10 Offene Fragen
 
-1. **Blockgröße B und Gruppenaufteilung des hybriden KV:** B (QSA-Kernelblock `MultipleOf(16)`) und die Scheduler-Blockgröße (kleinstes gemeinsames Vielfaches über GDN, QSA und Indexer) ergeben sich zur Laufzeit. Baustein 6 rechnet sie mit dem Planer der Referenz auf der CPU nach, soweit das ohne GPU geht.
+1. **Blockgröße B und Gruppenaufteilung des hybriden KV:** B (QSA-Kernelblock `MultipleOf(16)`) und die Scheduler-Blockgröße (kleinstes gemeinsames Vielfaches über GDN, QSA und Indexer) ergeben sich zur Laufzeit. ~~Baustein 6 rechnet sie mit dem Planer der Referenz auf der CPU nach~~ geklärt in §6: Der Planer der Referenz gibt für einen TP4/DCP2-Rang B = 1 088 und für die Hauptgruppe einen Scheduler-Block von 2 176 Token. Er lief auf einer GPU, weil er das Modell baut.
 2. **Präfix-Caching** auf der TP4-Route: Es betrifft den Hash-Block und den GDN-Modus `align`. Das gehört zu Phase 5.
 3. **VMM auf der T10:** ob der erweiterbare KV-Cache dort zur Laufzeit an bleibt (`v1/engine/core.py:308-313`). Das lässt sich nur auf der Hardware prüfen.
 4. **NCCL-Algorithmus** für das fp16-All-Reduce über 4 PCIe-GPUs: Er bestimmt die Reduktionsreihenfolge und damit die Bits. Der Port ruft dieselbe NCCL-Version mit derselben Operation. Gleiche Wahl bei gleicher Topologie ist erschlossen und erst auf 4 × T10 prüfbar.
@@ -343,7 +343,7 @@ Ein FP8-Checkpoint fehlt (Entscheidung 4). Im FP8-Checkpoint tragen nur die gero
   - die Zweige von `VLLM_QWEN4_SM75_TUNING`;
   - der direkte DCP2-Merge (`direct_sm75_dcp_workspace` ist in `safe` `None`);
   - die Maske leerer Hälften (die QSA übergibt keine `seq_lens`).
-- **Noch nicht verdrahtet:** `QsaLayer::forward` ruft weiter die TP-Attention. Den DCP-Zweig schaltet Baustein 6 frei, zusammen mit Slot-Mapping und Blocktabelle des Rangs.
+- **Noch nicht verdrahtet:** `QsaLayer::forward` ruft weiter die TP-Attention. Den DCP-Zweig schaltet Baustein 6 frei, zusammen mit Slot-Mapping und Blocktabelle des Rangs (erledigt, §6).
 
 ### 4.2 Golden-Lauf
 
@@ -354,7 +354,7 @@ Ein FP8-Checkpoint fehlt (Entscheidung 4). Im FP8-Checkpoint tragen nur die gero
 - **Daten:** synthetisch in den Formen eines TP4-Rangs:
   - 4 Query-Köpfe zu 256 je Rang, 1 KV-Kopf, FP8-KV mit Host-Skalen k 0,0731 und v 0,0457 (fp32);
   - Auswahlbreite 2 051 (`indexer_budget` 2 048 + 3);
-  - Seitengröße B = 1 088. Das ist `_align_hybrid_block_size` mit dem GDN-Zustand eines TP4-Rangs, nachgerechnet mit der Formel des Ports (`kv_cache.rs`): 64 · cdiv(536 576, 64 · 512). Gegen den Planer der Referenz prüft das erst Baustein 6.
+  - Seitengröße B = 1 088. Das ist `_align_hybrid_block_size` mit dem GDN-Zustand eines TP4-Rangs, nachgerechnet mit der Formel des Ports (`kv_cache.rs`): 64 · cdiv(536 576, 64 · 512). Gegen den Planer der Referenz prüft das erst Baustein 6 (bestätigt, §6).
   - Das Slot-Mapping folgt §1.4: Rang r behält die Positionen p mit p mod 2 = r, bei `block_table[p // 2B] · B + (p mod 2B) // 2`. Alle anderen bekommen −1.
 - **Fälle:**
 
@@ -411,7 +411,7 @@ Nachgelesen in `common/qsa_indexer.py` und `nvidia/ops/qsa_indexer.py`; die Spec
 - **Raw-Key-Ring:** `CircularBufferSpec` ohne DCP-Teilung, unverändert.
 - **Auswahl:** dieselben Kernel wie bei TP2, mit neuen Spezialisierungen für die Seitengröße. Jeder Rang wählt selbst. Die Teilung der Decode-Zeilen über das DCP-Paar gibt es nur mit Decode-Länge 8 (Phase 6).
 - **Logits-Budget:** `docker_runtime.sh` setzt `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32` nur für `qwen4_moe` mit TP2, mit `QWEN4_SM75_TUNING` (Modus `fast`) und für die Flash-Next-Routen. TP4 in `safe` rechnet also mit dem Standard 512 MB aus `envs.py`.
-- **Erschlossen, nicht geprüft:** Der komprimierte Cache teilt sich mit DCP die Blocktabelle der Haupt-KV-Gruppe. Beide überspannen 2B Token je Block, und `is_uniform_type` erlaubt gemischte Teilung für Full-Attention-Specs mit eigenem Slot-Mapping. Baustein 6 prüft das gegen den Planer der Referenz.
+- **Erschlossen, in §6 bestätigt:** Der komprimierte Cache teilt sich mit DCP die Blocktabelle der Haupt-KV-Gruppe. Beide überspannen 2B Token je Block, und `is_uniform_type` erlaubt gemischte Teilung für Full-Attention-Specs mit eigenem Slot-Mapping. Baustein 6 prüft das gegen den Planer der Referenz.
 
 ### 5.2 Port
 
@@ -464,6 +464,90 @@ Nachgelesen in `common/qsa_indexer.py` und `nvidia/ops/qsa_indexer.py`; die Spec
 - **Folge für §1.6:** Der Lauf zeigt den Mechanismus, den die Inventur erschlossen hat. Dieselbe Auswahl auf denselben Eingaben ergibt bei Gleichständen verschiedene Mengen. Die zwei Ränge eines DCP-Paars können also für dieselbe Zeile verschiedene Blöcke wählen. Gemessen an einem echten DCP-Paar ist das nicht.
 - **Grenzen:**
   - synthetische Daten, keine Modellgewichte;
-  - B = 1 088 und die gemeinsame Blocktabelle sind erschlossen (Baustein 6);
+  - B = 1 088 und die gemeinsame Blocktabelle sind erschlossen (Baustein 6; bestätigt in §6);
   - das Budget von 32 MB im Modus `fast` bei TP4 kommt mit den Modi (Phase 6);
-  - der Indexer läuft im Port noch nicht im DCP-Pfad des Modells; das Slot-Mapping der Haupt-KV mit DCP fehlt noch (Baustein 6).
+  - der Indexer läuft im Port noch nicht im DCP-Pfad des Modells; das Slot-Mapping der Haupt-KV mit DCP fehlt noch (Baustein 6; beides in §6 nachgezogen, mit Modellgewichten erst in Baustein 8).
+
+## 6. KV und Slot-Mapping mit DCP im Runner (Baustein 6)
+
+### 6.1 Was der Planer der Referenz tut
+
+Die Wege sind in §1.4 beschrieben; hier nur, was der Golden-Lauf ausführt.
+
+- **Worker:** Nach dem Laden ruft er `update_block_size_for_backend`. `_align_hybrid_block_size` (`platforms/interface.py:950-1060`) richtet B an der Seite eines GDN-Zustands aus. Ein DCP-Faktor geht dort nicht ein, nur die KV-Köpfe und der GDN-Zustand je Rang. Danach sammelt `get_kv_cache_spec` (`v1/worker/gpu/attn_utils.py:140`) die Specs der Schichten.
+- **Engine-Kern** (`v1/engine/core.py:273-362`): `resolve_kv_cache_layout`, `get_global_kv_cache_groups` und `get_kv_cache_configs`.
+  - `is_uniform_type` lässt in einer Gruppe Specs mit und ohne DCP-Teilung zu, wenn alle Full-Attention-Specs sind und jede geteilt ist oder ein eigenes Slot-Mapping hat. Der komprimierte Cache (`block_size` 2B, ungeteilt, eigenes Slot-Mapping) passt damit zur Haupt-KV (B, geteilt).
+  - `adjust_dcp_kv_cache_interleave_size` wirkt nur mit KV-Transfer. Die Verschränkung bleibt 1.
+- **Worker nach dem Plan:** Breite der Blocktabelle `get_block_table_width(max_num_blocks_per_req, B)`, mit `max_num_blocks_per_req = cdiv(max_len, 2B)` und der Ausrichtung `128 / ggT(128, B)`. Das Slot-Mapping rechnet `BlockTables.compute_slot_mappings` mit `_compute_slot_mappings_kernel`.
+
+### 6.2 Golden-Lauf
+
+- **Skript:** `kernels-aot/golden/kv_dcp.py`, gestartet mit `kv_dcp.sh` auf GPU 0, ein Container je Rang.
+  - Es baut das Modell der Referenz wie `tp_weights.py` (§2.1) als Rang r einer Gruppe, mit gefälschten TP- und DCP-Gruppen. Die Gewichte sind `load_format="dummy"`, denn die Specs hängen nicht von ihnen ab.
+  - Danach ruft es die Funktionen aus §6.1 in der Reihenfolge von Worker und Engine-Kern, mit `VLLM_KV_CACHE_LAYOUT=BLNHC` wie die Route.
+  - Für die Slots baut es die echten `BlockTables` je DCP-Rang des Paars und ruft `compute_slot_mappings` für sieben Schritte einer Anfrage.
+- **Läufe:** Route fp8-KV mit `max_model_len` 1 048 576, verfügbarer Speicher 8 131 300 160 B (ein Nennwert, keine Messung).
+  - TP2 ohne DCP, Rang 0: die Methodenprobe; der Plan muss dem des TP2-Bandlaufs gleichen.
+  - TP4 mit DCP2, Ränge 0 und 3: je ein Rang jedes DCP-Paars, mit den Slots beider Ränge des Paars.
+- **Schritte (berechnet + neu):** 0 + 300, 2 100 + 200, 2 175 + 1, 2 176 + 1, 4 351 + 1, 4 352 + 1, 6 000 + 1 000. Sie decken die Grenzen der 2B-Blöcke bei TP4 ab. Die Anfrage hält die Blöcke 7, 3, 12, 5 der Hauptgruppe.
+- **Ergebnis der Referenz:**
+
+| | TP2, DCP 1 | TP4, DCP 2 |
+|---|---|---|
+| B vor / nach der Ausrichtung | 64 / 2 112 | 64 / 1 088 |
+| gepolsterte GDN-Seite (Bytes) | 1 081 344 | 557 056 |
+| Gruppen | 3 × GDN, PLE, Ring, Haupt | gleich |
+| Hauptgruppe | 10 × Haupt-KV und 10 × komprimierte Schlüssel | gleich |
+| Hauptgruppe geteilt / eigenes Slot-Mapping | ja / ja | ja / ja |
+| Scheduler-Block der Hauptgruppe (Token) | 2 112 | 2 176 |
+| Blöcke der Hauptgruppe für 1 M Token | 497 | 482 |
+| Breite der Blocktabelle | 498 | 482 |
+| komprimierte Schlüssel je Schicht und Block (Bytes) | 135 168 | 139 264 |
+| Seite aller Gruppen in einem Block (Bytes) | 12 165 120 | 6 963 200 |
+| Blockzahl beim Nennwert | 668 | 1 167 |
+
+  - Die TP2-Spalte gleicht dem Bandlauf, auch die 668 Blöcke der Route.
+  - Die Ränge 0 und 3 geben denselben Plan, bis auf den DCP-Rang.
+  - Die 1 167 Blöcke bei TP4 folgen aus dem Nennwert. Die echte Zahl hängt vom freien Speicher der T10 ab (Baustein 9).
+- **Prüfsummen (SHA-256):**
+
+| Datei | SHA-256 |
+|---|---|
+| `kv-dcp/out/w2d1r0/plan.json` | `0b2fc4317b14d6e22543bf48445661d4c7b44bd53ec807b9739d9b4846989f86` |
+| `kv-dcp/out/w4d2r0/plan.json` | `d9d505e8edb5573a6ca3ec8b1bc8af8ab635cd8d24ce1670a9420470b46c3fc9` |
+| `kv-dcp/out/w4d2r3/plan.json` | `7aeafb2c2dd39b32ae33c0536382935483c22159c80b42781b14995bf32ddf46` |
+
+### 6.3 Port
+
+- **`vllm-runner/src/kv_cache.rs`:**
+  - `KvLayout::new(config, tp, dcp_size, max_model_len, kv_dtype)` mit den Prüfungen der Referenz: TP durch DCP teilbar; für GQA TP über der Zahl der KV-Köpfe, DCP höchstens TP / KV-Köpfe, Query-Köpfe je KV-Kopf durch DCP teilbar; NVFP4-KV nur mit DCP 1.
+  - Neue Felder `dcp_size` und `dcp_rank` (`tp_rank % dcp_size`).
+  - `group_kind(g)`: Die Hauptgruppe wächst in Blöcken von B · DCP Token, wie der Scheduler sie vergibt. `blocks_per_request` und der Block-Pool rechnen damit.
+  - Breite der Blocktabelle `cdiv(max_len, B · DCP)`, ausgerichtet mit B.
+  - Seite der komprimierten Schlüssel über `compressed_rows(B, DCP)`.
+  - Der kompakte Plan lehnt DCP ab; ihn nutzt nur die NVFP4-KV-Route.
+  - `qsa_dims` und `qsa_layout` liegen jetzt am Layout, damit Tests ohne GPU sie lesen.
+- **`vllm-model/src/qsa.rs`:**
+  - `main_slot` rechnet den DCP-Zweig von `_compute_slot_mappings_kernel` auf dem Host. Ohne DCP ergibt er die bisherige Regel.
+  - `QsaCacheLayout::dcp_rank`; die Prüfungen von `Qwen4ExpQSAImpl` (fp8-KV mit DCP, B durch die Verschränkung teilbar).
+  - `QsaMetadata::new` nimmt DCP an und hält Größe und Rang, mit Zugriffen für Tests.
+  - `QsaLayer::forward` bekommt die DCP-Gruppe. Sagen die Metadaten DCP > 1, ruft es nach dem Nullen der Ausgabe `forward_qsa_dcp`, wie `Qwen4ExpQSAImpl.forward`. Passen Gruppe und Metadaten nicht zusammen, gibt es einen Fehler.
+- **`vllm-model/src/dcp.rs`:** `CP_KV_CACHE_INTERLEAVE_SIZE = 1`, der Standard. Weder der Launcher noch `docker_runtime.sh` setzen ihn.
+- **`decoder.rs`, `model.rs`:** `MixerStep::Qsa` und `ModelStep` tragen die DCP-Gruppe.
+- **`vllm-runner`:**
+  - `Route::dcp_size`, für die drei bisherigen Routen 1. Die TP4-Route kommt mit Baustein 8.
+  - `RankSetup::with_runner` baut die DCP-Gruppe nach der TP-Gruppe, wie `initialize_model_parallel`. Eine Gruppe aus einem Rang bekommt keinen Kommunikator.
+  - `Runner::new` prüft, dass DCP-Gruppe und KV-Layout zusammenpassen, und gibt die Gruppe an jeden Schritt.
+
+### 6.4 Ergebnis
+
+- **Test** `vllm-runner/tests/kv_dcp.rs`, ohne GPU, auf ki-rig grün:
+  - `layout_matches_the_reference_planner`: B, DCP-Rang, GDN-Seite, Rolle und Seite jeder Gruppe, Blöcke je Anfrage, Scheduler-Block, Breite der Blocktabelle, Seite des Pools und die Blockzahl beim Nennwert. Dazu Gruppe und Versatz jeder der 61 Caches (30 GDN, 1 PLE, je 10 Ring, komprimiert und Haupt-KV). Alles gleich für TP2 und beide TP4-Ränge.
+  - `slot_mappings_match_the_reference_kernel`: alle 35 Slot-Mappings (7 bei TP2, je 14 für die zwei TP4-Läufe) gleich dem Kernel der Referenz. Dazu die Blocktabelle des Rangs.
+  - `dcp_is_refused_where_the_reference_refuses_it`: die Ablehnungen aus §6.3.
+- **Bestätigt:** B = 1 088 (§4.2) und die gemeinsame Blocktabelle der komprimierten Schlüssel (§5.1).
+- **Grenzen:**
+  - Statischer KV: Der Port bekommt die Blockzahl vorgegeben. Wie die Referenz sie aus dem freien Speicher misst, bildet er nicht nach. Für TP4 fehlt der Messwert (Baustein 9).
+  - Die Abschnitte von `KVBlockZeroer` mit DCP sind nicht gegen die Referenz geprüft. Der Golden-Lauf erfasst sie nicht. Bei TP2 prüft sie weiter der Bandlauf.
+  - Der DCP-Pfad von `QsaLayer` und der Runner mit DCP-Gruppe laufen noch nicht mit Modellgewichten. Das tut das simulierte TP4 in Baustein 8.
+  - Die Verschränkung ist fest 1, wie in der Referenz ohne KV-Transfer.
