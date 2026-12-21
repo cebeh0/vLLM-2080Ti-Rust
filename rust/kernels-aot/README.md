@@ -148,6 +148,17 @@ Die Golden-Daten (rund 0,4 GB je Lauf) bleiben auf dem Testrechner;
 `tests/fp8_experts.rs` im Crate `vllm-model` liest sie über
 `RUSTPORT_GOLDEN_FP8` und die Kernel über `RUSTPORT_AOT_FP8`.
 
+`golden/nvfp4_moe.py` baut das Modell der Referenz aus dem NVFP4-Checkpoint
+als einen Rang von TP2 oder TP4 (gefälschte Gruppen wie in `tp_weights.py`).
+Dann rechnet es die gerouteten NVFP4-Experten (Humming) und den Shared Expert
+einer Schicht auf festen Eingaben (Phase 4, Baustein 7). `golden/run.sh`
+hängt den Checkpoint mit `RUSTPORT_GOLDEN_MODEL=<dir>` nur lesend ein.
+`golden/recipe.sh` macht aus dem TP4-Lauf das Rezept
+`golden/nvfp4-experts-tp4/humming` und baut es nach `target/aot-nvfp4-tp4`.
+`tests/nvfp4_experts_tp4.rs` im Crate `vllm-model` liest die Kernel über
+`RUSTPORT_AOT_NVFP4_TP4` und die Läufe `nvfp4-moe-tp2` und `nvfp4-moe-tp4`
+über `RUSTPORT_GOLDEN_DIR`.
+
 `golden/qsa_dcp.py` lässt `Qwen4ExpQSAImpl._forward_qsa_dcp` ein DCP-Paar
 von TP4/DCP2 auf beiden GPUs rechnen (Lauf `qsa-dcp`, Phase 4, Baustein 4):
 KV-Schreiben mit dem DCP-Slot-Mapping, Lokalisierung, Attention mit LSE,
