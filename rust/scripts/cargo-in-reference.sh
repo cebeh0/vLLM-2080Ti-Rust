@@ -35,6 +35,10 @@
 #                       kernels-aot output (triton/, humming/) of the NVFP4-KV
 #                       route, mounted read-only at the same path and passed
 #                       on (default target/aot-nvfp4kv of this workspace)
+#   RUSTPORT_AOT_MULTI  directory with the kernels-aot outputs (triton/,
+#                       humming/) of the routes with several requests,
+#                       route-4x262K, route-3x300K and route-2x524K,
+#                       mounted likewise (default target/aot-multi)
 #   RUSTPORT_AOT_INT4   kernels-aot output (triton/, humming/) of the INT4
 #                       route, mounted likewise (default target/aot-int4)
 #   RUSTPORT_MODEL_DIR_INT4
@@ -102,6 +106,10 @@ fi
 nvfp4kv_aot=${RUSTPORT_AOT_NVFP4KV:-$workspace/target/aot-nvfp4kv}
 if [[ -d $nvfp4kv_aot ]]; then
     cache_args+=(-v "$nvfp4kv_aot:$nvfp4kv_aot:ro" -e RUSTPORT_AOT_NVFP4KV="$nvfp4kv_aot")
+fi
+multi_aot=${RUSTPORT_AOT_MULTI:-$workspace/target/aot-multi}
+if [[ -d $multi_aot ]]; then
+    cache_args+=(-v "$multi_aot:$multi_aot:ro" -e RUSTPORT_AOT_MULTI="$multi_aot")
 fi
 int4_aot=${RUSTPORT_AOT_INT4:-$workspace/target/aot-int4}
 if [[ -d $int4_aot ]]; then

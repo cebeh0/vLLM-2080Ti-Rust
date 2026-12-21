@@ -12,7 +12,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use vllm_runner::rank::RouteFiles;
-use vllm_runner::route::{Route, FP8_KV, INT4, NVFP4_KV};
+use vllm_runner::route::{Route, FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, NVFP4_KV};
 
 use crate::common;
 
@@ -58,6 +58,19 @@ pub fn route_files(route: &Route) -> RouteFiles {
         let aot = common::int4_aot_dir();
         return RouteFiles {
             model_dir: common::int4_model_dir(),
+            triton_aot: aot.join("triton"),
+            humming_aot: aot.join("humming"),
+        };
+    }
+    let multi = [
+        (FP8_KV_4X.name, "4x262K"),
+        (FP8_KV_3X.name, "3x300K"),
+        (FP8_KV_2X.name, "2x524K"),
+    ];
+    if let Some((_, size)) = multi.iter().find(|(name, _)| *name == route.name) {
+        let aot = common::multi_aot_dir(size);
+        return RouteFiles {
+            model_dir: common::model_dir(),
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
         };

@@ -127,7 +127,41 @@ pub const FP8_KV_4X: Route = Route {
     mamba_align: true,
 };
 
-pub const ROUTES: [Route; 5] = [FP8_KV, NVFP4_KV, INT4, SIM_TP4, FP8_KV_4X];
+/// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image`: as
+/// [`FP8_KV_4X`] with up to three requests of 300,000 tokens. The reference
+/// measured 668 blocks (server log of the capture run `c8-multi3`: "GPU KV
+/// cache size: 1,318,421 tokens", 668 / 152 blocks per request x 300,000).
+pub const FP8_KV_3X: Route = Route {
+    name: "fp8kv3x",
+    kv_cache_dtype: KvCacheDtype::Fp8,
+    kv_plan: KvPlan::Shared { num_blocks: 668 },
+    max_model_len: 300_000,
+    max_num_batched_tokens: 4096,
+    dcp_size: 1,
+    flashinfer_sampler: true,
+    max_num_seqs: 3,
+    mamba_align: true,
+};
+
+/// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image`: as
+/// [`FP8_KV_4X`] with up to two requests of 524,288 tokens. The reference
+/// measured 668 blocks (server log of the capture run `c9b-multi2`: "GPU KV
+/// cache size: 1,357,458 tokens", 668 / 258 blocks per request x 524,288).
+pub const FP8_KV_2X: Route = Route {
+    name: "fp8kv2x",
+    kv_cache_dtype: KvCacheDtype::Fp8,
+    kv_plan: KvPlan::Shared { num_blocks: 668 },
+    max_model_len: 524_288,
+    max_num_batched_tokens: 4096,
+    dcp_size: 1,
+    flashinfer_sampler: true,
+    max_num_seqs: 2,
+    mamba_align: true,
+};
+
+pub const ROUTES: [Route; 7] = [
+    FP8_KV, NVFP4_KV, INT4, SIM_TP4, FP8_KV_4X, FP8_KV_3X, FP8_KV_2X,
+];
 
 impl Route {
     /// The route of a `RUSTPORT_ROUTE` name.
@@ -153,6 +187,8 @@ mod tests {
         assert_eq!(Route::named("int4").unwrap(), INT4);
         assert_eq!(Route::named("simtp4").unwrap(), SIM_TP4);
         assert_eq!(Route::named("fp8kv4x").unwrap(), FP8_KV_4X);
+        assert_eq!(Route::named("fp8kv3x").unwrap(), FP8_KV_3X);
+        assert_eq!(Route::named("fp8kv2x").unwrap(), FP8_KV_2X);
         assert!(Route::named("fp8").is_err());
     }
 }

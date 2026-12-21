@@ -53,6 +53,17 @@ pub fn nvfp4kv_aot_dir() -> PathBuf {
     )
 }
 
+/// The kernels-aot output (`triton/`, `humming/`) of a route with several
+/// requests, `size` one of `4x262K`, `3x300K` and `2x524K`:
+/// `$RUSTPORT_AOT_MULTI/route-<size>`.
+pub fn multi_aot_dir(size: &str) -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_AOT_MULTI")
+            .expect("RUSTPORT_AOT_MULTI (run through scripts/cargo-in-reference.sh)"),
+    )
+    .join(format!("route-{size}"))
+}
+
 /// The kernels-aot output of the INT4 route (`RUSTPORT_AOT_INT4`).
 pub fn int4_aot_dir() -> PathBuf {
     PathBuf::from(
