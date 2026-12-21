@@ -23,19 +23,25 @@
 //! The kernel configurations are those the reference selects on SM75
 //! (`_select_config`, `_prefill_logits`, `_decode_kernel_launch`). Not part
 //! of this path: the fused prepare (`use_fused_qsa_prepare`, bf16 only on
-//! SM75), decode context parallelism, and the environment switches of mode
+//! SM75) and the environment switches of mode
 //! `fast` (`VLLM_QWEN4_SM75_TUNING`, `VLLM_SM75_QSA_ATTN_CUDA`,
 //! `VLLM_SM75_QSA_INDEXER_CUBLAS`), which the parity route leaves unset.
+//!
+//! With decode context parallelism the attention runs as
+//! [`forward_qsa_dcp`] (`_forward_qsa_dcp`, mode `safe`). [`QsaLayer`]
+//! does not route to it yet: its KV write and metadata with DCP (slot
+//! mapping, block table of the rank's share) come with Phase 4, Baustein 6.
 
 use std::cell::OnceCell;
 
-use vllm_sys::dist::TpCommunicator;
+use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::flashinfer::{self, FlashInferModule, SM75_ENABLE_PDL};
 use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::tvm::{TvmArg, TvmFunction};
 use vllm_sys::{Arg, DType, Device, Error, Result, Tensor};
 
 use crate::config::TextConfig;
+use crate::dcp;
 use crate::humming::DenseDispatch;
 use crate::linear::{Linear, LinearWeight};
 use crate::ops;
@@ -877,19 +883,14 @@ impl<'w> QsaLayer<'w> {
         slots: &Tensor,
     ) -> Result<()> {
         match cache.kv_dtype {
-            KvCacheDtype::Fp8 => ops::call_void(
-                "_C_cache_ops::reshape_and_cache_flash",
-                "",
-                &[
-                    Arg::Tensor(key),
-                    Arg::Tensor(value),
-                    Arg::Tensor(&cache.key),
-                    Arg::Tensor(&cache.value),
-                    Arg::Tensor(slots),
-                    Arg::Str(FP8_CACHE_DTYPE),
-                    Arg::Tensor(&self.w.k_scale),
-                    Arg::Tensor(&self.w.v_scale),
-                ],
+            KvCacheDtype::Fp8 => reshape_and_cache_flash(
+                key,
+                value,
+                &cache.key,
+                &cache.value,
+                slots,
+                &self.w.k_scale,
+                &self.w.v_scale,
             ),
             KvCacheDtype::Nvfp4 => {
                 // store_nvfp4 over the [page, head, token, bytes] view: the
@@ -1365,124 +1366,291 @@ impl<'w> QsaLayer<'w> {
         out: &Tensor,
         gate: &Tensor,
     ) -> Result<()> {
-        let d = &self.dims;
-        let n = meta.num_tokens;
-        let (k_cache, v_cache) = (&cache.key, &cache.value);
-        let kv_heads = size(k_cache, 2)?;
-        let group_size = d.heads / kv_heads;
-        let selection_width = size(selected, 1)? - 1;
-        let use_prefill_config = meta.max_query_len > MAX_DECODE_QUERY_LEN;
-        // is_fp8 or nvfp4: both caches are quantized.
-        let (block_n, num_warps, num_tiles, num_splits) =
-            sparse_attention_config(n, kv_heads, use_prefill_config, selection_width, true);
-        let nvfp4 = cache.kv_dtype == KvCacheDtype::Nvfp4;
-        let (softmax_scale, output_scale) = if nvfp4 {
-            ((d.head_dim as f64).powf(-0.5), 1.0)
-        } else {
-            // Host scales: k_scale folded into the softmax scale, v_scale as
-            // the output scale, both times 2^8 for the uint8 byte decode
-            // (x * 2^-8).
-            (
-                (d.head_dim as f64).powf(-0.5) * self.k_scale * 256.0,
-                self.v_scale * 256.0,
-            )
+        let attention = SparseAttention {
+            q,
+            k_cache: &cache.key,
+            v_cache: &cache.value,
+            kv_dtype: cache.kv_dtype,
+            logical_indices: selected,
+            block_table: &meta.block_table,
+            token_to_req: &meta.token_to_req,
+            use_prefill_config: meta.max_query_len > MAX_DECODE_QUERY_LEN,
+            k_scale: self.k_scale,
+            v_scale: self.v_scale,
         };
-        let gate_view = ops::view(gate, &q.sizes()?)?;
-        let partials;
-        let (partial_output, partial_lse) = if num_splits == 1 {
-            (out, out)
-        } else {
-            let device = rt.device();
-            partials = (
-                ops::empty(&[num_splits, n, d.heads, d.head_dim], DType::F32, device)?,
-                ops::empty(&[num_splits, n, d.heads], DType::F32, device)?,
-            );
-            (&partials.0, &partials.1)
-        };
-        let table = &meta.block_table;
-        rt.triton_with(
-            SPARSE_SPLITK,
-            [grid_dim(n)?, grid_dim(kv_heads)?, grid_dim(num_splits)?],
-            &[
-                TritonArg::Tensor(q),
-                TritonArg::Tensor(k_cache),
-                TritonArg::Tensor(v_cache),
-                TritonArg::Tensor(selected),
-                TritonArg::Tensor(table),
-                TritonArg::Tensor(&meta.token_to_req),
-                TritonArg::Tensor(partial_output),
-                TritonArg::Tensor(partial_lse),
-                TritonArg::Tensor(out),
-                TritonArg::Float(softmax_scale),
-                TritonArg::Float(output_scale),
-                TritonArg::Tensor(&gate_view),
-                TritonArg::Int(stride(q, 0)?),
-                TritonArg::Int(stride(q, 1)?),
-                TritonArg::Int(stride(k_cache, 0)?),
-                TritonArg::Int(stride(k_cache, 1)?),
-                TritonArg::Int(stride(k_cache, 2)?),
-                TritonArg::Int(stride(v_cache, 0)?),
-                TritonArg::Int(stride(v_cache, 1)?),
-                TritonArg::Int(stride(v_cache, 2)?),
-                TritonArg::Int(stride(selected, 0)?),
-                TritonArg::Int(stride(table, 0)?),
-                TritonArg::Int(stride(out, 0)?),
-                TritonArg::Int(stride(out, 1)?),
-                TritonArg::Int(stride(&gate_view, 0)?),
-                TritonArg::Int(stride(&gate_view, 1)?),
-                TritonArg::Int(n),
-                TritonArg::Int(size(k_cache, 0)?),
-                TritonArg::Int(size(table, 0)?),
-                TritonArg::Int(selection_width),
-                TritonArg::Int(size(k_cache, 1)?),
-                TritonArg::Int(size(table, 1)?),
-                TritonArg::Int(group_size),
-                TritonArg::Int(d.head_dim),
-                TritonArg::Int(d.heads),
-                TritonArg::Int(num_splits),
-                // RETURN_LSE
-                TritonArg::Bool(false),
-                TritonArg::Int(num_tiles),
-                TritonArg::Int(next_power_of_2(group_size)),
-                TritonArg::Int(block_n),
-                // NVFP4
-                TritonArg::Bool(nvfp4),
-            ],
-            TritonOptions {
-                num_warps,
-                num_stages: 2,
-            },
-        )?;
-        if num_splits == 1 {
-            return Ok(());
-        }
-        rt.triton_with(
-            MERGE_SPLITK,
-            [grid_dim(n)?, grid_dim(d.heads)?, 1],
-            &[
-                TritonArg::Tensor(partial_output),
-                TritonArg::Tensor(partial_lse),
-                TritonArg::Tensor(out),
-                TritonArg::Tensor(&gate_view),
-                TritonArg::Int(stride(out, 0)?),
-                TritonArg::Int(stride(out, 1)?),
-                TritonArg::Int(stride(&gate_view, 0)?),
-                TritonArg::Int(stride(&gate_view, 1)?),
-                TritonArg::Int(n),
-                TritonArg::None,
-                TritonArg::Int(d.head_dim),
-                TritonArg::Int(d.heads),
-                TritonArg::Int(num_splits),
-                TritonArg::Int(next_power_of_2(num_splits)),
-                // APPLY_GATE
-                TritonArg::Bool(true),
-            ],
-            TritonOptions {
-                num_warps: 2,
-                num_stages: 1,
-            },
-        )
+        sparse_paged_attention_gated(rt, &attention, out, gate)
     }
+}
+
+/// The inputs of `qsa_sparse_paged_attention` (`nvidia/ops/qsa.py`).
+#[derive(Debug, Clone, Copy)]
+pub struct SparseAttention<'a> {
+    /// fp16 `[rows, heads, head_dim]`.
+    pub q: &'a Tensor,
+    /// uint8 `[blocks, page, kv_heads, half_row]`: the K and V halves of the
+    /// main cache.
+    pub k_cache: &'a Tensor,
+    pub v_cache: &'a Tensor,
+    pub kv_dtype: KvCacheDtype,
+    /// int32 `[rows, selection_width + 1]`: token indices, then the count.
+    pub logical_indices: &'a Tensor,
+    pub block_table: &'a Tensor,
+    pub token_to_req: &'a Tensor,
+    /// `max_query_len > 1`: steers the top of `_select_config`.
+    pub use_prefill_config: bool,
+    /// `_k_scale_float` and `_v_scale_float` (unused for nvfp4).
+    pub k_scale: f64,
+    pub v_scale: f64,
+}
+
+/// `qsa_sparse_paged_attention(..., out, output_gate=gate)`: the gated
+/// output in `out`'s dtype (fp16 `[rows, heads, head_dim]`), from the raw
+/// gate `[rows, heads * head_dim]`.
+pub fn sparse_paged_attention_gated(
+    rt: &Runtime,
+    a: &SparseAttention<'_>,
+    out: &Tensor,
+    gate: &Tensor,
+) -> Result<()> {
+    let gate_view = ops::view(gate, &a.q.sizes()?)?;
+    sparse_paged_attention(rt, a, out, None, &gate_view)
+}
+
+/// `qsa_sparse_paged_attention(..., return_lse=True)`: fp32 ungated output
+/// `[rows, heads, head_dim]` and log2 LSE `[rows, heads]` for a DCP merge.
+/// A row without selected tokens gives zeros and `-inf`.
+pub fn sparse_paged_attention_lse(
+    rt: &Runtime,
+    a: &SparseAttention<'_>,
+) -> Result<(Tensor, Tensor)> {
+    let sizes = a.q.sizes()?;
+    let device = rt.device();
+    // torch.empty_like(q, dtype=torch.float32): q is dense here.
+    let out = ops::empty(&sizes, DType::F32, device)?;
+    let lse = ops::empty(&sizes[..2], DType::F32, device)?;
+    if sizes[0] > 0 {
+        // The gate is unused; the query stands in for its pointer.
+        sparse_paged_attention(rt, a, &out, Some(&lse), a.q)?;
+    }
+    Ok((out, lse))
+}
+
+/// The split-k launch of `qsa_sparse_paged_attention` and, with several
+/// splits, the merge. `out_lse` selects `RETURN_LSE` (no gate) over the
+/// gated output.
+fn sparse_paged_attention(
+    rt: &Runtime,
+    a: &SparseAttention<'_>,
+    out: &Tensor,
+    out_lse: Option<&Tensor>,
+    gate_view: &Tensor,
+) -> Result<()> {
+    let SparseAttention {
+        q,
+        k_cache,
+        v_cache,
+        logical_indices: selected,
+        block_table: table,
+        token_to_req,
+        ..
+    } = *a;
+    let n = size(q, 0)?;
+    if n == 0 {
+        return Ok(());
+    }
+    let (heads, head_dim) = (size(q, 1)?, size(q, 2)?);
+    let kv_heads = size(k_cache, 2)?;
+    let group_size = heads / kv_heads;
+    let selection_width = size(selected, 1)? - 1;
+    // is_fp8 or nvfp4: both caches are quantized.
+    let (block_n, num_warps, num_tiles, num_splits) =
+        sparse_attention_config(n, kv_heads, a.use_prefill_config, selection_width, true);
+    let nvfp4 = a.kv_dtype == KvCacheDtype::Nvfp4;
+    let (softmax_scale, output_scale) = if nvfp4 {
+        ((head_dim as f64).powf(-0.5), 1.0)
+    } else {
+        // Host scales: k_scale folded into the softmax scale, v_scale as
+        // the output scale, both times 2^8 for the uint8 byte decode
+        // (x * 2^-8).
+        (
+            (head_dim as f64).powf(-0.5) * a.k_scale * 256.0,
+            a.v_scale * 256.0,
+        )
+    };
+    let return_lse = out_lse.is_some();
+    let partials;
+    let (partial_output, partial_lse) = if num_splits == 1 {
+        (out, out_lse.unwrap_or(out))
+    } else {
+        let device = rt.device();
+        partials = (
+            ops::empty(&[num_splits, n, heads, head_dim], DType::F32, device)?,
+            ops::empty(&[num_splits, n, heads], DType::F32, device)?,
+        );
+        (&partials.0, &partials.1)
+    };
+    rt.triton_with(
+        SPARSE_SPLITK,
+        [grid_dim(n)?, grid_dim(kv_heads)?, grid_dim(num_splits)?],
+        &[
+            TritonArg::Tensor(q),
+            TritonArg::Tensor(k_cache),
+            TritonArg::Tensor(v_cache),
+            TritonArg::Tensor(selected),
+            TritonArg::Tensor(table),
+            TritonArg::Tensor(token_to_req),
+            TritonArg::Tensor(partial_output),
+            TritonArg::Tensor(partial_lse),
+            TritonArg::Tensor(out),
+            TritonArg::Float(softmax_scale),
+            TritonArg::Float(output_scale),
+            TritonArg::Tensor(gate_view),
+            TritonArg::Int(stride(q, 0)?),
+            TritonArg::Int(stride(q, 1)?),
+            TritonArg::Int(stride(k_cache, 0)?),
+            TritonArg::Int(stride(k_cache, 1)?),
+            TritonArg::Int(stride(k_cache, 2)?),
+            TritonArg::Int(stride(v_cache, 0)?),
+            TritonArg::Int(stride(v_cache, 1)?),
+            TritonArg::Int(stride(v_cache, 2)?),
+            TritonArg::Int(stride(selected, 0)?),
+            TritonArg::Int(stride(table, 0)?),
+            TritonArg::Int(stride(out, 0)?),
+            TritonArg::Int(stride(out, 1)?),
+            TritonArg::Int(stride(gate_view, 0)?),
+            TritonArg::Int(stride(gate_view, 1)?),
+            TritonArg::Int(n),
+            TritonArg::Int(size(k_cache, 0)?),
+            TritonArg::Int(size(table, 0)?),
+            TritonArg::Int(selection_width),
+            TritonArg::Int(size(k_cache, 1)?),
+            TritonArg::Int(size(table, 1)?),
+            TritonArg::Int(group_size),
+            TritonArg::Int(head_dim),
+            TritonArg::Int(heads),
+            TritonArg::Int(num_splits),
+            // RETURN_LSE
+            TritonArg::Bool(return_lse),
+            TritonArg::Int(num_tiles),
+            TritonArg::Int(next_power_of_2(group_size)),
+            TritonArg::Int(block_n),
+            // NVFP4
+            TritonArg::Bool(nvfp4),
+        ],
+        TritonOptions {
+            num_warps,
+            num_stages: 2,
+        },
+    )?;
+    if num_splits == 1 {
+        return Ok(());
+    }
+    rt.triton_with(
+        MERGE_SPLITK,
+        [grid_dim(n)?, grid_dim(heads)?, 1],
+        &[
+            TritonArg::Tensor(partial_output),
+            TritonArg::Tensor(partial_lse),
+            TritonArg::Tensor(out),
+            TritonArg::Tensor(gate_view),
+            TritonArg::Int(stride(out, 0)?),
+            TritonArg::Int(stride(out, 1)?),
+            TritonArg::Int(stride(gate_view, 0)?),
+            TritonArg::Int(stride(gate_view, 1)?),
+            TritonArg::Int(n),
+            out_lse.map_or(TritonArg::None, TritonArg::Tensor),
+            TritonArg::Int(head_dim),
+            TritonArg::Int(heads),
+            TritonArg::Int(num_splits),
+            TritonArg::Int(next_power_of_2(num_splits)),
+            // APPLY_GATE
+            TritonArg::Bool(!return_lse),
+        ],
+        TritonOptions {
+            num_warps: 2,
+            num_stages: 1,
+        },
+    )
+}
+
+/// `ops.reshape_and_cache_flash(key, value, key_cache, value_cache,
+/// slot_mapping, "fp8", k_scale, v_scale)`: K and V (fp16
+/// `[n, kv_heads, head_dim]`) as e4m3 bytes into the uint8 caches at their
+/// slots. A token with slot -1 (another DCP rank's, or padding) is not
+/// written.
+pub fn reshape_and_cache_flash(
+    key: &Tensor,
+    value: &Tensor,
+    key_cache: &Tensor,
+    value_cache: &Tensor,
+    slots: &Tensor,
+    k_scale: &Tensor,
+    v_scale: &Tensor,
+) -> Result<()> {
+    ops::call_void(
+        "_C_cache_ops::reshape_and_cache_flash",
+        "",
+        &[
+            Arg::Tensor(key),
+            Arg::Tensor(value),
+            Arg::Tensor(key_cache),
+            Arg::Tensor(value_cache),
+            Arg::Tensor(slots),
+            Arg::Str(FP8_CACHE_DTYPE),
+            Arg::Tensor(k_scale),
+            Arg::Tensor(v_scale),
+        ],
+    )
+}
+
+/// `Qwen4ExpQSAImpl._forward_qsa_dcp` in mode `safe`: the sparse attention
+/// of this rank's query heads (`a.q`, fp16 `[rows, heads, head_dim]`) when
+/// the KV tokens are shared out over the DCP group (token `p` on rank
+/// `(p // interleave) % world`). `a.logical_indices` holds the selection in
+/// global token indices, `a.block_table` this rank's pages of its share.
+///
+/// The query is gathered over the group along the heads, the attention runs
+/// on this rank's tokens for all gathered heads with the LSE, the partial
+/// outputs are merged by [`dcp::cp_lse_ag_out_rs`], and `output` (fp16
+/// `[rows, heads, head_dim]`) gets
+/// `merged * sigmoid(output_gate.view_as(merged).float())`.
+pub fn forward_qsa_dcp(
+    rt: &Runtime,
+    group: &GroupCommunicator,
+    interleave: i64,
+    a: &SparseAttention<'_>,
+    output: &Tensor,
+    output_gate: &Tensor,
+) -> Result<()> {
+    if group.world_size() < 2 {
+        return Err(Error::new(
+            "the QSA DCP path needs a DCP group of two or more",
+        ));
+    }
+    if a.kv_dtype != KvCacheDtype::Fp8 {
+        // Qwen4ExpQSAImpl: NVFP4 KV requires DCP1.
+        return Err(Error::new("the QSA DCP path needs the fp8 KV cache"));
+    }
+    let world =
+        i64::try_from(group.world_size()).map_err(|_| Error::new("DCP world size too large"))?;
+    let rank = i64::try_from(group.rank()).map_err(|_| Error::new("DCP rank too large"))?;
+    let local = dcp::localize_dcp_indices(rt, a.logical_indices, world, rank, interleave)?;
+    dcp::observe(rt, "dcp.local_indices", &[&local])?;
+    let query_all_heads = group.all_gather(&ops::contiguous(a.q)?, 1)?;
+    let (partial_out, partial_lse) = sparse_paged_attention_lse(
+        rt,
+        &SparseAttention {
+            q: &query_all_heads,
+            logical_indices: &local,
+            ..*a
+        },
+    )?;
+    dcp::observe(rt, "dcp.attention", &[&partial_out, &partial_lse])?;
+    let merged = dcp::cp_lse_ag_out_rs(rt, group, &partial_out, &partial_lse)?;
+    dcp::observe(rt, "dcp.merged", &[&merged])?;
+    let gate = ops::view(output_gate, &merged.sizes()?)?;
+    let gated = ops::mul(&merged, &ops::sigmoid(&ops::to_dtype(&gate, DType::F32)?)?)?;
+    ops::copy_(output, &gated, false)
 }
 
 /// `qsa_store_cache_rows(cache, slot_mapping, rows)`: rows with a slot

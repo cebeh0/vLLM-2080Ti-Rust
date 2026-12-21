@@ -7,6 +7,7 @@
 //! weights as the reference holds them after loading, and the forward.
 
 pub mod config;
+pub mod dcp;
 pub mod decoder;
 pub mod embedding;
 pub mod gdn;

@@ -58,6 +58,15 @@ pub fn int4_aot_dir() -> PathBuf {
     )
 }
 
+/// The kernels-aot output of the QSA-DCP golden run (`RUSTPORT_AOT_QSA_DCP`,
+/// built by `kernels-aot/golden/triton.sh`).
+pub fn qsa_dcp_aot_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_AOT_QSA_DCP")
+            .expect("RUSTPORT_AOT_QSA_DCP (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
 /// The INT4 W4A16 checkpoint (`RUSTPORT_MODEL_DIR_INT4`).
 pub fn int4_model_dir() -> PathBuf {
     PathBuf::from(
