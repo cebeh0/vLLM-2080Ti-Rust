@@ -28,20 +28,20 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use serde_json::json;
-use vllm_loader::{Checkpoint, SafetensorsFile};
-use vllm_model::{ops, TextConfig};
+use vllm_loader::Checkpoint;
+use vllm_model::TextConfig;
 use vllm_runner::rank::RankSetup;
 use vllm_runner::runner::{GenerateRequest, Generation};
 use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
-use vllm_sys::{DType, Error, Result, Tensor};
+use vllm_sys::Error;
 
 use support::{
-    route_files, served, Served, TapeRoute, DEVICES, FP8_TAPE, NUM_LOGPROBS, NVFP4_TAPE, WORLD,
+    replay_next, route_files, served, Served, TapeRoute, DEVICES, FP8_TAPE, NUM_LOGPROBS,
+    NVFP4_TAPE, TOPK_DUMP, WORLD,
 };
 
 const PROMPTS: [&str; 3] = ["short-sky-blue", "medium-04", "raw-repeat-9k"];
-const TOPK_DUMP: &str = "qsa_topk";
 
 /// The recorded selections of a prompt on a rank, in call order.
 fn recorded_selections(tape: &str, r: &Served, rank: usize) -> VecDeque<PathBuf> {
@@ -59,51 +59,6 @@ fn recorded_selections(tape: &str, r: &Served, rank: usize) -> VecDeque<PathBuf>
                 .map(|(_, _, path)| path)
         })
         .collect()
-}
-
-/// Tensor `key` of a recorded selection, on `like`'s device.
-fn recorded(file: &SafetensorsFile, key: &str, like: &Tensor) -> Result<Tensor> {
-    let info = file.info(key)?;
-    let sizes: Vec<i64> = info.shape.iter().map(|&d| d as i64).collect();
-    Tensor::from_bytes(&file.read(key)?, &sizes, info.dtype, like.device()?)
-}
-
-/// Fills one selection from the next recorded one, after checking that the
-/// forward asks for the same rows with the same visible blocks.
-fn replay_next(
-    queue: &RefCell<VecDeque<PathBuf>>,
-    visible: &Tensor,
-    block_indices: &Tensor,
-) -> Result<bool> {
-    let path = queue
-        .borrow_mut()
-        .pop_front()
-        .ok_or_else(|| Error::new("the forward selects more often than the tape recorded"))?;
-    let file = SafetensorsFile::open(&path)?;
-    let recorded_visible = recorded(&file, "visible_blocks", visible)?;
-    let recorded_indices = recorded(&file, "block_indices", block_indices)?;
-    let what = path.display();
-    if recorded_visible.dtype()? != DType::I32 || visible.dtype()? != DType::I32 {
-        return Err(Error::new(format!("{what}: visible blocks are not int32")));
-    }
-    if recorded_visible.to_vec::<i32>()? != visible.to_vec::<i32>()? {
-        return Err(Error::new(format!(
-            "{what}: the forward's visible blocks differ from the recorded ones"
-        )));
-    }
-    if recorded_indices.sizes()? != block_indices.sizes()?
-        || recorded_indices.dtype()? != block_indices.dtype()?
-    {
-        return Err(Error::new(format!(
-            "{what}: recorded selection {:?} {:?}, the forward's {:?} {:?}",
-            recorded_indices.sizes()?,
-            recorded_indices.dtype()?,
-            block_indices.sizes()?,
-            block_indices.dtype()?
-        )));
-    }
-    ops::copy_(block_indices, &recorded_indices, false)?;
-    Ok(true)
 }
 
 #[test]

@@ -9,10 +9,17 @@
 // Each test binary uses a subset of these helpers.
 #![allow(dead_code)]
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use vllm_loader::SafetensorsFile;
+use vllm_model::ops;
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::{Route, FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, NVFP4_KV};
+
+use vllm_sys::{DType, Error, Result, Tensor};
 
 use crate::common;
 
@@ -140,4 +147,52 @@ pub fn served(tape: &str, label: &'static str) -> Served {
         steps: record["steps"].as_u64().unwrap() as usize,
         skip: record["skip"].as_u64().unwrap() as usize,
     }
+}
+
+/// The dump of a recorded QSA block selection (`qsa_indexer._topk`).
+pub const TOPK_DUMP: &str = "qsa_topk";
+
+/// Tensor `key` of a recorded selection, on `like`'s device.
+pub fn recorded(file: &SafetensorsFile, key: &str, like: &Tensor) -> Result<Tensor> {
+    let info = file.info(key)?;
+    let sizes: Vec<i64> = info.shape.iter().map(|&d| d as i64).collect();
+    Tensor::from_bytes(&file.read(key)?, &sizes, info.dtype, like.device()?)
+}
+
+/// Fills one selection from the next recorded one, after checking that the
+/// forward asks for the same rows with the same visible blocks.
+pub fn replay_next(
+    queue: &RefCell<VecDeque<PathBuf>>,
+    visible: &Tensor,
+    block_indices: &Tensor,
+) -> Result<bool> {
+    let path = queue
+        .borrow_mut()
+        .pop_front()
+        .ok_or_else(|| Error::new("the forward selects more often than the tape recorded"))?;
+    let file = SafetensorsFile::open(&path)?;
+    let recorded_visible = recorded(&file, "visible_blocks", visible)?;
+    let recorded_indices = recorded(&file, "block_indices", block_indices)?;
+    let what = path.display();
+    if recorded_visible.dtype()? != DType::I32 || visible.dtype()? != DType::I32 {
+        return Err(Error::new(format!("{what}: visible blocks are not int32")));
+    }
+    if recorded_visible.to_vec::<i32>()? != visible.to_vec::<i32>()? {
+        return Err(Error::new(format!(
+            "{what}: the forward's visible blocks differ from the recorded ones"
+        )));
+    }
+    if recorded_indices.sizes()? != block_indices.sizes()?
+        || recorded_indices.dtype()? != block_indices.dtype()?
+    {
+        return Err(Error::new(format!(
+            "{what}: recorded selection {:?} {:?}, the forward's {:?} {:?}",
+            recorded_indices.sizes()?,
+            recorded_indices.dtype()?,
+            block_indices.sizes()?,
+            block_indices.dtype()?
+        )));
+    }
+    ops::copy_(block_indices, &recorded_indices, false)?;
+    Ok(true)
 }

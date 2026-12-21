@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Client of run_tape.sh for steps with several requests (Phase 5, block 2).
+"""Client of run_tape.sh for steps with several requests (Phase 5, blocks 2
+and 3).
 
 For each scenario it arms the tape hook through <trace-dir>/TAPE with the
 scenario's label and flags (skip 0: the tape starts with the first step of
@@ -30,6 +31,22 @@ Scenarios:
                  indexer budget (2048), where the block selection is
                  deterministic, and under the block size, where `align`
                  moves no state.
+  align-chunks   (block 3) flags v plus the logits, the text model's output
+                 and the QSA block selections: one prompt of 6334 tokens and
+                 6 output tokens without eos. `align` cuts it into chunks of
+                 2112, 2112 and 2110 tokens, so the GDN and PLE states move
+                 to the next block before the second and the third chunk,
+                 and once more in the decode that reaches token 6337. Above
+                 the indexer budget the reference selects blocks
+                 nondeterministically; the Rust test replays the recorded
+                 selections.
+  align-prefix   (block 3) the same flags: a prompt of 4500 tokens with 2
+                 output tokens; once it has ended, a prompt sharing its first
+                 4300 tokens (then 200 of another file) and a fresh prompt of
+                 2200 tokens. The second starts from a prefix-cache hit of
+                 4224 tokens (two blocks; the first request cached the state
+                 at that boundary) and copies that state to its next block;
+                 `align` cuts the third into chunks of 2112 and 88 tokens.
 
 Every request asks for logprobs 5 with token ids. Output: one line per
 request with the scenario, name, prompt token ids, request parameters,
@@ -57,8 +74,9 @@ LOGPROBS = 5
 CHUNKED_DUMPS = ["language_model.logits_processor", "language_model.model"]
 
 # name, prompt id (a trailing * takes the next unused prompt of that prefix
-# with at least `cut` tokens), prompt length cut (None: whole), max_tokens,
-# sampling, start: None (at once), ("tokens", name, n) or ("end", name); stream
+# with at least `cut` tokens; a list of (id, tokens) joins the first tokens of
+# each), prompt length cut (None: whole), max_tokens, sampling, start: None
+# (at once), ("tokens", name, n) or ("end", name); stream
 SCENARIOS = {
     "multi-short": {
         "control": {"dump": True, "values": True},
@@ -81,6 +99,21 @@ SCENARIOS = {
             ("b", "medium-*", 1500, 4, {"temperature": 0.0}, ("tokens", "a", 1), False),
             ("c", "medium-*", 1500, 4, {"temperature": 0.0}, ("tokens", "a", 1), False),
             ("d", "medium-*", 1500, 4, {"temperature": 0.0}, ("tokens", "a", 1), False),
+        ],
+    },
+    "align-chunks": {
+        "control": {"values": True, "dump_only": CHUNKED_DUMPS, "dump_topk": True},
+        "requests": [
+            ("a", "long-8k", 6334, 6, {"temperature": 0.0, "ignore_eos": True}, None, True),
+        ],
+    },
+    "align-prefix": {
+        "control": {"values": True, "dump_only": CHUNKED_DUMPS, "dump_topk": True},
+        "requests": [
+            ("a", "long-6k", 4500, 2, {"temperature": 0.0}, None, False),
+            ("b", [("long-6k", 4300), ("medium-05", 200)], None, 4, {"temperature": 0.0},
+             ("end", "a"), False),
+            ("c", "long-4k", 2200, 4, {"temperature": 0.0}, ("end", "a"), False),
         ],
     },
 }
@@ -172,7 +205,15 @@ def run_scenario(base, served, label, scenario, by_id, out, lock):
     prepared = []
     used = set()
     for name, pid, cut, max_tokens, sampling, start, stream in scenario["requests"]:
-        if pid.endswith("*"):
+        if isinstance(pid, list):
+            ids = []
+            for part, tokens in pid:
+                part_ids = reference.tokenize(base, served, by_id[part])
+                if len(part_ids) < tokens:
+                    raise RuntimeError(f"{part}: {len(part_ids)} tokens, fewer than {tokens}")
+                ids += part_ids[:tokens]
+            pid = "+".join(f"{part}[:{tokens}]" for part, tokens in pid)
+        elif pid.endswith("*"):
             pid, ids = pick(base, served, by_id, pid[:-1], cut, used)
         else:
             ids = reference.tokenize(base, served, by_id[pid])
