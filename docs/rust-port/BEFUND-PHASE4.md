@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2.
+Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3.
 
 Ohne vier GPUs ist hier nichts gemessen. Alles über die Referenz ist aus ihrem Code gelesen.
 
@@ -161,11 +161,11 @@ Alle Zweige mit `VLLM_QWEN4_SM75_TUNING` sind in `safe` aus. Dazu gehören die g
 
 | Bereich | Stand | Baustein |
 |---|---|---|
-| Rangstart | `run_ranks(n)` startet n Prozesse, einen je Gerät. Zwei Ränge je GPU (simuliertes TP4) brauchen den Test-Kommunikator, da NCCL das ablehnt | 3, 8 |
+| Rangstart | `run_ranks(n)` startet n Prozesse, einen je Gerät. Zwei Ränge je GPU (simuliertes TP4) brauchen den Test-Kommunikator, da NCCL das ablehnt. Der Kommunikator ist da (§3.3), die Verdrahtung im Runner folgt in Baustein 8 | 3, 8 |
 | Gewichtsschnitte | über `tp.world` allgemein. KV-Replikation `tp.rank / (world / kv_heads)` wie `linear.py:1356`. Für NVFP4 und INT4 in allen vier Rängen byteweise bestätigt (§2) | 2 |
 | Custom-AR-Regel für mehr als 2 GPUs | vorhanden | – |
-| Untergruppen (DCP) | fehlen: `TpCommunicator` kennt nur die ganze TP-Gruppe | 3 |
-| `all_gather` auf dim 1, `reduce_scatter` | fehlen | 3 |
+| Untergruppen (DCP) | vorhanden: `dcp_group_ranks`, `GroupCommunicator` (§3.1) | 3 |
+| `all_gather` auf dim 1, `reduce_scatter` | vorhanden, bitgleich zur DCP-Gruppe der Referenz (§3.1) | 3 |
 | QSA mit DCP | fehlt. QSA verlangt heute genau einen KV-Kopf je Rang; das passt zu TP4 | 4 |
 | Indexer | `tune_sm75`-Teilung für 2 und 4 Ränge vorhanden. Das Logits-Budget ist fest 32 MB (`qsa.rs`, `MAX_LOGITS_BYTES`); TP4 in `safe` braucht 512 MB. Der Kommentar dort („unset on the route“) stimmt nicht: 32 setzt `docker_runtime.sh` für TP2 | 5 |
 | Slot-Mapping mit DCP, Blocktabelle mit 2B | fehlt | 6 |
@@ -269,3 +269,59 @@ Ein FP8-Checkpoint fehlt (Entscheidung 4). Im FP8-Checkpoint tragen nur die gero
   - FP8-Experten auf synthetischen Gewichten.
 - Der Lader brauchte keine Änderung. Die KV-Replikation (`tp.rank / 2`) war schon richtig.
 - Die Methode ist an zwei echten TP2-Läufen geprüft. Ein echter TP4-Lauf der Referenz bleibt bis zur Hardware aus (Entscheidung 1).
+
+## 3. Kollektive (Baustein 3)
+
+### 3.1 DCP-Gruppen und Kollektive über NCCL
+
+- **Gruppen:** `dcp_group_ranks` (`vllm-sys/src/dist.rs`) bildet `parallel_state.py:2254-2273` nach.
+  - Ohne DP, PP und PCP ändert die Transposition keine Reihenfolge. Die Gruppen sind deshalb aufeinanderfolgende Läufe von `dcp_size` Rängen.
+  - TP4 mit DCP2 ergibt {0, 1} und {2, 3}, TP8 mit DCP2 vier Paare.
+  - Ein Unit-Test prüft das. Aus einem Lauf der Referenz bestätigen lässt es sich erst mit vier GPUs.
+- **Kommunikator:** `GroupCommunicator` ist `CudaCommunicator` einer Gruppe außer `tp`. Solche Gruppen bekommen in der Referenz nur PyNccl (`cuda_communicator.py:57-63, 106-111`).
+  - `all_gather(x, dim)` geht denselben Weg wie bei TP (`cuda_communicator.py:498-535`). Der Code dafür ist jetzt für beide Kommunikatoren derselbe.
+  - `reduce_scatter(x, dim)` folgt `cuda_communicator.py:563-598`: `movedim(0, dim).contiguous()`, dann `ncclReduceScatter` mit Summe, dann wieder `movedim(0, dim).contiguous()`. Die Referenz kehrt die Achsen mit demselben Aufruf zurück. Das ist nur für dim 0 und 1 die Umkehrung; der Port übernimmt es wörtlich.
+  - `PyNccl::new_in` baut den Kommunikator einer Teilgruppe. Die ID erzeugt der erste Rang der Gruppe; sie geht über die ganze Welt, die Referenz sendet sie nur in der Gruppe. Das Ergebnis ist dasselbe.
+  - Der Shim hat jetzt `ncclReduceScatter`.
+- **Golden:** `vllm-sys/tests/golden/dcp_comm_reference.py`.
+  - Die Referenz läuft mit TP2 und DCP2 auf zwei GPUs, also mit einer DCP-Gruppe {0, 1}.
+  - Der Lauf bestätigt: Die Gruppe hat PyNccl und keinen Custom-AR.
+  - 12 Fälle in den Formen des QSA-DCP-Pfads:
+    - Query `[T, 4, 256]` fp16, All-Gather auf dim 1, T = 1, 37 und 4 096;
+    - LSE `[T, 8]` fp32, All-Gather auf dim 0;
+    - Ausgabe `[T, 8, 256]` fp32, Reduce-Scatter auf dim 1, T = 1, 37 und 4 096;
+    - dazu fp16 auf dim 1, dim 0 und negative Achsen.
+- **Test:** `vllm-sys/tests/dcp_comm.rs`. Vier Rangprozesse laufen auf zwei GPUs, Rang r auf GPU r % 2, sodass jedes DCP-Paar beide GPUs belegt. Jedes Paar bekommt die Eingaben der Referenz.
+- **Ergebnis:** In allen 12 Fällen sind alle vier Ränge **bytegleich** zur Referenz, in Form, dtype und Bytes. Der TP2-Test `tp_comm` bleibt grün.
+- **Grenze:** Bei zwei Rängen ist die Summe `a + b` von der Reihenfolge unabhängig. Der Reduce-Scatter der DCP-Paare ist deshalb auch gegen einen echten TP4-Lauf bitgleich zu erwarten. Geprüft ist das nicht.
+
+### 3.2 Custom-Allreduce mit vier Rängen
+
+- Der Plan nennt für Baustein 3 den Custom-Allreduce mit 4 Rängen (PCIe-P2P unter einem Switch).
+- Nach der Inventur (§1.3) schaltet die Referenz ihn bei mehr als zwei GPUs ohne durchgehendes NVLink ab. Die T10 haben kein NVLink, also laufen alle TP4-All-Reduces über NCCL.
+- Der Port hat dieselbe Regel (`CustomAllReduce::new`). Zu bauen gab es nichts.
+- Der FlashInfer-PCIe-IPC-All-Reduce ist auf der Route in `safe` ebenfalls aus (§1.2).
+- Auf ki-rig lässt sich das nicht prüfen. In Baustein 9 ist festzuhalten, welche Backends die Referenz auf 4 × T10 für die TP-Gruppe meldet.
+
+### 3.3 Simulierter TP-Kommunikator (nur Tests)
+
+- **Entscheidung 3:** zwei Ränge je GPU, ohne NCCL, nur im Test-Build.
+- **Umsetzung:** Feature `sim-tp` von `vllm-sys`. Es ist standardmäßig aus, und keine Laufzeit-Crate schaltet es ein. `TpCommunicator::new_simulated` (`vllm-sys/src/sim_tp.rs`):
+  - Jeder Rang kopiert seinen Tensor auf den Host. Die Ränge tauschen die Bytes über ihre `ProcessGroup`-Verbindungen, dann kopiert jeder Rang alle Teile auf sein Gerät.
+  - All-Gather: Teile in Rangreihenfolge, danach derselbe Code wie auf dem NCCL-Weg (`reshape`, `movedim`).
+  - All-Reduce: Summe in Rangreihenfolge mit `aten::add`.
+- **Abweichung vom Plan:** Abschnitt 4.4 spricht von Gerätekopien. Host-Kopien halten das Werkzeug klein und brauchen keine Peer-Abbildungen zwischen Prozessen. Für den Smoke-Test von Baustein 8 zählt die Geschwindigkeit nicht.
+- **Test** `vllm-sys/tests/sim_tp.rs` (mit `--features sim-tp`):
+  - TP2 auf zwei GPUs gegen die TP-Gruppe der Referenz (`tp_comm_reference.py`): alle 15 Fälle **bitgleich**, auch die, die in der Referenz über den Custom-AR laufen. Bei zwei Rängen runden alle drei Wege die exakte Summe einmal.
+  - TP4 mit zwei Rängen je GPU:
+    - All-Reduce fp16 `[T, 2048]` für T = 1, 7 und 2 048 sowie fp32: genau die Summe in Rangreihenfolge, auf allen Rängen gleich;
+    - All-Gather auf der letzten Achse exakt;
+    - die DCP-Paare über NCCL laufen daneben.
+- **Grenze:** Mit vier Rängen summiert NCCL in anderer Reihenfolge. Der simulierte Lauf ist deshalb gegen einen echten TP4-Lauf nur mit Toleranz vergleichbar, wie Abschnitt 4.4 des Plans sagt.
+
+### 3.4 Ergebnis Baustein 3
+
+- Die DCP-Gruppen und ihre Kollektive sind gebaut und bitgleich zur DCP-Gruppe der Referenz.
+- Der Custom-AR bleibt bei TP4 auf der T10 aus, wie in der Referenz.
+- Der Test-Kommunikator für simuliertes TP4 ist da. Der Runner nutzt ihn ab Baustein 8.
+- Offen bis zur Hardware (Baustein 9): DCP-Gruppen und Backends aus einem echten TP4-Lauf der Referenz.
