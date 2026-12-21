@@ -17,6 +17,8 @@ mod error;
 mod ffi;
 mod group;
 mod op;
+#[cfg(feature = "sim-tp")]
+mod sim_tp;
 mod stream;
 mod tensor;
 

@@ -434,7 +434,7 @@ fn single_int(name: &str, values: Vec<Value>) -> Result<i64> {
     }
 }
 
-fn single_tensor(name: &str, values: Vec<Value>) -> Result<Tensor> {
+pub(crate) fn single_tensor(name: &str, values: Vec<Value>) -> Result<Tensor> {
     let mut values = values.into_iter();
     match (values.next(), values.next()) {
         (Some(Value::Tensor(t)), None) => Ok(t),
@@ -765,6 +765,10 @@ pub struct TpCommunicator {
     device: i32,
     pynccl: Option<PyNccl>,
     custom_ar: Option<CustomAllReduce>,
+    /// Host collectives instead of NCCL and the custom all-reduce, in a
+    /// test build only ([`TpCommunicator::new_simulated`]).
+    #[cfg(feature = "sim-tp")]
+    simulated: Option<crate::sim_tp::HostCollectives>,
 }
 
 impl TpCommunicator {
@@ -795,6 +799,38 @@ impl TpCommunicator {
             device,
             pynccl,
             custom_ar,
+            #[cfg(feature = "sim-tp")]
+            simulated: None,
+        })
+    }
+
+    /// A TP communicator for tests that runs several ranks on one GPU
+    /// (simulated TP4 on two GPUs, Phase 4 decision 3): no NCCL and no custom
+    /// all-reduce, the collectives go through the host
+    /// (`sim_tp::HostCollectives`). `devices[r]` is the CUDA device of rank
+    /// `r` and may repeat; `devices[rank]` must be the current device. The
+    /// all-gather gives the bytes NCCL gives; the all-reduce sums in rank
+    /// order, which for more than two ranks differs from NCCL in the last
+    /// bits.
+    #[cfg(feature = "sim-tp")]
+    pub fn new_simulated(group: &ProcessGroup, devices: &[i32]) -> Result<Self> {
+        let world_size = group.world_size();
+        let rank = group.rank();
+        if devices.len() != world_size {
+            return Err(Error::new(format!(
+                "rank {rank} with {} devices for a group of {world_size}",
+                devices.len()
+            )));
+        }
+        let device = devices[rank];
+        crate::cuda::require_current_device(device, &format!("simulated TP rank {rank}"))?;
+        Ok(Self {
+            rank,
+            world_size,
+            device,
+            pynccl: None,
+            custom_ar: None,
+            simulated: Some(crate::sim_tp::HostCollectives::new(group, device)?),
         })
     }
 
@@ -814,6 +850,10 @@ impl TpCommunicator {
     /// them (`Using [...] all-reduce backends`).
     pub fn all_reduce_backends(&self) -> Vec<&'static str> {
         let mut names = Vec::new();
+        #[cfg(feature = "sim-tp")]
+        if self.simulated.is_some() {
+            names.push("SIMULATED");
+        }
         if self.custom_ar.is_some() {
             names.push("CUSTOM");
         }
@@ -834,6 +874,10 @@ impl TpCommunicator {
         if self.world_size == 1 {
             return input.shallow_clone();
         }
+        #[cfg(feature = "sim-tp")]
+        if let Some(sim) = &self.simulated {
+            return sim.all_reduce(input);
+        }
         if let Some(ca) = &self.custom_ar {
             if ca.should_custom_ar(input)? {
                 return ca.all_reduce(input);
@@ -847,6 +891,12 @@ impl TpCommunicator {
     pub fn all_gather(&self, input: &Tensor, dim: i64) -> Result<Tensor> {
         if self.world_size == 1 {
             return input.shallow_clone();
+        }
+        #[cfg(feature = "sim-tp")]
+        if let Some(sim) = &self.simulated {
+            return all_gather_along(input, self.world_size, dim, |input, output_size| {
+                sim.gather_dim0(input, output_size)
+            });
         }
         nccl_all_gather(self.pynccl()?, self.world_size, input, dim)
     }
@@ -875,6 +925,22 @@ fn checked_dim(dim: i64, input_size: &[i64]) -> Result<usize> {
 /// all-gather along dimension 0 into `torch.empty`, then `reshape`,
 /// `movedim(0, dim)` and `reshape`.
 fn nccl_all_gather(pynccl: &PyNccl, world_size: usize, input: &Tensor, dim: i64) -> Result<Tensor> {
+    all_gather_along(input, world_size, dim, |input, output_size| {
+        let output = Tensor::empty(output_size, input.dtype()?, input.device()?)?;
+        pynccl.all_gather(&output, input)?;
+        Ok(output)
+    })
+}
+
+/// The all-gather of `CudaCommunicator` around `gather_dim0`, which stacks
+/// every rank's contiguous input along dimension 0 into a new tensor of the
+/// given size: then `reshape`, `movedim(0, dim)` and `reshape`.
+fn all_gather_along(
+    input: &Tensor,
+    world_size: usize,
+    dim: i64,
+    gather_dim0: impl FnOnce(&Tensor, &[i64]) -> Result<Tensor>,
+) -> Result<Tensor> {
     let input_size = input.sizes()?;
     let d = checked_dim(dim, &input_size)?;
     let ws = i64::try_from(world_size).map_err(|_| Error::new("world size too large"))?;
@@ -884,12 +950,11 @@ fn nccl_all_gather(pynccl: &PyNccl, world_size: usize, input: &Tensor, dim: i64)
 
     let mut output_size = input_size.clone();
     output_size[0] = first * ws;
-    let output = Tensor::empty(&output_size, input.dtype()?, input.device()?)?;
-    pynccl.all_gather(&output, &aten()?.contiguous(input)?)?;
+    let aten = aten()?;
+    let output = gather_dim0(&aten.contiguous(input)?, &output_size)?;
 
     let mut stacked = vec![ws];
     stacked.extend_from_slice(&input_size);
-    let aten = aten()?;
     let output = aten.reshape(&output, &stacked)?;
     let dim = i64::try_from(d).map_err(|_| Error::new("dim does not fit i64"))?;
     let output = aten.movedim(&output, 0, dim)?;
