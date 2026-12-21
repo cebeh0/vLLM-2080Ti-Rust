@@ -414,12 +414,98 @@ zu“, auf 2 × 2080 Ti; auf 2 × T10 nicht validiert. Offen für Phase 6:
 - der Kurz-Prefill und der WMMA-Weg der NVFP4-QSA, die nur in `fast` laufen;
 - das Nullen von Block 0 beim JIT-Aufwärmen.
 
+### Ergebnis Baustein 10
+
+**Referenz:**
+- Der Modellordner der Referenz (`~/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound-parity`) enthält Hardlinks auf Gewichte und Konfiguration des INT4-Downloads. Dazu kommen die vier `.py`-Dateien des NVFP4-Checkpoints, byte-gleich mit denen des Downloads. Aus dem Download läuft kein Code.
+- **Abweichung `GPU_UTIL=0.95` statt 0,9685** (`parity/routes.sh`, `PARITY_SETS`):
+  - Mit dem Profilwert brach der Mitschnitt beim ersten Prefill über etwa 3 000 Token mit CUDA-OOM ab:
+    - Lauf `c6-int4-oom`, Standard-Allocator, bei len-3000;
+    - Lauf `c6-int4-oom-expandable`, `expandable_segments`, bei len-4063 in `ple_gate`.
+    - Beim Abbruch hielt PyTorch 20,64 GiB.
+  - Eine Diagnose ohne Tape mit sich wiederholenden Token-IDs lief bei 2 047, 3 000 und 4 096 Token durch (21 656 bis 21 952 MiB). Wahrscheinlich belegt die PLE bei sich wiederholenden N-Grammen weniger Speicher.
+  - Alle Profile dieses Modells für 2 × 2080 Ti nutzen 0,95 mit Chunks von 4 096. Der Profilwert ist für 2 × T10 gesetzt.
+  - Der Wert ändert nur die Größe des KV-Caches. Bei 0,95 meldet die Referenz 9,28 GiB KV-Speicher, 1 686 176 Token (4,01 ×) und 819 Blöcke.
+  - Die Entscheidung fiel während der autonomen Arbeit; sie steht zur Bestätigung aus.
+
+**Mitschnitt und Kernel-Rezept** (Lauf `c6-int4`, Modus `parity`):
+- 111 Anfragen, keine mit Fehler. Der längste Prompt hatte 419 936 Token.
+- Rezept `kernels-aot/routes/2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image`:
+  - 114 Triton-Spezialisierungen in 60 Kerneln, alle byte-identisch mit dem Referenz-Cache.
+  - Gegenüber der FP8-KV-Route haben 10 Spezialisierungen andere Konstanten:
+    - `moe_fused_mul_sum` mit `already_weighted=False`;
+    - drei QSA-Kernel mit 200 statt 498 Verlaufsblöcken, aus dem kleineren `max_model_len`.
+  - 59 Humming-Kernel. Dazu kommen die Dispatch-Tabellen aus dem Tape-Lauf (6 800 MoE-Aufrufe aus 34 Tapes):
+    - MoE w13 mit 10 Zeilen, w2 mit 12 und process_input mit 4;
+    - neu `dense-tables.json` für die INT4-Linearschichten: 2048 × 2048 mit 16 Zeilen (GDN `out_proj`, QSA `o_proj`), 4608 × 2048 mit 31 (QSA `qkv_proj`) und 6144 × 2048 mit 39 (GDN `in_proj_qkvz`).
+  - Die dichten Tabellen haben mehr als 64 Werte. Der Tape-Hook schreibt die `configs` der Humming-Aufrufe deshalb vollständig mit (`parity/tape/sitecustomize.py`). `moe_tables.py --dense-out` schreibt sie.
+- `kernels-aot/build.sh` baut 136 Triton-Varianten (22 ergänzt) und 59 Humming-Cubins nach `target/aot-int4`. Die 114 erfassten Varianten und die 59 Cubins sind byte-identisch mit der Referenz.
+
+**Tape-Lauf** `p3-tape-int4`, mit Chunks von 4 096 Token:
+- short-sky-blue: 4 Schritte, mit Moduldumps. Gegenüber NVFP4 kommen 10 Dumps von `self_attn.indexer.index_qk_proj` dazu.
+- medium-04 (2 689 Token) mit 4 Schritten, raw-repeat-9k (9 280 Token) mit 5 Schritten, very-long-64k ab Schritt 15 (die ersten 14 Schritte nicht aufgezeichnet).
+
+**Port:**
+- `quant.rs`: liest `quantization_config`. Angenommen wird `compressed-tensors` nur in der Form dieses Checkpoints: genau eine Gruppe für `Linear` (int4, symmetrisch, Gruppen zu 128, `pack-quantized`, ohne Aktivierungsquantisierung); weitere Gruppen nur für `mtp.`. Dazu die `ignore`-Liste.
+- `linear.rs`: `Linear` ist entweder fp16 (`ops::linear`) oder INT4 über `humming::launch_kernel` mit der dichten Tabelle der Schichtform, wie `apply_humming_linear`.
+- Lader (`weights.rs`):
+  - Umformung wie `convert_linear_layer_to_humming_standard`: uint4-Wörter über `WeightRepack` (4 Bit), Gruppenskalen über `permute_group_scales`.
+  - Spalten- und Zeilen-Sharding der gepackten Wörter und der Skalen.
+  - Die INT4-Experten haben keine zweite Skala.
+  - Schicht für Schicht wird geprüft, dass `config.json` und die Tensoren dasselbe sagen. Jede INT4-Schicht muss den Code 0 (−8) enthalten. Ohne ihn würde die Referenz nach float4e0m3 umwandeln; der Port bricht dann ab.
+  - Die Skala der N-Gramm-Tabelle liegt im INT4-Checkpoint als bf16. Die Referenz kopiert sie in ihren float32-Parameter, der Port ebenso.
+- QSA: q/k/v in INT4 heißt `qkv_proj` ohne den Indexer. `index_qk_proj` bleibt eine eigene fp16-Schicht.
+- MoE: Die INT4-Experten wenden die Router-Gewichte erst in der Summe an. Die w2-GEMM bekommt keine Zeilenskala, und `moe_fused_mul_sum` läuft mit `already_weighted=False`. Nur das NVFP4-Orakel verlangt `use_routed_output_scale`.
+- `HummingDispatch` hält die MoE- und die dichten Tabellen einer Route.
+- `Route::INT4` (819 Blöcke, 420 000 Token, Chunks von 4 096); `rustport-parity --route int4 --model-dir …`.
+
+**Befund: Die INT4-Referenz ist nicht deterministisch.**
+- Ein zweiter Tape-Lauf (`p3-tape-int4-b`), Modul für Modul gegen den ersten:
+  - Im Prefill von short-sky-blue weicht zuerst `layers.1.mlp.experts` ab: 7 324 von 57 344 Elementen, höchstens 1,2e-4. Ab dort weichen fast alle Module ab, 813 von 888 Tensoren.
+  - In den Decodes trägt der GDN-Zustand die Abweichung weiter.
+  - Die Greedy-Tokens beider Läufe sind für alle vier Prompts gleich. Die Top-20-Logprobs liegen bis zu 1,33 auseinander.
+- Ursache nach dem Code von Humming: Die w13-GEMM der Experten teilt K auf mehrere CTAs auf (Stream-K, `use_stream_k`). Der erste Teil einer Kachel schreibt seine Teilsumme in den fp16-Ausgang, die anderen addieren ihre dazu. Das Ergebnis einer Zeile hängt also davon ab, wo ihre Kachel geteilt wird.
+- In welche Kachel eine Zeile fällt, folgt der Reihenfolge der Zeilen eines Experten aus `moe_align_block_size`. Dass diese Reihenfolge zwischen Läufen wechselt, ist die wahrscheinliche Ursache; einzeln gemessen ist das nicht.
+- Port gegen Tape zeigt dasselbe Bild: zuerst `layers.1.mlp.experts`, 6 879 Elemente, höchstens 1,2e-4.
+
+**Prüfung im Port:**
+- `int4_weights_match_reference`: 976 Tensoren je Rang gegen das Gewichtsmanifest des Tapes, bitgleich. Das schließt die umgepackten INT4-Gewichte und die permutierten Skalen ein.
+- `runner_modules_match_the_int4_tape` speist jedes Modul mit den Eingaben des Tapes: Jede Ausgabe wird verglichen und dann durch den Dump ersetzt.
+  - Ergebnis: Alle Ausgaben sind bitgleich, außer den Experten im Prefill. Dort weichen 36 der 40 Schichten ab, höchstens 8,3e-4 relativ zum Betragsmaximum. Die Schranke im Test ist 2^-8.
+  - Die Experten der Decodes sind bitgleich.
+- `runner_reproduces_the_int4_tape_run`: Die vier Prompts geben die servierten Tokens. Die Logprobs werden nicht verglichen, nur berichtet: höchstens 0,27 bis 1,29 je Token, im Bereich der beiden Referenzläufe.
+- Den Replay-Test gibt es für INT4 nicht: Die aufgezeichneten Blockauswahlen beseitigen die Streuung der Experten nicht.
+
+**Paritätssatz** (2026-12-21, `p3-int4-runs.sh`, 50 Prompts, Modus `parity` mit den Parametern der Route):
+- Referenz A mit zwei Durchläufen auf einem Server, B nach einem Neustart mit einem Durchlauf, dann der Port über die Anfragen von A1.
+- Die Referenz reproduziert sich auch unter 2 048 Token nicht:
+
+  | Paar | gleiche Tokens | größte Δlogprob |
+  |---|---|---|
+  | A1 – A2 | 2 975 / 11 417 | 6,74 |
+  | A1 – B | 3 115 / 11 417 | 5,65 |
+  | A2 – B | 2 749 / 11 533 | 9,10 |
+  | A1 – Port | 3 086 / 11 417 | 6,45 |
+
+  - Nur raw-single ist in allen Läufen gleich.
+  - In short-arithmetic, short-translate-fr und short-no-thinking unterscheiden sich schon die Referenzläufe im ersten Ausgabetoken.
+- Das Kriterium aus Phase 2, bitgleich bis 2 048 Token, ist auf dieser Route deshalb nicht erreichbar. `spread.py` mit Budget 2 048 findet 1 von 32 Prompts bitgleich, raw-single.
+- Mit `--budget 0` wird jeder Prompt so geprüft wie in A6 die Prompts über 2 048 Token. Ergebnis: **PASS**.
+  - Das Top-1-Token an Position 0 gleicht in 47 von 50 Prompts allen Referenzläufen. Die drei übrigen sind die obigen, in denen sich schon die Referenzläufe unterscheiden.
+  - Nach Δlogprob an Position 0 liegt der Port in 25 von 50 Prompts am weitesten von den Referenzen. Für eine weitere Stichprobe der Referenz wären 25 zu erwarten.
+  - In 5 von 50 Prompts trennt sich der Port als Erster von den anderen Läufen.
+
+**Status Baustein 10:** „Parität auf 2 × 2080 Ti gemessen, auf 2 × T10 nicht validiert“. Gemessen ist: Der Port liegt innerhalb der Streuung der Referenz, bei jeder Kontextlänge. Bitgleich kann er nicht sein, weil schon die Referenz nicht deterministisch ist. Zwei Punkte brauchen noch die Bestätigung:
+1. Die Abweichung `GPU_UTIL=0.95` (siehe oben).
+2. Für INT4 gilt das Kriterium „innerhalb der Streuung“ auch unter 2 048 Token. A6 sieht das nur über 2 048 Token vor.
+
 ### Reihenfolge
 
 1. ~~Baustein 1 (braucht GPU-Zeit).~~ Erledigt am 2026-12-20.
 2. ~~Bausteine 2 bis 7, je mit Golden-Test.~~ Erledigt am 2026-12-20.
 3. ~~Baustein 8.~~ Erledigt am 2026-12-20.
-4. ~~Baustein 9.~~ Erledigt am 2026-12-21. Baustein 10 (INT4) folgt.
-5. Baustein 11.
+4. ~~Baustein 9.~~ Erledigt am 2026-12-21.
+5. ~~Baustein 10.~~ Erledigt am 2026-12-21. Die zwei Bestätigungen oben stehen noch aus.
+6. Baustein 11.
 
 Der INT4-Checkpoint (Revision `4ffea364`, 37 Dateien, 42,3 GB) liegt seit dem 2026-12-20 vollständig in `~/rustport/models/` auf ki-rig, nicht im Produktivverzeichnis.
