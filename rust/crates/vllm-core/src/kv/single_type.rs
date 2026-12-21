@@ -1,0 +1,757 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The per-group managers (`single_type_kv_cache_manager.py`):
+//! `FullAttentionManager`, `CircularBufferManager` and `MambaManager`.
+//!
+//! Mamba in `align` mode keeps one state block per request: the state after
+//! the last computed block boundary. Positions before it point to the null
+//! block. When a step crosses a block boundary the manager hands out the
+//! next block and keeps the previous one (`last_state_block_idx`) until the
+//! step that read it has finished; the runner copies the state across. A
+//! state block is cached only at the request's replay boundary (its last
+//! prompt token, block-aligned down) or at a pinned shared-prefix junction
+//! (retention interval 0), and not where the step started mid-block. A hit
+//! on a state cached in the current step is deferred to the next step.
+//!
+//! The request maps behave like the reference's `defaultdict`: the calls
+//! that index it create an empty entry.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use super::block_pool::{BlockPool, NULL_BLOCK_ID};
+use super::config::GroupKind;
+use super::hash::{BlockHash, HashKey};
+use super::{cdiv, floor_div, KvError};
+use crate::request::Request;
+
+/// The `align` bookkeeping of a Mamba manager.
+#[derive(Debug, Default)]
+pub(crate) struct MambaAlign {
+    pub(crate) last_state_block_idx: HashMap<String, usize>,
+    pub(crate) num_retired_blocks: HashMap<String, usize>,
+    pub(crate) allocated_block_reqs: HashSet<String>,
+    req_chunk_ranges: HashMap<String, (usize, usize)>,
+    /// Blocks whose computation started mid-block: their end state is not
+    /// cached (`_mid_block_states`).
+    mid_block_states: HashMap<String, BTreeMap<usize, usize>>,
+    /// States cached at a block boundary in this step, for a KV connector
+    /// to offload: request, group, block, tokens
+    /// (`_pending_boundary_state_offloads`).
+    pending_boundary_offloads: Vec<(String, usize, usize, usize)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct SingleTypeManager {
+    pub(crate) group_id: usize,
+    pub(crate) kind: GroupKind,
+    pub(crate) block_size: usize,
+    pub(crate) prefix_cacheable: bool,
+    pub(crate) enable_caching: bool,
+    record_new_block_ids: bool,
+    pub(crate) cache_hit_alignment_tokens: usize,
+    new_block_ids: Vec<usize>,
+    pub(crate) req_to_blocks: HashMap<String, Vec<usize>>,
+    pub(crate) num_cached_block: HashMap<String, usize>,
+    /// Mamba: hashes cached in the current step (`cached_blocks_this_step`).
+    pub(crate) cached_blocks_this_step: HashSet<HashKey>,
+    pub(crate) align: Option<MambaAlign>,
+}
+
+fn unsupported_partial_hit(group: usize) -> KvError {
+    KvError::Unsupported(format!(
+        "group {group}: a prefix hit that ends inside a block (partial hits and copy-on-write)"
+    ))
+}
+
+impl SingleTypeManager {
+    pub(crate) fn new(
+        group_id: usize,
+        kind: GroupKind,
+        block_size: usize,
+        prefix_cacheable: bool,
+        enable_caching: bool,
+        needs_kv_cache_zeroing: bool,
+        scheduler_block_size: usize,
+    ) -> Self {
+        let align = matches!(kind, GroupKind::Mamba { align: true }).then(MambaAlign::default);
+        Self {
+            group_id,
+            kind,
+            block_size,
+            prefix_cacheable,
+            enable_caching,
+            // Attention specs other than the ring (not Mamba).
+            record_new_block_ids: needs_kv_cache_zeroing && kind == GroupKind::FullAttention,
+            cache_hit_alignment_tokens: scheduler_block_size,
+            new_block_ids: Vec::new(),
+            req_to_blocks: HashMap::new(),
+            num_cached_block: HashMap::new(),
+            cached_blocks_this_step: HashSet::new(),
+            align,
+        }
+    }
+
+    /// `self.req_to_blocks[request_id]` of the `defaultdict`.
+    fn blocks_mut(&mut self, id: &str) -> &mut Vec<usize> {
+        self.req_to_blocks.entry(id.to_owned()).or_default()
+    }
+
+    pub(crate) fn get_blocks(&self, id: &str) -> Vec<usize> {
+        self.req_to_blocks.get(id).cloned().unwrap_or_default()
+    }
+
+    fn num_evictable(pool: &BlockPool, blocks: &[usize]) -> i64 {
+        blocks
+            .iter()
+            .filter(|&&b| !pool.is_null(b) && pool.block(b).ref_cnt == 0)
+            .count() as i64
+    }
+
+    fn has_partial_local_hit(&self, new_computed: &[usize], num_local_computed: usize) -> bool {
+        !new_computed.is_empty() && num_local_computed % self.block_size != 0
+    }
+
+    pub(crate) fn get_num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
+        match self.kind {
+            GroupKind::Mamba { .. } => num_computed_tokens as i64 - 1,
+            GroupKind::FullAttention | GroupKind::CircularBuffer => 0,
+        }
+    }
+
+    /// Blocks to allocate for `num_tokens` (may be negative for a Mamba
+    /// request that holds more blocks than it needs, as in the reference).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_num_blocks_to_allocate(
+        &mut self,
+        pool: &BlockPool,
+        id: &str,
+        num_tokens: usize,
+        new_computed: &[usize],
+        total_computed_tokens: usize,
+        num_local_computed_tokens: usize,
+        num_tokens_main_model: usize,
+        apply_admission_cap: bool,
+    ) -> Result<i64, KvError> {
+        match self.kind {
+            GroupKind::CircularBuffer => {
+                let has = self.req_to_blocks.get(id).is_some_and(|b| !b.is_empty());
+                Ok(if has { 0 } else { 1 })
+            }
+            GroupKind::Mamba { align: true } => self.mamba_align_blocks_to_allocate(
+                pool,
+                id,
+                new_computed,
+                total_computed_tokens,
+                num_local_computed_tokens,
+                num_tokens_main_model,
+                apply_admission_cap,
+            ),
+            GroupKind::Mamba { align: false } | GroupKind::FullAttention => {
+                if let GroupKind::Mamba { .. } = self.kind {
+                    if self.deferred_hit(pool, new_computed) {
+                        return Ok(pool.num_gpu_blocks() as i64 + 1);
+                    }
+                }
+                self.base_blocks_to_allocate(
+                    pool,
+                    id,
+                    num_tokens,
+                    new_computed,
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                )
+            }
+        }
+    }
+
+    /// A hit whose last state was cached in this step waits for the next.
+    fn deferred_hit(&self, pool: &BlockPool, new_computed: &[usize]) -> bool {
+        new_computed.last().is_some_and(|&b| {
+            pool.block(b)
+                .block_hash
+                .is_some_and(|h| self.cached_blocks_this_step.contains(&h))
+        })
+    }
+
+    fn base_blocks_to_allocate(
+        &self,
+        pool: &BlockPool,
+        id: &str,
+        num_tokens: usize,
+        new_computed: &[usize],
+        total_computed_tokens: usize,
+        num_local_computed_tokens: usize,
+    ) -> Result<i64, KvError> {
+        let required = cdiv(num_tokens, self.block_size) as i64;
+        let num_req_blocks = self.req_to_blocks.get(id).map_or(0, Vec::len) as i64;
+        if self.num_cached_block.contains_key(id) {
+            assert!(
+                new_computed.is_empty(),
+                "a running request got prefix-hit blocks"
+            );
+            return Ok((required - num_req_blocks).max(0));
+        }
+        let skipped_tokens = self.get_num_skipped_tokens(total_computed_tokens);
+        let num_local_computed_blocks = new_computed.len() as i64 + num_req_blocks;
+        let num_skipped_blocks = floor_div(skipped_tokens, self.block_size);
+        let num_new = (required - num_skipped_blocks.max(num_local_computed_blocks)).max(0);
+        let skipped_new_computed = (num_skipped_blocks - num_req_blocks).max(0) as usize;
+        let evictable = Self::num_evictable(
+            pool,
+            new_computed.get(skipped_new_computed..).unwrap_or(&[]),
+        );
+        if self.has_partial_local_hit(new_computed, num_local_computed_tokens) {
+            return Err(unsupported_partial_hit(self.group_id));
+        }
+        Ok(num_new + evictable)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mamba_align_blocks_to_allocate(
+        &mut self,
+        pool: &BlockPool,
+        id: &str,
+        new_computed: &[usize],
+        total_computed_tokens: usize,
+        num_local_computed_tokens: usize,
+        num_tokens_main_model: usize,
+        apply_admission_cap: bool,
+    ) -> Result<i64, KvError> {
+        if self.deferred_hit(pool, new_computed) {
+            return Ok(pool.num_gpu_blocks() as i64 + 1);
+        }
+        let num_tokens = num_tokens_main_model;
+        let required = cdiv(num_tokens, self.block_size) as i64;
+        let num_req_blocks = self.blocks_mut(id).len() as i64;
+        let mut num_new = required - new_computed.len() as i64 - num_req_blocks;
+        if self.has_partial_local_hit(new_computed, num_local_computed_tokens) {
+            return Err(unsupported_partial_hit(self.group_id));
+        }
+        let align = self
+            .align
+            .as_mut()
+            .expect("align state of a Mamba align group");
+        // No prefill checkpoint blocks: the chunk range only.
+        if !apply_admission_cap {
+            align
+                .req_chunk_ranges
+                .insert(id.to_owned(), (total_computed_tokens, num_tokens));
+        }
+        if num_new > 0 {
+            // One state block per step (no checkpoint, no partial hit, no
+            // speculative blocks).
+            num_new = num_new.min(1);
+        }
+        Ok(num_new + Self::num_evictable(pool, new_computed))
+    }
+
+    /// Takes the request's prefix-hit blocks (`add_local_computed_blocks`).
+    pub(crate) fn add_local_computed_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        id: &str,
+        new_computed: &[usize],
+        num_local_computed_tokens: usize,
+    ) -> Result<(), KvError> {
+        if self.kind == GroupKind::CircularBuffer {
+            return Ok(());
+        }
+        assert!(
+            self.blocks_mut(id).is_empty(),
+            "prefix-hit blocks for a request that holds blocks"
+        );
+        let skipped_tokens = self.get_num_skipped_tokens(num_local_computed_tokens);
+        let num_skipped_blocks = floor_div(skipped_tokens, self.block_size);
+        let computed: &[usize] = if num_skipped_blocks > 0 {
+            new_computed
+                .get(num_skipped_blocks as usize..)
+                .unwrap_or(&[])
+        } else {
+            new_computed
+        };
+        if self.enable_caching {
+            pool.touch(computed);
+        } else {
+            assert!(
+                computed.is_empty(),
+                "prefix-hit blocks with prefix caching off"
+            );
+        }
+        let nulls = num_skipped_blocks.max(0) as usize;
+        let blocks = self.blocks_mut(id);
+        blocks.extend(std::iter::repeat(NULL_BLOCK_ID).take(nulls));
+        blocks.extend_from_slice(computed);
+        let len = blocks.len();
+        self.num_cached_block.insert(id.to_owned(), len);
+        if self.has_partial_local_hit(computed, num_local_computed_tokens) {
+            return Err(unsupported_partial_hit(self.group_id));
+        }
+        Ok(())
+    }
+
+    /// New blocks for `num_tokens` tokens (`allocate_new_blocks`); Mamba
+    /// `align` returns the null padding before its new state block too.
+    pub(crate) fn allocate_new_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        id: &str,
+        num_tokens: usize,
+        num_tokens_main_model: usize,
+    ) -> Result<Vec<usize>, KvError> {
+        match self.kind {
+            GroupKind::CircularBuffer => {
+                if !self.blocks_mut(id).is_empty() {
+                    return Ok(Vec::new());
+                }
+                let new = pool.get_new_blocks(1)?;
+                self.blocks_mut(id).extend_from_slice(&new);
+                Ok(new)
+            }
+            GroupKind::Mamba { align: true } => {
+                self.mamba_align_allocate(pool, id, num_tokens_main_model)
+            }
+            GroupKind::Mamba { align: false } | GroupKind::FullAttention => {
+                let required = cdiv(num_tokens, self.block_size);
+                let have = self.blocks_mut(id).len();
+                if required <= have {
+                    return Ok(Vec::new());
+                }
+                let new = pool.get_new_blocks(required - have)?;
+                self.blocks_mut(id).extend_from_slice(&new);
+                if self.record_new_block_ids {
+                    self.new_block_ids.extend_from_slice(&new);
+                }
+                Ok(new)
+            }
+        }
+    }
+
+    fn mamba_align_allocate(
+        &mut self,
+        pool: &mut BlockPool,
+        id: &str,
+        num_tokens: usize,
+    ) -> Result<Vec<usize>, KvError> {
+        let required = cdiv(num_tokens, self.block_size);
+        let prev_len = self.blocks_mut(id).len();
+        let align = self
+            .align
+            .as_mut()
+            .expect("align state of a Mamba align group");
+        if required <= prev_len {
+            align.allocated_block_reqs.insert(id.to_owned());
+            return Ok(Vec::new());
+        }
+        let allocated = align.allocated_block_reqs.contains(id);
+        if allocated {
+            assert!(prev_len > 0, "an allocated Mamba request without blocks");
+            align
+                .last_state_block_idx
+                .insert(id.to_owned(), prev_len - 1);
+        } else if prev_len > 0 {
+            align
+                .last_state_block_idx
+                .insert(id.to_owned(), prev_len - 1);
+        }
+        align.allocated_block_reqs.insert(id.to_owned());
+        let num_skipped_blocks = required - 1;
+        let blocks = self.req_to_blocks.entry(id.to_owned()).or_default();
+        if prev_len < num_skipped_blocks {
+            blocks.resize(num_skipped_blocks, NULL_BLOCK_ID);
+        }
+        let num_new = required.saturating_sub(blocks.len());
+        assert!(num_new <= 1, "{num_new} new state blocks in one step");
+        let new = pool.get_new_blocks(num_new)?;
+        let mut returned = blocks[prev_len..].to_vec();
+        blocks.extend_from_slice(&new);
+        returned.extend_from_slice(&new);
+        Ok(returned)
+    }
+
+    pub(crate) fn take_new_block_ids(&mut self) -> Vec<usize> {
+        std::mem::take(&mut self.new_block_ids)
+    }
+
+    /// Caches the request's newly full blocks (`cache_blocks`).
+    pub(crate) fn cache_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        req: &Request,
+        num_tokens: usize,
+        replay_boundaries: &[usize],
+    ) {
+        match self.kind {
+            GroupKind::CircularBuffer => {}
+            GroupKind::FullAttention => {
+                self.base_cache_blocks(pool, req, num_tokens, replay_boundaries)
+            }
+            GroupKind::Mamba { .. } => {
+                self.mamba_cache_blocks(pool, req, num_tokens, replay_boundaries)
+            }
+        }
+    }
+
+    fn base_cache_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        req: &Request,
+        num_tokens: usize,
+        replay_boundaries: &[usize],
+    ) {
+        if !self.prefix_cacheable {
+            return;
+        }
+        let id = req.request_id.as_str();
+        let num_cached = self.num_cached_block.get(id).copied().unwrap_or(0);
+        let num_hashed_tokens = req.block_hashes().len() * pool.hash_block_size();
+        let num_full = num_tokens.min(num_hashed_tokens) / self.block_size;
+        if num_cached >= num_full {
+            return;
+        }
+        let mut reachable = replay_boundaries.to_vec();
+        if req.shared_prefix_boundary != 0 {
+            reachable.push(req.shared_prefix_boundary);
+        }
+        let mask = self.reachable_block_mask(num_cached, num_full, &reachable);
+        let mask = self.refine_block_mask(id, num_cached, num_full, mask);
+        let blocks = self.blocks_mut(id).clone();
+        pool.cache_full_blocks(
+            req.block_hashes(),
+            &blocks,
+            num_cached,
+            num_full,
+            self.block_size,
+            self.group_id,
+            mask.as_deref(),
+        );
+        self.num_cached_block.insert(id.to_owned(), num_full);
+    }
+
+    /// Which of the blocks `start..end` may be cached: all for full
+    /// attention; for Mamba with retention interval 0 only those at a
+    /// reachable boundary.
+    fn reachable_block_mask(
+        &self,
+        start: usize,
+        end: usize,
+        reachable: &[usize],
+    ) -> Option<Vec<bool>> {
+        if !matches!(self.kind, GroupKind::Mamba { .. }) {
+            return None;
+        }
+        let alignment = self.cache_hit_alignment_tokens;
+        let mut mask = vec![false; end - start];
+        for &boundary in reachable {
+            let aligned = boundary / alignment * alignment;
+            let block = (aligned / self.block_size) as i64 - 1;
+            if start as i64 <= block && block < end as i64 {
+                mask[block as usize - start] = true;
+            }
+        }
+        Some(mask)
+    }
+
+    fn refine_block_mask(
+        &self,
+        id: &str,
+        start: usize,
+        end: usize,
+        mask: Option<Vec<bool>>,
+    ) -> Option<Vec<bool>> {
+        let Some(states) = self
+            .align
+            .as_ref()
+            .and_then(|a| a.mid_block_states.get(id))
+            .filter(|s| !s.is_empty())
+        else {
+            return mask;
+        };
+        let mut mask = mask.unwrap_or_else(|| vec![true; end - start]);
+        for &block in states.keys() {
+            if start <= block && block < end {
+                mask[block - start] = false;
+            }
+        }
+        Some(mask)
+    }
+
+    fn mamba_cache_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        req: &Request,
+        num_tokens: usize,
+        replay_boundaries: &[usize],
+    ) {
+        let id = req.request_id.as_str();
+        if let Some(align) = self.align.as_mut() {
+            if let Some((start, end)) = align.req_chunk_ranges.remove(id) {
+                self.record_mid_block_states(req, start, end);
+            }
+        }
+        let before = self.num_cached_block.get(id).copied().unwrap_or(0);
+        self.base_cache_blocks(pool, req, num_tokens, replay_boundaries);
+        let after = self.num_cached_block.get(id).copied().unwrap_or(0);
+        if self.align.is_some() {
+            if let Some(key) = self.cache_partial_tail_block(pool, req, num_tokens) {
+                self.cached_blocks_this_step.insert(key);
+            }
+        }
+        if after > before {
+            let blocks = self.blocks_mut(id).clone();
+            for &b in &blocks[before..after] {
+                if pool.is_null(b) {
+                    continue;
+                }
+                let block = pool.block(b);
+                if let Some(key) = block.block_hash {
+                    self.cached_blocks_this_step.insert(key);
+                    if let Some(align) = self.align.as_mut() {
+                        let tokens = block
+                            .block_hash_num_tokens
+                            .expect("a cached block without its token count");
+                        align.pending_boundary_offloads.push((
+                            id.to_owned(),
+                            self.group_id,
+                            b,
+                            tokens,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    /// The state at the prompt's last hash boundary, when a step ends there
+    /// (`_cache_partial_tail_block` without checkpoint blocks).
+    fn cache_partial_tail_block(
+        &mut self,
+        pool: &mut BlockPool,
+        req: &Request,
+        num_tokens: usize,
+    ) -> Option<HashKey> {
+        let hash_block_size = pool.hash_block_size();
+        if num_tokens == 0 || num_tokens % hash_block_size != 0 {
+            return None;
+        }
+        // `get_mamba_prefill_checkpoint_position` without eagle or lookahead.
+        let latest_prompt_boundary = (req.num_prompt_tokens() as i64 - 1).max(0) as usize
+            / hash_block_size
+            * hash_block_size;
+        if num_tokens != latest_prompt_boundary {
+            return None;
+        }
+        let block_idx = cdiv(num_tokens, self.block_size) - 1;
+        let source = *self.blocks_mut(&req.request_id).get(block_idx)?;
+        if pool.is_null(source) || pool.block(source).block_hash_num_tokens == Some(num_tokens) {
+            return None;
+        }
+        let key = pool.cache_partial_block(
+            req.block_hashes(),
+            source,
+            num_tokens,
+            self.group_id,
+            self.block_size,
+            false,
+        );
+        assert!(
+            key.is_none() || num_tokens % self.block_size == 0,
+            "a partial state block needs partial-hit support"
+        );
+        key
+    }
+
+    fn record_mid_block_states(&mut self, req: &Request, query_start: usize, query_end: usize) {
+        let prefill_end = req
+            .num_prompt_tokens()
+            .max(req.num_tokens().saturating_sub(1));
+        let block_size = self.block_size;
+        let Some(align) = self.align.as_mut() else {
+            return;
+        };
+        if query_start + 1 >= prefill_end {
+            return;
+        }
+        let states = align
+            .mid_block_states
+            .entry(req.request_id.clone())
+            .or_default();
+        let start_idx = query_start / block_size;
+        if query_start % block_size != 0
+            && (start_idx as i64) < cdiv(query_end, block_size) as i64 - 1
+        {
+            states.insert(start_idx, query_start);
+        }
+    }
+
+    /// The request's blocks, leading null blocks dropped, after forgetting
+    /// the request (`pop_blocks_for_free`).
+    pub(crate) fn pop_blocks_for_free(&mut self, id: &str) -> Vec<usize> {
+        if let Some(align) = self.align.as_mut() {
+            align.allocated_block_reqs.remove(id);
+            align.last_state_block_idx.remove(id);
+            align.num_retired_blocks.remove(id);
+            align.req_chunk_ranges.remove(id);
+            align.mid_block_states.remove(id);
+            align.pending_boundary_offloads.retain(|(r, ..)| r != id);
+        }
+        let blocks = self.req_to_blocks.remove(id).unwrap_or_default();
+        self.num_cached_block.remove(id);
+        let head = blocks.iter().take_while(|&&b| b == NULL_BLOCK_ID).count();
+        blocks[head..].to_vec()
+    }
+
+    /// Frees the request's blocks, last first, so that the tail of a cached
+    /// prefix is evicted first.
+    pub(crate) fn free(&mut self, pool: &mut BlockPool, id: &str) {
+        let blocks = self.pop_blocks_for_free(id);
+        pool.free_blocks(blocks.into_iter().rev());
+    }
+
+    /// Frees blocks no later step reads (`remove_skipped_blocks`): for
+    /// Mamba every state before the last computed one, and the previous
+    /// state block once the step that read it has finished.
+    pub(crate) fn remove_skipped_blocks(
+        &mut self,
+        pool: &mut BlockPool,
+        id: &str,
+        processed: usize,
+    ) {
+        if self.kind == GroupKind::CircularBuffer {
+            return;
+        }
+        let skipped_tokens = self.get_num_skipped_tokens(processed);
+        if skipped_tokens > 0 {
+            let len = self.blocks_mut(id).len();
+            let num_skipped_blocks = ((skipped_tokens as usize) / self.block_size).min(len);
+            self.remove_blocks_in_range(pool, id, 0, num_skipped_blocks);
+        }
+        let block_size = self.block_size;
+        let Some(align) = self.align.as_ref() else {
+            return;
+        };
+        if let Some(&last) = align.last_state_block_idx.get(id) {
+            if (last as i64) < cdiv(processed, block_size) as i64 - 1 {
+                let blocks = self.blocks_mut(id);
+                let block = blocks[last];
+                if block != NULL_BLOCK_ID {
+                    blocks[last] = NULL_BLOCK_ID;
+                    pool.free_blocks([block]);
+                }
+            }
+        }
+    }
+
+    fn remove_blocks_in_range(
+        &mut self,
+        pool: &mut BlockPool,
+        id: &str,
+        first: usize,
+        last: usize,
+    ) {
+        if let Some(align) = self.align.as_mut() {
+            let first = first.max(align.num_retired_blocks.get(id).copied().unwrap_or(0));
+            let Some(blocks) = self.req_to_blocks.get_mut(id) else {
+                return;
+            };
+            let last = last.min(blocks.len());
+            if first >= last {
+                return;
+            }
+            let mut freed = Vec::new();
+            for i in (first..last).rev() {
+                if blocks[i] == NULL_BLOCK_ID {
+                    continue;
+                }
+                freed.push(blocks[i]);
+                blocks[i] = NULL_BLOCK_ID;
+            }
+            if !freed.is_empty() {
+                pool.free_blocks(freed);
+            }
+            align.num_retired_blocks.insert(id.to_owned(), last);
+            return;
+        }
+        let Some(blocks) = self.req_to_blocks.get_mut(id) else {
+            return;
+        };
+        if first >= last {
+            return;
+        }
+        let last = last.min(blocks.len());
+        let mut freed = Vec::new();
+        for i in (first..last).rev() {
+            if blocks[i] == NULL_BLOCK_ID {
+                break;
+            }
+            freed.push(blocks[i]);
+            blocks[i] = NULL_BLOCK_ID;
+        }
+        if !freed.is_empty() {
+            pool.free_blocks(freed);
+        }
+    }
+
+    pub(crate) fn take_pending_boundary_offloads(&mut self) -> Vec<(String, usize, usize, usize)> {
+        self.align
+            .as_mut()
+            .map(|a| std::mem::take(&mut a.pending_boundary_offloads))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn new_step_starts(&mut self) {
+        self.cached_blocks_this_step.clear();
+    }
+}
+
+/// The longest cached prefix of a set of groups with one spec
+/// (`find_longest_cache_hit`), aligned to `alignment` tokens; the group's
+/// block size is the hash block size.
+pub(crate) fn find_longest_cache_hit(
+    kind: GroupKind,
+    pool: &BlockPool,
+    hashes: &[BlockHash],
+    max_length: usize,
+    group_ids: &[usize],
+    block_size: usize,
+    alignment: usize,
+) -> (Vec<Vec<usize>>, usize) {
+    let mut computed: Vec<Vec<usize>> = vec![Vec::new(); group_ids.len()];
+    match kind {
+        GroupKind::FullAttention => {
+            for hash in hashes.iter().take(max_length / block_size) {
+                let Some(cached) = pool.get_cached_block(hash, group_ids) else {
+                    break;
+                };
+                for (blocks, b) in computed.iter_mut().zip(cached) {
+                    blocks.push(b);
+                }
+            }
+            let mut hit = computed[0].len() * block_size;
+            hit -= hit % alignment;
+            let num_blocks = cdiv(hit, block_size);
+            for blocks in &mut computed {
+                blocks.truncate(num_blocks);
+            }
+            (computed, hit)
+        }
+        GroupKind::Mamba { .. } => {
+            for i in (0..max_length / block_size).rev() {
+                let Some(cached) = pool.get_cached_block(&hashes[i], group_ids) else {
+                    continue;
+                };
+                if block_size != alignment && (i + 1) * block_size % alignment != 0 {
+                    continue;
+                }
+                for (blocks, b) in computed.iter_mut().zip(cached) {
+                    blocks.extend(std::iter::repeat(NULL_BLOCK_ID).take(i));
+                    blocks.push(b);
+                }
+                return (computed, (i + 1) * block_size);
+            }
+            (computed, 0)
+        }
+        GroupKind::CircularBuffer => (computed, 0),
+    }
+}

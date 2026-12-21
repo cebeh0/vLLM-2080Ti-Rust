@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The scheduler side of the engine, after the reference's `vllm/v1/core`
+//! and `vllm/v1/request.py`: requests and their block hashes, and the
+//! KV-cache manager (block pool with free queue and LRU, the hybrid
+//! coordinator, prefix caching and Mamba `align`), Phase 5, Baustein 3. The
+//! scheduler follows in Baustein 4.
+//!
+//! Pure CPU bookkeeping: nothing here touches the GPU. The runner gets the
+//! block ids this crate hands out and moves the states between them.
+
+pub mod kv;
+pub mod request;
+
+pub use kv::{AllocateArgs, ComputedBlocks, KvCacheManager, KvError};
+pub use request::{Request, RequestStatus};
