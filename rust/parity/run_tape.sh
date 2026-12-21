@@ -4,10 +4,13 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
 # Op tape of the parity reference (server.sh): starts the server with the tape
-# hook (tape/sitecustomize.py), runs tape.py for the given tape plan and stops
-# the server. Output: $RUSTPORT_BASE/parity/<run>/trace/tape/<label>/rank<r>/.
+# hook (tape/sitecustomize.py), runs the tape client for the given tape plan and
+# stops the server. Output: $RUSTPORT_BASE/parity/<run>/trace/tape/<label>/rank<r>/.
+# The client is tape.py (one request at a time), or with
+# RUSTPORT_TAPE_CLIENT=tape_multi.py the scenarios with several requests per
+# step (Phase 5, block 2).
 #
-# Usage: run_tape.sh <run-name> [tape.py arguments]
+# Usage: run_tape.sh <run-name> [client arguments]
 set -euo pipefail
 RUN=$1
 shift
@@ -19,9 +22,11 @@ OUT=$BASE/parity/$RUN
 require_free_gpus
 mkdir -p "$OUT/trace/site"
 cp "$HERE/tape/sitecustomize.py" "$OUT/trace/site/"
-write_env "$OUT" "run=$RUN tape $*"
+TAPE_CLIENT=${RUSTPORT_TAPE_CLIENT:-tape.py}
+[[ -f "$HERE/$TAPE_CLIENT" ]] || { echo "no tape client $TAPE_CLIENT" >&2; exit 1; }
+write_env "$OUT" "run=$RUN tape $TAPE_CLIENT $*"
 trap 'stop_server "$OUT"' EXIT
 export RUSTPORT_TRACE_DIR=$OUT/trace
 start_server "$OUT"
-client "$OUT" tape.py --trace-dir "$OUT/trace" --out "$OUT/requests.jsonl" "$@" 2>&1 | tee "$OUT/client.log"
+client "$OUT" "$TAPE_CLIENT" --trace-dir "$OUT/trace" --out "$OUT/requests.jsonl" "$@" 2>&1 | tee "$OUT/client.log"
 echo "done: $OUT"

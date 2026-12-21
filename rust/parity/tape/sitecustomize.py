@@ -13,7 +13,7 @@
 #
 # Recording is armed by the client through $RUSTPORT_TRACE_DIR/TAPE, a JSON
 # object {"label": str, "skip": int, "steps": int, "dump": bool, "dump_topk": bool,
-# "values": bool}.
+# "values": bool, "dump_only": [module name, ...]}.
 # For every new label each worker passes over `skip` calls of execute_model and
 # records the next `steps` calls (with the sample_tokens call that follows
 # each); steps are numbered from 1 including the skipped ones, into
@@ -31,12 +31,19 @@
 #     ext         calls into Python extension modules of the vllm and
 #                 flashinfer packages that bypass the dispatcher (pybind11
 #                 fork kernels, TVM-FFI FlashInfer functions)
+#     plan        first line of an execute_model step: the scheduler output
+#                 (new requests with prompt, sampling parameters and blocks
+#                 per KV-cache group, cached requests with new blocks, tokens
+#                 per request, finished requests, blocks to zero, copies)
+#     slots       last line of it: the runner's slot of each request of the
+#                 step (req_states.req_id_to_index)
 #   tape/<label>/rank<r>/step<k>.trace.json   torch profiler trace (CPU ops
 #                 with shapes, CUDA kernels with grid and block)
 #     topk        every block selection of the Qwen4 QSA indexer
 #                 (qsa_indexer._topk, torch.ops._C.persistent_topk on SM75)
 #   tape/<label>/rank<r>/step<k>/<n>-<module>.safetensors  with "dump": the
-#                 tensors a module returned (out.0, out.1, ...), event n
+#                 tensors a module returned (out.0, out.1, ...), event n; with
+#                 "dump_only", only for the modules it names
 #   tape/<label>/rank<r>/step<k>/<n>-qsa_topk.safetensors  with "dump" or
 #                 "dump_topk" (without the module outputs, for long prompts): the
 #                 selection of topk event n (block_indices, visible_blocks).
@@ -107,12 +114,13 @@ def _summ(x, values):
 
 
 class _Recorder:
-    def __init__(self, label, rank, step, dump, values, names, dump_topk=False):
+    def __init__(self, label, rank, step, dump, values, names, dump_topk=False, dump_only=()):
         self.dir = os.path.join(_DIR, "tape", label, f"rank{rank}")
         os.makedirs(self.dir, exist_ok=True)
         self.step = step
         self.f = open(os.path.join(self.dir, f"step{step}.jsonl"), "w")
         self.dump = dump
+        self.dump_only = frozenset(dump_only)
         self.dump_topk = dump or dump_topk
         self.values = values
         self.names = names
@@ -214,7 +222,7 @@ def _module_hooks():
             return
         rec.depth -= 1
         i = rec.event("exit", name, out=rec.summ(output))
-        if rec.dump:
+        if rec.dump or name in rec.dump_only:
             from safetensors.torch import save_file
 
             outputs = output if isinstance(output, (tuple, list)) else (output,)
@@ -371,6 +379,72 @@ def _dump_model(model, rank):
                                 "attrs": attrs, "refs": extra}, default=repr) + "\n")
 
 
+_PARAM_FIELDS = ("n", "temperature", "top_p", "top_k", "min_p", "seed", "max_tokens",
+                 "min_tokens", "presence_penalty", "frequency_penalty", "repetition_penalty",
+                 "logprobs", "prompt_logprobs", "ignore_eos", "stop_token_ids",
+                 "all_stop_token_ids", "logit_bias", "allowed_token_ids", "bad_words",
+                 "thinking_token_budget")
+
+
+def _params(sp) -> dict | None:
+    if sp is None:
+        return None
+    out = {}
+    for name in _PARAM_FIELDS:
+        v = getattr(sp, name, None)
+        if v is None and name == "all_stop_token_ids":
+            v = getattr(sp, "_all_stop_token_ids", None)
+        if isinstance(v, (set, frozenset)):
+            v = sorted(v)
+        elif isinstance(v, dict):
+            v = [[k, x] for k, x in v.items()]
+        out[name] = v
+    return out
+
+
+def _groups(block_ids) -> list | None:
+    return None if block_ids is None else [list(g) for g in block_ids]
+
+
+def _plan_event(rec, sched) -> None:
+    """The step's plan as the scheduler handed it to the runner: new and
+    cached requests with their blocks per KV-cache group, the tokens per
+    request in the order of the dict, finished requests, the blocks to zero
+    and the block copies."""
+    try:
+        cached = sched.scheduled_cached_reqs
+        rec.event("plan", "scheduler_output",
+                  new=[{"req": r.req_id, "prompt": list(r.prompt_token_ids or []),
+                        "prefill": len(r.prefill_token_ids or []),
+                        "computed": r.num_computed_tokens, "blocks": _groups(r.block_ids),
+                        "params": _params(r.sampling_params)}
+                       for r in sched.scheduled_new_reqs],
+                  cached=[{"req": req, "computed": cached.num_computed_tokens[i],
+                           "output": cached.num_output_tokens[i],
+                           "new_blocks": _groups(cached.new_block_ids[i])}
+                          for i, req in enumerate(cached.req_ids)],
+                  tokens=[[req, n] for req, n in sched.num_scheduled_tokens.items()],
+                  total=sched.total_num_scheduled_tokens,
+                  spec={k: list(v) for k, v in (sched.scheduled_spec_decode_tokens or {}).items()},
+                  finished=sorted(sched.finished_req_ids or []),
+                  zero=getattr(sched, "new_block_ids_to_zero", None),
+                  copies=[[c.src_block_id, c.dst_block_id]
+                          for c in getattr(sched, "kv_cache_block_copies", None) or []])
+    except Exception as e:  # recording must not reach the reference
+        rec.event("plan_error", repr(e))
+
+
+def _slots_event(rec, runner, sched) -> None:
+    """The runner's slot (`req_states.req_id_to_index`) of every request of
+    the step, read after the step ran."""
+    try:
+        index = runner.req_states.req_id_to_index
+        rec.event("slots", "req_states",
+                  slots=[[req, index.get(req)] for req in sched.num_scheduled_tokens])
+    except Exception as e:  # recording must not reach the reference
+        rec.event("plan_error", repr(e))
+
+
 def _install_runner(mr) -> None:
     import torch
 
@@ -420,7 +494,8 @@ def _install_runner(mr) -> None:
         names = {id(m): n for n, m in runner.get_model().named_modules()}
         suffix = "" if what == "execute_model" else ".sample"
         rec = _Recorder(_State.label, rank, f"{_State.step}{suffix}", bool(ctl.get("dump")),
-                        bool(ctl.get("values")), names, bool(ctl.get("dump_topk")))
+                        bool(ctl.get("values")), names, bool(ctl.get("dump_topk")),
+                        ctl.get("dump_only") or ())
         return rec
 
     def run(what, orig, runner, args, kwargs):
@@ -429,6 +504,10 @@ def _install_runner(mr) -> None:
             return orig(runner, *args, **kwargs)
         from torch.profiler import ProfilerActivity, profile
 
+        sched = None
+        if what == "execute_model":
+            sched = args[0] if args else kwargs.get("scheduler_output")
+            _plan_event(rec, sched)
         _State.active = rec
         rec.event("enter", what)
         try:
@@ -440,6 +519,8 @@ def _install_runner(mr) -> None:
         finally:
             rec.event("exit", what)
             _State.active = None
+            if sched is not None:
+                _slots_event(rec, runner, sched)
             rec.close()
         prof.export_chrome_trace(os.path.join(rec.dir, f"step{rec.step}.trace.json"))
         return out
