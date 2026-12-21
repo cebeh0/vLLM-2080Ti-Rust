@@ -270,6 +270,13 @@ extern "C" {
         output: *const VsTensor,
         s: VsStream,
     ) -> i32;
+    pub(crate) fn vs_nccl_reduce_scatter(
+        c: *const VsNcclComm,
+        input: *const VsTensor,
+        output: *const VsTensor,
+        op: i32,
+        s: VsStream,
+    ) -> i32;
 
     pub(crate) fn vs_stack_new(out: *mut *mut VsStack) -> i32;
     pub(crate) fn vs_stack_free(s: *mut VsStack);

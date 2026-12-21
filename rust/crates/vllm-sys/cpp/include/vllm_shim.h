@@ -291,6 +291,11 @@ int32_t vs_nccl_all_reduce(const vs_nccl_comm* c, const vs_tensor* in, const vs_
 // ncclAllGather of in into out (out numel = nranks * in numel, rank-major).
 int32_t vs_nccl_all_gather(const vs_nccl_comm* c, const vs_tensor* in, const vs_tensor* out,
                            vs_stream s);
+// ncclReduceScatter of in into out (in numel = nranks * out numel; rank r
+// receives the reduction of the r-th of nranks equal parts of in). op as for
+// vs_nccl_all_reduce.
+int32_t vs_nccl_reduce_scatter(const vs_nccl_comm* c, const vs_tensor* in, const vs_tensor* out,
+                               int32_t op, vs_stream s);
 
 // Argument / return stack.
 int32_t vs_stack_new(vs_stack** out);

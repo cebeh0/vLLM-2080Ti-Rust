@@ -1476,4 +1476,24 @@ int32_t vs_nccl_all_gather(const vs_nccl_comm* c, const vs_tensor* in, const vs_
   });
 }
 
+int32_t vs_nccl_reduce_scatter(const vs_nccl_comm* c, const vs_tensor* in, const vs_tensor* out,
+                               int32_t op, vs_stream s) {
+  return guarded([&] {
+    require(c != nullptr, "communicator is null");
+    require_nccl_tensor(c, in, "reduce_scatter input");
+    require_nccl_tensor(c, out, "reduce_scatter output");
+    require(in->t.scalar_type() == out->t.scalar_type(), "input and output dtypes differ");
+    require(in->t.numel() == out->t.numel() * c->nranks,
+            "reduce_scatter input must hold nranks times the output");
+    require(op >= ncclSum && op <= ncclAvg, "reduction op out of range");
+    const auto stream = require_nccl_stream(c, s);
+    c10::cuda::CUDAGuard guard(c->device);
+    nccl_check(ncclReduceScatter(in->t.data_ptr(), out->t.data_ptr(),
+                                 static_cast<size_t>(out->t.numel()),
+                                 nccl_dtype(in->t.scalar_type()), static_cast<ncclRedOp_t>(op),
+                                 c->comm, stream.stream()),
+               c->comm, "ncclReduceScatter");
+  });
+}
+
 }  // extern "C"

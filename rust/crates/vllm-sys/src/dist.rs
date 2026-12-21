@@ -19,6 +19,9 @@
 //!   buffer sizes and reduction order.
 //! - [`TpCommunicator`] is the all-reduce and all-gather dispatch of
 //!   `cuda_communicator.py` for these two backends.
+//! - [`GroupCommunicator`] is `CudaCommunicator` of a group other than `tp`,
+//!   such as the DCP groups of [`dcp_group_ranks`]: the reference gives such
+//!   groups PyNccl only (`cuda_communicator.py:57-63`).
 //!
 //! The `_C_custom_ar` operators come from `vllm/_C_stable_libtorch.abi3.so`.
 //! Load it first with [`crate::library::load_reference_libraries`].
@@ -248,6 +251,29 @@ impl NcclComm {
             )
         })
     }
+
+    /// `ncclReduceScatter` of `input` into `output` on `stream`: rank `r`
+    /// receives the reduction of the `r`-th of `world_size` equal parts of
+    /// `input`.
+    pub fn reduce_scatter(
+        &self,
+        input: &Tensor,
+        output: &Tensor,
+        op: ReduceOp,
+        stream: Stream,
+    ) -> Result<()> {
+        // SAFETY: all handles are live for the duration of the call; the shim
+        // checks devices, contiguity, dtypes and sizes before calling NCCL.
+        check(unsafe {
+            ffi::vs_nccl_reduce_scatter(
+                self.ptr.as_ptr(),
+                input.as_ptr(),
+                output.as_ptr(),
+                op as i32,
+                stream.to_raw(),
+            )
+        })
+    }
 }
 
 // SAFETY: the handle owns an ncclComm_t. NCCL allows using a communicator
@@ -280,18 +306,40 @@ pub struct PyNccl {
 }
 
 impl PyNccl {
-    /// `PyNcclCommunicator(group, device)`. Rank 0 creates the unique id and
-    /// the group broadcasts it. Every rank then joins with `ncclCommInitRank`
-    /// and runs the one-element warm-up all-reduce of `_init_comm`.
+    /// `PyNcclCommunicator(group, device)` for the whole group. Rank 0
+    /// creates the unique id and the group broadcasts it. Every rank then
+    /// joins with `ncclCommInitRank` and runs the one-element warm-up
+    /// all-reduce of `_init_comm`.
     pub fn new(group: &ProcessGroup, device: i32) -> Result<Self> {
-        let rank = group.rank();
-        let id = if rank == 0 {
+        let members: Vec<usize> = (0..group.world_size()).collect();
+        Self::new_in(group, &members, device)
+    }
+
+    /// `PyNcclCommunicator` of the group `members` (global ranks in
+    /// ascending order, this process among them) inside `world`. Every rank
+    /// of `world` must call this at the same point, each with the group that
+    /// holds it: the first member of each group creates its unique id, and
+    /// the ids travel over `world` (the reference broadcasts each id within
+    /// its own group; the ids that arrive are the same).
+    pub fn new_in(world: &ProcessGroup, members: &[usize], device: i32) -> Result<Self> {
+        let rank = world.rank();
+        let rank_in_group = members
+            .iter()
+            .position(|&m| m == rank)
+            .ok_or_else(|| Error::new(format!("rank {rank} is not in the group {members:?}")))?;
+        if !members.windows(2).all(|w| w[0] < w[1]) {
+            return Err(Error::new(format!(
+                "group members {members:?} are not in ascending order"
+            )));
+        }
+        let id = if rank_in_group == 0 {
             NcclUniqueId::new()?.0.to_vec()
         } else {
             Vec::new()
         };
-        let id = NcclUniqueId::from_bytes(&group.broadcast(0, &id)?)?;
-        let comm = NcclComm::init_rank(device, group.world_size(), &id, rank)?;
+        let mut ids = world.all_gather(&id)?;
+        let id = NcclUniqueId::from_bytes(&ids.swap_remove(members[0]))?;
+        let comm = NcclComm::init_rank(device, members.len(), &id, rank_in_group)?;
         let this = Self { comm };
         // _init_comm: data = torch.zeros(1, device=device); self.all_reduce(data);
         // stream.synchronize()
@@ -321,6 +369,14 @@ impl PyNccl {
     pub fn all_gather(&self, output: &Tensor, input: &Tensor) -> Result<()> {
         let stream = Stream::current(self.comm.device)?;
         self.comm.all_gather(input, output, stream)
+    }
+
+    /// `PyNcclCommunicator.reduce_scatter(output_tensor, input_tensor)`
+    /// (sum) on the current stream.
+    pub fn reduce_scatter(&self, output: &Tensor, input: &Tensor) -> Result<()> {
+        let stream = Stream::current(self.comm.device)?;
+        self.comm
+            .reduce_scatter(input, output, ReduceOp::Sum, stream)
     }
 }
 
@@ -792,35 +848,7 @@ impl TpCommunicator {
         if self.world_size == 1 {
             return input.shallow_clone();
         }
-        let input_size = input.sizes()?;
-        let ndim =
-            i64::try_from(input_size.len()).map_err(|_| Error::new("too many dimensions"))?;
-        if !(-ndim..ndim).contains(&dim) {
-            return Err(Error::new(format!(
-                "Invalid dim ({dim}) for input tensor with shape {input_size:?}"
-            )));
-        }
-        let dim = if dim < 0 { dim + ndim } else { dim };
-        let ws = i64::try_from(self.world_size).map_err(|_| Error::new("world size too large"))?;
-        let first = *input_size
-            .first()
-            .ok_or_else(|| Error::new("all_gather of a 0-dimensional tensor"))?;
-
-        let mut output_size = input_size.clone();
-        output_size[0] = first * ws;
-        let output = Tensor::empty(&output_size, input.dtype()?, input.device()?)?;
-        self.pynccl()?
-            .all_gather(&output, &aten()?.contiguous(input)?)?;
-
-        let mut stacked = vec![ws];
-        stacked.extend_from_slice(&input_size);
-        let aten = aten()?;
-        let output = aten.reshape(&output, &stacked)?;
-        let output = aten.movedim(&output, 0, dim)?;
-        let mut final_size = input_size;
-        let d = usize::try_from(dim).map_err(|_| Error::new("negative dim"))?;
-        final_size[d] *= ws;
-        aten.reshape(&output, &final_size)
+        nccl_all_gather(self.pynccl()?, self.world_size, input, dim)
     }
 
     fn pynccl(&self) -> Result<&PyNccl> {
@@ -830,9 +858,250 @@ impl TpCommunicator {
     }
 }
 
+/// `dim` of a tensor of `ndim` dimensions as a non-negative index, after the
+/// reference's check `-input_.dim() <= dim < input_.dim()`.
+fn checked_dim(dim: i64, input_size: &[i64]) -> Result<usize> {
+    let ndim = i64::try_from(input_size.len()).map_err(|_| Error::new("too many dimensions"))?;
+    if !(-ndim..ndim).contains(&dim) {
+        return Err(Error::new(format!(
+            "Invalid dim ({dim}) for input tensor with shape {input_size:?}"
+        )));
+    }
+    let dim = if dim < 0 { dim + ndim } else { dim };
+    usize::try_from(dim).map_err(|_| Error::new("negative dim"))
+}
+
+/// `CudaCommunicator.all_gather(input_, dim)` on the PyNccl path: NCCL
+/// all-gather along dimension 0 into `torch.empty`, then `reshape`,
+/// `movedim(0, dim)` and `reshape`.
+fn nccl_all_gather(pynccl: &PyNccl, world_size: usize, input: &Tensor, dim: i64) -> Result<Tensor> {
+    let input_size = input.sizes()?;
+    let d = checked_dim(dim, &input_size)?;
+    let ws = i64::try_from(world_size).map_err(|_| Error::new("world size too large"))?;
+    let first = *input_size
+        .first()
+        .ok_or_else(|| Error::new("all_gather of a 0-dimensional tensor"))?;
+
+    let mut output_size = input_size.clone();
+    output_size[0] = first * ws;
+    let output = Tensor::empty(&output_size, input.dtype()?, input.device()?)?;
+    pynccl.all_gather(&output, &aten()?.contiguous(input)?)?;
+
+    let mut stacked = vec![ws];
+    stacked.extend_from_slice(&input_size);
+    let aten = aten()?;
+    let output = aten.reshape(&output, &stacked)?;
+    let dim = i64::try_from(d).map_err(|_| Error::new("dim does not fit i64"))?;
+    let output = aten.movedim(&output, 0, dim)?;
+    let mut final_size = input_size;
+    final_size[d] *= ws;
+    aten.reshape(&output, &final_size)
+}
+
+/// `CudaCommunicator.reduce_scatter(input_, dim)` on the PyNccl path:
+/// `input_.movedim(0, dim).contiguous()`, NCCL sum-scatter along dimension 0
+/// into `torch.empty`, then `movedim(0, dim).contiguous()`. Like the
+/// reference, the same `movedim(0, dim)` is applied on the way back, which
+/// undoes the first one for `dim` 0 and 1.
+fn nccl_reduce_scatter(
+    pynccl: &PyNccl,
+    world_size: usize,
+    input: &Tensor,
+    dim: i64,
+) -> Result<Tensor> {
+    let input_size = input.sizes()?;
+    let d = i64::try_from(checked_dim(dim, &input_size)?)
+        .map_err(|_| Error::new("dim does not fit i64"))?;
+    let aten = aten()?;
+    let input = aten.contiguous(&aten.movedim(input, 0, d)?)?;
+    let moved = input.sizes()?;
+    let ws = i64::try_from(world_size).map_err(|_| Error::new("world size too large"))?;
+    if moved[0] % ws != 0 {
+        return Err(Error::new(format!(
+            "reduce_scatter: dimension {dim} of {input_size:?} does not split over {world_size} ranks"
+        )));
+    }
+    let mut output_size = moved.clone();
+    output_size[0] = moved[0] / ws;
+    let output = Tensor::empty(&output_size, input.dtype()?, input.device()?)?;
+    pynccl.reduce_scatter(&output, &input)?;
+    aten.contiguous(&aten.movedim(&output, 0, d)?)
+}
+
+// --- Group layout ------------------------------------------------------------
+
+/// The DCP groups of `initialize_model_parallel` (`parallel_state.py:2254-2273`)
+/// for a world of one TP group of `world_size` ranks (no DP, PP or PCP), with
+/// decode context parallelism `dcp_size`: the ranks are transposed so that
+/// DCP spans PCP first, then TP, and cut into rows of `dcp_size`. With PCP 1
+/// the transpose changes no order, so the groups are consecutive runs:
+/// TP4 with DCP2 gives `[[0, 1], [2, 3]]`. DCP 1 gives one group per rank.
+pub fn dcp_group_ranks(world_size: usize, dcp_size: usize) -> Result<Vec<Vec<usize>>> {
+    if world_size == 0 || dcp_size == 0 || world_size % dcp_size != 0 {
+        return Err(Error::new(format!(
+            "DCP size {dcp_size} does not divide a TP group of {world_size}"
+        )));
+    }
+    Ok((0..world_size)
+        .collect::<Vec<_>>()
+        .chunks(dcp_size)
+        .map(<[usize]>::to_vec)
+        .collect())
+}
+
+/// Device communicator of one rank in a group other than `tp`, as
+/// `CudaCommunicator` builds it for such groups: PyNccl only, no custom
+/// all-reduce (`cuda_communicator.py:57-63`). The DCP group uses it for the
+/// all-gathers and the reduce-scatter of `cp_lse_ag_out_rs`.
+#[derive(Debug)]
+pub struct GroupCommunicator {
+    name: String,
+    ranks: Vec<usize>,
+    rank_in_group: usize,
+    device: i32,
+    pynccl: Option<PyNccl>,
+}
+
+impl GroupCommunicator {
+    /// `init_model_parallel_group(group_ranks, ..., group_name=name)` for
+    /// this process's rank of `world`. Every rank of `world` calls it at the
+    /// same point with the same `group_ranks`, a partition of the world's
+    /// ranks with each group in ascending order; this rank joins the group
+    /// that holds it. `devices[r]` is the CUDA device of global rank `r`;
+    /// `devices[rank]` must be the current device. NCCL refuses a group with
+    /// two ranks on one device.
+    pub fn new(
+        world: &ProcessGroup,
+        devices: &[i32],
+        group_ranks: &[Vec<usize>],
+        name: &str,
+    ) -> Result<Self> {
+        if name.split(':').next() == Some("tp") {
+            return Err(Error::new(
+                "the tp group has the custom all-reduce as well: use TpCommunicator",
+            ));
+        }
+        let world_size = world.world_size();
+        let rank = world.rank();
+        if devices.len() != world_size {
+            return Err(Error::new(format!(
+                "{} devices for a world of {world_size}",
+                devices.len()
+            )));
+        }
+        let mut seen = vec![false; world_size];
+        for &r in group_ranks.iter().flatten() {
+            if r >= world_size || std::mem::replace(&mut seen[r], true) {
+                return Err(Error::new(format!(
+                    "{name} groups {group_ranks:?} are not a partition of {world_size} ranks"
+                )));
+            }
+        }
+        if seen.iter().any(|&s| !s) {
+            return Err(Error::new(format!(
+                "{name} groups {group_ranks:?} leave ranks of {world_size} out"
+            )));
+        }
+        // The reference's groups are rows of one reshape, all of one size.
+        if group_ranks.iter().any(|g| g.len() != group_ranks[0].len()) {
+            return Err(Error::new(format!(
+                "{name} groups {group_ranks:?} differ in size"
+            )));
+        }
+        let ranks = group_ranks
+            .iter()
+            .find(|g| g.contains(&rank))
+            .cloned()
+            .ok_or_else(|| Error::new(format!("rank {rank} is in no {name} group")))?;
+        let rank_in_group = ranks
+            .iter()
+            .position(|&r| r == rank)
+            .ok_or_else(|| Error::new(format!("rank {rank} is not in {ranks:?}")))?;
+        let device = devices[rank];
+        crate::cuda::require_current_device(device, &format!("{name} rank {rank}"))?;
+        // `CudaCommunicator`: PyNccl only for a group of more than one rank.
+        // All groups have one size, so every rank of the world takes the same
+        // branch and joins the id exchange of PyNccl::new_in.
+        let pynccl = if ranks.len() > 1 {
+            Some(PyNccl::new_in(world, &ranks, device)?)
+        } else {
+            None
+        };
+        Ok(Self {
+            name: name.to_owned(),
+            ranks,
+            rank_in_group,
+            device,
+            pynccl,
+        })
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The global ranks of this group, ascending.
+    pub fn ranks(&self) -> &[usize] {
+        &self.ranks
+    }
+
+    /// `rank_in_group`.
+    pub fn rank(&self) -> usize {
+        self.rank_in_group
+    }
+
+    pub fn world_size(&self) -> usize {
+        self.ranks.len()
+    }
+
+    pub fn device(&self) -> i32 {
+        self.device
+    }
+
+    /// `GroupCoordinator.all_gather(input_, dim)`: the input itself for one
+    /// rank, else [`CudaCommunicator.all_gather`](nccl_all_gather).
+    pub fn all_gather(&self, input: &Tensor, dim: i64) -> Result<Tensor> {
+        if self.world_size() == 1 {
+            return input.shallow_clone();
+        }
+        nccl_all_gather(self.pynccl()?, self.world_size(), input, dim)
+    }
+
+    /// `GroupCoordinator.reduce_scatter(input_, dim)`: the input itself for
+    /// one rank, else [`CudaCommunicator.reduce_scatter`](nccl_reduce_scatter).
+    pub fn reduce_scatter(&self, input: &Tensor, dim: i64) -> Result<Tensor> {
+        if self.world_size() == 1 {
+            return input.shallow_clone();
+        }
+        nccl_reduce_scatter(self.pynccl()?, self.world_size(), input, dim)
+    }
+
+    fn pynccl(&self) -> Result<&PyNccl> {
+        self.pynccl
+            .as_ref()
+            .ok_or_else(|| Error::new(format!("no NCCL communicator for the {} group", self.name)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dcp_groups_are_consecutive_pairs() {
+        assert_eq!(dcp_group_ranks(2, 2).unwrap(), vec![vec![0, 1]]);
+        assert_eq!(dcp_group_ranks(4, 2).unwrap(), vec![vec![0, 1], vec![2, 3]]);
+        assert_eq!(
+            dcp_group_ranks(8, 2).unwrap(),
+            vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]
+        );
+        assert_eq!(
+            dcp_group_ranks(4, 1).unwrap(),
+            vec![vec![0], vec![1], vec![2], vec![3]]
+        );
+        assert!(dcp_group_ranks(4, 3).is_err());
+        assert!(dcp_group_ranks(0, 1).is_err());
+    }
 
     #[test]
     fn physical_ids_follow_cuda_visible_devices() {
