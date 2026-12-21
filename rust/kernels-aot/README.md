@@ -102,8 +102,15 @@ Zur Prüfung auf dem Zielrechner laden beide Beispiele alles:
    - Es prüft, dass alle Schichten und Schritte dieselben Tabellen nutzen.
    - Es schreibt `humming/moe-tables.json` der Route. `humming/build.py`
      kopiert die Datei in die Ausgabe.
+   - Routen mit INT4-Linearschichten (`HummingLinearKernel`) haben dazu je
+     Schichtform (N × K je Rang) eine dichte Tabelle. Mit `--dense-out`
+     schreibt das Skript sie nach `humming/dense-tables.json`; ohne die
+     Option bricht es ab, wenn das Tape solche Aufrufe enthält. Die
+     Tabellen haben bis zu 39 Zeilen; der Tape-Hook schreibt die `configs`
+     der Humming-Aufrufe deshalb vollständig mit.
 
-   Die Tabellen stammen aus Hummings SM75-Heuristik und vLLMs
-   Stream-K-Abschaltung. Der Port übernimmt sie als Routendaten, wie die
-   Cubins selbst; die Heuristik ist nicht portiert. Die Tabellen der Route
-   sind bisher nur für den Modus `parity` (`safe`) erfasst.
+   Die Tabellen stammen aus Hummings SM75-Heuristik und, in den
+   NVFP4-Routen, vLLMs Stream-K-Abschaltung. Der Port übernimmt sie als
+   Routendaten, wie die Cubins selbst; die Heuristik ist nicht portiert. Die
+   Tabellen der Routen sind bisher nur für den Modus `parity` (`safe`)
+   erfasst.

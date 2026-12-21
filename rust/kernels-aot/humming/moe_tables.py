@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Extracts the Humming MoE dispatch tables of a route from op tapes.
+"""Extracts the Humming dispatch tables of a route from op tapes.
 
 At start-up Humming (humming-kernels 0.1.20) builds per MoE layer three
 `configs` tables that every launch receives (HummingKernel.prepare_kernels
@@ -15,13 +15,20 @@ A kernel id is CRC-64/ECMA-182 of "<cubin path>\\0<kernel name>", masked to
 /tmp/.humming/cache/<hash>/kernel.cubin. The ids thus name the cubins of
 build.py's output by <hash>.
 
-This script reads the tables from the tapes' humming::launch_kernel.out
-(per layer the w13 GEMM, then the w2 GEMM) and humming::launch_process_input
-arguments, maps every id back to its <hash> through the cubins in CUBINS
-(build.py's output), checks that every layer and step used the same tables
-and writes them by hash to OUT.
+This script reads the tables from the tapes' humming::launch_kernel
+launches with sorted_ids (MoE: per layer the w13 GEMM, then the w2 GEMM) and
+humming::launch_process_input arguments, maps every id back to its <hash>
+through the cubins in CUBINS (build.py's output), checks that every layer and
+step used the same tables and writes them by hash to OUT.
 
-Usage: moe_tables.py --cubins DIR --mode MODE --out FILE TAPE.jsonl...
+Routes with INT4 linear layers (HummingLinearKernel) also launch dense GEMMs:
+humming::launch_kernel without sorted_ids, one table per layer shape
+(shape_n, shape_k), the stream-K rows as the heuristic chose them. With
+--dense-out they are written there, keyed by shape_n (the scale's last
+dimension) and shape_k (the input's last dimension); without it a tape with
+dense launches is an error.
+
+Usage: moe_tables.py --cubins DIR --mode MODE --out FILE [--dense-out FILE] TAPE.jsonl...
 """
 import argparse
 import json
@@ -108,8 +115,13 @@ def rows(values: list[int], ids: dict[int, str], kind: str) -> list[dict]:
     return out
 
 
+# humming::launch_kernel arguments: configs, a, b, bs, ..., sorted_ids (10)
+ARG_A, ARG_BS, ARG_SORTED_IDS = 1, 3, 10
+
+
 def read_tables(tape: Path) -> list[tuple[str, list[int]]]:
-    """(kind, configs values) of every Humming MoE launch, in tape order."""
+    """(kind, configs values) of every Humming launch, in tape order; kind
+    is w13, w2, process_input or dense:<shape_n>x<shape_k>."""
     found = []
     gemms = 0
     with open(tape, encoding="utf-8") as f:
@@ -119,13 +131,19 @@ def read_tables(tape: Path) -> list[tuple[str, list[int]]]:
             rec = json.loads(line)
             if rec.get("k") != "op":
                 continue
-            configs = rec["args"][0]
+            args = rec["args"]
+            configs = args[0]
             if configs.get("dev") != "cpu" or configs.get("dt") != "int64" or "v" not in configs:
                 raise SystemExit(f"{tape}:{rec['i']}: configs not recorded as a CPU int64 tensor")
-            if rec["name"] == "humming::launch_kernel.out":
-                found.append(("w13" if gemms % 2 == 0 else "w2", configs["v"]))
-                gemms += 1
-            elif rec["name"].startswith("humming::launch_process_input"):
+            name = rec["name"]
+            if name.startswith("humming::launch_kernel."):
+                if args[ARG_SORTED_IDS] is not None:
+                    found.append(("w13" if gemms % 2 == 0 else "w2", configs["v"]))
+                    gemms += 1
+                else:
+                    n, k = args[ARG_BS]["T"][-1], args[ARG_A]["T"][-1]
+                    found.append((f"dense:{n}x{k}", configs["v"]))
+            elif name.startswith("humming::launch_process_input"):
                 found.append(("process_input", configs["v"]))
     if gemms % 2:
         raise SystemExit(f"{tape}: odd number of GEMM launches")
@@ -138,6 +156,7 @@ def main() -> int:
     ap.add_argument("--cubins", required=True, type=Path)
     ap.add_argument("--mode", required=True)
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--dense-out", type=Path)
     args = ap.parse_args()
 
     ids = ids_by_hash(args.cubins)
@@ -153,8 +172,13 @@ def main() -> int:
             launches += 1
             if tables.setdefault(kind, values) != values:
                 raise SystemExit(f"{tape}: {kind} table differs between launches")
+    dense = {kind: values for kind, values in tables.items() if kind.startswith("dense:")}
+    for kind in dense:
+        del tables[kind]
     if set(tables) != {"w13", "w2", "process_input"}:
         raise SystemExit(f"tables found: {sorted(tables)}")
+    if dense and args.dense_out is None:
+        raise SystemExit(f"dense GEMM tables {sorted(dense)} found, but no --dense-out")
     out = {
         "modes": [args.mode],
         "source": sources,
@@ -165,6 +189,16 @@ def main() -> int:
     args.out.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
     print(f"launches={launches} w13={len(out['w13'])} w2={len(out['w2'])} "
           f"process_input={len(out['process_input'])} -> {args.out}")
+    if args.dense_out is not None:
+        layers = []
+        for kind in sorted(dense, key=lambda k: tuple(int(x) for x in k[6:].split("x"))):
+            n, k = (int(x) for x in kind[6:].split("x"))
+            layers.append({"n": n, "k": k, "rows": rows(dense[kind], ids, kind)})
+        args.dense_out.write_text(json.dumps({
+            "modes": [args.mode], "source": sources, "layers": layers,
+        }, indent=1) + "\n", encoding="utf-8")
+        print("dense " + " ".join(f"{t['n']}x{t['k']}={len(t['rows'])}" for t in layers)
+              + f" -> {args.dense_out}")
     return 0
 
 

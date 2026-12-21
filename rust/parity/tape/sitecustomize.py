@@ -156,6 +156,7 @@ def _install_library_recorder(module) -> None:
 
 
 def _make_mode():
+    import torch
     from torch.utils._python_dispatch import TorchDispatchMode
 
     passthrough = {"aten", "prims"}
@@ -165,7 +166,13 @@ def _make_mode():
             kwargs = kwargs or {}
             rec = _State.active
             name = f"{func._schema.name}.{func._overloadname}"
-            i = rec.event("op", name, args=rec.summ(args), kwargs=rec.summ(kwargs))
+            summ_args = rec.summ(args)
+            if (func.namespace == "humming" and args and isinstance(args[0], torch.Tensor)
+                    and args[0].device.type == "cpu"):
+                # The dispatch table (configs) in full: dense tables exceed
+                # the 64 values _summ records.
+                summ_args[0]["v"] = args[0].tolist()
+            i = rec.event("op", name, args=summ_args, kwargs=rec.summ(kwargs))
             rec.depth += 1
             try:
                 kernel = None
