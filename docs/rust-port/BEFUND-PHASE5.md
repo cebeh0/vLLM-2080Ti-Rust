@@ -469,6 +469,7 @@ Neues Crate (8de5887a8c), ohne GPU und ohne FFI. Es hängt nur von `sha2` ab, da
 - **Workspace** auf ki-rig, Stand ae17a07035:
   - `cargo test --release --workspace`: 34 Testprogramme in 932 s, 164 von 165 Tests grün.
   - Der eine Fehler war `tp_collectives_match_the_reference_bitwise` (`vllm-sys/tests/tp_comm.rs`). Dort fand das Referenzskript seinen TCP-Port belegt (`EADDRINUSE`); der Test ist von Baustein 3 nicht berührt. Einzeln wiederholt war er dreimal hintereinander grün.
+  - **Behoben** (§9.7): Die Referenzskripte der Tests `tp_comm` und `dcp_comm` treffen sich jetzt über einen `FileStore` statt über einen TCP-Port.
   - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
 
 ### 9.5 Befunde zum Plan
@@ -493,4 +494,11 @@ Die beiden Punkte aus §8.6 für Baustein 3 sind erledigt: `align` über den ers
 | `KvCacheManager` und Runner in der Engine-Schleife, die Blockzahl aus dem eigenen Speicher (Entscheidung 5); `Runner::generate` für lange Prompts in `align`. | Baustein 5 |
 | `_fill_num_accepted_kernel` und `postprocess_mamba_fused_kernel` mit Spec-Decode. | mit Spec-Decode |
 | Die Blockzahl schwankt zwischen Läufen derselben Route um einen Block (§8.6). | Baustein 5 |
-| `tp_comm_reference.py` wählt einen freien Port, schließt den Socket und bindet den Port erst in den Workern; dazwischen kann ihn ein anderer Prozess belegen. Der Test ist dadurch selten instabil (einmal in Baustein 3). | bei Gelegenheit, eigener Commit |
+
+### 9.7 Nachtrag: Portkollision im Test `tp_comm`
+
+- **Fehlerbild:** `tp_comm_reference.py` und `dcp_comm_reference.py` (Phase 1 und 4) wählten den Port des Rendezvous-Stores mit `bind(("127.0.0.1", 0))` und schlossen den Socket wieder. Gebunden wurde der Port erst rund 5 s später, als Rang 0 nach dem Import von vLLM seinen `TCPStore` anlegte. In diesem Fenster war der Port im Workspace-Lauf einmal belegt.
+- **Ursache:** Wer den Port belegt hat, ist nicht geklärt. Der Testcontainer hat ein eigenes Netz, der Port 59517 lag im Ephemeral-Bereich (32768–60999). Eine Selbstverbindung eines wartenden Clients über diesen Port ließ sich auf ki-rig in 2 Mio. Versuchen nicht nachstellen: Linux wählt für `connect()` bevorzugt gerade Quellports, der Port war ungerade.
+- **Änderung:** Beide Skripte übergeben `file://<Ausgabeverzeichnis>/rendezvous` als `distributed_init_method`. vLLM legt dafür einen `FileStore` an (`parallel_state.py:1957-1960`); mit der Standard-`VllmConfig` (ein Knoten, DP 1) greift kein Zweig, der die Methode umschreibt. Es gibt kein Zeitfenster mehr, und das Ergebnis hängt nicht davon ab, wer den Port belegt hat. Die geprüften Kollektive, die Custom-AR- und NCCL-Wege und die Goldens bleiben gleich.
+- **Prüfung auf ki-rig:** `tp_comm` und `dcp_comm` je zehnmal hintereinander grün, Laufzeit wie vorher (13,5–13,8 s und 14,3–14,8 s).
+- **Nicht geändert:** Die Golden-Generatoren `kernels-aot/golden/qsa_dcp.py` und `qsa_indexer_dcp.py` wählen ihren Port genauso. Sie laufen nur von Hand und nicht in `cargo test`; ein Fehlschlag dort zeigt sich sofort und lässt sich wiederholen. Die übrigen Generatoren nutzen feste Ports ab 29500, unterhalb des Ephemeral-Bereichs.
