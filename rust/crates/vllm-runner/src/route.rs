@@ -75,7 +75,27 @@ pub const INT4: Route = Route {
     flashinfer_sampler: true,
 };
 
-pub const ROUTES: [Route; 3] = [FP8_KV, NVFP4_KV, INT4];
+/// `4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, TP4 with DCP2,
+/// as the parity reference runs it simulated on two GPUs (route `simtp4` of
+/// `rust/parity/routes.sh`, Phase 4, Baustein 8): two ranks per GPU, the TP
+/// group's collectives on the host in rank order. Two ranks per GPU cannot
+/// hold the profile's 1,048,576 tokens, so the reference runs with
+/// `MAX_MODEL_LEN=262144` and a fixed KV cache of 1 GiB per rank
+/// (`--kv-cache-memory-bytes`): 1,073,741,824 // 6,963,200 bytes per block
+/// = 154 blocks (server log of `p4-simtp4-ref`: "GPU KV cache size:
+/// 320,398 tokens", 154 / 126 blocks per request x 262,144). A test route,
+/// not a validated one; the port needs feature `sim-tp` for it.
+pub const SIM_TP4: Route = Route {
+    name: "simtp4",
+    kv_cache_dtype: KvCacheDtype::Fp8,
+    kv_plan: KvPlan::Shared { num_blocks: 154 },
+    max_model_len: 262_144,
+    max_num_batched_tokens: 4096,
+    dcp_size: 2,
+    flashinfer_sampler: true,
+};
+
+pub const ROUTES: [Route; 4] = [FP8_KV, NVFP4_KV, INT4, SIM_TP4];
 
 impl Route {
     /// The route of a `RUSTPORT_ROUTE` name.
@@ -99,6 +119,7 @@ mod tests {
         assert_eq!(Route::named("fp8kv").unwrap(), FP8_KV);
         assert_eq!(Route::named("nvfp4kv").unwrap(), NVFP4_KV);
         assert_eq!(Route::named("int4").unwrap(), INT4);
+        assert_eq!(Route::named("simtp4").unwrap(), SIM_TP4);
         assert!(Route::named("fp8").is_err());
     }
 }

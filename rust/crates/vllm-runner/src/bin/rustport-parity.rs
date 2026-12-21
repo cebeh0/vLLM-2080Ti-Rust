@@ -24,7 +24,7 @@
 //! the same arguments.
 //!
 //! Usage: rustport-parity --requests REF.jsonl --out OUT.jsonl
-//!            [--route fp8kv|nvfp4kv|int4] [--model-dir DIR] [--triton-aot DIR]
+//!            [--route fp8kv|nvfp4kv|int4|simtp4] [--model-dir DIR] [--triton-aot DIR]
 //!            [--humming-aot DIR] [--devices 0,1] [--num-blocks N]
 //!            [--only ID,...] [--record]
 //!
@@ -34,6 +34,10 @@
 //! A route with one shared block pool uses the reference run's block
 //! count, so the kernels see the same cache sizes; `--num-blocks` sets
 //! another.
+//!
+//! Route `simtp4` (TP4 with DCP2 on two GPUs, `--devices 0,1,0,1`) needs a
+//! build with feature `sim-tp`: ranks that share a GPU exchange the TP
+//! group's tensors through the host, as the simulated reference does.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -63,7 +67,7 @@ struct Args {
 }
 
 const USAGE: &str = "usage: rustport-parity --requests REF.jsonl --out OUT.jsonl \
-[--route fp8kv|nvfp4kv|int4] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
+[--route fp8kv|nvfp4kv|int4|simtp4] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
 [--devices 0,1] [--num-blocks N] [--only ID,...] [--record]";
 
 fn parse_args() -> Result<Args> {

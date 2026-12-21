@@ -43,6 +43,27 @@ pub struct RankSetup<'a> {
     pub route: Route,
 }
 
+/// The TP communicator of this rank: NCCL, as in the reference. Ranks that
+/// share a GPU (simulated TP4 on two GPUs, Phase 4, Baustein 8) get the host
+/// collectives of a test build with feature `sim-tp`; NCCL refuses two ranks
+/// of one communicator on one GPU.
+fn tp_communicator(group: &ProcessGroup, devices: &[i32]) -> Result<TpCommunicator> {
+    let shared = devices
+        .iter()
+        .enumerate()
+        .any(|(i, d)| devices[..i].contains(d));
+    if shared {
+        #[cfg(feature = "sim-tp")]
+        return TpCommunicator::new_simulated(group, devices);
+        #[cfg(not(feature = "sim-tp"))]
+        return Err(vllm_sys::Error::new(format!(
+            "devices {devices:?}: ranks share a GPU, which only a test build with feature \
+             sim-tp simulates"
+        )));
+    }
+    TpCommunicator::new(group, devices)
+}
+
 /// `ModelConfig.seed`: the route keeps vLLM's default 0 (server log of
 /// `p2-ref-a`, "seed=0").
 const ENGINE_SEED: u64 = 0;
@@ -93,7 +114,7 @@ impl RankSetup<'_> {
         // The reference worker's torch.cuda.set_device: the FlashQLA
         // prefill launches on the current device.
         cuda::set_device(device_index)?;
-        let comm = TpCommunicator::new(self.group, self.devices)?;
+        let comm = tp_communicator(self.group, self.devices)?;
         // initialize_model_parallel builds the DCP groups after the TP
         // group; a group of one rank has no communicator.
         let dcp = match self.route.dcp_size {
