@@ -1,0 +1,815 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The scheduler (`v1/core/sched/scheduler.py` with `async_scheduler.py`)
+//! for the configurations the launcher's routes run: first come, first
+//! served; asynchronous scheduling with one sampled token per step and one
+//! pipeline stage; chunked prefill with the long-prefill threshold; Mamba
+//! `align` splits; preemption by recompute.
+//!
+//! The engine core runs it with two steps in flight
+//! (`step_with_batch_queue`): step N+1 is planned before the output of N is
+//! back. A request whose last chunk ends its tokens holds a placeholder for
+//! the token being sampled, so the next plan already decodes it; a request
+//! that stops is planned once more before its output says so (the extra
+//! step), except at `max_tokens`, which the plan foresees; and a finished
+//! request's id reaches the worker with the plan after the one that
+//! reported its end.
+//!
+//! [`SchedulerConfig`] has no way to express what the routes do not use:
+//! speculative decoding and its lookahead, KV and encoder connectors, LoRA,
+//! encoder inputs (images, Part C), structured output, streaming input,
+//! pause states, data-parallel prefill throttling, a prefill interval,
+//! cache-aware admission, the adaptive threshold, the priority policy and
+//! synchronous scheduling. Requests never hold blocks while waiting, so
+//! the waiting queues of the reference that need connectors or streaming
+//! input are not carried either.
+
+mod output;
+mod stop;
+
+pub use output::{
+    CachedRequestData, EngineCoreOutput, ModelRunnerOutput, NewRequestData, SchedulerOutput,
+};
+pub use stop::{check_sequence_repetition, check_stop};
+
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt;
+
+use crate::kv::{
+    AllocateArgs, GroupKind, KvBlocks, KvCacheConfig, KvCacheManager, KvError, ManagerConfig,
+};
+use crate::request::{Request, RequestStatus};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SchedError {
+    Kv(KvError),
+    /// A configuration the port does not carry (see the module).
+    Unsupported(String),
+    /// A configuration or call the reference rejects, or a broken
+    /// invariant.
+    Invalid(String),
+}
+
+impl fmt::Display for SchedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Kv(e) => write!(f, "{e}"),
+            Self::Unsupported(what) => write!(f, "unsupported scheduler configuration: {what}"),
+            Self::Invalid(what) => write!(f, "invalid scheduler call: {what}"),
+        }
+    }
+}
+
+impl std::error::Error for SchedError {}
+
+impl From<KvError> for SchedError {
+    fn from(e: KvError) -> Self {
+        Self::Kv(e)
+    }
+}
+
+fn invalid(what: impl Into<String>) -> SchedError {
+    SchedError::Invalid(what.into())
+}
+
+/// The scheduler's settings (`SchedulerConfig`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchedulerConfig {
+    /// `max_num_seqs`: the worker's request slots.
+    pub max_num_seqs: usize,
+    /// `max_num_active_seqs`: admissions into the running set; `None`
+    /// admits `max_num_seqs`.
+    pub max_num_active_seqs: Option<usize>,
+    pub max_num_batched_tokens: usize,
+    /// The token budget of a step; `None` is `max_num_batched_tokens`.
+    pub max_num_scheduled_tokens: Option<usize>,
+    /// The most tokens a prefill chunk gets while more than one request
+    /// is running or waiting; 0 is off.
+    pub long_prefill_token_threshold: usize,
+    pub enable_chunked_prefill: bool,
+    /// `scheduler_reserve_full_isl`: admit a waiting request only if its
+    /// whole sequence fits in the cache.
+    pub scheduler_reserve_full_isl: bool,
+}
+
+/// `math.lcm` of two block sizes.
+fn lcm(a: usize, b: usize) -> usize {
+    fn gcd(a: usize, b: usize) -> usize {
+        if b == 0 {
+            a
+        } else {
+            gcd(b, a % b)
+        }
+    }
+    a / gcd(a, b) * b
+}
+
+#[derive(Debug)]
+pub struct Scheduler {
+    config: SchedulerConfig,
+    max_model_len: usize,
+    max_num_scheduled_tokens: usize,
+    max_num_active_reqs: usize,
+    /// `mamba_block_size` when Mamba groups cache in `align` mode
+    /// (`need_mamba_block_aligned_split`).
+    mamba_align_block: Option<usize>,
+    needs_kv_cache_zeroing: bool,
+    kv: KvCacheManager,
+    requests: HashMap<String, Request>,
+    waiting: VecDeque<String>,
+    running: Vec<String>,
+    finished_req_ids: BTreeSet<String>,
+    reset_preempted_req_ids: BTreeSet<String>,
+    current_step: u64,
+}
+
+impl Scheduler {
+    pub fn new(
+        config: SchedulerConfig,
+        kv_config: KvCacheConfig,
+        settings: &ManagerConfig,
+    ) -> Result<Self, SchedError> {
+        let max_model_len = settings.max_model_len;
+        // `SchedulerConfig.verify_max_model_len`, and the fields' bounds.
+        if config.max_num_seqs == 0 || config.max_num_batched_tokens == 0 {
+            return Err(invalid(
+                "max_num_seqs and max_num_batched_tokens must be positive",
+            ));
+        }
+        if config.max_num_batched_tokens < max_model_len && !config.enable_chunked_prefill {
+            return Err(invalid(format!(
+                "max_num_batched_tokens ({}) is smaller than max_model_len ({max_model_len}) \
+                 without chunked prefill",
+                config.max_num_batched_tokens
+            )));
+        }
+        if config.max_num_batched_tokens < config.max_num_seqs {
+            return Err(invalid(format!(
+                "max_num_batched_tokens ({}) must be at least max_num_seqs ({})",
+                config.max_num_batched_tokens, config.max_num_seqs
+            )));
+        }
+        let max_num_active_reqs = config.max_num_active_seqs.unwrap_or(config.max_num_seqs);
+        if max_num_active_reqs == 0 || max_num_active_reqs > config.max_num_seqs {
+            return Err(invalid(format!(
+                "max_num_active_seqs ({max_num_active_reqs}) must be in 1..=max_num_seqs ({})",
+                config.max_num_seqs
+            )));
+        }
+        if config.long_prefill_token_threshold > max_model_len {
+            return Err(invalid(format!(
+                "long_prefill_token_threshold ({}) cannot be greater than max_model_len \
+                 ({max_model_len})",
+                config.long_prefill_token_threshold
+            )));
+        }
+        let max_num_scheduled_tokens = config
+            .max_num_scheduled_tokens
+            .unwrap_or(config.max_num_batched_tokens);
+        if max_num_scheduled_tokens == 0 {
+            return Err(invalid("max_num_scheduled_tokens must be positive"));
+        }
+        let mamba: Vec<(bool, usize)> = kv_config
+            .groups
+            .iter()
+            .filter_map(|g| match g.kind {
+                GroupKind::Mamba { align } => Some((align, g.block_size)),
+                _ => None,
+            })
+            .collect();
+        let align = mamba.first().is_some_and(|&(align, _)| align);
+        if mamba.iter().any(|&(a, _)| a != align) {
+            return Err(SchedError::Unsupported(
+                "Mamba groups in different cache modes".into(),
+            ));
+        }
+        let mamba_align_block =
+            align.then(|| mamba.iter().fold(1, |acc, &(_, size)| lcm(acc, size)));
+        let needs_kv_cache_zeroing = kv_config.needs_kv_cache_zeroing;
+        let kv = KvCacheManager::new(kv_config, settings)?;
+        Ok(Self {
+            config,
+            max_model_len,
+            max_num_scheduled_tokens,
+            max_num_active_reqs,
+            mamba_align_block,
+            needs_kv_cache_zeroing,
+            kv,
+            requests: HashMap::new(),
+            waiting: VecDeque::new(),
+            running: Vec::new(),
+            finished_req_ids: BTreeSet::new(),
+            reset_preempted_req_ids: BTreeSet::new(),
+            current_step: 0,
+        })
+    }
+
+    pub fn config(&self) -> &SchedulerConfig {
+        &self.config
+    }
+
+    pub fn max_num_scheduled_tokens(&self) -> usize {
+        self.max_num_scheduled_tokens
+    }
+
+    pub fn max_num_active_reqs(&self) -> usize {
+        self.max_num_active_reqs
+    }
+
+    /// The block size `align` splits chunks at, if Mamba groups cache in
+    /// `align` mode.
+    pub fn mamba_align_block(&self) -> Option<usize> {
+        self.mamba_align_block
+    }
+
+    pub fn kv_cache_manager(&self) -> &KvCacheManager {
+        &self.kv
+    }
+
+    /// An unfinished request.
+    pub fn request(&self, request_id: &str) -> Option<&Request> {
+        self.requests.get(request_id)
+    }
+
+    /// Unfinished requests in no particular order.
+    pub fn requests(&self) -> impl Iterator<Item = &Request> {
+        self.requests.values()
+    }
+
+    pub fn running(&self) -> &[String] {
+        &self.running
+    }
+
+    pub fn waiting(&self) -> impl Iterator<Item = &str> {
+        self.waiting.iter().map(String::as_str)
+    }
+
+    /// Whether a plan is due: unfinished requests, or finished ones the
+    /// worker has not heard of.
+    pub fn has_requests(&self) -> bool {
+        !self.running.is_empty() || !self.waiting.is_empty() || !self.finished_req_ids.is_empty()
+    }
+
+    /// Queues a new request (`add_request`).
+    pub fn add_request(&mut self, req: Request) -> Result<(), SchedError> {
+        if self.requests.contains_key(&req.request_id) {
+            return Err(invalid(format!("duplicate request id {}", req.request_id)));
+        }
+        if req.num_prompt_tokens() == 0 || req.num_tokens() != req.num_prompt_tokens() {
+            return Err(invalid(format!(
+                "request {} needs a prompt and no outputs",
+                req.request_id
+            )));
+        }
+        if req.status != RequestStatus::Waiting {
+            return Err(invalid(format!(
+                "request {} is not waiting",
+                req.request_id
+            )));
+        }
+        self.waiting.push_back(req.request_id.clone());
+        self.requests.insert(req.request_id.clone(), req);
+        Ok(())
+    }
+
+    /// Finishes requests from outside the scheduler, e.g. aborts
+    /// (`finish_requests`): the ids that were unfinished, in the given
+    /// order. (The reference goes through a set of the ids; with more than
+    /// one id its order, and so the order of the freed blocks, is Python's
+    /// set order.)
+    pub fn finish_requests(
+        &mut self,
+        request_ids: &[&str],
+        status: RequestStatus,
+    ) -> Result<Vec<String>, SchedError> {
+        if !status.is_finished() {
+            return Err(invalid(format!("{status:?} is not a finished status")));
+        }
+        let mut valid: Vec<String> = Vec::new();
+        for &id in request_ids {
+            if valid.iter().any(|v| v == id) {
+                continue;
+            }
+            if self
+                .requests
+                .get(id)
+                .is_some_and(|r| !r.status.is_finished())
+            {
+                valid.push(id.to_owned());
+            }
+        }
+        let running: HashSet<&str> = valid
+            .iter()
+            .filter(|id| self.requests[id.as_str()].status == RequestStatus::Running)
+            .map(String::as_str)
+            .collect();
+        let waiting: HashSet<&str> = valid
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !running.contains(id))
+            .collect();
+        self.running.retain(|id| !running.contains(id.as_str()));
+        self.waiting.retain(|id| !waiting.contains(id.as_str()));
+        for id in &valid {
+            if let Some(req) = self.requests.get_mut(id) {
+                req.status = status;
+            }
+            self.free_request(id);
+        }
+        Ok(valid)
+    }
+
+    /// `_free_request`: the worker learns of the end with the next plan.
+    fn free_request(&mut self, request_id: &str) {
+        self.finished_req_ids.insert(request_id.to_owned());
+        self.kv.free(request_id);
+        self.requests.remove(request_id);
+    }
+
+    /// `_preempt_request`: the request gives up its blocks and waits at the
+    /// queue's head to be computed again. Output still in flight is stale:
+    /// it is appended when it arrives, and the request waits for it.
+    fn preempt_request(&mut self, request_id: &str) -> Result<(), SchedError> {
+        let req = self
+            .requests
+            .get_mut(request_id)
+            .ok_or_else(|| invalid(format!("no request {request_id} to preempt")))?;
+        if req.status != RequestStatus::Running {
+            return Err(invalid(format!(
+                "only running requests can be preempted, {request_id} is {:?}",
+                req.status
+            )));
+        }
+        self.kv.free(request_id);
+        req.status = RequestStatus::Preempted;
+        req.num_computed_tokens = 0;
+        req.num_stale_output_tokens = req.num_in_flight_tokens;
+        req.num_output_placeholders = 0;
+        req.num_preemptions += 1;
+        self.waiting.push_front(request_id.to_owned());
+        self.reset_preempted_req_ids.insert(request_id.to_owned());
+        Ok(())
+    }
+
+    /// `_mamba_block_aligned_split`: clips a prefill chunk so that it ends
+    /// where the Mamba state must be cached: at a block boundary, at the
+    /// last cacheable boundary of the request, or at a shared-prefix
+    /// junction. The prompt's last chunk is exempt from the alignment. A
+    /// block wider than the prefill limit advances in sub-block chunks and
+    /// re-aligns at the next boundary. (No partial-hash hits, prefill
+    /// checkpoint blocks or eagle block drop in the port: the checkpoint at
+    /// the prompt's partial tail and the internal checkpoint do not occur.)
+    fn mamba_block_aligned_split(
+        &self,
+        req: &Request,
+        num_new_tokens: usize,
+        num_new_local_computed_tokens: usize,
+        block_size: usize,
+    ) -> usize {
+        let start = req.num_computed_tokens + num_new_local_computed_tokens;
+        // Resumed requests replay their outputs too.
+        let prefill_end = req.num_prompt_tokens().max(req.num_tokens() - 1);
+        if start >= prefill_end {
+            return num_new_tokens;
+        }
+        // `get_mamba_prefill_checkpoint_position(num_tokens, block_size)`:
+        // the last token is recomputed for its logits.
+        let last_cache_position = (req.num_tokens() - 1) / block_size * block_size;
+        let mut end = start + num_new_tokens;
+        if end < prefill_end {
+            let mut max_prefill_tokens = self.max_num_scheduled_tokens;
+            let threshold = self.config.long_prefill_token_threshold;
+            if threshold > 0 {
+                max_prefill_tokens = max_prefill_tokens.min(threshold);
+            }
+            let aligned_end = end / block_size * block_size;
+            if aligned_end > start || block_size <= max_prefill_tokens {
+                end = aligned_end;
+            }
+        }
+        let next_block_boundary = (start / block_size + 1) * block_size;
+        let junction = req.shared_prefix_boundary;
+        let stops = [
+            // A chunk starting mid-block stops at the boundary.
+            if start % block_size != 0 {
+                next_block_boundary
+            } else {
+                0
+            },
+            last_cache_position,
+            // A shared-prefix junction, floored to a block.
+            if start < junction && junction < end {
+                start + (junction - start) / block_size * block_size
+            } else {
+                0
+            },
+        ];
+        end = stops
+            .into_iter()
+            .filter(|&s| start < s && s < end)
+            .min()
+            .unwrap_or(end);
+        end.saturating_sub(start)
+    }
+
+    /// Plans a step (`schedule`): first the running requests in order,
+    /// preempting from the back when the cache is full, then, if nobody was
+    /// preempted, waiting requests from the front while slots, budget and
+    /// blocks last.
+    pub fn schedule(&mut self) -> Result<SchedulerOutput, SchedError> {
+        self.current_step += 1;
+        let mut token_budget = self.max_num_scheduled_tokens;
+        let mut input_budget = self.config.max_num_batched_tokens;
+        let mut scheduled_new: Vec<String> = Vec::new();
+        let mut scheduled_running: Vec<String> = Vec::new();
+        let mut num_preempted = 0usize;
+        let mut new_blocks_of: HashMap<String, KvBlocks> = HashMap::new();
+        let mut num_scheduled: Vec<(String, usize)> = Vec::new();
+        self.kv.new_step_starts();
+
+        let num_eligible_reqs = self.running.len() + self.waiting.len();
+        let threshold = if self.config.enable_chunked_prefill && num_eligible_reqs > 1 {
+            self.config.long_prefill_token_threshold
+        } else {
+            0
+        };
+
+        // The running requests.
+        let mut req_index = 0;
+        while req_index < self.running.len() && token_budget > 0 {
+            if input_budget == 0 {
+                break;
+            }
+            let id = self.running[req_index].clone();
+            let req = self
+                .requests
+                .get(&id)
+                .ok_or_else(|| invalid(format!("running request {id} is unknown")))?;
+            // The token in flight reaches max_tokens: no extra step.
+            if req.num_output_placeholders > 0
+                && req.num_computed_tokens + 2
+                    >= (req.num_prompt_tokens() + req.num_output_placeholders)
+                        .saturating_add(req.stop.max_tokens)
+            {
+                req_index += 1;
+                continue;
+            }
+            if self.current_step < req.next_decode_eligible_step {
+                req_index += 1;
+                continue;
+            }
+            let mut n = (req.num_tokens() + req.num_output_placeholders)
+                .checked_sub(req.num_computed_tokens)
+                .ok_or_else(|| invalid(format!("{id} computed past its tokens")))?;
+            if 0 < threshold && threshold < n {
+                n = threshold;
+            }
+            n = n.min(token_budget).min(input_budget);
+            // One sampled token per step must still fit.
+            let room = self
+                .max_model_len
+                .checked_sub(req.num_computed_tokens + 1)
+                .ok_or_else(|| invalid(format!("{id} computed past max_model_len")))?;
+            n = n.min(room);
+            if let Some(block_size) = self.mamba_align_block {
+                n = self.mamba_block_aligned_split(req, n, 0, block_size);
+            }
+            if n == 0 {
+                req_index += 1;
+                continue;
+            }
+            let mut new_blocks = None;
+            loop {
+                let req = &self.requests[&id];
+                if let Some(blocks) = self.kv.allocate_slots(req, n, AllocateArgs::default())? {
+                    new_blocks = Some(blocks);
+                    break;
+                }
+                // The cache is full: preempt the last running request.
+                let victim = self
+                    .running
+                    .pop()
+                    .ok_or_else(|| invalid("no running request to preempt"))?;
+                self.preempt_request(&victim)?;
+                num_preempted += 1;
+                if victim == id {
+                    break;
+                }
+            }
+            let Some(blocks) = new_blocks else {
+                break;
+            };
+            scheduled_running.push(id.clone());
+            new_blocks_of.insert(id.clone(), blocks);
+            num_scheduled.push((id, n));
+            token_budget -= n;
+            input_budget -= n;
+            req_index += 1;
+        }
+
+        // The waiting requests, unless the cache is short.
+        if num_preempted == 0 {
+            let mut skipped: Vec<String> = Vec::new();
+            loop {
+                if self.running.len() >= self.max_num_active_reqs || token_budget == 0 {
+                    break;
+                }
+                let Some(id) = self.waiting.front().cloned() else {
+                    break;
+                };
+                if input_budget == 0 {
+                    break;
+                }
+                let req = self
+                    .requests
+                    .get(&id)
+                    .ok_or_else(|| invalid(format!("waiting request {id} is unknown")))?;
+                // Output from before a preemption is still in flight.
+                if req.num_stale_output_tokens > 0 {
+                    self.waiting.pop_front();
+                    skipped.push(id);
+                    continue;
+                }
+                let (hit, num_new_local_computed_tokens, num_computed_tokens) =
+                    if req.num_computed_tokens == 0 {
+                        let hit = self.kv.get_computed_blocks(req, None);
+                        let n = hit.num_computed_tokens;
+                        (Some(hit), n, n)
+                    } else {
+                        (None, 0, req.num_computed_tokens)
+                    };
+                let hit_blocks = match hit {
+                    Some(hit) => {
+                        if let Some(r) = self.requests.get_mut(&id) {
+                            r.shared_prefix_boundary = hit.shared_prefix_boundary;
+                        }
+                        Some(hit.blocks)
+                    }
+                    None => None,
+                };
+                let req = &self.requests[&id];
+                let request_token_budget = token_budget.min(input_budget);
+                let mut n = req
+                    .num_tokens()
+                    .checked_sub(num_computed_tokens)
+                    .ok_or_else(|| invalid(format!("{id}: hit past its tokens")))?;
+                if 0 < threshold && threshold < n {
+                    n = threshold;
+                }
+                if !self.config.enable_chunked_prefill && n > request_token_budget {
+                    break;
+                }
+                n = n.min(request_token_budget);
+                if n == 0 {
+                    return Err(invalid(format!("{id}: nothing to schedule")));
+                }
+                if let Some(block_size) = self.mamba_align_block {
+                    n = self.mamba_block_aligned_split(
+                        req,
+                        n,
+                        num_new_local_computed_tokens,
+                        block_size,
+                    );
+                    if n == 0 {
+                        break;
+                    }
+                }
+                let args = AllocateArgs {
+                    num_new_computed_tokens: num_new_local_computed_tokens,
+                    new_computed_blocks: hit_blocks.as_deref(),
+                    num_lookahead_tokens: 0,
+                    delay_cache_blocks: false,
+                    full_sequence_must_fit: self.config.scheduler_reserve_full_isl,
+                    reserved_blocks: 0,
+                    has_scheduled_reqs: !self.running.is_empty(),
+                };
+                if self.kv.allocate_slots(req, n, args)?.is_none() {
+                    break;
+                }
+                self.waiting.pop_front();
+                self.running.push(id.clone());
+                let req = self
+                    .requests
+                    .get_mut(&id)
+                    .ok_or_else(|| invalid(format!("waiting request {id} is unknown")))?;
+                if !matches!(
+                    req.status,
+                    RequestStatus::Waiting | RequestStatus::Preempted
+                ) {
+                    return Err(invalid(format!("{id}: invalid status {:?}", req.status)));
+                }
+                req.status = RequestStatus::Running;
+                req.num_computed_tokens = num_computed_tokens;
+                scheduled_new.push(id.clone());
+                new_blocks_of.insert(id.clone(), self.kv.get_blocks(&id));
+                num_scheduled.push((id, n));
+                token_budget -= n;
+                input_budget -= n;
+            }
+            // Skipped requests keep their places.
+            for id in skipped.into_iter().rev() {
+                self.waiting.push_front(id);
+            }
+        }
+
+        let total_num_scheduled_tokens = num_scheduled.iter().map(|(_, n)| n).sum();
+        debug_assert!(total_num_scheduled_tokens <= self.max_num_scheduled_tokens);
+        debug_assert!(self.running.len() <= self.config.max_num_seqs);
+        let scheduled_new_reqs = scheduled_new
+            .iter()
+            .map(|id| {
+                let req = &self.requests[id];
+                NewRequestData {
+                    req_id: id.clone(),
+                    prefill_token_ids: req.all_token_ids().to_vec(),
+                    block_ids: new_blocks_of.remove(id).unwrap_or_default(),
+                    num_computed_tokens: req.num_computed_tokens,
+                }
+            })
+            .collect();
+        let scheduled_cached_reqs = scheduled_running
+            .iter()
+            .map(|id| {
+                let req = &self.requests[id];
+                let blocks = new_blocks_of.remove(id).unwrap_or_default();
+                CachedRequestData {
+                    req_id: id.clone(),
+                    new_block_ids: blocks.iter().any(|g| !g.is_empty()).then_some(blocks),
+                    num_computed_tokens: req.num_computed_tokens,
+                    num_output_tokens: req.num_output_tokens() + req.num_output_placeholders,
+                }
+            })
+            .collect();
+        // Only KV connectors read the boundary states.
+        self.kv.take_boundary_state_offloads();
+        let zero = self.kv.take_new_block_ids();
+        let new_block_ids_to_zero =
+            (self.needs_kv_cache_zeroing && !zero.is_empty()).then_some(zero);
+        let output = SchedulerOutput {
+            scheduled_new_reqs,
+            scheduled_cached_reqs,
+            num_scheduled_tokens: num_scheduled,
+            total_num_scheduled_tokens,
+            preempted_req_ids: std::mem::take(&mut self.reset_preempted_req_ids),
+            finished_req_ids: std::mem::take(&mut self.finished_req_ids),
+            new_block_ids_to_zero,
+        };
+
+        // `_update_after_schedule`: the scheduled tokens count as computed
+        // and in flight; a request past its last chunk gets a placeholder
+        // for the token being sampled.
+        for (id, n) in &output.num_scheduled_tokens {
+            let req = self
+                .requests
+                .get_mut(id)
+                .ok_or_else(|| invalid(format!("scheduled request {id} is unknown")))?;
+            req.num_computed_tokens += n;
+            req.num_in_flight_tokens += n;
+            req.is_prefill_chunk =
+                req.num_computed_tokens < req.num_tokens() + req.num_output_placeholders;
+            if !req.is_prefill_chunk {
+                req.num_output_placeholders += 1;
+                req.next_decode_eligible_step = self.current_step + 1;
+            }
+        }
+        Ok(output)
+    }
+
+    /// Takes a step's output back (`update_from_output`): appends the
+    /// sampled tokens, checks them for a stop, publishes the states the
+    /// step completed and frees finished requests. Returns the outputs in
+    /// plan order.
+    pub fn update_from_output(
+        &mut self,
+        scheduler_output: &SchedulerOutput,
+        model_output: &ModelRunnerOutput,
+    ) -> Result<Vec<EngineCoreOutput>, SchedError> {
+        let rows: HashMap<&str, usize> = model_output
+            .req_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        let mut stopped_running: HashSet<String> = HashSet::new();
+        let mut stopped_preempted: HashSet<String> = HashSet::new();
+        let mut outputs = Vec::new();
+        for (id, num_tokens_scheduled) in &scheduler_output.num_scheduled_tokens {
+            // Finished (and aborted) requests are gone.
+            let Some(req) = self.requests.get_mut(id) else {
+                continue;
+            };
+            req.num_in_flight_tokens = req
+                .num_in_flight_tokens
+                .checked_sub(*num_tokens_scheduled)
+                .ok_or_else(|| invalid(format!("{id}: more tokens back than in flight")))?;
+            let mut stale = false;
+            if req.num_stale_output_tokens > 0 {
+                stale = true;
+                req.num_stale_output_tokens = req
+                    .num_stale_output_tokens
+                    .checked_sub(*num_tokens_scheduled)
+                    .ok_or_else(|| invalid(format!("{id}: stale share underflow")))?;
+            }
+            if req.status.is_finished() {
+                continue;
+            }
+            let row = *rows
+                .get(id.as_str())
+                .ok_or_else(|| invalid(format!("{id} has no row in the worker's output")))?;
+            let mut new_token_ids = if model_output.sampled_token_ids.is_empty() {
+                Vec::new()
+            } else {
+                model_output
+                    .sampled_token_ids
+                    .get(row)
+                    .cloned()
+                    .ok_or_else(|| invalid(format!("{id}: no sampled row {row}")))?
+            };
+            let status_before_stop = req.status;
+            let mut stopped = false;
+            if !new_token_ids.is_empty() {
+                let has_output_placeholders = req.num_output_placeholders > 0;
+                stopped =
+                    update_request_with_output(req, &mut new_token_ids, stale, self.max_model_len)?;
+                if !stale && status_before_stop == RequestStatus::Running && has_output_placeholders
+                {
+                    // Publish the states the step completed.
+                    let computed = req
+                        .num_computed_tokens
+                        .checked_sub(req.num_in_flight_tokens)
+                        .ok_or_else(|| invalid(format!("{id}: in flight past computed")))?;
+                    self.kv.cache_blocks(req, computed);
+                }
+            }
+            let emit = !new_token_ids.is_empty() || stopped;
+            let finish_reason = if stopped {
+                req.status.finish_reason()
+            } else {
+                None
+            };
+            let stop_reason = req.stop_reason;
+            if stopped {
+                self.free_request(id);
+                if status_before_stop == RequestStatus::Running {
+                    stopped_running.insert(id.clone());
+                } else {
+                    stopped_preempted.insert(id.clone());
+                }
+            }
+            if emit {
+                outputs.push(EngineCoreOutput {
+                    request_id: id.clone(),
+                    new_token_ids,
+                    finish_reason,
+                    stop_reason,
+                    row,
+                });
+            }
+        }
+        if !stopped_running.is_empty() {
+            self.running.retain(|id| !stopped_running.contains(id));
+        }
+        if !stopped_preempted.is_empty() {
+            self.waiting.retain(|id| !stopped_preempted.contains(id));
+        }
+        Ok(outputs)
+    }
+}
+
+/// `_update_request_with_output`: appends the tokens one by one until one
+/// stops the request, drops those after it, and resolves the placeholders
+/// of the returned tokens (stale output had its placeholders dropped with
+/// the preemption). Returns whether the request stopped.
+fn update_request_with_output(
+    req: &mut Request,
+    new_token_ids: &mut Vec<u32>,
+    is_stale: bool,
+    max_model_len: usize,
+) -> Result<bool, SchedError> {
+    let num_new_tokens = new_token_ids.len();
+    let mut stopped = false;
+    for (i, &token) in new_token_ids.iter().enumerate() {
+        req.append_output_token_ids(&[token]);
+        if let Some((status, stop_reason)) = check_stop(req, max_model_len) {
+            req.status = status;
+            req.stop_reason = stop_reason;
+            stopped = true;
+            let num_new = i + 1;
+            // The computed tokens cover all new tokens but the last one.
+            if !is_stale {
+                req.num_computed_tokens -= num_new_tokens - num_new;
+            }
+            new_token_ids.truncate(num_new);
+            break;
+        }
+    }
+    if !is_stale && req.num_output_placeholders > 0 {
+        req.num_output_placeholders = req
+            .num_output_placeholders
+            .checked_sub(num_new_tokens)
+            .ok_or_else(|| invalid(format!("{}: more tokens than placeholders", req.request_id)))?;
+    }
+    Ok(stopped)
+}
