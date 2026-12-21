@@ -561,6 +561,23 @@ int32_t vs_cuda_reset_peak_memory_stats(int32_t device) {
   return guarded([&] { c10::cuda::CUDACachingAllocator::resetPeakStats(cuda_index(device)); });
 }
 
+int32_t vs_cuda_mem_get_info(int32_t device, int64_t* free_bytes, int64_t* total_bytes) {
+  return guarded([&] {
+    require(free_bytes != nullptr && total_bytes != nullptr, "out is null");
+    // torch.cuda.mem_get_info: cudaMemGetInfo under a guard for the device.
+    const c10::cuda::CUDAGuard guard(cuda_index(device));
+    size_t free = 0;
+    size_t total = 0;
+    cuda_check(cudaMemGetInfo(&free, &total), "cudaMemGetInfo");
+    *free_bytes = static_cast<int64_t>(free);
+    *total_bytes = static_cast<int64_t>(total);
+  });
+}
+
+int32_t vs_cuda_empty_cache(void) {
+  return guarded([&] { c10::cuda::CUDACachingAllocator::emptyCache(); });
+}
+
 int32_t vs_cuda_sleep(int64_t cycles) {
   return guarded([&] {
     require(cycles >= 0, "cycles must not be negative");

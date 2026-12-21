@@ -30,4 +30,16 @@ fn allocator_counters_follow_allocations() {
     cuda::reset_peak_memory_stats(device).unwrap();
     let reset = cuda::memory_stats(device).unwrap();
     assert_eq!(reset.allocated_peak_bytes, reset.allocated_bytes);
+
+    // empty_cache gives the unused block back to CUDA: the allocator
+    // reserves less, and CUDA reports at least the block's bytes more free.
+    let held = cuda::mem_get_info(device).unwrap();
+    assert!(held.free_bytes > 0 && held.free_bytes <= held.total_bytes);
+    cuda::empty_cache().unwrap();
+    let emptied = cuda::memory_stats(device).unwrap();
+    assert!(emptied.reserved_bytes <= after.reserved_bytes - BYTES);
+    let released = cuda::mem_get_info(device).unwrap();
+    assert_eq!(released.total_bytes, held.total_bytes);
+    assert!(released.free_bytes - held.free_bytes >= BYTES);
+    assert!(cuda::mem_get_info(-1).is_err());
 }

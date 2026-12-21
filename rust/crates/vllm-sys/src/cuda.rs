@@ -94,6 +94,33 @@ pub fn reset_peak_memory_stats(device: i32) -> Result<()> {
     check(unsafe { ffi::vs_cuda_reset_peak_memory_stats(device) })
 }
 
+/// Free and total memory of a device as CUDA reports them to every process
+/// (`torch.cuda.mem_get_info`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemInfo {
+    pub free_bytes: i64,
+    pub total_bytes: i64,
+}
+
+/// `torch.cuda.mem_get_info(device)`.
+pub fn mem_get_info(device: i32) -> Result<MemInfo> {
+    let (mut free_bytes, mut total_bytes) = (0, 0);
+    // SAFETY: both are valid out-pointers; the shim checks the device index.
+    let status = unsafe { ffi::vs_cuda_mem_get_info(device, &mut free_bytes, &mut total_bytes) };
+    check(status)?;
+    Ok(MemInfo {
+        free_bytes,
+        total_bytes,
+    })
+}
+
+/// `torch.cuda.empty_cache()`: hands the caching allocator's unused blocks
+/// back to CUDA, so that [`mem_get_info`] sees them free.
+pub fn empty_cache() -> Result<()> {
+    // SAFETY: no arguments.
+    check(unsafe { ffi::vs_cuda_empty_cache() })
+}
+
 /// `torch.cuda._sleep(cycles)`: launches a kernel on the current stream that
 /// spins for `cycles` GPU clock cycles. Used to hold a stream busy, e.g. to
 /// test ordering between streams.

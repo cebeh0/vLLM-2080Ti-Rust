@@ -143,12 +143,26 @@ impl ProcessGroup {
 
     /// `dist.broadcast` from `src`: every rank receives the bytes that rank
     /// `src` passes. The other ranks' `data` is ignored.
+    ///
+    /// From rank 0 the bytes go straight down the links, so rank 0 never
+    /// waits for another rank to arrive: the engine hands each step's plan
+    /// to the other ranks this way, which block in their read until it
+    /// comes. From another rank the bytes travel through rank 0.
     pub fn broadcast(&self, src: usize, data: &[u8]) -> Result<Vec<u8>> {
         if src >= self.world_size {
             return Err(Error::new(format!(
                 "rank {src} is outside a group of {}",
                 self.world_size
             )));
+        }
+        if src == 0 {
+            if self.rank == 0 {
+                for (i, link) in self.links.iter().enumerate() {
+                    send(link, data).map_err(|e| link_error(i + 1, &e))?;
+                }
+                return Ok(data.to_vec());
+            }
+            return recv(&self.links[0]).map_err(|e| link_error(0, &e));
         }
         let mine = if self.rank == src { data } else { &[] };
         let mut all = self.all_gather(mine)?;
@@ -610,9 +624,15 @@ mod tests {
             let rank = group.rank();
             let gathered = group.all_gather_u64(10 + rank as u64)?;
             let sent = group.broadcast(2, &[rank as u8; 4])?;
+            // Broadcasts from rank 0 queue up in the links: rank 0 sends
+            // all three before any other rank reads.
+            let plans = (0..3u8)
+                .map(|n| group.broadcast(0, &[n, rank as u8]))
+                .collect::<Result<Vec<_>>>()?;
             let lines = group.all_gather_strings(&[format!("rank {rank}")])?;
             let ok = gathered == [10, 11, 12]
                 && sent == [2, 2, 2, 2]
+                && plans == [[0, 0], [1, 0], [2, 0]]
                 && lines == [["rank 0"], ["rank 1"], ["rank 2"]];
             // Rank 0 learns whether every rank saw the right values.
             let all_ok = group.all_gather(&[u8::from(ok)])?;

@@ -86,6 +86,12 @@ int32_t vs_cuda_current_device(int32_t* out);
 int32_t vs_cuda_multi_processor_count(int32_t device, int32_t* out);
 int32_t vs_cuda_memory_stats(int32_t device, vs_memory_stats* out);
 int32_t vs_cuda_reset_peak_memory_stats(int32_t device);
+// torch.cuda.mem_get_info(device): free and total bytes of the device
+// (cudaMemGetInfo), as every process sees them.
+int32_t vs_cuda_mem_get_info(int32_t device, int64_t* free_bytes, int64_t* total_bytes);
+// torch.cuda.empty_cache(): returns the caching allocator's unused blocks
+// to CUDA.
+int32_t vs_cuda_empty_cache(void);
 // at::cuda::sleep: launches a kernel that spins for the given number of GPU
 // clock cycles on the current stream (torch.cuda._sleep).
 int32_t vs_cuda_sleep(int64_t cycles);
