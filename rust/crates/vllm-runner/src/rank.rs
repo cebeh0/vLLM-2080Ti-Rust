@@ -77,10 +77,11 @@ impl RankSetup<'_> {
             ngram_eos_token_id: ngram_eos_token_id(self.config)?,
             ngram_context_len: usize::try_from(self.config.ngram_size - 1)
                 .map_err(|_| vllm_sys::Error::new("ngram_size 0"))?,
-            // max_num_seqs 1; the route's sampler; the reasoning parser of
-            // the launcher is qwen4.
+            mamba_align: self.route.mamba_align,
+            // A slot per sequence; the route's sampler; the reasoning parser
+            // of the launcher is qwen4.
             sampler: SamplerConfig {
-                max_num_reqs: 1,
+                max_num_reqs: self.route.max_num_seqs,
                 max_model_len: usize::try_from(self.route.max_model_len)
                     .map_err(|_| vllm_sys::Error::new("negative max_model_len"))?,
                 vocab_size: self.config.vocab_size,

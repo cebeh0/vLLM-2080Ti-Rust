@@ -121,10 +121,11 @@ pub struct LayerCache {
 pub struct ModelStep<'a> {
     /// int32 `[tokens]`.
     pub input_ids: &'a Tensor,
-    /// int32 `[reqs + 1]`.
+    /// int32 `[max_num_seqs + 1]`: the n-gram embedding's query_start_loc,
+    /// whose entries past the step's requests hold the step's tokens.
     pub query_start_loc: &'a Tensor,
-    /// int32 `[reqs, ngram_size - 1]`: each request's tokens before the
-    /// step.
+    /// int32 `[max_num_seqs, ngram_size - 1]`: each request's tokens before
+    /// the step, then rows of eos.
     pub ngram_context: &'a Tensor,
     /// The int64 `[3, tokens]` view of the rope position buffer.
     pub positions: &'a Tensor,

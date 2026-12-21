@@ -2,26 +2,46 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Generation of one request at a time on one TP rank, as the reference's
-//! scheduler and model runner v2 run the parity route (`max_num_seqs` 1,
-//! chunked prefill, no prefix caching, no speculative decoding): each step
-//! schedules `min(remaining prompt, budget)` tokens, then one token per
-//! step; allocates and zeroes the request's blocks; prepares the step's
-//! inputs and metadata; runs the model; and samples only when the prompt is
-//! complete (the reference also samples earlier chunks but discards the
-//! result). The sampler is the reference's ([`Sampler`]) with one slot;
-//! the stop checks are the engine's ([`check_stop`]). Every rank runs the
-//! same steps; the sampled tokens agree because the logits are
+//! The model runner of one TP rank, as the reference's model runner v2 runs
+//! a step of the scheduler (`execute_model` and `sample_tokens`, without
+//! speculative decoding): it drops the state of finished requests and frees
+//! their slots in sorted order, gives each new request the last free slot
+//! (`free_indices.pop()`), orders the step's requests with the decodes
+//! first (`sort_batch_req_ids`), zeroes their new attention pages, prepares
+//! every request's inputs and metadata, runs the model, computes the logits
+//! of each request's last scheduled token and samples every row. The row of
+//! a prompt chunk that does not finish its prompt gives no token: the
+//! reference samples it as well and discards the result, and so does the
+//! port, because a batch's rows decide the sampler's path and its logprob
+//! columns.
+//!
+//! [`Runner::step`] runs the scheduler's plan of one step ([`StepPlan`]).
+//! [`Runner::generate`] runs one request alone, as the reference's
+//! scheduler runs it with chunked prefill and without prefix caching: each
+//! step schedules `min(remaining prompt, budget)` tokens, then one token per
+//! step, until the engine's stop checks ([`check_stop`]) end it. Every rank
+//! runs the same steps; the sampled tokens agree because the logits are
 //! all-gathered and every rank's sampler draws the same numbers.
+//!
+//! With prefix caching the reference keeps the GDN and PLE states in mode
+//! `align`: a request's state lives in the block of its last computed
+//! token, and the runner gathers the state index of every state group into
+//! one buffer (`get_aligned_state_indices_multi_group`, `[state groups,
+//! max_num_seqs, 1]`) whose rows the GDN layers read. The port runs the
+//! requests that stay within their first block of `block_size` tokens,
+//! whose state stays in that block, and rejects longer ones: moving a state
+//! to the next block comes with the block manager (Phase 5, Baustein 3).
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use vllm_model::gdn::{GdnMetadata, GdnRequest};
 use vllm_model::model::{ModelStep, TextModel};
 use vllm_model::ngram::ngram_context;
+use vllm_model::ops;
 use vllm_model::ple::{PleMetadata, PleRequest};
-use vllm_model::qsa::{text_rope_positions, QsaMetadata, QsaRequest};
+use vllm_model::qsa::{text_rope_positions_of, QsaMetadata, QsaRequest};
 use vllm_model::sampler::{
     compute_topk_scores, Logprobs, Sampler, SamplerConfig, SamplingParams, StepRows,
 };
@@ -29,14 +49,20 @@ use vllm_model::Runtime;
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{Error, Result, Tensor};
 
-use crate::blocks::{BlockPools, RequestBlocks};
+use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
 use crate::kv_cache::{GroupRole, KvCache};
 use crate::parity::FinishReason;
 use crate::sample::served_entries;
 use crate::stop::{check_stop, Finished};
 
-/// The sampler's slot: `max_num_seqs` is 1 on the route.
-const SLOT: usize = 0;
+/// The request id under which [`Runner::generate`] runs its request.
+const GENERATE_ID: &str = "generate";
+
+/// `decode_query_len` without speculative decoding.
+const DECODE_QUERY_LEN: i64 = 1;
+
+/// `PAD_SLOT_ID`: the aligned state index of a row without a request.
+const PAD_SLOT_ID: i32 = -1;
 
 /// The scheduler and sampler settings of the route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +75,11 @@ pub struct RunnerConfig {
     pub ngram_eos_token_id: i64,
     /// The tokens of the n-gram context (`ngram_size - 1`).
     pub ngram_context_len: usize,
-    /// The sampler; `max_num_reqs` must be 1.
+    /// Whether the GDN and PLE states are kept in mode `align` (prefix
+    /// caching on, see the module docs).
+    pub mamba_align: bool,
+    /// The sampler; its `max_num_reqs` is `max_num_seqs`, the runner's
+    /// slots.
     pub sampler: SamplerConfig,
 }
 
@@ -61,7 +91,8 @@ pub struct StepRecord {
     pub own_token: i64,
     /// Whether the FlashInfer sampler drew it (else the Gumbel path).
     pub fused: bool,
-    /// sha256 of the bytes of the logits the token was drawn from
+    /// sha256 of the bytes of the request's row of the logits the token
+    /// was drawn from
     /// ([`vllm_model::sampler::SamplerOutput::processed_logits`]).
     pub processed_sha256: String,
 }
@@ -91,6 +122,128 @@ pub struct GenerateRequest<'a> {
     pub record: bool,
 }
 
+/// A request the scheduler admits in a step (`NewRequestData`).
+#[derive(Debug, Clone)]
+pub struct NewRequest {
+    pub id: String,
+    pub prompt_token_ids: Vec<i64>,
+    /// Finalized sampling parameters.
+    pub params: SamplingParams,
+    /// Each KV-cache group's blocks, in table order.
+    pub block_ids: Vec<Vec<i32>>,
+    /// The tokens the scheduler counts as computed: prefix-cache hits,
+    /// which come with the block manager; must be 0.
+    pub num_computed_tokens: i64,
+    /// Teacher forcing: output tokens to commit instead of the sampled
+    /// ones, with their logprobs; past its end the sampled tokens are used.
+    pub forced_output: Option<Vec<i64>>,
+    /// Record each output position's [`StepRecord`].
+    pub record: bool,
+}
+
+/// A running request of a step (`CachedRequestData`).
+#[derive(Debug, Clone)]
+pub struct CachedRequest {
+    pub id: String,
+    /// The tokens the scheduler counts as computed; the runner checks them
+    /// against its own count.
+    pub num_computed_tokens: i64,
+    /// Each group's blocks added in this step, if any.
+    pub new_block_ids: Option<Vec<Vec<i32>>>,
+}
+
+/// One step of the scheduler as the runner reads it (`SchedulerOutput`).
+#[derive(Debug, Clone, Default)]
+pub struct StepPlan {
+    pub new: Vec<NewRequest>,
+    pub cached: Vec<CachedRequest>,
+    /// `num_scheduled_tokens` in the scheduler's order.
+    pub num_scheduled_tokens: Vec<(String, i64)>,
+    /// `finished_req_ids`: the requests whose state the runner drops before
+    /// the step, in any order.
+    pub finished: Vec<String>,
+}
+
+/// What a step sampled for one request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampledRow {
+    pub id: String,
+    /// The request's output token: the forced one if it has one, else the
+    /// sampled one; `None` for a prompt chunk that does not finish the
+    /// prompt.
+    pub token: Option<i64>,
+    /// The token the sampler drew for the row.
+    pub own_token: i64,
+    /// The served top logprobs of the output token, for a request that
+    /// wants them.
+    pub top_logprobs: Option<Vec<(i64, f64)>>,
+    /// The row's [`StepRecord`], for an output token of a request that
+    /// asked for records.
+    pub record: Option<StepRecord>,
+}
+
+/// The runner's state of a request (`RequestState` and the block tables of
+/// its slot).
+#[derive(Debug)]
+struct RequestState {
+    slot: usize,
+    prompt_len: i64,
+    /// The prompt, then the output tokens.
+    tokens: Vec<i64>,
+    num_computed_tokens: i64,
+    /// Each group's blocks, in table order.
+    blocks: Vec<Vec<i32>>,
+    num_logprobs: Option<i64>,
+    forced_output: Option<Vec<i64>>,
+    record: bool,
+}
+
+impl RequestState {
+    fn num_outputs(&self) -> usize {
+        self.tokens.len().saturating_sub(self.prompt_len as usize)
+    }
+
+    /// The runner's `is_prefilling`, cleared for a last prompt chunk of
+    /// one token after earlier ones (`prefill_runs_as_decode`).
+    fn is_prefilling(&self, query_len: i64) -> bool {
+        self.num_computed_tokens < self.prompt_len
+            && !(query_len == 1 && self.num_computed_tokens > 0)
+    }
+
+    /// The request's block of group `g` that holds its state: the first
+    /// (see the module docs).
+    fn state_block(&self, g: usize) -> Result<i32> {
+        self.blocks
+            .get(g)
+            .and_then(|blocks| blocks.first())
+            .copied()
+            .ok_or_else(|| Error::new(format!("a request without a block in group {g}")))
+    }
+}
+
+/// `free_indices` of `RequestState`: a new request takes the last free
+/// slot, a finished one appends its own.
+#[derive(Debug)]
+struct Slots {
+    free: Vec<usize>,
+}
+
+impl Slots {
+    fn new(max_num_reqs: usize) -> Self {
+        Self {
+            free: (0..max_num_reqs).collect(),
+        }
+    }
+
+    fn take(&mut self) -> Option<usize> {
+        self.free.pop()
+    }
+
+    fn give_back(&mut self, slot: usize) {
+        self.free.push(slot);
+    }
+}
+
 /// The runner of one rank.
 #[derive(Debug)]
 pub struct Runner<'m, 'w, 'c> {
@@ -100,9 +253,12 @@ pub struct Runner<'m, 'w, 'c> {
     /// This rank's DCP group, with decode context parallelism.
     dcp: Option<&'m GroupCommunicator>,
     kv: KvCache,
+    /// The block pools [`Runner::generate`] allocates from.
     pools: BlockPools,
     sampler: Sampler,
     config: RunnerConfig,
+    requests: HashMap<String, RequestState>,
+    slots: Slots,
 }
 
 /// The tokens a step schedules: the rest of the prompt up to the budget,
@@ -113,6 +269,15 @@ fn schedule(prompt_len: i64, num_computed_tokens: i64, budget: i64) -> i64 {
     } else {
         1
     }
+}
+
+/// `sort_batch_req_ids` without draft tokens: the requests of
+/// `decode_query_len` tokens first, then by their tokens; ties keep the
+/// scheduler's order (Python's sort is stable).
+fn batch_order(scheduled: &[(String, i64)]) -> Vec<(String, i64)> {
+    let mut order = scheduled.to_vec();
+    order.sort_by_key(|&(_, n)| (n != DECODE_QUERY_LEN, n));
+    order
 }
 
 /// The finish reason the API reports for an engine stop.
@@ -136,11 +301,35 @@ fn sha256_hex(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// The served top logprobs of the first row of `scores`.
-fn served(scores: &Logprobs, num_logprobs: i64) -> Result<Vec<(i64, f64)>> {
-    let ids = scores.token_ids.to_vec::<i64>()?;
-    let logprobs = scores.logprobs.to_vec::<f32>()?;
-    Ok(served_entries(&ids, &logprobs, num_logprobs))
+/// The logprob columns of every row, read back once.
+struct ServedRows {
+    token_ids: Vec<i64>,
+    logprobs: Vec<f32>,
+    columns: usize,
+}
+
+impl ServedRows {
+    fn new(scores: &Logprobs) -> Result<Self> {
+        let columns = *scores
+            .token_ids
+            .sizes()?
+            .last()
+            .ok_or_else(|| Error::new("logprobs without columns"))?;
+        Ok(Self {
+            token_ids: scores.token_ids.to_vec::<i64>()?,
+            logprobs: scores.logprobs.to_vec::<f32>()?,
+            columns: usize::try_from(columns).map_err(|_| Error::new("negative columns"))?,
+        })
+    }
+
+    /// The served top logprobs of row `row`.
+    fn row(&self, row: usize, num_logprobs: i64) -> Result<Vec<(i64, f64)>> {
+        let range = row * self.columns..(row + 1) * self.columns;
+        match (self.token_ids.get(range.clone()), self.logprobs.get(range)) {
+            (Some(ids), Some(logprobs)) => Ok(served_entries(ids, logprobs, num_logprobs)),
+            _ => Err(Error::new(format!("no logprobs for row {row}"))),
+        }
+    }
 }
 
 impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
@@ -170,11 +359,11 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 layout.dcp_rank, layout.dcp_size
             )));
         }
-        if config.sampler.max_num_reqs != 1
+        if config.sampler.max_num_reqs == 0
             || i64::try_from(config.sampler.max_model_len).ok() != Some(config.max_model_len)
         {
             return Err(Error::new(format!(
-                "the runner runs one request in a sampler of max_model_len {}, not {:?}",
+                "the runner needs a sampler with slots and max_model_len {}, not {:?}",
                 config.max_model_len, config.sampler
             )));
         }
@@ -190,6 +379,8 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         Ok(Self {
             pools: kv.block_pools()?,
             sampler: Sampler::new(&config.sampler, rt.device())?,
+            slots: Slots::new(config.sampler.max_num_reqs),
+            requests: HashMap::new(),
             model,
             rt,
             comm,
@@ -209,33 +400,195 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         &mut self.sampler
     }
 
-    /// Generates until the engine's stop checks end the request; its
-    /// blocks go back to the pool afterwards.
-    pub fn generate(&mut self, request: &GenerateRequest<'_>) -> Result<Generation> {
-        let start = Instant::now();
-        let prompt_len = request.prompt_token_ids.len() as i64;
+    /// The slot of a running request.
+    pub fn slot_of(&self, id: &str) -> Option<usize> {
+        self.requests.get(id).map(|r| r.slot)
+    }
+
+    fn state(&self, id: &str) -> Result<&RequestState> {
+        self.requests
+            .get(id)
+            .ok_or_else(|| Error::new(format!("request {id} is not running")))
+    }
+
+    /// Runs one step of the scheduler's plan. Returns a row per scheduled
+    /// request in batch order, none when the plan schedules no tokens.
+    pub fn step(&mut self, plan: &StepPlan) -> Result<Vec<SampledRow>> {
+        // finish_requests, sorted so that every rank frees the slots in the
+        // same order.
+        let mut finished: Vec<&str> = plan.finished.iter().map(String::as_str).collect();
+        finished.sort_unstable();
+        finished.dedup();
+        for id in finished {
+            self.finish_request(id);
+        }
+        let kinds = self.kv.group_kinds();
+        let mut to_zero = vec![Vec::new(); kinds.len()];
+        for new in &plan.new {
+            self.add_request(new, &kinds, &mut to_zero)?;
+        }
+        for cached in &plan.cached {
+            self.update_request(cached, &kinds, &mut to_zero)?;
+        }
+        self.sampler.apply_staged_writes(self.rt)?;
+        let batch = batch_order(&plan.num_scheduled_tokens);
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        // The new attention pages are zeroed before the forward.
+        if to_zero.iter().any(|ids| !ids.is_empty()) {
+            self.kv.zero_blocks(self.rt, &to_zero)?;
+        }
+        let hidden = self.forward(&batch)?;
+        self.sample(&batch, &hidden)
+    }
+
+    /// `_remove_request`: drops the request's state, and its slot goes to
+    /// the end of the free list; an unknown request is ignored, as in the
+    /// reference.
+    fn finish_request(&mut self, id: &str) {
+        if let Some(state) = self.requests.remove(id) {
+            self.slots.give_back(state.slot);
+        }
+    }
+
+    /// `add_requests` for one request; its paged groups' blocks join
+    /// `to_zero`.
+    fn add_request(
+        &mut self,
+        new: &NewRequest,
+        kinds: &[GroupKind],
+        to_zero: &mut [Vec<i32>],
+    ) -> Result<()> {
+        let id = &new.id;
+        let prompt_len = new.prompt_token_ids.len() as i64;
         if prompt_len == 0 {
-            return Err(Error::new("empty prompt"));
+            return Err(Error::new(format!("request {id}: empty prompt")));
         }
         if prompt_len >= self.config.max_model_len {
             return Err(Error::new(format!(
-                "a prompt of {prompt_len} tokens leaves no room in {}",
+                "request {id}: a prompt of {prompt_len} tokens leaves no room in {}",
                 self.config.max_model_len
             )));
         }
-        if request.forced_output.is_some() && request.params.logprob_token_ids.is_some() {
-            return Err(Error::new("forced tokens with logprob_token_ids"));
+        if new.forced_output.is_some() && new.params.logprob_token_ids.is_some() {
+            return Err(Error::new(format!(
+                "request {id}: forced tokens with logprob_token_ids"
+            )));
+        }
+        if new.num_computed_tokens != 0 {
+            return Err(Error::new(format!(
+                "request {id}: {} tokens from the prefix cache; prefix-cache hits come with \
+                 the block manager (Phase 5, Baustein 3)",
+                new.num_computed_tokens
+            )));
+        }
+        if new.block_ids.len() != kinds.len() {
+            return Err(Error::new(format!(
+                "request {id}: blocks of {} groups for {}",
+                new.block_ids.len(),
+                kinds.len()
+            )));
+        }
+        if self.requests.contains_key(id) {
+            return Err(Error::new(format!("request {id} is already running")));
+        }
+        let slot = self.slots.take().ok_or_else(|| {
+            Error::new(format!(
+                "request {id}: all {} slots are taken",
+                self.config.sampler.max_num_reqs
+            ))
+        })?;
+        if let Err(e) = self.sampler.add_request(
+            slot,
+            &new.params,
+            new.prompt_token_ids.len(),
+            &new.prompt_token_ids,
+        ) {
+            self.slots.give_back(slot);
+            return Err(e);
+        }
+        for ((kind, ids), zero) in kinds.iter().zip(&new.block_ids).zip(to_zero.iter_mut()) {
+            if matches!(kind, GroupKind::Paged { .. }) {
+                zero.extend(ids);
+            }
+        }
+        self.requests.insert(
+            id.clone(),
+            RequestState {
+                slot,
+                prompt_len,
+                tokens: new.prompt_token_ids.clone(),
+                num_computed_tokens: 0,
+                blocks: new.block_ids.clone(),
+                num_logprobs: new.params.num_logprobs(),
+                forced_output: new.forced_output.clone(),
+                record: new.record,
+            },
+        );
+        Ok(())
+    }
+
+    /// `update_requests` for one running request: its new blocks; those of
+    /// paged groups join `to_zero`.
+    fn update_request(
+        &mut self,
+        cached: &CachedRequest,
+        kinds: &[GroupKind],
+        to_zero: &mut [Vec<i32>],
+    ) -> Result<()> {
+        let id = &cached.id;
+        let state = self
+            .requests
+            .get_mut(id)
+            .ok_or_else(|| Error::new(format!("request {id} is not running")))?;
+        if cached.num_computed_tokens != state.num_computed_tokens {
+            return Err(Error::new(format!(
+                "request {id}: the scheduler counts {} computed tokens, the runner {}",
+                cached.num_computed_tokens, state.num_computed_tokens
+            )));
+        }
+        if let Some(new_ids) = &cached.new_block_ids {
+            if new_ids.len() != kinds.len() {
+                return Err(Error::new(format!(
+                    "request {id}: new blocks of {} groups for {}",
+                    new_ids.len(),
+                    kinds.len()
+                )));
+            }
+            for (((kind, ids), have), zero) in kinds
+                .iter()
+                .zip(new_ids)
+                .zip(&mut state.blocks)
+                .zip(to_zero.iter_mut())
+            {
+                have.extend(ids);
+                if matches!(kind, GroupKind::Paged { .. }) {
+                    zero.extend(ids);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Generates until the engine's stop checks end the request; its slot
+    /// and blocks are free again afterwards.
+    pub fn generate(&mut self, request: &GenerateRequest<'_>) -> Result<Generation> {
+        let start = Instant::now();
+        if self.requests.contains_key(GENERATE_ID) {
+            return Err(Error::new("a generation is already running"));
         }
         let mut blocks = RequestBlocks::new(&self.kv.group_kinds());
-        let result = self.run(request, &mut blocks);
+        let result = self.generate_steps(request, &mut blocks);
+        self.finish_request(GENERATE_ID);
         blocks.free(&mut self.pools);
         let mut generation = result?;
         generation.wall_s = start.elapsed().as_secs_f64();
         Ok(generation)
     }
 
-    /// The steps of one request; `wall_s` is left to the caller.
-    fn run(
+    /// The steps of [`Runner::generate`]; `wall_s` is left to the caller.
+    fn generate_steps(
         &mut self,
         request: &GenerateRequest<'_>,
         blocks: &mut RequestBlocks,
@@ -245,15 +598,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let max_tokens = max_tokens(params, prompt_len, self.config.max_model_len);
         let max_model_len = usize::try_from(self.config.max_model_len)
             .map_err(|_| Error::new("negative max_model_len"))?;
-        let num_logprobs = params.num_logprobs();
-        self.sampler.add_request(
-            SLOT,
-            params,
-            request.prompt_token_ids.len(),
-            request.prompt_token_ids,
-        )?;
-        self.sampler.apply_staged_writes(self.rt)?;
-        let mut tokens = request.prompt_token_ids.to_vec();
+        let num_groups = self.kv.group_roles().len();
         let mut outputs = Vec::new();
         let mut top_logprobs = Vec::new();
         let mut steps = Vec::new();
@@ -261,59 +606,59 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         loop {
             let query_len = schedule(prompt_len, num_computed, self.config.max_num_batched_tokens);
             let seq_len = num_computed + query_len;
-            // Scheduler: blocks for the step's tokens; the runner zeroes
-            // the new attention pages before the forward.
-            let new_pages = blocks.grow(&mut self.pools, seq_len)?;
-            self.kv.zero_blocks(self.rt, &new_pages)?;
-            let hidden = self.forward(&tokens, prompt_len, num_computed, query_len, blocks)?;
-            num_computed = seq_len;
-            if seq_len < prompt_len {
-                continue;
-            }
-            let device = self.rt.device();
-            let logits_indices = Tensor::from_slice(&[query_len - 1], &[1], device)?;
-            let logits = self
-                .model
-                .compute_logits(self.rt, self.comm, &hidden, &logits_indices)?;
-            let last = usize::try_from(seq_len - 1).map_err(|_| Error::new("empty step"))?;
-            let rows = StepRows::new(vec![SLOT], &[seq_len - 1], &[tokens[last]], device)?;
-            let out = self.sampler.sample(self.rt, &logits, &rows)?;
-            let own_token = *out
-                .sampled
-                .to_vec::<i64>()?
-                .first()
-                .ok_or_else(|| Error::new("the sampler returned no token"))?;
-            let token = match request.forced_output {
-                None => own_token,
-                Some(forced) => *forced.get(outputs.len()).ok_or_else(|| {
-                    Error::new(format!(
-                        "the forced output ends after {} tokens, the request goes on",
-                        forced.len()
-                    ))
-                })?,
+            // The scheduler: blocks for the step's tokens.
+            let held: Vec<usize> = (0..num_groups).map(|g| blocks.group(g).len()).collect();
+            blocks.grow(&mut self.pools, seq_len)?;
+            let added: Vec<Vec<i32>> = held
+                .iter()
+                .enumerate()
+                .map(|(g, &n)| blocks.group(g)[n..].to_vec())
+                .collect();
+            let mut plan = StepPlan {
+                num_scheduled_tokens: vec![(GENERATE_ID.to_string(), query_len)],
+                ..StepPlan::default()
             };
-            if let Some(n) = num_logprobs {
-                let scores = if token == own_token {
-                    out.logprobs
-                        .ok_or_else(|| Error::new("the sampler returned no logprobs"))?
-                } else {
-                    let sampled = Tensor::from_slice(&[token], &[1], device)?;
-                    compute_topk_scores(self.rt, &logits, n, &sampled, None)?
-                };
-                top_logprobs.push(served(&scores, n)?);
-            }
-            if request.record {
-                steps.push(StepRecord {
-                    own_token,
-                    fused: out.fused,
-                    processed_sha256: sha256_hex(&out.processed_logits.to_bytes()?),
+            if num_computed == 0 {
+                plan.new.push(NewRequest {
+                    id: GENERATE_ID.to_string(),
+                    prompt_token_ids: request.prompt_token_ids.to_vec(),
+                    params: params.clone(),
+                    block_ids: added,
+                    num_computed_tokens: 0,
+                    forced_output: request.forced_output.map(<[i64]>::to_vec),
+                    record: request.record,
+                });
+            } else {
+                let any_added = added.iter().any(|ids| !ids.is_empty());
+                plan.cached.push(CachedRequest {
+                    id: GENERATE_ID.to_string(),
+                    num_computed_tokens: num_computed,
+                    new_block_ids: any_added.then_some(added),
                 });
             }
-            self.sampler.commit(SLOT, token)?;
-            tokens.push(token);
+            let row = self
+                .step(&plan)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| Error::new("the step sampled no row"))?;
+            num_computed = seq_len;
+            let Some(token) = row.token else {
+                continue;
+            };
+            if let Some(forced) = request.forced_output {
+                if outputs.len() >= forced.len() {
+                    return Err(Error::new(format!(
+                        "the forced output ends after {} tokens, the request goes on",
+                        forced.len()
+                    )));
+                }
+            }
             outputs.push(token);
+            top_logprobs.extend(row.top_logprobs);
+            steps.extend(row.record);
+            let num_tokens = request.prompt_token_ids.len() + outputs.len();
             if let Some(finished) =
-                check_stop(params, &outputs, tokens.len(), max_tokens, max_model_len)
+                check_stop(params, &outputs, num_tokens, max_tokens, max_model_len)
             {
                 return Ok(Generation {
                     output_token_ids: outputs,
@@ -326,89 +671,170 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         }
     }
 
-    /// One step's forward: `query_len` tokens of `tokens` after
-    /// `num_computed` computed ones.
-    fn forward(
-        &self,
-        tokens: &[i64],
-        prompt_len: i64,
-        num_computed: i64,
-        query_len: i64,
-        blocks: &RequestBlocks,
-    ) -> Result<Tensor> {
+    /// One step's forward over `batch`: the requests in batch order with
+    /// their scheduled tokens.
+    fn forward(&self, batch: &[(String, i64)]) -> Result<Tensor> {
         let device = self.rt.device();
-        let first = usize::try_from(num_computed).map_err(|_| Error::new("negative position"))?;
-        let ids = tokens
-            .get(first..first + query_len as usize)
-            .ok_or_else(|| Error::new("step past the request's tokens"))?
-            .iter()
-            .map(|&t| i32::try_from(t).map_err(|_| Error::new(format!("token id {t}"))))
-            .collect::<Result<Vec<_>>>()?;
-        let input_ids = Tensor::from_slice(&ids, &[query_len], device)?;
-        let query_len_i32 =
-            i32::try_from(query_len).map_err(|_| Error::new("step of more than 2^31 tokens"))?;
-        let query_start_loc = Tensor::from_slice(&[0, query_len_i32], &[2], device)?;
-        let context_len = self.config.ngram_context_len;
-        let context = ngram_context(tokens, first, context_len, self.config.ngram_eos_token_id)?;
-        let ngram = Tensor::from_slice(&context, &[1, context_len as i64], device)?;
-        let positions = text_rope_positions(
-            num_computed,
-            query_len,
-            self.config.max_num_batched_tokens,
-            device,
-        )?;
-        // The runner's is_prefilling, cleared for a last prompt chunk of
-        // one token after earlier ones (prefill_runs_as_decode).
-        let is_prefilling = num_computed < prompt_len && !(query_len == 1 && num_computed > 0);
+        let max_reqs = self.config.sampler.max_num_reqs;
+        if batch.len() > max_reqs {
+            return Err(Error::new(format!(
+                "{} requests in a step of at most {max_reqs}",
+                batch.len()
+            )));
+        }
+        let align_tokens = self.config.mamba_align.then(|| self.kv.layout().block_size);
+        let mut requests = Vec::with_capacity(batch.len());
+        for (id, query_len) in batch {
+            let state = self.state(id)?;
+            let seq_len = state.num_computed_tokens + query_len;
+            if *query_len <= 0 || seq_len > state.tokens.len() as i64 {
+                return Err(Error::new(format!(
+                    "request {id}: {query_len} tokens after {} computed of {}",
+                    state.num_computed_tokens,
+                    state.tokens.len()
+                )));
+            }
+            if seq_len > self.config.max_model_len {
+                return Err(Error::new(format!(
+                    "request {id}: {seq_len} tokens past max_model_len {}",
+                    self.config.max_model_len
+                )));
+            }
+            if let Some(block_size) = align_tokens {
+                if seq_len > block_size {
+                    return Err(Error::new(format!(
+                        "request {id} reaches {seq_len} tokens, past its first block of \
+                         {block_size}: moving the align state comes with the block manager \
+                         (Phase 5, Baustein 3)"
+                    )));
+                }
+            }
+            requests.push((state, *query_len));
+        }
 
+        // The input ids, then the n-gram embedding's query_start_loc and
+        // context, which keep max_num_seqs rows: the unused entries of
+        // query_start_loc hold the step's tokens, unused context rows eos.
+        let context_len = self.config.ngram_context_len;
+        let eos = self.config.ngram_eos_token_id;
+        let eos_i32 = i32::try_from(eos).map_err(|_| Error::new(format!("eos token id {eos}")))?;
+        let mut ids = Vec::new();
+        let mut query_start_loc = vec![0i32];
+        let mut context = Vec::with_capacity(max_reqs * context_len);
+        let mut spans = Vec::with_capacity(requests.len());
+        for &(state, query_len) in &requests {
+            let first = usize::try_from(state.num_computed_tokens)
+                .map_err(|_| Error::new("negative position"))?;
+            let len = usize::try_from(query_len).map_err(|_| Error::new("negative query"))?;
+            for &t in &state.tokens[first..first + len] {
+                ids.push(i32::try_from(t).map_err(|_| Error::new(format!("token id {t}")))?);
+            }
+            let end = i32::try_from(ids.len())
+                .map_err(|_| Error::new("step of more than 2^31 tokens"))?;
+            query_start_loc.push(end);
+            context.extend(ngram_context(&state.tokens, first, context_len, eos)?);
+            spans.push((state.num_computed_tokens, query_len));
+        }
+        let num_tokens = ids.len() as i64;
+        let max_reqs_i64 = max_reqs as i64;
+        let total = *query_start_loc.last().unwrap_or(&0);
+        query_start_loc.resize(max_reqs + 1, total);
+        context.resize(max_reqs * context_len, eos_i32);
+        let input_ids = Tensor::from_slice(&ids, &[num_tokens], device)?;
+        let query_start_loc = Tensor::from_slice(&query_start_loc, &[max_reqs_i64 + 1], device)?;
+        let ngram = Tensor::from_slice(&context, &[max_reqs_i64, context_len as i64], device)?;
+        let positions = text_rope_positions_of(&spans, self.config.max_num_batched_tokens, device)?;
+
+        let roles = self.kv.group_roles();
+        // align: one row of state indices per GDN and PLE group, in group
+        // order; the GDN layers read views of it.
+        let state_groups: Vec<usize> = (0..roles.len())
+            .filter(|&g| matches!(roles[g], GroupRole::Gdn | GroupRole::Ple))
+            .collect();
+        let aligned = match self.config.mamba_align {
+            false => None,
+            true => {
+                let mut values = vec![PAD_SLOT_ID; state_groups.len() * max_reqs];
+                for (k, &g) in state_groups.iter().enumerate() {
+                    for (r, &(state, _)) in requests.iter().enumerate() {
+                        values[k * max_reqs + r] = state.state_block(g)?;
+                    }
+                }
+                Some(Tensor::from_slice(&values, &[values.len() as i64], device)?)
+            }
+        };
+        let ring_group = roles.iter().position(|r| *r == GroupRole::QsaRing);
         let mut gdn = Vec::new();
         let mut ple = None;
         let mut qsa = None;
-        let ring_block = self
-            .kv
-            .group_roles()
-            .iter()
-            .position(|r| *r == GroupRole::QsaRing)
-            .map(|g| blocks.group(g)[0]);
-        for (g, role) in self.kv.group_roles().iter().enumerate() {
-            let state_index = blocks.group(g)[0];
+        for (g, role) in roles.iter().enumerate() {
             match role {
-                GroupRole::Gdn => gdn.push(GdnMetadata::new(
-                    &[GdnRequest {
-                        query_len,
-                        num_computed_tokens: num_computed,
-                        is_prefilling,
-                        state_index,
-                    }],
-                    device,
-                )?),
+                GroupRole::Gdn => {
+                    let gdn_requests = requests
+                        .iter()
+                        .map(|&(state, query_len)| {
+                            Ok(GdnRequest {
+                                query_len,
+                                num_computed_tokens: state.num_computed_tokens,
+                                is_prefilling: state.is_prefilling(query_len),
+                                state_index: state.state_block(g)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    gdn.push(match &aligned {
+                        None => GdnMetadata::new(&gdn_requests, device)?,
+                        Some(buffer) => {
+                            let k = state_groups
+                                .iter()
+                                .position(|&s| s == g)
+                                .ok_or_else(|| Error::new("a GDN group without a state row"))?;
+                            let start = (k * max_reqs) as i64;
+                            let view = ops::slice(
+                                buffer,
+                                0,
+                                Some(start),
+                                Some(start + requests.len() as i64),
+                            )?;
+                            GdnMetadata::with_state_indices(&gdn_requests, view, device)?
+                        }
+                    });
+                }
                 GroupRole::Ple => {
-                    ple = Some(PleMetadata::new(
-                        &[PleRequest {
-                            query_len,
-                            num_computed_tokens: num_computed,
-                            state_index,
-                        }],
-                        device,
-                    )?)
+                    let ple_requests = requests
+                        .iter()
+                        .map(|&(state, query_len)| {
+                            Ok(PleRequest {
+                                query_len,
+                                num_computed_tokens: state.num_computed_tokens,
+                                state_index: state.state_block(g)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    ple = Some(PleMetadata::new(&ple_requests, device)?);
                 }
                 GroupRole::QsaRing => {}
                 GroupRole::QsaMain => {
-                    let ring_block = ring_block
+                    let ring_group = ring_group
                         .ok_or_else(|| Error::new("QSA layers without a raw-key ring"))?;
+                    let qsa_requests = requests
+                        .iter()
+                        .map(|&(state, query_len)| {
+                            Ok(QsaRequest {
+                                query_len,
+                                num_computed_tokens: state.num_computed_tokens,
+                                blocks: &state.blocks[g],
+                                ring_block: state.state_block(ring_group)?,
+                            })
+                        })
+                        .collect::<Result<Vec<_>>>()?;
                     qsa = Some(QsaMetadata::new(
-                        &[QsaRequest {
-                            query_len,
-                            num_computed_tokens: num_computed,
-                            blocks: blocks.group(g),
-                            ring_block,
-                        }],
+                        &qsa_requests,
                         self.kv.qsa_layout()?,
                         self.kv.qsa_dims(),
                         &self.kv.qsa_compressed_pages()?,
                         self.kv.layout().table_width,
                         device,
-                    )?)
+                    )?);
                 }
             }
         }
@@ -424,6 +850,145 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         };
         self.model
             .forward(self.rt, self.comm, self.kv.layer_caches(), &step)
+    }
+
+    /// `sample_tokens`: the logits of each request's last scheduled token,
+    /// one sampled row per request, then `_post_update`: the computed
+    /// tokens advance, and a request whose prompt is complete appends its
+    /// output token.
+    fn sample(&mut self, batch: &[(String, i64)], hidden: &Tensor) -> Result<Vec<SampledRow>> {
+        let device = self.rt.device();
+        let rows = batch.len();
+        let mut logits_indices = Vec::with_capacity(rows);
+        let mut slots = Vec::with_capacity(rows);
+        let mut positions = Vec::with_capacity(rows);
+        let mut last_tokens = Vec::with_capacity(rows);
+        let mut end = 0i64;
+        for (id, query_len) in batch {
+            let state = self.state(id)?;
+            end += query_len;
+            logits_indices.push(end - 1);
+            let last = state.num_computed_tokens + query_len - 1;
+            slots.push(state.slot);
+            positions.push(last);
+            last_tokens.push(state.tokens[last as usize]);
+        }
+        let logits_indices = Tensor::from_slice(&logits_indices, &[rows as i64], device)?;
+        let logits = self
+            .model
+            .compute_logits(self.rt, self.comm, hidden, &logits_indices)?;
+        let step_rows = StepRows::new(slots, &positions, &last_tokens, device)?;
+        let out = self.sampler.sample(self.rt, &logits, &step_rows)?;
+        let own_tokens = out.sampled.to_vec::<i64>()?;
+        if own_tokens.len() != rows {
+            return Err(Error::new(format!(
+                "the sampler returned {} tokens for {rows} rows",
+                own_tokens.len()
+            )));
+        }
+
+        // Each row's output token: the forced one while the request has
+        // one, else the sampled one; none for an unfinished prompt.
+        let mut tokens = Vec::with_capacity(rows);
+        let mut wants = Vec::with_capacity(rows);
+        for ((id, query_len), &own) in batch.iter().zip(&own_tokens) {
+            let state = self.state(id)?;
+            let complete = state.num_computed_tokens + query_len >= state.prompt_len;
+            tokens.push(complete.then(|| {
+                state
+                    .forced_output
+                    .as_ref()
+                    .and_then(|forced| forced.get(state.num_outputs()).copied())
+                    .unwrap_or(own)
+            }));
+            wants.push(state.num_logprobs);
+        }
+        // A forced token gets its own logprobs, as the reference's trace
+        // replay overwrites the sampled tokens before computing them.
+        let replaced: Vec<bool> = tokens
+            .iter()
+            .zip(&own_tokens)
+            .map(|(token, own)| token.is_some_and(|t| t != *own))
+            .collect();
+        let replaced_wants: Vec<i64> = wants
+            .iter()
+            .zip(&replaced)
+            .filter_map(|(n, r)| n.filter(|_| *r))
+            .collect();
+        let forced_scores = match replaced_wants.iter().max() {
+            None => None,
+            Some(&max) => {
+                let n = if replaced_wants.contains(&-1) {
+                    -1
+                } else {
+                    max
+                };
+                let values: Vec<i64> = tokens
+                    .iter()
+                    .zip(&own_tokens)
+                    .map(|(token, own)| token.unwrap_or(*own))
+                    .collect();
+                let sampled = Tensor::from_slice(&values, &[rows as i64], device)?;
+                Some(ServedRows::new(&compute_topk_scores(
+                    self.rt, &logits, n, &sampled, None,
+                )?)?)
+            }
+        };
+        let sampled_scores = match &out.logprobs {
+            Some(scores) => Some(ServedRows::new(scores)?),
+            None => None,
+        };
+
+        let mut sampled_rows = Vec::with_capacity(rows);
+        for (row, (id, _)) in batch.iter().enumerate() {
+            let state = self.state(id)?;
+            let token = tokens[row];
+            let own_token = own_tokens[row];
+            let top_logprobs = match (token, wants[row]) {
+                (Some(_), Some(n)) => {
+                    let scores = if replaced[row] {
+                        forced_scores.as_ref()
+                    } else {
+                        sampled_scores.as_ref()
+                    };
+                    let scores =
+                        scores.ok_or_else(|| Error::new("the sampler returned no logprobs"))?;
+                    Some(scores.row(row, n)?)
+                }
+                _ => None,
+            };
+            let record = match token.is_some() && state.record {
+                false => None,
+                true => {
+                    let processed =
+                        ops::contiguous(&ops::select(&out.processed_logits, 0, row as i64)?)?;
+                    Some(StepRecord {
+                        own_token,
+                        fused: out.fused,
+                        processed_sha256: sha256_hex(&processed.to_bytes()?),
+                    })
+                }
+            };
+            sampled_rows.push(SampledRow {
+                id: id.clone(),
+                token,
+                own_token,
+                top_logprobs,
+                record,
+            });
+        }
+        for ((id, query_len), token) in batch.iter().zip(&tokens) {
+            let state = self
+                .requests
+                .get_mut(id)
+                .ok_or_else(|| Error::new(format!("request {id} is not running")))?;
+            state.num_computed_tokens += query_len;
+            if let Some(token) = *token {
+                self.sampler.commit(state.slot, token)?;
+                state.tokens.push(token);
+            }
+        }
+        Ok(sampled_rows)
     }
 }
 
@@ -446,6 +1011,38 @@ mod tests {
         // very-long-64k: the last two chunks.
         assert_eq!(schedule(64_029, 57_344, 4096), 4096);
         assert_eq!(schedule(64_029, 61_440, 4096), 2589);
+    }
+
+    #[test]
+    fn decodes_lead_the_batch() {
+        let plan = |ids: &[(&str, i64)]| -> Vec<(String, i64)> {
+            ids.iter().map(|&(id, n)| (id.to_string(), n)).collect()
+        };
+        // multi-short step 2: the scheduler's order is already the batch's.
+        let step2 = plan(&[("b", 1), ("a", 28), ("c", 35)]);
+        assert_eq!(batch_order(&step2), step2);
+        // A prompt before decodes goes behind them; ties keep their order.
+        assert_eq!(
+            batch_order(&plan(&[("x", 47), ("y", 1), ("z", 1), ("w", 35)])),
+            plan(&[("y", 1), ("z", 1), ("w", 35), ("x", 47)])
+        );
+        assert_eq!(
+            batch_order(&plan(&[("a", 1500), ("b", 1500), ("c", 1)])),
+            plan(&[("c", 1), ("a", 1500), ("b", 1500)])
+        );
+    }
+
+    #[test]
+    fn slots_are_taken_from_the_back_and_freed_to_it() {
+        // multi-short: B, A, C and D take 3, 2, 1, 0; D and A finish (in
+        // sorted id order) and E takes A's slot.
+        let mut slots = Slots::new(4);
+        let taken: Vec<_> = (0..4).map(|_| slots.take().unwrap()).collect();
+        assert_eq!(taken, [3, 2, 1, 0]);
+        assert_eq!(slots.take(), None);
+        slots.give_back(0);
+        slots.give_back(2);
+        assert_eq!(slots.take(), Some(2));
     }
 
     #[test]

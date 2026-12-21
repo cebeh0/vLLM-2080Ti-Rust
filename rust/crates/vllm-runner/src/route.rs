@@ -4,9 +4,10 @@
 
 //! The routes the port runs, with the parameters of their parity reference
 //! (`rust/parity/routes.sh`: the route's profile in mode `safe` without
-//! speculative decoding and prefix caching). The values come from the
-//! profiles, from what the launcher and `tools/docker_runtime.sh` of the
-//! reference make of them, and from the reference's server logs.
+//! speculative decoding; the routes of Phases 2 to 4 also without prefix
+//! caching). The values come from the profiles, from what the launcher and
+//! `tools/docker_runtime.sh` of the reference make of them, and from the
+//! reference's server logs.
 
 use vllm_model::qsa::KvCacheDtype;
 use vllm_sys::{Error, Result};
@@ -27,6 +28,11 @@ pub struct Route {
     /// `VLLM_USE_FLASHINFER_SAMPLER`: on unless `docker_runtime.sh` turns
     /// it off.
     pub flashinfer_sampler: bool,
+    /// `MAX_NUM_SEQS` of the profile (1 if it has none).
+    pub max_num_seqs: usize,
+    /// Prefix caching with `mamba_cache_mode=align`, as the launcher sets it
+    /// for FP8 KV.
+    pub mamba_align: bool,
 }
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`: fp8 KV,
@@ -40,6 +46,8 @@ pub const FP8_KV: Route = Route {
     max_num_batched_tokens: 4096,
     dcp_size: 1,
     flashinfer_sampler: true,
+    max_num_seqs: 1,
+    mamba_align: false,
 };
 
 /// `2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image` on
@@ -56,6 +64,8 @@ pub const NVFP4_KV: Route = Route {
     max_num_batched_tokens: 2048,
     dcp_size: 1,
     flashinfer_sampler: false,
+    max_num_seqs: 1,
+    mamba_align: false,
 };
 
 /// `2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image` on
@@ -73,6 +83,8 @@ pub const INT4: Route = Route {
     max_num_batched_tokens: 4096,
     dcp_size: 1,
     flashinfer_sampler: true,
+    max_num_seqs: 1,
+    mamba_align: false,
 };
 
 /// `4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, TP4 with DCP2,
@@ -93,9 +105,29 @@ pub const SIM_TP4: Route = Route {
     max_num_batched_tokens: 4096,
     dcp_size: 2,
     flashinfer_sampler: true,
+    max_num_seqs: 1,
+    mamba_align: false,
 };
 
-pub const ROUTES: [Route; 4] = [FP8_KV, NVFP4_KV, INT4, SIM_TP4];
+/// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image`: up to
+/// four requests at a time with fp8 KV, and prefix caching in mode `align`
+/// as the launcher sets it (decision 4 of `PLAN-PHASE5.md`). The reference
+/// measured 667 blocks at the profile's `GPU_UTIL=0.95` (server log of the
+/// tape run `p5-b2-tape4x`: "GPU KV cache size: 1,304,851 tokens", 667 /
+/// 134 blocks per request in mode `align` x 262,144).
+pub const FP8_KV_4X: Route = Route {
+    name: "fp8kv4x",
+    kv_cache_dtype: KvCacheDtype::Fp8,
+    kv_plan: KvPlan::Shared { num_blocks: 667 },
+    max_model_len: 262_144,
+    max_num_batched_tokens: 4096,
+    dcp_size: 1,
+    flashinfer_sampler: true,
+    max_num_seqs: 4,
+    mamba_align: true,
+};
+
+pub const ROUTES: [Route; 5] = [FP8_KV, NVFP4_KV, INT4, SIM_TP4, FP8_KV_4X];
 
 impl Route {
     /// The route of a `RUSTPORT_ROUTE` name.
@@ -120,6 +152,7 @@ mod tests {
         assert_eq!(Route::named("nvfp4kv").unwrap(), NVFP4_KV);
         assert_eq!(Route::named("int4").unwrap(), INT4);
         assert_eq!(Route::named("simtp4").unwrap(), SIM_TP4);
+        assert_eq!(Route::named("fp8kv4x").unwrap(), FP8_KV_4X);
         assert!(Route::named("fp8").is_err());
     }
 }
