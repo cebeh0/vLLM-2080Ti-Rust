@@ -155,3 +155,11 @@ Korrektur, Reduce-Scatter und Gate, auf synthetischen Daten. Die Triton-
 Varianten baut `golden/triton.sh` nach `target/aot-qsa-dcp`;
 `tests/qsa_dcp.rs` im Crate `vllm-model` liest sie über
 `RUSTPORT_AOT_QSA_DCP` und die Golden-Daten über `RUSTPORT_GOLDEN_DIR`.
+
+`golden/qsa_indexer_dcp.py` rechnet den QSA-Indexer der Referenz mit DCP2
+auf GPU 0 (Lauf `qsa-indexer-dcp`, Phase 4, Baustein 5): die Spec des
+komprimierten Caches mit DCP 1 und 2, Metadaten und komprimierte Slots,
+Speichern der Schlüssel, Scores, `persistent_topk` und Expansion, auf
+synthetischen Daten. `golden/triton.sh` baut die Varianten nach
+`target/aot-qsa-indexer-dcp`; `tests/qsa_indexer_dcp.rs` liest sie über
+`RUSTPORT_AOT_QSA_INDEXER_DCP`.

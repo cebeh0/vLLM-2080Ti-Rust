@@ -47,6 +47,9 @@
 #                       kernels-aot output (triton/) of the QSA-DCP golden run
 #                       (kernels-aot/golden/triton.sh), mounted likewise
 #                       (default target/aot-qsa-dcp)
+#   RUSTPORT_AOT_QSA_INDEXER_DCP
+#                       the same for the QSA indexer golden run with DCP
+#                       (default target/aot-qsa-indexer-dcp)
 #   RUSTPORT_GOLDEN_FP8 output of kernels-aot/golden/fp8_moe.py, mounted
 #                       likewise (default
 #                       ~/rustport/golden/fp8-experts-tp4/out)
@@ -110,6 +113,11 @@ fi
 qsa_dcp_aot=${RUSTPORT_AOT_QSA_DCP:-$workspace/target/aot-qsa-dcp}
 if [[ -d $qsa_dcp_aot ]]; then
     cache_args+=(-v "$qsa_dcp_aot:$qsa_dcp_aot:ro" -e RUSTPORT_AOT_QSA_DCP="$qsa_dcp_aot")
+fi
+qsa_indexer_aot=${RUSTPORT_AOT_QSA_INDEXER_DCP:-$workspace/target/aot-qsa-indexer-dcp}
+if [[ -d $qsa_indexer_aot ]]; then
+    cache_args+=(-v "$qsa_indexer_aot:$qsa_indexer_aot:ro"
+        -e RUSTPORT_AOT_QSA_INDEXER_DCP="$qsa_indexer_aot")
 fi
 fp8_golden=${RUSTPORT_GOLDEN_FP8:-$HOME/rustport/golden/fp8-experts-tp4/out}
 if [[ -d $fp8_golden ]]; then
