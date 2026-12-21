@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-21. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -338,3 +338,159 @@ c7 und c8 liefen in Baustein 1 noch mit den ersten `max_num_seqs` Einträgen der
 | Die Blockzahl schwankt zwischen Läufen derselben Route um einen Block (c7: 666, `p5-b2-tape4x`: 667). Für Paritätsläufe gilt deshalb Entscheidung 5, feste KV-Größe auf beiden Seiten. | Baustein 5 |
 | Abschlüsse, die erst im nächsten Plan gemeldet werden (§8.1), erzeugt der Scheduler mit asynchronem Scheduling selbst. | Baustein 4 |
 | API-Felder der Anfrage (`stream`, `return_token_ids`, `return_tokens_as_token_ids`) liest der Server, nicht die Sampling-Parameter. | Baustein 10 |
+
+## 9. KV-Block-Manager (Baustein 3)
+
+### 9.1 Goldens der Referenz
+
+- **Generator** `rust/kernels-aot/golden/kv_manager.py` mit `kv_manager.sh` (5a71c9c91b):
+  - baut das Referenzmodell als Rang 0 von zwei auf einer GPU, mit Dummy-Gewichten und den Serverargumenten des Launchers (Präfix-Caching, `mamba_cache_mode`);
+  - plant den KV-Cache wie `EngineCore._initialize_kv_caches`, die Blockzahl fest über `num_gpu_blocks_override` (Entscheidung 5);
+  - treibt dann je Szenario einen frischen `AsyncScheduler` mit Batch-Queue zwei gegen einen Schein-Worker, nur auf der CPU. Eine Zeile sampelt ein Token, außer sie ist ein Prefill-Chunk.
+  - Protokolliert wird jeder Aufruf des Schedulers am `KVCacheManager`: Zustand der Anfrage davor, Argumente, Ergebnis (Block-IDs je Gruppe), freie Blöcke danach. Dazu jedes Ausgabetoken und zu jedem Schrittbeginn der Pool (Reihenfolge der Freiliste, Referenzzähler, gehashte Blöcke) und der Zustand jedes Managers je Anfrage.
+- **Lauf** `p5-kv-manager` am 2026-12-21 auf ki-rig: Routen 4×262K (667 Blöcke), 3×300K (668), 2×524K (668), 1×1M (668), jeweils mit Präfix-Caching, und 4×262K ohne Präfix-Caching (667). Die Blockzahlen sind die der Tape- und Mitschnittläufe (§8.3).
+- **Acht Szenarien:**
+
+  | Szenario | Inhalt |
+  |---|---|
+  | `chunks_and_decode` | Chunks 2 112 / 2 112 / 776, Zustand an der Replay-Grenze gecacht, ein Decode über eine Blockgrenze |
+  | `repeat_and_salt` | derselbe Prompt noch einmal (Treffer), mit Cache-Salt (kein Treffer, dann Treffer), ein Prompt, der ihn verlängert |
+  | `twins_same_step` | gleiche Prompts im selben Schritt: der zweite wartet auf den Zustand, den der erste im Schritt cacht (aufgeschobener Treffer) |
+  | `junction` | gemeinsamer Präfix, den die Zustandsgruppen nicht gecacht haben: die Abzweigung wird festgehalten, die nächste Anfrage trifft sie |
+  | `edges` | Prompt-Längen um Blockgrenzen (2 111 bis 6 336), jede zweimal |
+  | `concurrent` | mehr Anfragen als Plätze, über die Zeit, mit gemeinsamen Präfixen, frühen Stopps und Prefills, die sich das Budget teilen |
+  | `lru` | Pool von 30 Blöcken: gecachte Blöcke fallen vom Kopf der Freiliste, ungehashte zuerst |
+  | `preempt` | Pool von 46 Blöcken, den die laufenden Anfragen im Decode über eine Blockgrenze sprengen: Verdrängung, Wiederaufnahme mit Treffern |
+
+- **Konfiguration der FP8-Routen** aus `config.json` des Laufs:
+  - `HybridKVCacheCoordinator` mit sechs Gruppen: 0 bis 2 GDN (`MambaSpec`, `align`, Block 2 112), 3 PLE (`MambaSpec`), 4 Rohschlüssel-Ring der QSA (Ringpuffer, Block 4, nicht cachebar), 5 QSA (`FullAttention`, Block 2 112, meldet neue Blöcke zum Nullen);
+  - Block des Schedulers, Hash-Block und Ausrichtung 2 112; Retention 0; keine Teiltreffer, kein Eagle; Watermark 0.
+- **Ohne Präfix-Caching:** `KVCacheCoordinatorNoPrefixCache`, Scheduler- und Hash-Block 8 650 752; die Mamba-Gruppen haben Blöcke von `max_model_len` (Modus `none`).
+
+### 9.2 Crate `vllm-core`
+
+Neues Crate (8de5887a8c), ohne GPU und ohne FFI. Es hängt nur von `sha2` ab, das der Workspace seit Phase 1 nutzt; kein neues Crate:
+
+- **`kv/block_pool.rs`:** Freiliste als doppelt verkettete Liste wie `FreeKVCacheBlockQueue` (`popleft_n`, `prepend_n`, `append_n`, Entfernen aus der Mitte), Hash-zu-Block-Tabelle mit Duplikaten in Einfügereihenfolge, Referenzzähler, Freigabe vorn oder hinten (`evict_first`), `gpu_block_limit`.
+- **`kv/hash.rs`:** eigene Hash-Kette, SHA-256 über Elternhash, Blockgröße, Token und beim ersten Block den Salt. Die Werte sind die des Ports (PLAN §2.3); verglichen werden Trefferlängen und Blocklisten.
+- **`kv/single_type.rs`:** die Manager je Gruppe: volle Aufmerksamkeit, Ringpuffer und Mamba mit `align`. Dazu gehören Null-Lücken, die letzte Zustandsspalte, ausgemusterte Blöcke, aufgeschobene Treffer, Zustände an der Replay-Grenze und an der Abzweigung sowie `take_boundary_state_offloads`.
+- **`kv/coordinator.rs`:** hybrider Koordinator mit der Trefferschleife der Referenz (Kürzung der vollen Aufmerksamkeit auf die Mamba-Länge), ohne Präfix-Cache die einfache Variante.
+- **`kv/manager.rs`:** `KvCacheManager` mit der API, die der Scheduler aufruft: `get_computed_blocks`, `allocate_slots`, `free`, `remove_skipped_blocks`, `cache_blocks`, `take_new_block_ids`, `new_step_starts` und weitere, dazu Schnappschüsse für die Tests.
+- **`request.rs`:** die Anfrage, wie der Manager sie sieht: Token, berechnete und laufende Token, Platzhalter, Abzweigung, Hashes.
+- **Abgelehnt mit Fehler statt still nachgebildet:** Teiltreffer innerhalb eines Blocks und Copy-on-Write (Hash-Block ungleich Mamba-Block), der unitäre Koordinator und Mamba-Caching ohne `align`. Keine Route nutzt sie.
+
+### 9.3 Runner: Zustände über Blockgrenzen
+
+`vllm-runner/src/align.rs` (d5cd7e8f01) bildet `MambaHybridModelState` und `MambaSpecDecodeGPUContext` nach (`v1/worker/gpu/model_states/mamba_hybrid.py`, `v1/worker/mamba_utils.py`):
+
+- **Puffer je Platz auf dem Gerät:** die Spalte des Zustands (`_mamba_state_idx_gpu`), Quellspalte und Token-Versatz für die Kopie, akzeptierte Token (immer 1), berechnete Token. Dazu je Zustandsgruppe eine Blocktabelle `[max_num_seqs, cdiv(max_model_len, 2112)]`. Die Breiten 125, 143 und 249 sind nicht durch 16 teilbar, wie die AOT-Variante es verlangt.
+- **Kopier-Metadaten** wie `_populate_metadata`: die Gruppen in Reihenfolge, je Gruppe die Schichten, je Schicht die Zustände. GDN hat Faltungs- und SSM-Zustand (`gated_delta_net_state_copy_func`), PLE nur den Faltungszustand (`short_conv_state_copy_func`). Die Faltungszustände liegen im Layout SD.
+- **Je Schritt vor dem Forward:**
+  - `preprocess_mamba_align_fused_kernel` (Grid `cdiv(n, 256)`, `MAMBA_BLOCK_SIZE` 2 112) rückt die Spalte jeder Anfrage des Batches auf die ihres letzten Tokens nach dem Schritt und merkt sich die alte als Quelle;
+  - `precopy_mamba_align_fused_kernel` (Grid `(n, Zustände, 16)`) kopiert den Zustand jeder GDN- und PLE-Schicht vom Quellblock in den Zielblock, wenn die Spalte wechselt.
+  - Beide Kernel kommen aus den AOT-Builds der Routen (c7, c8, c9b).
+  - Den Zustandsindex des Forwards, `block_table[g][(seq_len − 1) // 2112]`, rechnet der Port wie in Phase 4 auf der CPU.
+- **Neue Anfragen mit Präfix-Treffer:** nur ganze Blöcke und nur in `align`. Die Spalte startet bei `(num_computed_tokens − 1) // 2112`. Die Aufmerksamkeitsblöcke des Treffers werden nicht genullt, nur die neuen (wie `take_new_block_ids`).
+- **Nicht gestartet:** `_fill_num_accepted_kernel` und `postprocess_mamba_fused_kernel` nach dem Sampling. Ohne Spec-Decode bleiben die akzeptierten Token 1. Die Nachbearbeitung kopiert nur, wenn der laufende Zustand vor der ausgerichteten Position endet; dazu braucht es akzeptierte Entwurfstoken (`mamba_state_copy_boundary`, `v1/worker/replayssm_utils.py`). Mit Spec-Decode kämen beide zurück.
+- **`Runner::generate`** plant ohne Präfix-Caching und gibt jeder Zustandsgruppe einen Block. In `align` läuft es deshalb nur innerhalb des ersten Blocks und meldet sonst einen Fehler. Die Engine (Baustein 5) plant über Scheduler und `KvCacheManager`.
+
+### 9.4 Tests
+
+- **Wiedergabe der Manager-Goldens** `vllm-core/tests/kv_manager.rs` (67da30f955):
+  - Je Route und Szenario baut der Test die Prompts aus den Segmenten nach. Vor jedem Aufruf übernimmt er den protokollierten Zustand der Anfrage, dann ruft er den Port auf und vergleicht Ergebnis und freie Blöcke.
+  - Zu jedem Schrittbeginn vergleicht er den Pool (Reihenfolge der Freiliste, Blöcke, Zustand der Manager, im Schritt gecachte Blöcke).
+  - Am Ende vergleicht er Treffer, Treffertoken und Ablehnungen mit der Statistik der Referenz.
+  - **Ergebnis: grün.** Alles gleich der Referenz:
+
+    | Route | Aufrufe | Schritt-Schnappschüsse | Treffer (Token) | abgelehnte Allokationen | Verdrängungen |
+    |---|---:|---:|---:|---:|---:|
+    | 4×262K | 3 477 | 418 | 18 (61 248) | 2 | 1 |
+    | 3×300K | 3 306 | 410 | 16 (57 024) | 2 | 1 |
+    | 2×524K | 3 214 | 418 | 15 (54 912) | 1 | 0 |
+    | 1×1M | 3 551 | 509 | 14 (52 800) | 0 | 0 |
+    | 4×262K ohne Präfix-Caching | 3 220 | 380 | 0 | 0 | 0 |
+    | **zusammen** | **16 768** | **2 135** | **63** | | |
+
+- **Unit-Tests** in `vllm-core` (5), darunter zwei für die Abzweigung: Ein Zustand, der genau an der Abzweigung erreicht wird, wird gecacht; einer, der mitten im Block liegt, nicht. Den zweiten Fall erreichen die Goldens nicht (§9.5).
+- **Mutationen des Managers**, je eine auf ki-rig gegen die Tests:
+
+  | Mutation | erkannt |
+  |---|---|
+  | LRU: Blöcke mit `evict_last` vorn statt hinten in die Freiliste | ja |
+  | letzte Zustandsspalte `<` statt `<=` | ja |
+  | aufgeschobener Treffer entfernt | ja |
+  | Trefferlänge der hybriden Suche bleibt 0 | ja |
+  | Freigabe nicht in umgekehrter Reihenfolge | ja |
+  | Erreichbarkeitsmaske immer wahr | ja |
+  | hybride Trefferschleife mit einem Durchgang | ja |
+  | eigener Block am Ende nicht übersprungen | ja |
+  | Maske für Zustände mitten im Block | nur vom Unit-Test |
+  | Teilblock am Ende nicht gecacht | nein |
+  | ausgemusterte Blöcke: `break` statt `continue` | nein |
+
+  Die beiden letzten Mutationen sind auf unseren Routen ohne Wirkung. Den Teilblock am Ende cacht die Erreichbarkeitsmaske ohnehin mit derselben Tokenzahl. Den letzten Zustand gibt bei `break` statt `continue` ein eigener Pfad frei.
+- **Tape `p5-b3-tape-align`** (Route `fp8kv4x` wie in §8.1, 2026-12-21; aufgezeichnet werden Logits, Ausgabe des Textmodells und die Blockauswahlen der QSA):
+
+  | Szenario | Schritte mit Token | Inhalt |
+  |---|---:|---|
+  | `align-chunks` | 8 | ein Prompt zu 6 334 Token ohne EOS, 6 Ausgabetoken. Chunks 2 112 / 2 112 / 2 110: der Zustand wechselt vor dem zweiten und dritten Chunk den Block, im Decode noch einmal bei Token 6 337 |
+  | `align-prefix` | 9 | ein Prompt zu 4 500 Token. Danach zusammen ein Prompt mit denselben ersten 4 300 Token (Treffer 4 224 Token: Spalte 1 der Zustandsgruppen und zwei QSA-Blöcke der ersten Anfrage) und ein frischer Prompt zu 2 200 Token, den `align` in 2 112 und 88 Token teilt |
+
+  - Die Chunk-Grenzen zeigen die Regel von `_mamba_block_aligned_split`: Ein Chunk, der den Prompt nicht abschließt, endet auf einer Blockgrenze. Er endet auch an der letzten ganzen Blockgrenze vor dem letzten Prompt-Token, selbst wenn der Rest ins Budget passte (2 200 → 2 112 + 88).
+  - Die Kontexte liegen über dem Indexer-Budget. Die Referenz wählt die Blöcke dort nichtdeterministisch (A6). Ein erster Lauf desselben Szenarios ergab andere Ausgaben (`align-chunks` endete nach 4 Token mit EOS). Der zweite Lauf mit `ignore_eos` ist der Testlauf.
+- **Wiedergabe** `vllm-runner/tests/multi.rs` (2a28c82f42), jetzt für beide Tapes:
+  - Bei `p5-b3-tape-align` bekommt der Runner je Schritt die aufgezeichneten Blockauswahlen und muss sie alle verbrauchen.
+  - **Ergebnis auf ki-rig: grün.** In allen 17 Schritten mit Token sind Logits und Ausgabe des Textmodells auf beiden Rängen bitgleich. Die Plätze sind wie im Tape. Alle vier Anfragen haben die servierten Token und Top-5-Logprobs bitgleich.
+  - `p5-b2-tape4x` bleibt grün (748 und 718 Module je Schritt in `multi-short`), obwohl die beiden align-Kernel jetzt in jedem Schritt laufen.
+- **Mutationen des Runners** gegen diesen Test, alle erkannt (Vergleichsfehler, kein Laufzeitfehler):
+
+  | Mutation | erkannt |
+  |---|---|
+  | Vorverarbeitung und Vorkopie nie gestartet | ja |
+  | Zustand immer aus dem ersten Block | ja |
+  | Blöcke des Treffers genullt | ja |
+  | Spalte einer Trefferanfrage startet bei −1 | ja |
+
+- **Langer Sweep** `vllm-runner/tests/compositions.rs` (offener Punkt aus §8.6):
+  - Je Route laufen zwei Muster mit ein bis `max_num_seqs` Anfragen: Prompts von 2 113 bis 9 000 Token neben den Decodes der Anfragen, deren Prompt fertig ist.
+  - Die Chunks schneidet der Test selbst nach der Regel aus dem Tape: Blockgrenzen, Schwanzgrenze, Budget 4 096.
+  - Jede Anfrage dekodiert drei Token; je Muster überschreitet dabei eine Anfrage eine Blockgrenze.
+  - Danach starten ebenso viele Anfragen mit Präfix-Treffern auf den Blöcken der ersten: Zustandsblock der letzten ganzen Blockgrenze vor dem Prompt-Ende, Aufmerksamkeitsblöcke davor, eigene Suffixe von 1 bis 2 111 Token.
+  - Geprüft wird wie in §8.4: Jede Variante findet sich im AOT-Build der Route, und jede Zeile liefert ein gültiges Token. Ein Chunk, der den Prompt nicht abschließt, liefert keines.
+  - **Ergebnis auf ki-rig: grün**, zusammen mit den drei Sweeps aus §8.4 in 259 s:
+
+    | Route | Zusammensetzungen | Schritte | Zeilen |
+    |---|---:|---:|---:|
+    | 2x524K | 4 | 43 | 58 |
+    | 3x300K | 6 | 71 | 116 |
+    | 4x262K | 8 | 105 | 195 |
+
+  - Die Schrittfolgen sind die des Tests, nicht die des Schedulers der Referenz. Diese prüft Baustein 4.
+- **Workspace** auf ki-rig, Stand ae17a07035:
+  - `cargo test --release --workspace`: 34 Testprogramme in 932 s, 164 von 165 Tests grün.
+  - Der eine Fehler war `tp_collectives_match_the_reference_bitwise` (`vllm-sys/tests/tp_comm.rs`). Dort fand das Referenzskript seinen TCP-Port belegt (`EADDRINUSE`); der Test ist von Baustein 3 nicht berührt. Einzeln wiederholt war er dreimal hintereinander grün.
+  - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+
+### 9.5 Befunde zum Plan
+
+PLAN §5 nennt für Baustein 3 Prüfpunktblöcke und Zustandskopien, Risiko 2 dazu aufgeschobene Treffer. Auf den Routen sieht das so aus:
+
+- **Keine Prüfpunktblöcke.** Alle vier Mamba-Gruppen haben `num_prefill_checkpoint_blocks` 0 (`config.json` der Goldens). Die GDN-Schicht exportiert Prüfpunkte nur mit dem Prefill-Backend `flashinfer` (`qwen_gdn_linear_attn.py:1039-1042`); die Routen nutzen `flashqla_legacy`. Damit fehlt eine gemeinsame Ausrichtung (`get_mamba_prefill_checkpoint_alignment`), und auch die PLE-Gruppe bekommt keinen Prüfpunktblock. Der Zustand entsteht nur am Ende eines Chunks; deshalb schneidet der Scheduler die Chunks an Blockgrenzen.
+- **Keine Teiltreffer und kein Copy-on-Write:** Hash-Block und Mamba-Block sind beide 2 112.
+- **Retention 0:** Zustände werden nur an der Replay-Grenze (`num_prompt − 1`, auf den Block abgerundet) und an der Abzweigung eines gemeinsamen Präfixes gecacht. Ältere Zustandsblöcke gibt der Manager frei.
+- **Zustände mitten im Block** erreicht der Scheduler mit `align` nicht. `_cache_partial_tail_block` der Referenz übergeht sie. Auf unseren Routen spielt das keine Rolle; der Port bildet es nach.
+- **Verdrängung** kommt bei den echten Blockzahlen (667, 668) mit diesen Lasten nicht vor. Das Szenario `preempt` erzwingt sie mit einem Pool von 46 Blöcken: auf 4×262K und 3×300K je eine Verdrängung, auf 2×524K und 1×1M laufen weniger Anfragen gleichzeitig, und der Pool reicht.
+- **Die Nachbearbeitung nach dem Sampling** ist ohne Spec-Decode wirkungslos (§9.3).
+- **Hashes** sind die des Ports; gleich sein müssen Trefferlängen und Blocklisten.
+
+### 9.6 Offene Punkte aus Baustein 3
+
+Die beiden Punkte aus §8.6 für Baustein 3 sind erledigt: `align` über den ersten Block hinaus (§9.3) und der Sweep mit langen Kontexten, Chunks und Präfix-Treffern (§9.4).
+
+| Punkt | Wohin |
+|---|---|
+| Der Scheduler, der die Chunks schneidet (`_mamba_block_aligned_split`), Abzweigungen erkennt (`shared_prefix_boundary`), aufgeschobene Treffer wartet und asynchron plant. Bis dahin plant ein Test die Schritte selbst (Sweep) oder liest sie aus dem Tape. | Baustein 4 |
+| `KvCacheManager` und Runner in der Engine-Schleife, die Blockzahl aus dem eigenen Speicher (Entscheidung 5); `Runner::generate` für lange Prompts in `align`. | Baustein 5 |
+| `_fill_num_accepted_kernel` und `postprocess_mamba_fused_kernel` mit Spec-Decode. | mit Spec-Decode |
+| Die Blockzahl schwankt zwischen Läufen derselben Route um einen Block (§8.6). | Baustein 5 |
+| `tp_comm_reference.py` wählt einen freien Port, schließt den Socket und bindet den Port erst in den Workern; dazwischen kann ihn ein anderer Prozess belegen. Der Test ist dadurch selten instabil (einmal in Baustein 3). | bei Gelegenheit, eigener Commit |
