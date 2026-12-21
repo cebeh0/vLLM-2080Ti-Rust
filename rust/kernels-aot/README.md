@@ -175,6 +175,15 @@ synthetischen Daten. `golden/triton.sh` baut die Varianten nach
 `target/aot-qsa-indexer-dcp`; `tests/qsa_indexer_dcp.rs` liest sie über
 `RUSTPORT_AOT_QSA_INDEXER_DCP`.
 
+`parity/run_sim_tp4.sh` (Phase 4, Baustein 8) startet die Paritätsreferenz
+als simuliertes TP4 mit DCP2: vier Ränge auf zwei GPUs, die Kollektive der
+TP-Gruppe über den Host. Der Lauf schneidet dabei auch die Kernel mit.
+`golden/triton.sh` macht aus diesem Lauf `golden/simtp4-parity/triton/specs.jsonl`
+und baut die Varianten nach `target/aot-simtp4`. Die Humming-Kernel des Laufs
+sind die von `golden/nvfp4-experts-tp4/humming` (`target/aot-nvfp4-tp4`).
+`rustport-parity --route simtp4 --devices 0,1,0,1` (Feature `sim-tp`) liest
+beides über `RUSTPORT_TRITON_AOT` und `RUSTPORT_HUMMING_AOT`.
+
 `golden/kv_dcp.py` lässt den KV-Planer der Referenz für einzelne Ränge der
 fp8-KV-Route laufen (Lauf `kv-dcp`, Phase 4, Baustein 6). Es baut das Modell
 mit gefälschten TP- und DCP-Gruppen und Dummy-Gewichten, ein Container je

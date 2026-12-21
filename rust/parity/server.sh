@@ -37,8 +37,9 @@ write_env() {
     date -Is
     echo "$2"
     echo "fork=$FORK fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
-    echo "route=$ROUTE profile=$PROFILE model=$MODEL"
+    echo "route=$ROUTE profile=$PROFILE model=$MODEL tp=$PARITY_TP"
     echo "parity sets: ${PARITY_SETS[*]}"
+    echo "RUSTPORT_VLLM_EXTRA=${RUSTPORT_VLLM_EXTRA-<unset>}"
     echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
     echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
     nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
@@ -61,7 +62,7 @@ start_server() {
   local out=$1
   export SKIP_STARTUP_SMOKE=1
   if ! (cd "$FORK" && ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
-      --mode safe --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
+      --mode safe --gpu-devices 0,1 --tp-size "$PARITY_TP" --pp-size 1 \
       --service-scope local --port 8000 --start-timeout 2400 \
       --set ENABLE_AUTO_TOOL_CHOICE=1 --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS= \
       --set DISABLE_PREFIX_CACHING=1 "${PARITY_SETS[@]}" --ple-placement ssd \
