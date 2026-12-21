@@ -116,7 +116,8 @@ Es gibt drei Möglichkeiten:
 4. **QSA mit DCP2 im Modus `safe`**: Lokalisierung, Attention mit LSE, Korrektur und Reduce-Scatter. Goldens nach 4.2.
 5. **Indexer mit DCP**: Cache-Größe, Seiten und Auswahl.
 6. **KV und Slot-Mapping mit DCP** im Runner, mit statischem KV. Der Block-Manager selbst kommt in Phase 5.
-7. **Humming-Tabellen und Kernel** für die TP4-Formen: NVFP4-Experten, FP8-Experten (aus Baustein 11), dichte fp16-Schichten über cuBLAS.
+7. **Humming-Tabellen und Kernel** für die TP4-Formen: NVFP4-Experten, FP8-Experten, dichte fp16-Schichten über cuBLAS.
+   - Die FP8-Experten rechnet der Golden-Test aus Baustein 11 schon in den Formen eines TP4-Rangs (I = 128), gegen die Referenz auf ki-rig. Seine Dispatch-Tabellen gelten aber für 68 SMs (2080 Ti); auf der T10 (40 SMs) baut Humming andere.
 8. **Simuliertes TP4** auf ki-rig, Smoke-Test über die Prompts des Paritätssatzes bis 2 048 Token.
 9. **Mit Zugang zu 4 × T10**:
    - Mitschnitt, Rezept und Tape für TP4/DCP2;
