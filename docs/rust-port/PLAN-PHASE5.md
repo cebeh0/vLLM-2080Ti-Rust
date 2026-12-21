@@ -3,7 +3,7 @@
 
 # Phase 5 – Scheduler und HTTP-Server: Plan
 
-Stand: 2026-12-21. **Entwurf zur Freigabe.** Er entstand ohne GPU-Läufe. Grundlage sind:
+Stand: 2026-12-21. Der Nutzer hat den Plan am 2026-12-21 mit allen Vorschlägen freigegeben (Abschnitt 8). Er entstand ohne GPU-Läufe. Grundlage sind:
 - der Code der Referenz v0.3.5-post8 (Python-Quellen aus dem Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Pfade unten relativ zum Paket `vllm/`);
 - `launcher.sh` und `tools/` am Tag `v0.3.5-post8`;
 - die Dateien des NVFP4-Checkpoints außer den Gewichten, auf ki-rig gelesen;
@@ -179,7 +179,20 @@ Nicht in Phase 5: DFlash2, die Modi `fast`, `normal`, `aggressive` und CUDA-Grap
 6. **Blockzahl:** gemessen statt berechnet; Paritätsläufe brauchen eine feste Zahl auf beiden Seiten.
 7. **Abhängigkeiten:** Ein Server bringt in jedem Fall neue Crates mit, bei `vllm-frontend-rs` mehrere hundert.
 
-## 8. Freigabefragen
+## 8. Freigabefragen und Entscheidungen
+
+Der Nutzer hat am 2026-12-21 alle acht Fragen wie vorgeschlagen entschieden:
+
+- **Zu 1:** eigener schlanker Server auf axum und tokio. HTTP-Schicht und OpenAI-Typen kommen als Kopie mit Herkunfts- und Lizenzhinweis aus `vllm-frontend-rs`, soweit sie der Referenz entsprechen; die Qwen4-Teile werden aus der Referenz portiert. Neue Crates sind dafür freigegeben (tokio, axum mit hyper und tower, ein Regex-Crate mit Lookahead, base64). Das ersetzt für das Frontend Entscheidung 5 aus Phase 0.
+- **Zu 2:** Freigegeben ist der Download der Python- und JSON-Dateien von Tokenizer und Prozessor vom Upstream-Modell (zusammen unter 1 MB, keine Gewichte), um sie mit den Dateien des NVFP4-Checkpoints zu vergleichen. Sind sie gleich, gilt Apache-2.0 mit Hinweis auf Alibaba Cloud / Qwen Team. Sind sie verschieden, halte ich an und frage.
+- **Zu 3:** Der Port bildet das asynchrone Scheduling nach, mit Platzhaltern und Extraschritt.
+- **Zu 4:** Präfix-Caching in der Paritätsreferenz wie im Launcher: an mit `align` für FP8-KV, aus für NVFP4-KV.
+- **Zu 5:** Der Port misst die Blockzahl selbst. Für Paritätsläufe ist sie auf beiden Seiten fest, in der Referenz über `--kv-cache-memory-bytes`.
+- **Zu 6:** Bilder und Vision-Turm gehören als Teil C zu Phase 5.
+- **Zu 7:** Phase 5 portiert den Tool-Parser, nicht das Decodieren mit Grammatik. Anfragen, die es brauchen, bekommen einen Fehler.
+- **Zu 8:** Teil A, dann B, dann C. Der Branch `rust-port/phase5-server` beginnt bei `3a4ce97c03`, dem Abschluss von Phase 4 (`7e9fe7b8d2`) plus diesem Planentwurf. Jeder Baustein startet auf ausdrücklichen Wunsch.
+
+Die Fragen im Wortlaut:
 
 1. **Frontend-Basis.**
    - (a) *Vorschlag:* ein schlanker eigener Server im Port auf axum und tokio. Die HTTP-Schicht und die OpenAI-Typen werden aus `vllm-frontend-rs` übernommen, als Kopie mit Herkunfts- und Lizenzhinweis, soweit sie der Referenz entsprechen. Tokenizer, Chat-Kodierung, Detokenizer und Parser werden aus der Referenz portiert. Neue Crates: tokio, axum (mit hyper und tower), ein Regex-Crate mit Lookahead, base64; geschätzt 80 bis 120 Pakete statt heute 38.
