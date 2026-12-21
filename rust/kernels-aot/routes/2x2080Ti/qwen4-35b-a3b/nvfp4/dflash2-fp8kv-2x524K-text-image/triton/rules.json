@@ -1,0 +1,6 @@
+{
+  "vllm.v1.worker.gpu.sample.logprob._topk_log_softmax_kernel": {
+    "configs_expr": "[{'TOPK_BLOCK_SIZE': min(next_power_of_2(n), 1024)} for n in range(1, 22)]",
+    "why": "v1/worker/gpu/sample/logprob.py compute_token_logprobs(): TOPK_BLOCK_SIZE = min(next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK = 1024) with num_logprobs = token_ids.shape[1], the sampled or prompt token plus k top logprobs; k is at most max_logprobs, which the route leaves at its default 20 (config/model.py), so num_logprobs is 1..21."
+  }
+}
