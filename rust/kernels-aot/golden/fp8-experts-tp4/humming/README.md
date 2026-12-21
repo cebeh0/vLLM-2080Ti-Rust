@@ -24,6 +24,8 @@ RTX 2080 Ti. Die 25 Kernel:
 `moe-tables.json` hat `kernels-aot/humming/moe_tables.py` aus den Op-Tapes
 des Laufs gelesen: 13 Fälle von 1 bis 4 096 Token, 39 Aufrufe; w13 mit 10
 Zeilen, w2 mit 12, process_input mit 4. Die Spalte `num_sms` ist 68, die
-SM-Zahl der RTX 2080 Ti. Auf der T10 (40 SMs) baut Humming andere Tabellen.
+SM-Zahl der RTX 2080 Ti. Hummings Tuner liest SM-Zahl und L2-Größe des
+Geräts, auf dem er läuft (`humming/tune/base.py`, `tune/process_input.py`).
 Diese Tabellen gelten daher nur für den Golden-Test auf ki-rig, nicht für
-die Route.
+die Route. Die Tabellen der T10 entstehen erst auf der Hardware (Phase 4,
+Baustein 9).

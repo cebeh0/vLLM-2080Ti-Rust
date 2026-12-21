@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5, Baustein 6 (KV und Slot-Mapping mit DCP im Runner) in §6.
+Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5, Baustein 6 (KV und Slot-Mapping mit DCP im Runner) in §6, Baustein 7 (Humming-Tabellen und Kernel für TP4) in §7.
 
 Ohne vier GPUs ist hier nichts gemessen. Alles über die Referenz ist aus ihrem Code gelesen.
 
@@ -169,7 +169,7 @@ Alle Zweige mit `VLLM_QWEN4_SM75_TUNING` sind in `safe` aus. Dazu gehören die g
 | QSA mit DCP | vorhanden: `forward_qsa_dcp` und `dcp.rs`, bitgleich zur Referenz auf synthetischen Daten (§4). `QsaLayer` leitet mit DCP dorthin (§6); mit Modellgewichten läuft das erst in Baustein 8 | 4, 6, 8 |
 | Indexer | vorhanden: komprimierter Cache mit 2B/c Zeilen je Block, Slots, Logits-Budget je TP-Größe (32 MB bei TP2, 512 MB bei TP4), Auswahl mit `tune_sm75`-Teilung für 2 und 4 Ränge; bitgleich zur Referenz bis auf die Gleichstände von `persistent_topk` (§5). Im Runner verdrahtet: komprimierte Seite und Slots mit DCP aus dem KV-Layout (§6) | 5, 6 |
 | Slot-Mapping mit DCP, Blocktabelle mit 2B | vorhanden: KV-Layout, Blocktabelle und Slot-Mapping gleich dem Planer und dem Slot-Kernel der Referenz für TP4/DCP2 (§6). Die Blockzahl bleibt vorgegeben (statischer KV) | 6 |
-| Humming-Tabellen TP4 | nur für die TP2-Formen; die FP8-Experten aus Baustein 11 in TP4-Form für 68 SMs | 7 |
+| Humming-Tabellen TP4 | NVFP4-Experten in TP4-Form: Rezept, 25 Kernel und Tabellen aus einem Golden-Lauf, bitgleich zur Referenz (§7); FP8-Experten aus Phase 3, Baustein 11. Beide für 68 SMs (2080 Ti); die Tabellen der T10 folgen in Baustein 9 | 7, 9 |
 | DCP im Code | Gruppen und Kollektive (§3), QSA-Attention (§4), Indexer (§5), KV-Layout, Slot-Mapping, DCP-Gruppe in Rang und Runner (§6) | 3–6 |
 
 ### 1.10 Offene Fragen
@@ -551,3 +551,66 @@ Die Wege sind in §1.4 beschrieben; hier nur, was der Golden-Lauf ausführt.
   - Die Abschnitte von `KVBlockZeroer` mit DCP sind nicht gegen die Referenz geprüft. Der Golden-Lauf erfasst sie nicht. Bei TP2 prüft sie weiter der Bandlauf.
   - Der DCP-Pfad von `QsaLayer` und der Runner mit DCP-Gruppe laufen noch nicht mit Modellgewichten. Das tut das simulierte TP4 in Baustein 8.
   - Die Verschränkung ist fest 1, wie in der Referenz ohne KV-Transfer.
+
+## 7. Humming-Tabellen und Kernel für TP4 (Baustein 7)
+
+### 7.1 Wie die Referenz die Tabellen baut
+
+- `HummingExpertsBase.init_humming_moe` ruft beim Anlegen der Experten für w13 und w2 `humming.tune.get_heuristics_config` auf (`model_executor/layers/fused_moe/experts/fused_humming_moe.py:159-200`). Das Ergebnis sind Zeilen `(lo, hi, config)` über `valid_shape_m`. Wendet w2 die Router-Gewichte an, schaltet die Referenz Stream-K in allen Zeilen ab.
+- Der Tuner liest die Geräteeigenschaften der GPU, auf der er läuft: SM-Zahl (`humming/tune/base.py:148, 503`) und für process_input SM-Zahl und L2-Größe (`tune/process_input.py:200-332`). Tabellen für ein anderes Gerät lassen sich auf ki-rig daher nicht herstellen.
+- **Korrektur zum Plan:** PLAN-PHASE4 nannte für die T10 40 SMs, der FP8-Rezept-README aus Phase 3 ebenso. Belegt war das nicht. Öffentliche Datenblätter widersprechen sich: TechPowerUp führt die Tesla T10 16 GB mit 3 072 Shadern, HMC-tech mit 48 SMs, fpsbench mit 3 584 Shadern (56 SMs), sysrqmts die GRID RTX T10-16 mit 4 608 Shadern (72 SMs). Beide Stellen sind berichtigt. Die SM-Zahl liest Baustein 9 auf der Hardware ab.
+- Dichte fp16-Schichten (Attention-, GDN- und Shared-Expert-Projektionen) laufen in der Referenz über `F.linear`, also cuBLAS. Der Port ruft dieselbe Operation derselben libtorch. Humming-Tabellen gibt es dafür nicht. Dichte Humming-Tabellen hat nur die INT4-Route, und für sie gibt es kein 4 × T10-Profil.
+
+### 7.2 Golden-Lauf
+
+- **Skript** `kernels-aot/golden/nvfp4_moe.py`:
+  - baut das Modell aus dem NVFP4-Checkpoint (nur lesend eingehängt) mit den Argumenten der Paritätsreferenz als einen Rang mit gefälschten TP- und DCP-Gruppen, wie `tp_weights.py`;
+  - rechnet in Schicht 0 `RoutedExperts.forward_modular` (Humming, `HummingIndexedExperts`) auf festen Eingaben und Routings. Jeder Fall läuft zweimal;
+  - rechnet dazu den Shared Expert (fp16 über cuBLAS, `reduce_results` aus).
+- **Fälle:** 1, 2, 3, 8, 16, 37, 64, 128, 256, 512, 1 024, 2 048 und 4 096 Token, wie im FP8-Golden aus Phase 3.
+- **Hooks:** `golden/run.sh` lädt Mitschnitt und Op-Tape. Neu ist `RUSTPORT_GOLDEN_MODEL`: Es hängt den Checkpoint nur lesend ein und setzt das KV-Layout der Routen.
+- **Methodenprobe:** Dasselbe Skript lief zusätzlich als Rang 0 von TP2 (`nvfp4-moe-tp2`). `recipe.sh` liefert daraus genau die Tabellen der Route `2x2080Ti/…/nvfp4/dflash2-fp8kv-1x1M-text-image` (w13 10, w2 12, process_input 4 Zeilen, Kernel und `num_sms` gleich). Die Route hatte sie aus 4 080 Aufrufen des Paritätslaufs. Auch die 25 Kernel und ihr `expected.jsonl` sind gleich. Der Golden-Lauf sieht also dieselben Tabellen wie der Server.
+- **Läufe auf GPU 0 von ki-rig**, Rang 0, Schicht 0:
+
+| | TP2 (`nvfp4-moe-tp2`) | TP4/DCP2 (`nvfp4-moe-tp4`) |
+|---|---|---|
+| I je Rang | 256 | 128 |
+| Zweiter Durchlauf bitgleich | 13 von 13 | 13 von 13 |
+| Kernel (alle byte-gleich nach `build.py`) | 25 | 25 |
+| Cubin-Bytes | 7 573 080 | 7 507 160 |
+| w13-Grenzen unter 1 840 | 8, 16, 32 | 16, 32, 64 |
+| w2-Zeilen, `num_sms` | 12; 32, 64 und 68 | 12; gleiche Grenzen und SM-Zahlen |
+
+- **Rezept** `kernels-aot/golden/nvfp4-experts-tp4/humming` (eingecheckt): 20 GEMM-Kernel mit float4e2m1-Gewichten, alle ohne Stream-K, dazu 4 `process_input`-Kernel und `weight_repack_nk<4, 16, …>`. `moe-tables.json` stammt aus 39 Aufrufen und hat den SHA-256 `aec7c611ba020b0e186e0de472f3ccdd3730a5f111d52b060f1a3fd530a2ccbd`.
+- **Golden-Daten** auf ki-rig unter `~/rustport/golden/<lauf>/out`, je 97 MB, nicht eingecheckt:
+
+| Datei | SHA-256 |
+|---|---|
+| `nvfp4-moe-tp2/out/golden.safetensors` | `3235af3d66006da6d13b13e9eb302e6b85a6abb411a85081cb6d0a8f8f33025c` |
+| `nvfp4-moe-tp2/out/golden.json` | `bb2ece008d6aad34e8584947d53948829d6f734078c3e550b58cb1436d4291ff` |
+| `nvfp4-moe-tp4/out/golden.safetensors` | `b130f67e77e56423f66317fc6492c72cec146cc1f9059cd8f8736384b0d5207d` |
+| `nvfp4-moe-tp4/out/golden.json` | `b7b0aa6bac3c974c17557a72b511c66a371828f77d4231c8009769af3cac9ed0` |
+
+### 7.3 Port
+
+- Am Code der Experten ändert sich nichts. `MoeBlock` nimmt Kernel und Tabellen aus dem `humming/`-Verzeichnis, das man ihm übergibt. Für TP4 ist das `target/aot-nvfp4-tp4/humming`, gebaut aus dem Rezept, mit `RUSTPORT_AOT_NVFP4_TP4` im Test-Wrapper.
+- `MoeBlock::shared_expert` ist jetzt öffentlich, damit der Test ihn einzeln prüfen kann.
+- **Test** `vllm-model/tests/nvfp4_experts_tp4.rs`:
+  - lädt Schicht 0 mit dem eigenen Lader des Ports als Rang 0 von TP2 bzw. TP4;
+  - rechnet geroutete Experten und Shared Expert auf den Eingaben des Golden-Laufs;
+  - verlangt Bitgleichheit, weil die Referenz sich selbst bitgleich reproduziert;
+  - prüft TP2 mit Kernel und Tabellen der Route, TP4 mit denen des Rezepts.
+
+### 7.4 Ergebnis
+
+- **TP2 und TP4:** Geroutete Experten und Shared Expert sind in je 13 von 13 Fällen bitgleich zur Referenz.
+- **Workspace** auf ki-rig: 148 Tests grün, `clippy -D warnings` und `fmt --check` sauber.
+- **Bestätigt:**
+  - Der Lader schneidet die NVFP4-Experten für TP4 richtig. Das galt nach §2 schon byteweise, jetzt gilt es auch für den Ausgang.
+  - `routed_experts` und das Umpacken arbeiten mit I = 128.
+  - Der Shared Expert gibt in TP4-Form über cuBLAS dieselben Bits wie die Referenz.
+- **Grenzen:**
+  - Die Tabellen gelten für 68 SMs. Für die T10 baut Baustein 9 Rezept und Tabellen auf der Hardware.
+  - Geprüft ist Rang 0. Die anderen Ränge haben dieselben Formen und damit dieselben Kernel und Tabellen. Ihre Gewichtsschnitte sind byteweise bestätigt (§2).
+  - Die FP8-Experten in TP4-Form deckt der Golden-Test aus Phase 3, Baustein 11 ab, ebenfalls für 68 SMs. Ein FP8-Checkpoint fehlt weiterhin (Entscheidung 4).
+  - Die übrigen dichten Schichten in TP4-Form (QSA, GDN, Hyper-Connection, LM-Kopf) laufen erst im simulierten TP4 (Baustein 8) gegen die Referenz.
