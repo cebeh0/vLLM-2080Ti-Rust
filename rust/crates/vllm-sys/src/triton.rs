@@ -284,10 +284,17 @@ struct Param {
 
 /// The specialization of one parameter: Triton type plus `tt.divisibility`
 /// (16) or a constexpr value (canonical JSON).
+///
+/// `One` is a type-annotated integer argument equal to 1: Triton's binder
+/// keeps the value in the key (`("i32", 1)`) but compiles the argument as a
+/// runtime value without attribute, so the specialization data lists no
+/// attribute for it. The cubin equals the `Plain` one, the cache entry
+/// differs.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Spec {
     Divisible(String),
     Plain(String),
+    One(String),
     Const(String),
 }
 
@@ -666,10 +673,17 @@ fn variant_key(data: &Json, params: &[Param]) -> Result<(VariantKey, Vec<String>
         constants.insert(index_of(k)?, canonical(&v));
     }
     let mut divisible = vec![false; n_params];
+    // Triton lists no attributes for an argument whose key carries no
+    // alignment: an unspecialized one (`None`) or a type-annotated integer
+    // keyed on the value 1 (see Spec::One).
+    let mut listed = vec![false; n_params];
     let keys = data["attrs_keys"].as_array().cloned().unwrap_or_default();
     let vals = data["attrs_vals"].as_array().cloned().unwrap_or_default();
     for (k, v) in keys.iter().zip(&vals) {
         let i = index_of(k)?;
+        if i < n_params {
+            listed[i] = true;
+        }
         let attrs = v.as_array().cloned().unwrap_or_default();
         for attr in attrs {
             match (attr[0].as_str(), attr[1].as_u64()) {
@@ -693,6 +707,8 @@ fn variant_key(data: &Json, params: &[Param]) -> Result<(VariantKey, Vec<String>
             )
         } else if divisible[i] {
             Spec::Divisible(ty.clone())
+        } else if !listed[i] && keeps_annotated_spec(&params[i]) {
+            Spec::One(ty.clone())
         } else {
             Spec::Plain(ty.clone())
         });
@@ -750,15 +766,26 @@ fn launch_spec(p: &Param, a: &TritonArg<'_>) -> Result<Spec> {
     let Some(annotation) = &p.annotation else {
         return Ok(native);
     };
-    // Floats and bools with an annotation are never specialized; otherwise
-    // the annotation replaces the type and the specialization is kept, where
-    // a value specialization (an int equal to 1) carries no attribute.
-    let keeps = specialize
-        && !(annotation == "u1" || annotation.starts_with("fp") || annotation.starts_with("bf"));
+    // The annotation replaces the type; where the specialization is kept
+    // (`(annotation,) + specialize_impl(...)[1:]`), an int equal to 1 keeps
+    // the value 1 in the key but stays a runtime argument.
+    let keeps = keeps_annotated_spec(p);
     Ok(match native {
         Spec::Divisible(_) if keeps => Spec::Divisible(annotation.clone()),
+        Spec::Const(v) if keeps && v == "1" => Spec::One(annotation.clone()),
         _ => Spec::Plain(annotation.clone()),
     })
+}
+
+/// Whether Triton's binder keeps the runtime specialization of a
+/// type-annotated parameter: not for float and bool annotations, nor for a
+/// parameter that is not specialized.
+fn keeps_annotated_spec(p: &Param) -> bool {
+    let Some(annotation) = &p.annotation else {
+        return false;
+    };
+    !p.do_not_specialize
+        && !(annotation == "u1" || annotation.starts_with("fp") || annotation.starts_with("bf"))
 }
 
 fn constexpr_json(a: &TritonArg<'_>) -> Result<Json> {
@@ -892,6 +919,9 @@ mod tests {
     fn c(v: &str) -> Spec {
         Spec::Const(v.to_owned())
     }
+    fn o(ty: &str) -> Spec {
+        Spec::One(ty.to_owned())
+    }
 
     /// `native_specialize_impl(BaseBackend, v, False, specialize, align)` of
     /// the reference image's Triton 3.8.0, measured for
@@ -961,8 +991,8 @@ mod tests {
 
     /// create_function_from_signature: an annotation replaces the type and
     /// keeps the specialization unless it names a float or bool type, or the
-    /// parameter is not specialized; an int equal to 1 then stays a runtime
-    /// argument.
+    /// parameter is not specialized; an int equal to 1 then keeps the value
+    /// in the key but stays a runtime argument.
     #[test]
     fn annotations_follow_the_binder() {
         let i64p = Param {
@@ -971,12 +1001,13 @@ mod tests {
         };
         assert_eq!(launch_spec(&i64p, &TritonArg::Int(16)).unwrap(), d("i64"));
         assert_eq!(launch_spec(&i64p, &TritonArg::Int(17)).unwrap(), p("i64"));
-        assert_eq!(launch_spec(&i64p, &TritonArg::Int(1)).unwrap(), p("i64"));
+        assert_eq!(launch_spec(&i64p, &TritonArg::Int(1)).unwrap(), o("i64"));
         let dns = Param {
             do_not_specialize: true,
             ..i64p.clone()
         };
         assert_eq!(launch_spec(&dns, &TritonArg::Int(16)).unwrap(), p("i64"));
+        assert_eq!(launch_spec(&dns, &TritonArg::Int(1)).unwrap(), p("i64"));
         let fp = Param {
             annotation: Some("fp32".to_owned()),
             ..param("scale")
@@ -1111,6 +1142,52 @@ mod tests {
         // Reordered signature: refused.
         params.swap(0, 1);
         assert!(variant_key(&data, &params).is_err());
+    }
+
+    /// Two captured variants of _causal_conv1d_update_kernel, cut down to
+    /// three parameters: `batch` is annotated `i32` and was 1 in one of them,
+    /// which Triton keys as `("i32", 1)` and lists without attribute;
+    /// `num_reqs` is not specialized (`None`, also without attribute).
+    #[test]
+    fn annotated_value_one_is_its_own_variant() {
+        let data = |batch_listed: bool| -> Json {
+            let (keys, vals) = if batch_listed {
+                ("[[0], [1]]", r#"[[["tt.divisibility", 16]], []]"#)
+            } else {
+                ("[[0]]", r#"[[["tt.divisibility", 16]]]"#)
+            };
+            serde_json::from_str(&format!(
+                r#"{{"name": "m.k", "signature": {{"x_ptr": "*fp16", "batch": "i32", "num_reqs": "i32"}},
+                    "constant_keys": [], "constant_vals": [],
+                    "attrs_keys": {keys}, "attrs_vals": {vals},
+                    "options": {{"num_warps": 4, "num_stages": 3}}}}"#
+            ))
+            .unwrap()
+        };
+        let params = [
+            param("x_ptr"),
+            Param {
+                annotation: Some("i32".to_owned()),
+                ..param("batch")
+            },
+            Param {
+                do_not_specialize: true,
+                ..param("num_reqs")
+            },
+        ];
+        let (plain, _) = variant_key(&data(true), &params).unwrap();
+        let (one, _) = variant_key(&data(false), &params).unwrap();
+        assert_eq!(plain.specs, [d("*fp16"), p("i32"), p("i32")]);
+        assert_eq!(one.specs, [d("*fp16"), o("i32"), p("i32")]);
+        for (v, want) in [(1, o("i32")), (17, p("i32")), (16, d("i32"))] {
+            assert_eq!(launch_spec(&params[1], &TritonArg::Int(v)).unwrap(), want);
+        }
+        for v in [1, 16, 17] {
+            assert_eq!(
+                launch_spec(&params[2], &TritonArg::Int(v)).unwrap(),
+                p("i32")
+            );
+        }
     }
 
     fn bits(a: KernelArg<'_>) -> (u32, u64) {

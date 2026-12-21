@@ -103,17 +103,23 @@ fn every_built_variant_is_selected_by_its_own_arguments() {
             .zip(data["constant_vals"].as_array().unwrap())
             .map(|(k, v)| (k[0].as_u64().unwrap(), v.clone()))
             .collect();
-        let divisible: Vec<bool> = {
+        // Triton lists no attributes for an unspecialized argument or for a
+        // type-annotated integer it keyed on the value 1; the latter is
+        // passed as 1.
+        let (divisible, listed): (Vec<bool>, Vec<bool>) = {
             let mut d = vec![false; signature.len()];
+            let mut l = vec![false; signature.len()];
             for (k, v) in data["attrs_keys"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .zip(data["attrs_vals"].as_array().unwrap())
             {
-                d[k[0].as_u64().unwrap() as usize] = !v.as_array().unwrap().is_empty();
+                let i = k[0].as_u64().unwrap() as usize;
+                d[i] = !v.as_array().unwrap().is_empty();
+                l[i] = true;
             }
-            d
+            (d, l)
         };
         let kernel_params = &params[name];
         // kernels-aot's enumerate.py combines divisibility and the value 1
@@ -144,6 +150,7 @@ fn every_built_variant_is_selected_by_its_own_arguments() {
         for (i, ty) in signature.values().enumerate() {
             let ty = ty.as_str().unwrap();
             let annotated = !kernel_params[i]["annotation"].is_null();
+            let specialized = !flag(i, "do_not_specialize");
             let div = divisible[i];
             let arg = if ty == "constexpr" {
                 match &constants[&(i as u64)] {
@@ -162,6 +169,7 @@ fn every_built_variant_is_selected_by_its_own_arguments() {
                 TritonArg::Tensor(if div { &p.aligned } else { &p.shifted })
             } else {
                 match ty {
+                    "i32" | "i64" if annotated && specialized && !listed[i] => TritonArg::Int(1),
                     "i32" => TritonArg::Int(if div { 16 } else { 17 }),
                     "i64" if annotated => TritonArg::Int(if div { 16 } else { 17 }),
                     "i64" => TritonArg::Int(if div { 1 << 32 } else { (1 << 32) + 1 }),
