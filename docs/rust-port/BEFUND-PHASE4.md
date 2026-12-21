@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5, Baustein 6 (KV und Slot-Mapping mit DCP im Runner) in §6, Baustein 7 (Humming-Tabellen und Kernel für TP4) in §7.
+Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5, Baustein 6 (KV und Slot-Mapping mit DCP im Runner) in §6, Baustein 7 (Humming-Tabellen und Kernel für TP4) in §7, Baustein 8 (simuliertes TP4 auf ki-rig) in §8.
 
 Ohne vier GPUs ist hier nichts gemessen. Alles über die Referenz ist aus ihrem Code gelesen.
 
@@ -386,9 +386,10 @@ Ein FP8-Checkpoint fehlt (Entscheidung 4). Im FP8-Checkpoint tragen nur die gero
   - gegateter fp16-Ausgang.
 - Die ganze Workspace-Suite bleibt grün: 141 Tests, darunter die Modelltests des TP2-Pfads, der die umgebaute Attention nutzt.
 - **Slot −1 (offene Frage 5):** In den Seiten der Referenz ist jede Zeile, die kein Slot des Rangs nennt, null. Die Zahl der beschriebenen Zeilen ist gleich der Zahl der gültigen Slots. `reshape_and_cache_flash` überspringt −1 also.
-- **`CPTritonContext`:** Die Referenz führt `CorrectAttnCPOutKernel` je Schicht mit der Variante des ersten Aufrufs aus, der Port wählt je Aufruf.
+- **`CPTritonContext`:** Die Referenz führt `CorrectAttnCPOutKernel` je Schicht mit der Variante des ersten Aufrufs aus, der Port wählte je Aufruf.
   - Der Golden-Lauf hat `decode_t1` mit dem Kontext von `prefill_t2100` wiederholt, dessen LSE-Stride durch 16 teilbar war. Das Ergebnis war auf beiden Rängen bitgleich zum frischen Kontext.
   - Der Test prüft diesen Befund mit.
+  - *Nachtrag (Baustein 8):* Der Port hält den Kontext seither wie die Referenz, und der Test spielt die Wiederholung nach (§8.2).
 - **Grenzen:**
   - Synthetische Daten, keine Modellgewichte und kein Lauf von TP4 der Referenz.
   - Die DCP-Gruppe der Referenz hat zwei Ränge, wie jedes Paar bei TP4/DCP2. Dass ein echter TP4-Lauf dieselben Gruppen bildet, ist erschlossen (§3.1).
@@ -467,6 +468,7 @@ Nachgelesen in `common/qsa_indexer.py` und `nvidia/ops/qsa_indexer.py`; die Spec
   - B = 1 088 und die gemeinsame Blocktabelle sind erschlossen (Baustein 6; bestätigt in §6);
   - das Budget von 32 MB im Modus `fast` bei TP4 kommt mit den Modi (Phase 6);
   - der Indexer läuft im Port noch nicht im DCP-Pfad des Modells; das Slot-Mapping der Haupt-KV mit DCP fehlt noch (Baustein 6; beides in §6 nachgezogen, mit Modellgewichten erst in Baustein 8).
+  - *Nachtrag (Baustein 8):* Der Server adressiert den komprimierten Cache in Kernel-Seiten zu 272 Zeilen, nicht zu 544, mit einer Tabelle von 244 Spalten (§8.2). Die Goldens hier prüfen die Kernel mit der Seitengröße der Spec; sie bleiben als Kerneltests gültig.
 
 ## 6. KV und Slot-Mapping mit DCP im Runner (Baustein 6)
 
@@ -614,3 +616,97 @@ Die Wege sind in §1.4 beschrieben; hier nur, was der Golden-Lauf ausführt.
   - Geprüft ist Rang 0. Die anderen Ränge haben dieselben Formen und damit dieselben Kernel und Tabellen. Ihre Gewichtsschnitte sind byteweise bestätigt (§2).
   - Die FP8-Experten in TP4-Form deckt der Golden-Test aus Phase 3, Baustein 11 ab, ebenfalls für 68 SMs. Ein FP8-Checkpoint fehlt weiterhin (Entscheidung 4).
   - Die übrigen dichten Schichten in TP4-Form (QSA, GDN, Hyper-Connection, LM-Kopf) laufen erst im simulierten TP4 (Baustein 8) gegen die Referenz.
+
+## 8. Simuliertes TP4 auf ki-rig (Baustein 8)
+
+### 8.1 Entscheidung und Aufbau
+
+- **Abweichung vom Plan:** PLAN-PHASE4 §4.4 sah nur den Port mit simuliertem Kommunikator vor, verglichen mit Toleranz gegen TP2. Entscheidung in diesem Baustein („Referenz simuliert“): Auch die Referenz läuft als TP4/DCP2 mit vier Workern, zwei je GPU. So vergleicht der Smoke-Test Port und Referenz in derselben Rechnung exakt und liefert die Triton-Varianten aller vier Ränge.
+- **Referenz** (`parity/run_sim_tp4.sh`, nur in der Paritätskopie `~/rustport/ref-fork`):
+  - `parity/allow_sim_tp4.sh`, aktiv nur mit `RUSTPORT_SIM_TP4=1`:
+    - Der Launcher nimmt zwei GPUs für TP4 an (2 × GPUs = TP × PP).
+    - Er umgeht die DCP-Sperre (Entscheidung 2, Variante a) und setzt `--distributed-executor-backend mp`.
+    - `tools/docker_runtime.sh` prüft die Peers mit TP / 2. Sonst landet der `RuntimeError` der Prüfung im Server-Log, und `wait_for_ready` bricht den Start ab.
+  - `parity/sim_tp4/sitecustomize.py` (`rp_simtp`):
+    - Rang r läuft auf GPU r mod 2 (`get_local_gpu_index`).
+    - Gruppen, deren Ränge sich eine GPU teilen, bekommen einen Host-Kommunikator. Das sind die TP- und die EP-Gruppe. All-Gather läuft über die CPU-Gruppe in Rangfolge, All-Reduce als Summe in Rangfolge. Das Log meldet „group tp:0 on devices [0, 1, 0, 1]: host collectives“, ebenso für ep:0.
+    - Die DCP-Gruppen {0, 1} und {2, 3} spannen beide GPUs und bleiben bei NCCL.
+  - **Speicher:**
+    - Zwei Prozesse je GPU verfälschen die Speichermessung der Referenz. Sie meldet „Available KV cache memory: -6.63 GiB“, und der Start bricht ab.
+    - Die Route `simtp4` (`parity/routes.sh`) setzt deshalb einen festen KV mit `--kv-cache-memory-bytes` 1 GiB je Rang, was die Messung überspringt.
+    - Dazu kommen `MAX_MODEL_LEN` 262 144 statt 1 048 576 (3,4 GiB KV je Rang passen nicht zu zweit auf 22 GiB) und `GPU_UTIL` 0,47.
+  - Profil `4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env`, Modus `safe` ohne Spec-Decode (A2), NVFP4-Checkpoint, 260 W.
+  - **Start:**
+    - Das Modell belegt 6,51 GiB je Rang.
+    - 154 Blöcke zu 6 963 200 B (1 073 741 824 // 6 963 200); vLLM meldet „GPU KV cache size: 320,398 tokens“.
+    - Die Gruppen haben 262 144 (viermal), 4 und 2 176 Token je Block.
+- **Port:**
+  - Route `simtp4` (`vllm-runner/src/route.rs`): fp8-KV, ein gemeinsamer Pool mit den 154 Blöcken der Referenz, `max_model_len` 262 144, Budget 4 096 Token, DCP 2.
+  - `rank.rs`: Teilen sich Ränge eine GPU, nimmt der Rang den simulierten TP-Kommunikator aus §3.3. Das gibt es nur mit dem Feature `sim-tp` des Test-Builds; ohne das Feature ist es ein Fehler. `vllm-runner` reicht das Feature an `vllm-sys` durch.
+  - Aufruf: `rustport-parity --route simtp4 --devices 0,1,0,1`.
+- **Kernel:**
+  - `golden/triton.sh` baut aus dem Mitschnitt des Referenzlaufs 103 Varianten von 55 Kerneln. Alle 103 sind byte-gleich zum Triton-Cache der Referenz.
+  - Die Liste liegt in `kernels-aot/golden/simtp4-parity/triton/specs.jsonl`, Status „aus simuliertem TP4, nicht validiert“.
+  - Humming: `humming/collect.py` ergibt auf dem Lauf dieselben 25 Kernel und dasselbe `expected.jsonl` wie das Rezept aus Baustein 7. Der Port nimmt deshalb `target/aot-nvfp4-tp4`.
+
+### 8.2 Was die Goldens der Bausteine 4 bis 6 nicht zeigten
+
+Beide Befunde traten erst im Lauf mit Modellgewichten zutage. Der Port bricht ab, sobald eine Kernel-Variante fehlt, und hat beide so gefunden.
+
+1. **Kernel-Seiten der komprimierten Schlüssel:**
+   - Der erste Port-Lauf brach im ersten Schritt ab: `_store_qsa_rows_kernel` hatte keine Variante für Seiten zu 544 Zeilen. Der Server nutzt 272.
+   - **Ursache** (`v1/worker/utils.py`):
+     - `prepare_kernel_block_sizes` teilt eine gepackte Gruppe (BLNHC, Block außen) nicht. Die Hauptgruppe behält B = 1 088 als Kernel-Block.
+     - `AttentionGroup.create_metadata_builders` gibt dem komprimierten Cache mit `select_common_block_size(1088, [QSAIndexerBackend], …)` ebenfalls 1 088 Token, also 272 Zeilen je Seite. Seine Spec spannt aber 2 176 Token (544 Zeilen).
+     - `map_kv_cache_to_kernel_blocks` sieht den Cache deshalb in Seiten zu 272 Zeilen. `kernel_block_stride` ist 6 963 200 / (272 · 128 · 2) = 100.
+     - `map_to_kernel_block_table` macht aus Block b die Seiten 100 b und 100 b + 1. Die Tabelle des Indexers ist 244 breit (2 × 122).
+   - **Belegt** durch die Varianten des Servers:
+     - `_build_qsa_metadata_kernel` mit `storage_block_size` 272 und 244 Spalten;
+     - `_store_qsa_rows_kernel`, `_qsa_mqa_paged_prefill_kernel` und `_qsa_mqa_paged_uniform_kernel` mit `PAGE_SIZE` 272, der letzte mit `PAGE_TABLE_WIDTH` 244.
+   - **Warum die Goldens es nicht zeigten:**
+     - Der Golden-Lauf von Baustein 5 rief die Funktionen der Referenz direkt mit der Seitengröße der Spec (544) auf.
+     - Der von Baustein 6 rief nur den Planer.
+     - Die Teilung in Kernel-Seiten geschieht erst, wenn der Runner seine Attention-Gruppen baut.
+     - Die Kernel lesen dieselben Zeilen, nur anders adressiert. Seitengröße und Tabellenbreite sind aber Konstanten der Kernel.
+     - Ohne DCP sind beide Größen gleich (TP2: 528 Zeilen), und es wird nichts abgebildet.
+   - **Port:**
+     - `QsaCacheLayout::compressed_pages` gibt Zeilen je Seite, Seiten je Block und den Schritt, mit der Prüfung von `packed_kernel_blocks_are_mappable`.
+     - `QsaCache` sieht den komprimierten Cache in diesen Seiten.
+     - `QsaMetadata` baut daraus die Seitentabelle (`compressed_table`) und rechnet damit die komprimierten Slots. Der Indexer liest diese Tabelle.
+   - **Test** `kv_dcp.rs::compressed_pages_match_the_simulated_server`: 272 Zeilen, 2 Seiten je Block, Schritt 100 und Breite 244 für alle vier Ränge. Bei TP2 bleiben es 528 Zeilen ohne Abbildung.
+2. **`CPTritonContext` und der Warm-up:**
+   - Der zweite Port-Lauf rechnete den ersten Prompt und brach im zweiten ab. `CorrectAttnCPOutKernel` hatte keine Variante für einen LSE-Rang-Stride (Token × Köpfe), der durch 16 teilbar ist. Die Referenz hat diese Variante nie kompiliert.
+   - **Ursache:**
+     - `CPTritonContext` hält je Schicht die Variante des ersten Aufrufs (§4.3).
+     - Beim Server liegt der erste Aufruf im Start. `compile_or_warm_up_model` hat ohne Compile-Größen und CUDA-Graphen keinen eigenen Warm-up-Lauf.
+     - Der Warm-up des Samplers, `_dummy_run(num_tokens=min(max_num_seqs, max_num_batched_tokens))` mit 1 Token, rechnet aber die Attention.
+     - Der Mitschnitt zeigt in der Startphase erst den Decode-Kernel des Indexers, dann `CorrectAttnCPOutKernel`. Im Paritätslauf kompiliert die Referenz keine weitere Variante der Korrektur.
+   - **Port:**
+     - `dcp::CpTritonContext` bildet den Kontext nach: Er hält die Variante des ersten Aufrufs und startet sie danach mit `TritonCache::launch_variant`.
+     - Jede `QsaLayer` hat einen eigenen Kontext.
+     - `Runner::new` belegt ihn mit der Variante, die der Warm-up-Aufruf der Referenz wählt (`TextModel::prime_dcp_contexts`). Ein Kernel wird dabei nicht gestartet.
+   - **Test** `qsa_dcp.rs`: spielt jetzt auch die letzte Prüfung des Golden-Laufs nach, `decode_t1` mit dem Kontext von `prefill_t2100`. Das Ergebnis ist auf allen vier Rängen bitgleich zur Referenz.
+
+### 8.3 Ergebnis
+
+- **Läufe** über die 32 Prompts des Paritätssatzes bis 2 048 Token (A6), mit `compare.py` ohne Toleranz:
+
+| Vergleich | Token bis zur ersten Abweichung | max\|Δlogp\| | Ergebnis |
+|---|---|---|---|
+| Referenz simuliert, Durchlauf 1 gegen 2 (`p4-simtp4-ref`) | 8 446 / 8 446 | 0 | PASS |
+| Port gegen Referenz, Durchlauf 1 | 8 446 / 8 446 | 0 | PASS |
+| Port gegen Referenz, Durchlauf 2 | 8 446 / 8 446 | 0 | PASS |
+| Referenz simuliert TP4 gegen TP2-Referenz `p2-ref-a` | 1 787 / 8 446 | 4,37 | verschieden |
+
+  - Port und simulierte Referenz geben in allen 32 Prompts dieselben Token, dieselbe Länge und dieselben Top-20-Logprobs, bit für bit.
+  - TP4 rechnet anders als TP2: Summen über vier statt zwei Ränge, die Attention in zwei DCP-Teilen mit LSE-Korrektur. Gegen TP2 sind 3 von 32 Prompts tokengleich (`short-arithmetic`, `short-system`, `medium-07`). In den übrigen weicht das erste Token an Position 0 bis 161 ab. Der TP2-Port ist bis 2 048 Token bitgleich zur TP2-Referenz (Phase 2), der Vergleich mit dem TP2-Lauf des Ports aus Plan §4.4 ergibt also dasselbe.
+- **Laufzeit** (keine Durchsatzaussage: zwei Prozesse je GPU, TP-Kollektive über den Host, 260 W):
+  - Port 1 319 s für 8 446 Token, etwa 6,4 Token/s;
+  - Referenz 2 182 s im Client gemessen, etwa 3,9 Token/s, mit HTTP-Server.
+- **Workspace** auf ki-rig: 149 Tests grün, darunter `kv_dcp.rs` mit dem neuen Test und `qsa_dcp.rs` mit der Wiederholung. `clippy -D warnings` mit und ohne Feature `sim-tp` und `fmt --check` sind sauber.
+- **Grenzen:**
+  - TP- und EP-Gruppe summieren in Referenz und Port über den Host in Rangfolge. NCCL auf vier GPUs summiert in seiner Ringfolge, die Bits können also abweichen. Parität auf 4 × T10 steht aus (Baustein 9).
+  - Fester KV von 1 GiB je Rang (154 Blöcke) und `max_model_len` 262 144 statt 1 048 576. Die Prompts bleiben unter 2 048 Token Kontext, das Indexer-Budget wird nicht überschritten.
+  - Kernel und Humming-Tabellen gelten für 68 SMs (2080 Ti).
+  - Vom Warm-up der Referenz bildet der Port nur nach, was nach dem Start bleibt: die Variante der DCP-Korrektur. Andere Wirkungen des Dummy-Laufs sind nicht nachgebildet; der Lauf zeigt keine.
+  - Status der Route `4xT10/…/nvfp4/dflash2-fp8kv-1x1M-text-image`: „gebaut, nicht validiert“.

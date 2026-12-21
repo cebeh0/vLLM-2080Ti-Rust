@@ -120,6 +120,7 @@ Es gibt drei Möglichkeiten:
    - Die FP8-Experten rechnet der Golden-Test aus Baustein 11 schon in den Formen eines TP4-Rangs (I = 128), gegen die Referenz auf ki-rig. Seine Dispatch-Tabellen gelten aber für 68 SMs (2080 Ti). Hummings Tuner liest SM-Zahl und L2-Größe vom Gerät, die Tabellen der T10 entstehen deshalb erst in Baustein 9.
    - *Korrektur (Baustein 7):* Hier stand zuvor „T10 (40 SMs)“. Das war nicht belegt. Öffentliche Angaben zur SM-Zahl der T10 widersprechen sich (48, 56 oder 72). Maßgeblich ist der Wert, den die Hardware meldet (BEFUND-PHASE4 §7).
 8. **Simuliertes TP4** auf ki-rig, Smoke-Test über die Prompts des Paritätssatzes bis 2 048 Token.
+   - *Entscheidung (Baustein 8):* Abweichend von 4.4 läuft auch die Referenz als simuliertes TP4/DCP2 (vier Worker auf zwei GPUs, TP-Kollektive über den Host). Der Smoke-Test vergleicht Port und Referenz damit exakt (BEFUND-PHASE4 §8).
 9. **Mit Zugang zu 4 × T10**:
    - Mitschnitt, Rezept und Tape für TP4/DCP2;
    - Paritätssatz nach A6 mit der Referenz aus Abschnitt 3;
