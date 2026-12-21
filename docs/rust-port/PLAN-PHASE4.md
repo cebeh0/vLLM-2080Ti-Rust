@@ -3,7 +3,7 @@
 
 # Phase 4 – TP4 / DCP2: Plan
 
-Stand: 2026-12-21. Der Nutzer hat den Plan am 2026-12-21 mit allen Vorschlägen freigegeben (Abschnitt 7). Er entstand ohne GPU-Läufe. Grundlage sind:
+Stand: 2026-12-21. Der Nutzer hat den Plan am 2026-12-21 mit allen Vorschlägen freigegeben (Abschnitt 7). Phase 4 ist am selben Tag abgeschlossen worden ([BEFUND-PHASE4.md](BEFUND-PHASE4.md), Abschnitt 10). Er entstand ohne GPU-Läufe. Grundlage sind:
 - der Code der Referenz v0.3.5-post8 (Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`): `vllm/models/qwen4_exp/`, `vllm/config/parallel.py`, `vllm/v1/attention/ops/dcp.py`;
 - `launcher.sh`;
 - die Profile unter `profiles/4xT10/qwen4-35b-a3b/`.

@@ -3,9 +3,9 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5, Baustein 6 (KV und Slot-Mapping mit DCP im Runner) in §6, Baustein 7 (Humming-Tabellen und Kernel für TP4) in §7, Baustein 8 (simuliertes TP4 auf ki-rig) in §8, Baustein 10 (Doku und Status je Profil) in §9. Baustein 9 wartet auf vier GPUs.
+Stand: 2026-12-21. **Phase 4 ist abgeschlossen** (§10), mit dem Status „gebaut, nicht validiert“. Die Bausteine 1 bis 8 und 10 sind erledigt; Baustein 9 wartet auf vier GPUs. Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Der Bericht hält zuerst die Inventur fest (Baustein 1). Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5, Baustein 6 (KV und Slot-Mapping mit DCP im Runner) in §6, Baustein 7 (Humming-Tabellen und Kernel für TP4) in §7, Baustein 8 (simuliertes TP4 auf ki-rig) in §8, Baustein 10 (Doku und Status je Profil) in §9.
 
-Ohne vier GPUs ist hier nichts gemessen. Alles über die Referenz ist aus ihrem Code gelesen.
+Auf vier GPUs ist nichts gemessen. Die Inventur (§1) ist aus dem Code der Referenz gelesen. Die Bausteine 2 bis 8 vergleichen mit Golden-Läufen der Referenz auf ki-rig (2 × 2080 Ti).
 
 ## 1. Inventur (Baustein 1)
 
@@ -726,3 +726,52 @@ Beide Befunde traten erst im Lauf mit Modellgewichten zutage. Der Port bricht ab
   - der Verweis in [PHASENPLAN.md](PHASENPLAN.md) unter Phase 4;
   - `rust/README.md`: Verweis auf STATUS.md und die Crate-Tabelle mit allen vier Crates (bisher stand nur `vllm-sys` darin).
 - **Profile der Referenz** unter `profiles/` bleiben unverändert. Ihre READMEs beschreiben die Referenz und ihre Messwerte, nicht den Port.
+
+## 10. Abschluss der Phase 4
+
+Der Nutzer hat Phase 4 am 2026-12-21 abgeschlossen, mit dem Status „gebaut, nicht validiert“ (Entscheidung 1).
+- Grundlage für den Code ist Commit fc2a3dac58; danach kamen nur Dokumente.
+- Der Code-Baum auf ki-rig, an dem die Tests liefen, stimmt Datei für Datei mit diesem Stand überein: 858 Dateien unter `rust/` (alle außer `rust/README.md`, das nur Doku ist), per MD5 verglichen.
+- Baustein 9 ist nicht gebaut. Er braucht vier GPUs.
+
+### Kriterien aus PLAN-PHASE4 §6, ohne vier GPUs
+
+| Kriterium | Ergebnis | Beleg |
+|---|---|---|
+| `cargo clippy -- -D warnings`, `cargo fmt --check`, `cargo test` | grün. 149 Tests über den ganzen Workspace, keiner fehlgeschlagen, auf ki-rig im Referenz-Container. `clippy -D warnings` mit und ohne Feature `sim-tp` sowie `fmt --check` liefen beim Abschluss erneut sauber | `~/rustport/logs/p4-b8-workspace.log`, `~/rustport/logs/p4-close-lint.log` |
+| Lader-Schnitte byte-gleich zu den Ladern der Referenz, alle vier Ränge | erfüllt für NVFP4 und INT4 mit den echten Checkpoints. Die FP8-Experten sind auf synthetischen Gewichten geprüft. Ohne Checkpoint ungeprüft bleibt der Weg durch `ModelWeights::load` mit FP8 | §2 |
+| Goldens je Kernel bitgleich, sonst eine dokumentierte Schranke | **bitgleich:** DCP-Kollektive (§3); QSA mit DCP2 in allen Stufen und allen vier Rängen (§4); Scores, Slots und Seiten des Indexers (§5); KV-Layout und 35 Slot-Mappings (§6); NVFP4-Experten und Shared Expert in TP4-Form, 13 von 13 Fällen (§7). **Schranken:** Bei Gleichständen ist die Auswahl des Indexers ein gültiges Top-512; die Referenz wählt dort selbst verschiedene Mengen (§5.4). Die FP8-Experten liegen so weit an der Referenz wie die Referenz an sich selbst (Phase 3, Baustein 11) | §3–§7 |
+| Smoke-Test mit simuliertem TP4 berichtet | berichtet. Gelaufen ist der ganze Paritätssatz bis 2 048 Token: 32 Prompts, 8 446 Token, in zwei Durchläufen bitgleich zur ebenso simulierten Referenz. Die Referenz reproduziert sich dabei selbst | §8.3 |
+| Status „gebaut, nicht validiert“ | erfüllt für alle sechs 4×T10-Profile. [STATUS.md](STATUS.md) nennt je Profil Belege und Lücken | §9 |
+| Kein `todo!`, `unimplemented!` oder Stub | erfüllt: keine Treffer in `rust/` | Suche am 2026-12-21 |
+
+Die Kriterien „mit vier GPUs“ (A6 wie in den Phasen 2 und 3) sind nicht erreicht. Sie gehören zu Baustein 9.
+
+### Beim Abschluss offen
+
+1. **Baustein 9, Parität auf 4 × T10.** Er braucht die Hardware. Erst dort prüfbar sind:
+   - Mitschnitt, Rezept und Tape einer echten TP4-Referenz;
+   - die Humming-Tabellen für die SM-Zahl der T10;
+   - die Reihenfolge des fp16-All-Reduce über NCCL auf vier PCIe-GPUs (§1.10, Frage 4);
+   - die Blockzahl des KV-Caches und ob der erweiterbare KV-Cache an bleibt (§1.10, Frage 3);
+   - die DCP-Gruppen und Backends eines echten TP4-Laufs (§3.4);
+   - ob die zwei Ränge eines DCP-Paars bei Gleichständen verschiedene Blöcke wählen (§5.4).
+2. **FP8-Checkpoint** (Entscheidung 4). Ungeprüft bleiben der Lader im Ganzen, Datentypen und Formen sowie der Eintrag `architectures` (§1.10, Frage 6).
+3. **Nicht gegen die Referenz geprüft:**
+   - die Abschnitte von `KVBlockZeroer` mit DCP (§6.4);
+   - Wirkungen des Warm-ups über die Variante der DCP-Korrektur hinaus (§8.3).
+4. **Aus Phase 3 weiter unentschieden:** `GPU_UTIL=0.95` und das Streuungskriterium unter 2 048 Token für INT4 ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8, Punkte 1 und 2).
+
+### Übertrag in spätere Phasen
+
+- **Phase 5:**
+  - mehrere Anfragen je Schritt für die Profile 2×524K, 4×262K, 2×360K und 3×200K, mit `LONG_PREFILL_TOKEN_THRESHOLD`;
+  - Präfix-Caching auf der TP4-Route (§1.10, Frage 2);
+  - die Blockzahl des KV-Caches aus dem freien Speicher, wie die Referenz sie misst. Bisher wird sie vorgegeben (§6.4).
+- **Phase 6:**
+  - DFlash2 mit DCP, dazu die Decode-Teilung des Indexers über das DCP-Paar bei Decode-Länge 8 (§1.6);
+  - die MTP-Experten in FP8 (§2.5);
+  - die Einstellungen, die §1.2 nur dem Modus `fast` zuordnet: Tuning, statischer KV bei DCP2, Indexer-Budget 32 MB, cuBLAS-Indexer und CUDA-Attention der FP8-Profile;
+  - CUDA-Graphen.
+- **Phase 7:** der Launcher, der die Profile liest.
+- Der Branch `rust-port/phase4-tp4` ist nicht gepusht.
