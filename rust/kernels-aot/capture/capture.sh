@@ -43,7 +43,7 @@ select_route "$FORK"
 case $MODE in
   safe|normal|fast|aggressive) ROUTE_ARGS=(--mode "$MODE" --speculative-model "$DRAFT") ;;
   parity) ROUTE_ARGS=(--mode safe --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=
-                      --set DISABLE_PREFIX_CACHING=1) ;;
+                      --set DISABLE_PREFIX_CACHING=1 "${PARITY_SETS[@]}") ;;
   *) echo "unknown mode $MODE" >&2; exit 64 ;;
 esac
 [[ -f "$FORK/launcher.sh" ]] || { echo "missing trace fork copy: $FORK" >&2; exit 1; }
@@ -68,6 +68,8 @@ echo startup >"$TD/PHASE"
   echo "fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
   echo "max_model_len=$MAX_MODEL_LEN"
+  echo "launcher args: ${ROUTE_ARGS[*]}"
+  echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
   nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
 } >"$OUT/env.txt" 2>&1
 

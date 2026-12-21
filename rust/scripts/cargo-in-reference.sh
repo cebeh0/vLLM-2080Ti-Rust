@@ -33,6 +33,12 @@
 #                       kernels-aot output (triton/, humming/) of the NVFP4-KV
 #                       route, mounted read-only at the same path and passed
 #                       on (default target/aot-nvfp4kv of this workspace)
+#   RUSTPORT_AOT_INT4   kernels-aot output (triton/, humming/) of the INT4
+#                       route, mounted likewise (default target/aot-int4)
+#   RUSTPORT_MODEL_DIR_INT4
+#                       INT4 W4A16 checkpoint of the INT4 route, mounted
+#                       read-only at the same path and passed on (default
+#                       ~/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound)
 #   RUSTPORT_REFERENCE_CACHE
 #                       cache directory of the reference run (Triton cache,
 #                       FlashInfer JIT modules), mounted read-only at
@@ -75,6 +81,14 @@ fi
 nvfp4kv_aot=${RUSTPORT_AOT_NVFP4KV:-$workspace/target/aot-nvfp4kv}
 if [[ -d $nvfp4kv_aot ]]; then
     cache_args+=(-v "$nvfp4kv_aot:$nvfp4kv_aot:ro" -e RUSTPORT_AOT_NVFP4KV="$nvfp4kv_aot")
+fi
+int4_aot=${RUSTPORT_AOT_INT4:-$workspace/target/aot-int4}
+if [[ -d $int4_aot ]]; then
+    cache_args+=(-v "$int4_aot:$int4_aot:ro" -e RUSTPORT_AOT_INT4="$int4_aot")
+fi
+int4_model_dir=${RUSTPORT_MODEL_DIR_INT4:-$HOME/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound}
+if [[ -d $int4_model_dir ]]; then
+    cache_args+=(-v "$int4_model_dir:$int4_model_dir:ro" -e RUSTPORT_MODEL_DIR_INT4="$int4_model_dir")
 fi
 parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
 if [[ -d $parity_dir ]]; then

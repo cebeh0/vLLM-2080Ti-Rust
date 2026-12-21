@@ -38,6 +38,8 @@ write_env() {
     echo "$2"
     echo "fork=$FORK fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
     echo "route=$ROUTE profile=$PROFILE model=$MODEL"
+    echo "parity sets: ${PARITY_SETS[*]}"
+    echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
     echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
     nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
   } >"$1/env.txt" 2>&1
@@ -62,7 +64,7 @@ start_server() {
       --mode safe --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
       --service-scope local --port 8000 --start-timeout 2400 \
       --set ENABLE_AUTO_TOOL_CHOICE=1 --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS= \
-      --set DISABLE_PREFIX_CACHING=1 --ple-placement ssd \
+      --set DISABLE_PREFIX_CACHING=1 "${PARITY_SETS[@]}" --ple-placement ssd \
       </dev/null >"$out/launcher.log" 2>&1); then
     echo "launcher failed" >&2; tail -n 40 "$out/launcher.log" >&2
     CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container" 2>/dev/null || true)
