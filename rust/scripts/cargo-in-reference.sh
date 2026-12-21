@@ -43,6 +43,10 @@
 #                       ~/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound)
 #   RUSTPORT_AOT_FP8    kernels-aot output (humming/) of the FP8 expert golden
 #                       run, mounted likewise (default target/aot-fp8)
+#   RUSTPORT_AOT_QSA_DCP
+#                       kernels-aot output (triton/) of the QSA-DCP golden run
+#                       (kernels-aot/golden/triton.sh), mounted likewise
+#                       (default target/aot-qsa-dcp)
 #   RUSTPORT_GOLDEN_FP8 output of kernels-aot/golden/fp8_moe.py, mounted
 #                       likewise (default
 #                       ~/rustport/golden/fp8-experts-tp4/out)
@@ -102,6 +106,10 @@ fi
 fp8_aot=${RUSTPORT_AOT_FP8:-$workspace/target/aot-fp8}
 if [[ -d $fp8_aot ]]; then
     cache_args+=(-v "$fp8_aot:$fp8_aot:ro" -e RUSTPORT_AOT_FP8="$fp8_aot")
+fi
+qsa_dcp_aot=${RUSTPORT_AOT_QSA_DCP:-$workspace/target/aot-qsa-dcp}
+if [[ -d $qsa_dcp_aot ]]; then
+    cache_args+=(-v "$qsa_dcp_aot:$qsa_dcp_aot:ro" -e RUSTPORT_AOT_QSA_DCP="$qsa_dcp_aot")
 fi
 fp8_golden=${RUSTPORT_GOLDEN_FP8:-$HOME/rustport/golden/fp8-experts-tp4/out}
 if [[ -d $fp8_golden ]]; then

@@ -122,20 +122,36 @@ Referenzcode in einem Prozess auf synthetischen Daten aus (Phase 3,
 Baustein 11: die FP8-Experten).
 
 1. `golden/run.sh <lauf> <skript.py>` startet das Skript im Referenz-Image
-   auf GPU 0. Beide Test-Hooks sind geladen: der Mitschnitt
-   (`capture/sitecustomize.py`) und das Op-Tape
-   (`parity/tape/sitecustomize.py`). Die Ausgabe
+   auf GPU 0, mit `RUSTPORT_GOLDEN_GPUS=0,1` auf beiden GPUs. Beide
+   Test-Hooks sind geladen: der Mitschnitt (`capture/sitecustomize.py`) und
+   das Op-Tape (`parity/tape/sitecustomize.py`). Die Ausgabe
    `~/rustport/golden/<lauf>/` hat das Layout eines Mitschnitts (`env.txt`
-   mit `mode=golden`, `trace/humming`, `humming/cache`), dazu `trace/tape`
-   und unter `out/` die Golden-Daten des Skripts.
+   mit `mode=golden`, `trace/triton`, `trace/humming`, `humming/cache`),
+   dazu `trace/tape`, unter `triton-cache/` Tritons Cache des Laufs und unter
+   `out/` die Golden-Daten des Skripts.
 2. `golden/recipe.sh <lauf-dir> golden/<lauf> <ausgabe>` schreibt das
    Humming-Rezept nach `golden/<lauf>/humming/` (eingecheckt wie bei einer
    Route), liest die Dispatch-Tabellen aus den Tapes und baut die Cubins
    ohne GPU nach `<ausgabe>/humming`. Jede Cubin wird gegen die Referenz
    geprüft.
+3. `golden/triton.sh <lauf-dir> golden/<lauf> <ausgabe>` macht dasselbe für
+   Triton: Es führt die erfassten Spezialisierungen zusammen, baut sie ohne
+   GPU nach `<ausgabe>/triton` und vergleicht jede Cubin mit Tritons Cache des
+   Laufs. Die Liste mit den erwarteten Cubins kommt nach
+   `golden/<lauf>/triton/specs.jsonl` (eingecheckt). Anders als bei einer
+   Route ergänzt `rules.json` hier nichts: Der Golden-Test speist dieselben
+   Eingaben ein und braucht genau die Varianten des Laufs.
 
 `golden/fp8_moe.py` lässt `Fp8MoEMethod` (Humming-Backend) einen Rang der
 FP8-Route (4 × T10, TP4) auf synthetischen Block-FP8-Gewichten rechnen.
 Die Golden-Daten (rund 0,4 GB je Lauf) bleiben auf dem Testrechner;
 `tests/fp8_experts.rs` im Crate `vllm-model` liest sie über
 `RUSTPORT_GOLDEN_FP8` und die Kernel über `RUSTPORT_AOT_FP8`.
+
+`golden/qsa_dcp.py` lässt `Qwen4ExpQSAImpl._forward_qsa_dcp` ein DCP-Paar
+von TP4/DCP2 auf beiden GPUs rechnen (Lauf `qsa-dcp`, Phase 4, Baustein 4):
+KV-Schreiben mit dem DCP-Slot-Mapping, Lokalisierung, Attention mit LSE,
+Korrektur, Reduce-Scatter und Gate, auf synthetischen Daten. Die Triton-
+Varianten baut `golden/triton.sh` nach `target/aot-qsa-dcp`;
+`tests/qsa_dcp.rs` im Crate `vllm-model` liest sie über
+`RUSTPORT_AOT_QSA_DCP` und die Golden-Daten über `RUSTPORT_GOLDEN_DIR`.
