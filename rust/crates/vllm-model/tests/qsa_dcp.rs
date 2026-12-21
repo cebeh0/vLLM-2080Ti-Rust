@@ -26,6 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use common::{compare_golden as compare, golden_tensor as load, seen_of, Seen};
 use serde_json::Value as Json;
 use vllm_model::qsa::{forward_qsa_dcp, reshape_and_cache_flash, KvCacheDtype, SparseAttention};
 use vllm_model::{ops, Runtime};
@@ -39,79 +40,6 @@ const DEVICES: [i32; WORLD] = [0, 1, 0, 1];
 const RUN: &str = "qsa-dcp";
 /// `cp_kv_cache_interleave_size`, the default.
 const INTERLEAVE: i64 = 1;
-
-/// One observed intermediate: sizes, dtype and bytes.
-type Seen = (Vec<i64>, DType, Vec<u8>);
-
-fn dtype_of(name: &str) -> DType {
-    match name {
-        "float16" => DType::F16,
-        "float32" => DType::F32,
-        "int32" => DType::I32,
-        "int64" => DType::I64,
-        "uint8" => DType::U8,
-        other => panic!("dtype {other}"),
-    }
-}
-
-fn shape_of(desc: &Json) -> Vec<i64> {
-    desc["shape"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d.as_i64().unwrap())
-        .collect()
-}
-
-fn load(dir: &Path, desc: &Json, device: Device) -> Tensor {
-    let bytes = fs::read(dir.join(desc["file"].as_str().unwrap())).unwrap();
-    Tensor::from_bytes(
-        &bytes,
-        &shape_of(desc),
-        dtype_of(desc["dtype"].as_str().unwrap()),
-        device,
-    )
-    .unwrap()
-}
-
-fn seen_of(t: &Tensor) -> Seen {
-    let t = ops::contiguous(t).unwrap();
-    (
-        t.sizes().unwrap(),
-        t.dtype().unwrap(),
-        t.to_bytes().unwrap(),
-    )
-}
-
-/// `None` when `actual` is the golden tensor `desc` bit for bit, else what
-/// differs.
-fn compare(what: &str, actual: &Seen, dir: &Path, desc: &Json) -> Option<String> {
-    let (sizes, dtype, bytes) = actual;
-    let (want_sizes, want_dtype) = (shape_of(desc), dtype_of(desc["dtype"].as_str().unwrap()));
-    if *sizes != want_sizes || *dtype != want_dtype {
-        return Some(format!(
-            "{what}: {sizes:?} {dtype:?}, reference {want_sizes:?} {want_dtype:?}"
-        ));
-    }
-    let want = fs::read(dir.join(desc["file"].as_str().unwrap())).unwrap();
-    if *bytes == want {
-        return None;
-    }
-    let width = dtype.size_in_bytes();
-    let differing = bytes
-        .chunks_exact(width)
-        .zip(want.chunks_exact(width))
-        .filter(|(a, b)| a != b)
-        .count();
-    let first = bytes
-        .chunks_exact(width)
-        .zip(want.chunks_exact(width))
-        .position(|(a, b)| a != b);
-    Some(format!(
-        "{what}: {differing} of {} elements differ, first at element {first:?}",
-        bytes.len() / width
-    ))
-}
 
 /// The golden pages leave every row no slot of the rank names at zero: the
 /// reference skips slot -1.

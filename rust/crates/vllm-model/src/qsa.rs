@@ -31,6 +31,10 @@
 //! [`forward_qsa_dcp`] (`_forward_qsa_dcp`, mode `safe`). [`QsaLayer`]
 //! does not route to it yet: its KV write and metadata with DCP (slot
 //! mapping, block table of the rank's share) come with Phase 4, Baustein 6.
+//! The indexer is the same on every rank with DCP: its compressed keys are
+//! not split over the DCP group, so a block holds the compressed keys of
+//! all the tokens it spans ([`QsaCacheLayout::dcp_size`]), and every rank
+//! selects for itself.
 
 use std::cell::OnceCell;
 
@@ -71,9 +75,6 @@ const FP8_CACHE_DTYPE: &str = "fp8";
 /// `_max_decode_query_len = 1 + num_speculative_tokens`, without
 /// speculative decoding.
 const MAX_DECODE_QUERY_LEN: i64 = 1;
-/// `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` (default 32, unset on the route),
-/// in bytes.
-const MAX_LOGITS_BYTES: i64 = 32 * 1024 * 1024;
 /// `_TOPK_WORKSPACE_BYTES`.
 const TOPK_WORKSPACE_BYTES: i64 = 1024 * 1024;
 /// `_DECODE_BLOCK_N`.
@@ -136,6 +137,9 @@ pub struct QsaDims {
     pub token_topk: i64,
     /// Raw keys pooled into one compressed key.
     pub compress_ratio: i64,
+    /// The prefill scores' workspace budget
+    /// ([`sparse_indexer_max_logits_bytes`]).
+    pub max_logits_bytes: i64,
 }
 
 impl QsaDims {
@@ -218,6 +222,7 @@ impl QsaDims {
             index_head_dim: need(config.indexer_head_dim, "indexer_head_dim")?,
             token_topk,
             compress_ratio,
+            max_logits_bytes: sparse_indexer_max_logits_bytes(tp.world),
         })
     }
 
@@ -256,6 +261,13 @@ impl QsaDims {
         self.index_head_dim * 2
     }
 
+    /// Compressed keys per block (`QSACompressedKeyCache`: its spec's block
+    /// size is `block_size * dcp_size`, not split over the DCP ranks, and
+    /// `num_states` divides it by the compress ratio).
+    pub fn compressed_rows(&self, block_size: i64, dcp_size: i64) -> i64 {
+        block_size * dcp_size / self.compress_ratio
+    }
+
     /// Bytes of one raw-key ring row: the float16 key and its three int64
     /// rope positions (`round_up(index_head_dim, 4) + 3 * 4` halves; the
     /// position view needs `index_head_dim % 4 == 0`).
@@ -267,9 +279,14 @@ impl QsaDims {
 /// Where one QSA layer's caches sit in the KV-cache pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QsaCacheLayout {
-    /// Tokens per block of the main KV cache; the compressed keys of a block
-    /// are `block_size / compress_ratio` rows of the same block.
+    /// Tokens per block of the main KV cache on this rank; the compressed
+    /// keys of a block are [`QsaCacheLayout::compressed_rows`] rows of the
+    /// same block.
     pub block_size: i64,
+    /// `decode_context_parallel_size`. With DCP a block spans
+    /// `block_size * dcp_size` tokens: the rank keeps its share of their
+    /// main K/V and the compressed keys of all of them.
+    pub dcp_size: i64,
     /// Rows of the raw-key ring per block.
     pub ring_size: i64,
     pub kv_dtype: KvCacheDtype,
@@ -291,13 +308,21 @@ pub struct QsaCache {
     /// row the nvfp4 store writes.
     key: Tensor,
     value: Tensor,
-    /// fp16 `[blocks, block_size / compress_ratio, 1, index_head_dim]`.
+    /// fp16 `[blocks, compressed_rows, 1, index_head_dim]`
+    /// ([`QsaCacheLayout::compressed_rows`]).
     compressed: Tensor,
     /// fp16 `[blocks, ring_size, 1, index_head_dim]` and int64
     /// `[blocks, ring_size, 1, 3]` (`QSARawKeyCache.key_cache` and
     /// `.rope_position_cache`).
     ring_keys: Tensor,
     ring_positions: Tensor,
+}
+
+impl QsaCacheLayout {
+    /// Compressed keys per block: `block_size * dcp_size / compress_ratio`.
+    pub fn compressed_rows(&self, dims: &QsaDims) -> i64 {
+        dims.compressed_rows(self.block_size, self.dcp_size)
+    }
 }
 
 impl QsaCache {
@@ -312,6 +337,7 @@ impl QsaCache {
     ) -> Result<Self> {
         let QsaCacheLayout {
             block_size,
+            dcp_size,
             ring_size,
             kv_dtype,
             kv_offset,
@@ -324,6 +350,9 @@ impl QsaCache {
                 dims.compress_ratio
             )));
         }
+        if dcp_size <= 0 {
+            return Err(Error::new(format!("QSA with dcp_size {dcp_size}")));
+        }
         if ring_size < dims.compress_ratio {
             return Err(Error::new(format!(
                 "a raw-key ring of {ring_size} rows cannot hold a group of {}",
@@ -333,7 +362,7 @@ impl QsaCache {
         let (hd, ihd) = (dims.head_dim, dims.index_head_dim);
         let half = kv_dtype.half_row_bytes(hd);
         let row = dims.kv_row_bytes(kv_dtype);
-        let compressed_rows = block_size / dims.compress_ratio;
+        let compressed_rows = layout.compressed_rows(dims);
         let ring_row = ihd + RING_POSITION_HALVES;
         let kv_at = main.region("QSA main K/V", kv_offset, block_size * row, 1)?;
         let compressed_at = main.region(
@@ -386,6 +415,24 @@ impl QsaCache {
             ring_keys,
             ring_positions,
         })
+    }
+}
+
+/// The compressed slot of the token at `position` of a request with the
+/// block-table row `table`, as `_build_qsa_metadata_kernel` gives it for the
+/// compressed cache (`storage_block_size` = `compressed_rows`): a token
+/// ending a group stores its compressed key, unless its block is past the
+/// table or the null block; else -1.
+pub fn compressed_slot(table: &[i32], position: i64, compressed_rows: i64, ratio: i64) -> i64 {
+    let group = position.max(0) / ratio;
+    let block = usize::try_from(group / compressed_rows)
+        .ok()
+        .and_then(|b| table.get(b))
+        .map_or(0, |&b| i64::from(b));
+    if position >= 0 && (position + 1) % ratio == 0 && block > 0 {
+        block * compressed_rows + group % compressed_rows
+    } else {
+        -1
     }
 }
 
@@ -458,9 +505,16 @@ impl QsaMetadata {
                 blocks.len()
             )));
         }
+        if layout.dcp_size != 1 {
+            return Err(Error::new(format!(
+                "QSA metadata with dcp_size {}: the rank's main K/V slot mapping \
+                 with DCP is not built here (Phase 4, Baustein 6)",
+                layout.dcp_size
+            )));
+        }
         let seq_len = num_computed_tokens + query_len;
         let (block_size, ring, ratio) = (layout.block_size, layout.ring_size, dims.compress_ratio);
-        let compressed_rows = block_size / ratio;
+        let compressed_rows = layout.compressed_rows(dims);
         // The block table row; columns past the request's blocks hold the
         // null block.
         let mut table = vec![0i32; width];
@@ -487,18 +541,7 @@ impl QsaMetadata {
             } else {
                 -1
             });
-            // A token ending a group stores its compressed key, unless its
-            // block is past the table or the null block.
-            let group = p / ratio;
-            let block = usize::try_from(group / compressed_rows)
-                .ok()
-                .and_then(|b| table.get(b))
-                .map_or(0, |&b| i64::from(b));
-            compressed_slots.push(if (p + 1) % ratio == 0 && block > 0 {
-                block * compressed_rows + group % compressed_rows
-            } else {
-                -1
-            });
+            compressed_slots.push(compressed_slot(&table, p, compressed_rows, ratio));
             let seen = ((p + 1) / ratio).min(seq_len / ratio).max(0);
             visible.push(i32::try_from(seen).map_err(|_| Error::new("visible blocks"))?);
         }
@@ -594,6 +637,16 @@ pub fn sparse_attention_config(
     (block_n, num_warps, num_tiles, target_splits.min(num_tiles))
 }
 
+/// `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` in bytes, as `tools/docker_runtime.sh`
+/// sets it for the model in mode `safe`: 32 MB with TP2
+/// (`MODEL_FAMILY=qwen4_moe` and `TP_SIZE=2`), else unset, which leaves the
+/// default of `envs.py`, 512 MB (TP4). Mode `fast` sets 32 MB through
+/// `QWEN4_SM75_TUNING` on every TP size (Phase 6).
+pub fn sparse_indexer_max_logits_bytes(tp_world: usize) -> i64 {
+    let mb = if tp_world == 2 { 32 } else { 512 };
+    mb * 1024 * 1024
+}
+
 /// `_decode_tiles_per_program(num_requests, columns)`.
 pub fn decode_tiles_per_program(num_requests: i64, columns: i64) -> i64 {
     match num_requests * cdiv(columns, DECODE_BLOCK_N) {
@@ -618,6 +671,300 @@ pub fn decode_kernel_launch(num_heads: i64, head_dim: i64, query_len: i64) -> (i
 pub fn prefill_logits_width(max_seq_len: i64, compress_ratio: i64, columns: i64) -> i64 {
     let width = cdiv(cdiv(max_seq_len, compress_ratio), 64) * 64;
     width.max(64).min(columns)
+}
+
+/// The indexer's compressed keys and what its queries see of them: the
+/// inputs `qsa_select_paged_decode` and `qsa_select_paged_prefill` share.
+#[derive(Debug, Clone, Copy)]
+pub struct IndexerKeys<'a> {
+    /// fp16 `[rows, index_heads, index_head_dim]`: the indexer queries.
+    pub q: &'a Tensor,
+    /// fp16 `[blocks, page_size, 1, index_head_dim]`: the compressed keys,
+    /// `page_size` = [`QsaCacheLayout::compressed_rows`].
+    pub k_cache: &'a Tensor,
+    /// int32 `[requests, width]`: the block table.
+    pub page_table: &'a Tensor,
+    /// int32 `[rows]`: the compressed keys each query may see.
+    pub visible_blocks: &'a Tensor,
+}
+
+impl IndexerKeys<'_> {
+    /// The compressed columns of a block-table row.
+    pub fn columns(&self) -> Result<i64> {
+        Ok(size(self.page_table, 1)? * size(self.k_cache, 1)?)
+    }
+}
+
+/// `qsa_select_paged_decode`'s scores: fp32 `[rows, columns]` from
+/// `_qsa_mqa_paged_uniform_kernel`, for requests of `decode_query_len`
+/// rows each.
+pub fn decode_logits(
+    rt: &Runtime,
+    dims: &QsaDims,
+    keys: &IndexerKeys<'_>,
+    decode_query_len: i64,
+) -> Result<Tensor> {
+    let IndexerKeys {
+        q,
+        k_cache,
+        page_table,
+        visible_blocks,
+    } = *keys;
+    let rows = size(q, 0)?;
+    if decode_query_len <= 0 || rows % decode_query_len != 0 {
+        return Err(Error::new(format!(
+            "{rows} indexer decode rows of {decode_query_len} per request"
+        )));
+    }
+    let num_requests = rows / decode_query_len;
+    let page_size = size(k_cache, 1)?;
+    let page_table_width = size(page_table, 1)?;
+    let columns = keys.columns()?;
+    let logits = ops::empty(&[rows, columns], DType::F32, rt.device())?;
+    let tiles_per_program = decode_tiles_per_program(num_requests, columns);
+    let (block_n, num_warps) =
+        decode_kernel_launch(dims.index_heads, dims.index_head_dim, decode_query_len);
+    rt.triton_with(
+        DECODE_LOGITS,
+        [
+            grid_dim(num_requests)?,
+            grid_dim(cdiv(columns, block_n * tiles_per_program))?,
+            1,
+        ],
+        &[
+            TritonArg::Tensor(q),
+            TritonArg::Tensor(k_cache),
+            TritonArg::Tensor(page_table),
+            TritonArg::Tensor(visible_blocks),
+            TritonArg::Tensor(&logits),
+            TritonArg::Int(stride(q, 0)?),
+            TritonArg::Int(stride(q, 1)?),
+            TritonArg::Int(stride(k_cache, 0)?),
+            TritonArg::Int(stride(k_cache, 1)?),
+            TritonArg::Int(stride(page_table, 0)?),
+            TritonArg::Int(stride(&logits, 0)?),
+            TritonArg::Int(page_size),
+            TritonArg::Int(page_table_width),
+            TritonArg::Int(dims.index_heads),
+            TritonArg::Int(dims.index_head_dim),
+            TritonArg::Int(decode_query_len),
+            TritonArg::Int(block_n),
+            TritonArg::Int(tiles_per_program),
+            // STAGES
+            TritonArg::Int(2),
+        ],
+        TritonOptions {
+            num_warps,
+            ..TritonOptions::default()
+        },
+    )?;
+    Ok(logits)
+}
+
+/// `qsa_select_paged_decode`: the scores of all columns, then
+/// `persistent_topk`. The reference splits the rows over the DCP pair only
+/// with a decode length of 8 (speculative decoding, Phase 6).
+pub fn select_paged_decode(
+    rt: &Runtime,
+    dims: &QsaDims,
+    keys: &IndexerKeys<'_>,
+    decode_query_len: i64,
+    block_indices: &Tensor,
+) -> Result<()> {
+    let logits = decode_logits(rt, dims, keys, decode_query_len)?;
+    let workspace = ops::empty(&[TOPK_WORKSPACE_BYTES], DType::U8, rt.device())?;
+    select_top_blocks(
+        rt,
+        &logits,
+        keys.visible_blocks,
+        block_indices,
+        &workspace,
+        dims.block_topk(),
+        keys.columns()?,
+    )
+}
+
+/// The query rows of a prefill.
+#[derive(Debug, Clone, Copy)]
+pub struct PrefillRows<'a> {
+    /// int32 `[requests + 1]`.
+    pub query_start_loc: &'a Tensor,
+    pub max_query_len: i64,
+    pub max_seq_len: i64,
+}
+
+/// `_prefill_logits` (Triton): the scores of the query rows
+/// `start..start + logits.size(0)` into `logits`, fp32
+/// `[num_queries, logits_width]` ([`prefill_logits_width`]).
+pub fn prefill_logits(
+    rt: &Runtime,
+    dims: &QsaDims,
+    keys: &IndexerKeys<'_>,
+    rows: &PrefillRows<'_>,
+    start: i64,
+    logits: &Tensor,
+) -> Result<()> {
+    let IndexerKeys {
+        q,
+        k_cache,
+        page_table,
+        visible_blocks,
+    } = *keys;
+    let (num_queries, logits_width) = (size(logits, 0)?, size(logits, 1)?);
+    // SM75: bounded shared memory for fp16 indexer queries and keys.
+    let tile_r = if TUNE_SM75 && (dims.index_heads, dims.index_head_dim) == (4, 128) {
+        8
+    } else {
+        16
+    };
+    let (block_n, k_tiles, stages) = (32, 8, 1);
+    rt.triton(
+        PREFILL_LOGITS,
+        [
+            grid_dim(size(page_table, 0)?)?,
+            grid_dim(cdiv(num_queries.min(rows.max_query_len), tile_r))?,
+            grid_dim(cdiv(logits_width, block_n * k_tiles))?,
+        ],
+        &[
+            TritonArg::Tensor(q),
+            TritonArg::Tensor(k_cache),
+            TritonArg::Tensor(page_table),
+            TritonArg::Tensor(rows.query_start_loc),
+            TritonArg::Tensor(visible_blocks),
+            TritonArg::Tensor(logits),
+            TritonArg::Int(stride(q, 0)?),
+            TritonArg::Int(stride(q, 1)?),
+            TritonArg::Int(stride(k_cache, 0)?),
+            TritonArg::Int(stride(k_cache, 1)?),
+            TritonArg::Int(stride(page_table, 0)?),
+            TritonArg::Int(stride(logits, 0)?),
+            TritonArg::Int(num_queries),
+            TritonArg::Int(start),
+            TritonArg::Int(size(page_table, 1)?),
+            TritonArg::Int(size(k_cache, 1)?),
+            TritonArg::Int(dims.index_heads),
+            TritonArg::Int(dims.index_head_dim),
+            TritonArg::Int(tile_r),
+            TritonArg::Int(block_n),
+            TritonArg::Int(k_tiles),
+            TritonArg::Int(stages),
+        ],
+    )
+}
+
+/// The query rows `qsa_select_paged_prefill` scores on this rank: with long
+/// contexts (`tune_sm75`, at least 1 024 rows in multiples of 64, a context
+/// of at least 16 384) each of 2 or 4 TP ranks scores its share of the rows
+/// against the replicated keys, else every rank scores all rows.
+pub fn prefill_shard(
+    dims: &QsaDims,
+    rows: i64,
+    max_seq_len: i64,
+    rank: usize,
+    world: usize,
+) -> (i64, i64, bool) {
+    let world = world as i64;
+    let sharded = TUNE_SM75
+        && (dims.index_heads, dims.index_head_dim) == (4, 128)
+        && rows >= 1024
+        && rows % 64 == 0
+        && max_seq_len >= 16384
+        && matches!(world, 2 | 4);
+    if sharded {
+        let shard_rows = rows / world;
+        let start = rank as i64 * shard_rows;
+        (start, start + shard_rows, true)
+    } else {
+        (0, rows, false)
+    }
+}
+
+/// `qsa_select_paged_prefill`: scores in row chunks that keep the logits
+/// under the workspace budget ([`QsaDims::max_logits_bytes`]); with long
+/// contexts each rank scores its share of the rows ([`prefill_shard`]) and
+/// the ranks gather the selections.
+pub fn select_paged_prefill(
+    rt: &Runtime,
+    comm: &TpCommunicator,
+    dims: &QsaDims,
+    keys: &IndexerKeys<'_>,
+    rows: &PrefillRows<'_>,
+    block_indices: &Tensor,
+) -> Result<()> {
+    let num_rows = size(keys.q, 0)?;
+    let columns = keys.columns()?;
+    let logits_width = prefill_logits_width(rows.max_seq_len, dims.compress_ratio, columns);
+    let rows_per_chunk = (dims.max_logits_bytes / (logits_width * 4)).max(1);
+    let budget_bytes = dims.max_logits_bytes.max(columns * 4);
+    let device = rt.device();
+    let workspace = ops::empty(&[budget_bytes / 4], DType::F32, device)?;
+    let topk_workspace = ops::empty(&[TOPK_WORKSPACE_BYTES], DType::U8, device)?;
+    let (shard_start, shard_end, sharded) = prefill_shard(
+        dims,
+        num_rows,
+        rows.max_seq_len,
+        comm.rank(),
+        comm.world_size(),
+    );
+    let mut start = shard_start;
+    while start < shard_end {
+        let end = (start + rows_per_chunk).min(shard_end);
+        let logits = ops::view(
+            &ops::slice(&workspace, 0, Some(0), Some((end - start) * logits_width))?,
+            &[end - start, logits_width],
+        )?;
+        prefill_logits(rt, dims, keys, rows, start, &logits)?;
+        select_top_blocks(
+            rt,
+            &logits,
+            &ops::slice(keys.visible_blocks, 0, Some(start), Some(end))?,
+            &ops::slice(block_indices, 0, Some(start), Some(end))?,
+            &topk_workspace,
+            dims.block_topk(),
+            logits_width,
+        )?;
+        start = end;
+    }
+    if sharded {
+        let local = ops::slice(block_indices, 0, Some(shard_start), Some(shard_end))?;
+        let gathered = comm.all_gather(&local, 0)?;
+        ops::copy_(block_indices, &gathered, false)?;
+    }
+    Ok(())
+}
+
+/// `expand_qsa_block_indices`: the selected blocks as token indices, then
+/// the causal tail of the open group, into `out` (int32
+/// `[rows, selection_width + 1]`, the last column the count).
+pub fn expand_block_indices(
+    rt: &Runtime,
+    dims: &QsaDims,
+    block_indices: &Tensor,
+    positions: &Tensor,
+    visible_blocks: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    rt.triton(
+        EXPAND_INDICES,
+        [
+            grid_dim(size(block_indices, 0)?)?,
+            grid_dim(cdiv(dims.selection_width(), EXPAND_COLUMN_BLOCK))?,
+            1,
+        ],
+        &[
+            TritonArg::Tensor(block_indices),
+            TritonArg::Tensor(positions),
+            TritonArg::Tensor(visible_blocks),
+            TritonArg::Tensor(out),
+            TritonArg::Int(stride(block_indices, 0)?),
+            TritonArg::Int(stride(block_indices, 1)?),
+            TritonArg::Int(stride(out, 0)?),
+            TritonArg::Int(stride(out, 1)?),
+            TritonArg::Int(dims.block_topk()),
+            TritonArg::Int(dims.compress_ratio),
+            TritonArg::Int(EXPAND_COLUMN_BLOCK),
+        ],
+    )
 }
 
 thread_local! {
@@ -1089,32 +1436,30 @@ impl<'w> QsaLayer<'w> {
         let device = rt.device();
         let out = ops::empty(&[n, d.selection_width() + 1], DType::I32, device)?;
         let block_indices = ops::empty(&[n, d.block_topk()], DType::I32, device)?;
+        let keys = IndexerKeys {
+            q: &q,
+            k_cache: &cache.compressed,
+            page_table: &meta.block_table,
+            visible_blocks: &meta.visible_blocks,
+        };
         // One request: all decode rows or all prefill rows.
         if meta.is_decode {
-            self.select_decode(rt, &q, cache, meta, &block_indices)?;
+            select_paged_decode(rt, d, &keys, meta.max_query_len, &block_indices)?;
         } else {
-            self.select_prefill(rt, comm, &q, cache, meta, &block_indices)?;
+            let rows = PrefillRows {
+                query_start_loc: &meta.query_start_loc,
+                max_query_len: meta.max_query_len,
+                max_seq_len: meta.max_seq_len,
+            };
+            select_paged_prefill(rt, comm, d, &keys, &rows, &block_indices)?;
         }
-        rt.triton(
-            EXPAND_INDICES,
-            [
-                grid_dim(n)?,
-                grid_dim(cdiv(d.selection_width(), EXPAND_COLUMN_BLOCK))?,
-                1,
-            ],
-            &[
-                TritonArg::Tensor(&block_indices),
-                TritonArg::Tensor(&meta.logical_positions),
-                TritonArg::Tensor(&meta.visible_blocks),
-                TritonArg::Tensor(&out),
-                TritonArg::Int(stride(&block_indices, 0)?),
-                TritonArg::Int(stride(&block_indices, 1)?),
-                TritonArg::Int(stride(&out, 0)?),
-                TritonArg::Int(stride(&out, 1)?),
-                TritonArg::Int(d.block_topk()),
-                TritonArg::Int(d.compress_ratio),
-                TritonArg::Int(EXPAND_COLUMN_BLOCK),
-            ],
+        expand_block_indices(
+            rt,
+            d,
+            &block_indices,
+            &meta.logical_positions,
+            &meta.visible_blocks,
+            &out,
         )?;
         Ok(out)
     }
@@ -1179,178 +1524,6 @@ impl<'w> QsaLayer<'w> {
             ],
         )?;
         Ok((pooled, first_positions))
-    }
-
-    /// `qsa_select_paged_decode` for one request of `decode_query_len` rows.
-    fn select_decode(
-        &self,
-        rt: &Runtime,
-        q: &Tensor,
-        cache: &QsaCache,
-        meta: &QsaMetadata,
-        block_indices: &Tensor,
-    ) -> Result<()> {
-        let d = &self.dims;
-        let decode_query_len = meta.max_query_len;
-        let num_requests = meta.num_tokens / decode_query_len;
-        let k_cache = &cache.compressed;
-        let page_table = &meta.block_table;
-        let page_size = size(k_cache, 1)?;
-        let page_table_width = size(page_table, 1)?;
-        let columns = page_table_width * page_size;
-        let logits = ops::empty(&[meta.num_tokens, columns], DType::F32, rt.device())?;
-        let tiles_per_program = decode_tiles_per_program(num_requests, columns);
-        let (block_n, num_warps) =
-            decode_kernel_launch(d.index_heads, d.index_head_dim, decode_query_len);
-        rt.triton_with(
-            DECODE_LOGITS,
-            [
-                grid_dim(num_requests)?,
-                grid_dim(cdiv(columns, block_n * tiles_per_program))?,
-                1,
-            ],
-            &[
-                TritonArg::Tensor(q),
-                TritonArg::Tensor(k_cache),
-                TritonArg::Tensor(page_table),
-                TritonArg::Tensor(&meta.visible_blocks),
-                TritonArg::Tensor(&logits),
-                TritonArg::Int(stride(q, 0)?),
-                TritonArg::Int(stride(q, 1)?),
-                TritonArg::Int(stride(k_cache, 0)?),
-                TritonArg::Int(stride(k_cache, 1)?),
-                TritonArg::Int(stride(page_table, 0)?),
-                TritonArg::Int(stride(&logits, 0)?),
-                TritonArg::Int(page_size),
-                TritonArg::Int(page_table_width),
-                TritonArg::Int(d.index_heads),
-                TritonArg::Int(d.index_head_dim),
-                TritonArg::Int(decode_query_len),
-                TritonArg::Int(block_n),
-                TritonArg::Int(tiles_per_program),
-                // STAGES
-                TritonArg::Int(2),
-            ],
-            TritonOptions {
-                num_warps,
-                ..TritonOptions::default()
-            },
-        )?;
-        let workspace = ops::empty(&[TOPK_WORKSPACE_BYTES], DType::U8, rt.device())?;
-        select_top_blocks(
-            rt,
-            &logits,
-            &meta.visible_blocks,
-            block_indices,
-            &workspace,
-            d.block_topk(),
-            columns,
-        )
-    }
-
-    /// `qsa_select_paged_prefill`: scores in row chunks that keep the logits
-    /// under the workspace budget; with long contexts each rank scores its
-    /// share of the rows and the ranks gather the selections.
-    fn select_prefill(
-        &self,
-        rt: &Runtime,
-        comm: &TpCommunicator,
-        q: &Tensor,
-        cache: &QsaCache,
-        meta: &QsaMetadata,
-        block_indices: &Tensor,
-    ) -> Result<()> {
-        let d = &self.dims;
-        let rows = meta.num_tokens;
-        let k_cache = &cache.compressed;
-        let page_table = &meta.block_table;
-        let page_size = size(k_cache, 1)?;
-        let page_table_width = size(page_table, 1)?;
-        let columns = page_table_width * page_size;
-        let logits_width = prefill_logits_width(meta.max_seq_len, d.compress_ratio, columns);
-        let rows_per_chunk = (MAX_LOGITS_BYTES / (logits_width * 4)).max(1);
-        let budget_bytes = MAX_LOGITS_BYTES.max(columns * 4);
-        let device = rt.device();
-        let workspace = ops::empty(&[budget_bytes / 4], DType::F32, device)?;
-        let topk_workspace = ops::empty(&[TOPK_WORKSPACE_BYTES], DType::U8, device)?;
-        let world = comm.world_size() as i64;
-        let sharded = TUNE_SM75
-            && (d.index_heads, d.index_head_dim) == (4, 128)
-            && rows >= 1024
-            && rows % 64 == 0
-            && meta.max_seq_len >= 16384
-            && matches!(world, 2 | 4);
-        let (shard_start, shard_end) = if sharded {
-            let shard_rows = rows / world;
-            let start = comm.rank() as i64 * shard_rows;
-            (start, start + shard_rows)
-        } else {
-            (0, rows)
-        };
-        // SM75: bounded shared memory for fp16 indexer queries and keys.
-        let tile_r = if TUNE_SM75 && (d.index_heads, d.index_head_dim) == (4, 128) {
-            8
-        } else {
-            16
-        };
-        let (block_n, k_tiles, stages) = (32, 8, 1);
-        let mut start = shard_start;
-        while start < shard_end {
-            let end = (start + rows_per_chunk).min(shard_end);
-            let num_queries = end - start;
-            let logits = ops::view(
-                &ops::slice(&workspace, 0, Some(0), Some(num_queries * logits_width))?,
-                &[num_queries, logits_width],
-            )?;
-            rt.triton(
-                PREFILL_LOGITS,
-                [
-                    grid_dim(size(page_table, 0)?)?,
-                    grid_dim(cdiv(num_queries.min(meta.max_query_len), tile_r))?,
-                    grid_dim(cdiv(logits_width, block_n * k_tiles))?,
-                ],
-                &[
-                    TritonArg::Tensor(q),
-                    TritonArg::Tensor(k_cache),
-                    TritonArg::Tensor(page_table),
-                    TritonArg::Tensor(&meta.query_start_loc),
-                    TritonArg::Tensor(&meta.visible_blocks),
-                    TritonArg::Tensor(&logits),
-                    TritonArg::Int(stride(q, 0)?),
-                    TritonArg::Int(stride(q, 1)?),
-                    TritonArg::Int(stride(k_cache, 0)?),
-                    TritonArg::Int(stride(k_cache, 1)?),
-                    TritonArg::Int(stride(page_table, 0)?),
-                    TritonArg::Int(stride(&logits, 0)?),
-                    TritonArg::Int(num_queries),
-                    TritonArg::Int(start),
-                    TritonArg::Int(page_table_width),
-                    TritonArg::Int(page_size),
-                    TritonArg::Int(d.index_heads),
-                    TritonArg::Int(d.index_head_dim),
-                    TritonArg::Int(tile_r),
-                    TritonArg::Int(block_n),
-                    TritonArg::Int(k_tiles),
-                    TritonArg::Int(stages),
-                ],
-            )?;
-            select_top_blocks(
-                rt,
-                &logits,
-                &ops::slice(&meta.visible_blocks, 0, Some(start), Some(end))?,
-                &ops::slice(block_indices, 0, Some(start), Some(end))?,
-                &topk_workspace,
-                d.block_topk(),
-                logits_width,
-            )?;
-            start = end;
-        }
-        if sharded {
-            let local = ops::slice(block_indices, 0, Some(shard_start), Some(shard_end))?;
-            let gathered = comm.all_gather(&local, 0)?;
-            ops::copy_(block_indices, &gathered, false)?;
-        }
-        Ok(())
     }
 
     /// `Qwen4ExpQSAImpl.forward` → `qsa_sparse_paged_attention` into `out`
@@ -1655,7 +1828,7 @@ pub fn forward_qsa_dcp(
 
 /// `qsa_store_cache_rows(cache, slot_mapping, rows)`: rows with a slot
 /// `>= 0` into a `[blocks, page, 1, width]` cache.
-fn store_rows(rt: &Runtime, cache: &Tensor, slots: &Tensor, rows: &Tensor) -> Result<()> {
+pub fn store_rows(rt: &Runtime, cache: &Tensor, slots: &Tensor, rows: &Tensor) -> Result<()> {
     let head;
     let rows = if rows.dim()? == 3 {
         // rows[:, 0]
@@ -1749,7 +1922,9 @@ mod tests {
         ] {
             assert_eq!(prefill_logits_width(max_seq_len, 4, columns), width);
         }
-        assert_eq!(MAX_LOGITS_BYTES / (15360 * 4), 546);
-        assert_eq!(MAX_LOGITS_BYTES / (16064 * 4), 522);
+        let tp2 = sparse_indexer_max_logits_bytes(2);
+        assert_eq!(tp2 / (15360 * 4), 546);
+        assert_eq!(tp2 / (16064 * 4), 522);
+        assert_eq!(sparse_indexer_max_logits_bytes(4), 512 * 1024 * 1024);
     }
 }

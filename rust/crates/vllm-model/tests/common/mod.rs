@@ -11,10 +11,13 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
 use vllm_loader::SafetensorsFile;
+use vllm_model::ops;
+use vllm_sys::{DType, Device, Tensor};
 
 /// The checkpoint of the route (`RUSTPORT_MODEL_DIR`, set by
 /// `scripts/cargo-in-reference.sh`).
@@ -64,6 +67,15 @@ pub fn qsa_dcp_aot_dir() -> PathBuf {
     PathBuf::from(
         std::env::var("RUSTPORT_AOT_QSA_DCP")
             .expect("RUSTPORT_AOT_QSA_DCP (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
+/// The kernels-aot output of the QSA indexer golden run with DCP
+/// (`RUSTPORT_AOT_QSA_INDEXER_DCP`, built by `kernels-aot/golden/triton.sh`).
+pub fn qsa_indexer_dcp_aot_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_AOT_QSA_INDEXER_DCP")
+            .expect("RUSTPORT_AOT_QSA_INDEXER_DCP (run through scripts/cargo-in-reference.sh)"),
     )
 }
 
@@ -323,4 +335,77 @@ pub fn served_record_in(run: &str, label: &str) -> Json {
         .map(|line| serde_json::from_str::<Json>(line).unwrap())
         .find(|r| r["id"] == label)
         .unwrap_or_else(|| panic!("{label} not in {}", path.display()))
+}
+
+/// A tensor of a golden script's manifest (`{"file", "dtype", "shape"}`,
+/// raw little-endian bytes next to the manifest).
+pub fn golden_dtype(name: &str) -> DType {
+    match name {
+        "float16" => DType::F16,
+        "float32" => DType::F32,
+        "int32" => DType::I32,
+        "int64" => DType::I64,
+        "uint8" => DType::U8,
+        other => panic!("dtype {other}"),
+    }
+}
+
+pub fn golden_shape(desc: &Json) -> Vec<i64> {
+    desc["shape"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_i64().unwrap())
+        .collect()
+}
+
+pub fn golden_bytes(dir: &Path, desc: &Json) -> Vec<u8> {
+    fs::read(dir.join(desc["file"].as_str().unwrap())).unwrap()
+}
+
+pub fn golden_tensor(dir: &Path, desc: &Json, device: Device) -> Tensor {
+    Tensor::from_bytes(
+        &golden_bytes(dir, desc),
+        &golden_shape(desc),
+        golden_dtype(desc["dtype"].as_str().unwrap()),
+        device,
+    )
+    .unwrap()
+}
+
+/// A tensor's sizes, dtype and bytes, for [`compare_golden`].
+pub type Seen = (Vec<i64>, DType, Vec<u8>);
+
+pub fn seen_of(t: &Tensor) -> Seen {
+    let t = ops::contiguous(t).unwrap();
+    (
+        t.sizes().unwrap(),
+        t.dtype().unwrap(),
+        t.to_bytes().unwrap(),
+    )
+}
+
+/// `None` when `actual` is the golden tensor `desc` bit for bit, else what
+/// differs.
+pub fn compare_golden(what: &str, actual: &Seen, dir: &Path, desc: &Json) -> Option<String> {
+    let (sizes, dtype, bytes) = actual;
+    let want_sizes = golden_shape(desc);
+    let want_dtype = golden_dtype(desc["dtype"].as_str().unwrap());
+    if *sizes != want_sizes || *dtype != want_dtype {
+        return Some(format!(
+            "{what}: {sizes:?} {dtype:?}, reference {want_sizes:?} {want_dtype:?}"
+        ));
+    }
+    let want = golden_bytes(dir, desc);
+    if *bytes == want {
+        return None;
+    }
+    let width = dtype.size_in_bytes();
+    let pairs = || bytes.chunks_exact(width).zip(want.chunks_exact(width));
+    let differing = pairs().filter(|(a, b)| a != b).count();
+    let first = pairs().position(|(a, b)| a != b);
+    Some(format!(
+        "{what}: {differing} of {} elements differ, first at element {first:?}",
+        bytes.len() / width
+    ))
 }

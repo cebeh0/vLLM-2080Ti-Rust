@@ -59,6 +59,9 @@ const ZERO_KERNEL: &str = "vllm.v1.worker.utils._zero_kv_blocks_kernel";
 const NUM_SPECULATIVE_TOKENS: i64 = 0;
 /// `max_num_seqs` of the routes.
 const MAX_NUM_SEQS: usize = 1;
+/// The routes run without decode context parallelism; the runner's KV
+/// with DCP (TP4/DCP2) comes with Phase 4, Baustein 6.
+const DCP_SIZE: i64 = 1;
 
 /// How the groups' blocks are laid out in the buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,7 +312,9 @@ impl KvLayout {
             Spec::Gdn | Spec::Ple => layer_page_bytes,
             Spec::Main => main_page_bytes,
             Spec::Ring => ring_size * qsa.ring_row_bytes(),
-            Spec::Compressed => block_size / ratio * qsa.compressed_row_bytes(),
+            Spec::Compressed => {
+                qsa.compressed_rows(block_size, DCP_SIZE) * qsa.compressed_row_bytes()
+            }
         };
 
         // _get_packed_kv_cache_groups.
@@ -444,6 +449,7 @@ impl KvLayout {
             };
             mixers[layer] = Some(MixerPlacement::Qsa(QsaCacheLayout {
                 block_size,
+                dcp_size: DCP_SIZE,
                 ring_size,
                 kv_dtype,
                 kv_offset,
@@ -574,7 +580,7 @@ impl KvLayout {
             .collect();
         let ring = self.ring_size * self.qsa.ring_row_bytes();
         let compressed =
-            self.block_size / self.qsa.compress_ratio * self.qsa.compressed_row_bytes();
+            self.qsa.compressed_rows(self.block_size, DCP_SIZE) * self.qsa.compressed_row_bytes();
         let mut parts = Vec::new();
         parts.extend(qsa.iter().map(|q| (ring_group, q.ring_offset, ring)));
         parts.extend(

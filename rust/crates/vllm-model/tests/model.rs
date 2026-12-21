@@ -84,6 +84,7 @@ fn qsa_layout(layer: usize) -> QsaCacheLayout {
     let j = (layer / 4) as i64;
     QsaCacheLayout {
         block_size: QSA_BLOCK_SIZE,
+        dcp_size: 1,
         ring_size: QSA_RING_SIZE,
         kv_dtype: KvCacheDtype::Fp8,
         kv_offset: QSA_KV_START + j * QSA_KV_BYTES,

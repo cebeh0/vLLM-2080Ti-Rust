@@ -18,6 +18,8 @@ vllm-sys = { path = "../vllm-sys" }
 
 [dev-dependencies]
 sha2 = "0.10"
+# The simulated TP communicator (test builds only, Phase 4 decision 3).
+vllm-sys = { path = "../vllm-sys", features = ["sim-tp"] }
 
 [lints]
 workspace = true
