@@ -1,0 +1,27 @@
+# Humming-Kernel der Route
+
+Die Dateien `kernels/<hash>/kernel.cu` und `shims/*` hat humming-kernels 0.1.20
+(Humming contributors, github.com/vllm-project/humming, Apache-2.0) im
+Referenz-Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` beim Start der Route
+erzeugt. Sie liegen unverändert vor: NVRTC bekommt sie byte-gleich, und
+`<hash>` ist Hummings Hash über Quelltext, Flags und Header-Stand.
+
+Je Kernel:
+
+- `cmdline.json`: der `nvrtc_compile`-Aufruf, den Humming ausgeführt hat.
+- `patches.json`: die `patch_cubin`-Modi, in der Reihenfolge der Referenz,
+  mit der Zahl geänderter Stellen.
+- `runtime.json`: die Humming-Kernelobjekte, die die Cubin laden. Dazu kommen
+  Klasse, Felder und die Modi und Phasen der Erfassung.
+
+`expected.jsonl` hält SHA-256 und Größe der Cubins, die die Referenz geladen
+hat. `kernels-aot/humming/build.py` baut daraus ohne GPU und prüft gegen
+diese Werte.
+
+Die 25 Kernel und ihre Cubins sind dieselben wie in der Route
+`dflash2-fp8kv-1x1M-text-image`; nur `runtime.json` nennt hier allein den
+Modus `parity`.
+
+`moe-tables.json` fehlt noch. Die MoE-Dispatch-Tabellen liest
+`kernels-aot/humming/moe_tables.py` aus Op-Tapes; Baustein 2 der Phase 5
+zeichnet sie auf dieser Route mit mehreren Anfragen je Schritt auf.
