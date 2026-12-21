@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-21. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -208,9 +208,9 @@ In keinem Lauf wurde eine Anfrage verdrängt. Blöcke zum Nullen und leere Schri
 | `moe-tables.json` für die drei Routen mit mehreren Anfragen. Die Humming-Tabellen kommen aus Op-Tapes mit mehreren Anfragen je Schritt. | Baustein 2, erledigt (§8.3) |
 | Vollständigkeit der Triton-Varianten für alle Batch-Zusammensetzungen, die der Port erzeugt (§5). `TritonCache` meldet eine fehlende Variante als Fehler. | Baustein 2, erledigt für die Zusammensetzungen des Runners (§8.4); längere Kontexte, Chunks und Präfix-Treffer mit Baustein 3 |
 | c7 und c8 liefen noch mit dem ersten Teil der Sampling-Mischung (§6). Ihre Rezepte bekommen die übrigen Gruppen mit den Läufen von Baustein 2. | Baustein 2, erledigt: c7b und c8b ändern die Rezepte nicht (§8.5) |
-| Asynchrones Scheduling: Platzhalter und bis zu zwei leere Schritte je beendeter Anfrage (§4) nachbilden (Entscheidung 3). | Bausteine 3 und 4 |
-| Scheduler-Goldens mit und ohne Schwelle für lange Prefills (§1, Punkt 2). | Baustein 4 |
-| In 7 Schritten von c7 meldet die Referenz nur einen Teil der neuen Blöcke zum Nullen (§4). | Baustein 4 |
+| Asynchrones Scheduling: Platzhalter und bis zu zwei leere Schritte je beendeter Anfrage (§4) nachbilden (Entscheidung 3). | Bausteine 3 und 4, erledigt (§10.2) |
+| Scheduler-Goldens mit und ohne Schwelle für lange Prefills (§1, Punkt 2). | Baustein 4, erledigt (§10.1) |
+| In 7 Schritten von c7 meldet die Referenz nur einen Teil der neuen Blöcke zum Nullen (§4). | Baustein 4, erledigt (§10.4) |
 | Ob torchvision bei gleicher Größe die Eingabe unverändert zurückgibt (§3). | Baustein 12 |
 | `STATUS.md` führt die Profile mit mehreren Anfragen weiter als „noch nicht gebaut“. Die Rezepte allein ändern daran nichts; nachgeführt wird zum Abschluss der Phase. | Abschluss Phase 5 |
 
@@ -336,7 +336,7 @@ c7 und c8 liefen in Baustein 1 noch mit den ersten `max_num_seqs` Einträgen der
 | `align` über den ersten Block hinaus: Zustand in den nächsten Block verschieben (`precopy_mamba_align_fused_kernel`), Präfix-Treffer, Chunks in Schritten mit mehreren Anfragen, neue Anfragen mit berechneten Token. Der Runner lehnt all das bisher ausdrücklich ab. | Baustein 3 |
 | Der Sweep über die Batch-Zusammensetzungen (§8.4) mit langen Kontexten, Chunks und Präfix-Treffern, sobald der Runner sie bildet. | Baustein 3 |
 | Die Blockzahl schwankt zwischen Läufen derselben Route um einen Block (c7: 666, `p5-b2-tape4x`: 667). Für Paritätsläufe gilt deshalb Entscheidung 5, feste KV-Größe auf beiden Seiten. | Baustein 5 |
-| Abschlüsse, die erst im nächsten Plan gemeldet werden (§8.1), erzeugt der Scheduler mit asynchronem Scheduling selbst. | Baustein 4 |
+| Abschlüsse, die erst im nächsten Plan gemeldet werden (§8.1), erzeugt der Scheduler mit asynchronem Scheduling selbst. | Baustein 4, erledigt (§10.2) |
 | API-Felder der Anfrage (`stream`, `return_token_ids`, `return_tokens_as_token_ids`) liest der Server, nicht die Sampling-Parameter. | Baustein 10 |
 
 ## 9. KV-Block-Manager (Baustein 3)
@@ -490,7 +490,7 @@ Die beiden Punkte aus §8.6 für Baustein 3 sind erledigt: `align` über den ers
 
 | Punkt | Wohin |
 |---|---|
-| Der Scheduler, der die Chunks schneidet (`_mamba_block_aligned_split`), Abzweigungen erkennt (`shared_prefix_boundary`), aufgeschobene Treffer wartet und asynchron plant. Bis dahin plant ein Test die Schritte selbst (Sweep) oder liest sie aus dem Tape. | Baustein 4 |
+| Der Scheduler, der die Chunks schneidet (`_mamba_block_aligned_split`), Abzweigungen erkennt (`shared_prefix_boundary`), aufgeschobene Treffer wartet und asynchron plant. Bis dahin plant ein Test die Schritte selbst (Sweep) oder liest sie aus dem Tape. | Baustein 4, erledigt (§10.2) |
 | `KvCacheManager` und Runner in der Engine-Schleife, die Blockzahl aus dem eigenen Speicher (Entscheidung 5); `Runner::generate` für lange Prompts in `align`. | Baustein 5 |
 | `_fill_num_accepted_kernel` und `postprocess_mamba_fused_kernel` mit Spec-Decode. | mit Spec-Decode |
 | Die Blockzahl schwankt zwischen Läufen derselben Route um einen Block (§8.6). | Baustein 5 |
@@ -502,3 +502,175 @@ Die beiden Punkte aus §8.6 für Baustein 3 sind erledigt: `align` über den ers
 - **Änderung:** Beide Skripte übergeben `file://<Ausgabeverzeichnis>/rendezvous` als `distributed_init_method`. vLLM legt dafür einen `FileStore` an (`parallel_state.py:1957-1960`); mit der Standard-`VllmConfig` (ein Knoten, DP 1) greift kein Zweig, der die Methode umschreibt. Es gibt kein Zeitfenster mehr, und das Ergebnis hängt nicht davon ab, wer den Port belegt hat. Die geprüften Kollektive, die Custom-AR- und NCCL-Wege und die Goldens bleiben gleich.
 - **Prüfung auf ki-rig:** `tp_comm` und `dcp_comm` je zehnmal hintereinander grün, Laufzeit wie vorher (13,5–13,8 s und 14,3–14,8 s).
 - **Nicht geändert:** Die Golden-Generatoren `kernels-aot/golden/qsa_dcp.py` und `qsa_indexer_dcp.py` wählen ihren Port genauso. Sie laufen nur von Hand und nicht in `cargo test`; ein Fehlschlag dort zeigt sich sofort und lässt sich wiederholen. Die übrigen Generatoren nutzen feste Ports ab 29500, unterhalb des Ephemeral-Bereichs.
+
+## 10. Scheduler (Baustein 4)
+
+### 10.1 Goldens der Referenz
+
+- **Generator** `rust/kernels-aot/golden/scheduler.py` mit `scheduler.sh` (18bde03674):
+  - Er baut die Referenz wie der KV-Generator (§9.1). Den Aufbau teilen sich beide jetzt über einen Kontextmanager (9d72b99980). Die Ausgabe des KV-Generators bleibt gleich: Ein Neulauf für 4×262K ergab alle acht Szenarien byte-gleich.
+  - Je Szenario treibt er einen frischen `AsyncScheduler` mit Batch-Queue zwei wie `EngineCore.step_with_batch_queue`: Plan N+1 entsteht, bevor die Ausgabe von N zurück ist.
+  - Der Schein-Worker sampelt je Zeile ein Token aus Seed und Ausgabeindex, außer bei einem Prefill-Chunk. Stopp-Token, EOS und Wiederholungsmuster liegen an festen Ausgabeindizes.
+  - Anfragen kommen zu festen Schleifendurchläufen an oder nach dem Ende einer anderen. Abbrüche laufen zu festen Durchläufen über `finish_requests`.
+- **Protokolliert werden:**
+  - jeder Plan: geplante Token in Reihenfolge; neue Anfragen mit Blöcken je Gruppe, berechneten Token und Prompt-Länge; laufende Anfragen mit neuen Blöcken und Ausgabezahl samt Platzhaltern; beendete und verdrängte Anfragen; Blöcke zum Nullen;
+  - die gesampelten Token und jede Ausgabe mit `finish_reason` und `stop_reason`;
+  - nach jedem Plan und jeder Ausgabe der Zustand: Warteschlangen, freie Blöcke und je Anfrage Status, Token, berechnete und laufende Token, Platzhalter, veraltete Ausgabe, Verdrängungen und ob sie im Prefill-Chunk steckt.
+- **Szenarien:** die acht des KV-Generators (§9.1) und sieben neue:
+
+  | Szenario | Inhalt |
+  |---|---|
+  | `stops` | jedes Kriterium von `check_stop` in seiner Reihenfolge: Stopp-Token, EOS, EOS mit `ignore_eos`, `max_tokens` 1 und 2, Wiederholung, Wiederholung hinter `min_tokens`, EOS vor `min_tokens` |
+  | `aborts` | Abbrüche wartend, im Prefill, im Decode und nach dem Ende; eine Anfrage, die nach einer abgebrochenen startet |
+  | `logprobs` | derselbe Prompt mit Prompt-Logprobs (kein Lesen aus dem Präfix-Cache), mit erster bewerteter Zeile 2 500 und ohne Prompt-Logprobs |
+  | `full_length` | ein Prompt drei Token unter `max_model_len`, dann einer, dessen Grenze `max_tokens` ist, nach einem Treffer auf den ersten |
+  | `preempt_queue` | Pool von 46 Blöcken: Verdrängung, während Anfragen hinter ihr warten und ihre Ausgabe noch im Flug ist |
+  | `continuation` | Gesprächsfortsetzung: Der nächste Prompt enthält die Antwort. Deren letzte Token füllen einen Block im letzten Schritt der Anfrage, beendet durch `max_tokens` oder durch ein Stopp-Token |
+  | `preempt_resume` | Pool von 20 Blöcken: Eine Anfrage mit Prompt-Logprobs (ohne Treffer) wird verdrängt, nachdem ihre Ausgabe eine Blockgrenze überschritten hat. Ihr Prefill läuft danach über die Ausgabe |
+
+- **Prefill-Schwellen:** Sieben Szenarien laufen zusätzlich mit den Schwellen 2 560, 1 024 und 512 (§1, Punkt 2). Zusammen sind es 36 Szenarien je Route.
+  - 2 560 leitet der Launcher mit DFlash und mehr als einer Sequenz ab, mit TP4 512 (`launcher.sh:5301-5306`).
+  - 1 024 setzt das 4×T10-Profil `qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image`. Die übrigen Qwen4-Profile mit Schwelle setzen 0.
+- **Lauf** `p5-scheduler` am 2026-12-21 auf ki-rig mit denselben fünf Routen und Blockzahlen wie `p5-kv-manager` (§9.1).
+  - Zwei Vorläufe ohne `continuation` und `preempt_resume` bzw. ohne die Schwelle 1 024 ergaben für alle gemeinsamen Dateien denselben Inhalt.
+- **Konfiguration** aus `config.json`, Abschnitt `scheduler`:
+  - `AsyncScheduler`, FCFS;
+  - 4 096 Token je Schritt (`max_num_batched_tokens` gleich `max_num_scheduled_tokens`), so viele aktive Plätze wie `max_num_seqs`;
+  - Chunked Prefill an, `scheduler_reserve_full_isl` an, ein gesampeltes Token je Schritt, kein Spec-Decode, keine Lookahead-Token;
+  - `align`-Schnitte mit Mamba-Block 2 112 auf den Routen mit Präfix-Caching, ohne Präfix-Caching keine;
+  - Nullen neuer Blöcke an.
+
+### 10.2 Port
+
+`vllm-core/src/sched/` (dc0372cf73), dazu Felder und Typen in `request.rs` (0003580a65):
+
+- **`Scheduler::schedule`** wie `Scheduler.schedule` mit `AsyncScheduler._update_after_schedule`:
+  - **Laufende Anfragen** in Reihenfolge, mit Budget, Prefill-Schwelle (nur bei mehr als einer laufenden oder wartenden Anfrage), Kappung auf `max_model_len − 1` und `align`-Schnitt (`_mamba_block_aligned_split`). Reicht der Cache nicht, wird vom Ende der laufenden Anfragen verdrängt, bis die Anfrage passt oder selbst verdrängt ist.
+  - **Wartende Anfragen** nur, wenn im Schritt niemand verdrängt wurde: vom Kopf, solange Plätze, Budget und Blöcke reichen.
+    - Präfix-Treffer und Abzweigung kommen aus `get_computed_blocks`.
+    - Zugelassen wird nur, wenn die ganze Sequenz in den Cache passt (`scheduler_reserve_full_isl`).
+    - Eine Anfrage, deren Ausgabe aus der Zeit vor der Verdrängung noch im Flug ist, wartet an ihrem Platz.
+  - Nach dem Plan zählen die geplanten Token als berechnet und im Flug. Eine Anfrage hinter ihrem letzten Chunk bekommt einen Platzhalter für das Token, das gerade gesampelt wird; der nächste Plan dekodiert es schon.
+  - **Extraschritt** (Entscheidung 3): Nach einem Stopp-Token plant der Scheduler die Anfrage noch einmal, weil er den Stopp erst mit der Ausgabe erfährt. An `max_tokens` nicht: Dass das Token im Flug die Grenze erreicht, sieht der Plan voraus.
+  - Beendete Anfragen meldet der nächste Plan (`finished_req_ids`), verdrängte der Plan der Verdrängung.
+- **`update_from_output`:**
+  - Die Token werden einzeln angehängt, nach jedem prüft `check_stop`; danach werden die Platzhalter aufgelöst.
+  - Eine gestoppte Anfrage wird sofort freigegeben, in Planreihenfolge.
+  - Veraltete Ausgabe einer verdrängten Anfrage wird angehängt, löst aber keine Platzhalter auf.
+  - Vor der Freigabe werden die fertigen Zustände veröffentlicht: `cache_blocks` mit berechneten minus laufenden Token.
+- **`check_stop`** (`sched/stop.rs`) in der Reihenfolge der Referenz:
+  1. EOS;
+  2. Stopp-Token;
+  3. Länge (`max_model_len` oder `max_tokens`);
+  4. `min_tokens`, das nur die Wiederholungsprüfung zurückhält;
+  5. Wiederholung (`check_sequence_repetition`).
+- **`finish_requests`** für Abbrüche: Die Referenz geht über eine Menge der IDs. Bei mehreren IDs bestimmt die Python-Menge die Reihenfolge und damit die der freigegebenen Blöcke; der Port nimmt die gegebene Reihenfolge.
+- **Prompt-Logprobs:** Der Scheduler sorgt nur für die Trefferschranke (`prefix_cache_hit_limit`). Mit Prompt-Logprobs liest die Anfrage nicht aus dem Präfix-Cache. Setzt sie `skip_reading_prefix_cache` aus, liest sie bis zur ersten bewerteten Zeile. Die Logprobs selbst rechnet der Runner (Phase 3).
+- **Konfiguration** wie `verify_max_model_len`. Fehler sind:
+  - ein Budget unter `max_model_len` ohne Chunked Prefill;
+  - ein Budget unter `max_num_seqs`;
+  - mehr aktive Plätze als vorhandene;
+  - eine Schwelle über `max_model_len`.
+
+  Mamba-Gruppen in verschiedenen Cache-Modi lehnt der Port ab.
+- **Ohne Schalter**, weil keine Route sie nutzt:
+  - Spec-Decode und Lookahead-Token;
+  - KV- und Encoder-Connectoren, LoRA, Encoder-Eingaben (Bilder kommen mit Teil C);
+  - strukturierte Ausgabe, Streaming-Eingaben, Pausen;
+  - DP-Drosselung, Prefill-Intervall, cache-bewusste Zulassung, adaptive Schwelle;
+  - Prioritäten und synchrones Scheduling.
+
+### 10.3 Tests
+
+- **Wiedergabe** `vllm-core/tests/scheduler.rs` (a14a8021b3):
+  - Je Route und Szenario fährt der Test dieselbe Schleife wie der Generator: Ankünfte, Abbrüche, Plan, Schein-Token, zwei Schritte im Flug, Ausgabe. Aus dem Golden kommen nur die Lasten; jeden Plan rechnet der Port selbst.
+  - Verglichen werden nach jedem Plan und jeder Ausgabe Plan, Ausgaben und Zustand. Dazu kommen je Anfrage Trefferschranke, Ende und Verdrängungen.
+  - Der Test prüft außerdem, dass in der Konfiguration des Generators alle nicht portierten Schalter aus sind.
+  - **Ergebnis auf ki-rig: grün.** Alles gleich der Referenz:
+
+    | Route | Szenarien | Schritte | Ereignisse | Verdrängungen | Enden: Länge / Stopp / Wiederholung / Abbruch |
+    |---|---:|---:|---:|---:|---|
+    | 4×262K | 36 | 4 542 | 9 462 | 58 | 152 / 21 / 8 / 5 |
+    | 3×300K | 36 | 4 575 | 9 520 | 44 | 148 / 21 / 8 / 5 |
+    | 2×524K | 36 | 4 971 | 10 304 | 34 | 144 / 21 / 8 / 5 |
+    | 1×1M | 36 | 6 654 | 13 662 | 0 | 140 / 21 / 8 / 5 |
+    | 4×262K ohne Präfix-Caching | 36 | 4 142 | 8 662 | 3 | 152 / 21 / 8 / 5 |
+    | **zusammen** | **180** | **24 884** | **51 610** | **139** | |
+
+- Die Hilfen beider Wiedergaben (Goldens, Prompts, KV-Konfiguration) liegen in `tests/common`. Die Wiedergabe des KV-Managers (§9.4) bleibt grün.
+- **Unit-Tests** in `vllm-core`: 7, davon zwei neue für `check_stop` (Reihenfolge der Kriterien, Wiederholung).
+- **Mutationen des Schedulers**, je eine auf ki-rig gegen die Wiedergabe. Erkannt hat sie 23 von 30:
+  - **Plan:**
+    - Extraschritt an `max_tokens` nicht ausgelassen oder um eins verschoben;
+    - Verdrängung vom Kopf statt vom Ende;
+    - wartende Anfragen trotz Verdrängung zugelassen;
+    - ganze Sequenz muss nicht in den Cache passen;
+    - Treffer nur für Anfragen ohne Verdrängung;
+    - Kappung um eins verschoben.
+  - **Schwelle und `align`-Schnitt:**
+    - Schwelle auch bei einer einzigen Anfrage;
+    - kein Schnitt an der letzten Cache-Position;
+    - kein Schnitt mitten im Block;
+    - Schwelle im Schnitt nicht beachtet;
+    - Prefill-Ende ohne die Ausgabe einer wiederaufgenommenen Anfrage.
+  - **Ausgabe, Abschlüsse und Verdrängung:**
+    - kein Platzhalter;
+    - Abschlüsse nicht gemeldet;
+    - leere neue Blöcke als Liste statt `None` gemeldet;
+    - veraltete Ausgabe nach einer Verdrängung auf 0 gesetzt;
+    - keine Veröffentlichung der fertigen Zustände nach der Ausgabe;
+    - Abbruch lässt die Anfrage in der Warteschlange.
+  - **Stoppkriterien und Trefferschranke:**
+    - Länge vor Stopp-Token geprüft;
+    - Längengrenze `>` statt `>=`;
+    - `min_tokens` hält EOS zurück;
+    - `min_tokens` ohne Wirkung;
+    - Trefferschranke mit Prompt-Logprobs fehlt.
+
+  Zwei Mutationen erkannte die Wiedergabe erst mit den Szenarien `continuation` und `preempt_resume`, die dafür hinzukamen: das Prefill-Ende ohne die Ausgabe einer wiederaufgenommenen Anfrage und das fehlende Veröffentlichen der Zustände. Sieben Mutationen sind auf unseren Routen ohne Wirkung:
+
+  | Mutation | warum ohne Wirkung |
+  |---|---|
+  | Anfrage mit veralteter Ausgabe wartet nicht; übersprungene Anfragen kommen in umgekehrter Reihenfolge zurück | Mit zwei Schritten im Flug trifft eine Verdrängung in Plan N nur Token aus Plan N−1, denn eine im selben Plan schon geplante Anfrage wird nie verdrängt. Deren Ausgabe kommt vor Plan N+1 zurück. Beim nächsten Plan ist die veraltete Ausgabe also immer verarbeitet. Den Zähler vergleicht der Test, er stimmt |
+  | veraltete Ausgabe löst Platzhalter auf | Die Verdrängung setzt die Platzhalter auf 0 |
+  | Zustände auch ohne Platzhalter veröffentlicht | Mit asynchronem Scheduling hat jede Zeile, die sampelt, einen Platzhalter |
+  | kein Schnitt an der Abzweigung | Der Schnitt läge mindestens 2 112 Token hinter dem Anfang des Chunks. Mit 4 096 < 2 × 2 112 Token je Schritt endet jeder Chunk vorher an einer Blockgrenze oder an der letzten Cache-Position. Kein Qwen4-Profil plant mehr als 4 096 Token je Schritt |
+  | `skip_reading_prefix_cache` nicht aus den Prompt-Logprobs abgeleitet | Gleichwertig: Ohne erste bewertete Zeile ergibt auch der andere Zweig die Schranke 0. Die Mutation „Schranke fehlt“ ist erkannt |
+  | Watermark-Merker immer gesetzt | Watermark 0 auf allen Routen |
+
+- **Workspace** auf ki-rig, Stand a14a8021b3:
+  - `cargo test --release --workspace`: 37 Testprogramme, alle 174 Tests grün.
+  - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+
+### 10.4 Befunde
+
+- **Blöcke zum Nullen** (offener Punkt aus §4):
+  - Gemeldet werden genau die neu belegten Blöcke der Gruppe 5. Die Blockliste einer neuen Anfrage in `NewRequestData` enthält dagegen alle ihre Blöcke, auch die eines Präfix-Treffers. Diese sind schon berechnet und werden nicht genullt.
+  - Geprüft am Schedule-Tape von c7 und c7b: In beiden Läufen sind es 7 Schritte, jeweils mit einer neuen Anfrage mit Treffer (2 112 oder 4 224 Token). Die fehlenden Blöcke sind genau deren Trefferblöcke. Die übrigen 457 Schritte melden alle neuen Blöcke.
+  - In den Goldens gilt dasselbe: 4 826 Schritte melden alle neuen Blöcke, 133 nur einen Teil, und dort fehlen genau die Trefferblöcke.
+  - Im Port liefert `take_new_block_ids` (Baustein 3) die Blöcke, der Runner nullt nur sie (§9.3).
+- **Von der Ausgabe gefüllte Blöcke** (`continuation`):
+  - Die Folgeanfrage trifft nur den Block aus dem Prompt (2 112 Token), nicht den, den die Antwort gefüllt hat (4 224). Einen Mamba-Zustand hält der Manager nur an der Replay-Grenze des Prompts und an einer Abzweigung (Retention 0, §9.5).
+  - Das Veröffentlichen der fertigen Zustände in `update_from_output` ist trotzdem sichtbar: Es hasht den Block, und ein gehashter Block kommt später aus der Freiliste als ein ungehashter. Ohne das Veröffentlichen bekäme die Folgeanfrage auf 4×262K in Gruppe 5 Block 7 statt 28.
+  - Gemessen mit einer Sonde im Port: Das Veröffentlichen ändert den Zustand des Managers in den Goldens genau einmal je Route mit Präfix-Caching, beim Ende von t0 an `max_tokens`. Nach einem Stopp-Token hat der Extraschritt den Block schon gecacht.
+- **Wiederaufnahme unter Speicherdruck** (`preempt_resume`):
+  - Auf den Routen mit mehreren Plätzen und Präfix-Caching wird u1 34-mal verdrängt.
+  - Die Referenz lässt u1 wieder zu, sobald seine ganze Sequenz in den Pool passt. Im Prefill belegt u1 aber mehr Zustandsblöcke als im Decode, und beim nächsten Schritt über eine Blockgrenze fehlt u0 ein Block. Das wiederholt sich alle drei Schritte, bis u0 endet.
+  - Das ist Verhalten der Referenz; der Port bildet es nach und ändert nichts daran. Auf 1×1M (ein Platz) und ohne Präfix-Caching kommt es nicht dazu.
+  - Der Prefill der wiederaufgenommenen Anfrage läuft über ihre Ausgabe. Die Chunks sind 2 112, 2 112 und 74 Token, denn das Prefill-Ende ist `max(num_prompt, num_tokens − 1)`. Mit dem Ende des Prompts allein wäre der erste Chunk 4 096 Token lang.
+- **Prefill-Schwellen**, Schritte je Szenario gegen die Schwelle 0:
+  - Auf den Routen mit `align` ist die Schwelle 2 560 in jedem Ereignis gleich der Schwelle 0. Die Chunks enden dort ohnehin spätestens nach 2 112 Token.
+  - 1 024 und 512 schneiden kleinere Chunks und ändern die Schrittfolgen. In den kleinen Pools ändern sie auch die Verdrängungen: `preempt_queue` auf 4×262K hat 3 Verdrängungen, mit 1 024 sind es 8 und mit 512 5.
+  - Ohne Präfix-Caching wirkt auch 2 560, denn die Chunks reichen dort bis 4 096 Token.
+- **Prompt-Logprobs mit erster bewerteter Zeile 2 500** (`logprobs`, g2): kein Treffer. Den Zustand bei 2 112 hält der Manager nicht, nur den an der Replay-Grenze 4 224; die Schranke 2 500 lässt diesen nicht zu. g3 ohne Prompt-Logprobs trifft 4 224 Token.
+
+### 10.5 Offene Punkte aus Baustein 4
+
+Die Punkte für Baustein 4 aus §7, §8.6 und §9.6 sind erledigt: Schwellen-Goldens (§10.1), Blöcke zum Nullen (§10.4), Abschlüsse im nächsten Plan und der Scheduler selbst (§10.2).
+
+| Punkt | Wohin |
+|---|---|
+| Scheduler in Rang 0 der Engine-Schleife, `ModelRunnerOutput` aus dem Runner, Pläne an die Ränge. Die Stoppprüfung des Runners (`vllm-runner/src/stop.rs`, seit Phase 2) entfällt dann zugunsten von `check_stop` in `vllm-core`. | Baustein 5 |
+| Prompt-Logprobs des Runners in `EngineCoreOutput` durchreichen. Die Referenz liefert sie nur zusammen mit einem Ausgabetoken, nie für einen Chunk davor (Invariante in `update_from_output`). | Baustein 5 |
+| Stopp-Strings: Das Frontend bricht die Anfrage über `finish_requests` ab (PLAN §2.8). | Baustein 8 |
+| Die Goldens decken die Blocklayouts der Routen auf TP2 ab, wie in §9. Für die TP4-Routen auf 4 × T10 ist das Layout nicht geprüft; Mamba-Block und Gruppen übernimmt der Scheduler aus der KV-Konfiguration. | Lauf auf 4 × T10 |
