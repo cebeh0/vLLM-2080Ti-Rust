@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3.
+Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4.
 
 Ohne vier GPUs ist hier nichts gemessen. Alles über die Referenz ist aus ihrem Code gelesen.
 
@@ -166,11 +166,11 @@ Alle Zweige mit `VLLM_QWEN4_SM75_TUNING` sind in `safe` aus. Dazu gehören die g
 | Custom-AR-Regel für mehr als 2 GPUs | vorhanden | – |
 | Untergruppen (DCP) | vorhanden: `dcp_group_ranks`, `GroupCommunicator` (§3.1) | 3 |
 | `all_gather` auf dim 1, `reduce_scatter` | vorhanden, bitgleich zur DCP-Gruppe der Referenz (§3.1) | 3 |
-| QSA mit DCP | fehlt. QSA verlangt heute genau einen KV-Kopf je Rang; das passt zu TP4 | 4 |
+| QSA mit DCP | vorhanden: `forward_qsa_dcp` und `dcp.rs`, bitgleich zur Referenz auf synthetischen Daten (§4). `QsaLayer` leitet noch nicht dorthin, das kommt mit dem DCP-Slot-Mapping in Baustein 6 | 4, 6 |
 | Indexer | `tune_sm75`-Teilung für 2 und 4 Ränge vorhanden. Das Logits-Budget ist fest 32 MB (`qsa.rs`, `MAX_LOGITS_BYTES`); TP4 in `safe` braucht 512 MB. Der Kommentar dort („unset on the route“) stimmt nicht: 32 setzt `docker_runtime.sh` für TP2 | 5 |
 | Slot-Mapping mit DCP, Blocktabelle mit 2B | fehlt | 6 |
 | Humming-Tabellen TP4 | nur für die TP2-Formen; die FP8-Experten aus Baustein 11 in TP4-Form für 68 SMs | 7 |
-| DCP im Code | keine Treffer | – |
+| DCP im Code | Gruppen und Kollektive (§3), QSA-Attention (§4) | 3, 4 |
 
 ### 1.10 Offene Fragen
 
@@ -178,7 +178,7 @@ Alle Zweige mit `VLLM_QWEN4_SM75_TUNING` sind in `safe` aus. Dazu gehören die g
 2. **Präfix-Caching** auf der TP4-Route: Es betrifft den Hash-Block und den GDN-Modus `align`. Das gehört zu Phase 5.
 3. **VMM auf der T10:** ob der erweiterbare KV-Cache dort zur Laufzeit an bleibt (`v1/engine/core.py:308-313`). Das lässt sich nur auf der Hardware prüfen.
 4. **NCCL-Algorithmus** für das fp16-All-Reduce über 4 PCIe-GPUs: Er bestimmt die Reduktionsreihenfolge und damit die Bits. Der Port ruft dieselbe NCCL-Version mit derselben Operation. Gleiche Wahl bei gleicher Topologie ist erschlossen und erst auf 4 × T10 prüfbar.
-5. **`reshape_and_cache_flash` und Slot −1:** dass PAD-Slots übersprungen werden, ist erschlossen. Ein Golden-Test in Baustein 4 prüft es.
+5. **`reshape_and_cache_flash` und Slot −1:** ~~erschlossen~~ geklärt in §4.3: Die Referenz überspringt Slot −1.
 6. **Architektur des FP8-Checkpoints:** `tune_sm75` verlangt `Qwen4MoeForConditionalGeneration`. Der NVFP4- und der INT4-Checkpoint tragen genau diesen Eintrag in `architectures` (auf ki-rig gelesen). Für den FP8-Checkpoint ist er nicht geprüft.
 
 ## 2. Lader TP4 (Baustein 2)
@@ -325,3 +325,70 @@ Ein FP8-Checkpoint fehlt (Entscheidung 4). Im FP8-Checkpoint tragen nur die gero
 - Der Custom-AR bleibt bei TP4 auf der T10 aus, wie in der Referenz.
 - Der Test-Kommunikator für simuliertes TP4 ist da. Der Runner nutzt ihn ab Baustein 8.
 - Offen bis zur Hardware (Baustein 9): DCP-Gruppen und Backends aus einem echten TP4-Lauf der Referenz.
+
+## 4. QSA mit DCP2 im Modus `safe` (Baustein 4)
+
+### 4.1 Port
+
+- **`vllm-model/src/dcp.rs`:**
+  - `localize_dcp_indices` (`_qsa_localize_dcp_kernel`);
+  - `correct_attn_out` (`CorrectAttnCPOutKernel.kernel`);
+  - `cp_lse_ag_out_rs`: LSE über DCP sammeln (dim 0), korrigieren, Reduce-Scatter auf dim 1.
+- **`vllm-model/src/qsa.rs`:**
+  - `forward_qsa_dcp` bildet den Zweig von `_forward_qsa_dcp` nach, den der Modus `safe` nimmt: Lokalisierung, `all_gather(query, dim=1)`, Attention mit LSE, Zusammenführen, dann `output.copy_(merged * sigmoid(gate.float()))`.
+  - Die Attention ist jetzt eine freie Funktion wie `qsa_sparse_paged_attention`, mit zwei Ausgängen: gegatet (TP-Pfad, unverändert) und mit LSE (`RETURN_LSE`, fp32 ohne Gate, Merge ohne Gate).
+  - Das FP8-KV-Schreiben ist als `reshape_and_cache_flash` herausgelöst.
+- **Nicht nachgebildet**, weil im Modus `safe` aus:
+  - die Zweige von `VLLM_QWEN4_SM75_TUNING`;
+  - der direkte DCP2-Merge (`direct_sm75_dcp_workspace` ist in `safe` `None`);
+  - die Maske leerer Hälften (die QSA übergibt keine `seq_lens`).
+- **Noch nicht verdrahtet:** `QsaLayer::forward` ruft weiter die TP-Attention. Den DCP-Zweig schaltet Baustein 6 frei, zusammen mit Slot-Mapping und Blocktabelle des Rangs.
+
+### 4.2 Golden-Lauf
+
+- **Skript:** `kernels-aot/golden/qsa_dcp.py`, gestartet mit `golden/run.sh` (jetzt auch auf zwei GPUs, `RUSTPORT_GOLDEN_GPUS=0,1`).
+  - Zwei Prozesse initialisieren TP2/DCP2 wie in §3.1, also eine echte DCP-Gruppe {0, 1} über NCCL.
+  - Jeder ruft das echte `Qwen4ExpQSAImpl.do_kv_cache_update` und `_forward_qsa_dcp` auf, mit einem eigenen Impl je Fall (eigener `CPTritonContext`, wie je Schicht).
+  - Hüllen um `qsa_localize_dcp_indices`, `qsa_sparse_paged_attention`, `correct_attn_out` und `cp_lse_ag_out_rs` halten die Zwischenstände fest.
+- **Daten:** synthetisch in den Formen eines TP4-Rangs:
+  - 4 Query-Köpfe zu 256 je Rang, 1 KV-Kopf, FP8-KV mit Host-Skalen k 0,0731 und v 0,0457 (fp32);
+  - Auswahlbreite 2 051 (`indexer_budget` 2 048 + 3);
+  - Seitengröße B = 1 088. Das ist `_align_hybrid_block_size` mit dem GDN-Zustand eines TP4-Rangs, nachgerechnet mit der Formel des Ports (`kv_cache.rs`): 64 · cdiv(536 576, 64 · 512). Gegen den Planer der Referenz prüft das erst Baustein 6.
+  - Das Slot-Mapping folgt §1.4: Rang r behält die Positionen p mit p mod 2 = r, bei `block_table[p // 2B] · B + (p mod 2B) // 2`. Alle anderen bekommen −1.
+- **Fälle:**
+
+| Fall | Anfragen (berechnet + neu) | Konfiguration | Splits |
+|---|---|---|---|
+| `decode_t1` | 4 999 + 1 | Decode | 64 |
+| `decode_batch` | 699 + 1, 2 999 + 1, 0 + 1, 3 999 + 1 (nur gerade Positionen gewählt) | Decode | 64 |
+| `prefill_t37` | 100 + 20, 0 + 17 | Prefill | 8 |
+| `prefill_t2100` | 0 + 2 100 | Prefill, mehr als 2 048 Programme | 1 |
+
+  Rang 1 hat leere Hälften: 16 LSE-Einträge −∞ in `decode_batch`, je 8 in den Prefill-Fällen.
+- **Triton:** `golden/triton.sh` baut die 12 erfassten Varianten. Alle 12 sind **bytegleich** zu den Cubins der Referenz:
+  - `_qsa_localize_dcp_kernel`: 2, für RANK 0 und 1;
+  - `_qsa_sparse_paged_gqa_splitk_kernel` mit `RETURN_LSE`: 4, nach Splits und Breite der Blocktabelle;
+  - `_qsa_merge_splitk_kernel` ohne Gate: 2, für 64 und 8 Splits;
+  - `CorrectAttnCPOutKernel.kernel`: 4, nach `lse_idx` und danach, ob der Rang-Stride der LSE durch 16 teilbar ist.
+  - Die Liste liegt in `kernels-aot/golden/qsa-dcp/triton/specs.jsonl`. Ihr Status ist „aus Testgerüst, nicht validiert“ (Plan 4.2).
+
+### 4.3 Ergebnis
+
+- **Test** `vllm-model/tests/qsa_dcp.rs`: vier Rangprozesse auf zwei GPUs, Rang r auf GPU r mod 2. Beide DCP-Paare {0, 1} und {2, 3} bekommen die Eingaben des Golden-Paars.
+- In allen 4 Fällen sind alle 4 Ränge **bitgleich** zur Referenz, in allen Stufen:
+  - KV-Seiten nach dem Schreiben;
+  - lokale Indizes;
+  - Attention-Ausgang fp32 und LSE;
+  - gesammelte LSE;
+  - korrigierter Ausgang und LSE;
+  - Ausgang nach dem Reduce-Scatter;
+  - gegateter fp16-Ausgang.
+- Die ganze Workspace-Suite bleibt grün: 141 Tests, darunter die Modelltests des TP2-Pfads, der die umgebaute Attention nutzt.
+- **Slot −1 (offene Frage 5):** In den Seiten der Referenz ist jede Zeile, die kein Slot des Rangs nennt, null. Die Zahl der beschriebenen Zeilen ist gleich der Zahl der gültigen Slots. `reshape_and_cache_flash` überspringt −1 also.
+- **`CPTritonContext`:** Die Referenz führt `CorrectAttnCPOutKernel` je Schicht mit der Variante des ersten Aufrufs aus, der Port wählt je Aufruf.
+  - Der Golden-Lauf hat `decode_t1` mit dem Kontext von `prefill_t2100` wiederholt, dessen LSE-Stride durch 16 teilbar war. Das Ergebnis war auf beiden Rängen bitgleich zum frischen Kontext.
+  - Der Test prüft diesen Befund mit.
+- **Grenzen:**
+  - Synthetische Daten, keine Modellgewichte und kein Lauf von TP4 der Referenz.
+  - Die DCP-Gruppe der Referenz hat zwei Ränge, wie jedes Paar bei TP4/DCP2. Dass ein echter TP4-Lauf dieselben Gruppen bildet, ist erschlossen (§3.1).
+  - B, die Breite der Blocktabelle und die Spezialisierungen der echten Route kommen erst mit Baustein 6 und 9.
