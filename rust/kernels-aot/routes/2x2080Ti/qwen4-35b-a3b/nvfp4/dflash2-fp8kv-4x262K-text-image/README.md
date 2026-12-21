@@ -16,7 +16,7 @@ Die Referenz ist v0.3.5-post8 (Fork-Commit e2682f08c7a4), Image
 
 ## Herkunft
 
-Erfasst ist nur der Modus `parity` (Phase 5, Baustein 1):
+Erfasst ist nur der Modus `parity` (Phase 5, Bausteine 1 und 2):
 - Modus `safe` ohne spekulatives Dekodieren (Abweichung A2 in
   `docs/rust-port/PHASENPLAN.md`);
 - Präfix-Caching wie im Launcher an, mit `--mamba-cache-mode align`
@@ -29,6 +29,14 @@ enden dann auf einer Blockgrenze und sind meist 2 112 statt 4 096 Token lang.
 | Lauf | Modus | Anfragen (davon Fehler) |
 |---|---|---|
 | c7 (2026-12-21) | `parity`, alle Phasen samt `multi` | 189 (0) |
+| c7b (2026-12-21) | ebenso, mit der ganzen Sampling-Mischung in `multi` | 191 (0) |
+
+c7 schickte in `multi` nur die ersten Einträge der Sampling-Mischung
+zusammen, so viele wie `max_num_seqs`. c7b lief mit der ganzen Mischung in
+Gruppen zu `max_num_seqs` (Phase 5, Baustein 2). Er ergab dieselben 131
+Spezialisierungen wie c7, alle byte-identisch mit dem Referenz-Cache,
+und dieselben 25 Humming-Kernel. Das Rezept ist deshalb unverändert. Die
+Zahlen unten stammen aus c7.
 
 Die Phase `multi` von `capture/workload.py` schickt bis zu vier Anfragen
 zugleich. Das Schedule-Tape des Laufs (`rust/parity/probes/`) zeigt:
