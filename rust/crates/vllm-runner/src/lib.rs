@@ -5,6 +5,7 @@
 //! The model runner of the parity routes: the KV cache, the inputs of each
 //! step, generation with the sampler and the runner of the parity set.
 
+pub mod align;
 pub mod blocks;
 pub mod kv_cache;
 pub mod parity;

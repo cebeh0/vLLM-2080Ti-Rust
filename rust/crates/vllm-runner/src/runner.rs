@@ -25,12 +25,16 @@
 //!
 //! With prefix caching the reference keeps the GDN and PLE states in mode
 //! `align`: a request's state lives in the block of its last computed
-//! token, and the runner gathers the state index of every state group into
-//! one buffer (`get_aligned_state_indices_multi_group`, `[state groups,
-//! max_num_seqs, 1]`) whose rows the GDN layers read. The port runs the
-//! requests that stay within their first block of `block_size` tokens,
-//! whose state stays in that block, and rejects longer ones: moving a state
-//! to the next block comes with the block manager (Phase 5, Baustein 3).
+//! token, the copy kernels of [`crate::align`] move it to the next block
+//! before a step that crosses a block boundary, and the runner gathers the
+//! state index of every state group into one buffer
+//! (`get_aligned_state_indices_multi_group`, `[state groups, max_num_seqs,
+//! 1]`) whose rows the GDN layers read: the block of each request's last
+//! token after the step. A new request may then start from a prefix-cache
+//! hit of whole blocks, whose last state block holds the state at the hit.
+//! [`Runner::generate`] schedules without prefix caching and gives each
+//! state group one block, so in mode `align` it runs only requests within
+//! their first block.
 
 use std::collections::HashMap;
 use std::time::Instant;
@@ -49,6 +53,7 @@ use vllm_model::Runtime;
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{Error, Result, Tensor};
 
+use crate::align::AlignStates;
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
 use crate::kv_cache::{GroupRole, KvCache};
 use crate::parity::FinishReason;
@@ -131,8 +136,8 @@ pub struct NewRequest {
     pub params: SamplingParams,
     /// Each KV-cache group's blocks, in table order.
     pub block_ids: Vec<Vec<i32>>,
-    /// The tokens the scheduler counts as computed: prefix-cache hits,
-    /// which come with the block manager; must be 0.
+    /// The tokens the scheduler counts as computed: a prefix-cache hit of
+    /// whole blocks in mode `align`, else 0.
     pub num_computed_tokens: i64,
     /// Teacher forcing: output tokens to commit instead of the sampled
     /// ones, with their logprobs; past its end the sampled tokens are used.
@@ -210,14 +215,34 @@ impl RequestState {
             && !(query_len == 1 && self.num_computed_tokens > 0)
     }
 
-    /// The request's block of group `g` that holds its state: the first
-    /// (see the module docs).
+    /// The request's only block of group `g`: the QSA ring's, and the
+    /// state groups' without mode `align`.
     fn state_block(&self, g: usize) -> Result<i32> {
         self.blocks
             .get(g)
             .and_then(|blocks| blocks.first())
             .copied()
             .ok_or_else(|| Error::new(format!("a request without a block in group {g}")))
+    }
+
+    /// The block of state group `g` that the step reads and writes: in mode
+    /// `align` that of the request's last token after the step
+    /// (`block_table[g][(seq_len - 1) // block_size]`), else the only one.
+    fn step_state_block(&self, g: usize, seq_len: i64, align: Option<&AlignStates>) -> Result<i32> {
+        let Some(align) = align else {
+            return self.state_block(g);
+        };
+        let column = align.column(seq_len);
+        usize::try_from(column)
+            .ok()
+            .and_then(|c| self.blocks.get(g).and_then(|blocks| blocks.get(c)))
+            .copied()
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "a request of {seq_len} tokens without a block in column {column} of \
+                     group {g}"
+                ))
+            })
     }
 }
 
@@ -259,6 +284,8 @@ pub struct Runner<'m, 'w, 'c> {
     config: RunnerConfig,
     requests: HashMap<String, RequestState>,
     slots: Slots,
+    /// The per-slot state of mode `align`.
+    align: Option<AlignStates>,
 }
 
 /// The tokens a step schedules: the rest of the prompt up to the budget,
@@ -376,7 +403,19 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             let warm_up = max_num_seqs.min(config.max_num_batched_tokens);
             model.prime_dcp_contexts(rt, group, warm_up)?;
         }
+        let align = config
+            .mamba_align
+            .then(|| {
+                AlignStates::new(
+                    &kv,
+                    config.max_model_len,
+                    config.sampler.max_num_reqs,
+                    rt.device(),
+                )
+            })
+            .transpose()?;
         Ok(Self {
+            align,
             pools: kv.block_pools()?,
             sampler: Sampler::new(&config.sampler, rt.device())?,
             slots: Slots::new(config.sampler.max_num_reqs),
@@ -481,11 +520,13 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 "request {id}: forced tokens with logprob_token_ids"
             )));
         }
-        if new.num_computed_tokens != 0 {
+        let block_size = self.kv.layout().block_size;
+        let hit = new.num_computed_tokens;
+        let whole_blocks = hit % block_size == 0;
+        if hit < 0 || hit >= prompt_len || (hit > 0 && (self.align.is_none() || !whole_blocks)) {
             return Err(Error::new(format!(
-                "request {id}: {} tokens from the prefix cache; prefix-cache hits come with \
-                 the block manager (Phase 5, Baustein 3)",
-                new.num_computed_tokens
+                "request {id}: {hit} tokens from the prefix cache of a prompt of {prompt_len}; \
+                 hits are whole blocks of {block_size} in mode align, short of the prompt"
             )));
         }
         if new.block_ids.len() != kinds.len() {
@@ -513,9 +554,21 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             self.slots.give_back(slot);
             return Err(e);
         }
+        // The blocks of the hit are cached pages: only the new ones are
+        // zeroed (the manager's take_new_block_ids).
         for ((kind, ids), zero) in kinds.iter().zip(&new.block_ids).zip(to_zero.iter_mut()) {
-            if matches!(kind, GroupKind::Paged { .. }) {
-                zero.extend(ids);
+            if let GroupKind::Paged { block_size } = kind {
+                let cached = usize::try_from(hit / block_size).unwrap_or(0);
+                zero.extend(ids.iter().skip(cached));
+            }
+        }
+        if let Some(align) = &self.align {
+            let seeded = align
+                .add_request(slot, hit)
+                .and_then(|()| align.write_tables(slot, &new.block_ids));
+            if let Err(e) = seeded {
+                self.slots.give_back(slot);
+                return Err(e);
             }
         }
         self.requests.insert(
@@ -524,7 +577,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 slot,
                 prompt_len,
                 tokens: new.prompt_token_ids.clone(),
-                num_computed_tokens: 0,
+                num_computed_tokens: hit,
                 blocks: new.block_ids.clone(),
                 num_logprobs: new.params.num_logprobs(),
                 forced_output: new.forced_output.clone(),
@@ -571,6 +624,9 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 if matches!(kind, GroupKind::Paged { .. }) {
                     zero.extend(ids);
                 }
+            }
+            if let Some(align) = &self.align {
+                align.write_tables(state.slot, &state.blocks)?;
             }
         }
         Ok(())
@@ -687,7 +743,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 batch.len()
             )));
         }
-        let align_tokens = self.config.mamba_align.then(|| self.kv.layout().block_size);
+        let align = self.align.as_ref();
         let mut requests = Vec::with_capacity(batch.len());
         for (id, query_len) in batch {
             let state = self.state(id)?;
@@ -704,15 +760,6 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     "request {id}: {seq_len} tokens past max_model_len {}",
                     self.config.max_model_len
                 )));
-            }
-            if let Some(block_size) = align_tokens {
-                if seq_len > block_size {
-                    return Err(Error::new(format!(
-                        "request {id} reaches {seq_len} tokens, past its first block of \
-                         {block_size}: moving the align state comes with the block manager \
-                         (Phase 5, Baustein 3)"
-                    )));
-                }
             }
             requests.push((state, *query_len));
         }
@@ -756,13 +803,14 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let state_groups: Vec<usize> = (0..roles.len())
             .filter(|&g| matches!(roles[g], GroupRole::Gdn | GroupRole::Ple))
             .collect();
-        let aligned = match self.config.mamba_align {
-            false => None,
-            true => {
+        let aligned = match align {
+            None => None,
+            Some(_) => {
                 let mut values = vec![PAD_SLOT_ID; state_groups.len() * max_reqs];
                 for (k, &g) in state_groups.iter().enumerate() {
-                    for (r, &(state, _)) in requests.iter().enumerate() {
-                        values[k * max_reqs + r] = state.state_block(g)?;
+                    for (r, &(state, query_len)) in requests.iter().enumerate() {
+                        let seq_len = state.num_computed_tokens + query_len;
+                        values[k * max_reqs + r] = state.step_state_block(g, seq_len, align)?;
                     }
                 }
                 Some(Tensor::from_slice(&values, &[values.len() as i64], device)?)
@@ -778,11 +826,12 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     let gdn_requests = requests
                         .iter()
                         .map(|&(state, query_len)| {
+                            let seq_len = state.num_computed_tokens + query_len;
                             Ok(GdnRequest {
                                 query_len,
                                 num_computed_tokens: state.num_computed_tokens,
                                 is_prefilling: state.is_prefilling(query_len),
-                                state_index: state.state_block(g)?,
+                                state_index: state.step_state_block(g, seq_len, align)?,
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -808,10 +857,11 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     let ple_requests = requests
                         .iter()
                         .map(|&(state, query_len)| {
+                            let seq_len = state.num_computed_tokens + query_len;
                             Ok(PleRequest {
                                 query_len,
                                 num_computed_tokens: state.num_computed_tokens,
-                                state_index: state.state_block(g)?,
+                                state_index: state.step_state_block(g, seq_len, align)?,
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
@@ -842,6 +892,15 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     )?);
                 }
             }
+        }
+        // preprocess_state: the states that change block move before the
+        // forward.
+        if let Some(align) = align {
+            let slots: Vec<(usize, i64)> = requests
+                .iter()
+                .map(|&(state, _)| (state.slot, state.num_computed_tokens))
+                .collect();
+            align.preprocess(self.rt, &slots, &query_start_loc)?;
         }
         let step = ModelStep {
             input_ids: &input_ids,
