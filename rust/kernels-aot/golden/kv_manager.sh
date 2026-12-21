@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# KV-cache manager goldens (kv_manager.py): per route one container that
+# builds the reference model as rank 0 of two on one GPU (dummy weights),
+# plans the KV cache and drives the reference scheduler and manager on the
+# CPU with synthetic requests.
+#
+# Usage: kv_manager.sh <run-name> <gpu> <model-dir> <quantization> <route-spec>...
+#   route-spec: name:max_model_len:max_num_seqs:num_blocks:prefix_caching[:only]
+#   e.g. 4x262K:262144:4:667:1
+# Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
+#   env.txt, <route>.log, out/<route>/{config.json,<scenario>.json}
+set -euo pipefail
+RUN=$1 GPU=$2 MODEL=$3 QUANT=$4
+shift 4
+(( $# > 0 )) || { echo "no routes given" >&2; exit 64; }
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+BASE=${RUSTPORT_BASE:-$HOME/rustport}
+IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
+OUT=$BASE/golden/$RUN
+[[ -d "$MODEL" ]] || { echo "no model $MODEL" >&2; exit 64; }
+mkdir -p "$OUT/out"
+{
+  date -Is
+  echo "run=$RUN gpu=$GPU model=$MODEL quantization=$QUANT routes=$*"
+  echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
+  nvidia-smi --id="$GPU" --query-gpu=index,name,driver_version --format=csv
+} >>"$OUT/env.txt" 2>&1
+
+for SPEC in "$@"; do
+  IFS=: read -r ROUTE MAX_LEN SEQS BLOCKS CACHING ONLY <<<"$SPEC"
+  # Nothing else may use the GPU.
+  if systemctl is-active --quiet llama-swap; then echo "llama-swap is active" >&2; exit 2; fi
+  used=$(nvidia-smi --id="$GPU" --query-gpu=memory.used --format=csv,noheader,nounits)
+  (( used < 300 )) || { echo "GPU $GPU busy (${used} MiB)" >&2; exit 3; }
+  docker run --rm --gpus "\"device=$GPU\"" --ipc=host --network host --user "$(id -u):$(id -g)" \
+    -e HOME=/tmp -e VLLM_SM75_PREFER_HUMMING=1 -e VLLM_KV_CACHE_LAYOUT=BLNHC \
+    --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
+    --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
+    --mount "type=bind,source=$OUT,target=$OUT" \
+    --entrypoint python3 "$IMAGE" /rp-golden/kv_manager.py \
+    --out "$OUT/out/$ROUTE" --model "$MODEL" --quantization "$QUANT" --route "$ROUTE" \
+    --max-model-len "$MAX_LEN" --max-num-seqs "$SEQS" --num-blocks "$BLOCKS" \
+    --prefix-caching "$CACHING" --only "${ONLY:-}" --port $((29530 + GPU)) \
+    >"$OUT/$ROUTE.log" 2>&1 || { echo "route $ROUTE failed, see $OUT/$ROUTE.log" >&2; exit 1; }
+  grep -E "^$ROUTE" "$OUT/$ROUTE.log" || true
+done
+echo "done: $OUT"
