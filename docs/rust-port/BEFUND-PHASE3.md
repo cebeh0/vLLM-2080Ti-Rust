@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. **Phase 3 ist abgeschlossen** (Abschnitt 8). Die Bausteine 1 bis 11 sind erledigt (Abschnitt 7). NVFP4-KV, INT4 und die FP8-Gewichte tragen für ihre Zielhardware den Status „nicht validiert“. Drei Bestätigungen sind beim Abschluss offen geblieben (Abschnitt 8). Die Abschnitte 1 bis 5 halten den Umfang fest, wie er sich aus dem Phasenplan und dem Code der Referenz ergibt; die Fragen dazu hat der Nutzer entschieden (Abschnitt 6).
+Stand: 2026-12-21. **Phase 3 ist abgeschlossen** (Abschnitt 8). Die Bausteine 1 bis 11 sind erledigt (Abschnitt 7). NVFP4-KV, INT4 und die FP8-Gewichte tragen für ihre Zielhardware den Status „nicht validiert“. Drei Bestätigungen sind beim Abschluss offen geblieben; eine davon, die Tensornamen des FP8-Checkpoints, ist seither erledigt (Abschnitt 8). Die Abschnitte 1 bis 5 halten den Umfang fest, wie er sich aus dem Phasenplan und dem Code der Referenz ergibt; die Fragen dazu hat der Nutzer entschieden (Abschnitt 6).
 
 Referenz wie in Phase 2: v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Model Runner v2. Gelesen wurden `vllm/v1/worker/gpu/sample/*`, `vllm/v1/sample/ops/topk_topp_sampler.py`, `vllm/sampling_params.py`, `vllm/v1/core/sched/utils.py` und `tools/docker_runtime.sh` des Forks.
 
@@ -541,8 +541,17 @@ zu“, auf 2 × 2080 Ti; auf 2 × T10 nicht validiert. Offen für Phase 6:
   - In den anderen 5 liegt die größte Abweichung genau bei der des zweiten Referenzlaufs. Relativ zum Betragsmaximum sind das höchstens 1,3e-3; die Schranke ist 2^-8 wie bei Baustein 10.
 
 **Annahmen, nicht geprüft:**
-- Die Tensornamen im Checkpoint lauten `…mlp.experts.<e>.{gate,up,down}_proj.weight` (F8_E4M3) und `.weight_scale_inv` (F32, `[N/128, K/128]`). So halten es die FP8-Checkpoints der Qwen-MoE-Familie. Ein Blick in `model.safetensors.index.json` des Checkpoints würde das klären; dafür fehlt die Freigabe.
+- ~~Die Tensornamen im Checkpoint lauten `…mlp.experts.<e>.{gate,up,down}_proj.weight` und `.weight_scale_inv`.~~ Am 2026-12-21 bestätigt, siehe Nachtrag unten.
+- Datentypen und Formen: `weight` als F8_E4M3, `weight_scale_inv` als F32 `[N/128, K/128]`. Der Index nennt nur Namen und Dateien; Datentyp und Form stehen erst in den Köpfen der Gewichtsdateien.
 - Der Lader im Ganzen ist mangels Checkpoint nicht gelaufen. Geprüft sind Umformung und Kernelweg ab den geladenen Parametern.
+
+**Nachtrag 2026-12-21: Tensornamen aus dem Index** (nach Abschluss der Phase 3, Freigabe mit dem Phase-4-Plan):
+- Quelle: `model.safetensors.index.json` von `Qwen/Qwen4-35B-A3B-FP8`, Revision `96ea0a8503ca`, 7 340 981 Byte, SHA-256 `2b2c439ee212…`. Sonst wurde nichts vom Checkpoint geladen. Die Datei liegt auf ki-rig unter `~/rustport/models/Qwen4-35B-A3B-FP8-index/`, nicht im Repository.
+- Laut Index hat der Checkpoint 64 361 Tensoren in 33 Dateien, zusammen 60,2 GB.
+- **Geroutete Experten:** `model.language_model.layers.<0–39>.mlp.experts.<0–255>.{gate,up,down}_proj.{weight,weight_scale_inv}`, je 10 240 Namen. Das sind genau die Namen, die `load_fp8_experts` liest.
+- **Alles außer Experten und MTP:** Die 1 356 Namen sind genau die des NVFP4-Checkpoints der Phase 2, einschließlich der 128 Teile der N-Gramm-Einbettung und ihrer `weight_scale`. Gegen den INT4-Checkpoint unterscheiden sich nur dessen quantisierte dichte Schichten (`weight_packed`, `weight_scale`, `weight_shape`).
+- **FP8-Skalen** (`weight_scale_inv`) tragen nur die gerouteten Experten und die MTP-Experten. Eine dichte FP8-Schicht gibt es nicht, die Sperre in `int4_layer` greift also nicht. Das stimmt mit der `config.json` überein.
+- **MTP:** Hier liegen die Experten einzeln vor (`mtp.layers.0.mlp.experts.<e>.…`), im NVFP4-Checkpoint dagegen zusammengefasst (`experts.gate_up_proj`, `experts.down_proj`). Der Port lädt MTP noch nicht; das betrifft Phase 6.
 - TP4 selbst gehört zu Phase 4. Der Golden-Test rechnet einen Rang ohne Kommunikation.
 
 ### Reihenfolge
@@ -581,7 +590,7 @@ Diese Punkte warten weiter auf die Entscheidung des Nutzers. Bis dahin gilt die 
 
 1. **`GPU_UTIL=0.95` statt 0,9685 für die INT4-Paritätsroute** (Baustein 10). Mit dem Profilwert brach der Mitschnitt mit OOM ab. Der Wert ändert nur die Größe des KV-Caches.
 2. **Kriterium für INT4.** „Innerhalb der Streuung der Referenz“ soll hier auch unter 2 048 Token gelten; A6 sieht das nur darüber vor. Grund: Die INT4-Referenz reproduziert sich bei keiner Länge, A1 und A2 teilen nur 2 975 von 11 417 Tokens.
-3. **Tensornamen des FP8-Checkpoints.** Ein Blick in seine `model.safetensors.index.json` würde die angenommenen Namen bestätigen (Baustein 11). Die Datei enthält nur Metadaten, gehört aber zum Checkpoint, deshalb fehlt dafür die Freigabe.
+3. ~~**Tensornamen des FP8-Checkpoints.**~~ Erledigt am 2026-12-21: Der Nutzer hat den Index mit dem Phase-4-Plan freigegeben. Die Namen stimmen (Nachtrag zu Baustein 11). Datentypen und Formen bleiben angenommen.
 
 ### Übertrag in spätere Phasen
 
