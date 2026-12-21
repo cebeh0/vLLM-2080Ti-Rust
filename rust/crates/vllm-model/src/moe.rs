@@ -186,7 +186,7 @@ impl<'w> MoeBlock<'w> {
 
     /// `Qwen2MoeMLP.forward` of the shared expert with its gate: this rank's
     /// partial sum, reduced together with the routed experts.
-    fn shared_expert(&self, rt: &Runtime, x: &Tensor) -> Result<Tensor> {
+    pub fn shared_expert(&self, rt: &Runtime, x: &Tensor) -> Result<Tensor> {
         let gate_up = ops::linear(x, &self.w.shared_gate_up)?;
         self.observe(rt, "shared_expert.gate_up_proj", &[&gate_up])?;
         let act = silu_and_mul(&gate_up)?;

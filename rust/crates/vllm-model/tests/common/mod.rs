@@ -79,6 +79,15 @@ pub fn qsa_indexer_dcp_aot_dir() -> PathBuf {
     )
 }
 
+/// The kernels-aot output (`humming/`) of the NVFP4 expert golden run of a
+/// TP4 rank (Phase 4, Baustein 7).
+pub fn nvfp4_tp4_aot_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_AOT_NVFP4_TP4")
+            .expect("RUSTPORT_AOT_NVFP4_TP4 (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
 /// The INT4 W4A16 checkpoint (`RUSTPORT_MODEL_DIR_INT4`).
 pub fn int4_model_dir() -> PathBuf {
     PathBuf::from(
