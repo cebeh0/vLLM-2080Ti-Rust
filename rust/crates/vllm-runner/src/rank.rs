@@ -14,7 +14,7 @@ use vllm_model::model::TextModel;
 use vllm_model::ngram::ngram_eos_token_id;
 use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
 use vllm_model::{ModelWeights, Runtime, TextConfig, TpRank};
-use vllm_sys::dist::{ProcessGroup, TpCommunicator};
+use vllm_sys::dist::{dcp_group_ranks, GroupCommunicator, ProcessGroup, TpCommunicator};
 use vllm_sys::{cuda, Device, Result};
 
 use crate::kv_cache::{KvCache, KvLayout};
@@ -94,6 +94,17 @@ impl RankSetup<'_> {
         // prefill launches on the current device.
         cuda::set_device(device_index)?;
         let comm = TpCommunicator::new(self.group, self.devices)?;
+        // initialize_model_parallel builds the DCP groups after the TP
+        // group; a group of one rank has no communicator.
+        let dcp = match self.route.dcp_size {
+            1 => None,
+            size => Some(GroupCommunicator::new(
+                self.group,
+                self.devices,
+                &dcp_group_ranks(self.devices.len(), size)?,
+                "dcp",
+            )?),
+        };
         let device = Device::Cuda(device_index);
         let tp = TpRank::new(rank, self.devices.len())?;
         let kernels = HummingKernels::open(&self.files.humming_aot)?;
@@ -105,11 +116,12 @@ impl RankSetup<'_> {
         let layout = KvLayout::new(
             self.config,
             tp,
+            self.route.dcp_size,
             self.route.max_model_len,
             self.route.kv_cache_dtype,
         )?;
         let kv = KvCache::new(&rt, layout, self.route.kv_plan)?;
-        let mut runner = Runner::new(&model, &rt, &comm, kv, self.runner_config()?)?;
+        let mut runner = Runner::new(&model, &rt, &comm, dcp.as_ref(), kv, self.runner_config()?)?;
         f(&mut runner)
     }
 }

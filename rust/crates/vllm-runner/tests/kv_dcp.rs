@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The KV layout and the main K/V slot mapping with decode context
+//! parallelism against the reference (Phase 4, Baustein 6). The golden run
+//! `kv-dcp` (`kernels-aot/golden/kv_dcp.py`) ran the reference's planner
+//! for faked ranks of the fp8-KV route: rank 0 of TP2 without DCP (the
+//! method check: it must give the TP2 tape's layout) and ranks 0 and 3 of
+//! TP4 with DCP2. It wrote each group's layers, block sizes and table
+//! width, the offsets of every layer in the pages, and the slot mappings
+//! `_compute_slot_mappings_kernel` gave both ranks of the DCP pair for a
+//! few steps of one request.
+//!
+//! Needs `RUSTPORT_GOLDEN_DIR` and the checkpoint's `config.json`; no GPU.
+
+#[path = "../../vllm-model/tests/common/mod.rs"]
+mod common;
+
+use std::path::Path;
+
+use serde_json::Value;
+use vllm_model::qsa::{KvCacheDtype, QsaMetadata, QsaRequest};
+use vllm_model::{TextConfig, TpRank};
+use vllm_runner::kv_cache::{GroupRole, KvLayout, KvPlan, MixerPlacement};
+use vllm_runner::route::FP8_KV;
+use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::Device;
+
+const RUN: &str = "kv-dcp";
+/// (world, dcp, rank) of the golden plans.
+const PLANS: [(usize, usize, usize); 3] = [(2, 1, 0), (4, 2, 0), (4, 2, 3)];
+
+fn plan(world: usize, dcp: usize, rank: usize) -> Value {
+    let path = common::golden_run_dir(RUN)
+        .join(format!("w{world}d{dcp}r{rank}"))
+        .join("plan.json");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap()
+}
+
+fn int(v: &Value) -> i64 {
+    v.as_i64().unwrap_or_else(|| panic!("not an integer: {v}"))
+}
+
+/// `language_model.model.layers.<l>.<rest>` as (l, rest).
+fn layer_of(name: &str) -> (usize, &str) {
+    let rest = name
+        .strip_prefix("language_model.model.layers.")
+        .unwrap_or_else(|| panic!("layer name {name}"));
+    let (l, rest) = rest.split_once('.').unwrap();
+    (l.parse().unwrap(), rest)
+}
+
+/// The role of the group whose layers are `layers`.
+fn role_of(layers: &[Value]) -> GroupRole {
+    let (_, kind) = layer_of(layers[0].as_str().unwrap());
+    match kind {
+        "linear_attn" => GroupRole::Gdn,
+        "ple" => GroupRole::Ple,
+        "self_attn.indexer.raw_key_cache" => GroupRole::QsaRing,
+        "self_attn.indexer.compressed_key_cache" | "self_attn.attn" => GroupRole::QsaMain,
+        other => panic!("layer kind {other}"),
+    }
+}
+
+fn layout(config: &TextConfig, world: usize, dcp: usize, rank: usize) -> KvLayout {
+    let tp = TpRank::new(rank, world).unwrap();
+    KvLayout::new(config, tp, dcp, FP8_KV.max_model_len, FP8_KV.kv_cache_dtype).unwrap()
+}
+
+#[test]
+fn layout_matches_the_reference_planner() {
+    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    for (world, dcp, rank) in PLANS {
+        let plan = plan(world, dcp, rank);
+        let what = format!("TP{world} DCP{dcp} rank {rank}");
+        let layout = layout(&config, world, dcp, rank);
+        assert_eq!(int(&plan["max_model_len"]), FP8_KV.max_model_len, "{what}");
+        assert_eq!(
+            layout.block_size,
+            int(&plan["block_size"]),
+            "{what}: block size"
+        );
+        assert_eq!(layout.dcp_size, dcp as i64, "{what}");
+        assert_eq!(layout.dcp_rank, int(&plan["dcp_rank"]), "{what}: DCP rank");
+        assert_eq!(
+            plan["cp_kv_cache_interleave_size"],
+            vllm_model::dcp::CP_KV_CACHE_INTERLEAVE_SIZE,
+            "{what}"
+        );
+        assert_eq!(
+            layout.layer_page_bytes,
+            int(&plan["mamba_page_size_padded"]),
+            "{what}: Mamba page"
+        );
+
+        // The groups: roles, page bytes, how they grow, the table width.
+        let groups = plan["groups"].as_array().unwrap();
+        let roles: Vec<GroupRole> = groups
+            .iter()
+            .map(|g| role_of(g["layers"].as_array().unwrap()))
+            .collect();
+        assert_eq!(layout.groups, roles, "{what}: groups");
+        let mut blocks_per_request = 0;
+        for (g, group) in groups.iter().enumerate() {
+            assert_eq!(
+                layout.group_bytes[g],
+                int(&group["page_size_bytes"]),
+                "{what}: page of group {g}"
+            );
+            let per_request = int(&group["max_num_blocks_per_req"]);
+            assert_eq!(
+                layout.group_kind(g).blocks_for(FP8_KV.max_model_len) as i64,
+                per_request,
+                "{what}: blocks of group {g} for a full request"
+            );
+            blocks_per_request += per_request;
+            if roles[g] == GroupRole::QsaMain {
+                // The compressed keys share the main group, its table and
+                // the scheduler's block of B * DCP tokens.
+                assert_eq!(group["dcp_sharded"], true, "{what}");
+                assert_eq!(group["uses_slot_mapping"], true, "{what}");
+                assert_eq!(
+                    layout.block_size * layout.dcp_size,
+                    int(&group["scheduler_block_size"]),
+                    "{what}: scheduler block"
+                );
+                assert_eq!(
+                    layout.table_width,
+                    int(&group["table_width"]),
+                    "{what}: width"
+                );
+            }
+        }
+        assert_eq!(
+            layout.blocks_per_request(FP8_KV.max_model_len) as i64,
+            blocks_per_request,
+            "{what}"
+        );
+
+        // One pool of the widest page: the planner's block count for the
+        // run's memory.
+        let tensors = plan["tensors"].as_array().unwrap();
+        for t in tensors {
+            assert_eq!(layout.page_bytes, int(&t["block_stride"]), "{what}: page");
+        }
+        assert_eq!(
+            int(&plan["available_memory"]) / layout.page_bytes,
+            int(&plan["num_blocks"]),
+            "{what}: blocks"
+        );
+        let num_blocks = usize::try_from(int(&plan["num_blocks"])).unwrap();
+        let pools = layout.pools(KvPlan::Shared { num_blocks }).unwrap();
+        assert_eq!(pools.len(), groups.len(), "{what}");
+        for pool in pools {
+            assert_eq!(
+                (pool.base, pool.page_bytes, pool.blocks),
+                (0, layout.page_bytes, num_blocks),
+                "{what}: one pool for all groups"
+            );
+        }
+
+        // Every layer's group and offset in the pages.
+        let group_of = |name: &str| {
+            groups
+                .iter()
+                .position(|g| g["layers"].as_array().unwrap().iter().any(|n| n == name))
+                .unwrap()
+        };
+        let mut seen = 0;
+        for t in tensors {
+            let (offset, stride) = (int(&t["offset"]), int(&t["layer_stride"]));
+            for (k, name) in t["layers"].as_array().unwrap().iter().enumerate() {
+                let at = offset + k as i64 * stride;
+                let (l, kind) = layer_of(name.as_str().unwrap());
+                let placement = &layout.layers[l];
+                let got = match (kind, placement.mixer) {
+                    ("linear_attn", MixerPlacement::Gdn { group, offset }) => {
+                        assert_eq!(group, group_of(name.as_str().unwrap()), "{what}: {name}");
+                        offset
+                    }
+                    ("ple", _) => placement.ple_offset.unwrap(),
+                    (_, MixerPlacement::Qsa(q)) => {
+                        assert_eq!(
+                            (q.block_size, q.dcp_size, q.dcp_rank),
+                            (layout.block_size, layout.dcp_size, layout.dcp_rank),
+                            "{what}: {name}"
+                        );
+                        match kind {
+                            "self_attn.indexer.raw_key_cache" => q.ring_offset,
+                            "self_attn.indexer.compressed_key_cache" => q.compressed_offset,
+                            "self_attn.attn" => q.kv_offset,
+                            other => panic!("{what}: {other}"),
+                        }
+                    }
+                    _ => panic!("{what}: {name} on {:?}", placement.mixer),
+                };
+                assert_eq!(got, at, "{what}: offset of {name}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, 61, "{what}: 30 GDN, 1 PLE and 3 x 10 QSA caches");
+    }
+}
+
+#[test]
+fn slot_mappings_match_the_reference_kernel() {
+    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
+    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let mut checked = 0;
+    for (world, dcp, rank) in PLANS {
+        let plan = plan(world, dcp, rank);
+        let groups = plan["groups"].as_array().unwrap();
+        let roles: Vec<GroupRole> = groups
+            .iter()
+            .map(|g| role_of(g["layers"].as_array().unwrap()))
+            .collect();
+        let main = roles.iter().position(|&r| r == GroupRole::QsaMain).unwrap();
+        let ring = roles.iter().position(|&r| r == GroupRole::QsaRing).unwrap();
+        let ids = |g: usize| -> Vec<i32> {
+            plan["block_ids"][g]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| i32::try_from(int(b)).unwrap())
+                .collect()
+        };
+        let (blocks, ring_block) = (ids(main), ids(ring)[0]);
+        for step in plan["steps"].as_array().unwrap() {
+            // The rank of the DCP pair the step's mapping is for.
+            let dcp_rank = usize::try_from(int(&step["dcp_rank"])).unwrap();
+            let tp_rank = rank - rank % dcp + dcp_rank;
+            let layout = layout(&config, world, dcp, tp_rank);
+            let what = format!(
+                "TP{world} DCP{dcp} rank {tp_rank}, {}",
+                step["name"].as_str().unwrap()
+            );
+            let meta = QsaMetadata::new(
+                &QsaRequest {
+                    query_len: int(&step["query_len"]),
+                    num_computed_tokens: int(&step["num_computed_tokens"]),
+                    blocks: &blocks,
+                    ring_block,
+                },
+                layout.qsa_layout().unwrap(),
+                layout.qsa_dims(),
+                layout.table_width,
+                Device::Cpu,
+            )
+            .unwrap();
+            assert_eq!(meta.dcp(), (layout.dcp_size, layout.dcp_rank), "{what}");
+            let ours: Vec<i64> = meta.slot_mapping().to_vec().unwrap();
+            let golden: Vec<i64> = step["slots"][main]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(int)
+                .collect();
+            assert_eq!(ours, golden, "{what}");
+            // The rank keeps its share of the step's tokens.
+            let local = ours.iter().filter(|&&s| s >= 0).count();
+            let n = ours.len();
+            assert!((n / dcp..=n.div_ceil(dcp)).contains(&local), "{what}");
+            let table: Vec<i32> = meta.block_table().to_vec().unwrap();
+            assert_eq!(table.len() as i64, layout.table_width, "{what}");
+            assert_eq!(&table[..blocks.len()], &blocks[..], "{what}");
+            assert!(table[blocks.len()..].iter().all(|&b| b == 0), "{what}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 7 + 14 + 14);
+}
+
+/// The reference's checks of `decode_context_parallel_size`
+/// (`ParallelConfig`, `ModelConfig`, `Qwen4ExpQSAImpl`), and the compact
+/// plan, which serves only a route without DCP.
+#[test]
+fn dcp_is_refused_where_the_reference_refuses_it() {
+    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let new = |world: usize, dcp: usize, dtype: KvCacheDtype| {
+        KvLayout::new(
+            &config,
+            TpRank::new(0, world).unwrap(),
+            dcp,
+            FP8_KV.max_model_len,
+            dtype,
+        )
+    };
+    assert_eq!(config.num_key_value_heads, 2);
+    // TP not above the KV heads.
+    assert!(new(2, 2, KvCacheDtype::Fp8).is_err());
+    // DCP above TP over the KV heads.
+    assert!(new(4, 4, KvCacheDtype::Fp8).is_err());
+    // DCP not dividing TP.
+    assert!(new(4, 3, KvCacheDtype::Fp8).is_err());
+    assert!(new(4, 0, KvCacheDtype::Fp8).is_err());
+    // NVFP4 KV needs DCP1.
+    assert!(new(4, 2, KvCacheDtype::Nvfp4).is_err());
+    assert!(new(4, 1, KvCacheDtype::Nvfp4).is_ok());
+    // The compact plan without DCP only.
+    let layout = new(4, 2, KvCacheDtype::Fp8).unwrap();
+    assert!(layout.pools(KvPlan::Compact).is_err());
+    let needed = layout.blocks_per_request(FP8_KV.max_model_len) + 1;
+    assert!(layout.pools(KvPlan::Shared { num_blocks: needed }).is_ok());
+}

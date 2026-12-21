@@ -27,11 +27,11 @@
 //! `fast` (`VLLM_QWEN4_SM75_TUNING`, `VLLM_SM75_QSA_ATTN_CUDA`,
 //! `VLLM_SM75_QSA_INDEXER_CUBLAS`), which the parity route leaves unset.
 //!
-//! With decode context parallelism the attention runs as
-//! [`forward_qsa_dcp`] (`_forward_qsa_dcp`, mode `safe`). [`QsaLayer`]
-//! does not route to it yet: its KV write and metadata with DCP (slot
-//! mapping, block table of the rank's share) come with Phase 4, Baustein 6.
-//! The indexer is the same on every rank with DCP: its compressed keys are
+//! With decode context parallelism a block of the main group spans
+//! `block_size * dcp_size` tokens. Every rank writes its share of their K/V
+//! ([`main_slot`], the DCP branch of `_compute_slot_mappings_kernel`) and
+//! the attention runs as [`forward_qsa_dcp`] (`_forward_qsa_dcp`, mode
+//! `safe`). The indexer is the same on every rank: its compressed keys are
 //! not split over the DCP group, so a block holds the compressed keys of
 //! all the tokens it spans ([`QsaCacheLayout::dcp_size`]), and every rank
 //! selects for itself.
@@ -287,6 +287,8 @@ pub struct QsaCacheLayout {
     /// `block_size * dcp_size` tokens: the rank keeps its share of their
     /// main K/V and the compressed keys of all of them.
     pub dcp_size: i64,
+    /// This rank's place in its DCP group (`tp_rank % dcp_size`).
+    pub dcp_rank: i64,
     /// Rows of the raw-key ring per block.
     pub ring_size: i64,
     pub kv_dtype: KvCacheDtype,
@@ -338,6 +340,7 @@ impl QsaCache {
         let QsaCacheLayout {
             block_size,
             dcp_size,
+            dcp_rank,
             ring_size,
             kv_dtype,
             kv_offset,
@@ -350,8 +353,19 @@ impl QsaCache {
                 dims.compress_ratio
             )));
         }
-        if dcp_size <= 0 {
-            return Err(Error::new(format!("QSA with dcp_size {dcp_size}")));
+        if dcp_size <= 0 || !(0..dcp_size).contains(&dcp_rank) {
+            return Err(Error::new(format!(
+                "QSA with DCP rank {dcp_rank} of {dcp_size}"
+            )));
+        }
+        if dcp_size > 1 && kv_dtype != KvCacheDtype::Fp8 {
+            // Qwen4ExpQSAImpl: NVFP4 KV requires DCP1.
+            return Err(Error::new("QSA with DCP needs the fp8 KV cache"));
+        }
+        if block_size % dcp::CP_KV_CACHE_INTERLEAVE_SIZE != 0 {
+            return Err(Error::new(format!(
+                "QSA DCP needs a block size divisible by the interleave, not {block_size}"
+            )));
         }
         if ring_size < dims.compress_ratio {
             return Err(Error::new(format!(
@@ -418,6 +432,40 @@ impl QsaCache {
     }
 }
 
+/// The slot of the token at `position` in this rank's main K/V pages, as
+/// `_compute_slot_mappings_kernel` gives it for a DCP-sharded group, or -1
+/// (`PAD_SLOT_ID`) when another rank of the DCP group keeps the token. A
+/// block of the request (`blocks`, in table order) spans `block_size *
+/// dcp_size` tokens; the ranks take turns every `interleave` tokens, and a
+/// rank's tokens fill its page of the block in order. Without DCP this is
+/// `block * block_size + position % block_size`.
+pub fn main_slot(
+    blocks: &[i32],
+    position: i64,
+    block_size: i64,
+    dcp_size: i64,
+    dcp_rank: i64,
+    interleave: i64,
+) -> Result<i64> {
+    if position < 0 || block_size <= 0 || dcp_size <= 0 || interleave <= 0 {
+        return Err(Error::new(format!(
+            "slot of position {position} with block size {block_size}, DCP {dcp_size}, \
+             interleave {interleave}"
+        )));
+    }
+    let span = block_size * dcp_size;
+    let (logical, offset) = (position / span, position % span);
+    if (offset / interleave) % dcp_size != dcp_rank {
+        return Ok(-1);
+    }
+    let local = (offset / (interleave * dcp_size)) * interleave + offset % interleave;
+    let block = usize::try_from(logical)
+        .ok()
+        .and_then(|b| blocks.get(b))
+        .ok_or_else(|| Error::new(format!("no block {logical} in the request's table")))?;
+    Ok(i64::from(*block) * block_size + local)
+}
+
 /// The compressed slot of the token at `position` of a request with the
 /// block-table row `table`, as `_build_qsa_metadata_kernel` gives it for the
 /// compressed cache (`storage_block_size` = `compressed_rows`): a token
@@ -461,8 +509,11 @@ pub struct QsaMetadata {
     /// int32 `[1, width]`: the main group's block table row (also the
     /// compressed keys' table).
     block_table: Tensor,
-    /// int64 `[n]`: `block * block_size + position % block_size`.
+    /// int64 `[n]`: the main K/V slots of this rank ([`main_slot`]).
     slot_mapping: Tensor,
+    /// The DCP group's size and this rank's place in it.
+    dcp_size: i64,
+    dcp_rank: i64,
     /// int32 `[n]` and `[2]`.
     token_to_req: Tensor,
     query_start_loc: Tensor,
@@ -505,13 +556,6 @@ impl QsaMetadata {
                 blocks.len()
             )));
         }
-        if layout.dcp_size != 1 {
-            return Err(Error::new(format!(
-                "QSA metadata with dcp_size {}: the rank's main K/V slot mapping \
-                 with DCP is not built here (Phase 4, Baustein 6)",
-                layout.dcp_size
-            )));
-        }
         let seq_len = num_computed_tokens + query_len;
         let (block_size, ring, ratio) = (layout.block_size, layout.ring_size, dims.compress_ratio);
         let compressed_rows = layout.compressed_rows(dims);
@@ -519,13 +563,6 @@ impl QsaMetadata {
         // null block.
         let mut table = vec![0i32; width];
         table[..blocks.len()].copy_from_slice(blocks);
-        let block_of = |logical: i64| -> Result<i64> {
-            usize::try_from(logical)
-                .ok()
-                .and_then(|b| blocks.get(b))
-                .map(|&b| i64::from(b))
-                .ok_or_else(|| Error::new(format!("no block {logical} in the request's table")))
-        };
         let mut slots = Vec::new();
         let mut logical = Vec::new();
         let mut ring_slots = Vec::new();
@@ -533,7 +570,14 @@ impl QsaMetadata {
         let mut visible = Vec::new();
         for i in 0..query_len {
             let p = num_computed_tokens + i;
-            slots.push(block_of(p / block_size)? * block_size + p % block_size);
+            slots.push(main_slot(
+                blocks,
+                p,
+                block_size,
+                layout.dcp_size,
+                layout.dcp_rank,
+                dcp::CP_KV_CACHE_INTERLEAVE_SIZE,
+            )?);
             logical.push(p);
             let in_ring = i + ring >= query_len && ring_block > 0;
             ring_slots.push(if in_ring {
@@ -554,6 +598,8 @@ impl QsaMetadata {
             is_decode: query_len <= MAX_DECODE_QUERY_LEN,
             block_table: Tensor::from_slice(&table, &[1, block_table_width], device)?,
             slot_mapping: Tensor::from_slice(&slots, &[n], device)?,
+            dcp_size: layout.dcp_size,
+            dcp_rank: layout.dcp_rank,
             token_to_req: Tensor::from_slice(&vec![0i32; n as usize], &[n], device)?,
             query_start_loc: Tensor::from_slice(&[0, n_i32], &[2], device)?,
             logical_positions: Tensor::from_slice(&logical, &[n], device)?,
@@ -570,6 +616,21 @@ impl QsaMetadata {
 
     pub fn is_decode(&self) -> bool {
         self.is_decode
+    }
+
+    /// int64 `[n]`: the main K/V slots of this rank.
+    pub fn slot_mapping(&self) -> &Tensor {
+        &self.slot_mapping
+    }
+
+    /// int32 `[1, width]`: the main group's block table row.
+    pub fn block_table(&self) -> &Tensor {
+        &self.block_table
+    }
+
+    /// The DCP group's size and this rank's place in it.
+    pub fn dcp(&self) -> (i64, i64) {
+        (self.dcp_size, self.dcp_rank)
     }
 }
 
@@ -1162,11 +1223,14 @@ impl<'w> QsaLayer<'w> {
 
     /// `Qwen4ExpQSAAttention.forward(positions, hidden_states)`: fp16
     /// `[n, hidden]`, reduced over the ranks. `positions` is the int64
-    /// `[3, n]` view of the rope position buffer.
+    /// `[3, n]` view of the rope position buffer. With DCP (`meta.dcp()`)
+    /// `dcp` is this rank's DCP group.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         rt: &Runtime,
         comm: &TpCommunicator,
+        dcp: Option<&GroupCommunicator>,
         hidden: &Tensor,
         positions: &Tensor,
         cache: &QsaCache,
@@ -1209,7 +1273,7 @@ impl<'w> QsaLayer<'w> {
         self.observe(rt, "indexer", &[&selected])?;
         self.write_kv(rt, &key, &value, cache, &meta.slot_mapping)?;
         ops::call_void("aten::zero_", "", &[Arg::Tensor(&attn_output)])?;
-        self.sparse_attention(rt, &query, cache, &selected, meta, &attn_output, &gate)?;
+        self.sparse_attention(rt, dcp, &query, cache, &selected, meta, &attn_output, &gate)?;
 
         let flat = ops::view(&attn_output, &[n, -1])?;
         let partial = self.o_proj.forward(&flat)?;
@@ -1532,6 +1596,7 @@ impl<'w> QsaLayer<'w> {
     fn sparse_attention(
         &self,
         rt: &Runtime,
+        dcp: Option<&GroupCommunicator>,
         q: &Tensor,
         cache: &QsaCache,
         selected: &Tensor,
@@ -1551,7 +1616,34 @@ impl<'w> QsaLayer<'w> {
             k_scale: self.k_scale,
             v_scale: self.v_scale,
         };
-        sparse_paged_attention_gated(rt, &attention, out, gate)
+        // Qwen4ExpQSAImpl.forward: the DCP path with a DCP group of more
+        // than one rank.
+        match (meta.dcp(), dcp) {
+            ((1, _), None) => sparse_paged_attention_gated(rt, &attention, out, gate),
+            ((size, rank), Some(group))
+                if size > 1
+                    && i64::try_from(group.world_size()).ok() == Some(size)
+                    && i64::try_from(group.rank()).ok() == Some(rank) =>
+            {
+                forward_qsa_dcp(
+                    rt,
+                    group,
+                    dcp::CP_KV_CACHE_INTERLEAVE_SIZE,
+                    &attention,
+                    out,
+                    gate,
+                )
+            }
+            ((size, rank), group) => Err(Error::new(format!(
+                "{}: metadata of DCP rank {rank} of {size} with {}",
+                self.name,
+                group.map_or("no DCP group".to_string(), |g| format!(
+                    "DCP rank {} of {}",
+                    g.rank(),
+                    g.world_size()
+                ))
+            ))),
+        }
     }
 }
 

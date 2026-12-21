@@ -33,6 +33,12 @@ use vllm_sys::{Arg, DType, Error, Result, Tensor};
 use crate::ops;
 use crate::runtime::{grid_dim, next_power_of_2, Runtime};
 
+/// `ParallelConfig.cp_kv_cache_interleave_size`: tokens a DCP rank keeps in
+/// a row before the next rank's turn. The routes leave the default 1 (the
+/// launcher sets no `--cp-kv-cache-interleave-size`; the engine core changes
+/// it only for KV transfer with NIXL, `adjust_dcp_kv_cache_interleave_size`).
+pub const CP_KV_CACHE_INTERLEAVE_SIZE: i64 = 1;
+
 const LOCALIZE: &str = "vllm.models.qwen4_exp.nvidia.ops.qsa_dcp._qsa_localize_dcp_kernel";
 const CORRECT_ATTN_OUT: &str = "vllm.v1.attention.ops.dcp.CorrectAttnCPOutKernel.kernel";
 

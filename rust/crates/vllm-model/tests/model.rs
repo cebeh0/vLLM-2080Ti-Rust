@@ -85,6 +85,7 @@ fn qsa_layout(layer: usize) -> QsaCacheLayout {
     QsaCacheLayout {
         block_size: QSA_BLOCK_SIZE,
         dcp_size: 1,
+        dcp_rank: 0,
         ring_size: QSA_RING_SIZE,
         kv_dtype: KvCacheDtype::Fp8,
         kv_offset: QSA_KV_START + j * QSA_KV_BYTES,
@@ -255,6 +256,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
             gdn: &gdn_meta,
             ple: Some(&ple_meta),
             qsa: Some(&qsa_meta),
+            dcp: None,
         };
         let hidden = model.forward(&rt, &comm, &caches, &inputs).unwrap();
         result.problems.extend(common::compare_with_dump(

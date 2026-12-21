@@ -22,6 +22,14 @@
 //! - Pools ([`KvPlan`]): either all groups share the blocks of one buffer,
 //!   as wide as the widest group, or (compact QSA plan) every group has a
 //!   pool of its own page size.
+//! - Decode context parallelism (TP4 with DCP2): the GDN, PLE and ring
+//!   states are the same on both ranks of a DCP pair, the QSA main K/V is
+//!   split between them. The block size B stays the rank's page; the main
+//!   group's blocks span `B * dcp_size` tokens for the scheduler and the
+//!   block table (`resolve_dcp_kv_block_size`, `max_num_blocks_per_req`),
+//!   and a page holds the compressed keys of all of them. The reference's
+//!   planner for a faked TP4/DCP2 rank gave this layout
+//!   (`kernels-aot/golden/kv_dcp.py`, BEFUND-PHASE4 §6).
 //! - Zeroing: `KVBlockZeroer`. New blocks of the paged attention group are
 //!   zeroed by `_zero_kv_blocks_kernel` before the step that first uses
 //!   them: with one shared pool every attention layer's part of the block,
@@ -59,9 +67,6 @@ const ZERO_KERNEL: &str = "vllm.v1.worker.utils._zero_kv_blocks_kernel";
 const NUM_SPECULATIVE_TOKENS: i64 = 0;
 /// `max_num_seqs` of the routes.
 const MAX_NUM_SEQS: usize = 1;
-/// The routes run without decode context parallelism; the runner's KV
-/// with DCP (TP4/DCP2) comes with Phase 4, Baustein 6.
-const DCP_SIZE: i64 = 1;
 
 /// How the groups' blocks are laid out in the buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +110,8 @@ pub enum GroupRole {
 }
 
 impl GroupRole {
+    /// How the group grows; `block_size` is the tokens a block of the
+    /// paged group spans for the scheduler.
     pub fn kind(self, block_size: i64) -> GroupKind {
         match self {
             Self::QsaMain => GroupKind::Paged { block_size },
@@ -163,8 +170,13 @@ pub struct LayerPlacement {
 pub struct KvLayout {
     pub kv_dtype: KvCacheDtype,
     pub max_model_len: i64,
-    /// Tokens per block of the attention group.
+    /// Tokens per block of the attention group on this rank: the page of
+    /// the main K/V.
     pub block_size: i64,
+    /// `decode_context_parallel_size` and this rank's place in its DCP
+    /// group (`tp_rank % dcp_size`).
+    pub dcp_size: i64,
+    pub dcp_rank: i64,
     /// Bytes of the widest group's block: the block of the shared pool.
     pub page_bytes: i64,
     /// Bytes of each group's layers in a block: the page of its own pool.
@@ -175,7 +187,8 @@ pub struct KvLayout {
     pub main_page_bytes: i64,
     /// Rows of the raw-key ring.
     pub ring_size: i64,
-    /// Columns of the attention group's block table.
+    /// Columns of the attention group's block table: one per
+    /// `block_size * dcp_size` tokens.
     pub table_width: i64,
     pub groups: Vec<GroupRole>,
     pub layers: Vec<LayerPlacement>,
@@ -260,10 +273,50 @@ impl Bucket {
     }
 }
 
+/// `decode_context_parallel_size` for TP rank `tp` of the model, with the
+/// checks of `ParallelConfig` (TP divisible by DCP) and `ModelConfig` (DCP
+/// for GQA: TP above the KV heads, DCP at most TP over the KV heads, the
+/// query heads of a KV head divisible by DCP).
+fn check_dcp(config: &TextConfig, tp: TpRank, dcp_size: usize) -> Result<()> {
+    let world = tp.world;
+    if dcp_size == 0 || world % dcp_size != 0 {
+        return Err(Error::new(format!(
+            "tp_size={world} must be divisible by dcp_size={dcp_size}"
+        )));
+    }
+    if dcp_size == 1 {
+        return Ok(());
+    }
+    let heads_of = |n: i64| usize::try_from(n).map_err(|_| Error::new(format!("{n} heads")));
+    let kv_heads = heads_of(config.num_key_value_heads)?;
+    let heads = heads_of(config.num_attention_heads)?;
+    if kv_heads == 0 || world <= kv_heads {
+        return Err(Error::new(format!(
+            "DCP for GQA needs TP {world} above the {kv_heads} KV heads"
+        )));
+    }
+    if dcp_size > world / kv_heads {
+        return Err(Error::new(format!(
+            "DCP {dcp_size} exceeds {} for TP {world} and {kv_heads} KV heads",
+            world / kv_heads
+        )));
+    }
+    if (heads / kv_heads) % dcp_size != 0 {
+        return Err(Error::new(format!(
+            "{} query heads per KV head are not divisible by DCP {dcp_size}",
+            heads / kv_heads
+        )));
+    }
+    Ok(())
+}
+
 impl KvLayout {
+    /// The layout of TP rank `tp` with `dcp_size`-way decode context
+    /// parallelism (1: none).
     pub fn new(
         config: &TextConfig,
         tp: TpRank,
+        dcp_size: usize,
         max_model_len: i64,
         kv_dtype: KvCacheDtype,
     ) -> Result<Self> {
@@ -273,6 +326,15 @@ impl KvLayout {
         if max_model_len <= 0 {
             return Err(Error::new(format!("max_model_len {max_model_len}")));
         }
+        check_dcp(config, tp, dcp_size)?;
+        if dcp_size > 1 && kv_dtype != KvCacheDtype::Fp8 {
+            // Qwen4ExpQSAImpl: NVFP4 KV requires DCP1.
+            return Err(Error::new(
+                "decode context parallelism needs the fp8 KV cache",
+            ));
+        }
+        let dcp_rank = i64::try_from(tp.rank % dcp_size).map_err(|_| Error::new("DCP rank"))?;
+        let dcp_size = i64::try_from(dcp_size).map_err(|_| Error::new("DCP size"))?;
         // Registration order: a layer's PLE state, then its mixer; a QSA
         // layer registers its ring, its compressed keys, then its KV.
         let mut specs = Vec::new();
@@ -313,7 +375,7 @@ impl KvLayout {
             Spec::Main => main_page_bytes,
             Spec::Ring => ring_size * qsa.ring_row_bytes(),
             Spec::Compressed => {
-                qsa.compressed_rows(block_size, DCP_SIZE) * qsa.compressed_row_bytes()
+                qsa.compressed_rows(block_size, dcp_size) * qsa.compressed_row_bytes()
             }
         };
 
@@ -449,7 +511,8 @@ impl KvLayout {
             };
             mixers[layer] = Some(MixerPlacement::Qsa(QsaCacheLayout {
                 block_size,
-                dcp_size: DCP_SIZE,
+                dcp_size,
+                dcp_rank,
                 ring_size,
                 kv_dtype,
                 kv_offset,
@@ -478,12 +541,16 @@ impl KvLayout {
                 return Err(Error::new(format!("more than one {role:?} group")));
             }
         }
-        let max_blocks = cdiv(max_model_len, block_size);
+        // max_num_blocks_per_req over the DCP span, aligned by the rank's
+        // block size (get_block_table_width).
+        let max_blocks = cdiv(max_model_len, block_size * dcp_size);
         let alignment = TABLE_TOKEN_ALIGNMENT / gcd(TABLE_TOKEN_ALIGNMENT, block_size);
         Ok(Self {
             kv_dtype,
             max_model_len,
             block_size,
+            dcp_size,
+            dcp_rank,
             page_bytes,
             group_bytes,
             layer_page_bytes,
@@ -504,6 +571,28 @@ impl KvLayout {
             .iter()
             .position(|&r| r == role)
             .ok_or_else(|| Error::new(format!("no {role:?} group")))
+    }
+
+    pub fn qsa_dims(&self) -> &QsaDims {
+        &self.qsa
+    }
+
+    /// The layout the QSA metadata builder takes (block and ring sizes are
+    /// those of every QSA layer).
+    pub fn qsa_layout(&self) -> Result<&QsaCacheLayout> {
+        self.layers
+            .iter()
+            .find_map(|p| match &p.mixer {
+                MixerPlacement::Qsa(q) => Some(q),
+                MixerPlacement::Gdn { .. } => None,
+            })
+            .ok_or_else(|| Error::new("no QSA layer"))
+    }
+
+    /// How group `g` grows: the main group by blocks of
+    /// `block_size * dcp_size` tokens (`resolve_dcp_kv_block_size`).
+    pub fn group_kind(&self, g: usize) -> GroupKind {
+        self.groups[g].kind(self.block_size * self.dcp_size)
     }
 
     /// The absolute group of each GDN group.
@@ -534,13 +623,16 @@ impl KvLayout {
                 Ok(vec![pool; n])
             }
             KvPlan::Compact => {
+                if self.dcp_size > 1 {
+                    // The compact plan serves the NVFP4-KV route only, which
+                    // runs without DCP.
+                    return Err(Error::new("the compact QSA plan with DCP"));
+                }
                 let history = self.group_of(GroupRole::QsaMain)?;
                 let mut pools = vec![None; n];
                 let mut offset = 0;
                 for g in (0..n).filter(|&g| g != history).chain([history]) {
-                    let per_request = self.groups[g]
-                        .kind(self.block_size)
-                        .blocks_for(self.max_model_len);
+                    let per_request = self.group_kind(g).blocks_for(self.max_model_len);
                     let blocks = 1 + MAX_NUM_SEQS * per_request;
                     let page_bytes = self.group_bytes[g];
                     pools[g] = Some(GroupPool {
@@ -558,9 +650,8 @@ impl KvLayout {
     /// The blocks a request of `max_model_len` tokens holds, over all
     /// groups: a shared pool needs one more for the null block.
     pub fn blocks_per_request(&self, max_model_len: i64) -> usize {
-        self.groups
-            .iter()
-            .map(|role| role.kind(self.block_size).blocks_for(max_model_len))
+        (0..self.groups.len())
+            .map(|g| self.group_kind(g).blocks_for(max_model_len))
             .sum()
     }
 
@@ -579,8 +670,8 @@ impl KvLayout {
             })
             .collect();
         let ring = self.ring_size * self.qsa.ring_row_bytes();
-        let compressed =
-            self.qsa.compressed_rows(self.block_size, DCP_SIZE) * self.qsa.compressed_row_bytes();
+        let compressed = self.qsa.compressed_rows(self.block_size, self.dcp_size)
+            * self.qsa.compressed_row_bytes();
         let mut parts = Vec::new();
         parts.extend(qsa.iter().map(|q| (ring_group, q.ring_offset, ring)));
         parts.extend(
@@ -845,28 +936,19 @@ impl KvCache {
     }
 
     pub fn group_kinds(&self) -> Vec<GroupKind> {
-        self.layout
-            .groups
-            .iter()
-            .map(|r| r.kind(self.layout.block_size))
+        (0..self.layout.groups.len())
+            .map(|g| self.layout.group_kind(g))
             .collect()
     }
 
     pub fn qsa_dims(&self) -> &QsaDims {
-        &self.layout.qsa
+        self.layout.qsa_dims()
     }
 
     /// The layout the QSA metadata builder takes (block and ring sizes are
     /// those of every QSA layer).
     pub fn qsa_layout(&self) -> Result<&QsaCacheLayout> {
-        self.layout
-            .layers
-            .iter()
-            .find_map(|p| match &p.mixer {
-                MixerPlacement::Qsa(q) => Some(q),
-                MixerPlacement::Gdn { .. } => None,
-            })
-            .ok_or_else(|| Error::new("no QSA layer"))
+        self.layout.qsa_layout()
     }
 
     /// `zero_block_ids`: clears the attention pages of each group's new

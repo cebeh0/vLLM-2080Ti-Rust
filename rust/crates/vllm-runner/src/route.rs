@@ -22,6 +22,8 @@ pub struct Route {
     pub kv_plan: KvPlan,
     pub max_model_len: i64,
     pub max_num_batched_tokens: i64,
+    /// `DECODE_CONTEXT_PARALLEL_SIZE` of the profile (1: none).
+    pub dcp_size: usize,
     /// `VLLM_USE_FLASHINFER_SAMPLER`: on unless `docker_runtime.sh` turns
     /// it off.
     pub flashinfer_sampler: bool,
@@ -36,6 +38,7 @@ pub const FP8_KV: Route = Route {
     kv_plan: KvPlan::Shared { num_blocks: 668 },
     max_model_len: 1_048_576,
     max_num_batched_tokens: 4096,
+    dcp_size: 1,
     flashinfer_sampler: true,
 };
 
@@ -51,6 +54,7 @@ pub const NVFP4_KV: Route = Route {
     kv_plan: KvPlan::Compact,
     max_model_len: 208_896,
     max_num_batched_tokens: 2048,
+    dcp_size: 1,
     flashinfer_sampler: false,
 };
 
@@ -67,6 +71,7 @@ pub const INT4: Route = Route {
     kv_plan: KvPlan::Shared { num_blocks: 819 },
     max_model_len: 420_000,
     max_num_batched_tokens: 4096,
+    dcp_size: 1,
     flashinfer_sampler: true,
 };
 

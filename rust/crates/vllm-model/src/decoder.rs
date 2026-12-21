@@ -10,7 +10,7 @@
 //! and injection. The route runs without HC or MoE sequence parallelism,
 //! DFlash auxiliary states, deepstack embeddings and the looped core.
 
-use vllm_sys::dist::TpCommunicator;
+use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{Error, Result, Tensor};
 
 use crate::gdn::{GdnLayer, GdnMetadata, GdnState};
@@ -60,12 +60,13 @@ pub enum MixerStep<'a> {
         state: &'a GdnState,
         meta: &'a GdnMetadata,
     },
-    /// The layer's caches, the step's metadata and the int64 `[3, n]` view
-    /// of the rope positions.
+    /// The layer's caches, the step's metadata, the int64 `[3, n]` view
+    /// of the rope positions and, with DCP, this rank's DCP group.
     Qsa {
         cache: &'a QsaCache,
         meta: &'a QsaMetadata,
         positions: &'a Tensor,
+        dcp: Option<&'a GroupCommunicator>,
     },
 }
 
@@ -174,8 +175,9 @@ impl<'w> DecoderLayer<'w> {
                     cache,
                     meta,
                     positions,
+                    dcp,
                 },
-            ) => qsa.forward(rt, comm, &mixed.block_input, positions, cache, meta)?,
+            ) => qsa.forward(rt, comm, dcp, &mixed.block_input, positions, cache, meta)?,
             (Mixer::Gdn(_), MixerStep::Qsa { .. }) | (Mixer::Qsa(_), MixerStep::Gdn { .. }) => {
                 return Err(Error::new(format!(
                     "{}: the step's mixer inputs are for the other mixer",

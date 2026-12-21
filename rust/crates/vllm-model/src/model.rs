@@ -13,7 +13,7 @@
 //! deepstack embeddings, DFlash auxiliary states and the looped core.
 
 use vllm_loader::Checkpoint;
-use vllm_sys::dist::TpCommunicator;
+use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{DType, Error, Result, Tensor};
 
 use crate::config::TextConfig;
@@ -134,6 +134,8 @@ pub struct ModelStep<'a> {
     pub ple: Option<&'a PleMetadata>,
     /// The metadata of the QSA layers, for a model with them.
     pub qsa: Option<&'a QsaMetadata>,
+    /// This rank's DCP group, with decode context parallelism.
+    pub dcp: Option<&'a GroupCommunicator>,
 }
 
 /// `Qwen4ExpModel` and the LM head on one rank. The hyper-connections hold
@@ -301,6 +303,7 @@ impl<'w, 'c> TextModel<'w, 'c> {
                         .qsa
                         .ok_or_else(|| Error::new(format!("{}: no QSA metadata", layer.name())))?,
                     positions: step.positions,
+                    dcp: step.dcp,
                 },
             };
             let ple_step = match (embeddings, &cache.ple) {

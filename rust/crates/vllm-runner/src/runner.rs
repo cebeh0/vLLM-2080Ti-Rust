@@ -26,7 +26,7 @@ use vllm_model::sampler::{
     compute_topk_scores, Logprobs, Sampler, SamplerConfig, SamplingParams, StepRows,
 };
 use vllm_model::Runtime;
-use vllm_sys::dist::TpCommunicator;
+use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{Error, Result, Tensor};
 
 use crate::blocks::{BlockPools, RequestBlocks};
@@ -97,6 +97,8 @@ pub struct Runner<'m, 'w, 'c> {
     model: &'m TextModel<'w, 'c>,
     rt: &'m Runtime,
     comm: &'m TpCommunicator,
+    /// This rank's DCP group, with decode context parallelism.
+    dcp: Option<&'m GroupCommunicator>,
     kv: KvCache,
     pools: BlockPools,
     sampler: Sampler,
@@ -146,11 +148,27 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         model: &'m TextModel<'w, 'c>,
         rt: &'m Runtime,
         comm: &'m TpCommunicator,
+        dcp: Option<&'m GroupCommunicator>,
         kv: KvCache,
         config: RunnerConfig,
     ) -> Result<Self> {
         if config.max_num_batched_tokens <= 0 || config.max_model_len <= 0 {
             return Err(Error::new(format!("invalid runner config {config:?}")));
+        }
+        // The DCP group must be the one the layout splits the KV for.
+        let layout = kv.layout();
+        let wanted = (layout.dcp_size > 1).then(|| {
+            (
+                usize::try_from(layout.dcp_size).ok(),
+                usize::try_from(layout.dcp_rank).ok(),
+            )
+        });
+        let group = dcp.map(|g| (Some(g.world_size()), Some(g.rank())));
+        if group != wanted {
+            return Err(Error::new(format!(
+                "a KV layout of DCP rank {} of {} with DCP group {group:?}",
+                layout.dcp_rank, layout.dcp_size
+            )));
         }
         if config.sampler.max_num_reqs != 1
             || i64::try_from(config.sampler.max_model_len).ok() != Some(config.max_model_len)
@@ -166,6 +184,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             model,
             rt,
             comm,
+            dcp,
             kv,
             config,
         })
@@ -391,6 +410,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             gdn: &gdn,
             ple: ple.as_ref(),
             qsa: qsa.as_ref(),
+            dcp: self.dcp,
         };
         self.model
             .forward(self.rt, self.comm, self.kv.layer_caches(), &step)
