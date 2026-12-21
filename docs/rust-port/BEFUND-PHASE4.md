@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt.
+Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2.
 
 Ohne vier GPUs ist hier nichts gemessen. Alles über die Referenz ist aus ihrem Code gelesen.
 
@@ -162,7 +162,7 @@ Alle Zweige mit `VLLM_QWEN4_SM75_TUNING` sind in `safe` aus. Dazu gehören die g
 | Bereich | Stand | Baustein |
 |---|---|---|
 | Rangstart | `run_ranks(n)` startet n Prozesse, einen je Gerät. Zwei Ränge je GPU (simuliertes TP4) brauchen den Test-Kommunikator, da NCCL das ablehnt | 3, 8 |
-| Gewichtsschnitte | über `tp.world` allgemein. KV-Replikation `tp.rank / (world / kv_heads)` wie `linear.py:1356` | 2 (prüfen) |
+| Gewichtsschnitte | über `tp.world` allgemein. KV-Replikation `tp.rank / (world / kv_heads)` wie `linear.py:1356`. Für NVFP4 und INT4 in allen vier Rängen byteweise bestätigt (§2) | 2 |
 | Custom-AR-Regel für mehr als 2 GPUs | vorhanden | – |
 | Untergruppen (DCP) | fehlen: `TpCommunicator` kennt nur die ganze TP-Gruppe | 3 |
 | `all_gather` auf dim 1, `reduce_scatter` | fehlen | 3 |
@@ -180,3 +180,70 @@ Alle Zweige mit `VLLM_QWEN4_SM75_TUNING` sind in `safe` aus. Dazu gehören die g
 4. **NCCL-Algorithmus** für das fp16-All-Reduce über 4 PCIe-GPUs: Er bestimmt die Reduktionsreihenfolge und damit die Bits. Der Port ruft dieselbe NCCL-Version mit derselben Operation. Gleiche Wahl bei gleicher Topologie ist erschlossen und erst auf 4 × T10 prüfbar.
 5. **`reshape_and_cache_flash` und Slot −1:** dass PAD-Slots übersprungen werden, ist erschlossen. Ein Golden-Test in Baustein 4 prüft es.
 6. **Architektur des FP8-Checkpoints:** `tune_sm75` verlangt `Qwen4MoeForConditionalGeneration`. Der NVFP4- und der INT4-Checkpoint tragen genau diesen Eintrag in `architectures` (auf ki-rig gelesen). Für den FP8-Checkpoint ist er nicht geprüft.
+
+## 2. Lader TP4 (Baustein 2)
+
+### 2.1 Methode
+
+- **Abweichung vom Plan:** Abschnitt 4 des Plans sieht die Lader der Referenz auf der CPU vor. Sie laufen hier auf einer GPU. Die Referenz packt die Humming-Gewichte nach dem Laden auf der GPU um (`process_weights_after_loading`). Mit GPU deckt der Golden diesen Schritt mit ab, wie das Manifest aus Phase 2.
+- **Skript:** `rust/kernels-aot/golden/tp_weights.py` baut das Modell der Referenz in einem Prozess auf einer GPU so, wie Rang r einer Gruppe von 4 mit DCP 2 es täte. Es läuft im Image der Referenz, ohne Mitschnitt-Hooks, ein Container je Rang (`tp_weights.sh`).
+- **Wie der Rang vorgetäuscht wird:**
+  - Die Engine-Konfiguration ist die der Paritätsreferenz (die „non-default args“ des TP2-Mitschnitts), mit `tensor_parallel_size` 4 und `decode_context_parallel_size` 2.
+  - torch.distributed läuft mit einem Prozess, die Gruppen mit je einem Rang (`initialize_model_parallel(1, 1)`). Für diesen Aufruf stehen TP und DCP der Konfiguration kurz auf 1, weil er daraus die Engram-Gruppe bemisst. Die Engram-TP-Gruppe ist danach die TP-Gruppe selbst.
+  - Danach meldet die TP-Gruppe 4 Ränge mit Rang r, die DCP-Gruppe die Paare {0, 1} und {2, 3}.
+  - Jedes Kollektiv beider Gruppen wirft eine Ausnahme. Keiner der Läufe hat eines gerufen.
+  - Dann lädt der Lader des Workers (`get_model`): Modell bauen, Checkpoint laden, `process_weights_after_loading`.
+- **Ausgabe:** das Manifest im Format des Mitschnitts (`_dump_model`): jeder Parameter und Puffer mit Form, Strides, dtype, Alias-Kennung und SHA-256 der Bytes. Es liegt auf ki-rig unter `~/rustport/golden/<lauf>/out/weights/rank<r>.jsonl`, nicht im Repository. `compare_manifests.py` vergleicht zwei Manifeste.
+- **Routen:**
+  - NVFP4: `modelopt_mixed`, `max_model_len` 1 048 576 wie das Profil `4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`.
+  - INT4: `compressed-tensors`, `max_model_len` 420 000 wie das 2×T10-Profil. **Für INT4 hat die Referenz kein 4×T10-Profil.** Der INT4-Golden prüft nur den Lader, in der Form der NVFP4-TP4-Profile (TP4, DCP2). Eine Route INT4 mit TP4 behauptet er nicht.
+
+### 2.2 Prüfung der Methode an echten TP2-Läufen
+
+Mit `--world 2 --dcp 1` muss die Methode genau das Manifest liefern, das die Referenz mit zwei Prozessen auf zwei GPUs geschrieben hat:
+
+| Checkpoint | Echter Lauf | Ränge | Einträge je Rang | Unterschiede |
+|---|---|---|---|---|
+| NVFP4 | `p2-tape` | 0, 1 | 1 601 | 0 |
+| INT4 W4A16 | `p3-tape-int4` | 0, 1 | 1 851 | 0 |
+
+Verglichen sind alle Einträge, auch Vision-Tower und Puffer: Name, Art, Form, Strides, dtype, Alias-Kennung und SHA-256. Für TP4 ist die Übertragbarkeit erschlossen. Einen echten TP4-Lauf gibt es ohne vier GPUs nicht.
+
+### 2.3 Goldens TP4/DCP2
+
+| Lauf | Checkpoint | Einträge je Rang | auf allen Rängen gleich | auf allen verschieden | Spitze je Rang |
+|---|---|---|---|---|---|
+| `tp4-nvfp4` | NVFP4 | 1 601 | 914 | 687 | 6,6 GiB |
+| `tp4-int4` | INT4 W4A16 | 1 851 | 924 | 927 | 5,8 GiB |
+
+- Alle vier Ränge haben dieselben Namen.
+- Kein Tensor ist nur paarweise gleich. K und V stecken in `qkv_proj`, dessen Q-Zeilen sich je Rang unterscheiden. Die KV-Replikation zeigt sich deshalb erst im Vergleich mit dem Port (§2.4).
+- SHA-256 der Manifeste, zur Herkunft:
+
+| Datei | SHA-256 |
+|---|---|
+| `tp4-nvfp4/out/weights/rank0.jsonl` | `020461e3fbfe48450f24d29acd073b668d24498adce616ad9b044094f1e0ea09` |
+| `tp4-nvfp4/out/weights/rank1.jsonl` | `320eba8685e26231a3031a157bb73d81c35ab53b85183b8620ec565b9f7c43cd` |
+| `tp4-nvfp4/out/weights/rank2.jsonl` | `e006bd7cddef56d26cde67be08fe1d3e86636656ce13434d28fc3057ed5d39fc` |
+| `tp4-nvfp4/out/weights/rank3.jsonl` | `ef65e8721726e340edb5cac9b4d084f90e0cd274d2e1984c1fd4e490beb52f87` |
+| `tp4-int4/out/weights/rank0.jsonl` | `1a0e98c58594c7245f12bb8795e12dfecf40bb10de1de2b34e2d383c994a9bac` |
+| `tp4-int4/out/weights/rank1.jsonl` | `121e9ca8e14d38c4ee3208fb8cd213b0b48267089861fe90e8476c1d44abadca` |
+| `tp4-int4/out/weights/rank2.jsonl` | `d175b2fee4a6ba7c20ed429938c54381c7da45c5f736e7d72f052829a9f640d4` |
+| `tp4-int4/out/weights/rank3.jsonl` | `cd0d81641e5349f148e027cf0c12556af3e015607ac57ae7fd4922c9376b5ae2` |
+
+### 2.4 Port gegen die Goldens
+
+- **Tests:** `tp4_weights_match_reference` und `tp4_int4_weights_match_reference` in `rust/crates/vllm-model/tests/weights.rs`.
+  - Rang r lädt auf GPU r % 2: erst die Ränge 0 und 1, dann 2 und 3.
+  - Der Vergleich ist derselbe wie bei TP2. Nicht verglichen werden Aliase, `visual.*`, die stillgelegten Eingangsskalen der gerouteten Experten und die `weight_shape`-Puffer.
+- **Ergebnis** (ki-rig, `--release`, ein Test nach dem anderen):
+
+| Test | Ränge | Tensoren je Rang | Probleme |
+|---|---|---|---|
+| `tp4_weights_match_reference` (NVFP4) | 0–3 | 966 | 0 |
+| `tp4_int4_weights_match_reference` (INT4) | 0–3 | 976 | 0 |
+| `weights_match_reference` (NVFP4, TP2) | 0, 1 | 966 | 0 |
+| `int4_weights_match_reference` (INT4, TP2) | 0, 1 | 976 | 0 |
+
+- **Lader des Ports:** unverändert. Die Schnitte über `tp.world` und die KV-Replikation (`weights.rs:773-790`) stimmen für TP4 schon. Geändert sind nur der Test, die Hilfsfunktionen der Tests und das Einhängen der Golden-Läufe in `scripts/cargo-in-reference.sh` (`RUSTPORT_GOLDEN_DIR`).
+- **FP8:** folgt in §2.5. Der Golden aus Phase 3 (Baustein 11) prüft die Experten nur in der Form eines TP4-Rangs, nicht den Schnitt aus den vollen Tensoren.

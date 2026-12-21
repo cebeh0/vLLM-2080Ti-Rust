@@ -46,6 +46,8 @@
 #   RUSTPORT_GOLDEN_FP8 output of kernels-aot/golden/fp8_moe.py, mounted
 #                       likewise (default
 #                       ~/rustport/golden/fp8-experts-tp4/out)
+#   RUSTPORT_GOLDEN_DIR runs of kernels-aot/golden (golden/<run>/out),
+#                       mounted likewise (default ~/rustport/golden)
 #   RUSTPORT_REFERENCE_CACHE
 #                       cache directory of the reference run (Triton cache,
 #                       FlashInfer JIT modules), mounted read-only at
@@ -104,6 +106,10 @@ fi
 fp8_golden=${RUSTPORT_GOLDEN_FP8:-$HOME/rustport/golden/fp8-experts-tp4/out}
 if [[ -d $fp8_golden ]]; then
     cache_args+=(-v "$fp8_golden:$fp8_golden:ro" -e RUSTPORT_GOLDEN_FP8="$fp8_golden")
+fi
+golden_dir=${RUSTPORT_GOLDEN_DIR:-$HOME/rustport/golden}
+if [[ -d $golden_dir ]]; then
+    cache_args+=(-v "$golden_dir:$golden_dir:ro" -e RUSTPORT_GOLDEN_DIR="$golden_dir")
 fi
 parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
 if [[ -d $parity_dir ]]; then

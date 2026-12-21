@@ -96,10 +96,34 @@ pub struct ManifestEntry {
 
 /// The weight manifest of rank `rank` in tape run `run`, by name.
 pub fn weight_manifest_of(run: &str, rank: usize) -> BTreeMap<String, ManifestEntry> {
-    let path = tape_run_trace_dir(run)
-        .join("weights")
-        .join(format!("rank{rank}.jsonl"));
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    weight_manifest_at(
+        &tape_run_trace_dir(run)
+            .join("weights")
+            .join(format!("rank{rank}.jsonl")),
+    )
+}
+
+/// The output directory of golden run `run` of `kernels-aot/golden` under
+/// `RUSTPORT_GOLDEN_DIR` (`golden/<run>/out`).
+pub fn golden_run_dir(run: &str) -> PathBuf {
+    let golden = std::env::var("RUSTPORT_GOLDEN_DIR")
+        .expect("RUSTPORT_GOLDEN_DIR (run through scripts/cargo-in-reference.sh)");
+    Path::new(&golden).join(run).join("out")
+}
+
+/// The weight manifest of rank `rank` written by `kernels-aot/golden/
+/// tp_weights.py` in golden run `run` (same format as the tape's).
+pub fn golden_weight_manifest(run: &str, rank: usize) -> BTreeMap<String, ManifestEntry> {
+    weight_manifest_at(
+        &golden_run_dir(run)
+            .join("weights")
+            .join(format!("rank{rank}.jsonl")),
+    )
+}
+
+/// A weight manifest in the tape's format (`weights/rank<r>.jsonl`), by name.
+pub fn weight_manifest_at(path: &Path) -> BTreeMap<String, ManifestEntry> {
+    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let ints = |v: &Json| -> Vec<i64> {
         v.as_array()
             .map(|a| a.iter().map(|x| x.as_i64().unwrap()).collect())

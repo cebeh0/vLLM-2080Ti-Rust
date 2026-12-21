@@ -2,9 +2,9 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The weights of both TP2 ranks against the weight manifest of the
-//! reference's tape run: every tensor the reference holds after loading,
-//! with shape, strides, dtype and the SHA-256 of its bytes.
+//! The weights of every tensor-parallel rank against a weight manifest of
+//! the reference: every tensor the reference holds after loading, with
+//! shape, strides, dtype and the SHA-256 of its bytes.
 //!
 //! Not compared: aliases (the manifest marks a second name for storage it
 //! already listed), the vision tower (`visual.*`, not part of the text
@@ -13,8 +13,15 @@
 //! INT4 checkpoint's layers (compressed-tensors' shape record; the forward
 //! reads none of them).
 //!
-//! Routes: the NVFP4 checkpoint against `p2-tape`, the INT4 W4A16
-//! checkpoint against `p3-tape-int4`.
+//! TP2: the NVFP4 checkpoint against the tape run `p2-tape`, the INT4 W4A16
+//! checkpoint against `p3-tape-int4` (the reference served with two
+//! processes on two GPUs).
+//!
+//! TP4 (Phase 4, Baustein 2): both checkpoints against the golden runs
+//! `tp4-nvfp4` and `tp4-int4` of `kernels-aot/golden/tp_weights.py`, which
+//! loads the reference model as rank r of four with DCP 2 in one process on
+//! one GPU (the method reproduces `p2-tape` for TP2; BEFUND-PHASE4.md §2).
+//! Here rank r loads on GPU r % 2, ranks 0 and 1 first, then 2 and 3.
 
 mod common;
 
@@ -28,7 +35,6 @@ use vllm_model::humming::{HummingKernels, WeightRepack};
 use vllm_model::{ModelWeights, TextConfig, TpRank};
 use vllm_sys::{DType, Device, Tensor};
 
-const WORLD: usize = 2;
 const RETIRED: [&str; 4] = [
     ".routed_experts.w13_input_scale",
     ".routed_experts.w2_input_scale",
@@ -57,22 +63,36 @@ fn sha256_hex(t: &Tensor) -> String {
         .collect()
 }
 
+/// Where a rank's reference manifest comes from.
+#[derive(Clone, Copy)]
+enum Reference<'a> {
+    /// A tape run of the served reference (`weights/rank<r>.jsonl`).
+    Tape(&'a str),
+    /// A golden run of `kernels-aot/golden/tp_weights.py`.
+    Golden(&'a str),
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_rank(
     ckpt: &Checkpoint,
     config: &TextConfig,
     rank: usize,
-    tape: &str,
+    world: usize,
+    device: i32,
+    reference: Reference<'_>,
     humming_aot: &Path,
 ) -> Vec<String> {
-    let manifest = common::weight_manifest_of(tape, rank);
+    let manifest = match reference {
+        Reference::Tape(run) => common::weight_manifest_of(run, rank),
+        Reference::Golden(run) => common::golden_weight_manifest(run, rank),
+    };
     let kernels = HummingKernels::open(humming_aot).unwrap();
-    let device = i32::try_from(rank).unwrap();
     let repack = WeightRepack::for_checkpoint(&kernels, device, ckpt.dir()).unwrap();
     let started = Instant::now();
     let weights = ModelWeights::load(
         ckpt,
         config,
-        TpRank::new(rank, WORLD).unwrap(),
+        TpRank::new(rank, world).unwrap(),
         Device::Cuda(device),
         &repack,
     )
@@ -133,7 +153,8 @@ fn check_rank(
 fn weights_match_reference() {
     weights_match(
         &common::model_dir(),
-        common::P2_TAPE,
+        2,
+        Reference::Tape(common::P2_TAPE),
         &common::humming_aot_dir(),
     );
 }
@@ -142,26 +163,58 @@ fn weights_match_reference() {
 fn int4_weights_match_reference() {
     weights_match(
         &common::int4_model_dir(),
-        "p3-tape-int4",
+        2,
+        Reference::Tape("p3-tape-int4"),
         &common::int4_aot_dir().join("humming"),
     );
 }
 
-fn weights_match(dir: &Path, tape: &str, humming_aot: &Path) {
+#[test]
+fn tp4_weights_match_reference() {
+    weights_match(
+        &common::model_dir(),
+        4,
+        Reference::Golden("tp4-nvfp4"),
+        &common::humming_aot_dir(),
+    );
+}
+
+#[test]
+fn tp4_int4_weights_match_reference() {
+    weights_match(
+        &common::int4_model_dir(),
+        4,
+        Reference::Golden("tp4-int4"),
+        &common::int4_aot_dir().join("humming"),
+    );
+}
+
+/// GPUs of the test host; with more ranks than GPUs the ranks load in
+/// waves, one rank per GPU at a time.
+const GPUS: usize = 2;
+
+fn weights_match(dir: &Path, world: usize, reference: Reference<'_>, humming_aot: &Path) {
     let ckpt = Checkpoint::open(dir).unwrap();
     let config = TextConfig::from_checkpoint(dir).unwrap();
-    let problems: Vec<String> = std::thread::scope(|s| {
-        let handles: Vec<_> = (0..WORLD)
-            .map(|rank| {
-                let (ckpt, config) = (&ckpt, &config);
-                s.spawn(move || check_rank(ckpt, config, rank, tape, humming_aot))
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap())
-            .collect()
-    });
+    let mut problems = Vec::new();
+    for wave in (0..world).collect::<Vec<_>>().chunks(GPUS) {
+        problems.extend(std::thread::scope(|s| {
+            let handles: Vec<_> = wave
+                .iter()
+                .map(|&rank| {
+                    let (ckpt, config) = (&ckpt, &config);
+                    let device = i32::try_from(rank % GPUS).unwrap();
+                    s.spawn(move || {
+                        check_rank(ckpt, config, rank, world, device, reference, humming_aot)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect::<Vec<String>>()
+        }));
+    }
     assert!(
         problems.is_empty(),
         "{} problems:\n{}",
