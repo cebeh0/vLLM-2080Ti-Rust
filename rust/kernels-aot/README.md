@@ -163,3 +163,12 @@ Speichern der Schlüssel, Scores, `persistent_topk` und Expansion, auf
 synthetischen Daten. `golden/triton.sh` baut die Varianten nach
 `target/aot-qsa-indexer-dcp`; `tests/qsa_indexer_dcp.rs` liest sie über
 `RUSTPORT_AOT_QSA_INDEXER_DCP`.
+
+`golden/kv_dcp.py` lässt den KV-Planer der Referenz für einzelne Ränge der
+fp8-KV-Route laufen (Lauf `kv-dcp`, Phase 4, Baustein 6). Es baut das Modell
+mit gefälschten TP- und DCP-Gruppen und Dummy-Gewichten, ein Container je
+Rang (`golden/kv_dcp.sh`). Danach rechnet es Blockgröße, Specs, Gruppen,
+Tensor-Plan, Breite der Blocktabelle und die Slot-Mappings von
+`BlockTables` für beide Ränge eines DCP-Paars. Der Lauf braucht keine
+Triton-Varianten. `tests/kv_dcp.rs` im Crate `vllm-runner` liest die Pläne
+über `RUSTPORT_GOLDEN_DIR` und braucht keine GPU.
