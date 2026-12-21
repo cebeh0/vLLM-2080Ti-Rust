@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4.
+Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5.
 
 Ohne vier GPUs ist hier nichts gemessen. Alles über die Referenz ist aus ihrem Code gelesen.
 
@@ -167,7 +167,7 @@ Alle Zweige mit `VLLM_QWEN4_SM75_TUNING` sind in `safe` aus. Dazu gehören die g
 | Untergruppen (DCP) | vorhanden: `dcp_group_ranks`, `GroupCommunicator` (§3.1) | 3 |
 | `all_gather` auf dim 1, `reduce_scatter` | vorhanden, bitgleich zur DCP-Gruppe der Referenz (§3.1) | 3 |
 | QSA mit DCP | vorhanden: `forward_qsa_dcp` und `dcp.rs`, bitgleich zur Referenz auf synthetischen Daten (§4). `QsaLayer` leitet noch nicht dorthin, das kommt mit dem DCP-Slot-Mapping in Baustein 6 | 4, 6 |
-| Indexer | `tune_sm75`-Teilung für 2 und 4 Ränge vorhanden. Das Logits-Budget ist fest 32 MB (`qsa.rs`, `MAX_LOGITS_BYTES`); TP4 in `safe` braucht 512 MB. Der Kommentar dort („unset on the route“) stimmt nicht: 32 setzt `docker_runtime.sh` für TP2 | 5 |
+| Indexer | vorhanden: komprimierter Cache mit 2B/c Zeilen je Block, Slots, Logits-Budget je TP-Größe (32 MB bei TP2, 512 MB bei TP4), Auswahl mit `tune_sm75`-Teilung für 2 und 4 Ränge; bitgleich zur Referenz bis auf die Gleichstände von `persistent_topk` (§5). Die Verdrahtung im Runner kommt mit Baustein 6 | 5, 6 |
 | Slot-Mapping mit DCP, Blocktabelle mit 2B | fehlt | 6 |
 | Humming-Tabellen TP4 | nur für die TP2-Formen; die FP8-Experten aus Baustein 11 in TP4-Form für 68 SMs | 7 |
 | DCP im Code | Gruppen und Kollektive (§3), QSA-Attention (§4) | 3, 4 |
@@ -317,6 +317,7 @@ Ein FP8-Checkpoint fehlt (Entscheidung 4). Im FP8-Checkpoint tragen nur die gero
     - All-Reduce fp16 `[T, 2048]` für T = 1, 7 und 2 048 sowie fp32: genau die Summe in Rangreihenfolge, auf allen Rängen gleich;
     - All-Gather auf der letzten Achse exakt;
     - die DCP-Paare über NCCL laufen daneben.
+- **Nachtrag Baustein 5:** Seit `vllm-model` das Feature für seine Tests einschaltet (§5.4), läuft `sim_tp` in der Workspace-Suite im Release-Profil mit. Dort scheiterte der fp32-Fall des TP4-Tests, im Debug-Profil bestand er. Die im Test neu berechneten Eingaben der anderen Ränge wichen im letzten Bit von den gesendeten ab; vermutlich hat der Compiler `sin` mit festen Argumenten vorab gefaltet. Der Test rechnet die Erwartung seitdem aus den ausgetauschten Bytes und besteht in beiden Profilen. Der Kommunikator selbst ist unverändert.
 - **Grenze:** Mit vier Rängen summiert NCCL in anderer Reihenfolge. Der simulierte Lauf ist deshalb gegen einen echten TP4-Lauf nur mit Toleranz vergleichbar, wie Abschnitt 4.4 des Plans sagt.
 
 ### 3.4 Ergebnis Baustein 3
@@ -392,3 +393,77 @@ Ein FP8-Checkpoint fehlt (Entscheidung 4). Im FP8-Checkpoint tragen nur die gero
   - Synthetische Daten, keine Modellgewichte und kein Lauf von TP4 der Referenz.
   - Die DCP-Gruppe der Referenz hat zwei Ränge, wie jedes Paar bei TP4/DCP2. Dass ein echter TP4-Lauf dieselben Gruppen bildet, ist erschlossen (§3.1).
   - B, die Breite der Blocktabelle und die Spezialisierungen der echten Route kommen erst mit Baustein 6 und 9.
+
+## 5. Indexer mit DCP2 im Modus `safe` (Baustein 5)
+
+### 5.1 Was DCP am Indexer ändert
+
+Nachgelesen in `common/qsa_indexer.py` und `nvidia/ops/qsa_indexer.py`; die Spec-Werte hat der Golden-Lauf (§5.3) gemessen.
+
+- **Komprimierter Cache:** `QSACompressedKeyCache.get_kv_cache_spec` gibt die Blockgröße B · dcp_size und `dcp_sharded` nur ohne DCP. Ein Block hält also die komprimierten Schlüssel aller 2B Token, die er überspannt, auf jedem Rang.
+
+| DCP | Blockgröße der Spec | `dcp_sharded` | Zeilen je Block (`num_states`) | Bytes je Seite |
+|---|---|---|---|---|
+| 1 | 1 088 | ja | 272 | 69 632 |
+| 2 | 2 176 | nein | 544 | 139 264 |
+
+- **Slots:** `QSAIndexerMetadataBuilder` gibt `num_states` als `storage_block_size` an `_build_qsa_metadata_kernel`. Ein Token, der eine Gruppe schließt, schreibt nach `block_table[g // S] · S + g mod S` mit g = p // c und S = 544; Block 0 und Spalten hinter der Tabelle ergeben −1.
+- **Raw-Key-Ring:** `CircularBufferSpec` ohne DCP-Teilung, unverändert.
+- **Auswahl:** dieselben Kernel wie bei TP2, mit neuen Spezialisierungen für die Seitengröße. Jeder Rang wählt selbst. Die Teilung der Decode-Zeilen über das DCP-Paar gibt es nur mit Decode-Länge 8 (Phase 6).
+- **Logits-Budget:** `docker_runtime.sh` setzt `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32` nur für `qwen4_moe` mit TP2, mit `QWEN4_SM75_TUNING` (Modus `fast`) und für die Flash-Next-Routen. TP4 in `safe` rechnet also mit dem Standard 512 MB aus `envs.py`.
+- **Erschlossen, nicht geprüft:** Der komprimierte Cache teilt sich mit DCP die Blocktabelle der Haupt-KV-Gruppe. Beide überspannen 2B Token je Block, und `is_uniform_type` erlaubt gemischte Teilung für Full-Attention-Specs mit eigenem Slot-Mapping. Baustein 6 prüft das gegen den Planer der Referenz.
+
+### 5.2 Port
+
+- **`vllm-model/src/qsa.rs`:**
+  - `QsaCacheLayout::dcp_size` und `QsaDims::compressed_rows(block_size, dcp_size)` geben die Zeilen je Block; `QsaCache` sieht den komprimierten Cache mit dieser Seitengröße.
+  - `compressed_slot` rechnet die Regel des Metadaten-Kernels auf dem Host, wie bisher in `QsaMetadata`.
+  - `sparse_indexer_max_logits_bytes` gibt das Budget je TP-Größe; `QsaDims::max_logits_bytes` ersetzt die feste Konstante von 32 MB.
+  - Die Auswahl ist in freie Funktionen nach den Funktionen der Referenz zerlegt: `decode_logits`, `select_paged_decode`, `prefill_logits`, `prefill_shard`, `select_paged_prefill`, `expand_block_indices`; `store_rows` ist öffentlich. `QsaLayer` ruft sie mit denselben Argumenten wie vorher auf.
+  - `QsaMetadata::new` lehnt `dcp_size` ≠ 1 mit einem Fehler ab: Das Slot-Mapping der Haupt-KV mit DCP kommt mit Baustein 6.
+- **`vllm-runner/src/kv_cache.rs`:** rechnet die Seite des komprimierten Caches über `compressed_rows`, mit `DCP_SIZE = 1` bis Baustein 6.
+
+### 5.3 Golden-Lauf
+
+- **Skript:** `kernels-aot/golden/qsa_indexer_dcp.py`, gestartet mit `golden/run.sh` auf GPU 0.
+  - Es baut die Spec über das echte `QSACompressedKeyCache` mit DCP 1 und 2 und ruft danach die Funktionen der Referenz: `build_qsa_metadata_triton` mit `storage_block_size` = `num_states`, `qsa_store_cache_rows`, `qsa_select_paged_decode` bzw. `qsa_select_paged_prefill` mit `tune_sm75` und `expand_qsa_block_indices`.
+  - Eine Hülle um `_topk` hält Scores und Auswahl jedes Aufrufs fest.
+  - Die Auswahl läuft zweimal. Das Manifest hält fest, ob die Referenz dieselben Blöcke wählt, als Menge und in der Reihenfolge.
+- **Daten:** synthetisch in den Formen eines TP4-Rangs: Indexer 4 × 128, Budget 2 048, Kompression 4, also 512 Blöcke; B = 1 088 wie in §4.2.
+- **Fälle:**
+
+| Fall | Anfragen (berechnet + neu) | Zeilen | Referenz zweimal: gleiche Reihenfolge / gleiche Mengen |
+|---|---|---|---|
+| `decode_batch` | 4 999 + 1, 699 + 1, 0 + 1, 2 175 + 1, 8 703 + 1 | 5 | nein / ja |
+| `prefill_short` | 100 + 20, 0 + 17 | 37 | ja / ja |
+| `prefill_over_budget` | 2 100 + 300 | 300 | nein / **nein** |
+| `prefill_long` | 15 360 + 1 024 | 1 024 | nein / ja |
+
+  `decode_batch` deckt Blockgrenzen ab (Positionen 2 175 und 8 703 schließen die letzte Gruppe eines Blocks). `prefill_long` ist der Fall, den TP4 auf seine Ränge teilt (mindestens 1 024 Zeilen, Kontext ab 16 384). Die Referenz rechnet ihn mit einer TP-Gruppe aus einem Rang, also alle Zeilen; das ist, was die vier Ränge zusammen ergeben müssen.
+- **Triton:** `golden/triton.sh` baut 9 Varianten, alle 9 **bytegleich** zur Referenz:
+  - `_store_qsa_rows_kernel` 2, `_qsa_mqa_paged_uniform_kernel` 1, `_qsa_mqa_paged_prefill_kernel` 1, `_expand_qsa_indices_kernel` 1;
+  - `_build_qsa_metadata_kernel` 4; der Port rechnet die Metadaten auf dem Host und lädt sie nicht.
+  - Die Liste liegt in `kernels-aot/golden/qsa-indexer-dcp/triton/specs.jsonl`, Status „aus Testgerüst, nicht validiert“.
+
+### 5.4 Ergebnis
+
+- **Test** `vllm-model/tests/qsa_indexer_dcp.rs`: vier Rangprozesse auf zwei GPUs mit dem simulierten TP4-Kommunikator (§3.3), `QsaDims` aus der Konfiguration des Checkpoints für TP4. `vllm-model` schaltet dafür das Feature `sim-tp` nur als Dev-Abhängigkeit ein; Laufzeit-Builds bleiben ohne.
+- **Bitgleich auf allen vier Rängen:**
+  - Zeilen und Seitenbytes des komprimierten Caches mit DCP 1 und 2 gegen die Spec der Referenz;
+  - die komprimierten Slots aller Fälle;
+  - die Seiten nach dem Speichern der Schlüssel;
+  - die Decode-Scores ganz, die Prefill-Scores in den sichtbaren Spalten (siehe unten);
+  - die Prefill-Scores des TP4-Anteils jedes Rangs (`prefill_long`, je 256 Zeilen);
+  - die Expansion der Blöcke der Referenz zu Token-Indizes.
+- **Befund Scores:** `_qsa_mqa_paged_prefill_kernel` schreibt nur die Spalten unterhalb der sichtbaren Blöcke, in einen Arbeitsbereich, der nie gelöscht wird (`new_empty`). Dahinter steht, was vorher im Speicher lag, in der Referenz wie im Port. `persistent_topk` liest nur die sichtbaren Spalten.
+- **Auswahl:** In jeder Zeile ist die Auswahl des Ports wie die der Referenz ein gültiges Top-512 derselben Scores: keine gewählte Spalte schlechter als eine ausgelassene.
+  - Andere Blöcke als die Referenz wählt der Port nur in `prefill_over_budget`: 39 bis 46 von 300 Zeilen je Rang. In diesem Fall haben 79 Zeilen einen Gleichstand an der Schwelle (Scores exakt 0, aus der Summe der ReLU über die Köpfe). Die Referenz wählt dort beim zweiten Lauf selbst andere Mengen.
+  - In den anderen Fällen sind die Mengen gleich; die Reihenfolge wechselt wie in der Referenz.
+  - Bei gleichen Blöcken sind auch die Token-Indizes gleich; die Zählspalte ist in allen Zeilen gleich.
+  - Die TP4-Teilung (4 × 256 Zeilen, danach All-Gather über den simulierten Kommunikator) ergibt dieselbe Auswahl wie die ungeteilte Referenz.
+- **Folge für §1.6:** Der Lauf zeigt den Mechanismus, den die Inventur erschlossen hat. Dieselbe Auswahl auf denselben Eingaben ergibt bei Gleichständen verschiedene Mengen. Die zwei Ränge eines DCP-Paars können also für dieselbe Zeile verschiedene Blöcke wählen. Gemessen an einem echten DCP-Paar ist das nicht.
+- **Grenzen:**
+  - synthetische Daten, keine Modellgewichte;
+  - B = 1 088 und die gemeinsame Blocktabelle sind erschlossen (Baustein 6);
+  - das Budget von 32 MB im Modus `fast` bei TP4 kommt mit den Modi (Phase 6);
+  - der Indexer läuft im Port noch nicht im DCP-Pfad des Modells; das Slot-Mapping der Haupt-KV mit DCP fehlt noch (Baustein 6).
