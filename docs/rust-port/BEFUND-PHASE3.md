@@ -499,6 +499,52 @@ zu“, auf 2 × 2080 Ti; auf 2 × T10 nicht validiert. Offen für Phase 6:
 1. Die Abweichung `GPU_UTIL=0.95` (siehe oben).
 2. Für INT4 gilt das Kriterium „innerhalb der Streuung“ auch unter 2 048 Token. A6 sieht das nur über 2 048 Token vor.
 
+### Ergebnis Baustein 11
+
+**Status: nicht validiert.** Es gibt keinen FP8-Checkpoint auf dem Testrechner. Geprüft ist der Kernelweg der Experten gegen Golden-Daten der Referenz auf synthetischen Gewichten.
+
+**Was der FP8-Checkpoint quantisiert:**
+- Quelle ist seine `config.json`. Sie wurde auf der öffentlichen Modellseite gelesen; heruntergeladen wurde nichts.
+  - `quant_method: fp8`, `activation_scheme: dynamic`, `weight_block_size: [128, 128]`.
+  - `modules_to_not_convert` hat 809 Einträge und nennt alle Linearschichten des Textmodells außer den gerouteten Experten: `lm_head`, Embedding, die Projektionen von GDN, QSA und Indexer, Router, Shared Expert, HC, PLE, Vision und MTP.
+- FP8 sind also nur die gerouteten Experten. Alles andere bleibt BF16.
+- Routen mit diesem Checkpoint gibt es nur für 4 × T10 (`profiles/4xT10/qwen4-35b-a3b/fp8`): TP4 mit DCP2, Chunks von 4 096. Ein Rang hat 128 der 512 Zwischenkanäle.
+
+**Weg der Referenz auf SM75** (nach dem Code von v0.3.5-post8):
+- `Fp8Config` nimmt `ignored_layers`, sonst `modules_to_not_convert`. Blockquantisierung verlangt dynamische Aktivierungen. Die Mindest-Capability ist 75.
+- Backend: Triton-FP8 braucht `supports_fp8()`, also SM89. `prioritize_humming` stellt Humming vor Marlin; der Launcher setzt dafür `VLLM_SM75_PREFER_HUMMING=1`. Der Golden-Lauf hat `Fp8MoeBackend.HUMMING` mit `HummingIndexedExperts` bestätigt.
+- `VLLM_HUMMING_INPUT_QUANT_CONFIG` ist leer, also bleiben die Aktivierungen FP16 (W8A16).
+- Umformung (`Fp8WeightSchema._convert_humming`, `transform_humming_tensors`):
+  - Die Gewichte werden als int32 gelesen, vier Codes je Wort, und mit `weight_repack_nk<8, 16, …>` umgepackt.
+  - Die float32-Blockskalen werden über die 128 Zeilen ihres Blocks wiederholt und nach FP16 gewandelt. So werden sie zu Gruppenskalen über 128 Eingänge, transponiert und je 64 Kanäle permutiert wie bei INT4.
+- `use_routed_output_scale` gibt es nur für float4e2m1. Die w2-GEMM wendet deshalb keine Router-Gewichte an, `moe_fused_mul_sum` läuft mit `already_weighted=False`, und Stream-K bleibt an, wie bei INT4.
+- Dichte FP8-Schichten (`Fp8LinearMethod`, auf SM75 Marlin) hat dieser Checkpoint nicht.
+
+**Port** (Commit a13cf5c331):
+- `quant.rs`: `WeightQuant::Fp8Block` mit der Ausnahmeliste wie `Fp8Config`. `ExpertFormat` unterscheidet NVFP4, INT4 und FP8.
+- `humming.rs`: `WeightRepack` für 4 und 8 Bit. Die Bitbreite folgt aus dem Checkpoint.
+- `weights.rs`:
+  - `load_fp8_experts` lädt wie `FusedMoE` bei TP: w13 als Gate-, dann Up-Zeilen des Rang-Anteils, w2 als Spalten des Rang-Anteils, die Blockskalen in ganzen Blöcken.
+  - `fp8_experts` formt wie die Referenz um.
+  - Eine dichte FP8-Schicht bricht das Laden ab.
+- `moe.rs`: Router-Gewichte in der w2-GEMM nur für NVFP4.
+
+**Golden-Test** (`kernels-aot/golden/`, Lauf `fp8-experts-tp4`):
+- `fp8_moe.py` baut im Referenz-Image `FusedMoEFactory` mit `Fp8Config` in den Formen eines TP4-Rangs: 256 Experten, H = 2048, I = 128, Top-8, `max_num_batched_tokens` 4 096.
+  - Gewichte: synthetisch, Blockskalen bis unter die kleinste normale FP16-Zahl.
+  - Dann die Umformung der Referenz und `forward_modular` für 13 Fälle von 1 bis 4 096 Token, jeweils zweimal.
+- Die Referenz reproduziert sich in 5 der 13 Fälle nicht (37, 512, 1 024, 2 048 und 4 096 Token). Die größte Abweichung des zweiten Laufs liegt bei 1,2e-4 bis 3,7e-4, Stream-K wie bei INT4.
+- Rezept `kernels-aot/golden/fp8-experts-tp4/humming`: 25 Kernel, alle byte-identisch mit der Referenz, dazu die Dispatch-Tabellen. Die Tabellen gelten für 68 SMs, also die 2080 Ti, nicht für die T10.
+- `tests/fp8_experts.rs`:
+  - Die umgeformten Gewichte und Skalen sind bitgleich mit der Referenz.
+  - Die Ausgänge sind in 8 von 13 Fällen bitgleich, nämlich in den 8 Fällen, in denen auch die Referenz sich reproduziert.
+  - In den anderen 5 liegt die größte Abweichung genau bei der des zweiten Referenzlaufs. Relativ zum Betragsmaximum sind das höchstens 1,3e-3; die Schranke ist 2^-8 wie bei Baustein 10.
+
+**Annahmen, nicht geprüft:**
+- Die Tensornamen im Checkpoint lauten `…mlp.experts.<e>.{gate,up,down}_proj.weight` (F8_E4M3) und `.weight_scale_inv` (F32, `[N/128, K/128]`). So halten es die FP8-Checkpoints der Qwen-MoE-Familie. Ein Blick in `model.safetensors.index.json` des Checkpoints würde das klären; dafür fehlt die Freigabe.
+- Der Lader im Ganzen ist mangels Checkpoint nicht gelaufen. Geprüft sind Umformung und Kernelweg ab den geladenen Parametern.
+- TP4 selbst gehört zu Phase 4. Der Golden-Test rechnet einen Rang ohne Kommunikation.
+
 ### Reihenfolge
 
 1. ~~Baustein 1 (braucht GPU-Zeit).~~ Erledigt am 2026-12-20.
@@ -506,6 +552,6 @@ zu“, auf 2 × 2080 Ti; auf 2 × T10 nicht validiert. Offen für Phase 6:
 3. ~~Baustein 8.~~ Erledigt am 2026-12-20.
 4. ~~Baustein 9.~~ Erledigt am 2026-12-21.
 5. ~~Baustein 10.~~ Erledigt am 2026-12-21. Die zwei Bestätigungen oben stehen noch aus.
-6. Baustein 11.
+6. ~~Baustein 11.~~ Erledigt am 2026-12-21, Status „nicht validiert“.
 
 Der INT4-Checkpoint (Revision `4ffea364`, 37 Dateien, 42,3 GB) liegt seit dem 2026-12-20 vollständig in `~/rustport/models/` auf ki-rig, nicht im Produktivverzeichnis.
