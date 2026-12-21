@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The weight quantization of a checkpoint, from `quantization_config` in
-//! its `config.json`, for the two checkpoints of the routes:
+//! its `config.json`, for the checkpoints of the routes:
 //!
 //! - `modelopt` (`MIXED_PRECISION`, the NVFP4 checkpoint): the routed
 //!   experts NVFP4, every other linear layer BF16.
@@ -14,6 +14,15 @@
 //!   Humming WNA16 MoE backend), except the layers of `ignore`, which stay
 //!   BF16 (`UnquantizedLinearMethod`). Groups that target only the MTP
 //!   module do not concern the text model.
+//! - `fp8` with `weight_block_size` (the FP8 checkpoint of the 4xT10
+//!   profiles, `Fp8Config`): float8_e4m3fn weights with float32 scales per
+//!   block (`weight_scale_inv`) and dynamic activations. Layers named in
+//!   `modules_to_not_convert` (or `ignored_layers`) stay BF16, matched
+//!   exactly as `Fp8Config` does (`ignored_layers_match_mode = "exact"`).
+//!   In that checkpoint every linear layer of the text model is listed, so
+//!   only the routed experts are FP8 (`Fp8MoEMethod`, on SM75 the Humming
+//!   backend). FP8 dense layers (`Fp8LinearMethod`, Marlin on SM75) are not
+//!   part of the port; the loader refuses a checkpoint that has one.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -24,6 +33,22 @@ use vllm_sys::{Error, Result};
 /// The group size of the INT4 checkpoint's weights.
 pub const INT4_GROUP_SIZE: usize = 128;
 
+/// The weight blocks the port implements for FP8 experts: `[128, 128]`
+/// (`[N, K]`), as in the FP8 checkpoint. Humming takes them as group scales
+/// over 128 input channels (`Fp8WeightSchema._convert_humming`).
+pub const FP8_BLOCK: [usize; 2] = [128, 128];
+
+/// The format of the routed experts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpertFormat {
+    /// NVFP4 (`ModelOptNvFp4FusedMoE`).
+    Nvfp4,
+    /// INT4 W4A16 (`CompressedTensorsWNA16MoEMethod`).
+    Int4,
+    /// FP8 with block scales (`Fp8MoEMethod`).
+    Fp8Block,
+}
+
 /// How the checkpoint stores the text model's weights.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WeightQuant {
@@ -32,6 +57,9 @@ pub enum WeightQuant {
     /// `quant_method: compressed-tensors`: INT4 W4A16 linear layers, with
     /// the checkpoint names of the layers left in BF16.
     CompressedInt4 { ignore: BTreeSet<String> },
+    /// `quant_method: fp8` with `weight_block_size` [`FP8_BLOCK`]: FP8
+    /// layers, with the checkpoint names of the layers left in BF16.
+    Fp8Block { ignore: BTreeSet<String> },
 }
 
 fn err(msg: impl Into<String>) -> Error {
@@ -65,6 +93,51 @@ fn check_int4_group(name: &str, group: &Value) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A JSON list of strings.
+fn string_set(value: &Value, what: &str) -> Result<BTreeSet<String>> {
+    value
+        .as_array()
+        .ok_or_else(|| err(format!("{what} is not a list")))?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| err(format!("{what} entry {v}")))
+        })
+        .collect()
+}
+
+/// `Fp8Config.from_config` for what the port implements: a serialized FP8
+/// checkpoint with [`FP8_BLOCK`] weight blocks and dynamic activations.
+fn fp8_block(q: &Value) -> Result<WeightQuant> {
+    if q["activation_scheme"] != "dynamic" {
+        return Err(err(format!(
+            "fp8 activation_scheme {}, the port implements dynamic",
+            q["activation_scheme"]
+        )));
+    }
+    let block = &q["weight_block_size"];
+    if *block != Value::from(FP8_BLOCK.to_vec()) {
+        return Err(err(format!(
+            "fp8 weight_block_size {block}, the port implements {FP8_BLOCK:?}"
+        )));
+    }
+    if !q["store_dtype"].is_null() {
+        return Err(err(format!("fp8 store_dtype {}", q["store_dtype"])));
+    }
+    // `ignored_layers`, or `modules_to_not_convert` when that is empty.
+    let ignore = match &q["ignored_layers"] {
+        Value::Array(list) if !list.is_empty() => {
+            string_set(&q["ignored_layers"], "ignored_layers")?
+        }
+        _ => match &q["modules_to_not_convert"] {
+            Value::Null => BTreeSet::new(),
+            list => string_set(list, "modules_to_not_convert")?,
+        },
+    };
+    Ok(WeightQuant::Fp8Block { ignore })
 }
 
 impl WeightQuant {
@@ -115,18 +188,13 @@ impl WeightQuant {
                 if linear != 1 {
                     return Err(err(format!("{linear} groups target Linear, expected one")));
                 }
-                let ignore = q["ignore"]
-                    .as_array()
-                    .ok_or_else(|| err("no ignore list"))?
-                    .iter()
-                    .map(|v| {
-                        v.as_str()
-                            .map(str::to_owned)
-                            .ok_or_else(|| err(format!("ignore entry {v}")))
-                    })
-                    .collect::<Result<BTreeSet<_>>>()?;
+                if q["ignore"].is_null() {
+                    return Err(err("no ignore list"));
+                }
+                let ignore = string_set(&q["ignore"], "ignore")?;
                 Ok(Self::CompressedInt4 { ignore })
             }
+            Some("fp8") => fp8_block(q),
             Some(other) => Err(err(format!(
                 "quant_method {other} is not part of the routes"
             ))),
@@ -138,14 +206,27 @@ impl WeightQuant {
     /// `.weight`) holds INT4 weights.
     pub fn is_int4_linear(&self, name: &str) -> bool {
         match self {
-            Self::ModelOptNvfp4 => false,
+            Self::ModelOptNvfp4 | Self::Fp8Block { .. } => false,
             Self::CompressedInt4 { ignore } => !ignore.contains(name),
         }
     }
 
-    /// Whether the routed experts are INT4 (else NVFP4).
-    pub fn int4_experts(&self) -> bool {
-        matches!(self, Self::CompressedInt4 { .. })
+    /// Whether the linear layer of checkpoint name `name` (without
+    /// `.weight`) holds FP8 weights (`Fp8Config.get_quant_method`).
+    pub fn is_fp8_linear(&self, name: &str) -> bool {
+        match self {
+            Self::ModelOptNvfp4 | Self::CompressedInt4 { .. } => false,
+            Self::Fp8Block { ignore } => !ignore.contains(name),
+        }
+    }
+
+    /// The format of the routed experts.
+    pub fn experts(&self) -> ExpertFormat {
+        match self {
+            Self::ModelOptNvfp4 => ExpertFormat::Nvfp4,
+            Self::CompressedInt4 { .. } => ExpertFormat::Int4,
+            Self::Fp8Block { .. } => ExpertFormat::Fp8Block,
+        }
     }
 }
 
@@ -181,7 +262,7 @@ mod tests {
     #[test]
     fn int4_checkpoint_config_is_read() {
         let q = WeightQuant::from_json(&int4_config()).unwrap();
-        assert!(q.int4_experts());
+        assert_eq!(q.experts(), ExpertFormat::Int4);
         assert!(!q.is_int4_linear("model.language_model.layers.0.mlp.gate"));
         assert!(q.is_int4_linear("model.language_model.layers.0.linear_attn.out_proj"));
     }
@@ -199,6 +280,62 @@ mod tests {
         assert!(WeightQuant::from_json(&c).is_err());
     }
 
+    /// The structure of the FP8 checkpoint's `quantization_config`, with a
+    /// few of its 809 `modules_to_not_convert` entries.
+    fn fp8_config() -> Value {
+        json!({
+            "quant_method": "fp8",
+            "weight_per_tensor": false,
+            "act_per_tensor": false,
+            "activation_scheme": "dynamic",
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": [
+                "lm_head",
+                "model.language_model.layers.0.linear_attn.in_proj_qkv",
+                "model.language_model.layers.3.self_attn.q_proj",
+                "model.language_model.layers.3.mlp.shared_expert.down_proj"
+            ],
+            "modules_to_convert": ["ple.ple_embedding.ngram_embedding"]
+        })
+    }
+
+    #[test]
+    fn fp8_checkpoint_config_is_read() {
+        let q = WeightQuant::from_json(&fp8_config()).unwrap();
+        assert_eq!(q.experts(), ExpertFormat::Fp8Block);
+        assert!(!q.is_fp8_linear("model.language_model.layers.3.self_attn.q_proj"));
+        assert!(!q.is_fp8_linear("lm_head"));
+        // Exact names: a layer that is not listed is FP8.
+        assert!(q.is_fp8_linear("model.language_model.layers.3.self_attn.k_proj"));
+        assert!(!q.is_int4_linear("model.language_model.layers.3.self_attn.k_proj"));
+    }
+
+    #[test]
+    fn fp8_ignored_layers_take_precedence() {
+        let mut c = fp8_config();
+        c["ignored_layers"] = json!(["model.language_model.layers.3.self_attn.k_proj"]);
+        let q = WeightQuant::from_json(&c).unwrap();
+        assert!(!q.is_fp8_linear("model.language_model.layers.3.self_attn.k_proj"));
+        assert!(q.is_fp8_linear("lm_head"));
+        // An empty ignored_layers falls back to modules_to_not_convert.
+        c["ignored_layers"] = json!([]);
+        let q = WeightQuant::from_json(&c).unwrap();
+        assert!(!q.is_fp8_linear("lm_head"));
+    }
+
+    #[test]
+    fn unsupported_fp8_variants_are_refused() {
+        let mut c = fp8_config();
+        c["weight_block_size"] = json!([128, 64]);
+        assert!(WeightQuant::from_json(&c).is_err());
+        let mut c = fp8_config();
+        c["weight_block_size"] = Value::Null;
+        assert!(WeightQuant::from_json(&c).is_err());
+        let mut c = fp8_config();
+        c["activation_scheme"] = json!("static");
+        assert!(WeightQuant::from_json(&c).is_err());
+    }
+
     #[test]
     fn modelopt_mixed_precision_is_nvfp4() {
         let q = WeightQuant::from_json(&json!({
@@ -206,6 +343,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(q, WeightQuant::ModelOptNvfp4);
+        assert_eq!(q.experts(), ExpertFormat::Nvfp4);
         assert!(!q.is_int4_linear("model.language_model.layers.3.self_attn.q_proj"));
     }
 }

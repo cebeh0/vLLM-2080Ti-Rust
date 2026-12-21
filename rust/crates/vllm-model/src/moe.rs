@@ -15,6 +15,7 @@ use vllm_sys::{Arg, DType, Error, Result, Tensor};
 
 use crate::humming::{LauncherTable, MoeDispatch};
 use crate::ops;
+use crate::quant::ExpertFormat;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::weights::MoeWeights;
 use crate::{TextConfig, TpRank};
@@ -310,7 +311,8 @@ impl<'w> MoeBlock<'w> {
     /// process_input, then the sum over top-k. The NVFP4 oracle forces the
     /// routed output scale on SM75, so the w2 GEMM applies the router
     /// weights and the sum is unweighted (`already_weighted`); the INT4
-    /// experts (WNA16 oracle) leave the weighting to the sum.
+    /// experts (WNA16 oracle) and the FP8 experts leave the weighting to the
+    /// sum (`use_routed_output_scale` is only for float4e2m1 weights).
     /// Returns this rank's partial `[tokens, hidden]`.
     pub fn routed_experts(&self, rt: &Runtime, x: &Tensor, routing: &Routing) -> Result<Tensor> {
         let MoeDims {
@@ -367,7 +369,7 @@ impl<'w> MoeBlock<'w> {
 
         let experts = &self.w.experts;
         // w2_applies_router_weights: set by the NVFP4 oracle only.
-        let w2_applies_router_weights = !experts.int4;
+        let w2_applies_router_weights = experts.format == ExpertFormat::Nvfp4;
         self.gemm(
             &self.dispatch.w13,
             x,

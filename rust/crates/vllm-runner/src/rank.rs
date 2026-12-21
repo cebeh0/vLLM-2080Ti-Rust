@@ -9,7 +9,7 @@
 use std::path::PathBuf;
 
 use vllm_loader::Checkpoint;
-use vllm_model::humming::{HummingDispatch, HummingKernels, Weight4Repack};
+use vllm_model::humming::{HummingDispatch, HummingKernels, WeightRepack};
 use vllm_model::model::TextModel;
 use vllm_model::ngram::ngram_eos_token_id;
 use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
@@ -97,7 +97,7 @@ impl RankSetup<'_> {
         let device = Device::Cuda(device_index);
         let tp = TpRank::new(rank, self.devices.len())?;
         let kernels = HummingKernels::open(&self.files.humming_aot)?;
-        let repack = Weight4Repack::load(&kernels, device_index)?;
+        let repack = WeightRepack::for_checkpoint(&kernels, device_index, self.ckpt.dir())?;
         let weights = ModelWeights::load(self.ckpt, self.config, tp, device, &repack)?;
         let rt = Runtime::new(device_index, &self.files.triton_aot)?;
         let dispatch = HummingDispatch::open(&kernels, &self.files.humming_aot)?;

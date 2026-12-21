@@ -13,7 +13,9 @@
 # Environment:
 #   RUSTPORT_IMAGE      reference image (default vllm-2080ti:0.3.5-post8-vllm0.34.0)
 #   RUSTPORT_TOOLCHAIN  directory with rustup/, cargo/ and py/cmake (default ~/rustport/toolchain)
-#   RUSTPORT_GPUS       value for docker --gpus (default all)
+#   RUSTPORT_GPUS       value for docker --gpus (default all); "none" gives the
+#                       container the driver library but no GPU device, for
+#                       building and host-only tests while the GPUs are busy
 #   RUSTPORT_JOBS       parallel compile jobs (default 8; ki-rig has 12 cores, 64 GB RAM)
 #   RUSTPORT_MODEL_DIR  checkpoint of the route, mounted read-only at the same
 #                       path and passed on (default: the Qwen4-35B-A3B NVFP4
@@ -39,6 +41,11 @@
 #                       INT4 W4A16 checkpoint of the INT4 route, mounted
 #                       read-only at the same path and passed on (default
 #                       ~/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound)
+#   RUSTPORT_AOT_FP8    kernels-aot output (humming/) of the FP8 expert golden
+#                       run, mounted likewise (default target/aot-fp8)
+#   RUSTPORT_GOLDEN_FP8 output of kernels-aot/golden/fp8_moe.py, mounted
+#                       likewise (default
+#                       ~/rustport/golden/fp8-experts-tp2/out)
 #   RUSTPORT_REFERENCE_CACHE
 #                       cache directory of the reference run (Triton cache,
 #                       FlashInfer JIT modules), mounted read-only at
@@ -90,6 +97,14 @@ int4_model_dir=${RUSTPORT_MODEL_DIR_INT4:-$HOME/rustport/models/Qwen4-35B-A3B-W4
 if [[ -d $int4_model_dir ]]; then
     cache_args+=(-v "$int4_model_dir:$int4_model_dir:ro" -e RUSTPORT_MODEL_DIR_INT4="$int4_model_dir")
 fi
+fp8_aot=${RUSTPORT_AOT_FP8:-$workspace/target/aot-fp8}
+if [[ -d $fp8_aot ]]; then
+    cache_args+=(-v "$fp8_aot:$fp8_aot:ro" -e RUSTPORT_AOT_FP8="$fp8_aot")
+fi
+fp8_golden=${RUSTPORT_GOLDEN_FP8:-$HOME/rustport/golden/fp8-experts-tp2/out}
+if [[ -d $fp8_golden ]]; then
+    cache_args+=(-v "$fp8_golden:$fp8_golden:ro" -e RUSTPORT_GOLDEN_FP8="$fp8_golden")
+fi
 parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
 if [[ -d $parity_dir ]]; then
     cache_args+=(-v "$parity_dir:$parity_dir:ro" -e RUSTPORT_PARITY_DIR="$parity_dir")
@@ -105,7 +120,13 @@ done
 # --ipc=host as in the reference container (tools/docker_runtime.sh): the
 # golden scripts that start vLLM worker processes share CUDA IPC handles and
 # NCCL shared memory between them.
-exec docker run --rm --gpus "$gpus" --ipc=host --user "$(id -u):$(id -g)" \
+if [[ $gpus == none ]]; then
+    gpu_args=(--runtime nvidia -e NVIDIA_VISIBLE_DEVICES=none -e CUDA_VISIBLE_DEVICES=)
+else
+    gpu_args=(--gpus "$gpus")
+fi
+
+exec docker run --rm "${gpu_args[@]}" --ipc=host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -e RUSTUP_HOME=/toolchain/rustup -e CARGO_HOME=/toolchain/cargo \
     -e PATH=/toolchain/cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \

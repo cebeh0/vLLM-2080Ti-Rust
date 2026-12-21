@@ -16,6 +16,7 @@ use vllm_sys::cubin::{kernel_names, CubinFunction, CubinModule, KernelArg, Launc
 use vllm_sys::{Arg, DType, Device, Error, Result, Stream, Tensor};
 
 use crate::ops;
+use crate::quant::{ExpertFormat, WeightQuant};
 
 /// One kernel of the kernels-aot Humming output: a `KernelRuntime` subclass
 /// with its template expression.
@@ -193,16 +194,21 @@ impl HummingKernels {
     }
 }
 
-/// `RepackWeightKernel` for packed 4-bit weights with FP16 activations
-/// (`humming::repack_weight` as `transform_humming_weight` calls it: weight_bits
-/// 4, activation_bits 16, packed, no int-to-fp preprocessing, no zero point,
-/// interleave_mode 3). The kernel moves 4-bit codes without reading them, so
-/// it serves the NVFP4 experts (float4e2m1) and the INT4 W4A16 layers alike:
-/// for uint4 weights with FP16 activations `transform_humming_weight` sets
-/// should_preprocess_for_int2fp only below 16 activation bits or for bf16.
+/// `RepackWeightKernel` for packed 4- or 8-bit weights with FP16
+/// activations (`humming::repack_weight` as `transform_humming_weight`
+/// calls it: activation_bits 16, packed, no int-to-fp preprocessing, no
+/// zero point, no packed-K layout, no native dequant, interleave_mode 3).
+/// The kernel moves codes without reading them:
+/// - 4 bits serve the NVFP4 experts (float4e2m1) and the INT4 W4A16 layers
+///   alike (for uint4 weights with FP16 activations
+///   `transform_humming_weight` sets should_preprocess_for_int2fp only
+///   below 16 activation bits or for bf16);
+/// - 8 bits serve the FP8 experts (float8e4m3 is no integer type, and on
+///   SM75 `LayerConfig.use_native_dequant` is false: it needs SM89).
 #[derive(Debug)]
-pub struct Weight4Repack {
+pub struct WeightRepack {
     function: CubinFunction,
+    weight_bits: i64,
 }
 
 const REPACK_CLASS: &str = "humming.kernel.repack_weight.RepackWeightKernel";
@@ -211,34 +217,62 @@ const REPACK_CLASS: &str = "humming.kernel.repack_weight.RepackWeightKernel";
 /// should_transpose_mini_block, group_size_zp, use_packed_k_layout,
 /// use_native_dequant>`.
 const REPACK_4BIT_EXPR: &str = "weight_repack_nk<4, 16, 1, 0, 0, 0, 0, 0, 0>";
-const WEIGHT_BITS: i64 = 4;
+const REPACK_8BIT_EXPR: &str = "weight_repack_nk<8, 16, 1, 0, 0, 0, 0, 0, 0>";
 const ACTIVATION_BITS: i64 = 16;
 /// `transform_humming_tensors`: mode 2 only for fused-e8m0 scales with FP8
 /// activations.
 const INTERLEAVE_MODE: u32 = 3;
 
-impl Weight4Repack {
-    pub fn load(kernels: &HummingKernels, device: i32) -> Result<Self> {
-        let kernel = kernels.find(REPACK_CLASS, REPACK_4BIT_EXPR)?;
+impl WeightRepack {
+    /// The repack kernel for `weight_bits` (4 or 8) of the recipe.
+    pub fn load(kernels: &HummingKernels, device: i32, weight_bits: i64) -> Result<Self> {
+        let expr = match weight_bits {
+            4 => REPACK_4BIT_EXPR,
+            8 => REPACK_8BIT_EXPR,
+            _ => {
+                return Err(Error::new(format!(
+                    "no repack kernel for {weight_bits}-bit weights"
+                )))
+            }
+        };
+        let kernel = kernels.find(REPACK_CLASS, expr)?;
         Ok(Self {
             function: kernels.load(kernel, device)?,
+            weight_bits,
         })
     }
 
-    /// Repacks `inputs`, int32 `[E, N, K / 8]` (eight 4-bit codes per word,
-    /// row-major as stored), into the Humming layout int32
-    /// `[E, K / 16, 2 * N]` on the current stream of its device. A dense
-    /// layer is one expert (`transform_humming_weight` unsqueezes it).
+    /// The repack kernel the weights of the checkpoint in `dir` need: 8 bits
+    /// for FP8 experts, else 4 (NVFP4 experts, INT4 layers). A checkpoint
+    /// has only one of them.
+    pub fn for_checkpoint(kernels: &HummingKernels, device: i32, dir: &Path) -> Result<Self> {
+        let bits = match WeightQuant::from_checkpoint(dir)?.experts() {
+            ExpertFormat::Fp8Block => 8,
+            ExpertFormat::Nvfp4 | ExpertFormat::Int4 => 4,
+        };
+        Self::load(kernels, device, bits)
+    }
+
+    pub fn weight_bits(&self) -> i64 {
+        self.weight_bits
+    }
+
+    /// Repacks `inputs`, int32 `[E, N, K * bits / 32]` (the codes of a row
+    /// packed little-endian into words, row-major as stored), into the
+    /// Humming layout int32 `[E, K / 16, N * bits / 2]` on the current
+    /// stream of its device. A dense layer is one expert
+    /// (`transform_humming_weight` unsqueezes it).
     pub fn repack(&self, inputs: &Tensor) -> Result<Tensor> {
         let sizes = inputs.sizes()?;
+        let per_word = 32 / self.weight_bits;
         if sizes.len() != 3 || inputs.dtype()? != DType::I32 || !inputs.is_contiguous()? {
             return Err(Error::new(format!(
-                "repack input must be contiguous int32 [E, N, K/8], got {sizes:?} {:?}",
+                "repack input must be contiguous int32 [E, N, K/{per_word}], got {sizes:?} {:?}",
                 inputs.dtype()?
             )));
         }
         let (experts, shape_n) = (sizes[0], sizes[1]);
-        let shape_k = sizes[2] * 32 / WEIGHT_BITS;
+        let shape_k = sizes[2] * per_word;
         // pack_size_k = 256 // activation_bits.
         let pack_size_k = 256 / ACTIVATION_BITS;
         if shape_k % pack_size_k != 0 {
@@ -251,7 +285,7 @@ impl Weight4Repack {
             &[
                 experts,
                 shape_k / pack_size_k,
-                shape_n * pack_size_k * WEIGHT_BITS / 32,
+                shape_n * pack_size_k * self.weight_bits / 32,
             ],
         )?;
         let dim = |v: i64| -> Result<u32> {
@@ -723,5 +757,12 @@ mod tests {
             compact("weight_repack_nk<\n    4,\n    16,\n    1,\n    0,\n    0,\n    0,\n    0,\n    0,\n    0>"),
             compact(REPACK_4BIT_EXPR)
         );
+    }
+
+    #[test]
+    fn fp8_repack_differs_from_the_4bit_one_in_the_weight_bits_only() {
+        let four = compact(REPACK_4BIT_EXPR);
+        let eight = compact(REPACK_8BIT_EXPR);
+        assert_eq!(four.replacen("<4,", "<8,", 1), eight);
     }
 }

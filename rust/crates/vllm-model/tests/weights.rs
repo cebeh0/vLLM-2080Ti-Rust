@@ -24,7 +24,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use vllm_loader::Checkpoint;
-use vllm_model::humming::{HummingKernels, Weight4Repack};
+use vllm_model::humming::{HummingKernels, WeightRepack};
 use vllm_model::{ModelWeights, TextConfig, TpRank};
 use vllm_sys::{DType, Device, Tensor};
 
@@ -67,7 +67,7 @@ fn check_rank(
     let manifest = common::weight_manifest_of(tape, rank);
     let kernels = HummingKernels::open(humming_aot).unwrap();
     let device = i32::try_from(rank).unwrap();
-    let repack = Weight4Repack::load(&kernels, device).unwrap();
+    let repack = WeightRepack::for_checkpoint(&kernels, device, ckpt.dir()).unwrap();
     let started = Instant::now();
     let weights = ModelWeights::load(
         ckpt,
