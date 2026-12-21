@@ -16,53 +16,18 @@
 //!
 //! Needs `RUSTPORT_GOLDEN_DIR` (`scripts/cargo-in-reference.sh` sets it).
 
+mod common;
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
+use common::{configs, golden_dir, ids_of, opt_usize, read_json, seg_token, usize_of};
 use serde_json::{json, Value as Json};
-use vllm_core::kv::{
-    AllocateArgs, GroupKind, KvCacheConfig, KvCacheGroup, KvCacheManager, ManagerConfig,
-    ManagerSnapshot,
-};
-use vllm_core::{Request, RequestStatus};
+use vllm_core::kv::{AllocateArgs, KvCacheManager, ManagerSnapshot};
+use vllm_core::{Request, RequestStatus, StopParams};
 
 const RUN: &str = "p5-kv-manager";
 const ROUTES: [&str; 5] = ["4x262K", "3x300K", "2x524K", "1x1M", "4x262K-nocache"];
-
-fn golden_dir() -> PathBuf {
-    let golden = std::env::var("RUSTPORT_GOLDEN_DIR")
-        .expect("RUSTPORT_GOLDEN_DIR (run through scripts/cargo-in-reference.sh)");
-    Path::new(&golden).join(RUN).join("out")
-}
-
-fn read_json(path: &Path) -> Json {
-    let text = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
-
-fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}
-
-/// Token `i` of the prompt segment with `seed` (`seg_token` of the driver).
-fn seg_token(seed: u64, i: u64) -> u32 {
-    (1000 + splitmix64((seed << 32) | i) % 100_000) as u32
-}
-
-fn usize_of(v: &Json) -> usize {
-    v.as_u64().unwrap_or_else(|| panic!("not a count: {v}")) as usize
-}
-
-fn opt_usize(v: &Json) -> Option<usize> {
-    (!v.is_null()).then(|| usize_of(v))
-}
-
-fn ids_of(v: &Json) -> Vec<usize> {
-    v.as_array().unwrap().iter().map(usize_of).collect()
-}
 
 fn groups_of(v: &Json) -> Vec<Vec<usize>> {
     v["blocks"].as_array().unwrap().iter().map(ids_of).collect()
@@ -84,81 +49,6 @@ fn status_of(name: &str) -> RequestStatus {
         "FINISHED_ERROR" => RequestStatus::FinishedError,
         other => panic!("request status {other} is not carried by the port"),
     }
-}
-
-/// The manager's configuration as the golden's `config.json` records it.
-fn configs(cfg: &Json, num_blocks: usize) -> (KvCacheConfig, ManagerConfig) {
-    assert!(cfg["num_blocks_per_group"].is_null(), "per-group pools");
-    assert_eq!(cfg["retention_interval"], 0);
-    assert_eq!(cfg["watermark_blocks"], 0);
-    assert_eq!(cfg["use_eagle"], false);
-    assert_eq!(cfg["enable_partial_hash_hits"], false);
-    assert_eq!(cfg["num_hash_lookahead_tokens"], 0);
-    let caching = cfg["prefix_caching"].as_bool().unwrap();
-    let zeroing = cfg["needs_kv_cache_zeroing"].as_bool().unwrap();
-    // Groups the reference's hybrid coordinator looks up together.
-    let mut spec_of: HashMap<usize, String> = HashMap::new();
-    for (n, ag) in cfg["attention_groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-    {
-        for g in ids_of(&ag[1]) {
-            spec_of.insert(g, format!("spec{n}"));
-        }
-    }
-    let groups = cfg["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .enumerate()
-        .map(|(i, g)| {
-            let spec = &g["spec"];
-            assert_eq!(spec["num_speculative_blocks"].as_u64().unwrap_or(0), 0);
-            assert_eq!(
-                spec["num_prefill_checkpoint_blocks"].as_u64().unwrap_or(0),
-                0
-            );
-            assert!(g["max_admission_blocks_per_request"].is_null());
-            let kind = match g["manager"].as_str().unwrap() {
-                "FullAttentionManager" => GroupKind::FullAttention,
-                "CircularBufferManager" => GroupKind::CircularBuffer,
-                "MambaManager" => GroupKind::Mamba {
-                    align: spec["mamba_cache_mode"] == "align",
-                },
-                other => panic!("group {i}: manager {other}"),
-            };
-            assert_eq!(
-                g["records_new_block_ids"].as_bool().unwrap(),
-                zeroing && kind == GroupKind::FullAttention,
-                "group {i}: zeroing of new blocks"
-            );
-            KvCacheGroup {
-                kind,
-                block_size: usize_of(&g["block_size"]),
-                prefix_cacheable: spec["prefix_cacheable"].as_bool().unwrap(),
-                spec: spec_of
-                    .get(&i)
-                    .cloned()
-                    .unwrap_or_else(|| format!("group{i}")),
-            }
-        })
-        .collect();
-    let kv = KvCacheConfig {
-        num_blocks,
-        groups,
-        needs_kv_cache_zeroing: zeroing,
-        gpu_block_limit: usize_of(&cfg["qsa_gpu_block_limit"]),
-    };
-    let settings = ManagerConfig {
-        max_model_len: usize_of(&cfg["max_model_len"]),
-        scheduler_block_size: usize_of(&cfg["scheduler_block_size"]),
-        hash_block_size: usize_of(&cfg["hash_block_size"]),
-        enable_caching: caching,
-        watermark: 0.0,
-    };
-    (kv, settings)
 }
 
 /// The golden's `pool_state` of the port's manager.
@@ -278,7 +168,15 @@ fn replay(route: &str, cfg: &Json, path: &Path) -> Tally {
                 let limit = opt_usize(&op["hit_limit"]);
                 reqs.insert(
                     id.clone(),
-                    Request::new(id, prompt, salt, limit, mgr.block_hasher()),
+                    Request::new(
+                        id,
+                        prompt,
+                        // The manager reads no stop parameters.
+                        StopParams::max_tokens(1),
+                        salt,
+                        limit,
+                        mgr.block_hasher(),
+                    ),
                 );
                 continue;
             }
@@ -455,7 +353,7 @@ fn replay(route: &str, cfg: &Json, path: &Path) -> Tally {
 
 #[test]
 fn kv_manager_matches_reference_goldens() {
-    let dir = golden_dir();
+    let dir = golden_dir(RUN);
     let mut total = Tally::default();
     for route in ROUTES {
         let rdir = dir.join(route);

@@ -3,13 +3,14 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! A request as the scheduler and the KV-cache manager see it
-//! (`vllm/v1/request.py`): its tokens, its progress and its block hashes.
-//! Baustein 3 holds what the manager reads; the scheduler (Baustein 4) adds
-//! sampling parameters and stop state.
+//! (`vllm/v1/request.py`): its tokens, its progress, its block hashes and
+//! what the engine's stop check reads of its sampling parameters.
 
 use crate::kv::hash::{BlockHash, BlockHasher};
 
-/// `RequestStatus` of the reference.
+/// `RequestStatus` of the reference, without the statuses of structured
+/// output, KV connectors and streaming input, which the port does not
+/// carry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestStatus {
     Waiting,
@@ -20,19 +21,96 @@ pub enum RequestStatus {
     FinishedAborted,
     FinishedIgnored,
     FinishedError,
+    FinishedRepetition,
+}
+
+/// `FinishReason` of the engine-core outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishReason {
+    Stop,
+    Length,
+    Abort,
+    Error,
+    Repetition,
 }
 
 impl RequestStatus {
     pub fn is_finished(self) -> bool {
-        matches!(
-            self,
-            Self::FinishedStopped
-                | Self::FinishedLengthCapped
-                | Self::FinishedAborted
-                | Self::FinishedIgnored
-                | Self::FinishedError
-        )
+        self.finish_reason().is_some()
     }
+
+    /// `_FINISHED_REASON_MAP`: ignored requests (prompt too long) finish
+    /// with `length`, as in the OpenAI API.
+    pub fn finish_reason(self) -> Option<FinishReason> {
+        match self {
+            Self::Waiting | Self::Running | Self::Preempted => None,
+            Self::FinishedStopped => Some(FinishReason::Stop),
+            Self::FinishedLengthCapped | Self::FinishedIgnored => Some(FinishReason::Length),
+            Self::FinishedAborted => Some(FinishReason::Abort),
+            Self::FinishedError => Some(FinishReason::Error),
+            Self::FinishedRepetition => Some(FinishReason::Repetition),
+        }
+    }
+}
+
+/// `RepetitionDetectionParams`: a tail of `min_count` repetitions of a
+/// pattern of `min_pattern_size..=max_pattern_size` tokens stops the
+/// request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepetitionDetection {
+    pub max_pattern_size: usize,
+    pub min_pattern_size: usize,
+    pub min_count: usize,
+}
+
+/// What `check_stop` reads of the request's sampling parameters: the eos
+/// the input processor set (none with `ignore_eos`), the stop token ids,
+/// `max_tokens` (which the input processor caps at the model's length),
+/// `min_tokens` and the repetition detection. Stop strings need the
+/// detokenizer and are the frontend's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StopParams {
+    pub max_tokens: usize,
+    pub eos_token_id: Option<u32>,
+    pub stop_token_ids: Vec<u32>,
+    pub min_tokens: usize,
+    pub repetition: Option<RepetitionDetection>,
+}
+
+impl StopParams {
+    /// A request that stops at its length only.
+    pub fn max_tokens(max_tokens: usize) -> Self {
+        Self {
+            max_tokens,
+            eos_token_id: None,
+            stop_token_ids: Vec::new(),
+            min_tokens: 0,
+            repetition: None,
+        }
+    }
+}
+
+/// `Request.get_prefix_cache_hit_limit` with the default of
+/// `SamplingParams.skip_reading_prefix_cache` (on with prompt logprobs or
+/// prompt-token logprobs): `Some(0)` skips prefix-cache reads; a request
+/// that reads the cache despite prompt logprobs reads it up to its first
+/// scored prompt row; `None` is unbounded.
+pub fn prefix_cache_hit_limit(
+    prompt_logprobs: bool,
+    prompt_logprob_start: Option<usize>,
+    skip_reading_prefix_cache: Option<bool>,
+) -> Option<usize> {
+    if skip_reading_prefix_cache.unwrap_or(prompt_logprobs) {
+        return Some(0);
+    }
+    prompt_logprobs.then(|| prompt_logprob_start.unwrap_or(0))
+}
+
+/// `Request.stop_reason`: the stop token, or `"repetition_detected"`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopReason {
+    Token(u32),
+    RepetitionDetected,
 }
 
 #[derive(Clone, Debug)]
@@ -56,6 +134,19 @@ pub struct Request {
     /// the request skips cache reads, the first scored prompt row with prompt
     /// logprobs, `None` when unbounded.
     pub prefix_cache_hit_limit: Option<usize>,
+    pub stop: StopParams,
+    pub stop_reason: Option<StopReason>,
+    /// Tokens of steps scheduled before a preemption that have not reported
+    /// back yet: their output still arrives and is appended, but the
+    /// request waits until it has.
+    pub num_stale_output_tokens: usize,
+    /// The first step that may schedule the request's next decode (with
+    /// asynchronous scheduling, the step after the last one).
+    pub next_decode_eligible_step: u64,
+    /// Whether the last scheduled chunk ends before the request's tokens
+    /// (no token is sampled for it).
+    pub is_prefill_chunk: bool,
+    pub num_preemptions: usize,
     cache_salt: Option<String>,
     block_hashes: Vec<BlockHash>,
     hasher: Option<BlockHasher>,
@@ -65,6 +156,7 @@ impl Request {
     pub fn new(
         request_id: impl Into<String>,
         prompt_token_ids: Vec<u32>,
+        stop: StopParams,
         cache_salt: Option<String>,
         prefix_cache_hit_limit: Option<usize>,
         hasher: Option<BlockHasher>,
@@ -80,6 +172,12 @@ impl Request {
             shared_prefix_boundary: 0,
             status: RequestStatus::Waiting,
             prefix_cache_hit_limit,
+            stop,
+            stop_reason: None,
+            num_stale_output_tokens: 0,
+            next_decode_eligible_step: 0,
+            is_prefill_chunk: false,
+            num_preemptions: 0,
             cache_salt,
             block_hashes: Vec::new(),
             hasher,
@@ -119,6 +217,10 @@ impl Request {
 
     pub fn all_token_ids(&self) -> &[u32] {
         &self.all_token_ids
+    }
+
+    pub fn output_token_ids(&self) -> &[u32] {
+        &self.all_token_ids[self.num_prompt_tokens..]
     }
 
     pub fn block_hashes(&self) -> &[BlockHash] {

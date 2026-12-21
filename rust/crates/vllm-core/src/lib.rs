@@ -15,4 +15,7 @@ pub mod kv;
 pub mod request;
 
 pub use kv::{AllocateArgs, ComputedBlocks, KvCacheManager, KvError};
-pub use request::{Request, RequestStatus};
+pub use request::{
+    prefix_cache_hit_limit, FinishReason, RepetitionDetection, Request, RequestStatus, StopParams,
+    StopReason,
+};

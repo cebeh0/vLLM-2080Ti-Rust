@@ -406,6 +406,7 @@ mod tests {
     use super::*;
     use crate::kv::block_pool::NULL_BLOCK_ID as NULL;
     use crate::kv::config::KvCacheGroup;
+    use crate::request::StopParams;
 
     /// Full attention and one Mamba `align` group, blocks of 4 tokens.
     fn manager() -> KvCacheManager {
@@ -458,7 +459,14 @@ mod tests {
     }
 
     fn request(mgr: &KvCacheManager) -> Request {
-        let mut req = Request::new("r", (100..122).collect(), None, None, mgr.block_hasher());
+        let mut req = Request::new(
+            "r",
+            (100..122).collect(),
+            StopParams::max_tokens(8),
+            None,
+            None,
+            mgr.block_hasher(),
+        );
         // A shared prefix ends at 12: its state is worth caching.
         req.shared_prefix_boundary = 12;
         req
