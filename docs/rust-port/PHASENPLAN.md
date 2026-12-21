@@ -108,6 +108,8 @@ Plan freigegeben am 2026-12-21: [PLAN-PHASE4.md](PLAN-PHASE4.md). Ohne vier GPUs
 
 ### Phase 5 – Scheduler und HTTP-Server
 
+Planentwurf vom 2026-12-21, wartet auf Freigabe: [PLAN-PHASE5.md](PLAN-PHASE5.md).
+
 - Continuous Batching, KV-Block-Manager mit Prefix-Caching und GDN-Zustandscache (`align`), `max_num_seqs`/`max_num_batched_tokens` aus den Profilen.
 - OpenAI-Server (tokio/axum) auf Basis `vllm-frontend-rs`, Qwen4-Parser, Bildvorverarbeitung pixelgleich zu PIL.
 - Benchmarks mit `tools/profile_request.py` (Methode des Launchers).
