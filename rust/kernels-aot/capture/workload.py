@@ -311,10 +311,14 @@ class Workload:
             dict(repetition_penalty=1.1, logprobs=2),
             dict(temperature=0.8, n=2, seed=14),
         ]
-        self.together([
-            (lambda i=i, m=m: self.complete(f"multi-sampling-{i}", p + self.tokens(i + 1), 96, **m))
-            for i, m in enumerate(mix[:s])
-        ])
+        # The whole mix, s requests at a time. The first group alone misses
+        # combinations with fewer sequences: a top-k request next to a
+        # top-p-only one (HAS_K of the top-p kernels) needs the third entry.
+        for start in range(0, len(mix), s):
+            self.together([
+                (lambda i=i, m=m: self.complete(f"multi-sampling-{i}", p + self.tokens(i + 1), 96, **m))
+                for i, m in enumerate(mix[start:start + s], start)
+            ])
         self.together([
             (lambda: self.complete("multi-prompt-logprobs", self.tokens(300), 16, prompt_logprobs=2)),
             *[(lambda i=i: self.complete(f"multi-prompt-logprobs-dec-{i}", self.tokens(50 + i), 64))
