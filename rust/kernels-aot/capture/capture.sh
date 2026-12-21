@@ -14,6 +14,10 @@
 #                             patch_cubin call (capture/sitecustomize.py)
 #   humming/                  the Humming NVRTC cache of the run (kernel.cu,
 #                             signature.txt, kernel.cubin per kernel)
+#   trace/schedule/<pid>.jsonl the schedule tape of the engine core
+#                             (parity/probes/rp_schedule.py)
+#   trace/image/<pid>.jsonl   every resize of the image preprocessing
+#                             (parity/probes/rp_image.py)
 #   requests.jsonl, server-full.log, launcher.log, env.txt
 #
 # Runs on the fork copy prepared by docs/rust-port/phase0/prepare_trace_fork.sh
@@ -22,9 +26,9 @@
 # checkout and its caches are not touched. Stops the container afterwards.
 #
 # Mode `parity` starts the parity reference of Phases 2-5 instead (mode safe
-# without speculative decoding and prefix caching, deviation A2 in
-# PHASENPLAN.md, same arguments as parity/server.sh). Its decode path uses
-# kernels and Humming shapes that no DFlash2 mode reaches.
+# without speculative decoding, deviation A2 in PHASENPLAN.md, prefix caching
+# per route as in parity/routes.sh, same arguments as parity/server.sh). Its
+# decode path uses kernels and Humming shapes that no DFlash2 mode reaches.
 #
 # Usage: capture.sh <run-name> <safe|normal|fast|aggressive|parity> [phases]
 #
@@ -43,7 +47,7 @@ select_route "$FORK"
 case $MODE in
   safe|normal|fast|aggressive) ROUTE_ARGS=(--mode "$MODE" --speculative-model "$DRAFT") ;;
   parity) ROUTE_ARGS=(--mode safe --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=
-                      --set DISABLE_PREFIX_CACHING=1 "${PARITY_SETS[@]}") ;;
+                      "${PARITY_PREFIX_SETS[@]}" "${PARITY_SETS[@]}") ;;
   *) echo "unknown mode $MODE" >&2; exit 64 ;;
 esac
 [[ -f "$FORK/launcher.sh" ]] || { echo "missing trace fork copy: $FORK" >&2; exit 1; }
@@ -59,7 +63,7 @@ done < <(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits)
 
 TD=$OUT/trace
 mkdir -p "$TD/site"
-cp "$HERE/sitecustomize.py" "$TD/site/"
+cp "$HERE/sitecustomize.py" "$HERE"/../../parity/probes/rp_*.py "$TD/site/"
 echo startup >"$TD/PHASE"
 {
   date -Is
@@ -67,8 +71,9 @@ echo startup >"$TD/PHASE"
   echo "route=$ROUTE profile=$PROFILE model=$MODEL"
   echo "fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
-  echo "max_model_len=$MAX_MODEL_LEN"
+  echo "max_model_len=$MAX_MODEL_LEN max_num_seqs=$MAX_NUM_SEQS"
   echo "launcher args: ${ROUTE_ARGS[*]}"
+  echo "probes: $(cd "$TD/site" && ls rp_*.py | tr '\n' ' ')"
   echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
   nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
 } >"$OUT/env.txt" 2>&1
@@ -108,7 +113,8 @@ docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
   --mount "type=bind,source=$OUT,target=$OUT" \
   --entrypoint python3 "$IMAGE" /rp-capture/workload.py \
   --model-dir "$MODEL" --served-name "$SERVED" --trace-dir "$TD" \
-  --out "$OUT/requests.jsonl" --max-model-len "$MAX_MODEL_LEN" --phases "$PHASES" 2>&1 | tee "$OUT/client.log" || RC=$?
+  --out "$OUT/requests.jsonl" --max-model-len "$MAX_MODEL_LEN" --max-num-seqs "$MAX_NUM_SEQS" \
+  --phases "$PHASES" 2>&1 | tee "$OUT/client.log" || RC=$?
 
 # Humming keeps its NVRTC cache in the container's /tmp.
 mkdir -p "$OUT/humming"

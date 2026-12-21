@@ -7,8 +7,9 @@ Drives a running reference server of the route through the code paths that
 select Triton and Humming kernel variants: exact prompt lengths around the
 specialization boundaries (value 1, multiples of 16, the 32-row and 4096-token
 limits of the SM75 QSA prefill, the 4096-token chunk), prefix-cache hits,
-long decode, every sampling path of the OpenAI API, images of several sizes
-and long contexts up to the route's MAX_MODEL_LEN. Each phase name is written
+long decode, every sampling path of the OpenAI API, images of several sizes,
+several requests at a time (routes with MAX_NUM_SEQS above 1) and long
+contexts up to the route's MAX_MODEL_LEN. Each phase name is written
 to <trace-dir>/PHASE, which capture/sitecustomize.py stores with every
 captured specialization.
 
@@ -17,7 +18,8 @@ no request hits the prefix cache unless the phase means it to.
 
 Usage: workload.py --model-dir DIR --served-name NAME --trace-dir DIR
                    --out FILE [--port 8000] [--max-model-len N]
-                   [--phases lengths,decode,prefix,sampling,chat,image,long]
+                   [--max-num-seqs N]
+                   [--phases lengths,decode,prefix,sampling,chat,image,multi,long]
 
 --phases runs only the named phases (default: all). A run that adds cases to
 a phase can then skip the long-context phase; collect.py merges it with the
@@ -29,7 +31,9 @@ import io
 import json
 import random
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import requests
@@ -68,6 +72,7 @@ class Workload:
         self.out = open(args.out, "a", encoding="utf-8")
         self.seed = 0
         self.phases = set(args.phases.split(",")) if args.phases else None
+        self.lock = threading.Lock()
 
     def wants(self, name: str) -> bool:
         return self.phases is None or name in self.phases
@@ -79,8 +84,9 @@ class Workload:
 
     def tokens(self, n: int, seed: int | None = None) -> list[int]:
         if seed is None:
-            self.seed += 1
-            seed = 1_000_000 + self.seed
+            with self.lock:
+                self.seed += 1
+                seed = 1_000_000 + self.seed
         rng = random.Random(seed)
         return [rng.choice(self.vocab) for _ in range(n)]
 
@@ -104,10 +110,11 @@ class Workload:
             "wall_s": round(time.perf_counter() - start, 3),
             "error": error,
         }
-        self.out.write(json.dumps(rec) + "\n")
-        self.out.flush()
-        print(f"{label:>24}: {rec['prompt_tokens']}+{rec['completion_tokens']} "
-              f"{rec['wall_s']}s {error or ''}", flush=True)
+        with self.lock:
+            self.out.write(json.dumps(rec) + "\n")
+            self.out.flush()
+            print(f"{label:>24}: {rec['prompt_tokens']}+{rec['completion_tokens']} "
+                  f"{rec['wall_s']}s {error or ''}", flush=True)
         return rec
 
     def complete(self, label: str, prompt: list[int], max_tokens: int, **sampling) -> dict:
@@ -132,7 +139,7 @@ class Workload:
         return self.post(label, "chat/completions", payload)
 
     def run(self) -> None:
-        for name in ("lengths", "decode", "prefix", "sampling", "chat", "image", "long"):
+        for name in ("lengths", "decode", "prefix", "sampling", "chat", "image", "multi", "long"):
             if self.wants(name):
                 self.phase(name)
                 getattr(self, "run_" + name)()
@@ -236,6 +243,109 @@ class Workload:
             {"type": "image_url", "image_url": {"url": picture(800, 600)}},
         ], 32, chat_template_kwargs={"enable_thinking": False})
 
+    @staticmethod
+    def together(jobs, stagger: float = 0.0) -> list:
+        """Runs the callables at the same time, each `stagger` seconds after the last."""
+        with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = []
+            for i, job in enumerate(jobs):
+                if i and stagger:
+                    time.sleep(stagger)
+                futures.append(pool.submit(job))
+            return [f.result() for f in futures]
+
+    def run_multi(self) -> None:
+        """Several requests at a time (Phase 5). The schedule tape
+        (parity/probes/rp_schedule.py) records which steps really ran
+        together; arrival over HTTP is not reproducible."""
+        s = self.args.max_num_seqs
+        if s < 2:
+            print("multi: skipped, the route serves one request at a time", flush=True)
+            return
+        # Prefills of several requests in one step, then decode batches that
+        # shrink from k to 1 as the requests reach their max_tokens.
+        for k in range(2, s + 1):
+            self.together([
+                (lambda i=i: self.complete(f"multi-decode-{k}-{i}", self.tokens(40 + 13 * i), 40 + 40 * i))
+                for i in range(k)
+            ])
+        # Prefills of many lengths next to a running decode (mixed steps).
+        main = lambda: self.complete("multi-join-main", self.tokens(64), 900)  # noqa: E731
+
+        def joiners():
+            time.sleep(2.0)
+            for n in (1, 2, 7, 16, 17, 33, 100, 255, 1000, 3000, 4095, 4097):
+                self.together([
+                    (lambda j=j: self.complete(f"multi-join-{n}-{j}", self.tokens(n + j), 8))
+                    for j in range(s - 1)
+                ])
+        self.together([main, joiners])
+        # Chunked prefills next to s - 1 running decodes: the token budget
+        # left after the decodes sets the chunk.
+        decodes = [(lambda i=i: self.complete(f"multi-chunk-dec-{i}", self.tokens(80 + i), 500))
+                   for i in range(s - 1)]
+        late = lambda: (time.sleep(2.0), self.complete("multi-chunk-10000", self.tokens(10000), 16))[1]  # noqa: E731
+        self.together([*decodes, late])
+        # Prefix-cache hits in a batch: the base first alone, then several
+        # requests on it at once, one of them the base itself; then requests
+        # that share an uncached prefix and arrive together.
+        base = self.tokens(6000)
+        self.complete("multi-prefix-base", base, 8)
+        tails = (0, 10, 100, 1000, 5000)[:s]
+        self.together([
+            (lambda t=t: self.complete(f"multi-prefix-hit+{t}", base + self.tokens(t) if t else base, 32))
+            for t in tails
+        ])
+        fresh = self.tokens(3000)
+        self.together([
+            (lambda j=j: self.complete(f"multi-prefix-fresh-{j}", fresh + self.tokens(20 + j), 32))
+            for j in range(s)
+        ], stagger=0.3)
+        # Different sampling parameters in one batch.
+        p = self.tokens(200)
+        mix = [
+            dict(),
+            dict(temperature=0.7, top_k=20, top_p=0.95, seed=11),
+            dict(temperature=1.0, top_p=0.9, top_k=0, seed=12, logprobs=5),
+            dict(temperature=1.0, min_p=0.05, seed=13, presence_penalty=0.5, frequency_penalty=0.5),
+            dict(repetition_penalty=1.1, logprobs=2),
+            dict(temperature=0.8, n=2, seed=14),
+        ]
+        self.together([
+            (lambda i=i, m=m: self.complete(f"multi-sampling-{i}", p + self.tokens(i + 1), 96, **m))
+            for i, m in enumerate(mix[:s])
+        ])
+        self.together([
+            (lambda: self.complete("multi-prompt-logprobs", self.tokens(300), 16, prompt_logprobs=2)),
+            *[(lambda i=i: self.complete(f"multi-prompt-logprobs-dec-{i}", self.tokens(50 + i), 64))
+              for i in range(s - 1)],
+        ])
+        # Requests that stop on their own (EOS) at different steps.
+        prompts = ("Name three prime numbers.", "What is the capital of France?",
+                   "Say hello in German.", "Count from one to five.")
+        self.together([
+            (lambda q=q, i=i: self.chat(f"multi-stop-{i}", q, 64,
+                                        chat_template_kwargs={"enable_thinking": False}))
+            for i, q in enumerate(prompts[:s])
+        ], stagger=0.5)
+        # An image next to running text decodes.
+        img = lambda: (time.sleep(2.0), self.chat("multi-image-512x384", [  # noqa: E731
+            {"type": "text", "text": "Describe the picture in one sentence."},
+            {"type": "image_url", "image_url": {"url": picture(512, 384)}},
+        ], 32, chat_template_kwargs={"enable_thinking": False}))[1]
+        self.together([
+            *[(lambda i=i: self.complete(f"multi-image-dec-{i}", self.tokens(60 + i), 300)) for i in range(s - 1)],
+            img,
+        ])
+        # A long prefill next to running decodes, then decodes at long context.
+        n = 65537
+        if not self.args.max_model_len or n + 64 <= self.args.max_model_len:
+            late_long = lambda: (time.sleep(2.0), self.complete(f"multi-long-{n}", self.tokens(n), 64))[1]  # noqa: E731
+            self.together([
+                *[(lambda i=i: self.complete(f"multi-long-dec-{i}", self.tokens(70 + i), 2000)) for i in range(s - 1)],
+                late_long,
+            ])
+
     def run_long(self) -> None:
         for n in (131072, 262144):
             # A route with a shorter max_model_len (NVFP4 KV: 208896) skips
@@ -268,6 +378,8 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--max-model-len", type=int, default=0,
                     help="also send one prompt of MAX_MODEL_LEN - 64 tokens")
+    ap.add_argument("--max-num-seqs", type=int, default=1,
+                    help="the route's MAX_NUM_SEQS; the multi phase needs at least 2")
     ap.add_argument("--phases", default="",
                     help="comma-separated phases to run (default: all)")
     args = ap.parse_args()

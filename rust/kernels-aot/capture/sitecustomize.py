@@ -23,6 +23,10 @@
 #                        patch_cubin_bytes: one line per call with the mode,
 #                        because the cubin in Humming's cache is the patched one.
 #
+# With the probes of Phase 5 next to this file (capture.sh copies
+# parity/probes/rp_*.py), each is imported and adds its own records
+# (schedule/, image/).
+#
 # The Phase-0 trace copy of the fork (docs/rust-port/phase0/
 # prepare_trace_fork.sh) forwards only RUSTPORT_TRACE_DIR into the server
 # container and puts $RUSTPORT_TRACE_DIR/site on PYTHONPATH; that directory
@@ -33,6 +37,7 @@
 # and environment handling of the reference stay as they are.
 #
 # Test- and build-time only; the Rust runtime does not use Python.
+import importlib
 import importlib.abc
 import importlib.machinery
 import json
@@ -174,3 +179,10 @@ class _AfterImportFinder(importlib.abc.MetaPathFinder):
 
 if _DIR:
     sys.meta_path.insert(0, _AfterImportFinder())
+
+# The probes of Phase 5 (parity/probes/), when capture.sh copied them next to
+# this file: schedule tape and image resize backend.
+if _DIR:
+    for _probe in ("rp_schedule", "rp_image"):
+        if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), _probe + ".py")):
+            importlib.import_module(_probe)

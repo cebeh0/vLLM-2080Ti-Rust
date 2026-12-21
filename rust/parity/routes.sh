@@ -40,18 +40,42 @@
 #            per 22 GiB GPU cannot hold. GPU_UTIL=0.47 of a GPU per rank only
 #            passes vLLM's start check. Not the reference's TP4 arithmetic
 #            (the sums run in rank order), not a validated route.
+#   fp8kv2x  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image
+#   fp8kv3x  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image
+#   fp8kv4x  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image
+#            (Phase 5) The profiles with two to four requests at a time. They
+#            differ from fp8kv only in MAX_MODEL_LEN and MAX_NUM_SEQS. Their
+#            parity reference keeps prefix caching as the launcher sets it:
+#            on, with MAMBA_CACHE_MODE=align (decision 4 of PLAN-PHASE5.md).
+#
+# Prefix caching: the routes of Phases 2 to 4 run their parity reference
+# without it (--set DISABLE_PREFIX_CACHING=1, PARITY_PREFIX_SETS), so their
+# goldens stay reproducible; the routes of Phase 5 leave it to the launcher.
 #
 # select_route <fork-copy> sets ROUTE, MODEL, SERVED, PROFILE, MAX_MODEL_LEN
-# (the profile's, or the route's --set), PARITY_TP (the TP size) and PARITY_SETS (launcher --set
-# arguments the parity reference adds for the route).
+# (the profile's, or the route's --set), MAX_NUM_SEQS (the profile's, 1 if it
+# has none), PARITY_TP (the TP size), PARITY_SETS
+# (launcher --set arguments the parity reference adds for the route) and
+# PARITY_PREFIX_SETS (the --set that turns prefix caching off, or nothing).
 select_route() {
   local fork=$1
   ROUTE=${RUSTPORT_ROUTE:-fp8kv}
   MODEL=/opt/ki-server/models/Qwen4-35B-A3B-UNCENSORED-NVFP4
   PARITY_SETS=()
+  PARITY_PREFIX_SETS=(--set DISABLE_PREFIX_CACHING=1)
   PARITY_TP=2
   case $ROUTE in
     fp8kv) PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env ;;
+    fp8kv2x | fp8kv3x | fp8kv4x)
+      local size
+      case $ROUTE in
+        fp8kv2x) size=2x524K ;;
+        fp8kv3x) size=3x300K ;;
+        fp8kv4x) size=4x262K ;;
+      esac
+      PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-$size-text-image.env
+      PARITY_PREFIX_SETS=()
+      ;;
     nvfp4kv)
       PROFILE=2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image.env
       grep -q RUSTPORT_ALLOW_NVFP4_KV_SAFE "$fork/launcher.sh" ||
@@ -77,6 +101,9 @@ select_route() {
   SERVED=$(basename "$MODEL")
   MAX_MODEL_LEN=$(sed -n 's/^MAX_MODEL_LEN=//p' "$fork/profiles/$PROFILE")
   [[ $MAX_MODEL_LEN =~ ^[0-9]+$ ]] || { echo "no MAX_MODEL_LEN in $PROFILE" >&2; return 1; }
+  MAX_NUM_SEQS=$(sed -n 's/^MAX_NUM_SEQS=//p' "$fork/profiles/$PROFILE")
+  MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}
+  [[ $MAX_NUM_SEQS =~ ^[0-9]+$ ]] || { echo "bad MAX_NUM_SEQS in $PROFILE" >&2; return 1; }
   # A --set MAX_MODEL_LEN of the route replaces the profile's value.
   local i
   for ((i = 0; i + 1 < ${#PARITY_SETS[@]}; i++)); do
