@@ -242,12 +242,12 @@ fn slot_mappings_match_the_reference_kernel() {
                 step["name"].as_str().unwrap()
             );
             let meta = QsaMetadata::new(
-                &QsaRequest {
+                &[QsaRequest {
                     query_len: int(&step["query_len"]),
                     num_computed_tokens: int(&step["num_computed_tokens"]),
                     blocks: &blocks,
                     ring_block,
-                },
+                }],
                 layout.qsa_layout().unwrap(),
                 layout.qsa_dims(),
                 &layout.qsa_compressed_pages().unwrap(),

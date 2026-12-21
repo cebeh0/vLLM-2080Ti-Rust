@@ -397,12 +397,12 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     let ring_block = ring_block
                         .ok_or_else(|| Error::new("QSA layers without a raw-key ring"))?;
                     qsa = Some(QsaMetadata::new(
-                        &QsaRequest {
+                        &[QsaRequest {
                             query_len,
                             num_computed_tokens: num_computed,
                             blocks: blocks.group(g),
                             ring_block,
-                        },
+                        }],
                         self.kv.qsa_layout()?,
                         self.kv.qsa_dims(),
                         &self.kv.qsa_compressed_pages()?,

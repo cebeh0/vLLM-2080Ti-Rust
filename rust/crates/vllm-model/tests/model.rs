@@ -225,12 +225,12 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
         assert_eq!(ple_meta.is_decode(), decode);
         let qsa_dims = QsaDims::new(config, tp).unwrap();
         let qsa_meta = QsaMetadata::new(
-            &QsaRequest {
+            &[QsaRequest {
                 query_len,
                 num_computed_tokens,
                 blocks: &QSA_BLOCKS,
                 ring_block: QSA_RING_BLOCK,
-            },
+            }],
             &qsa_layout(3),
             &qsa_dims,
             &qsa_layout(3)

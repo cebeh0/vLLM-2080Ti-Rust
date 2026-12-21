@@ -588,35 +588,61 @@ pub struct QsaRequest<'a> {
     pub ring_block: i32,
 }
 
-/// The attention metadata a QSA layer reads, for one request: the main
-/// (`Qwen4ExpQSAMetadata`), raw-ring and compressed (`QSAIndexerMetadata`)
-/// entries, with the values `_compute_slot_mappings_kernel` and
-/// `_build_qsa_metadata_kernel` give them.
+/// `split_decodes_and_prefills(decode_threshold=1, require_uniform=True)`
+/// of the QSA builders over the query lengths in batch order: all requests
+/// when none has more than one token, none when the first has, else the
+/// requests before the first whose length differs from the first's (and is
+/// not 0).
+fn qsa_leading_decodes(query_lens: &[i64]) -> usize {
+    let Some(&first) = query_lens.first() else {
+        return 0;
+    };
+    if query_lens.iter().all(|&l| l <= 1) {
+        return query_lens.len();
+    }
+    if first > 1 {
+        return 0;
+    }
+    query_lens
+        .iter()
+        .position(|&l| l != first && l != 0)
+        .unwrap_or(query_lens.len())
+}
+
+/// The attention metadata a QSA layer reads, for the requests of a step in
+/// batch order: the main (`Qwen4ExpQSAMetadata`), raw-ring and compressed
+/// (`QSAIndexerMetadata`) entries, with the values
+/// `_compute_slot_mappings_kernel` and `_build_qsa_metadata_kernel` give
+/// them.
 #[derive(Debug)]
 pub struct QsaMetadata {
     num_tokens: i64,
     max_query_len: i64,
     max_seq_len: i64,
-    /// `split_decodes_and_prefills` with threshold 1.
-    is_decode: bool,
-    /// int32 `[1, width]`: the main group's block table row.
+    /// The leading decode requests ([`qsa_leading_decodes`]), their tokens
+    /// and their common query length (`decode_query_len`).
+    num_decodes: i64,
+    num_decode_tokens: i64,
+    decode_query_len: i64,
+    /// int32 `[requests, width]`: the main group's block table.
     block_table: Tensor,
-    /// int32 `[1, width * per_block]`: the row in the compressed keys'
-    /// pages ([`CompressedPages::table`]), the indexer's page table.
+    /// int32 `[requests, width * per_block]`: the rows in the compressed
+    /// keys' pages ([`CompressedPages::table`]), the indexer's page table.
     compressed_table: Tensor,
     /// int64 `[n]`: the main K/V slots of this rank ([`main_slot`]).
     slot_mapping: Tensor,
     /// The DCP group's size and this rank's place in it.
     dcp_size: i64,
     dcp_rank: i64,
-    /// int32 `[n]` and `[2]`.
+    /// int32 `[n]` and `[requests + 1]`.
     token_to_req: Tensor,
     query_start_loc: Tensor,
     /// int64 `[n]`.
     logical_positions: Tensor,
-    /// int32 `[1, 1]`: the ring block.
+    /// int32 `[requests, 1]`: the ring blocks.
     ring_block_table: Tensor,
-    /// int64 `[n]`: the ring slots of the last `ring_size` tokens, else -1.
+    /// int64 `[n]`: the ring slots of each request's last `ring_size`
+    /// tokens, else -1.
     ring_slots: Tensor,
     /// int64 `[n]`: the compressed slot of each token ending a group, else -1.
     compressed_slots: Tensor,
@@ -626,90 +652,117 @@ pub struct QsaMetadata {
 
 impl QsaMetadata {
     pub fn new(
-        request: &QsaRequest<'_>,
+        requests: &[QsaRequest<'_>],
         layout: &QsaCacheLayout,
         dims: &QsaDims,
         compressed: &CompressedPages,
         block_table_width: i64,
         device: Device,
     ) -> Result<Self> {
-        let QsaRequest {
-            query_len,
-            num_computed_tokens,
-            blocks,
-            ring_block,
-        } = *request;
-        if query_len <= 0 || num_computed_tokens < 0 {
-            return Err(Error::new(format!(
-                "QSA request of {query_len} tokens after {num_computed_tokens}"
-            )));
+        if requests.is_empty() {
+            return Err(Error::new("QSA step without requests"));
         }
         let width = usize::try_from(block_table_width)
             .map_err(|_| Error::new(format!("block table width {block_table_width}")))?;
-        if blocks.len() > width {
-            return Err(Error::new(format!(
-                "{} blocks in a block table of {width}",
-                blocks.len()
-            )));
-        }
-        let seq_len = num_computed_tokens + query_len;
         let (block_size, ring, ratio) = (layout.block_size, layout.ring_size, dims.compress_ratio);
-        // The block table row; columns past the request's blocks hold the
-        // null block.
-        let mut table = vec![0i32; width];
-        table[..blocks.len()].copy_from_slice(blocks);
-        let compressed_table = compressed.table(&table)?;
+        let num_reqs = requests.len() as i64;
+        let mut tables = Vec::with_capacity(requests.len() * width);
+        let mut compressed_tables = Vec::new();
+        let mut ring_blocks = Vec::with_capacity(requests.len());
+        let mut query_start_loc = vec![0i32];
         let mut slots = Vec::new();
+        let mut token_to_req = Vec::new();
         let mut logical = Vec::new();
         let mut ring_slots = Vec::new();
         let mut compressed_slots = Vec::new();
         let mut visible = Vec::new();
-        for i in 0..query_len {
-            let p = num_computed_tokens + i;
-            slots.push(main_slot(
+        let (mut max_query_len, mut max_seq_len) = (0, 0);
+        for (index, request) in requests.iter().enumerate() {
+            let QsaRequest {
+                query_len,
+                num_computed_tokens,
                 blocks,
-                p,
-                block_size,
-                layout.dcp_size,
-                layout.dcp_rank,
-                dcp::CP_KV_CACHE_INTERLEAVE_SIZE,
-            )?);
-            logical.push(p);
-            let in_ring = i + ring >= query_len && ring_block > 0;
-            ring_slots.push(if in_ring {
-                i64::from(ring_block) * ring + p % ring
-            } else {
-                -1
-            });
-            compressed_slots.push(compressed_slot(
-                &compressed_table,
-                p,
-                compressed.rows,
-                ratio,
-            ));
-            let seen = ((p + 1) / ratio).min(seq_len / ratio).max(0);
-            visible.push(i32::try_from(seen).map_err(|_| Error::new("visible blocks"))?);
+                ring_block,
+            } = *request;
+            if query_len <= 0 || num_computed_tokens < 0 {
+                return Err(Error::new(format!(
+                    "QSA request of {query_len} tokens after {num_computed_tokens}"
+                )));
+            }
+            if blocks.len() > width {
+                return Err(Error::new(format!(
+                    "{} blocks in a block table of {width}",
+                    blocks.len()
+                )));
+            }
+            let seq_len = num_computed_tokens + query_len;
+            max_query_len = max_query_len.max(query_len);
+            max_seq_len = max_seq_len.max(seq_len);
+            // The block table row; columns past the request's blocks hold
+            // the null block.
+            let mut table = vec![0i32; width];
+            table[..blocks.len()].copy_from_slice(blocks);
+            let compressed_table = compressed.table(&table)?;
+            let req = i32::try_from(index).map_err(|_| Error::new("request index"))?;
+            for i in 0..query_len {
+                let p = num_computed_tokens + i;
+                slots.push(main_slot(
+                    blocks,
+                    p,
+                    block_size,
+                    layout.dcp_size,
+                    layout.dcp_rank,
+                    dcp::CP_KV_CACHE_INTERLEAVE_SIZE,
+                )?);
+                token_to_req.push(req);
+                logical.push(p);
+                let in_ring = i + ring >= query_len && ring_block > 0;
+                ring_slots.push(if in_ring {
+                    i64::from(ring_block) * ring + p % ring
+                } else {
+                    -1
+                });
+                compressed_slots.push(compressed_slot(
+                    &compressed_table,
+                    p,
+                    compressed.rows,
+                    ratio,
+                ));
+                let seen = ((p + 1) / ratio).min(seq_len / ratio).max(0);
+                visible.push(i32::try_from(seen).map_err(|_| Error::new("visible blocks"))?);
+            }
+            let end = i64::from(*query_start_loc.last().unwrap_or(&0)) + query_len;
+            query_start_loc
+                .push(i32::try_from(end).map_err(|_| Error::new(format!("{end} tokens")))?);
+            tables.extend_from_slice(&table);
+            compressed_tables.extend(compressed_table);
+            ring_blocks.push(ring_block);
         }
-        let n = query_len;
-        let n_i32 = i32::try_from(n).map_err(|_| Error::new(format!("{n} tokens")))?;
+        let n = slots.len() as i64;
+        let query_lens: Vec<i64> = requests.iter().map(|r| r.query_len).collect();
+        let num_decodes = qsa_leading_decodes(&query_lens);
+        let num_decode_tokens: i64 = query_lens[..num_decodes].iter().sum();
+        let decode_query_len = if num_decodes > 0 { query_lens[0] } else { 0 };
         Ok(Self {
             num_tokens: n,
-            max_query_len: query_len,
-            max_seq_len: seq_len,
-            is_decode: query_len <= MAX_DECODE_QUERY_LEN,
-            block_table: Tensor::from_slice(&table, &[1, block_table_width], device)?,
+            max_query_len,
+            max_seq_len,
+            num_decodes: num_decodes as i64,
+            num_decode_tokens,
+            decode_query_len,
+            block_table: Tensor::from_slice(&tables, &[num_reqs, block_table_width], device)?,
             compressed_table: Tensor::from_slice(
-                &compressed_table,
-                &[1, block_table_width * compressed.per_block],
+                &compressed_tables,
+                &[num_reqs, block_table_width * compressed.per_block],
                 device,
             )?,
             slot_mapping: Tensor::from_slice(&slots, &[n], device)?,
             dcp_size: layout.dcp_size,
             dcp_rank: layout.dcp_rank,
-            token_to_req: Tensor::from_slice(&vec![0i32; n as usize], &[n], device)?,
-            query_start_loc: Tensor::from_slice(&[0, n_i32], &[2], device)?,
+            token_to_req: Tensor::from_slice(&token_to_req, &[n], device)?,
+            query_start_loc: Tensor::from_slice(&query_start_loc, &[num_reqs + 1], device)?,
             logical_positions: Tensor::from_slice(&logical, &[n], device)?,
-            ring_block_table: Tensor::from_slice(&[ring_block], &[1, 1], device)?,
+            ring_block_table: Tensor::from_slice(&ring_blocks, &[num_reqs, 1], device)?,
             ring_slots: Tensor::from_slice(&ring_slots, &[n], device)?,
             compressed_slots: Tensor::from_slice(&compressed_slots, &[n], device)?,
             visible_blocks: Tensor::from_slice(&visible, &[n], device)?,
@@ -720,8 +773,9 @@ impl QsaMetadata {
         self.num_tokens
     }
 
+    /// Whether all requests of the step are decodes.
     pub fn is_decode(&self) -> bool {
-        self.is_decode
+        self.num_decode_tokens == self.num_tokens
     }
 
     /// int64 `[n]`: the main K/V slots of this rank.
@@ -729,13 +783,13 @@ impl QsaMetadata {
         &self.slot_mapping
     }
 
-    /// int32 `[1, width]`: the main group's block table row.
+    /// int32 `[requests, width]`: the main group's block table.
     pub fn block_table(&self) -> &Tensor {
         &self.block_table
     }
 
-    /// int32 `[1, width * per_block]`: the indexer's page table of the
-    /// compressed keys.
+    /// int32 `[requests, width * per_block]`: the indexer's page table of
+    /// the compressed keys.
     pub fn compressed_table(&self) -> &Tensor {
         &self.compressed_table
     }
@@ -762,17 +816,33 @@ pub fn text_rope_positions(
     max_num_tokens: i64,
     device: Device,
 ) -> Result<Tensor> {
-    if num_tokens <= 0 || num_tokens > max_num_tokens {
+    text_rope_positions_of(&[(first, num_tokens)], max_num_tokens, device)
+}
+
+/// [`text_rope_positions`] of several requests: for each `(first, len)` in
+/// batch order the positions `first..first + len`, one after the other.
+pub fn text_rope_positions_of(
+    spans: &[(i64, i64)],
+    max_num_tokens: i64,
+    device: Device,
+) -> Result<Tensor> {
+    let num_tokens: i64 = spans.iter().map(|&(_, len)| len).sum();
+    if num_tokens <= 0
+        || num_tokens > max_num_tokens
+        || spans.iter().any(|&(first, len)| first < 0 || len <= 0)
+    {
         return Err(Error::new(format!(
-            "{num_tokens} positions in a buffer of {max_num_tokens}"
+            "positions {spans:?} in a buffer of {max_num_tokens}"
         )));
     }
     let columns = max_num_tokens + 1;
+    let positions: Vec<i64> = spans
+        .iter()
+        .flat_map(|&(first, len)| first..first + len)
+        .collect();
     let mut buffer = vec![0i64; 3 * columns as usize];
     for row in buffer.chunks_mut(columns as usize) {
-        for (i, slot) in row.iter_mut().take(num_tokens as usize).enumerate() {
-            *slot = first + i as i64;
-        }
+        row[..positions.len()].copy_from_slice(&positions);
     }
     let buffer = Tensor::from_slice(&buffer, &[3, columns], device)?;
     ops::slice(&buffer, 1, Some(0), Some(num_tokens))
@@ -1646,22 +1716,50 @@ impl<'w> QsaLayer<'w> {
         let device = rt.device();
         let out = ops::empty(&[n, d.selection_width() + 1], DType::I32, device)?;
         let block_indices = ops::empty(&[n, d.block_topk()], DType::I32, device)?;
-        let keys = IndexerKeys {
-            q: &q,
-            k_cache: &cache.compressed,
-            page_table: &meta.compressed_table,
-            visible_blocks: &meta.visible_blocks,
-        };
-        // One request: all decode rows or all prefill rows.
-        if meta.is_decode {
-            select_paged_decode(rt, d, &keys, meta.max_query_len, &block_indices)?;
-        } else {
+        // Decode requests lead and share one query length; the prefill
+        // requests follow, their query_start_loc not rebased.
+        let (decodes, decode_tokens) = (meta.num_decodes, meta.num_decode_tokens);
+        let rows_of = |t: &Tensor, start: i64, end: Option<i64>| ops::slice(t, 0, Some(start), end);
+        if decode_tokens > 0 {
+            if decodes * meta.decode_query_len != decode_tokens {
+                return Err(Error::new(
+                    "QSA decode rows must form a uniform request batch",
+                ));
+            }
+            let keys = IndexerKeys {
+                q: &rows_of(&q, 0, Some(decode_tokens))?,
+                k_cache: &cache.compressed,
+                page_table: &rows_of(&meta.compressed_table, 0, Some(decodes))?,
+                visible_blocks: &rows_of(&meta.visible_blocks, 0, Some(decode_tokens))?,
+            };
+            select_paged_decode(
+                rt,
+                d,
+                &keys,
+                meta.decode_query_len,
+                &rows_of(&block_indices, 0, Some(decode_tokens))?,
+            )?;
+        }
+        if decode_tokens < n {
+            let keys = IndexerKeys {
+                q: &rows_of(&q, decode_tokens, Some(n))?,
+                k_cache: &cache.compressed,
+                page_table: &rows_of(&meta.compressed_table, decodes, None)?,
+                visible_blocks: &rows_of(&meta.visible_blocks, decode_tokens, Some(n))?,
+            };
             let rows = PrefillRows {
-                query_start_loc: &meta.query_start_loc,
+                query_start_loc: &rows_of(&meta.query_start_loc, decodes, None)?,
                 max_query_len: meta.max_query_len,
                 max_seq_len: meta.max_seq_len,
             };
-            select_paged_prefill(rt, comm, d, &keys, &rows, &block_indices)?;
+            select_paged_prefill(
+                rt,
+                comm,
+                d,
+                &keys,
+                &rows,
+                &rows_of(&block_indices, decode_tokens, Some(n))?,
+            )?;
         }
         expand_block_indices(
             rt,
@@ -2115,6 +2213,17 @@ pub fn store_rows(rt: &Runtime, cache: &Tensor, slots: &Tensor, rows: &Tensor) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_lead_like_the_uniform_split() {
+        assert_eq!(qsa_leading_decodes(&[1, 1, 1]), 3);
+        assert_eq!(qsa_leading_decodes(&[1, 28, 35]), 1);
+        assert_eq!(qsa_leading_decodes(&[1, 1, 1, 47]), 3);
+        assert_eq!(qsa_leading_decodes(&[34]), 0);
+        assert_eq!(qsa_leading_decodes(&[28, 1]), 0);
+        // A whole one-token prompt counts as a decode here.
+        assert_eq!(qsa_leading_decodes(&[1]), 1);
+    }
 
     /// The configurations the tape runs recorded for layer 3 (2051 columns).
     #[test]

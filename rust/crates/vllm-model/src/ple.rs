@@ -122,56 +122,109 @@ pub struct PleRequest {
     pub state_index: i32,
 }
 
-/// `PleShortConvAttentionMetadata` of a step with one request.
+/// The leading decodes of a batch in the short-conv builder's split
+/// (`decode_threshold=1`, `treat_short_extends_as_decodes=False`): none if
+/// the first request has more than one token, else the requests before the
+/// first one that is not a decode ([`is_decode`]).
+fn leading_decodes(requests: &[PleRequest]) -> usize {
+    match requests.first() {
+        Some(first) if first.query_len <= 1 => requests
+            .iter()
+            .position(|r| !is_decode(r.query_len, r.num_computed_tokens))
+            .unwrap_or(requests.len()),
+        _ => 0,
+    }
+}
+
+/// The prefill requests of a step.
 #[derive(Debug)]
-pub struct PleMetadata {
+struct PlePrefill {
+    /// Prefill tokens (after the decode tokens).
     num_tokens: i64,
-    /// Decode ([`is_decode`]).
-    decode: bool,
+    /// `state_indices[num_decodes:]`: a view, whose offset the kernels'
+    /// specialization sees.
     state_indices: Tensor,
-    /// `query_start_loc_p`, prefill only.
-    query_start_loc: Option<Tensor>,
-    /// `num_computed_tokens > 0`, bool.
+    /// `query_start_loc_p`: the prefills' `query_start_loc` from 0.
+    query_start_loc: Tensor,
+    /// `has_initial_states_p` (`num_computed_tokens > 0`), bool.
     has_initial_states: Tensor,
 }
 
+/// `PleShortConvAttentionMetadata` of a step without speculative tokens.
+#[derive(Debug)]
+pub struct PleMetadata {
+    num_tokens: i64,
+    /// The leading decode requests, one token each.
+    num_decodes: i64,
+    /// `state_indices_tensor`: the decodes' slots, then the prefills', in a
+    /// new tensor.
+    state_indices: Tensor,
+    /// `has_initial_states_d`, bool, with decodes.
+    has_initial_states_d: Option<Tensor>,
+    prefill: Option<PlePrefill>,
+}
+
 impl PleMetadata {
-    /// The metadata of a step. The parity route schedules one request per
-    /// step; batches of several requests and speculative tokens are not
-    /// reached and not ported.
+    /// The metadata of a step over its requests in batch order.
     pub fn new(requests: &[PleRequest], device: Device) -> Result<Self> {
-        let [request] = requests else {
-            return Err(Error::new(format!(
-                "PLE step with {} requests: the parity route runs one request per step",
-                requests.len()
-            )));
-        };
-        if request.query_len <= 0 || request.num_computed_tokens < 0 {
+        if requests.is_empty() {
+            return Err(Error::new("PLE step without requests"));
+        }
+        if let Some(request) = requests
+            .iter()
+            .find(|r| r.query_len <= 0 || r.num_computed_tokens < 0)
+        {
             return Err(Error::new(format!("invalid PLE request {request:?}")));
         }
-        let query_len = i32::try_from(request.query_len)
-            .map_err(|_| Error::new(format!("{} tokens in one step", request.query_len)))?;
-        let decode = is_decode(request.query_len, request.num_computed_tokens);
+        let num_reqs = requests.len() as i64;
+        let num_tokens: i64 = requests.iter().map(|r| r.query_len).sum();
+        let num_decodes = leading_decodes(requests);
+        let indices: Vec<i32> = requests.iter().map(|r| r.state_index).collect();
+        let state_indices = Tensor::from_slice(&indices, &[num_reqs], device)?;
+        let has_initial = |rs: &[PleRequest]| -> Result<Tensor> {
+            let flags: Vec<u8> = rs
+                .iter()
+                .map(|r| u8::from(r.num_computed_tokens > 0))
+                .collect();
+            Tensor::from_bytes(&flags, &[flags.len() as i64], DType::Bool, device)
+        };
+        let decodes = &requests[..num_decodes];
+        let prefills = &requests[num_decodes..];
+        let has_initial_states_d = if decodes.is_empty() {
+            None
+        } else {
+            Some(has_initial(decodes)?)
+        };
+        let prefill = if prefills.is_empty() {
+            None
+        } else {
+            let mut qsl = vec![0i32];
+            for r in prefills {
+                let next = i64::from(*qsl.last().unwrap_or(&0)) + r.query_len;
+                qsl.push(
+                    i32::try_from(next)
+                        .map_err(|_| Error::new(format!("{next} tokens in one step")))?,
+                );
+            }
+            Some(PlePrefill {
+                num_tokens: i64::from(*qsl.last().unwrap_or(&0)),
+                state_indices: ops::slice(&state_indices, 0, Some(num_decodes as i64), None)?,
+                query_start_loc: Tensor::from_slice(&qsl, &[qsl.len() as i64], device)?,
+                has_initial_states: has_initial(prefills)?,
+            })
+        };
         Ok(Self {
-            num_tokens: request.query_len,
-            decode,
-            state_indices: Tensor::from_slice(&[request.state_index], &[1], device)?,
-            query_start_loc: if decode {
-                None
-            } else {
-                Some(Tensor::from_slice(&[0, query_len], &[2], device)?)
-            },
-            has_initial_states: Tensor::from_bytes(
-                &[u8::from(request.num_computed_tokens > 0)],
-                &[1],
-                DType::Bool,
-                device,
-            )?,
+            num_tokens,
+            num_decodes: num_decodes as i64,
+            state_indices,
+            has_initial_states_d,
+            prefill,
         })
     }
 
+    /// Whether the step has no prefills.
     pub fn is_decode(&self) -> bool {
-        self.decode
+        self.prefill.is_none()
     }
 }
 
@@ -300,9 +353,11 @@ impl<'w> PleLayer<'w> {
         Ok((gated, normed))
     }
 
-    /// `_short_conv` → `ple_conv` with both residual additions fused:
-    /// `residual += silu(conv(inputs)) + outer_residual`, the state updated
-    /// (by the conv kernel in decode, by the writeback kernel in prefill).
+    /// `_short_conv` → `_short_conv_dilated_dispatch` → `ple_conv` with
+    /// both residual additions fused: `residual += silu(conv(inputs)) +
+    /// outer_residual`, first for the leading decode rows (the conv kernel
+    /// updates their state), then for the prefill rows (the writeback
+    /// kernel updates theirs).
     fn short_conv(
         &self,
         rt: &Runtime,
@@ -315,32 +370,92 @@ impl<'w> PleLayer<'w> {
         // conv1d.weight.squeeze(1).to(dtype)
         let weights = ops::to_dtype(&ops::squeeze_dim(&self.w.conv1d, 1)?, PARAM_DTYPE)?;
         let channels = self.dims.channels();
-        let state_len = self.dims.state_len();
-        let state_width = state_len;
+        let state_width = self.dims.state_len();
         let conv_sizes = state.conv.sizes()?;
         if conv_sizes.len() != 3 || conv_sizes[1] != channels || conv_sizes[2] < state_width {
             return Err(Error::new(format!(
                 "conv_state {conv_sizes:?}: expected [slots, {channels}, >= {state_width}]"
             )));
         }
+        let rows = |t: &Tensor, start: i64, end: i64| -> Result<Tensor> {
+            if start == 0 && end == meta.num_tokens {
+                t.shallow_clone()
+            } else {
+                ops::slice(t, 0, Some(start), Some(end))
+            }
+        };
+        let decode_tokens = meta.num_decodes;
+        if let Some(has_initial_states) = &meta.has_initial_states_d {
+            let state_indices = if meta.prefill.is_some() {
+                ops::slice(&meta.state_indices, 0, None, Some(decode_tokens))?
+            } else {
+                meta.state_indices.shallow_clone()?
+            };
+            self.conv_rows(
+                rt,
+                ConvRows {
+                    mode: "decode",
+                    inputs: &rows(inputs, 0, decode_tokens)?,
+                    residual: &rows(residual, 0, decode_tokens)?,
+                    outer_residual: &rows(outer_residual, 0, decode_tokens)?,
+                    state_indices: &state_indices,
+                    query_start_loc: None,
+                    has_initial_states,
+                },
+                &weights,
+                state,
+            )?;
+        }
+        let Some(prefill) = &meta.prefill else {
+            return Ok(());
+        };
+        let end = decode_tokens + prefill.num_tokens;
+        self.conv_rows(
+            rt,
+            ConvRows {
+                mode: "prefill",
+                inputs: &rows(inputs, decode_tokens, end)?,
+                residual: &rows(residual, decode_tokens, end)?,
+                outer_residual: &rows(outer_residual, decode_tokens, end)?,
+                state_indices: &prefill.state_indices,
+                query_start_loc: Some(&prefill.query_start_loc),
+                has_initial_states: &prefill.has_initial_states,
+            },
+            &weights,
+            state,
+        )
+    }
+
+    /// One `ple_conv` call: the conv kernel, and in prefill mode the state
+    /// writeback.
+    fn conv_rows(
+        &self,
+        rt: &Runtime,
+        part: ConvRows<'_>,
+        weights: &Tensor,
+        state: &PleState,
+    ) -> Result<()> {
+        let channels = self.dims.channels();
+        let state_len = self.dims.state_len();
+        let state_width = state_len;
         let strides = state.conv.strides()?;
         let (state_bs, state_cs, state_ws) = (strides[0], strides[1], strides[2]);
-        let tokens = meta.num_tokens;
-        let (mode, num_reqs, num_warps) = if meta.decode {
-            ("decode", tokens, 8)
+        let tokens = part.inputs.sizes()?[0];
+        let decode = part.mode == "decode";
+        let (num_reqs, num_warps) = if decode {
+            (tokens, 8)
         } else {
-            ("prefill", meta.state_indices.numel()?, 4)
+            (part.state_indices.numel()?, 4)
         };
         // max(num_reqs, 1).bit_length() in prefill, 1 in decode.
-        let bs_iters = if meta.decode {
+        let bs_iters = if decode {
             1
         } else {
             i64::from(64 - (num_reqs.max(1) as u64).leading_zeros())
         };
-        let state_idx_stride = meta.state_indices.strides()?[0];
-        let qsl = meta
+        let state_idx_stride = part.state_indices.strides()?[0];
+        let qsl = part
             .query_start_loc
-            .as_ref()
             .map_or(TritonArg::None, TritonArg::Tensor);
         let c_blocks = grid_dim(cdiv(channels, CONV_BLOCK_C))?;
         let options = TritonOptions {
@@ -351,17 +466,17 @@ impl<'w> PleLayer<'w> {
             PLE_CONV,
             [grid_dim(tokens)?, c_blocks, 1],
             &[
-                TritonArg::Tensor(inputs),
+                TritonArg::Tensor(part.inputs),
                 TritonArg::Tensor(&state.conv),
-                TritonArg::Tensor(&weights),
-                TritonArg::Tensor(residual),
-                TritonArg::Tensor(outer_residual),
-                TritonArg::Tensor(&meta.state_indices),
+                TritonArg::Tensor(weights),
+                TritonArg::Tensor(part.residual),
+                TritonArg::Tensor(part.outer_residual),
+                TritonArg::Tensor(part.state_indices),
                 qsl,
                 TritonArg::None,
-                TritonArg::Tensor(&meta.has_initial_states),
+                TritonArg::Tensor(part.has_initial_states),
                 // Without a token map, state_indices is the placeholder.
-                TritonArg::Tensor(&meta.state_indices),
+                TritonArg::Tensor(part.state_indices),
                 TritonArg::Bool(false),
                 TritonArg::Int(num_reqs),
                 TritonArg::Int(bs_iters),
@@ -375,7 +490,7 @@ impl<'w> PleLayer<'w> {
                 TritonArg::Int(self.dims.dilation),
                 TritonArg::Int(self.dims.kernel_size),
                 TritonArg::Int(1),
-                TritonArg::Str(mode),
+                TritonArg::Str(part.mode),
                 TritonArg::Bool(true),
                 TritonArg::Int(NULL_BLOCK_ID),
                 TritonArg::Bool(true),
@@ -383,20 +498,20 @@ impl<'w> PleLayer<'w> {
             ],
             options,
         )?;
-        if meta.decode {
+        if decode {
             return Ok(());
         }
         rt.triton_with(
             PLE_CONV_WRITEBACK,
             [grid_dim(num_reqs)?, c_blocks, 1],
             &[
-                TritonArg::Tensor(inputs),
+                TritonArg::Tensor(part.inputs),
                 TritonArg::Tensor(&state.conv),
-                TritonArg::Tensor(&meta.state_indices),
+                TritonArg::Tensor(part.state_indices),
                 qsl,
                 TritonArg::None,
-                TritonArg::Tensor(&meta.has_initial_states),
-                TritonArg::Tensor(&meta.state_indices),
+                TritonArg::Tensor(part.has_initial_states),
+                TritonArg::Tensor(part.state_indices),
                 TritonArg::Bool(false),
                 TritonArg::Int(state_idx_stride),
                 TritonArg::Int(state_bs),
@@ -407,13 +522,26 @@ impl<'w> PleLayer<'w> {
                 TritonArg::Int(state_len),
                 TritonArg::Int(1),
                 TritonArg::Int(state_width),
-                TritonArg::Str(mode),
+                TritonArg::Str(part.mode),
                 TritonArg::Bool(true),
                 TritonArg::Int(NULL_BLOCK_ID),
             ],
             options,
         )
     }
+}
+
+/// The rows and metadata of one `ple_conv` call.
+struct ConvRows<'a> {
+    /// `"decode"` or `"prefill"`.
+    mode: &'static str,
+    inputs: &'a Tensor,
+    residual: &'a Tensor,
+    outer_residual: &'a Tensor,
+    state_indices: &'a Tensor,
+    /// `query_start_loc_p` in prefill mode.
+    query_start_loc: Option<&'a Tensor>,
+    has_initial_states: &'a Tensor,
 }
 
 #[cfg(test)]
@@ -429,6 +557,23 @@ mod tests {
         assert!(!is_decode(1, 0));
         assert!(is_decode(1, 4096));
         assert!(is_decode(1, 28));
+    }
+
+    #[test]
+    fn leading_decodes_follow_the_split() {
+        let r = |query_len, num_computed_tokens| PleRequest {
+            query_len,
+            num_computed_tokens,
+            state_index: 4,
+        };
+        assert_eq!(leading_decodes(&[r(1, 34), r(28, 0), r(35, 0)]), 1);
+        assert_eq!(
+            leading_decodes(&[r(1, 40), r(1, 33), r(1, 39), r(47, 0)]),
+            3
+        );
+        assert_eq!(leading_decodes(&[r(1, 40), r(1, 33)]), 2);
+        assert_eq!(leading_decodes(&[r(34, 0)]), 0);
+        assert_eq!(leading_decodes(&[r(1, 0), r(1, 33)]), 0);
     }
 
     #[test]
