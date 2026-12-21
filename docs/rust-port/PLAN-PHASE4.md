@@ -28,7 +28,7 @@ Nach [PHASENPLAN.md](PHASENPLAN.md) gilt: Ohne Zugang zu 4 × T10 wird die Phase
 ### 2.1 Launcher
 
 - DCP2 setzt TP4, PP1, FP8-KV und das KV-Layout `BLNHC` voraus, dazu DFlash2 oder das geschleifte Qwen4 mit AR. Andernfalls bricht der Launcher ab: „This context-parallel route requires Qwen4, FP8 KV, TP4 × PP1, DCP2, BLNHC, and DFlash2 or Looped Qwen4 AR.“
-- Die 4×T10-DCP2-Profile laufen mit statischem KV (`--no-enable-extensible-kv-cache`).
+- ~~Die 4×T10-DCP2-Profile laufen mit statischem KV (`--no-enable-extensible-kv-cache`).~~ Korrigiert durch die Inventur ([BEFUND-PHASE4.md](BEFUND-PHASE4.md), 1.2): Statischen KV gibt es nur im Modus `fast`. In `safe` ist der erweiterbare KV-Cache an.
 - Nur im Modus `fast` setzt der Launcher bei TP4 `QWEN4_SM75_TUNING=1` und `--enable-hc-sp`. Im Modus `safe`, der Paritätsreferenz nach A2, sind beide aus.
 
 ### 2.2 Aufteilung bei TP4
@@ -58,7 +58,7 @@ Nach [PHASENPLAN.md](PHASENPLAN.md) gilt: Ohne Zugang zu 4 × T10 wird die Phase
 
 ### 2.4 Indexer mit DCP (`common/qsa_indexer.py`)
 
-Der Indexer-Cache arbeitet mit der Blockgröße × `dcp_size` und mit `dcp_sharded=False`. Wie Seiten und Auswahl auf die beiden DCP-Ränge verteilt werden, ist aus dem Code zu Ende zu lesen; das ist Baustein 1.
+Der Indexer-Cache arbeitet mit der Blockgröße × `dcp_size` und mit `dcp_sharded=False`. Laut Inventur ([BEFUND-PHASE4.md](BEFUND-PHASE4.md), 1.6) speichert jeder Rang alle Zeilen und rechnet die Auswahl selbst. Nichts erzwingt, dass beide Ränge eines Paars dieselbe Auswahl treffen.
 
 ### 2.5 Nur im Modus `fast` (gehört zu Phase 6)
 
