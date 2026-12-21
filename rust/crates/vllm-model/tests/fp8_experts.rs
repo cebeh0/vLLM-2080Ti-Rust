@@ -17,16 +17,25 @@
 //! so the reference need not reproduce itself bit for bit (the golden run
 //! records a second run's difference); the port must stay within the
 //! relative bound [`EXPERT_TOLERANCE`].
+//!
+//! The slices of the full per-expert tensors for each rank (Phase 4,
+//! Baustein 2) are checked separately: `kernels-aot/golden/fp8_slices.py`
+//! loads a synthetic FP8 checkpoint through the reference's
+//! `RoutedExperts.load_weights` as each rank of TP2 and TP4
+//! (`fp8-slices` under `RUSTPORT_GOLDEN_DIR`), and
+//! [`fp8_expert_slices`] must give the same bytes.
 
 mod common;
 
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use vllm_loader::SafetensorsFile;
+use vllm_loader::{Checkpoint, SafetensorsFile};
 use vllm_model::humming::{HummingDispatch, HummingKernels, WeightRepack};
 use vllm_model::moe::{MoeBlock, Routing};
-use vllm_model::weights::{fp8_experts, Fp8ExpertBytes, Fp8ExpertShape, MoeWeights};
+use vllm_model::weights::{
+    fp8_expert_slices, fp8_experts, Fp8ExpertBytes, Fp8ExpertShape, MoeWeights,
+};
 use vllm_model::{ops, Runtime, TextConfig, TpRank};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
@@ -198,4 +207,65 @@ fn fp8_experts_match_the_reference_golden_data() {
         cases.len()
     );
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn fp8_expert_slices_match_the_reference_loader() {
+    let dir = common::golden_run_dir("fp8-slices");
+    let meta: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("slices.json")).unwrap()).unwrap();
+    let prefix = meta["prefix"].as_str().unwrap();
+    let (experts, hidden, intermediate) = (
+        usize_of(&meta, "experts"),
+        usize_of(&meta, "hidden"),
+        usize_of(&meta, "intermediate"),
+    );
+    let ckpt = Checkpoint::open(&dir.join("ckpt")).unwrap();
+    let golden = SafetensorsFile::open(&dir.join("slices.safetensors")).unwrap();
+    let worlds: Vec<usize> = meta["worlds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| usize::try_from(w.as_u64().unwrap()).unwrap())
+        .collect();
+    assert!(worlds.contains(&4), "no TP4 slices in {worlds:?}");
+    let mut problems = Vec::new();
+    for &world in &worlds {
+        for rank in 0..world {
+            let (shape, bytes) = fp8_expert_slices(
+                &ckpt,
+                prefix,
+                TpRank::new(rank, world).unwrap(),
+                experts,
+                hidden,
+                intermediate,
+            )
+            .unwrap();
+            assert_eq!(shape.intermediate, intermediate / world);
+            for (key, port) in [
+                ("w13", &bytes.w13),
+                ("w13_scale", &bytes.w13_scale),
+                ("w2", &bytes.w2),
+                ("w2_scale", &bytes.w2_scale),
+            ] {
+                let name = format!("{key}.{world}.{rank}");
+                let reference = golden.read(&name).unwrap();
+                if *port != reference {
+                    let first = port.iter().zip(&reference).position(|(a, b)| a != b);
+                    problems.push(format!(
+                        "{name}: {} bytes, reference {}, first difference at {first:?}",
+                        port.len(),
+                        reference.len()
+                    ));
+                }
+            }
+        }
+        eprintln!("TP{world}: {world} ranks compared");
+    }
+    assert!(
+        problems.is_empty(),
+        "{} problems:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
 }

@@ -1316,36 +1316,69 @@ fn load_int4_experts(
     })
 }
 
-/// The FP8 routed experts of one layer: `FusedMoE` weight loading into
-/// `Fp8MoEMethod`'s parameters (`_load_w13`: gate rows then up rows of this
-/// rank's intermediate shard; `_load_w2`: this rank's input columns; the
-/// block scales of the `BLOCK` strategy likewise, in whole blocks), then
-/// [`fp8_experts`]. The shard must consist of whole 128-row blocks: else the
-/// reference refines or pads the blocks (`resolve_fp8_moe_weight_block_shape`),
-/// which TP2 and TP4 of the routes do not need and the port does not have.
+/// The FP8 routed experts of one layer: [`fp8_expert_slices`] after the
+/// quantization config has been checked to cover every expert projection,
+/// then [`fp8_experts`].
 fn load_fp8_experts(
     src: &Source<'_>,
     p: &str,
     d: &Dims,
     repack: &WeightRepack,
 ) -> Result<ExpertWeights> {
+    for e in 0..d.num_experts {
+        let x = format!("{p}{e}.");
+        for proj in ["gate_proj", "up_proj", "down_proj"] {
+            if !src.quant.is_fp8_linear(&format!("{x}{proj}")) {
+                return Err(Error::new(format!(
+                    "{x}{proj}: excluded from FP8 by quantization_config, expected FP8 experts"
+                )));
+            }
+        }
+    }
+    let (shape, bytes) = fp8_expert_slices(
+        src.ckpt,
+        p,
+        src.tp,
+        d.num_experts,
+        d.hidden,
+        d.moe_intermediate,
+    )?;
+    fp8_experts(src.device, repack, shape, bytes)
+}
+
+/// One rank's FP8 routed experts as `Fp8MoEMethod` holds them after loading,
+/// before `process_weights_after_loading`: `RoutedExperts.load_weights` on the
+/// checkpoint's per-expert tensors `{prefix}{e}.{gate,up,down}_proj.weight`
+/// and `.weight_scale_inv` (`_load_w13`: gate rows then up rows of this
+/// rank's intermediate shard; `_load_w2`: this rank's input columns; the
+/// block scales of the `BLOCK` strategy likewise, in whole blocks).
+/// `moe_intermediate` is the full intermediate size. The shard must consist
+/// of whole 128-row blocks: else the reference refines or pads the blocks
+/// (`resolve_fp8_moe_weight_block_shape`), which TP2 and TP4 of the routes
+/// do not need and the port does not have.
+pub fn fp8_expert_slices(
+    ckpt: &Checkpoint,
+    prefix: &str,
+    tp: TpRank,
+    experts: usize,
+    hidden: usize,
+    moe_intermediate: usize,
+) -> Result<(Fp8ExpertShape, Fp8ExpertBytes)> {
     let [block_n, block_k] = FP8_BLOCK;
-    let e_count = d.num_experts;
-    let (i0, iln) = src.tp.shard(d.moe_intermediate)?;
-    if i0 % block_n != 0 || iln % block_n != 0 || d.hidden % block_k != 0 {
+    let (i0, iln) = tp.shard(moe_intermediate)?;
+    if i0 % block_n != 0 || iln % block_n != 0 || hidden % block_k != 0 {
         return Err(Error::new(format!(
-            "{p}: intermediate shard {i0}+{iln} or hidden size {} not in whole {FP8_BLOCK:?} \
-             blocks (resolve_fp8_moe_weight_block_shape would refine or pad them)",
-            d.hidden
+            "{prefix}: intermediate shard {i0}+{iln} or hidden size {hidden} not in whole \
+             {FP8_BLOCK:?} blocks (resolve_fp8_moe_weight_block_shape would refine or pad them)"
         )));
     }
     let (s0, sn) = (i0 / block_n, iln / block_n);
-    let hidden_blocks = d.hidden / block_k;
-    let inter_blocks = d.moe_intermediate / block_k;
-    let mut w13 = Vec::with_capacity(e_count * 2 * iln * d.hidden);
-    let mut w13_s = Vec::with_capacity(e_count * 2 * sn * hidden_blocks * 4);
-    let mut w2 = Vec::with_capacity(e_count * d.hidden * iln);
-    let mut w2_s = Vec::with_capacity(e_count * (d.hidden / block_n) * sn * 4);
+    let hidden_blocks = hidden / block_k;
+    let inter_blocks = moe_intermediate / block_k;
+    let mut w13 = Vec::with_capacity(experts * 2 * iln * hidden);
+    let mut w13_s = Vec::with_capacity(experts * 2 * sn * hidden_blocks * 4);
+    let mut w2 = Vec::with_capacity(experts * hidden * iln);
+    let mut w2_s = Vec::with_capacity(experts * (hidden / block_n) * sn * 4);
     let fp8 = |name: &str, host: &HostTensor| -> Result<()> {
         if host.dtype != DType::F8E4M3 {
             return Err(Error::new(format!(
@@ -1364,45 +1397,36 @@ fn load_fp8_experts(
         }
         Ok(())
     };
-    for e in 0..e_count {
-        let x = format!("{p}{e}.");
-        for proj in ["gate_proj", "up_proj", "down_proj"] {
-            if !src.quant.is_fp8_linear(&format!("{x}{proj}")) {
-                return Err(Error::new(format!(
-                    "{x}{proj}: excluded from FP8 by quantization_config, expected FP8 experts"
-                )));
-            }
-        }
+    for e in 0..experts {
+        let x = format!("{prefix}{e}.");
         for proj in ["gate_proj", "up_proj"] {
             let name = format!("{x}{proj}.weight");
-            let w = src.rows(&name, i0, iln)?;
-            expect_shape(&name, &w, &[iln, d.hidden])?;
+            let w = ckpt.read_narrow(&name, 0, i0, iln)?;
+            expect_shape(&name, &w, &[iln, hidden])?;
             fp8(&name, &w)?;
             w13.extend_from_slice(&w.bytes);
             let name = format!("{x}{proj}.weight_scale_inv");
-            let s = src.rows(&name, s0, sn)?;
+            let s = ckpt.read_narrow(&name, 0, s0, sn)?;
             expect_shape(&name, &s, &[sn, hidden_blocks])?;
             f32_scale(&name, &s)?;
             w13_s.extend_from_slice(&s.bytes);
         }
         let name = format!("{x}down_proj.weight");
-        let down = src.read(&name)?;
-        expect_shape(&name, &down, &[d.hidden, d.moe_intermediate])?;
+        let down = ckpt.read(&name)?;
+        expect_shape(&name, &down, &[hidden, moe_intermediate])?;
         fp8(&name, &down)?;
         w2.extend_from_slice(&down.narrow(1, i0, iln)?.bytes);
         let name = format!("{x}down_proj.weight_scale_inv");
-        let down_s = src.read(&name)?;
-        expect_shape(&name, &down_s, &[d.hidden / block_n, inter_blocks])?;
+        let down_s = ckpt.read(&name)?;
+        expect_shape(&name, &down_s, &[hidden / block_n, inter_blocks])?;
         f32_scale(&name, &down_s)?;
         w2_s.extend_from_slice(&down_s.narrow(1, s0, sn)?.bytes);
     }
-    fp8_experts(
-        src.device,
-        repack,
+    Ok((
         Fp8ExpertShape {
-            experts: e_count,
+            experts,
             intermediate: iln,
-            hidden: d.hidden,
+            hidden,
         },
         Fp8ExpertBytes {
             w13,
@@ -1410,7 +1434,7 @@ fn load_fp8_experts(
             w2,
             w2_scale: w2_s,
         },
-    )
+    ))
 }
 
 /// The shapes of one rank's FP8 experts.

@@ -245,5 +245,27 @@ Verglichen sind alle Einträge, auch Vision-Tower und Puffer: Name, Art, Form, S
 | `weights_match_reference` (NVFP4, TP2) | 0, 1 | 966 | 0 |
 | `int4_weights_match_reference` (INT4, TP2) | 0, 1 | 976 | 0 |
 
-- **Lader des Ports:** unverändert. Die Schnitte über `tp.world` und die KV-Replikation (`weights.rs:773-790`) stimmen für TP4 schon. Geändert sind nur der Test, die Hilfsfunktionen der Tests und das Einhängen der Golden-Läufe in `scripts/cargo-in-reference.sh` (`RUSTPORT_GOLDEN_DIR`).
-- **FP8:** folgt in §2.5. Der Golden aus Phase 3 (Baustein 11) prüft die Experten nur in der Form eines TP4-Rangs, nicht den Schnitt aus den vollen Tensoren.
+- **Lader des Ports:** für NVFP4 und INT4 unverändert. Die Schnitte über `tp.world` und die KV-Replikation (`weights.rs:773-790`) stimmen für TP4 schon. Geändert sind nur der Test, die Hilfsfunktionen der Tests und das Einhängen der Golden-Läufe in `scripts/cargo-in-reference.sh` (`RUSTPORT_GOLDEN_DIR`).
+- **FP8:** §2.5. Der Golden aus Phase 3 (Baustein 11) prüft die Experten nur in der Form eines TP4-Rangs, nicht den Schnitt aus den vollen Tensoren.
+
+### 2.5 FP8-Experten auf synthetischen Gewichten
+
+Ein FP8-Checkpoint fehlt (Entscheidung 4). Im FP8-Checkpoint tragen nur die gerouteten und die MTP-Experten FP8-Skalen. Die übrigen 1 356 Namen ohne Experten und MTP sind dieselben wie im NVFP4-Checkpoint, dessen Schnitte §2.4 prüft. dtypes und Formen dieser Tensoren stehen nicht im Index; gleiche Schnitte sind deshalb erschlossen. Offen war vor allem der Schnitt der FP8-Experten.
+
+- **Golden:** `rust/kernels-aot/golden/fp8_slices.py` (über `run.sh`, GPU 0). Lauf `fp8-slices`:
+  - Synthetischer Checkpoint mit den Namen und vollen Formen des FP8-Checkpoints: 4 Experten, H 2 048, I 512 (die Maße des Modells). Je Experte `gate_proj`, `up_proj`, `down_proj` als `float8_e4m3fn` mit `weight_scale_inv` in 128×128-Blöcken, erzeugt wie in Phase 3 (`synthetic_fp8`).
+  - Je Rang von TP2 und TP4: TP-Gruppe vorgetäuscht wie in §2.1, `FusedMoEFactory` mit `Fp8Config` (Blöcke 128×128), dann `RoutedExperts.load_weights` mit den Checkpoint-Namen, wie `AutoWeightsLoader` es ruft. Alle 24 Tensoren (4 Experten × 6) werden je Rang geladen.
+  - Festgehalten sind die vier Parameter nach dem Laden, vor `process_weights_after_loading`. Die Umwandlung danach prüft Phase 3.
+  - Formen je Rang in TP4: `w13` [4, 256, 2 048], `w13_weight_scale_inv` [4, 2, 16], `w2` [4, 2 048, 128], `w2_weight_scale_inv` [4, 16, 1]. Jeder Rang hält damit genau einen Skalenblock der Zwischendimension.
+- **Port:** Der Schnitt aus `load_fp8_experts` ist jetzt die öffentliche Funktion `fp8_expert_slices` (`vllm-model/src/weights.rs`), ohne Änderung des Verhaltens. Die Prüfung der Quantisierungskonfiguration bleibt in `load_fp8_experts` und läuft jetzt für alle Experten vor dem Lesen.
+- **Test:** `fp8_expert_slices_match_the_reference_loader` in `rust/crates/vllm-model/tests/fp8_experts.rs`, ohne GPU-Rechnung: TP2 (2 Ränge) und TP4 (4 Ränge), je vier Parameter, **byteweise gleich**. Der Test aus Phase 3 im selben Binary bleibt grün, unverändert 8 von 13 Fällen bitgleich.
+- **Nicht geprüft:** der Weg durch `ModelWeights::load` mit FP8. Dafür bräuchte es den Checkpoint. Die MTP-Experten (je Experte in FP8) gehören zu Phase 6.
+- SHA-256 auf ki-rig unter `~/rustport/golden/fp8-slices/out`: `ckpt/model.safetensors` `e7a683e06f02d65ae0d570db7824237eae45686d544351a8ed1134f44d04e1c8`, `slices.safetensors` `f50ce8ef7ab5aae378d52d902fc18562d76356d8742a6cf6c980e725b7e7cb71`.
+
+### 2.6 Ergebnis Baustein 2
+
+- Die Schnitte des Ports für TP4 mit DCP 2 stimmen in allen vier Rängen byteweise mit den Ladern der Referenz überein:
+  - NVFP4 und INT4 mit den echten Checkpoints;
+  - FP8-Experten auf synthetischen Gewichten.
+- Der Lader brauchte keine Änderung. Die KV-Replikation (`tp.rank / 2`) war schon richtig.
+- Die Methode ist an zwei echten TP2-Läufen geprüft. Ein echter TP4-Lauf der Referenz bleibt bis zur Hardware aus (Entscheidung 1).
