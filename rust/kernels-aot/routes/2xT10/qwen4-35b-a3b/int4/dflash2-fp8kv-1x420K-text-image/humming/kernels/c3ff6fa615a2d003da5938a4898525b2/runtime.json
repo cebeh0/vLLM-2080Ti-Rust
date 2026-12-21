@@ -1,0 +1,18 @@
+[
+ {
+  "class": "humming.kernel.convert_weight.ConvertWeightKernel",
+  "fields": {
+   "check_only": "True",
+   "source_dtype": "uint4",
+   "target_dtype": "float4e0m3"
+  },
+  "kernel_expr": "convert_weight_kernel<IntegerType<false, 4>, FloatingPointType<4, 0, 3>, true>",
+  "modes": [
+   "parity"
+  ],
+  "name": "convert_weight",
+  "phases": [
+   "startup"
+  ]
+ }
+]
