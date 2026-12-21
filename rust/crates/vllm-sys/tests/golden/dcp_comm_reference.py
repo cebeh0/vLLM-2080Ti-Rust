@@ -23,7 +23,6 @@ Test-time only; the Rust runtime does not use Python.
 Usage: python3 dcp_comm_reference.py <output-dir>
 """
 import json
-import socket
 import sys
 from pathlib import Path
 
@@ -63,7 +62,7 @@ def save(out: Path, name: str, t: torch.Tensor) -> dict:
     return {"file": name, "dtype": str(t.dtype).removeprefix("torch."), "shape": list(t.shape)}
 
 
-def worker(rank: int, out: Path, port: int) -> None:
+def worker(rank: int, out: Path, init_method: str) -> None:
     torch.cuda.set_device(rank)
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.distributed import parallel_state as ps
@@ -72,7 +71,7 @@ def worker(rank: int, out: Path, port: int) -> None:
         ps.init_distributed_environment(
             world_size=WORLD_SIZE,
             rank=rank,
-            distributed_init_method=f"tcp://127.0.0.1:{port}",
+            distributed_init_method=init_method,
             local_rank=rank,
             backend="nccl",
         )
@@ -111,10 +110,12 @@ def worker(rank: int, out: Path, port: int) -> None:
 def main() -> None:
     out = Path(sys.argv[1])
     out.mkdir(parents=True, exist_ok=True)
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    mp.spawn(worker, args=(out, port), nprocs=WORLD_SIZE, join=True)
+    # The ranks meet through a file store, not a TCP store: a port chosen
+    # here can be taken in the seconds before rank 0's store binds it
+    # (EADDRINUSE, seen once in Phase 5, Baustein 3).
+    store = out.resolve() / "rendezvous"
+    store.unlink(missing_ok=True)
+    mp.spawn(worker, args=(out, f"file://{store}"), nprocs=WORLD_SIZE, join=True)
 
     reports = [json.loads((out / f"rank{r}.json").read_text()) for r in range(WORLD_SIZE)]
     for r, report in enumerate(reports):
