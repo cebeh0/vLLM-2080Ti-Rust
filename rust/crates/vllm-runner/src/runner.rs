@@ -395,6 +395,11 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         self.rt
     }
 
+    /// The rank's KV cache (for tests that plan the blocks themselves).
+    pub fn kv_cache(&self) -> &KvCache {
+        &self.kv
+    }
+
     /// The sampler, for tests that set its random state.
     pub fn sampler_mut(&mut self) -> &mut Sampler {
         &mut self.sampler
