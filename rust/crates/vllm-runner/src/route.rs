@@ -54,7 +54,23 @@ pub const NVFP4_KV: Route = Route {
     flashinfer_sampler: false,
 };
 
-pub const ROUTES: [Route; 2] = [FP8_KV, NVFP4_KV];
+/// `2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image` on
+/// 2 x 2080 Ti with the INT4 W4A16 checkpoint (`compressed-tensors`):
+/// fp8 KV, all groups in one pool of the 819 blocks the reference measured
+/// (tape run `p3-tape-int4`). The parity reference runs with `GPU_UTIL=0.95`
+/// instead of the profile's 0.9685 (`rust/parity/routes.sh`: with 0.9685
+/// the first prefill of a few thousand tokens runs out of memory on the
+/// 2080 Ti), which sets the block count.
+pub const INT4: Route = Route {
+    name: "int4",
+    kv_cache_dtype: KvCacheDtype::Fp8,
+    kv_plan: KvPlan::Shared { num_blocks: 819 },
+    max_model_len: 420_000,
+    max_num_batched_tokens: 4096,
+    flashinfer_sampler: true,
+};
+
+pub const ROUTES: [Route; 3] = [FP8_KV, NVFP4_KV, INT4];
 
 impl Route {
     /// The route of a `RUSTPORT_ROUTE` name.
@@ -77,6 +93,7 @@ mod tests {
     fn routes_are_found_by_their_parity_name() {
         assert_eq!(Route::named("fp8kv").unwrap(), FP8_KV);
         assert_eq!(Route::named("nvfp4kv").unwrap(), NVFP4_KV);
-        assert!(Route::named("int4").is_err());
+        assert_eq!(Route::named("int4").unwrap(), INT4);
+        assert!(Route::named("fp8").is_err());
     }
 }

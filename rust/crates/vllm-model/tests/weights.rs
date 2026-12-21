@@ -8,24 +8,32 @@
 //!
 //! Not compared: aliases (the manifest marks a second name for storage it
 //! already listed), the vision tower (`visual.*`, not part of the text
-//! model) and the routed experts' input scales, which `ModelOptNvFp4FusedMoE`
-//! retires on the Humming backend (the forward reads neither).
+//! model), the routed experts' input scales, which `ModelOptNvFp4FusedMoE`
+//! retires on the Humming backend, and the `weight_shape` buffers of the
+//! INT4 checkpoint's layers (compressed-tensors' shape record; the forward
+//! reads none of them).
+//!
+//! Routes: the NVFP4 checkpoint against `p2-tape`, the INT4 W4A16
+//! checkpoint against `p3-tape-int4`.
 
 mod common;
 
 use std::collections::BTreeSet;
+use std::path::Path;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use vllm_loader::Checkpoint;
-use vllm_model::humming::{Fp4WeightRepack, HummingKernels};
+use vllm_model::humming::{HummingKernels, Weight4Repack};
 use vllm_model::{ModelWeights, TextConfig, TpRank};
 use vllm_sys::{DType, Device, Tensor};
 
 const WORLD: usize = 2;
-const RETIRED: [&str; 2] = [
+const RETIRED: [&str; 4] = [
     ".routed_experts.w13_input_scale",
     ".routed_experts.w2_input_scale",
+    ".weight_shape",
+    "_weight_shape",
 ];
 
 fn torch_dtype(dtype: DType) -> &'static str {
@@ -49,11 +57,17 @@ fn sha256_hex(t: &Tensor) -> String {
         .collect()
 }
 
-fn check_rank(ckpt: &Checkpoint, config: &TextConfig, rank: usize) -> Vec<String> {
-    let manifest = common::weight_manifest(rank);
-    let kernels = HummingKernels::open(&common::humming_aot_dir()).unwrap();
+fn check_rank(
+    ckpt: &Checkpoint,
+    config: &TextConfig,
+    rank: usize,
+    tape: &str,
+    humming_aot: &Path,
+) -> Vec<String> {
+    let manifest = common::weight_manifest_of(tape, rank);
+    let kernels = HummingKernels::open(humming_aot).unwrap();
     let device = i32::try_from(rank).unwrap();
-    let repack = Fp4WeightRepack::load(&kernels, device).unwrap();
+    let repack = Weight4Repack::load(&kernels, device).unwrap();
     let started = Instant::now();
     let weights = ModelWeights::load(
         ckpt,
@@ -117,14 +131,30 @@ fn check_rank(ckpt: &Checkpoint, config: &TextConfig, rank: usize) -> Vec<String
 
 #[test]
 fn weights_match_reference() {
-    let dir = common::model_dir();
-    let ckpt = Checkpoint::open(&dir).unwrap();
-    let config = TextConfig::from_checkpoint(&dir).unwrap();
+    weights_match(
+        &common::model_dir(),
+        common::P2_TAPE,
+        &common::humming_aot_dir(),
+    );
+}
+
+#[test]
+fn int4_weights_match_reference() {
+    weights_match(
+        &common::int4_model_dir(),
+        "p3-tape-int4",
+        &common::int4_aot_dir().join("humming"),
+    );
+}
+
+fn weights_match(dir: &Path, tape: &str, humming_aot: &Path) {
+    let ckpt = Checkpoint::open(dir).unwrap();
+    let config = TextConfig::from_checkpoint(dir).unwrap();
     let problems: Vec<String> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..WORLD)
             .map(|rank| {
                 let (ckpt, config) = (&ckpt, &config);
-                s.spawn(move || check_rank(ckpt, config, rank))
+                s.spawn(move || check_rank(ckpt, config, rank, tape, humming_aot))
             })
             .collect();
         handles

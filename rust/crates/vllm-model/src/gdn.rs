@@ -29,6 +29,8 @@ use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{library, Arg, DType, Device, Error, Result, Tensor};
 
 use crate::config::TextConfig;
+use crate::humming::DenseDispatch;
+use crate::linear::Linear;
 use crate::ops;
 use crate::pages::Pages;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
@@ -362,6 +364,8 @@ pub struct GdnLayer<'w> {
     /// Module path in the reference (`language_model.model.layers.0.linear_attn`).
     name: String,
     w: &'w GdnWeights,
+    in_proj_qkvz: Linear<'w>,
+    out_proj: Linear<'w>,
     dims: GdnDims,
     /// `rms_norm_eps` (`layer_norm_epsilon`).
     eps: f64,
@@ -374,7 +378,14 @@ pub struct GdnLayer<'w> {
 }
 
 impl<'w> GdnLayer<'w> {
-    pub fn new(name: String, config: &TextConfig, tp: TpRank, w: &'w GdnWeights) -> Result<Self> {
+    pub fn new(
+        name: String,
+        config: &TextConfig,
+        tp: TpRank,
+        w: &'w GdnWeights,
+        dense: &'w DenseDispatch,
+        rt: &Runtime,
+    ) -> Result<Self> {
         load_flashqla()?;
         let dims = GdnDims::new(config, tp)?;
         let conv_silu = match config.hidden_act.as_str() {
@@ -402,6 +413,8 @@ impl<'w> GdnLayer<'w> {
         Ok(Self {
             name,
             w,
+            in_proj_qkvz: Linear::new(&w.in_proj_qkvz, dense, rt)?,
+            out_proj: Linear::new(&w.out_proj, dense, rt)?,
             dims,
             eps: config.rms_norm_eps,
             conv_silu,
@@ -443,7 +456,7 @@ impl<'w> GdnLayer<'w> {
             )));
         }
         let d = &self.dims;
-        let mixed_qkvz = ops::linear(hidden, &self.w.in_proj_qkvz)?;
+        let mixed_qkvz = self.in_proj_qkvz.forward(hidden)?;
         self.observe(rt, "in_proj_qkvz", &[&mixed_qkvz])?;
         let ba = ops::linear(hidden, &self.w.in_proj_ba)?;
         self.observe(rt, "in_proj_ba", &[&ba])?;
@@ -473,7 +486,7 @@ impl<'w> GdnLayer<'w> {
 
         let normed = self.gated_norm(rt, &core, &z)?;
         self.observe(rt, "norm", &[&normed])?;
-        let partial = ops::linear(&ops::flatten(&normed, -2, -1)?, &self.w.out_proj)?;
+        let partial = self.out_proj.forward(&ops::flatten(&normed, -2, -1)?)?;
         let out = comm.all_reduce(&partial)?;
         self.observe(rt, "out_proj", &[&out])?;
         self.observe(rt, "", &[&out])?;

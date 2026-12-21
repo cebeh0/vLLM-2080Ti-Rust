@@ -50,6 +50,22 @@ pub fn nvfp4kv_aot_dir() -> PathBuf {
     )
 }
 
+/// The kernels-aot output of the INT4 route (`RUSTPORT_AOT_INT4`).
+pub fn int4_aot_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_AOT_INT4")
+            .expect("RUSTPORT_AOT_INT4 (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
+/// The INT4 W4A16 checkpoint (`RUSTPORT_MODEL_DIR_INT4`).
+pub fn int4_model_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_MODEL_DIR_INT4")
+            .expect("RUSTPORT_MODEL_DIR_INT4 (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
 /// The tape run of the FP8-KV route.
 pub const P2_TAPE: &str = "p2-tape";
 
@@ -78,9 +94,9 @@ pub struct ManifestEntry {
     pub sha256: String,
 }
 
-/// The weight manifest of `rank`, by name.
-pub fn weight_manifest(rank: usize) -> BTreeMap<String, ManifestEntry> {
-    let path = tape_trace_dir()
+/// The weight manifest of rank `rank` in tape run `run`, by name.
+pub fn weight_manifest_of(run: &str, rank: usize) -> BTreeMap<String, ManifestEntry> {
+    let path = tape_run_trace_dir(run)
         .join("weights")
         .join(format!("rank{rank}.jsonl"));
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));

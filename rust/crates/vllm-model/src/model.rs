@@ -21,7 +21,7 @@ use crate::decoder::{DecoderLayer, HcState, Mixer, MixerStep, PleStep};
 use crate::embedding::{vocab_parallel_embedding, VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::gdn::{GdnLayer, GdnMetadata, GdnState};
 use crate::hc::{GatedResidual, GatedResidualWeights};
-use crate::humming::MoeDispatch;
+use crate::humming::HummingDispatch;
 use crate::moe::MoeBlock;
 use crate::ngram::{NgramEmbedding, NgramTable};
 use crate::ops;
@@ -153,13 +153,13 @@ pub struct TextModel<'w, 'c> {
 
 impl<'w, 'c> TextModel<'w, 'c> {
     /// The model of rank `tp` over `weights`, loaded from `ckpt` (whose FP8
-    /// n-gram tables stay on disk) with the MoE kernels of `dispatch`.
+    /// n-gram tables stay on disk) with the Humming kernels of `dispatch`.
     pub fn new(
         config: &TextConfig,
         tp: TpRank,
         weights: &'w ModelWeights,
         ckpt: &'c Checkpoint,
-        dispatch: &'w MoeDispatch,
+        dispatch: &'w HummingDispatch,
         rt: &Runtime,
     ) -> Result<Self> {
         if weights.layers.len() != config.layer_types.len() {
@@ -189,6 +189,8 @@ impl<'w, 'c> TextModel<'w, 'c> {
                     config,
                     tp,
                     gdn,
+                    &dispatch.dense,
+                    rt,
                 )?),
                 MixerWeights::Qsa(qsa) => {
                     let cos_sin = weights.rotary_cos_sin.as_ref().ok_or_else(|| {
@@ -200,6 +202,8 @@ impl<'w, 'c> TextModel<'w, 'c> {
                         tp,
                         qsa,
                         cos_sin,
+                        &dispatch.dense,
+                        rt,
                     )?)
                 }
             };
@@ -218,7 +222,7 @@ impl<'w, 'c> TextModel<'w, 'c> {
                 }
                 None => (None, None),
             };
-            let moe = MoeBlock::new(format!("{name}.mlp"), config, tp, &w.mlp, dispatch, rt)?;
+            let moe = MoeBlock::new(format!("{name}.mlp"), config, tp, &w.mlp, &dispatch.moe, rt)?;
             let attn_hc = hc(format!("{name}.attn_hyper_connection"), &w.attn_hc, true)?;
             let mlp_hc = hc(format!("{name}.mlp_hyper_connection"), &w.mlp_hc, true)?;
             layers.push(DecoderLayer::new(name, attn_hc, mlp_hc, ple, mixer, moe));

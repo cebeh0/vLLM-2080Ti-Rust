@@ -15,6 +15,16 @@
 //! Dense checkpoint tensors are bf16; the reference copies them into fp16
 //! parameters with `param.copy_(loaded)` from host memory, which converts on
 //! the host before the transfer. The port makes the same libtorch call.
+//!
+//! The INT4 checkpoint (`quant::WeightQuant::CompressedInt4`) quantizes the
+//! projections of the token mixers and the routed experts: their packed
+//! codes are loaded unchanged (int32, eight offset-binary 4-bit codes per
+//! word) with their float16 group scales, sharded like the dense weights,
+//! and transformed as `HummingLinearKernel` and the Humming WNA16 MoE
+//! backend do it (`transform_humming_tensors`: `weight_repack_nk`, scales
+//! transposed and permuted). The QSA indexer projection is BF16 there, so
+//! it is not fused into `qkv_proj` (`fuse_indexer_projection` needs one
+//! quant method for both).
 
 use vllm_loader::{Checkpoint, HostTensor};
 use vllm_sys::{DType, Device, Error, Result, Tensor};
@@ -22,8 +32,10 @@ use vllm_sys::{DType, Device, Error, Result, Tensor};
 use crate::config::{LayerType, TextConfig};
 use crate::embedding::{VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::hc::GatedResidualWeights;
-use crate::humming::{permute_group_scales, Fp4WeightRepack};
+use crate::humming::{permute_group_scales, Weight4Repack};
+use crate::linear::{Int4Weight, LinearWeight};
 use crate::ops;
+use crate::quant::{WeightQuant, INT4_GROUP_SIZE};
 
 /// `--dtype half` of the route: the dtype of every parameter created
 /// without an explicit one. On SM75 the hyper-connection parameters take
@@ -72,8 +84,8 @@ impl TpRank {
 /// `Qwen3_5GatedDeltaNet` (linear attention) of one layer.
 #[derive(Debug)]
 pub struct GdnWeights {
-    /// `in_proj_qkvz.weight`: this rank's q, k, v and z rows.
-    pub in_proj_qkvz: Tensor,
+    /// `in_proj_qkvz`: this rank's q, k, v and z rows.
+    pub in_proj_qkvz: LinearWeight,
     /// `in_proj_ba.weight`: this rank's b and a rows.
     pub in_proj_ba: Tensor,
     /// `conv1d.weight`, `[channels, 1, kernel]`: the q, k, v channels of
@@ -84,16 +96,20 @@ pub struct GdnWeights {
     pub a_log: Tensor,
     /// `norm.weight` of the gated RMSNorm (used as is, not `1 + w`).
     pub norm: Tensor,
-    pub out_proj: Tensor,
+    pub out_proj: LinearWeight,
 }
 
 /// `Qwen4ExpQSAAttention` of one layer, with the indexer projection fused
-/// into `qkv_proj` (`Qwen4ExpQSAQKVIndexerLinear`).
+/// into `qkv_proj` (`Qwen4ExpQSAQKVIndexerLinear`) when both use one quant
+/// method.
 #[derive(Debug)]
 pub struct QsaWeights {
-    /// `[q+gate of this rank's heads | k | v | indexer q and k (replicated)]`.
-    pub qkv_proj: Tensor,
-    pub o_proj: Tensor,
+    /// `[q+gate of this rank's heads | k | v]`, followed by the indexer q
+    /// and k rows (replicated) when fused.
+    pub qkv_proj: LinearWeight,
+    /// `indexer.index_qk_proj.weight` (replicated, float16) when not fused.
+    pub index_qk_proj: Option<Tensor>,
+    pub o_proj: LinearWeight,
     pub q_norm: Tensor,
     pub k_norm: Tensor,
     pub indexer_q_layernorm: Tensor,
@@ -116,16 +132,20 @@ pub enum MixerWeights {
 /// The routed experts after `convert_to_humming_moe_kernel_format`.
 #[derive(Debug)]
 pub struct ExpertWeights {
+    /// INT4 W4A16 experts (WNA16 oracle) rather than NVFP4.
+    pub int4: bool,
     /// int32 `[E, K / 16, 2 * N]` for `w13` (gate rows, then up rows).
     pub w13: Tensor,
     /// int32 `[E, K / 16, 2 * N]` for `w2`.
     pub w2: Tensor,
-    /// float8_e4m3fn `[E, K / 16, N]`, permuted per 64 channels.
+    /// Group scales permuted per 64 channels: NVFP4 float8_e4m3fn
+    /// `[E, K / 16, N]`, INT4 float16 `[E, K / 128, N]`.
     pub w13_scale: Tensor,
     pub w2_scale: Tensor,
-    /// float32 `[E]`: the per-expert global scale (gate's, equal to up's).
-    pub w13_scale_2: Tensor,
-    pub w2_scale_2: Tensor,
+    /// NVFP4 only: float32 `[E]`, the per-expert global scale (gate's,
+    /// equal to up's).
+    pub w13_scale_2: Option<Tensor>,
+    pub w2_scale_2: Option<Tensor>,
 }
 
 /// The sparse MoE block of a decoder layer.
@@ -216,6 +236,7 @@ struct Source<'a> {
     ckpt: &'a Checkpoint,
     tp: TpRank,
     device: Device,
+    quant: WeightQuant,
 }
 
 impl Source<'_> {
@@ -355,7 +376,12 @@ impl<'a> WeightLoader<'a> {
         device: Device,
     ) -> Result<Self> {
         Ok(Self {
-            src: Source { ckpt, tp, device },
+            src: Source {
+                ckpt,
+                tp,
+                device,
+                quant: WeightQuant::from_checkpoint(ckpt.dir())?,
+            },
             config,
             d: Dims::new(config)?,
         })
@@ -387,7 +413,7 @@ impl<'a> WeightLoader<'a> {
 
     /// Decoder layer `l`, its routed experts repacked with `repack` (loaded
     /// on the same device).
-    pub fn layer(&self, l: usize, repack: &Fp4WeightRepack) -> Result<LayerWeights> {
+    pub fn layer(&self, l: usize, repack: &Weight4Repack) -> Result<LayerWeights> {
         let (src, d) = (&self.src, &self.d);
         let layer_type = self
             .config
@@ -396,9 +422,9 @@ impl<'a> WeightLoader<'a> {
             .ok_or_else(|| Error::new(format!("no layer {l}")))?;
         let p = format!("{CKPT}layers.{l}.");
         let mixer = match layer_type {
-            LayerType::LinearAttention => MixerWeights::Gdn(load_gdn(src, &p, d)?),
+            LayerType::LinearAttention => MixerWeights::Gdn(load_gdn(src, &p, d, repack)?),
             LayerType::IndexedAttention if self.config.uses_qsa() => {
-                MixerWeights::Qsa(load_qsa(src, &p, d)?)
+                MixerWeights::Qsa(load_qsa(src, &p, d, repack)?)
             }
             LayerType::IndexedAttention => {
                 return Err(Error::new(format!(
@@ -451,7 +477,7 @@ impl ModelWeights {
         config: &TextConfig,
         tp: TpRank,
         device: Device,
-        repack: &Fp4WeightRepack,
+        repack: &Weight4Repack,
     ) -> Result<Self> {
         let loader = WeightLoader::new(ckpt, config, tp, device)?;
         let layers = (0..config.layer_types.len())
@@ -500,21 +526,24 @@ impl ModelWeights {
             match &layer.mixer {
                 MixerWeights::Gdn(g) => {
                     let a = format!("{p}linear_attn.");
+                    push_linear(&mut out, &format!("{a}in_proj_qkvz."), &g.in_proj_qkvz);
+                    push_linear(&mut out, &format!("{a}out_proj."), &g.out_proj);
                     out.extend([
-                        (format!("{a}in_proj_qkvz.weight"), &g.in_proj_qkvz),
                         (format!("{a}in_proj_ba.weight"), &g.in_proj_ba),
                         (format!("{a}conv1d.weight"), &g.conv1d),
                         (format!("{a}dt_bias"), &g.dt_bias),
                         (format!("{a}A_log"), &g.a_log),
                         (format!("{a}norm.weight"), &g.norm),
-                        (format!("{a}out_proj.weight"), &g.out_proj),
                     ]);
                 }
                 MixerWeights::Qsa(q) => {
                     let a = format!("{p}self_attn.");
+                    push_linear(&mut out, &format!("{a}qkv_proj."), &q.qkv_proj);
+                    push_linear(&mut out, &format!("{a}o_proj."), &q.o_proj);
+                    if let Some(index) = &q.index_qk_proj {
+                        out.push((format!("{a}indexer.index_qk_proj.weight"), index));
+                    }
                     out.extend([
-                        (format!("{a}qkv_proj.weight"), &q.qkv_proj),
-                        (format!("{a}o_proj.weight"), &q.o_proj),
                         (format!("{a}q_norm.weight"), &q.q_norm),
                         (format!("{a}k_norm.weight"), &q.k_norm),
                         (
@@ -563,6 +592,7 @@ impl ModelWeights {
             let m = format!("{p}mlp.");
             let x = &layer.mlp.experts;
             let e = format!("{m}experts.routed_experts.");
+            let packed = if x.int4 { "_packed" } else { "" };
             out.extend([
                 (format!("{m}gate.weight"), &layer.mlp.gate),
                 (
@@ -577,15 +607,35 @@ impl ModelWeights {
                     format!("{m}shared_expert.down_proj.weight"),
                     &layer.mlp.shared_down,
                 ),
-                (format!("{e}w13_weight"), &x.w13),
-                (format!("{e}w2_weight"), &x.w2),
+                // compressed-tensors keeps the checkpoint's weight_packed
+                // as the parameter, w13_weight/w2_weight are its aliases.
+                (format!("{e}w13_weight{packed}"), &x.w13),
+                (format!("{e}w2_weight{packed}"), &x.w2),
                 (format!("{e}w13_weight_scale"), &x.w13_scale),
                 (format!("{e}w2_weight_scale"), &x.w2_scale),
-                (format!("{e}w13_weight_scale_2"), &x.w13_scale_2),
-                (format!("{e}w2_weight_scale_2"), &x.w2_scale_2),
             ]);
+            if let (Some(w13), Some(w2)) = (&x.w13_scale_2, &x.w2_scale_2) {
+                out.extend([
+                    (format!("{e}w13_weight_scale_2"), w13),
+                    (format!("{e}w2_weight_scale_2"), w2),
+                ]);
+            }
         }
         out
+    }
+}
+
+/// The parameters of a linear layer: `weight`, for INT4 `weight_packed`
+/// and `weight_scale` (`convert_linear_layer_to_humming_standard` moves
+/// `weight_packed` to `weight`, which keeps the loader's name and lists
+/// `weight` as its alias).
+fn push_linear<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'a LinearWeight) {
+    match w {
+        LinearWeight::Half(t) => out.push((format!("{p}weight"), t)),
+        LinearWeight::Int4(q) => out.extend([
+            (format!("{p}weight_packed"), &q.weight),
+            (format!("{p}weight_scale"), &q.scale),
+        ]),
     }
 }
 
@@ -649,23 +699,28 @@ fn load_hc_combine(src: &Source<'_>, p: &str, d: &Dims) -> Result<GatedResidualW
 }
 
 /// `QwenGatedDeltaNetAttention` (non-interleaved q/k/v/z layout).
-fn load_gdn(src: &Source<'_>, p: &str, d: &Dims) -> Result<GdnWeights> {
+fn load_gdn(src: &Source<'_>, p: &str, d: &Dims, repack: &Weight4Repack) -> Result<GdnWeights> {
     let a = format!("{p}linear_attn.");
     let (q0, qn) = src.tp.shard(d.gdn_key_dim)?;
     let (v0, vn) = src.tp.shard(d.gdn_value_dim)?;
     let (h0, hn) = src.tp.shard(d.gdn_value_heads)?;
     let k = d.gdn_key_dim;
     // in_proj_qkv carries shard ids (0, 1, 2) = q, k, v; in_proj_z id 3.
-    let qkv = format!("{a}in_proj_qkv.weight");
-    let z = format!("{a}in_proj_z.weight");
-    let qkvz = HostTensor::cat_rows(&[
-        src.rows(&qkv, q0, qn)?,
-        src.rows(&qkv, k + q0, qn)?,
-        src.rows(&qkv, 2 * k + v0, vn)?,
-        src.rows(&z, v0, vn)?,
-    ])?;
-    expect_shape(&qkv, &qkvz, &[2 * qn + 2 * vn, d.hidden])?;
+    let qkv = format!("{a}in_proj_qkv");
+    let z = format!("{a}in_proj_z");
+    let in_proj_qkvz = column_linear(
+        src,
+        &[
+            (&qkv, q0, qn),
+            (&qkv, k + q0, qn),
+            (&qkv, 2 * k + v0, vn),
+            (&z, v0, vn),
+        ],
+        d.hidden,
+        repack,
+    )?;
     // in_proj_b is shard 0, in_proj_a shard 1.
+    require_half(src, &[&format!("{a}in_proj_b"), &format!("{a}in_proj_a")])?;
     let ba = HostTensor::cat_rows(&[
         src.rows(&format!("{a}in_proj_b.weight"), h0, hn)?,
         src.rows(&format!("{a}in_proj_a.weight"), h0, hn)?,
@@ -679,19 +734,17 @@ fn load_gdn(src: &Source<'_>, p: &str, d: &Dims) -> Result<GdnWeights> {
         src.rows(&conv, 2 * k + v0, vn)?,
     ])?;
     expect_shape(&conv, &conv1d, &[2 * qn + vn, 1, d.gdn_conv_kernel])?;
-    let out_name = format!("{a}out_proj.weight");
-    let out_proj = src.sharded(&out_name, 1)?;
-    expect_shape(&out_name, &out_proj, &[d.hidden, vn])?;
+    let out_proj = row_linear(src, &format!("{a}out_proj"), d.hidden, vn, repack)?;
     let dt_bias = src.rows(&format!("{a}dt_bias"), h0, hn)?;
     let a_log = src.rows(&format!("{a}A_log"), h0, hn)?;
     Ok(GdnWeights {
-        in_proj_qkvz: src.half(&qkvz)?,
+        in_proj_qkvz,
         in_proj_ba: src.half(&ba)?,
         conv1d: src.half(&conv1d)?,
         dt_bias: src.half(&dt_bias)?,
         a_log: src.upload(&a_log, DType::F32)?,
         norm: src.replicated(&format!("{a}norm.weight"), &[d.gdn_value_head_dim])?,
-        out_proj: src.half(&out_proj)?,
+        out_proj,
     })
 }
 
@@ -699,7 +752,7 @@ fn load_gdn(src: &Source<'_>, p: &str, d: &Dims) -> Result<GdnWeights> {
 /// per-head output gate) by rank, k and v by kv head (`QKVParallelLinear`
 /// replicates kv heads when the group outnumbers them), the indexer rows
 /// whole on every rank.
-fn load_qsa(src: &Source<'_>, p: &str, d: &Dims) -> Result<QsaWeights> {
+fn load_qsa(src: &Source<'_>, p: &str, d: &Dims, repack: &Weight4Repack) -> Result<QsaWeights> {
     let a = format!("{p}self_attn.");
     let tp = src.tp;
     // The doubled head count carries the sigmoid output gate.
@@ -722,30 +775,52 @@ fn load_qsa(src: &Source<'_>, p: &str, d: &Dims) -> Result<QsaWeights> {
         (d.kv_heads / tp.world, tp.rank)
     };
     let kv_rows = kv_heads * d.head_dim;
-    let index_name = format!("{a}indexer.index_qk_proj.weight");
+    let index_base = format!("{a}indexer.index_qk_proj");
+    let index_name = format!("{index_base}.weight");
+    require_half(src, &[&index_base])?;
     let index = src.read(&index_name)?;
     expect_shape(&index_name, &index, &[d.index_qk_rows, d.hidden])?;
-    let qkv = HostTensor::cat_rows(&[
-        src.rows(&format!("{a}q_proj.weight"), q0, qn)?,
-        src.rows(&format!("{a}k_proj.weight"), kv_rank * kv_rows, kv_rows)?,
-        src.rows(&format!("{a}v_proj.weight"), kv_rank * kv_rows, kv_rows)?,
-        index,
-    ])?;
-    expect_shape(
-        "qkv_proj",
-        &qkv,
-        &[qn + 2 * kv_rows + d.index_qk_rows, d.hidden],
-    )?;
-    let o_name = format!("{a}o_proj.weight");
-    let o_proj = src.sharded(&o_name, 1)?;
-    expect_shape(
-        &o_name,
-        &o_proj,
-        &[d.hidden, d.heads * d.head_dim / tp.world],
+    let (q, k, v) = (
+        format!("{a}q_proj"),
+        format!("{a}k_proj"),
+        format!("{a}v_proj"),
+    );
+    let parts = [
+        (q.as_str(), q0, qn),
+        (k.as_str(), kv_rank * kv_rows, kv_rows),
+        (v.as_str(), kv_rank * kv_rows, kv_rows),
+    ];
+    let (qkv_proj, index_qk_proj) = if int4_layer(src, &[&q, &k, &v])? {
+        // Different quant methods: the indexer keeps its own projection.
+        (
+            column_linear(src, &parts, d.hidden, repack)?,
+            Some(src.half(&index)?),
+        )
+    } else {
+        let mut rows = parts
+            .iter()
+            .map(|&(name, start, len)| src.rows(&format!("{name}.weight"), start, len))
+            .collect::<Result<Vec<_>>>()?;
+        rows.push(index);
+        let qkv = HostTensor::cat_rows(&rows)?;
+        expect_shape(
+            "qkv_proj",
+            &qkv,
+            &[qn + 2 * kv_rows + d.index_qk_rows, d.hidden],
+        )?;
+        (LinearWeight::Half(src.half(&qkv)?), None)
+    };
+    let o_proj = row_linear(
+        src,
+        &format!("{a}o_proj"),
+        d.hidden,
+        d.heads * d.head_dim / tp.world,
+        repack,
     )?;
     Ok(QsaWeights {
-        qkv_proj: src.half(&qkv)?,
-        o_proj: src.half(&o_proj)?,
+        qkv_proj,
+        index_qk_proj,
+        o_proj,
         q_norm: src.replicated(&format!("{a}q_norm.weight"), &[d.head_dim])?,
         k_norm: src.replicated(&format!("{a}k_norm.weight"), &[d.head_dim])?,
         indexer_q_layernorm: src.replicated(
@@ -776,9 +851,12 @@ fn load_ple(src: &Source<'_>, p: &str, d: &Dims) -> Result<PleWeights> {
     let scale_name = format!("{e}ngram_embedding.weight_scale");
     let scale = src.read(&scale_name)?;
     expect_shape(&scale_name, &scale, &[1])?;
-    if scale.dtype != DType::F32 {
+    // create_fp8_scale_parameter: a float32 parameter, which the loader
+    // fills with `copy_` (the NVFP4 checkpoint stores float32, the INT4
+    // checkpoint bfloat16).
+    if !matches!(scale.dtype, DType::F32 | DType::BF16) {
         return Err(Error::new(format!(
-            "{scale_name}: {:?}, expected F32",
+            "{scale_name}: {:?}, expected F32 or BF16",
             scale.dtype
         )));
     }
@@ -803,7 +881,7 @@ fn load_ple(src: &Source<'_>, p: &str, d: &Dims) -> Result<PleWeights> {
         norm_conv: src.replicated(&format!("{a}norm_conv.weight"), &[width])?,
         conv1d: src.replicated(&format!("{a}conv1d.weight"), &[width, 1, d.ple_conv_kernel])?,
         ngram_weight: Tensor::empty(&[0, head_dim], DType::F8E4M3, src.device)?,
-        ngram_weight_scale: src.raw(&scale)?,
+        ngram_weight_scale: src.upload(&scale, DType::F32)?,
         layer_multipliers: buffer("layer_multipliers", 3)?,
         ngram_heads_vocab_sizes: buffer("ngram_heads_vocab_sizes", d.ngram_heads)?,
         ngram_heads_offsets: buffer("ngram_heads_offsets", d.ngram_heads)?,
@@ -812,10 +890,20 @@ fn load_ple(src: &Source<'_>, p: &str, d: &Dims) -> Result<PleWeights> {
 
 /// The sparse MoE block: router and shared expert as fp16 linears, routed
 /// experts as NVFP4 in Humming's layout.
-fn load_moe(src: &Source<'_>, p: &str, d: &Dims, repack: &Fp4WeightRepack) -> Result<MoeWeights> {
+fn load_moe(src: &Source<'_>, p: &str, d: &Dims, repack: &Weight4Repack) -> Result<MoeWeights> {
     let m = format!("{p}mlp.");
     let (s0, sn) = src.tp.shard(d.shared_intermediate)?;
     let s = format!("{m}shared_expert.");
+    require_half(
+        src,
+        &[
+            &format!("{m}gate"),
+            &format!("{m}shared_expert_gate"),
+            &format!("{s}gate_proj"),
+            &format!("{s}up_proj"),
+            &format!("{s}down_proj"),
+        ],
+    )?;
     let gate_up = HostTensor::cat_rows(&[
         src.rows(&format!("{s}gate_proj.weight"), s0, sn)?,
         src.rows(&format!("{s}up_proj.weight"), s0, sn)?,
@@ -830,7 +918,11 @@ fn load_moe(src: &Source<'_>, p: &str, d: &Dims, repack: &Fp4WeightRepack) -> Re
             .replicated(&format!("{m}shared_expert_gate.weight"), &[1, d.hidden])?,
         shared_gate_up: src.half(&gate_up)?,
         shared_down: src.half(&down)?,
-        experts: load_experts(src, &format!("{m}experts."), d, repack)?,
+        experts: if src.quant.int4_experts() {
+            load_int4_experts(src, &format!("{m}experts."), d, repack)?
+        } else {
+            load_experts(src, &format!("{m}experts."), d, repack)?
+        },
     })
 }
 
@@ -857,7 +949,7 @@ fn load_experts(
     src: &Source<'_>,
     p: &str,
     d: &Dims,
-    repack: &Fp4WeightRepack,
+    repack: &Weight4Repack,
 ) -> Result<ExpertWeights> {
     let e_count = d.num_experts;
     let hidden_bytes = d.hidden / 2;
@@ -925,7 +1017,7 @@ fn load_experts(
         repack.repack(&words)
     };
     let scales = |bytes: Vec<u8>, n: usize, groups: usize| -> Result<Tensor> {
-        let permuted = permute_group_scales(&bytes, e_count, n, groups)?;
+        let permuted = permute_group_scales(&bytes, e_count, n, groups, 1)?;
         src.raw(&HostTensor {
             dtype: DType::F8E4M3,
             shape: vec![e_count, groups, n],
@@ -940,12 +1032,255 @@ fn load_experts(
         })
     };
     Ok(ExpertWeights {
+        int4: false,
         w13: packed(w13, 2 * iln, hidden_bytes)?,
         w2: packed(w2, d.hidden, bn)?,
         w13_scale: scales(w13_s, 2 * iln, hidden_groups)?,
         w2_scale: scales(w2_s, d.hidden, gn)?,
-        w13_scale_2: vector(w13_scale_2)?,
-        w2_scale_2: vector(w2_scale_2)?,
+        w13_scale_2: Some(vector(w13_scale_2)?),
+        w2_scale_2: Some(vector(w2_scale_2)?),
+    })
+}
+
+/// Whether a 4-bit code of `packed` is 0 (value -8). Without one,
+/// `convert_symmetric_integer_weight` turns the codes into float4e0m3 and
+/// the layer runs other kernels than the route's uint4 ones.
+fn has_code_zero(packed: &[u8]) -> bool {
+    packed.iter().any(|&b| b & 0x0F == 0 || b & 0xF0 == 0)
+}
+
+/// Fails for packed INT4 codes the reference would convert to float4e0m3.
+fn require_uint4_codes(name: &str, packed: &[u8]) -> Result<()> {
+    if has_code_zero(packed) {
+        return Ok(());
+    }
+    Err(Error::new(format!(
+        "{name}: no 4-bit code is -8, so the reference converts the weight to float4e0m3 \
+         (convert_symmetric_integer_weight) and runs kernels the route's recipe does not hold"
+    )))
+}
+
+/// Whether the parts of one layer are INT4 (all of them) or float16 (none):
+/// by the checkpoint's quantization config, cross-checked with the tensors.
+fn int4_layer(src: &Source<'_>, parts: &[&str]) -> Result<bool> {
+    let mut int4 = None;
+    for &name in parts {
+        let quantized = src.quant.is_int4_linear(name);
+        let packed = src.ckpt.contains(&format!("{name}.weight_packed"));
+        if quantized != packed {
+            return Err(Error::new(format!(
+                "{name}: quantization_config says {}, the checkpoint holds {}",
+                if quantized { "INT4" } else { "unquantized" },
+                if packed { "weight_packed" } else { "weight" }
+            )));
+        }
+        if int4.is_some_and(|q| q != quantized) {
+            return Err(Error::new(format!(
+                "{parts:?}: parts of one layer with different quantization"
+            )));
+        }
+        int4 = Some(quantized);
+    }
+    int4.ok_or_else(|| Error::new("a layer without parts"))
+}
+
+/// Fails unless the layers of `names` are unquantized.
+fn require_half(src: &Source<'_>, names: &[&str]) -> Result<()> {
+    for &name in names {
+        if int4_layer(src, &[name])? {
+            return Err(Error::new(format!(
+                "{name}: INT4, which the route keeps in BF16 (not implemented for this layer)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The host bytes of an INT4 layer after sharding: packed codes int32
+/// `[N, K / 8]` and float16 scales `[N, K / 128]`, transformed for the
+/// Humming dense GEMM (`HummingLinearKernel.process_weights_after_loading`;
+/// N and K need no padding to 256 and 128).
+fn int4_linear(
+    src: &Source<'_>,
+    name: &str,
+    weight: HostTensor,
+    scale: HostTensor,
+    repack: &Weight4Repack,
+) -> Result<LinearWeight> {
+    let (n, words) = (weight.shape[0], weight.shape[1]);
+    let k = words * 8;
+    let groups = k / INT4_GROUP_SIZE;
+    if weight.dtype != DType::I32 || scale.dtype != DType::F16 {
+        return Err(Error::new(format!(
+            "{name}: {:?} codes and {:?} scales, expected int32 and float16",
+            weight.dtype, scale.dtype
+        )));
+    }
+    expect_shape(&format!("{name}.weight_scale"), &scale, &[n, groups])?;
+    if n % 256 != 0 || k % 128 != 0 {
+        return Err(Error::new(format!(
+            "{name}: [{n}, {k}] needs the padding of prepare_humming_linear_layer_config, \
+             which the route's shapes do not"
+        )));
+    }
+    require_uint4_codes(name, &weight.bytes)?;
+    let words_on_device = src.raw(&HostTensor {
+        dtype: DType::I32,
+        shape: vec![1, n, words],
+        bytes: weight.bytes,
+    })?;
+    let repacked = repack.repack(&words_on_device)?;
+    let permuted = permute_group_scales(&scale.bytes, 1, n, groups, 2)?;
+    let to_i64 = |v: usize| i64::try_from(v).map_err(|_| Error::new("size out of range"));
+    Ok(LinearWeight::Int4(Int4Weight {
+        weight: ops::view(&repacked, &[to_i64(k / 16)?, to_i64(2 * n)?])?,
+        scale: src.raw(&HostTensor {
+            dtype: DType::F16,
+            shape: vec![groups, n],
+            bytes: permuted,
+        })?,
+        shape_n: to_i64(n)?,
+        shape_k: to_i64(k)?,
+    }))
+}
+
+/// A column-parallel layer stacked from row ranges `(name, start, len)` of
+/// its checkpoint parts (`MergedColumnParallelLinear`/`QKVParallelLinear`
+/// shards), each `[_, k]`.
+fn column_linear(
+    src: &Source<'_>,
+    parts: &[(&str, usize, usize)],
+    k: usize,
+    repack: &Weight4Repack,
+) -> Result<LinearWeight> {
+    let names: Vec<&str> = parts.iter().map(|p| p.0).collect();
+    let rows: usize = parts.iter().map(|p| p.2).sum();
+    if int4_layer(src, &names)? {
+        let take = |suffix: &str| -> Result<HostTensor> {
+            HostTensor::cat_rows(
+                &parts
+                    .iter()
+                    .map(|&(name, start, len)| src.rows(&format!("{name}.{suffix}"), start, len))
+                    .collect::<Result<Vec<_>>>()?,
+            )
+        };
+        let weight = take("weight_packed")?;
+        expect_shape(
+            &format!("{}.weight_packed", names[0]),
+            &weight,
+            &[rows, k / 8],
+        )?;
+        return int4_linear(src, names[0], weight, take("weight_scale")?, repack);
+    }
+    let weight = HostTensor::cat_rows(
+        &parts
+            .iter()
+            .map(|&(name, start, len)| src.rows(&format!("{name}.weight"), start, len))
+            .collect::<Result<Vec<_>>>()?,
+    )?;
+    expect_shape(&format!("{}.weight", names[0]), &weight, &[rows, k])?;
+    Ok(LinearWeight::Half(src.half(&weight)?))
+}
+
+/// A row-parallel layer (`RowParallelLinear`): this rank's `k` of the input
+/// columns, `n` outputs. INT4 group scales split with the codes
+/// (`marlin_repeat_scales_on_all_ranks` is false for grouped scales).
+fn row_linear(
+    src: &Source<'_>,
+    name: &str,
+    n: usize,
+    k: usize,
+    repack: &Weight4Repack,
+) -> Result<LinearWeight> {
+    if int4_layer(src, &[name])? {
+        let weight = src.sharded(&format!("{name}.weight_packed"), 1)?;
+        expect_shape(&format!("{name}.weight_packed"), &weight, &[n, k / 8])?;
+        let scale = src.sharded(&format!("{name}.weight_scale"), 1)?;
+        return int4_linear(src, name, weight, scale, repack);
+    }
+    let weight = src.sharded(&format!("{name}.weight"), 1)?;
+    expect_shape(&format!("{name}.weight"), &weight, &[n, k])?;
+    Ok(LinearWeight::Half(src.half(&weight)?))
+}
+
+/// The INT4 routed experts of one layer: `FusedMoE` weight loading of the
+/// packed codes and group scales (`_load_w13`: gate rows then up rows of
+/// this rank's intermediate shard; `_load_w2`: this rank's input columns),
+/// then `convert_to_humming_moe_kernel_format` with the compressed-tensors
+/// schema (uint4 codes, float16 scales, no global scale): `weight_repack_nk`
+/// and the transposed, permuted scales.
+fn load_int4_experts(
+    src: &Source<'_>,
+    p: &str,
+    d: &Dims,
+    repack: &Weight4Repack,
+) -> Result<ExpertWeights> {
+    let e_count = d.num_experts;
+    let hidden_words = d.hidden / 8;
+    let hidden_groups = d.hidden / INT4_GROUP_SIZE;
+    let (i0, iln) = src.tp.shard(d.moe_intermediate)?;
+    let (b0, bn) = src.tp.shard(d.moe_intermediate / 8)?;
+    let (g0, gn) = src.tp.shard(d.moe_intermediate / INT4_GROUP_SIZE)?;
+    let mut w13 = Vec::with_capacity(e_count * 2 * iln * hidden_words * 4);
+    let mut w13_s = Vec::with_capacity(e_count * 2 * iln * hidden_groups * 2);
+    let mut w2 = Vec::with_capacity(e_count * d.hidden * bn * 4);
+    let mut w2_s = Vec::with_capacity(e_count * d.hidden * gn * 2);
+    for e in 0..e_count {
+        let x = format!("{p}{e}.");
+        for proj in ["gate_proj", "up_proj", "down_proj"] {
+            if !int4_layer(src, &[&format!("{x}{proj}")])? {
+                return Err(Error::new(format!("{x}{proj}: expected INT4 experts")));
+            }
+        }
+        for proj in ["gate_proj", "up_proj"] {
+            let name = format!("{x}{proj}.weight_packed");
+            let w = src.rows(&name, i0, iln)?;
+            expect_shape(&name, &w, &[iln, hidden_words])?;
+            w13.extend_from_slice(&w.bytes);
+            let name = format!("{x}{proj}.weight_scale");
+            let s = src.rows(&name, i0, iln)?;
+            expect_shape(&name, &s, &[iln, hidden_groups])?;
+            w13_s.extend_from_slice(&s.bytes);
+        }
+        let name = format!("{x}down_proj.weight_packed");
+        let down = src.read(&name)?;
+        expect_shape(&name, &down, &[d.hidden, d.moe_intermediate / 8])?;
+        w2.extend_from_slice(&down.narrow(1, b0, bn)?.bytes);
+        let name = format!("{x}down_proj.weight_scale");
+        let down_s = src.read(&name)?;
+        expect_shape(
+            &name,
+            &down_s,
+            &[d.hidden, d.moe_intermediate / INT4_GROUP_SIZE],
+        )?;
+        w2_s.extend_from_slice(&down_s.narrow(1, g0, gn)?.bytes);
+    }
+    require_uint4_codes(&format!("{p}w13"), &w13)?;
+    require_uint4_codes(&format!("{p}w2"), &w2)?;
+    let packed = |bytes: Vec<u8>, n: usize, words: usize| -> Result<Tensor> {
+        let words_on_device = src.raw(&HostTensor {
+            dtype: DType::I32,
+            shape: vec![e_count, n, words],
+            bytes,
+        })?;
+        repack.repack(&words_on_device)
+    };
+    let scales = |bytes: Vec<u8>, n: usize, groups: usize| -> Result<Tensor> {
+        let permuted = permute_group_scales(&bytes, e_count, n, groups, 2)?;
+        src.raw(&HostTensor {
+            dtype: DType::F16,
+            shape: vec![e_count, groups, n],
+            bytes: permuted,
+        })
+    };
+    Ok(ExpertWeights {
+        int4: true,
+        w13: packed(w13, 2 * iln, hidden_words)?,
+        w2: packed(w2, d.hidden, bn)?,
+        w13_scale: scales(w13_s, 2 * iln, hidden_groups)?,
+        w2_scale: scales(w2_s, d.hidden, gn)?,
+        w13_scale_2: None,
+        w2_scale_2: None,
     })
 }
 

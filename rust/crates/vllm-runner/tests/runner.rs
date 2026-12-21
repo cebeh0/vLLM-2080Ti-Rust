@@ -30,7 +30,8 @@ use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 
 use support::{
-    route_files, served, Served, TapeRoute, DEVICES, FP8_TAPE, NUM_LOGPROBS, NVFP4_TAPE, WORLD,
+    route_files, served, Served, TapeRoute, DEVICES, FP8_TAPE, INT4_TAPE, NUM_LOGPROBS, NVFP4_TAPE,
+    WORLD,
 };
 
 const PROMPTS: [&str; 4] = [
@@ -195,16 +196,47 @@ fn max_logprob_diff(ours: &[(i64, f64)], theirs: &[(i64, f64)]) -> f64 {
 
 #[test]
 fn runner_reproduces_the_tape_run() {
-    reproduce("runner_reproduces_the_tape_run", FP8_TAPE);
+    reproduce(
+        "runner_reproduces_the_tape_run",
+        FP8_TAPE,
+        Reference::Deterministic,
+    );
 }
 
 #[test]
 fn runner_reproduces_the_nvfp4_tape_run() {
-    reproduce("runner_reproduces_the_nvfp4_tape_run", NVFP4_TAPE);
+    reproduce(
+        "runner_reproduces_the_nvfp4_tape_run",
+        NVFP4_TAPE,
+        Reference::Deterministic,
+    );
+}
+
+#[test]
+fn runner_reproduces_the_int4_tape_run() {
+    reproduce(
+        "runner_reproduces_the_int4_tape_run",
+        INT4_TAPE,
+        Reference::Nondeterministic,
+    );
+}
+
+/// Whether the route's reference reproduces itself up to the QSA indexer
+/// budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reference {
+    /// Bit for bit: tokens and served logprobs must equal the tape's.
+    Deterministic,
+    /// Not even there: the INT4 route's routed experts (Humming stream-K,
+    /// `tests/modules.rs`). Two tape runs (`p3-tape-int4`,
+    /// `p3-tape-int4-b`) served the same greedy tokens for all four prompts,
+    /// with top-20 logprobs up to 1.33 apart; the tokens must equal the
+    /// tape's, the logprob differences are reported.
+    Nondeterministic,
 }
 
 /// Greedy generation of the tape run's prompts on `tape`'s route.
-fn reproduce(name: &str, tape: TapeRoute) {
+fn reproduce(name: &str, tape: TapeRoute, reference: Reference) {
     let _gpus = support::gpus();
     let problems = run_ranks(WORLD, &test_args(name), |group| {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
@@ -256,7 +288,7 @@ fn reproduce(name: &str, tape: TapeRoute) {
                 })
                 .collect()
         })?;
-        let problems = check_generations(rank, budget, &requests, &generations);
+        let problems = check_generations(rank, budget, &requests, &generations, reference);
         group.all_gather_strings(&problems)
     })
     .unwrap();
@@ -270,6 +302,7 @@ fn check_generations(
     budget: i64,
     requests: &[Served],
     generations: &[Generation],
+    reference: Reference,
 ) -> Vec<String> {
     // Up to the QSA indexer budget every compressed block is visible and
     // the reference is bitwise deterministic: tokens and served logprobs
@@ -289,7 +322,8 @@ fn check_generations(
         if g.finish_reason != FinishReason::Length {
             problems.push(format!("rank {rank} {}: {:?}", r.label, g.finish_reason));
         }
-        let within_budget = (r.prompt.len() + r.tokens.len()) as i64 <= budget;
+        let within_budget = reference == Reference::Deterministic
+            && (r.prompt.len() + r.tokens.len()) as i64 <= budget;
         for (i, (ours, theirs)) in g.top_logprobs.iter().zip(&r.top_logprobs).enumerate() {
             if within_budget && ours != theirs {
                 problems.push(format!(
@@ -299,9 +333,13 @@ fn check_generations(
             }
             if !within_budget && rank == 0 {
                 eprintln!(
-                    "{} token {i}: max |Δlogprob| {:.4} over the common top 20 (above the indexer budget)",
+                    "{} token {i}: max |Δlogprob| {:.4} over the common top 20 ({})",
                     r.label,
-                    max_logprob_diff(ours, theirs)
+                    max_logprob_diff(ours, theirs),
+                    match reference {
+                        Reference::Deterministic => "above the indexer budget",
+                        Reference::Nondeterministic => "nondeterministic reference",
+                    }
                 );
             }
         }

@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use vllm_loader::Checkpoint;
 use vllm_model::gdn::{GdnDims, GdnMetadata, GdnRequest, GdnState};
-use vllm_model::humming::{Fp4WeightRepack, HummingKernels, MoeDispatch, MoeTables};
+use vllm_model::humming::{HummingDispatch, HummingKernels, Weight4Repack};
 use vllm_model::model::{
     LayerCache, MixerCache, ModelStep, TextModel, LOGITS_PROCESSOR, TEXT_MODEL,
 };
@@ -151,11 +151,10 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
     let device = Device::Cuda(device_index);
     let tp = TpRank::new(rank, WORLD).unwrap();
     let kernels = HummingKernels::open(&common::humming_aot_dir()).unwrap();
-    let repack = Fp4WeightRepack::load(&kernels, device_index).unwrap();
+    let repack = Weight4Repack::load(&kernels, device_index).unwrap();
     let weights = ModelWeights::load(ckpt, config, tp, device, &repack).unwrap();
     let rt = Runtime::new(device_index, &common::triton_aot_dir()).unwrap();
-    let tables = MoeTables::open(&common::humming_aot_dir()).unwrap();
-    let dispatch = MoeDispatch::register(&kernels, &tables).unwrap();
+    let dispatch = HummingDispatch::open(&kernels, &common::humming_aot_dir()).unwrap();
     let model = TextModel::new(config, tp, &weights, ckpt, &dispatch, &rt).unwrap();
     assert_eq!(model.layers().len(), 40);
 

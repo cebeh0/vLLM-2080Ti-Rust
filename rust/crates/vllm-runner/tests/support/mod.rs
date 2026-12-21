@@ -12,7 +12,7 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use vllm_runner::rank::RouteFiles;
-use vllm_runner::route::{Route, FP8_KV, NVFP4_KV};
+use vllm_runner::route::{Route, FP8_KV, INT4, NVFP4_KV};
 
 use crate::common;
 
@@ -46,8 +46,22 @@ pub const NVFP4_TAPE: TapeRoute = TapeRoute {
     tape: "p3-tape-nvfp4kv",
 };
 
+/// `RUSTPORT_ROUTE=int4 run_tape.sh p3-tape-int4` (Phase 3, block 10).
+pub const INT4_TAPE: TapeRoute = TapeRoute {
+    route: INT4,
+    tape: "p3-tape-int4",
+};
+
 /// The checkpoint and kernels of `route`.
 pub fn route_files(route: &Route) -> RouteFiles {
+    if route.name == INT4.name {
+        let aot = common::int4_aot_dir();
+        return RouteFiles {
+            model_dir: common::int4_model_dir(),
+            triton_aot: aot.join("triton"),
+            humming_aot: aot.join("humming"),
+        };
+    }
     if route.name == NVFP4_KV.name {
         let aot = common::nvfp4kv_aot_dir();
         return RouteFiles {

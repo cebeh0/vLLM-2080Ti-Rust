@@ -52,9 +52,12 @@ impl HummingKernel {
             .fields
             .get(key)
             .ok_or_else(|| Error::new(format!("{}: no field {key}", self.dir.display())))?;
+        // Python's str() of the field: a list (MoE kernels) or a tuple
+        // (dense kernels, `HummingLinearKernel`).
         let inner = text
             .strip_prefix('[')
             .and_then(|t| t.strip_suffix(']'))
+            .or_else(|| text.strip_prefix('(').and_then(|t| t.strip_suffix(')')))
             .ok_or_else(|| Error::new(format!("{}: {key} = {text}", self.dir.display())))?;
         inner
             .split(',')
@@ -190,12 +193,15 @@ impl HummingKernels {
     }
 }
 
-/// `RepackWeightKernel` for packed FP4 weights with FP16 activations
-/// (`humming::repack_weight` as `transform_humming_weight` calls it for the
-/// NVFP4 experts: weight_bits 4, activation_bits 16, packed, no int-to-fp
-/// preprocessing, no zero point, interleave_mode 3).
+/// `RepackWeightKernel` for packed 4-bit weights with FP16 activations
+/// (`humming::repack_weight` as `transform_humming_weight` calls it: weight_bits
+/// 4, activation_bits 16, packed, no int-to-fp preprocessing, no zero point,
+/// interleave_mode 3). The kernel moves 4-bit codes without reading them, so
+/// it serves the NVFP4 experts (float4e2m1) and the INT4 W4A16 layers alike:
+/// for uint4 weights with FP16 activations `transform_humming_weight` sets
+/// should_preprocess_for_int2fp only below 16 activation bits or for bf16.
 #[derive(Debug)]
-pub struct Fp4WeightRepack {
+pub struct Weight4Repack {
     function: CubinFunction,
 }
 
@@ -204,24 +210,25 @@ const REPACK_CLASS: &str = "humming.kernel.repack_weight.RepackWeightKernel";
 /// should_preprocess_for_int2fp, should_preprocess_with_zp,
 /// should_transpose_mini_block, group_size_zp, use_packed_k_layout,
 /// use_native_dequant>`.
-const REPACK_FP4_EXPR: &str = "weight_repack_nk<4, 16, 1, 0, 0, 0, 0, 0, 0>";
+const REPACK_4BIT_EXPR: &str = "weight_repack_nk<4, 16, 1, 0, 0, 0, 0, 0, 0>";
 const WEIGHT_BITS: i64 = 4;
 const ACTIVATION_BITS: i64 = 16;
 /// `transform_humming_tensors`: mode 2 only for fused-e8m0 scales with FP8
 /// activations.
 const INTERLEAVE_MODE: u32 = 3;
 
-impl Fp4WeightRepack {
+impl Weight4Repack {
     pub fn load(kernels: &HummingKernels, device: i32) -> Result<Self> {
-        let kernel = kernels.find(REPACK_CLASS, REPACK_FP4_EXPR)?;
+        let kernel = kernels.find(REPACK_CLASS, REPACK_4BIT_EXPR)?;
         Ok(Self {
             function: kernels.load(kernel, device)?,
         })
     }
 
-    /// Repacks `inputs`, int32 `[E, N, K / 8]` (eight FP4 codes per word,
+    /// Repacks `inputs`, int32 `[E, N, K / 8]` (eight 4-bit codes per word,
     /// row-major as stored), into the Humming layout int32
-    /// `[E, K / 16, 2 * N]` on the current stream of its device.
+    /// `[E, K / 16, 2 * N]` on the current stream of its device. A dense
+    /// layer is one expert (`transform_humming_weight` unsqueezes it).
     pub fn repack(&self, inputs: &Tensor) -> Result<Tensor> {
         let sizes = inputs.sizes()?;
         if sizes.len() != 3 || inputs.dtype()? != DType::I32 || !inputs.is_contiguous()? {
@@ -285,6 +292,9 @@ const PROCESS_INPUT_CLASS: &str = "humming.kernel.process_input.ProcessInputKern
 /// The table file `moe_tables.py` writes and kernels-aot's `build.py`
 /// copies into its output.
 pub const MOE_TABLES_FILE: &str = "moe-tables.json";
+/// The table file of the dense GEMMs (INT4 linear layers), written by
+/// `moe_tables.py --dense-out` next to the MoE tables.
+pub const DENSE_TABLES_FILE: &str = "dense-tables.json";
 
 /// One row of a GEMM dispatch table: `lo < m <= hi` launches `kernel` on
 /// `num_sms` SMs.
@@ -319,33 +329,43 @@ pub struct MoeTables {
     pub process_input: Vec<ProcessInputRow>,
 }
 
+fn read_json(path: &Path) -> Result<Value> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+    serde_json::from_str(&text).map_err(|e| Error::new(format!("{}: {e}", path.display())))
+}
+
+/// The GEMM rows of a JSON list.
+fn gemm_rows(path: &Path, list: &Value, what: &str) -> Result<Vec<GemmRow>> {
+    let bad = |key: &str| Error::new(format!("{}: {what}: {key}", path.display()));
+    list.as_array()
+        .ok_or_else(|| bad("not a list"))?
+        .iter()
+        .map(|row| {
+            let int = |key: &str| row[key].as_i64().ok_or_else(|| bad(key));
+            Ok(GemmRow {
+                lo: int("lo")?,
+                hi: int("hi")?,
+                kernel: row["kernel"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("kernel"))?,
+                num_sms: int("num_sms")?,
+            })
+        })
+        .collect()
+}
+
 impl MoeTables {
     /// Reads `<dir>/moe-tables.json`.
     pub fn open(dir: &Path) -> Result<Self> {
         let path = dir.join(MOE_TABLES_FILE);
-        let text = std::fs::read_to_string(&path)
-            .map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
-        let json: Value = serde_json::from_str(&text)
-            .map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+        let json = read_json(&path)?;
         let bad = |what: &str| Error::new(format!("{}: {what}", path.display()));
         let int = |row: &Value, key: &str| row[key].as_i64().ok_or_else(|| bad(key));
         let hash =
             |row: &Value, key: &str| row[key].as_str().map(str::to_owned).ok_or_else(|| bad(key));
-        let gemm = |key: &str| -> Result<Vec<GemmRow>> {
-            json[key]
-                .as_array()
-                .ok_or_else(|| bad(key))?
-                .iter()
-                .map(|row| {
-                    Ok(GemmRow {
-                        lo: int(row, "lo")?,
-                        hi: int(row, "hi")?,
-                        kernel: hash(row, "kernel")?,
-                        num_sms: int(row, "num_sms")?,
-                    })
-                })
-                .collect()
-        };
+        let gemm = |key: &str| gemm_rows(&path, &json[key], key);
         let process_input = json["process_input"]
             .as_array()
             .ok_or_else(|| bad("process_input"))?
@@ -367,6 +387,47 @@ impl MoeTables {
             w2: gemm("w2")?,
             process_input,
         })
+    }
+}
+
+/// The dispatch table of one dense GEMM shape: `HummingKernel.prepare_kernels`
+/// for a `HummingLinearKernel` layer of `shape_n` outputs and `shape_k`
+/// inputs (stream-K as the heuristic chose it), taken from the reference's
+/// launches like the MoE tables.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenseTable {
+    pub shape_n: i64,
+    pub shape_k: i64,
+    pub rows: Vec<GemmRow>,
+}
+
+/// The dense GEMM tables of a route (`dense-tables.json`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DenseTables {
+    pub tables: Vec<DenseTable>,
+}
+
+impl DenseTables {
+    /// Reads `<dir>/dense-tables.json`.
+    pub fn open(dir: &Path) -> Result<Self> {
+        let path = dir.join(DENSE_TABLES_FILE);
+        let json = read_json(&path)?;
+        let bad = |what: &str| Error::new(format!("{}: {what}", path.display()));
+        let tables = json["layers"]
+            .as_array()
+            .ok_or_else(|| bad("no layers"))?
+            .iter()
+            .map(|t| {
+                let n = t["n"].as_i64().ok_or_else(|| bad("n"))?;
+                let k = t["k"].as_i64().ok_or_else(|| bad("k"))?;
+                Ok(DenseTable {
+                    shape_n: n,
+                    shape_k: k,
+                    rows: gemm_rows(&path, &t["rows"], &format!("[{n}, {k}]"))?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self { tables })
     }
 }
 
@@ -412,42 +473,95 @@ pub struct MoeDispatch {
     pub process_input: Tensor,
 }
 
-impl MoeDispatch {
-    /// Registers every kernel the tables name (from the kernels-aot output)
-    /// and builds the launcher tables with the returned ids.
-    pub fn register(kernels: &HummingKernels, tables: &MoeTables) -> Result<Self> {
-        let mut ids: HashMap<String, i64> = HashMap::new();
-        let mut gemm = |rows: &[GemmRow]| -> Result<LauncherTable> {
-            if rows.first().map(|r| r.lo) != Some(0) {
-                return Err(Error::new("GEMM table must start at m = 0"));
+/// Registers the kernels of GEMM `rows` (ids cached in `ids`) and builds
+/// their launcher table.
+fn gemm_table(
+    kernels: &HummingKernels,
+    rows: &[GemmRow],
+    ids: &mut HashMap<String, i64>,
+) -> Result<LauncherTable> {
+    if rows.first().map(|r| r.lo) != Some(0) {
+        return Err(Error::new("GEMM table must start at m = 0"));
+    }
+    let mut values = Vec::with_capacity(rows.len() * 4);
+    let mut block_m = Vec::with_capacity(rows.len());
+    for row in rows {
+        let kernel = kernels.by_hash(GEMM_CLASS, &row.kernel)?;
+        let id = match ids.get(&row.kernel) {
+            Some(&id) => id,
+            None => {
+                let id = register("humming::register_kernel", &kernel.cubin_path())?;
+                ids.insert(row.kernel.clone(), id);
+                id
             }
-            let mut values = Vec::with_capacity(rows.len() * 4);
-            let mut block_m = Vec::with_capacity(rows.len());
-            for row in rows {
-                let kernel = kernels.by_hash(GEMM_CLASS, &row.kernel)?;
-                let id = match ids.get(&row.kernel) {
-                    Some(&id) => id,
-                    None => {
-                        let id = register("humming::register_kernel", &kernel.cubin_path())?;
-                        ids.insert(row.kernel.clone(), id);
-                        id
-                    }
-                };
-                let block = kernel.int_list_field("block_shape")?;
-                let Some(&m) = block.first() else {
-                    return Err(Error::new(format!("{}: empty block_shape", row.kernel)));
-                };
-                values.extend([row.lo, row.hi, id, row.num_sms]);
-                block_m.push((row.lo, row.hi, m));
-            }
-            let n = values.len() as i64;
-            Ok(LauncherTable {
-                configs: Tensor::from_slice(&values, &[n], Device::Cpu)?,
-                block_m,
-            })
         };
-        let w13 = gemm(&tables.w13)?;
-        let w2 = gemm(&tables.w2)?;
+        let block = kernel.int_list_field("block_shape")?;
+        let Some(&m) = block.first() else {
+            return Err(Error::new(format!("{}: empty block_shape", row.kernel)));
+        };
+        values.extend([row.lo, row.hi, id, row.num_sms]);
+        block_m.push((row.lo, row.hi, m));
+    }
+    let n = values.len() as i64;
+    Ok(LauncherTable {
+        configs: Tensor::from_slice(&values, &[n], Device::Cpu)?,
+        block_m,
+    })
+}
+
+/// The dense GEMM tables of the route, registered with the launcher, by
+/// `(shape_n, shape_k)`.
+#[derive(Debug)]
+pub struct DenseDispatch {
+    tables: HashMap<(i64, i64), LauncherTable>,
+}
+
+impl DenseDispatch {
+    /// Registers every kernel the tables name (ids cached in `ids`) and
+    /// builds their launcher tables.
+    fn register(
+        kernels: &HummingKernels,
+        tables: &DenseTables,
+        ids: &mut HashMap<String, i64>,
+    ) -> Result<Self> {
+        let mut out = HashMap::new();
+        for t in &tables.tables {
+            let table = gemm_table(kernels, &t.rows, ids)?;
+            if out.insert((t.shape_n, t.shape_k), table).is_some() {
+                return Err(Error::new(format!(
+                    "two dense tables for [{}, {}]",
+                    t.shape_n, t.shape_k
+                )));
+            }
+        }
+        Ok(Self { tables: out })
+    }
+
+    /// The `configs` table of a GEMM with `shape_n` outputs and `shape_k`
+    /// inputs.
+    pub fn configs(&self, shape_n: i64, shape_k: i64) -> Result<&Tensor> {
+        self.tables
+            .get(&(shape_n, shape_k))
+            .map(|t| &t.configs)
+            .ok_or_else(|| {
+                Error::new(format!(
+                    "no dense Humming table for [{shape_n}, {shape_k}] in {DENSE_TABLES_FILE}"
+                ))
+            })
+    }
+}
+
+impl MoeDispatch {
+    /// Registers every kernel the tables name (from the kernels-aot output;
+    /// GEMM ids cached in `ids`) and builds the launcher tables with the
+    /// returned ids.
+    fn register(
+        kernels: &HummingKernels,
+        tables: &MoeTables,
+        ids: &mut HashMap<String, i64>,
+    ) -> Result<Self> {
+        let w13 = gemm_table(kernels, &tables.w13, ids)?;
+        let w2 = gemm_table(kernels, &tables.w2, ids)?;
         let mut values = Vec::with_capacity(tables.process_input.len() * 4);
         for row in &tables.process_input {
             let id_of = |hash: &str| -> Result<i64> {
@@ -473,32 +587,63 @@ impl MoeDispatch {
     }
 }
 
+/// The Humming GEMMs of a route, registered with the launcher: the MoE
+/// tables, and the dense tables when the route has INT4 linear layers
+/// (routes whose linear layers are all FP16 have no `dense-tables.json`).
+#[derive(Debug)]
+pub struct HummingDispatch {
+    pub moe: MoeDispatch,
+    pub dense: DenseDispatch,
+}
+
+impl HummingDispatch {
+    /// Reads the tables of the kernels-aot output `dir` and registers every
+    /// kernel they name, each cubin once.
+    pub fn open(kernels: &HummingKernels, dir: &Path) -> Result<Self> {
+        let mut ids = HashMap::new();
+        let moe = MoeDispatch::register(kernels, &MoeTables::open(dir)?, &mut ids)?;
+        let dense = if dir.join(DENSE_TABLES_FILE).is_file() {
+            DenseDispatch::register(kernels, &DenseTables::open(dir)?, &mut ids)?
+        } else {
+            DenseDispatch {
+                tables: HashMap::new(),
+            }
+        };
+        Ok(Self { moe, dense })
+    }
+}
+
 /// `transform_humming_weight_scale` for group scales applied on B
 /// (`to_apply_on_c=False`, not blockwise, no MX/UMMA): the scale `[E, N, G]`
-/// transposed to `[E, G, N]`, with the channels of every run of 64 permuted
-/// as `ws.view(-1, 64)[:, perm_new]`, `perm_new[8i + c] = 8c + i`. The
-/// bytes of each element are kept.
+/// of `elem`-byte elements transposed to `[E, G, N]`, with the channels of
+/// every run of 64 permuted as `ws.view(-1, 64)[:, perm_new]`,
+/// `perm_new[8i + c] = 8c + i`. The bytes of each element are kept.
 pub fn permute_group_scales(
     bytes: &[u8],
     experts: usize,
     channels: usize,
     groups: usize,
+    elem: usize,
 ) -> Result<Vec<u8>> {
-    if bytes.len() != experts * channels * groups || channels % 64 != 0 {
+    if bytes.len() != experts * channels * groups * elem || channels % 64 != 0 || elem == 0 {
         return Err(Error::new(format!(
-            "{} scale bytes for [{experts}, {channels}, {groups}] (channels must be a multiple of 64)",
+            "{} scale bytes for [{experts}, {channels}, {groups}] of {elem} bytes \
+             (channels must be a multiple of 64)",
             bytes.len()
         )));
     }
+    let size = channels * groups * elem;
     let mut out = vec![0u8; bytes.len()];
     for e in 0..experts {
-        let src = &bytes[e * channels * groups..(e + 1) * channels * groups];
-        let dst = &mut out[e * channels * groups..(e + 1) * channels * groups];
+        let src = &bytes[e * size..(e + 1) * size];
+        let dst = &mut out[e * size..(e + 1) * size];
         for g in 0..groups {
             for col in 0..channels {
                 let (q, i, c) = (col / 64, (col % 64) / 8, col % 8);
                 let n = 64 * q + 8 * c + i;
-                dst[g * channels + col] = src[n * groups + g];
+                let to = (g * channels + col) * elem;
+                let from = (n * groups + g) * elem;
+                dst[to..to + elem].copy_from_slice(&src[from..from + elem]);
             }
         }
     }
@@ -508,6 +653,22 @@ pub fn permute_group_scales(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_shapes_are_read_from_lists_and_tuples() {
+        let kernel = |shape: &str| HummingKernel {
+            dir: PathBuf::from("k"),
+            class: GEMM_CLASS.to_owned(),
+            name: "humming".to_owned(),
+            kernel_expr: String::new(),
+            fields: BTreeMap::from([("block_shape".to_owned(), shape.to_owned())]),
+        };
+        let field = |shape: &str| kernel(shape).int_list_field("block_shape");
+        assert_eq!(field("[16, 256, 32]").unwrap(), [16, 256, 32]);
+        assert_eq!(field("(8, 64, 256)").unwrap(), [8, 64, 256]);
+        assert!(field("8, 64, 256").is_err());
+        assert!(field("(8, 64]").is_err());
+    }
 
     /// The torch indexing of `transform_humming_weight_scale`, written out.
     fn reference_permutation(bytes: &[u8], e: usize, n: usize, g: usize) -> Vec<u8> {
@@ -536,17 +697,31 @@ mod tests {
         let (e, n, g) = (2, 128, 3);
         let bytes: Vec<u8> = (0..e * n * g).map(|i| (i * 7 % 251) as u8).collect();
         assert_eq!(
-            permute_group_scales(&bytes, e, n, g).unwrap(),
+            permute_group_scales(&bytes, e, n, g, 1).unwrap(),
             reference_permutation(&bytes, e, n, g)
         );
-        assert!(permute_group_scales(&bytes[1..], e, n, g).is_err());
+        assert!(permute_group_scales(&bytes[1..], e, n, g, 1).is_err());
+    }
+
+    #[test]
+    fn two_byte_scales_move_as_whole_elements() {
+        let (e, n, g) = (1, 64, 2);
+        // Element j holds the bytes (j, 255 - j) of a little-endian u16.
+        let elems: Vec<u8> = (0..e * n * g).map(|i| i as u8).collect();
+        let bytes: Vec<u8> = elems.iter().flat_map(|&j| [j, 255 - j]).collect();
+        let expected: Vec<u8> = reference_permutation(&elems, e, n, g)
+            .iter()
+            .flat_map(|&j| [j, 255 - j])
+            .collect();
+        assert_eq!(permute_group_scales(&bytes, e, n, g, 2).unwrap(), expected);
+        assert!(permute_group_scales(&bytes, e, n, g, 1).is_err());
     }
 
     #[test]
     fn template_expressions_compare_without_whitespace() {
         assert_eq!(
             compact("weight_repack_nk<\n    4,\n    16,\n    1,\n    0,\n    0,\n    0,\n    0,\n    0,\n    0>"),
-            compact(REPACK_FP4_EXPR)
+            compact(REPACK_4BIT_EXPR)
         );
     }
 }
