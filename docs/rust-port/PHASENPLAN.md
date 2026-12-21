@@ -100,7 +100,7 @@ Abgeschlossen am 2026-12-21. Ergebnis, offene Bestätigungen und Übertrag in sp
 
 ### Phase 4 – TP4 / DCP2
 
-Plan freigegeben am 2026-12-21: [PLAN-PHASE4.md](PLAN-PHASE4.md). Ohne vier GPUs werden die Bausteine 1 bis 8 und 10 gebaut; Baustein 9 (Parität auf 4 × T10) folgt mit der Hardware.
+Plan freigegeben am 2026-12-21: [PLAN-PHASE4.md](PLAN-PHASE4.md). Ohne vier GPUs werden die Bausteine 1 bis 8 und 10 gebaut; Baustein 9 (Parität auf 4 × T10) folgt mit der Hardware. Befund: [BEFUND-PHASE4.md](BEFUND-PHASE4.md). Stand je Profil, über alle Phasen: [STATUS.md](STATUS.md).
 
 - Nur mit Zugang zu 4 × T10. Ohne diese Hardware wird die Phase gebaut und als „nicht validiert“ geführt.
 

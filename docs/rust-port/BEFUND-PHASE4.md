@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5, Baustein 6 (KV und Slot-Mapping mit DCP im Runner) in §6, Baustein 7 (Humming-Tabellen und Kernel für TP4) in §7, Baustein 8 (simuliertes TP4 auf ki-rig) in §8.
+Stand: 2026-12-21. Phase 4 hat begonnen; Plan und Entscheidungen stehen in [PLAN-PHASE4.md](PLAN-PHASE4.md). Dieser Bericht hält zuerst die Inventur fest (Baustein 1) und wird je Baustein ergänzt. Baustein 2 (Lader TP4) steht in §2, Baustein 3 (Kollektive) in §3, Baustein 4 (QSA mit DCP2) in §4, Baustein 5 (Indexer mit DCP2) in §5, Baustein 6 (KV und Slot-Mapping mit DCP im Runner) in §6, Baustein 7 (Humming-Tabellen und Kernel für TP4) in §7, Baustein 8 (simuliertes TP4 auf ki-rig) in §8, Baustein 10 (Doku und Status je Profil) in §9. Baustein 9 wartet auf vier GPUs.
 
 Ohne vier GPUs ist hier nichts gemessen. Alles über die Referenz ist aus ihrem Code gelesen.
 
@@ -161,13 +161,13 @@ Alle Zweige mit `VLLM_QWEN4_SM75_TUNING` sind in `safe` aus. Dazu gehören die g
 
 | Bereich | Stand | Baustein |
 |---|---|---|
-| Rangstart | `run_ranks(n)` startet n Prozesse, einen je Gerät. Zwei Ränge je GPU (simuliertes TP4) brauchen den Test-Kommunikator, da NCCL das ablehnt. Der Kommunikator ist da (§3.3), die Verdrahtung im Runner folgt in Baustein 8 | 3, 8 |
+| Rangstart | `run_ranks(n)` startet n Prozesse, einen je Gerät. Zwei Ränge je GPU (simuliertes TP4) brauchen den Test-Kommunikator, da NCCL das ablehnt. Der Kommunikator ist da (§3.3) und im Runner verdrahtet, nur mit Feature `sim-tp` (§8) | 3, 8 |
 | Gewichtsschnitte | über `tp.world` allgemein. KV-Replikation `tp.rank / (world / kv_heads)` wie `linear.py:1356`. Für NVFP4 und INT4 in allen vier Rängen byteweise bestätigt (§2) | 2 |
 | Custom-AR-Regel für mehr als 2 GPUs | vorhanden | – |
 | Untergruppen (DCP) | vorhanden: `dcp_group_ranks`, `GroupCommunicator` (§3.1) | 3 |
 | `all_gather` auf dim 1, `reduce_scatter` | vorhanden, bitgleich zur DCP-Gruppe der Referenz (§3.1) | 3 |
-| QSA mit DCP | vorhanden: `forward_qsa_dcp` und `dcp.rs`, bitgleich zur Referenz auf synthetischen Daten (§4). `QsaLayer` leitet mit DCP dorthin (§6); mit Modellgewichten läuft das erst in Baustein 8 | 4, 6, 8 |
-| Indexer | vorhanden: komprimierter Cache mit 2B/c Zeilen je Block, Slots, Logits-Budget je TP-Größe (32 MB bei TP2, 512 MB bei TP4), Auswahl mit `tune_sm75`-Teilung für 2 und 4 Ränge; bitgleich zur Referenz bis auf die Gleichstände von `persistent_topk` (§5). Im Runner verdrahtet: komprimierte Seite und Slots mit DCP aus dem KV-Layout (§6) | 5, 6 |
+| QSA mit DCP | vorhanden: `forward_qsa_dcp` und `dcp.rs`, bitgleich zur Referenz auf synthetischen Daten (§4). `QsaLayer` leitet mit DCP dorthin (§6). Mit Modellgewichten im simulierten TP4 bitgleich zur simulierten Referenz, mit dem Kontext der Korrektur wie im Server (§8) | 4, 6, 8 |
+| Indexer | vorhanden: komprimierter Cache mit 2B/c Zeilen je Block, Slots, Logits-Budget je TP-Größe (32 MB bei TP2, 512 MB bei TP4), Auswahl mit `tune_sm75`-Teilung für 2 und 4 Ränge; bitgleich zur Referenz bis auf die Gleichstände von `persistent_topk` (§5). Im Runner verdrahtet: komprimierte Seite und Slots mit DCP aus dem KV-Layout (§6), in Kernel-Seiten zu B/c Zeilen wie der Server (§8.2) | 5, 6, 8 |
 | Slot-Mapping mit DCP, Blocktabelle mit 2B | vorhanden: KV-Layout, Blocktabelle und Slot-Mapping gleich dem Planer und dem Slot-Kernel der Referenz für TP4/DCP2 (§6). Die Blockzahl bleibt vorgegeben (statischer KV) | 6 |
 | Humming-Tabellen TP4 | NVFP4-Experten in TP4-Form: Rezept, 25 Kernel und Tabellen aus einem Golden-Lauf, bitgleich zur Referenz (§7); FP8-Experten aus Phase 3, Baustein 11. Beide für 68 SMs (2080 Ti); die Tabellen der T10 folgen in Baustein 9 | 7, 9 |
 | DCP im Code | Gruppen und Kollektive (§3), QSA-Attention (§4), Indexer (§5), KV-Layout, Slot-Mapping, DCP-Gruppe in Rang und Runner (§6) | 3–6 |
@@ -710,3 +710,19 @@ Beide Befunde traten erst im Lauf mit Modellgewichten zutage. Der Port bricht ab
   - Kernel und Humming-Tabellen gelten für 68 SMs (2080 Ti).
   - Vom Warm-up der Referenz bildet der Port nur nach, was nach dem Start bleibt: die Variante der DCP-Korrektur. Andere Wirkungen des Dummy-Laufs sind nicht nachgebildet; der Lauf zeigt keine.
   - Status der Route `4xT10/…/nvfp4/dflash2-fp8kv-1x1M-text-image`: „gebaut, nicht validiert“.
+
+## 9. Doku und Status je Profil (Baustein 10)
+
+- **[STATUS.md](STATUS.md)** führt den Stand des Ports für alle 12 validierten Profile von Qwen4-35B-A3B der Referenz (Tag `v0.3.5-post8`), nicht nur für die sechs 4×T10-Profile dieser Phase. Die Phasen 2 und 3 standen bisher nur in ihren Befunden.
+- **Begriffe:** „Parität gemessen“ (mit Hardware und Einstellung), „gebaut, nicht validiert“ und „noch nicht gebaut“ (mit der Phase, die die Teile bringt). Was allen Profilen fehlt, steht einmal vorn: Server und Scheduler (Phase 5), DFlash2 und die Modi (Phase 6), Launcher (Phase 7).
+- **4 × T10:**
+  - Alle sechs Profile stehen auf „gebaut, nicht validiert“, wie PLAN-PHASE4 §6 es ohne vier GPUs vorsieht.
+  - Für das NVFP4-Profil 1×1M ist der simulierte Lauf aus §8 vermerkt, mit seinen Abweichungen (`max_model_len` 262 144, 1 GiB KV je Rang).
+  - Die FP8-Profile sind ohne Checkpoint nur Kernel für Kernel geprüft (Entscheidung 4).
+  - Profile mit mehreren Anfragen brauchen zusätzlich Phase 5.
+- **Experimentelle Profile** (DCP1, Looped Qwen4) behalten den Status der Referenz; der Port baut sie nicht eigens.
+- **Nachgeführt:**
+  - die Standtabelle in §1.9;
+  - der Verweis in [PHASENPLAN.md](PHASENPLAN.md) unter Phase 4;
+  - `rust/README.md`: Verweis auf STATUS.md und die Crate-Tabelle mit allen vier Crates (bisher stand nur `vllm-sys` darin).
+- **Profile der Referenz** unter `profiles/` bleiben unverändert. Ihre READMEs beschreiben die Referenz und ihre Messwerte, nicht den Port.

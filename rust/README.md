@@ -4,13 +4,16 @@
 
 Rust-Port von **vLLM 2080 Ti Definitive Edition** (github.com/weicj/vLLM-2080Ti-Definitive). Er basiert auf upstream vLLM (github.com/vllm-project/vllm), Lizenz Apache-2.0.
 
-Plan und Architektur stehen in [`docs/rust-port/`](../docs/rust-port/), vor allem in `PHASENPLAN.md` und `ARCHITECTURE.md`.
+Plan und Architektur stehen in [`docs/rust-port/`](../docs/rust-port/), vor allem in `PHASENPLAN.md` und `ARCHITECTURE.md`. Welches Profil der Referenz der Port wie weit abdeckt, steht in [`STATUS.md`](../docs/rust-port/STATUS.md).
 
 ## Crates
 
 | Crate | Inhalt |
 |---|---|
 | `vllm-sys` | C-ABI zu libtorch 2.14.0+cu130 (CMake-Shim `cpp/`) und zu den Kernel-Bibliotheken des Referenz-Images. **Einziges Crate mit `unsafe`**; jeder Block hat einen `SAFETY`-Kommentar. |
+| `vllm-loader` | Zugriff auf Checkpoints: safetensors, Namensindex über ein Checkpoint-Verzeichnis, ganze und geschnittene Lesevorgänge (die TP-Schnitte der Lader von vLLM). |
+| `vllm-model` | Das Qwen4-Exp-Textmodell der Paritätsrouten auf einem TP-Rang: Konfiguration, Gewichte, Forward, Sampler. |
+| `vllm-runner` | Der Model-Runner der Paritätsrouten: KV-Cache, Eingaben je Schritt, Erzeugung mit dem Sampler, das Paritätswerkzeug `rustport-parity`. |
 
 `vllm-sys` lädt vLLM `_C`, `_moe_C` und den Humming-Launcher aus dem Referenz-Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`. Python wird dafür nicht benötigt. Geladen wird eine Bibliothek nur, wenn ihr SHA-256 mit dem Wert in `src/library.rs` übereinstimmt.
 
