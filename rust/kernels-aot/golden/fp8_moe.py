@@ -14,7 +14,10 @@ reference's own FP8 MoE path on synthetic weights in one process on one GPU:
 - `RoutedExperts.forward_modular` on fixed inputs and routings.
 
 The experts have the shapes of one rank: `--intermediate` is
-`intermediate_size_per_partition` (256 for TP2, 128 for TP4 of Qwen4-35B-A3B).
+`intermediate_size_per_partition`. The FP8 checkpoint has routes only for
+4 x T10 (profiles/4xT10/qwen4-35b-a3b/fp8: TP4 with DCP2, which leaves the
+MoE alone), so the default is one TP4 rank of Qwen4-35B-A3B (512 / 4 = 128),
+with the routes' MAX_BATCHED_TOKENS of 4096.
 
 Writes to OUT:
   golden.safetensors  per case <m>: x.<m> (fp16 [m, H]), ids.<m> (int32
@@ -74,7 +77,8 @@ def main() -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--experts", type=int, default=256)
     ap.add_argument("--hidden", type=int, default=2048)
-    ap.add_argument("--intermediate", type=int, default=256)
+    ap.add_argument("--intermediate", type=int, default=128)
+    ap.add_argument("--max-batched-tokens", type=int, default=4096)
     ap.add_argument("--top-k", type=int, default=8)
     ap.add_argument("--seed", type=int, default=20261221)
     ap.add_argument("--port", type=int, default=29517)
@@ -88,18 +92,23 @@ def main() -> int:
     from vllm.forward_context import set_forward_context
     from vllm.model_executor.layers.fused_moe.layer import FusedMoEFactory
     from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.v1.worker.workspace import init_workspace_manager
 
     tape = sys.modules.get("rp_tape")
 
     torch.cuda.set_device(0)
     device = torch.device("cuda", 0)
     vllm_config = VllmConfig()
+    vllm_config.scheduler_config.max_num_batched_tokens = args.max_batched_tokens
     with set_current_vllm_config(vllm_config):
         init_distributed_environment(
             world_size=1, rank=0, local_rank=0,
             distributed_init_method=f"tcp://127.0.0.1:{args.port}", backend="nccl",
         )
         initialize_model_parallel(1, 1)
+        # GPUModelRunner.__init__ does this; the modular kernel takes its
+        # buffers from the workspace manager.
+        init_workspace_manager(device)
         quant = Fp8Config.from_config({
             "quant_method": "fp8",
             "activation_scheme": "dynamic",
@@ -150,6 +159,7 @@ def main() -> int:
         tensors = dict(loaded)
         tensors.update(converted)
         meta = {"experts": E, "hidden": H, "intermediate": I, "top_k": K, "seed": args.seed,
+                "max_batched_tokens": args.max_batched_tokens,
                 "backend": backend,
                 "parameters": {n: [list(p.shape), str(p.dtype)] for n, p in experts.named_parameters()},
                 "converted": {n: [list(t.shape), str(t.dtype)] for n, t in converted.items()},

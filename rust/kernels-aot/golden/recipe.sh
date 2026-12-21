@@ -30,13 +30,13 @@ rm -rf "$route/humming" "$out/humming"
 run() {
   docker run --rm --runtime nvidia -e NVIDIA_VISIBLE_DEVICES=none -e CUDA_VISIBLE_DEVICES= \
     -e HOME=/tmp --user "$(id -u):$(id -g)" \
-    -v "$tools:/tools:ro" -v "$run_dir:/run:ro" -v "$route:/route" -v "$out:/out" \
+    -v "$tools:/tools:ro" -v "$run_dir:/golden-run:ro" -v "$route:/route" -v "$out:/out" \
     --entrypoint "$1" "$image" "${@:2}"
 }
 
-run python3 /tools/humming/collect.py --dest /route/humming /run
+run python3 /tools/humming/collect.py --dest /route/humming /golden-run
 run python3 /tools/humming/build.py --out /out/humming --jobs "$jobs" /route/humming
-tapes=$(cd "$run_dir" && find trace/tape -name 'step*.jsonl' | sort | sed 's|^|/run/|')
+tapes=$(cd "$run_dir" && find trace/tape -name 'step*.jsonl' | sort | sed 's|^|/golden-run/|')
 [[ -n $tapes ]] || { echo "no op tapes in $run_dir/trace/tape" >&2; exit 3; }
 # shellcheck disable=SC2086
 run python3 /tools/humming/moe_tables.py --cubins /out/humming --mode golden \

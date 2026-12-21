@@ -1,0 +1,183 @@
+{
+ "modes": [
+  "golden"
+ ],
+ "source": [
+  "fp8-moe-1024/rank0/step1.jsonl",
+  "fp8-moe-128/rank0/step1.jsonl",
+  "fp8-moe-16/rank0/step1.jsonl",
+  "fp8-moe-1/rank0/step1.jsonl",
+  "fp8-moe-2048/rank0/step1.jsonl",
+  "fp8-moe-256/rank0/step1.jsonl",
+  "fp8-moe-2/rank0/step1.jsonl",
+  "fp8-moe-37/rank0/step1.jsonl",
+  "fp8-moe-3/rank0/step1.jsonl",
+  "fp8-moe-4096/rank0/step1.jsonl",
+  "fp8-moe-512/rank0/step1.jsonl",
+  "fp8-moe-64/rank0/step1.jsonl",
+  "fp8-moe-8/rank0/step1.jsonl"
+ ],
+ "launches": 39,
+ "w13": [
+  {
+   "lo": 0,
+   "hi": 16,
+   "kernel": "21b4a146820adc750237f012333c79cf",
+   "num_sms": 68
+  },
+  {
+   "lo": 16,
+   "hi": 32,
+   "kernel": "de649cc5f9700532f84ee61eb4371f7a",
+   "num_sms": 68
+  },
+  {
+   "lo": 32,
+   "hi": 64,
+   "kernel": "c3a25ee7ab036a2e09d81f99356baccc",
+   "num_sms": 68
+  },
+  {
+   "lo": 64,
+   "hi": 1840,
+   "kernel": "54837d24bd26a0e807cef2c7650f43b4",
+   "num_sms": 68
+  },
+  {
+   "lo": 1840,
+   "hi": 3680,
+   "kernel": "5a82b8036d32f41498013e4b3c808ba0",
+   "num_sms": 68
+  },
+  {
+   "lo": 3680,
+   "hi": 4096,
+   "kernel": "fb314e068a441426d497fb6af919a88a",
+   "num_sms": 68
+  },
+  {
+   "lo": 4096,
+   "hi": 7360,
+   "kernel": "0d253302a2140c121d4b8f6e026dafb7",
+   "num_sms": 68
+  },
+  {
+   "lo": 7360,
+   "hi": 16384,
+   "kernel": "e8392b5a8f96667484a942fef700f13a",
+   "num_sms": 68
+  },
+  {
+   "lo": 16384,
+   "hi": 22016,
+   "kernel": "1e3d7a7431853f606cb3fd2bd3a6bbcc",
+   "num_sms": 68
+  },
+  {
+   "lo": 22016,
+   "hi": 1073741824,
+   "kernel": "e65b5d5c1202b1f14d2e76d2c0589f60",
+   "num_sms": 68
+  }
+ ],
+ "w2": [
+  {
+   "lo": 0,
+   "hi": 1,
+   "kernel": "6ab883da71df05a8f95e564896a27091",
+   "num_sms": 32
+  },
+  {
+   "lo": 1,
+   "hi": 2,
+   "kernel": "6ab883da71df05a8f95e564896a27091",
+   "num_sms": 64
+  },
+  {
+   "lo": 2,
+   "hi": 4,
+   "kernel": "1907fd6c3b4494996187bf06da6bbfc0",
+   "num_sms": 64
+  },
+  {
+   "lo": 4,
+   "hi": 8,
+   "kernel": "16302f7a2cc2a615b18d907ab6e490b4",
+   "num_sms": 64
+  },
+  {
+   "lo": 8,
+   "hi": 16,
+   "kernel": "d061868fe45c6083e6bdc0675a9d506a",
+   "num_sms": 64
+  },
+  {
+   "lo": 16,
+   "hi": 1840,
+   "kernel": "d061868fe45c6083e6bdc0675a9d506a",
+   "num_sms": 68
+  },
+  {
+   "lo": 1840,
+   "hi": 3680,
+   "kernel": "1898987bfc6fb25572839695ad9639ec",
+   "num_sms": 68
+  },
+  {
+   "lo": 3680,
+   "hi": 4096,
+   "kernel": "0eda11dbd7ffba87f66f8602f767740e",
+   "num_sms": 68
+  },
+  {
+   "lo": 4096,
+   "hi": 7360,
+   "kernel": "9f6c0e84c10a74108f83b544c90b1c6d",
+   "num_sms": 68
+  },
+  {
+   "lo": 7360,
+   "hi": 16384,
+   "kernel": "b83bf04e6eb6ff822268537902661bfb",
+   "num_sms": 68
+  },
+  {
+   "lo": 16384,
+   "hi": 22016,
+   "kernel": "1d3c1d2cd1b2aacbb3a4b0bebb35a536",
+   "num_sms": 68
+  },
+  {
+   "lo": 22016,
+   "hi": 1073741824,
+   "kernel": "f3250a6a06ec3043d6a3de349d397432",
+   "num_sms": 68
+  }
+ ],
+ "process_input": [
+  {
+   "lo": 0,
+   "hi": 1,
+   "primary": "7efc8a0413ca52d04657322aca48d120",
+   "secondary": null
+  },
+  {
+   "lo": 1,
+   "hi": 3,
+   "primary": "6c2947b1b566beaf94c36a5a3307e806",
+   "secondary": null
+  },
+  {
+   "lo": 3,
+   "hi": 7,
+   "primary": "18a469d2eb51d123568ded68c97701fd",
+   "secondary": null
+  },
+  {
+   "lo": 7,
+   "hi": 1073741824,
+   "primary": "2204f660606a809d4047499f97f28012",
+   "secondary": null
+  }
+ ]
+}

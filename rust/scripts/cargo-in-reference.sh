@@ -45,7 +45,7 @@
 #                       run, mounted likewise (default target/aot-fp8)
 #   RUSTPORT_GOLDEN_FP8 output of kernels-aot/golden/fp8_moe.py, mounted
 #                       likewise (default
-#                       ~/rustport/golden/fp8-experts-tp2/out)
+#                       ~/rustport/golden/fp8-experts-tp4/out)
 #   RUSTPORT_REFERENCE_CACHE
 #                       cache directory of the reference run (Triton cache,
 #                       FlashInfer JIT modules), mounted read-only at
@@ -101,7 +101,7 @@ fp8_aot=${RUSTPORT_AOT_FP8:-$workspace/target/aot-fp8}
 if [[ -d $fp8_aot ]]; then
     cache_args+=(-v "$fp8_aot:$fp8_aot:ro" -e RUSTPORT_AOT_FP8="$fp8_aot")
 fi
-fp8_golden=${RUSTPORT_GOLDEN_FP8:-$HOME/rustport/golden/fp8-experts-tp2/out}
+fp8_golden=${RUSTPORT_GOLDEN_FP8:-$HOME/rustport/golden/fp8-experts-tp4/out}
 if [[ -d $fp8_golden ]]; then
     cache_args+=(-v "$fp8_golden:$fp8_golden:ro" -e RUSTPORT_GOLDEN_FP8="$fp8_golden")
 fi

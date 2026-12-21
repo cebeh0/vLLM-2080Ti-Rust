@@ -1,0 +1,6 @@
+# Generated sources must stay byte-identical (Humming hashes kernel.cu; NVRTC
+# compiles exactly these bytes), as in ../routes/.gitattributes.
+*/humming/** -text
+# Humming generates the trailing blanks in these files.
+**/humming/kernels/** -whitespace
+**/humming/shims/** -whitespace

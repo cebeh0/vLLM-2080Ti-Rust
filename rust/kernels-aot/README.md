@@ -114,3 +114,28 @@ Zur Prüfung auf dem Zielrechner laden beide Beispiele alles:
    Routendaten, wie die Cubins selbst; die Heuristik ist nicht portiert. Die
    Tabellen der Routen sind bisher nur für den Modus `parity` (`safe`)
    erfasst.
+
+## Golden-Läufe (ohne Route)
+
+Für Kernelwege ohne Checkpoint auf dem Testrechner führt `golden/` den
+Referenzcode in einem Prozess auf synthetischen Daten aus (Phase 3,
+Baustein 11: die FP8-Experten).
+
+1. `golden/run.sh <lauf> <skript.py>` startet das Skript im Referenz-Image
+   auf GPU 0. Beide Test-Hooks sind geladen: der Mitschnitt
+   (`capture/sitecustomize.py`) und das Op-Tape
+   (`parity/tape/sitecustomize.py`). Die Ausgabe
+   `~/rustport/golden/<lauf>/` hat das Layout eines Mitschnitts (`env.txt`
+   mit `mode=golden`, `trace/humming`, `humming/cache`), dazu `trace/tape`
+   und unter `out/` die Golden-Daten des Skripts.
+2. `golden/recipe.sh <lauf-dir> golden/<lauf> <ausgabe>` schreibt das
+   Humming-Rezept nach `golden/<lauf>/humming/` (eingecheckt wie bei einer
+   Route), liest die Dispatch-Tabellen aus den Tapes und baut die Cubins
+   ohne GPU nach `<ausgabe>/humming`. Jede Cubin wird gegen die Referenz
+   geprüft.
+
+`golden/fp8_moe.py` lässt `Fp8MoEMethod` (Humming-Backend) einen Rang der
+FP8-Route (4 × T10, TP4) auf synthetischen Block-FP8-Gewichten rechnen.
+Die Golden-Daten (rund 0,4 GB je Lauf) bleiben auf dem Testrechner;
+`tests/fp8_experts.rs` im Crate `vllm-model` liest sie über
+`RUSTPORT_GOLDEN_FP8` und die Kernel über `RUSTPORT_AOT_FP8`.

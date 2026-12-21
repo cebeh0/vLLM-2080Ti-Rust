@@ -5,7 +5,8 @@
 //! The FP8 routed experts against golden data of the reference (Phase 3,
 //! Baustein 11). Without an FP8 checkpoint, `kernels-aot/golden/fp8_moe.py`
 //! runs the reference's FP8 MoE path (`Fp8MoEMethod` on the Humming backend)
-//! on synthetic block-FP8 weights in the shapes of one TP2 rank and records
+//! on synthetic block-FP8 weights in the shapes of one TP4 rank (the FP8
+//! checkpoint has routes only for 4 x T10, TP4 with DCP2) and records
 //! the loaded parameters, the converted ones and the experts' output for
 //! fixed inputs and routings (`RUSTPORT_GOLDEN_FP8`). Its Humming kernels and
 //! dispatch tables are the kernels-aot output `RUSTPORT_AOT_FP8`.
@@ -35,8 +36,8 @@ use vllm_sys::{cuda, DType, Device, Tensor};
 const EXPERT_TOLERANCE: f32 = 1.0 / 256.0;
 
 const DEVICE: i32 = 0;
-/// The golden data are one rank of TP2.
-const WORLD: usize = 2;
+/// The golden data are one rank of TP4.
+const WORLD: usize = 4;
 
 /// The golden run's output (`golden.safetensors`, `golden.json`).
 fn golden_dir() -> PathBuf {
@@ -116,7 +117,7 @@ fn fp8_experts_match_the_reference_golden_data() {
             shape.hidden as i64,
             usize_of(&meta, "top_k") as i64
         ),
-        "golden shapes are not one TP2 rank of the model"
+        "golden shapes are not one TP4 rank of the model"
     );
 
     let aot = fp8_aot_dir().join("humming");
