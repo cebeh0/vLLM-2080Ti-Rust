@@ -108,6 +108,13 @@ fn f16_input(case: usize, rank: usize, numel: usize) -> Vec<f16> {
         .collect()
 }
 
+fn f16_values(bytes: &[u8]) -> Vec<f16> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| f16::from_le_bytes([c[0], c[1]]))
+        .collect()
+}
+
 fn f16_bytes(values: &[f16]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -155,6 +162,12 @@ fn tp4_rank(group: &ProcessGroup) -> Vec<String> {
         all.iter().all(|b| b.as_slice() == bytes)
     };
 
+    // The ranks' inputs as they were sent. The expected sums start from the
+    // exchanged bytes: in the release profile the other ranks' inputs,
+    // recomputed here, differed from the sent ones in the last bit
+    // (presumably `sin` folded at compile time).
+    let inputs_of = |input: &Tensor| group.all_gather(&tensor_bytes(input)).unwrap();
+
     // All-reduce of [T, 2048] fp16: the rank-order sum, rounded to fp16 after
     // every add like aten::add.
     for (case, tokens) in [(0usize, 1i64), (1, 7), (2, 2048)] {
@@ -164,9 +177,10 @@ fn tp4_rank(group: &ProcessGroup) -> Vec<String> {
         let input = Tensor::from_slice(&mine, &shape, dev).unwrap();
         let output = tp.all_reduce(&input).unwrap();
         cuda::synchronize(device).unwrap();
-        let mut want = f16_input(case, 0, numel);
-        for r in 1..TP4 {
-            for (acc, x) in want.iter_mut().zip(f16_input(case, r, numel)) {
+        let parts: Vec<Vec<f16>> = inputs_of(&input).iter().map(|b| f16_values(b)).collect();
+        let mut want = parts[0].clone();
+        for part in &parts[1..] {
+            for (acc, x) in want.iter_mut().zip(part) {
                 *acc = f16::from_f32(acc.to_f32() + x.to_f32());
             }
         }
@@ -191,9 +205,17 @@ fn tp4_rank(group: &ProcessGroup) -> Vec<String> {
         let input = Tensor::from_slice(&mine, &[3, 5], dev).unwrap();
         let output = tp.all_reduce(&input).unwrap();
         cuda::synchronize(device).unwrap();
-        let mut want = input_values(3, 0, numel);
-        for r in 1..TP4 {
-            for (acc, x) in want.iter_mut().zip(input_values(3, r, numel)) {
+        let parts: Vec<Vec<f32>> = inputs_of(&input)
+            .iter()
+            .map(|b| {
+                b.chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect()
+            })
+            .collect();
+        let mut want = parts[0].clone();
+        for part in &parts[1..] {
+            for (acc, x) in want.iter_mut().zip(part) {
                 *acc += x;
             }
         }
@@ -210,7 +232,7 @@ fn tp4_rank(group: &ProcessGroup) -> Vec<String> {
         let input = Tensor::from_slice(&mine, &[2, 1000], dev).unwrap();
         let output = tp.all_gather(&input, -1).unwrap();
         cuda::synchronize(device).unwrap();
-        let parts: Vec<Vec<f16>> = (0..TP4).map(|r| f16_input(4, r, rows * cols)).collect();
+        let parts: Vec<Vec<f16>> = inputs_of(&input).iter().map(|b| f16_values(b)).collect();
         let mut want = Vec::with_capacity(TP4 * rows * cols);
         for row in 0..rows {
             for part in &parts {
@@ -234,8 +256,9 @@ fn tp4_rank(group: &ProcessGroup) -> Vec<String> {
         let output = dcp.all_gather(&input, 1).unwrap();
         cuda::synchronize(device).unwrap();
         let first = rank - rank % 2;
-        let parts: Vec<Vec<f16>> = (first..first + 2)
-            .map(|r| f16_input(5, r, 3 * 4 * 8))
+        let parts: Vec<Vec<f16>> = inputs_of(&input)[first..first + 2]
+            .iter()
+            .map(|b| f16_values(b))
             .collect();
         let mut want = Vec::new();
         for t in 0..3 {
