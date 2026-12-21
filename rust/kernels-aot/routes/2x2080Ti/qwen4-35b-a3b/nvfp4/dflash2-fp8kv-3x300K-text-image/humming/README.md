@@ -22,6 +22,10 @@ Die 25 Kernel und ihre Cubins sind dieselben wie in der Route
 `dflash2-fp8kv-1x1M-text-image`; nur `runtime.json` nennt hier allein den
 Modus `parity`.
 
-`moe-tables.json` fehlt noch. Die MoE-Dispatch-Tabellen liest
-`kernels-aot/humming/moe_tables.py` aus Op-Tapes; Baustein 2 der Phase 5
-zeichnet sie auf dieser Route mit mehreren Anfragen je Schritt auf.
+`moe-tables.json` hält die MoE-Dispatch-Tabellen der Referenz (w13, w2,
+process_input) mit den Kerneln als Hash. `kernels-aot/humming/moe_tables.py`
+hat sie im Modus `parity` aus dem Tape-Lauf `p5-b2-moe-fp8kv3x` (`short-sky-blue`, Prefill
+und ein Decode, beide Ränge) gelesen. Die
+Tabellen sind dieselben wie in der Route `dflash2-fp8kv-1x1M-text-image`:
+Humming baut sie beim Start je Schicht, unabhängig von der Zahl der
+Anfragen. `build.py` kopiert die Datei in die Ausgabe.

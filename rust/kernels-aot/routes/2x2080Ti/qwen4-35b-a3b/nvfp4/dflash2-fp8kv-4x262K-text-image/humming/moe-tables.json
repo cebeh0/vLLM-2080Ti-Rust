@@ -1,0 +1,204 @@
+{
+ "modes": [
+  "parity"
+ ],
+ "source": [
+  "multi-short/rank0/step1.jsonl",
+  "multi-short/rank0/step10.jsonl",
+  "multi-short/rank0/step11.jsonl",
+  "multi-short/rank0/step12.jsonl",
+  "multi-short/rank0/step13.jsonl",
+  "multi-short/rank0/step14.jsonl",
+  "multi-short/rank0/step15.jsonl",
+  "multi-short/rank0/step16.jsonl",
+  "multi-short/rank0/step17.jsonl",
+  "multi-short/rank0/step2.jsonl",
+  "multi-short/rank0/step3.jsonl",
+  "multi-short/rank0/step4.jsonl",
+  "multi-short/rank0/step5.jsonl",
+  "multi-short/rank0/step6.jsonl",
+  "multi-short/rank0/step7.jsonl",
+  "multi-short/rank0/step8.jsonl",
+  "multi-short/rank0/step9.jsonl",
+  "multi-short/rank1/step1.jsonl",
+  "multi-short/rank1/step10.jsonl",
+  "multi-short/rank1/step11.jsonl",
+  "multi-short/rank1/step12.jsonl",
+  "multi-short/rank1/step13.jsonl",
+  "multi-short/rank1/step14.jsonl",
+  "multi-short/rank1/step15.jsonl",
+  "multi-short/rank1/step16.jsonl",
+  "multi-short/rank1/step17.jsonl",
+  "multi-short/rank1/step2.jsonl",
+  "multi-short/rank1/step3.jsonl",
+  "multi-short/rank1/step4.jsonl",
+  "multi-short/rank1/step5.jsonl",
+  "multi-short/rank1/step6.jsonl",
+  "multi-short/rank1/step7.jsonl",
+  "multi-short/rank1/step8.jsonl",
+  "multi-short/rank1/step9.jsonl"
+ ],
+ "launches": 4080,
+ "w13": [
+  {
+   "lo": 0,
+   "hi": 8,
+   "kernel": "40c5b173f078bdc80ef5b5376e71344e",
+   "num_sms": 68
+  },
+  {
+   "lo": 8,
+   "hi": 16,
+   "kernel": "f8d0b9f07269203d332379f31506f6dc",
+   "num_sms": 68
+  },
+  {
+   "lo": 16,
+   "hi": 32,
+   "kernel": "955a0832925b8ed951cbfa68991da122",
+   "num_sms": 68
+  },
+  {
+   "lo": 32,
+   "hi": 1840,
+   "kernel": "94ac7d69caca95962a5ca3d6884f5b93",
+   "num_sms": 68
+  },
+  {
+   "lo": 1840,
+   "hi": 3680,
+   "kernel": "c41fbb505b81e7fd82b3086ee6d9cb11",
+   "num_sms": 68
+  },
+  {
+   "lo": 3680,
+   "hi": 4096,
+   "kernel": "c43e7ff91b5b139b46d258d99d31fbd2",
+   "num_sms": 68
+  },
+  {
+   "lo": 4096,
+   "hi": 7360,
+   "kernel": "f88573a2b4773a1aab2025ecacba22a0",
+   "num_sms": 68
+  },
+  {
+   "lo": 7360,
+   "hi": 16384,
+   "kernel": "fd1d59a8502e72aeba73922f0a9a25b9",
+   "num_sms": 68
+  },
+  {
+   "lo": 16384,
+   "hi": 22016,
+   "kernel": "cdabecc431985833b32b698ad7a1aedf",
+   "num_sms": 68
+  },
+  {
+   "lo": 22016,
+   "hi": 1073741824,
+   "kernel": "aeb71e1bc79136cf732d4a29be6629c3",
+   "num_sms": 68
+  }
+ ],
+ "w2": [
+  {
+   "lo": 0,
+   "hi": 1,
+   "kernel": "6f76535e7d9c648a71b64dfd1fa80465",
+   "num_sms": 32
+  },
+  {
+   "lo": 1,
+   "hi": 2,
+   "kernel": "6f76535e7d9c648a71b64dfd1fa80465",
+   "num_sms": 64
+  },
+  {
+   "lo": 2,
+   "hi": 4,
+   "kernel": "d4f986ef6f40e88533d7ba1ced8e58f3",
+   "num_sms": 64
+  },
+  {
+   "lo": 4,
+   "hi": 8,
+   "kernel": "ee7c5d4462d5da116a16910160c5863b",
+   "num_sms": 64
+  },
+  {
+   "lo": 8,
+   "hi": 16,
+   "kernel": "149502e38a25e440f940a8d5cbe1f560",
+   "num_sms": 64
+  },
+  {
+   "lo": 16,
+   "hi": 1840,
+   "kernel": "149502e38a25e440f940a8d5cbe1f560",
+   "num_sms": 68
+  },
+  {
+   "lo": 1840,
+   "hi": 3680,
+   "kernel": "a32b981504ed1a486a1aee9e9ce049b6",
+   "num_sms": 68
+  },
+  {
+   "lo": 3680,
+   "hi": 4096,
+   "kernel": "46d17e1ee8e84b603a51c3bc49f45adc",
+   "num_sms": 68
+  },
+  {
+   "lo": 4096,
+   "hi": 7360,
+   "kernel": "62b7b8af9eb69c348bfa09d6971484ec",
+   "num_sms": 68
+  },
+  {
+   "lo": 7360,
+   "hi": 16384,
+   "kernel": "19f7da12a28814e1e537a10d3f5846b2",
+   "num_sms": 68
+  },
+  {
+   "lo": 16384,
+   "hi": 22016,
+   "kernel": "8a2fde088dd4bb149f39bc1ae41f061b",
+   "num_sms": 68
+  },
+  {
+   "lo": 22016,
+   "hi": 1073741824,
+   "kernel": "6efad63a751de600067258d7bbc5c55f",
+   "num_sms": 68
+  }
+ ],
+ "process_input": [
+  {
+   "lo": 0,
+   "hi": 1,
+   "primary": "0b26ab8771383c908762413b41d95e0a",
+   "secondary": null
+  },
+  {
+   "lo": 1,
+   "hi": 3,
+   "primary": "cf78cced97eaa2b597d203e0c6b8a50f",
+   "secondary": null
+  },
+  {
+   "lo": 3,
+   "hi": 7,
+   "primary": "9b6c5c4cd601498c14f15175fa77a385",
+   "secondary": null
+  },
+  {
+   "lo": 7,
+   "hi": 1073741824,
+   "primary": "d9194ee89e037d40af49653303e2d7a8",
+   "secondary": null
+  }
+ ]
+}

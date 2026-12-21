@@ -63,8 +63,8 @@ Der längste Prompt hat 262 080 Token.
     Conv-, PLE-, QSA- und Top-p-Kernel mit mehreren Anfragen.
 - `triton/rules.json`: Constexpr-Werte für `_topk_log_softmax_kernel`, wie in
   den anderen Routen; der Grund steht dort.
-- `humming/`: 25 Humming-Kernel (`humming/README.md`). Die MoE-Tabellen folgen
-  in Baustein 2.
+- `humming/`: 25 Humming-Kernel (`humming/README.md`). Dazu
+  `moe-tables.json`.
 
 ## Vollbau
 
