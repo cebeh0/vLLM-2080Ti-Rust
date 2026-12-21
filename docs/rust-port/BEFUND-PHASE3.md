@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-20. Phase 3 hat begonnen. Die Abschnitte 1 bis 5 halten den Umfang fest, wie er sich aus dem Phasenplan und dem Code der Referenz ergibt. Die Fragen dazu hat der Nutzer entschieden (Abschnitt 6). Dieser Bericht wird je Arbeitsschritt ergänzt.
+Stand: 2026-12-21. **Phase 3 ist abgeschlossen** (Abschnitt 8). Die Bausteine 1 bis 11 sind erledigt (Abschnitt 7). NVFP4-KV, INT4 und die FP8-Gewichte tragen für ihre Zielhardware den Status „nicht validiert“. Drei Bestätigungen sind beim Abschluss offen geblieben (Abschnitt 8). Die Abschnitte 1 bis 5 halten den Umfang fest, wie er sich aus dem Phasenplan und dem Code der Referenz ergibt; die Fragen dazu hat der Nutzer entschieden (Abschnitt 6).
 
 Referenz wie in Phase 2: v0.3.5-post8, Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Model Runner v2. Gelesen wurden `vllm/v1/worker/gpu/sample/*`, `vllm/v1/sample/ops/topk_topp_sampler.py`, `vllm/sampling_params.py`, `vllm/v1/core/sched/utils.py` und `tools/docker_runtime.sh` des Forks.
 
@@ -556,9 +556,9 @@ zu“, auf 2 × 2080 Ti; auf 2 × T10 nicht validiert. Offen für Phase 6:
 
 Der INT4-Checkpoint (Revision `4ffea364`, 37 Dateien, 42,3 GB) liegt seit dem 2026-12-20 vollständig in `~/rustport/models/` auf ki-rig, nicht im Produktivverzeichnis.
 
-## 8. Abschluss der Phase 3 (Entwurf, zur Freigabe)
+## 8. Abschluss der Phase 3
 
-Die Bausteine 1 bis 11 sind erledigt. Grundlage ist der Stand von Commit 918259d3b9. Ob Phase 3 damit abgeschlossen ist, entscheidet der Nutzer, wie bei Phase 2. Drei Punkte stehen noch zur Bestätigung (siehe unten).
+Der Nutzer hat Phase 3 am 2026-12-21 abgeschlossen. Grundlage ist der Stand von Commit 918259d3b9; danach kamen nur Dokumente. Drei Punkte hat der Nutzer beim Abschluss nicht entschieden. Sie bleiben offen (siehe unten).
 
 ### Kriterien aus dem Phasenplan
 
@@ -568,14 +568,16 @@ Die Bausteine 1 bis 11 sind erledigt. Grundlage ist der Stand von Commit 918259d
 | Stoppkriterien wie in der Referenz | erfüllt für die Kriterien der Engine (`check_stop`). Stopp-Strings kommen laut Entscheidung 2 in Phase 5 | `vllm-runner/src/stop.rs`, Baustein 7 |
 | FP8-KV (diese Route) | erfüllt: Phase 2 und der Paritätssatz von Baustein 8 laufen auf dieser Route | Baustein 8 |
 | NVFP4-KV (2 × T10) | Parität gemessen in `safe` ohne Spec-Decode, auf 2 × 2080 Ti: bis 2 048 Token 32/32 bitgleich, darüber 17/17 in der Streuung. Die Einstellung lässt der Launcher der Referenz nicht zu (Sperre nur in der Paritätskopie umgangen). Auf 2 × T10 nicht validiert | Baustein 9 |
-| INT4 W4A16 (2 × T10) | Parität auf 2 × 2080 Ti: Der Port liegt bei jeder Kontextlänge in der Streuung der Referenz (`spread.py --budget 0`: PASS). Bitgleich geht nicht, weil die Referenz selbst nicht deterministisch ist. Auf 2 × T10 nicht validiert | Baustein 10 |
+| INT4 W4A16 (2 × T10) | Parität auf 2 × 2080 Ti: Der Port liegt bei jeder Kontextlänge in der Streuung der Referenz (`spread.py --budget 0`: PASS). Bitgleich geht nicht, weil die Referenz selbst nicht deterministisch ist. Gemessen mit `GPU_UTIL=0.95`; dieser Wert und das Kriterium sind noch nicht bestätigt (Punkte 1 und 2 unten). Auf 2 × T10 nicht validiert | Baustein 10 |
 | FP8-Gewichte (4 × T10) | nicht validiert. Umformung und Kernelweg der Experten sind gegen Golden-Daten der Referenz geprüft: Umformung bitgleich, Ausgänge so weit wie Referenz gegen Referenz | Baustein 11 |
 | Routen ohne Zielhardware behalten „nicht validiert“ | erfüllt: NVFP4-KV, INT4 und FP8 tragen den Status | Bausteine 9 bis 11 |
 | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` | grün über den ganzen Workspace: 135 Tests, auf ki-rig im Referenz-Container (2026-12-21) | `~/rustport/logs/p3-fp8-ws.log` |
 | Kein `todo!`, `unimplemented!` oder Stub | erfüllt: keine Treffer in `rust/` | Suche am 2026-12-21 |
 | Nachweis mit denselben Skripten wie die Referenz | Die Anfragen kommen aus den Referenzläufen. Port und Referenz werden mit demselben `compare.py` und `spread.py` ausgewertet. Den HTTP-Server bringt Phase 5 | Bausteine 8 bis 10 |
 
-### Offen zur Bestätigung
+### Beim Abschluss offen
+
+Diese Punkte warten weiter auf die Entscheidung des Nutzers. Bis dahin gilt die Parität von INT4 nur unter diesem Vorbehalt, und die Tensornamen des FP8-Checkpoints bleiben angenommen.
 
 1. **`GPU_UTIL=0.95` statt 0,9685 für die INT4-Paritätsroute** (Baustein 10). Mit dem Profilwert brach der Mitschnitt mit OOM ab. Der Wert ändert nur die Größe des KV-Caches.
 2. **Kriterium für INT4.** „Innerhalb der Streuung der Referenz“ soll hier auch unter 2 048 Token gelten; A6 sieht das nur darüber vor. Grund: Die INT4-Referenz reproduziert sich bei keiner Länge, A1 und A2 teilen nur 2 975 von 11 417 Tokens.

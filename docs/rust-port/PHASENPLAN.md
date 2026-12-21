@@ -89,6 +89,8 @@ Abgeschlossen am 2026-12-20. Ergebnis, Abweichung beim Wiedergabetest und Übert
 
 ### Phase 3 – Sampling, KV-Varianten, Quant-Routen
 
+Abgeschlossen am 2026-12-21. Ergebnis, offene Bestätigungen und Übertrag in spätere Phasen: [BEFUND-PHASE3.md](BEFUND-PHASE3.md), Abschnitt 8.
+
 - Sampling-Parameter und Stoppkriterien wie in der Referenz, inklusive Gumbel-/Top-k/Top-p-Kernelpfad.
 - FP8-KV (diese Route). Gebaut, aber nur bei vorhandener Hardware validiert:
   - NVFP4-KV (2 × T10)
