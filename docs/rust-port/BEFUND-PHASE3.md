@@ -555,3 +555,43 @@ zu“, auf 2 × 2080 Ti; auf 2 × T10 nicht validiert. Offen für Phase 6:
 6. ~~Baustein 11.~~ Erledigt am 2026-12-21, Status „nicht validiert“.
 
 Der INT4-Checkpoint (Revision `4ffea364`, 37 Dateien, 42,3 GB) liegt seit dem 2026-12-20 vollständig in `~/rustport/models/` auf ki-rig, nicht im Produktivverzeichnis.
+
+## 8. Abschluss der Phase 3 (Entwurf, zur Freigabe)
+
+Die Bausteine 1 bis 11 sind erledigt. Grundlage ist der Stand von Commit 918259d3b9. Ob Phase 3 damit abgeschlossen ist, entscheidet der Nutzer, wie bei Phase 2. Drei Punkte stehen noch zur Bestätigung (siehe unten).
+
+### Kriterien aus dem Phasenplan
+
+| Kriterium | Ergebnis | Beleg |
+|---|---|---|
+| Sampling-Parameter wie in der Referenz, mit dem Kernelweg für Gumbel, Top-k und Top-p | erfüllt: Alle 409 Ausgaben des Golden-Tests sind bitgleich. Im Paritätssatz sind die Läufe mit Seed bis 2 048 Token bitgleich (32/32), darüber liegen sie in der Streuung (18/18). forced 20/20, Verteilung 3/3 | `vllm-model/tests/sampling.rs`, Bausteine 2 bis 8 |
+| Stoppkriterien wie in der Referenz | erfüllt für die Kriterien der Engine (`check_stop`). Stopp-Strings kommen laut Entscheidung 2 in Phase 5 | `vllm-runner/src/stop.rs`, Baustein 7 |
+| FP8-KV (diese Route) | erfüllt: Phase 2 und der Paritätssatz von Baustein 8 laufen auf dieser Route | Baustein 8 |
+| NVFP4-KV (2 × T10) | Parität gemessen in `safe` ohne Spec-Decode, auf 2 × 2080 Ti: bis 2 048 Token 32/32 bitgleich, darüber 17/17 in der Streuung. Die Einstellung lässt der Launcher der Referenz nicht zu (Sperre nur in der Paritätskopie umgangen). Auf 2 × T10 nicht validiert | Baustein 9 |
+| INT4 W4A16 (2 × T10) | Parität auf 2 × 2080 Ti: Der Port liegt bei jeder Kontextlänge in der Streuung der Referenz (`spread.py --budget 0`: PASS). Bitgleich geht nicht, weil die Referenz selbst nicht deterministisch ist. Auf 2 × T10 nicht validiert | Baustein 10 |
+| FP8-Gewichte (4 × T10) | nicht validiert. Umformung und Kernelweg der Experten sind gegen Golden-Daten der Referenz geprüft: Umformung bitgleich, Ausgänge so weit wie Referenz gegen Referenz | Baustein 11 |
+| Routen ohne Zielhardware behalten „nicht validiert“ | erfüllt: NVFP4-KV, INT4 und FP8 tragen den Status | Bausteine 9 bis 11 |
+| `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` | grün über den ganzen Workspace: 135 Tests, auf ki-rig im Referenz-Container (2026-12-21) | `~/rustport/logs/p3-fp8-ws.log` |
+| Kein `todo!`, `unimplemented!` oder Stub | erfüllt: keine Treffer in `rust/` | Suche am 2026-12-21 |
+| Nachweis mit denselben Skripten wie die Referenz | Die Anfragen kommen aus den Referenzläufen. Port und Referenz werden mit demselben `compare.py` und `spread.py` ausgewertet. Den HTTP-Server bringt Phase 5 | Bausteine 8 bis 10 |
+
+### Offen zur Bestätigung
+
+1. **`GPU_UTIL=0.95` statt 0,9685 für die INT4-Paritätsroute** (Baustein 10). Mit dem Profilwert brach der Mitschnitt mit OOM ab. Der Wert ändert nur die Größe des KV-Caches.
+2. **Kriterium für INT4.** „Innerhalb der Streuung der Referenz“ soll hier auch unter 2 048 Token gelten; A6 sieht das nur darüber vor. Grund: Die INT4-Referenz reproduziert sich bei keiner Länge, A1 und A2 teilen nur 2 975 von 11 417 Tokens.
+3. **Tensornamen des FP8-Checkpoints.** Ein Blick in seine `model.safetensors.index.json` würde die angenommenen Namen bestätigen (Baustein 11). Die Datei enthält nur Metadaten, gehört aber zum Checkpoint, deshalb fehlt dafür die Freigabe.
+
+### Übertrag in spätere Phasen
+
+- **Phase 4:** FP8-Gewichte mit TP4. Der Lader im Ganzen ist mangels Checkpoint ungeprüft (Baustein 11).
+- **Phase 5:**
+  - Stopp-Strings mit Tokenizer und Detokenizer;
+  - Prompt-Logprobs im Runner;
+  - `bad_words` aus Text;
+  - der Extraschritt der Referenz nach einem Stopp-Token (asynchrones Scheduling).
+- **Phase 6:**
+  - NVFP4-KV mit `fast`, DFlash2 und Graphen, dazu der NVFP4-Kurz-Prefill und der WMMA-Weg nur für `fast`;
+  - das Nullen beim Aufwärmen;
+  - Humming-Tabellen der übrigen Modi.
+- **Hardware:** Die Validierung auf 2 × T10 und 4 × T10 braucht die Zielrechner.
+- Der Branch `rust-port/phase3-sampling` ist nicht gepusht.
