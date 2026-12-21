@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive), based on upstream vLLM (github.com/vllm-project/vllm). -->
 
-# Phase 4 – TP4 / DCP2: Planentwurf (zur Freigabe)
+# Phase 4 – TP4 / DCP2: Plan
 
-Stand: 2026-12-21, Entwurf ohne GPU-Läufe. Grundlage sind:
+Stand: 2026-12-21. Der Nutzer hat den Plan am 2026-12-21 mit allen Vorschlägen freigegeben (Abschnitt 7). Er entstand ohne GPU-Läufe. Grundlage sind:
 - der Code der Referenz v0.3.5-post8 (Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`): `vllm/models/qwen4_exp/`, `vllm/config/parallel.py`, `vllm/v1/attention/ops/dcp.py`;
 - `launcher.sh`;
 - die Profile unter `profiles/4xT10/qwen4-35b-a3b/`.
@@ -135,7 +135,17 @@ Es gibt drei Möglichkeiten:
   - Status: „gebaut, nicht validiert“.
 - **Mit vier GPUs:** Es gelten die Kriterien von Phase 2/3 nach A6. Logits liegen in Dtype-Toleranz, gierige Token sind bis 2 048 Token Kontext exakt, darüber gelten Wiedergabe und Streuung.
 
-## 7. Freigabefragen
+## 7. Freigabefragen und Entscheidungen
+
+Der Nutzer hat am 2026-12-21 alle fünf Fragen wie vorgeschlagen entschieden:
+
+- **Zu 1:** Es gibt keinen Zugang zu vier SM75-GPUs. Phase 4 endet auf ki-rig mit „gebaut, nicht validiert“.
+- **Zu 2:** (a), die Sperre nur in der Paritätskopie umgehen. Reproduziert sich diese Referenz nicht, wird das dokumentiert, und es folgt (b).
+- **Zu 3:** Ja, der Test-Kommunikator kommt nur in den Test-Build.
+- **Zu 4:** Kein Download des FP8-Checkpoints. Freigegeben ist allein seine `model.safetensors.index.json`, um die Tensornamen zu prüfen (offener Punkt 3 aus [BEFUND-PHASE3.md](BEFUND-PHASE3.md), Abschnitt 8).
+- **Zu 5:** Die Bausteine 1 bis 8 und 10 werden auf ki-rig gebaut, danach beginnt Phase 5. Baustein 9 folgt, sobald es Hardware gibt.
+
+Die Fragen im Wortlaut:
 
 1. **Hardware**: Gibt es Zugang zu 4 × T10 oder zu vier SM75-GPUs mit mindestens 16 GB? Ohne ihn endet Phase 4 mit „gebaut, nicht validiert“.
 2. **Paritätsreferenz für DCP2**: (a) Sperre in der Paritätskopie umgehen (Vorschlag), (b) Referenz mit DFlash2 nach Phase 6, oder (c) DCP1 als experimentelle Zwischenreferenz.
