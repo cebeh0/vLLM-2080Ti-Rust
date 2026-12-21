@@ -16,9 +16,19 @@
 //! a batch: the capture workload's mix of seeded, greedy and unseeded
 //! requests (`kernels-aot/capture/workload.py`, phase `multi`), only unseeded
 //! random requests (the FlashInfer path), and greedy requests next to seeded
-//! filters and logprobs. Requests stay within their first block: the runner
-//! does not move `align` states yet (Baustein 3), so long contexts and
-//! chunked prompts are not part of the sweep.
+//! filters and logprobs. These requests stay within their first block.
+//!
+//! The long sweep (Baustein 3) adds contexts past the block size of mode
+//! `align`: for one to `max_num_seqs` requests, prompts of several blocks
+//! run in chunks that end on block boundaries (the last chunk and the
+//! prompt's tail boundary aside, as `_mamba_block_aligned_split` cuts them),
+//! next to the decodes of requests whose prompts are done, past the QSA
+//! indexer budget; then as many requests start from prefix-cache hits on
+//! their blocks (the state block of the last whole block before each
+//! prompt's end and the attention blocks before it), with their own
+//! suffixes. Every request decodes three tokens, so one in each pattern
+//! crosses a block boundary while decoding. The blocks are the test's own;
+//! the scheduler's exact steps are Baustein 4's.
 //!
 //! Nothing is compared with the reference here; `multi.rs` does that for the
 //! steps the tape recorded. Each row must give a token of the vocabulary and
@@ -33,6 +43,7 @@ use std::path::Path;
 use serde_json::{json, Value as Json};
 use vllm_loader::Checkpoint;
 use vllm_model::TextConfig;
+use vllm_runner::kv_cache::GroupRole;
 use vllm_runner::rank::RankSetup;
 use vllm_runner::request::RouteSampling;
 use vllm_runner::route::{Route, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X};
@@ -99,12 +110,55 @@ fn prompt(len: usize, request: usize) -> Vec<i64> {
         .collect()
 }
 
+/// The prompt lengths of the long sweep's requests per pattern; the first
+/// `n` are used. 6334 decodes across 6336, 4223 across 4224.
+const LONG_PATTERNS: [[usize; 4]; 2] = [[6334, 2200, 4500, 9000], [2113, 8448, 4223, 3000]];
+/// The suffix lengths of the requests that start from prefix-cache hits.
+const SUFFIXES: [usize; 4] = [300, 1, 2111, 77];
+/// Decodes of each request of the long sweep.
+const LONG_DECODES: usize = 3;
+/// `max_num_batched_tokens` of the routes.
+const BUDGET: i64 = 4096;
+
+/// A request of the long sweep.
+#[derive(Debug, Clone)]
+struct LongRequest {
+    id: String,
+    prompt: Vec<i64>,
+    params: Json,
+    computed: i64,
+    /// Each group's blocks, in table order.
+    blocks: Vec<Vec<i32>>,
+    decodes_left: usize,
+    /// Whether the runner has the request.
+    started: bool,
+}
+
+/// The tokens of the next chunk of a prompt from `start`, with `budget`
+/// tokens left in the step: chunks end on a block boundary unless they end
+/// the prompt, and stop at the prompt's tail boundary (the last whole block
+/// before its last token), whose state the block manager caches.
+fn align_chunk(start: i64, prompt_len: i64, budget: i64, block_size: i64) -> i64 {
+    let mut end = (start + budget).min(prompt_len);
+    if end < prompt_len {
+        end = end / block_size * block_size;
+    }
+    let tail = (prompt_len - 1) / block_size * block_size;
+    if start < tail && tail < end {
+        end = tail;
+    }
+    (end - start).max(0)
+}
+
 /// The steps of one route.
 struct Sweep<'a, 'm, 'w, 'c> {
     runner: &'a mut Runner<'m, 'w, 'c>,
     sampling: &'a RouteSampling,
     vocab_size: i64,
     num_groups: usize,
+    roles: Vec<GroupRole>,
+    /// The tokens of a block of mode `align`.
+    block_size: i64,
     num_blocks: i32,
     next_block: i32,
     next_request: usize,
@@ -122,7 +176,9 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
         vocab_size: i64,
     ) -> Result<Self> {
         let kv = runner.kv_cache();
-        let num_groups = kv.group_roles().len();
+        let roles = kv.group_roles().to_vec();
+        let num_groups = roles.len();
+        let block_size = kv.layout().block_size;
         let num_blocks = match route.kv_plan {
             vllm_runner::kv_cache::KvPlan::Shared { num_blocks } => num_blocks,
             plan => return Err(Error::new(format!("{}: plan {plan:?}", route.name))),
@@ -132,6 +188,8 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
             sampling,
             vocab_size,
             num_groups,
+            roles,
+            block_size,
             num_blocks: i32::try_from(num_blocks).map_err(|_| Error::new("block count"))?,
             next_block: 1,
             next_request: 0,
@@ -189,8 +247,22 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
             });
             started.push((id, len as i64));
         }
+        self.run_plan(&plan, &[])?;
+        if decode {
+            for (_, computed) in &mut self.running {
+                *computed += 1;
+            }
+        }
+        self.running.extend(started);
+        Ok(())
+    }
+
+    /// Runs a plan and checks every row it sampled; the requests in
+    /// `chunks` run a prompt chunk that does not finish their prompt and
+    /// give no token.
+    fn run_plan(&mut self, plan: &StepPlan, chunks: &[String]) -> Result<()> {
         let scheduled = plan.num_scheduled_tokens.len();
-        let rows = self.runner.step(&plan)?;
+        let rows = self.runner.step(plan)?;
         if rows.len() != scheduled {
             return Err(Error::new(format!(
                 "step {}: {} rows for {scheduled} requests",
@@ -199,12 +271,14 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
             )));
         }
         for row in &rows {
-            let token = row.token.ok_or_else(|| {
-                Error::new(format!(
-                    "step {}: request {} gave no token",
-                    self.steps, row.id
-                ))
-            })?;
+            let partial = chunks.contains(&row.id);
+            if row.token.is_some() == partial {
+                return Err(Error::new(format!(
+                    "step {}: request {} gave token {:?}",
+                    self.steps, row.id, row.token
+                )));
+            }
+            let token = row.token.unwrap_or(row.own_token);
             if !(0..self.vocab_size).contains(&token) {
                 return Err(Error::new(format!(
                     "step {}: request {} sampled {token}",
@@ -220,12 +294,6 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
                 }
             }
         }
-        if decode {
-            for (_, computed) in &mut self.running {
-                *computed += 1;
-            }
-        }
-        self.running.extend(started);
         self.steps += 1;
         self.rows += rows.len();
         Ok(())
@@ -241,6 +309,159 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
             return Err(Error::new("a step without tokens gave rows"));
         }
         Ok(())
+    }
+
+    /// The blocks a request of `tokens` tokens holds in group `g` in mode
+    /// `align`: one per block of tokens, the ring's one.
+    fn blocks_for(&self, g: usize, tokens: i64) -> usize {
+        match self.roles[g] {
+            GroupRole::QsaRing => 1,
+            _ => usize::try_from((tokens + self.block_size - 1) / self.block_size)
+                .expect("positive token counts"),
+        }
+    }
+
+    /// One step of the long sweep: each request in order gets its next
+    /// chunk or decode within the budget; a request whose turn does not fit
+    /// waits.
+    fn long_step(&mut self, requests: &mut [LongRequest]) -> Result<bool> {
+        let mut plan = StepPlan::default();
+        let mut chunks = Vec::new();
+        let mut budget = BUDGET;
+        for r in requests.iter_mut() {
+            let prompt_len = r.prompt.len() as i64;
+            let n = if r.computed < prompt_len {
+                align_chunk(r.computed, prompt_len, budget, self.block_size)
+            } else if r.decodes_left > 0 && budget > 0 {
+                1
+            } else {
+                0
+            };
+            if n == 0 {
+                continue;
+            }
+            budget -= n;
+            let held: Vec<usize> = r.blocks.iter().map(Vec::len).collect();
+            for g in 0..self.num_groups {
+                while r.blocks[g].len() < self.blocks_for(g, r.computed + n) {
+                    let block = self.take_block();
+                    r.blocks[g].push(block);
+                }
+            }
+            if r.started {
+                let added: Vec<Vec<i32>> = r
+                    .blocks
+                    .iter()
+                    .zip(&held)
+                    .map(|(blocks, &h)| blocks[h..].to_vec())
+                    .collect();
+                plan.cached.push(CachedRequest {
+                    id: r.id.clone(),
+                    num_computed_tokens: r.computed,
+                    new_block_ids: added.iter().any(|b| !b.is_empty()).then_some(added),
+                });
+            } else {
+                plan.new.push(NewRequest {
+                    id: r.id.clone(),
+                    prompt_token_ids: r.prompt.clone(),
+                    params: self.sampling.params(&r.params, r.prompt.len())?,
+                    block_ids: r.blocks.clone(),
+                    num_computed_tokens: r.computed,
+                    forced_output: None,
+                    record: false,
+                });
+                r.started = true;
+            }
+            plan.num_scheduled_tokens.push((r.id.clone(), n));
+            if r.computed >= prompt_len {
+                r.decodes_left -= 1;
+            } else if r.computed + n < prompt_len {
+                chunks.push(r.id.clone());
+            }
+            r.computed += n;
+        }
+        if plan.num_scheduled_tokens.is_empty() {
+            return Ok(false);
+        }
+        self.run_plan(&plan, &chunks)?;
+        Ok(true)
+    }
+
+    /// Runs `requests` until each has decoded, then finishes them.
+    fn long_run(&mut self, requests: &mut [LongRequest]) -> Result<()> {
+        while self.long_step(requests)? {}
+        if let Some(r) = requests.iter().find(|r| r.decodes_left > 0) {
+            return Err(Error::new(format!("request {} never ran", r.id)));
+        }
+        let finished = requests.iter().map(|r| r.id.clone()).collect();
+        self.runner.step(&StepPlan {
+            finished,
+            ..StepPlan::default()
+        })?;
+        Ok(())
+    }
+
+    fn long_request(&mut self, prompt: Vec<i64>, mix: &[Json]) -> LongRequest {
+        let k = self.next_request;
+        self.next_request += 1;
+        LongRequest {
+            id: format!("r{k}"),
+            params: mix[k % mix.len()].clone(),
+            prompt,
+            computed: 0,
+            blocks: vec![Vec::new(); self.num_groups],
+            decodes_left: LONG_DECODES,
+            started: false,
+        }
+    }
+
+    /// For 1 to `max_num_seqs` requests in each long pattern: the prompts
+    /// from scratch, then requests on prefix-cache hits of their blocks.
+    fn run_long(&mut self, max_num_seqs: usize) -> Result<usize> {
+        let mut compositions = 0;
+        for (k, lengths) in LONG_PATTERNS.iter().enumerate() {
+            let mix = mix(k);
+            for total in 1..=max_num_seqs {
+                let mut fresh: Vec<LongRequest> = lengths[..total]
+                    .iter()
+                    .map(|&len| {
+                        let p = prompt(len, self.next_request);
+                        self.long_request(p, &mix)
+                    })
+                    .collect();
+                self.long_run(&mut fresh)?;
+                let mut hits = Vec::new();
+                for (i, source) in fresh.iter().enumerate() {
+                    let len = source.prompt.len() as i64;
+                    // The last whole block before the prompt's last token:
+                    // a chunk ended there, its state stayed in its column.
+                    let hit = (len - 1) / self.block_size * self.block_size;
+                    if hit == 0 {
+                        continue;
+                    }
+                    let whole = usize::try_from(hit / self.block_size).expect("positive hit");
+                    let mut p = source.prompt[..whole * self.block_size as usize].to_vec();
+                    p.extend(prompt(SUFFIXES[i], self.next_request + 1000));
+                    let mut r = self.long_request(p, &mix);
+                    r.computed = hit;
+                    for g in 0..self.num_groups {
+                        r.blocks[g] = match self.roles[g] {
+                            GroupRole::QsaRing => Vec::new(),
+                            GroupRole::QsaMain => source.blocks[g][..whole].to_vec(),
+                            GroupRole::Gdn | GroupRole::Ple => {
+                                let mut b = vec![0; whole - 1];
+                                b.push(source.blocks[g][whole - 1]);
+                                b
+                            }
+                        };
+                    }
+                    hits.push(r);
+                }
+                self.long_run(&mut hits)?;
+                compositions += 1;
+            }
+        }
+        Ok(compositions)
     }
 
     /// Every split of 1 to `max_num_seqs` requests in every pattern.
@@ -265,7 +486,7 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
     }
 }
 
-fn sweep(name: &str, route: Route) {
+fn sweep(name: &str, route: Route, long: bool) {
     let _gpus = support::gpus();
     let summaries = run_ranks(WORLD, &test_args(name), |group| {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
@@ -283,7 +504,11 @@ fn sweep(name: &str, route: Route) {
         let sampling = setup.route_sampling()?;
         let summary = setup.with_runner(|runner| {
             let mut sweep = Sweep::new(runner, &sampling, &route, config.vocab_size)?;
-            let compositions = sweep.run(route.max_num_seqs)?;
+            let compositions = if long {
+                sweep.run_long(route.max_num_seqs)?
+            } else {
+                sweep.run(route.max_num_seqs)?
+            };
             Ok(format!(
                 "rank {} {}: {compositions} compositions, {} steps, {} rows",
                 group.rank(),
@@ -302,15 +527,54 @@ fn sweep(name: &str, route: Route) {
 
 #[test]
 fn compositions_of_fp8kv4x_find_their_kernels() {
-    sweep("compositions_of_fp8kv4x_find_their_kernels", FP8_KV_4X);
+    sweep(
+        "compositions_of_fp8kv4x_find_their_kernels",
+        FP8_KV_4X,
+        false,
+    );
 }
 
 #[test]
 fn compositions_of_fp8kv3x_find_their_kernels() {
-    sweep("compositions_of_fp8kv3x_find_their_kernels", FP8_KV_3X);
+    sweep(
+        "compositions_of_fp8kv3x_find_their_kernels",
+        FP8_KV_3X,
+        false,
+    );
 }
 
 #[test]
 fn compositions_of_fp8kv2x_find_their_kernels() {
-    sweep("compositions_of_fp8kv2x_find_their_kernels", FP8_KV_2X);
+    sweep(
+        "compositions_of_fp8kv2x_find_their_kernels",
+        FP8_KV_2X,
+        false,
+    );
+}
+
+#[test]
+fn long_compositions_of_fp8kv4x_find_their_kernels() {
+    sweep(
+        "long_compositions_of_fp8kv4x_find_their_kernels",
+        FP8_KV_4X,
+        true,
+    );
+}
+
+#[test]
+fn long_compositions_of_fp8kv3x_find_their_kernels() {
+    sweep(
+        "long_compositions_of_fp8kv3x_find_their_kernels",
+        FP8_KV_3X,
+        true,
+    );
+}
+
+#[test]
+fn long_compositions_of_fp8kv2x_find_their_kernels() {
+    sweep(
+        "long_compositions_of_fp8kv2x_find_their_kernels",
+        FP8_KV_2X,
+        true,
+    );
 }
