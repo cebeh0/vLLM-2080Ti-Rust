@@ -11,6 +11,7 @@
 # Usage: kv_manager.sh <run-name> <gpu> <model-dir> <quantization> <route-spec>...
 #   route-spec: name:max_model_len:max_num_seqs:num_blocks:prefix_caching[:only]
 #   e.g. 4x262K:262144:4:667:1
+#   GOLDEN_SCRIPT=scheduler.py runs the scheduler goldens instead (scheduler.sh).
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
 #   env.txt, <route>.log, out/<route>/{config.json,<scenario>.json}
 set -euo pipefail
@@ -41,7 +42,7 @@ for SPEC in "$@"; do
     --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
     --mount "type=bind,source=$OUT,target=$OUT" \
-    --entrypoint python3 "$IMAGE" /rp-golden/kv_manager.py \
+    --entrypoint python3 "$IMAGE" "/rp-golden/${GOLDEN_SCRIPT:-kv_manager.py}" \
     --out "$OUT/out/$ROUTE" --model "$MODEL" --quantization "$QUANT" --route "$ROUTE" \
     --max-model-len "$MAX_LEN" --max-num-seqs "$SEQS" --num-blocks "$BLOCKS" \
     --prefix-caching "$CACHING" --only "${ONLY:-}" --port $((29530 + GPU)) \

@@ -36,11 +36,13 @@ Writes OUT/config.json and OUT/<scenario>.json.
 Test-time only; the Rust runtime does not use Python.
 """
 import argparse
+import contextlib
 import copy
 import json
 import sys
 from collections import deque
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -378,8 +380,9 @@ def spec_record(spec):
     return rec
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def engine_args_parser(doc):
+    """The arguments of a route's reference engine (and the output dir)."""
+    ap = argparse.ArgumentParser(description=doc, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--model", required=True)
     ap.add_argument("--quantization", required=True)
@@ -391,9 +394,14 @@ def main() -> int:
     ap.add_argument("--available-memory", type=int, default=16 << 30)
     ap.add_argument("--only", default="", help="comma-separated scenario names")
     ap.add_argument("--port", type=int, default=29537)
-    args = ap.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
+    return ap
 
+
+@contextlib.contextmanager
+def reference_engine(args):
+    """Builds the route's model and KV-cache config (see the module doc) and
+    yields the scheduler factory, the block hasher and the config record,
+    inside the engine's current vLLM config."""
     from vllm.config import set_current_vllm_config
     from vllm.distributed import init_distributed_environment, initialize_model_parallel
     from vllm.distributed import parallel_state
@@ -401,7 +409,6 @@ def main() -> int:
     from vllm.engine.arg_utils import EngineArgs
     from vllm.model_executor.model_loader import get_model
     from vllm.platforms import current_platform
-    from vllm.sampling_params import SamplingParams
     from vllm.utils.hashing import get_hash_fn_by_name
     from vllm.v1.attention.backends.utils import (
         get_supported_kv_cache_layouts,
@@ -418,7 +425,6 @@ def main() -> int:
         update_kv_cache_capacity,
     )
     from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
-    from vllm.v1.request import Request
     from vllm.v1.structured_output import StructuredOutputManager
     from vllm.v1.worker.gpu.attn_utils import get_kv_cache_spec
     from vllm.v1.worker.workspace import init_workspace_manager
@@ -515,13 +521,6 @@ def main() -> int:
                 include_finished_set=False, log_stats=False,
                 block_size=scheduler_block_size, hash_block_size=hash_block_size)
 
-        def make_request(spec):
-            params = SamplingParams(max_tokens=spec["max_tokens"], temperature=0.0,
-                                    stop_token_ids=[STOP_TOKEN])
-            return Request(request_id=spec["id"], prompt_token_ids=prompt_tokens(spec["segments"]),
-                           sampling_params=params, pooling_params=None, arrival_time=0.0,
-                           cache_salt=spec["salt"], block_hasher=hasher)
-
         probe = make_scheduler(None)
         mgr = probe.kv_cache_manager
         coord = mgr.coordinator
@@ -559,16 +558,36 @@ def main() -> int:
             } for g, m in zip(sched_config.kv_cache_groups, coord.single_type_managers)],
             "none_hash": kv_cache_utils.NONE_HASH.hex(),
         }
+        yield SimpleNamespace(vllm_config=vllm_config, hasher=hasher,
+                              make_scheduler=make_scheduler, probe=probe, config=config)
+
+
+def main() -> int:
+    args = engine_args_parser(__doc__).parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+
+    from vllm.sampling_params import SamplingParams
+    from vllm.v1.request import Request
+
+    with reference_engine(args) as eng:
+        def make_request(spec):
+            params = SamplingParams(max_tokens=spec["max_tokens"], temperature=0.0,
+                                    stop_token_ids=[STOP_TOKEN])
+            return Request(request_id=spec["id"], prompt_token_ids=prompt_tokens(spec["segments"]),
+                           sampling_params=params, pooling_params=None, arrival_time=0.0,
+                           cache_salt=spec["salt"], block_hasher=eng.hasher)
+
+        config = eng.config
         (args.out / "config.json").write_text(json.dumps(config, indent=1) + "\n")
         print(f"{args.route}: {config['coordinator']}, {len(config['groups'])} groups, "
-              f"num_blocks {config['num_blocks']}, block {scheduler_block_size}/{hash_block_size}, "
-              f"{config['scheduler_cls']}", flush=True)
+              f"num_blocks {config['num_blocks']}, block {config['scheduler_block_size']}/"
+              f"{config['hash_block_size']}, {config['scheduler_cls']}", flush=True)
 
         only = {s for s in args.only.split(",") if s}
         for sc in scenarios(args.max_num_seqs):
             if only and sc["name"] not in only:
                 continue
-            result = run_scenario(sc, make_scheduler, make_request, args.route)
+            result = run_scenario(sc, eng.make_scheduler, make_request, args.route)
             (args.out / f"{sc['name']}.json").write_text(json.dumps(result) + "\n")
             print(f"{args.route} {sc['name']}: {json.dumps(result['stats'])}", flush=True)
     return 0
