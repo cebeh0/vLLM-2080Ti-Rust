@@ -251,6 +251,26 @@ impl<'w, 'c> TextModel<'w, 'c> {
         &self.layers
     }
 
+    /// What the reference's startup run of `num_tokens` tokens leaves
+    /// behind with DCP: each QSA layer keeps the DCP correction's kernel
+    /// variant of that run ([`QsaLayer::prime_dcp_context`]).
+    pub fn prime_dcp_contexts(
+        &self,
+        rt: &Runtime,
+        dcp: &GroupCommunicator,
+        num_tokens: i64,
+    ) -> Result<()> {
+        let world =
+            i64::try_from(dcp.world_size()).map_err(|_| Error::new("DCP world size too large"))?;
+        let rank = i64::try_from(dcp.rank()).map_err(|_| Error::new("DCP rank too large"))?;
+        for layer in &self.layers {
+            if let Mixer::Qsa(qsa) = layer.mixer() {
+                qsa.prime_dcp_context(rt, num_tokens, world, rank)?;
+            }
+        }
+        Ok(())
+    }
+
     /// `Qwen4ExpModel.forward` of one step: the sampled single stream
     /// `[tokens, hidden]`, with the layers' states and caches in `caches`
     /// (one per layer) updated.

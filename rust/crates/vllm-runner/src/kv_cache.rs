@@ -43,7 +43,7 @@ use vllm_model::model::{LayerCache, MixerCache};
 use vllm_model::ops;
 use vllm_model::pages::Pages;
 use vllm_model::ple::{PleDims, PleState};
-use vllm_model::qsa::{KvCacheDtype, QsaCache, QsaCacheLayout, QsaDims};
+use vllm_model::qsa::{CompressedPages, KvCacheDtype, QsaCache, QsaCacheLayout, QsaDims};
 use vllm_model::runtime::{cdiv, grid_dim, next_power_of_2};
 use vllm_model::{LayerType, Runtime, TextConfig, TpRank};
 use vllm_sys::triton::TritonArg;
@@ -589,6 +589,15 @@ impl KvLayout {
             .ok_or_else(|| Error::new("no QSA layer"))
     }
 
+    /// How the indexer addresses the compressed keys
+    /// ([`QsaCacheLayout::compressed_pages`]) in the main group's pages:
+    /// with DCP those of the shared pool, the only plan DCP runs with
+    /// ([`KvLayout::pools`]).
+    pub fn qsa_compressed_pages(&self) -> Result<CompressedPages> {
+        self.qsa_layout()?
+            .compressed_pages(&self.qsa, self.page_bytes)
+    }
+
     /// How group `g` grows: the main group by blocks of
     /// `block_size * dcp_size` tokens (`resolve_dcp_kv_block_size`).
     pub fn group_kind(&self, g: usize) -> GroupKind {
@@ -949,6 +958,11 @@ impl KvCache {
     /// those of every QSA layer).
     pub fn qsa_layout(&self) -> Result<&QsaCacheLayout> {
         self.layout.qsa_layout()
+    }
+
+    /// [`KvLayout::qsa_compressed_pages`].
+    pub fn qsa_compressed_pages(&self) -> Result<CompressedPages> {
+        self.layout.qsa_compressed_pages()
     }
 
     /// `zero_block_ids`: clears the attention pages of each group's new

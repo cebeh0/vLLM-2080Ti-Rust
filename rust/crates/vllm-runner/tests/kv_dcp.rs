@@ -12,6 +12,11 @@
 //! `_compute_slot_mappings_kernel` gave both ranks of the DCP pair for a
 //! few steps of one request.
 //!
+//! The planner does not split the compressed keys into the indexer's
+//! kernel pages; that happens when the runner builds its attention groups.
+//! `compressed_pages_match_the_simulated_server` checks those pages against
+//! the simulated TP4 server of Baustein 8 instead.
+//!
 //! Needs `RUSTPORT_GOLDEN_DIR` and the checkpoint's `config.json`; no GPU.
 
 #[path = "../../vllm-model/tests/common/mod.rs"]
@@ -23,7 +28,7 @@ use serde_json::Value;
 use vllm_model::qsa::{KvCacheDtype, QsaMetadata, QsaRequest};
 use vllm_model::{TextConfig, TpRank};
 use vllm_runner::kv_cache::{GroupRole, KvLayout, KvPlan, MixerPlacement};
-use vllm_runner::route::FP8_KV;
+use vllm_runner::route::{FP8_KV, SIM_TP4};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::Device;
 
@@ -245,6 +250,7 @@ fn slot_mappings_match_the_reference_kernel() {
                 },
                 layout.qsa_layout().unwrap(),
                 layout.qsa_dims(),
+                &layout.qsa_compressed_pages().unwrap(),
                 layout.table_width,
                 Device::Cpu,
             )
@@ -270,6 +276,60 @@ fn slot_mappings_match_the_reference_kernel() {
         }
     }
     assert_eq!(checked, 7 + 14 + 14);
+}
+
+/// The indexer's pages of the compressed keys as the simulated TP4 server
+/// of route `simtp4` used them (run `p4-simtp4-ref`, Phase 4, Baustein 8;
+/// its Triton specializations are
+/// `kernels-aot/golden/simtp4-parity/triton/specs.jsonl`):
+/// `_build_qsa_metadata_kernel` with `storage_block_size` 272 and
+/// `num_block_table_columns` 244, `_store_qsa_rows_kernel` and both
+/// indexer kernels with `PAGE_SIZE` 272, `_qsa_mqa_paged_uniform_kernel`
+/// with `PAGE_TABLE_WIDTH` 244. Without DCP a page is a block: the TP2
+/// route's kernels run with `PAGE_SIZE` 528 (`kernels-aot/routes`).
+#[test]
+fn compressed_pages_match_the_simulated_server() {
+    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    for rank in 0..4 {
+        let tp = TpRank::new(rank, 4).unwrap();
+        let layout = KvLayout::new(
+            &config,
+            tp,
+            SIM_TP4.dcp_size,
+            SIM_TP4.max_model_len,
+            SIM_TP4.kv_cache_dtype,
+        )
+        .unwrap();
+        let pages = layout.qsa_compressed_pages().unwrap();
+        assert_eq!((pages.rows, pages.per_block), (272, 2), "rank {rank}");
+        assert_eq!(layout.table_width * pages.per_block, 244, "rank {rank}");
+        // kernel_block_stride: a block of the shared pool over a page of
+        // 272 float16 keys of 128.
+        assert_eq!(
+            pages.stride,
+            layout.page_bytes / (272 * 128 * 2),
+            "rank {rank}"
+        );
+        assert_eq!(pages.stride, 100, "rank {rank}");
+        assert_eq!(pages.table(&[5, 0]).unwrap(), [500, 501, 0, 1]);
+        let num_blocks = match SIM_TP4.kv_plan {
+            KvPlan::Shared { num_blocks } => num_blocks as i64,
+            KvPlan::Compact => unreachable!("route simtp4 has one pool"),
+        };
+        assert_eq!(pages.num_pages(num_blocks), (num_blocks - 1) * 100 + 2);
+    }
+    let tp2 = KvLayout::new(
+        &config,
+        TpRank::new(0, 2).unwrap(),
+        FP8_KV.dcp_size,
+        FP8_KV.max_model_len,
+        FP8_KV.kv_cache_dtype,
+    )
+    .unwrap();
+    let pages = tp2.qsa_compressed_pages().unwrap();
+    assert_eq!((pages.rows, pages.per_block, pages.stride), (528, 1, 0));
+    assert_eq!(pages.table(&[5, 0]).unwrap(), [5, 0]);
+    assert_eq!(pages.num_pages(668), 668);
 }
 
 /// The reference's checks of `decode_context_parallel_size`

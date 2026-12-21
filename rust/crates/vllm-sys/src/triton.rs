@@ -546,8 +546,51 @@ impl TritonCache {
         args: &[TritonArg<'_>],
         options: TritonOptions,
     ) -> Result<()> {
-        let err = |msg: String| Error::new(format!("Triton function {function}: {msg}"));
         let (f, variant) = self.variant_for(function, args, options)?;
+        self.launch_in(device, function, f, variant, grid, args)
+    }
+
+    /// The variant in cache directory `cache_dir` (one
+    /// [`TritonCache::cache_dir_for`] gave) launched with `args`, whatever
+    /// variant these arguments would select: a compiled kernel kept from an
+    /// earlier launch and called again, as `CPTritonContext` does in the
+    /// reference. Its constexpr parameters keep the values it was compiled
+    /// with.
+    pub fn launch_variant(
+        &self,
+        device: i32,
+        function: &str,
+        cache_dir: &str,
+        grid: [u32; 3],
+        args: &[TritonArg<'_>],
+    ) -> Result<()> {
+        let f = self.function(function)?;
+        let err = |msg: String| Error::new(format!("Triton function {function}: {msg}"));
+        if args.len() != f.params.len() {
+            return Err(err(format!(
+                "{} arguments given, the kernel has {} parameters",
+                args.len(),
+                f.params.len()
+            )));
+        }
+        let variant = f
+            .variants
+            .values()
+            .find(|v| v.cache_dir == cache_dir)
+            .ok_or_else(|| err(format!("no precompiled variant in {cache_dir}")))?;
+        self.launch_in(device, function, f, variant, grid, args)
+    }
+
+    fn launch_in(
+        &self,
+        device: i32,
+        function: &str,
+        f: &JitFunction,
+        variant: &Variant,
+        grid: [u32; 3],
+        args: &[TritonArg<'_>],
+    ) -> Result<()> {
+        let err = |msg: String| Error::new(format!("Triton function {function}: {msg}"));
         let mut kernel_args = Vec::with_capacity(args.len());
         for ((p, a), ty) in f.params.iter().zip(args).zip(&variant.types) {
             if let TritonArg::Tensor(t) = a {

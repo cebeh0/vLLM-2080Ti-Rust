@@ -17,6 +17,12 @@
 //! - the local indices, the attention's fp32 output and log2 LSE, the
 //!   gathered LSE, the corrected output and LSE, the merged output after the
 //!   reduce-scatter and the gated fp16 output.
+//!
+//! Each case runs with its own [`CpTritonContext`], as each layer has its
+//! own. The golden run's last check is replayed as well: case `decode_t1`
+//! again with the context of case `prefill_t2100`, which keeps the
+//! correction variant for an LSE rank stride divisible by 16; the reference
+//! gave the same output bit for bit (manifest `ctx_reuse_identical`).
 
 mod common;
 
@@ -28,6 +34,7 @@ use std::rc::Rc;
 
 use common::{compare_golden as compare, golden_tensor as load, seen_of, Seen};
 use serde_json::Value as Json;
+use vllm_model::dcp::CpTritonContext;
 use vllm_model::qsa::{forward_qsa_dcp, reshape_and_cache_flash, KvCacheDtype, SparseAttention};
 use vllm_model::{ops, Runtime};
 use vllm_sys::dist::{dcp_group_ranks, run_ranks, test_args, GroupCommunicator, ProcessGroup};
@@ -98,9 +105,30 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> Vec<String> {
     let k_scale_t = Tensor::from_slice(&[k_scale as f32], &[], device).unwrap();
     let v_scale_t = Tensor::from_slice(&[v_scale as f32], &[], device).unwrap();
 
+    let cases = manifest["cases"].as_array().unwrap();
+    let name_of = |case: &Json| case["name"].as_str().unwrap().to_owned();
+    let contexts: BTreeMap<String, CpTritonContext> = cases
+        .iter()
+        .map(|case| (name_of(case), CpTritonContext::default()))
+        .collect();
+    let decode = cases
+        .iter()
+        .find(|case| name_of(case) == "decode_t1")
+        .unwrap();
+    // (case, the case whose context it runs with, whether it is the
+    // case's own run): every case, then the golden run's replay.
+    let runs = cases
+        .iter()
+        .map(|case| (case, name_of(case), true))
+        .chain(std::iter::once((decode, "prefill_t2100".to_owned(), false)));
     let mut problems = Vec::new();
-    for case in manifest["cases"].as_array().unwrap() {
-        let name = case["name"].as_str().unwrap();
+    for (case, ctx_name, own) in runs {
+        let label = if own {
+            name_of(case)
+        } else {
+            format!("{} with the context of {ctx_name}", name_of(case))
+        };
+        let name = label.as_str();
         let t = &case["tensors"][dcp_rank];
         let get = |key: &str| load(dir, &t[key], device);
         let num_blocks = case["num_blocks"].as_i64().unwrap();
@@ -129,13 +157,15 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> Vec<String> {
             &v_scale_t,
         )
         .unwrap();
-        problems.extend(compare(
-            &format!("{name}: pages"),
-            &seen_of(&pages),
-            dir,
-            &t["pages"],
-        ));
-        problems.extend(untouched_rows_are_zero(dir, case, dcp_rank, row as usize));
+        if own {
+            problems.extend(compare(
+                &format!("{name}: pages"),
+                &seen_of(&pages),
+                dir,
+                &t["pages"],
+            ));
+            problems.extend(untouched_rows_are_zero(dir, case, dcp_rank, row as usize));
+        }
 
         let query = get("query");
         let output = ops::empty(&query.sizes().unwrap(), DType::F16, device).unwrap();
@@ -146,9 +176,16 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> Vec<String> {
             get("token_to_req"),
         );
         seen.borrow_mut().clear();
+        let ctx = &contexts[&ctx_name];
+        if !own && ctx.variant() == contexts[&name_of(case)].variant() {
+            problems.push(format!(
+                "{name}: both contexts keep the same variant, the replay reuses nothing"
+            ));
+        }
         forward_qsa_dcp(
             &rt,
             &dcp,
+            ctx,
             INTERLEAVE,
             &SparseAttention {
                 q: &query,
@@ -174,15 +211,21 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> Vec<String> {
                 .and_then(|o| o.get(index))
                 .unwrap_or_else(|| panic!("{name}: nothing observed for {module}"))
         };
-        for (what, module, index) in [
-            ("local_indices", "dcp.local_indices", 0),
-            ("attn_out", "dcp.attention", 0),
-            ("attn_lse", "dcp.attention", 1),
-            ("lses", "dcp.lses", 0),
-            ("corrected_out", "dcp.corrected", 0),
-            ("corrected_lse", "dcp.corrected", 1),
-            ("merged", "dcp.merged", 0),
-        ] {
+        let intermediates = if own {
+            &[
+                ("local_indices", "dcp.local_indices", 0),
+                ("attn_out", "dcp.attention", 0),
+                ("attn_lse", "dcp.attention", 1),
+                ("lses", "dcp.lses", 0),
+                ("corrected_out", "dcp.corrected", 0),
+                ("corrected_lse", "dcp.corrected", 1),
+                ("merged", "dcp.merged", 0),
+            ][..]
+        } else {
+            // The golden run compared the replay's output only.
+            &[][..]
+        };
+        for &(what, module, index) in intermediates {
             problems.extend(compare(
                 &format!("{name}: {what}"),
                 observed(module, index),
@@ -212,7 +255,8 @@ fn qsa_dcp_matches_the_reference_bitwise() {
         serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["dcp_size"].as_u64().unwrap(), DCP as u64);
     // The reference reuses a layer's first CorrectAttnCPOutKernel variant;
-    // the golden run found that bitwise equal to the variant of the call.
+    // the golden run found that bitwise equal to the variant of the call
+    // (run_rank replays it).
     assert!(manifest["ctx_reuse_identical"]
         .as_array()
         .unwrap()

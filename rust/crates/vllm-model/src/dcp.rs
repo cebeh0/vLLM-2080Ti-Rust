@@ -21,10 +21,15 @@
 //!
 //! The reference launches `CorrectAttnCPOutKernel` through a per-layer
 //! `CPTritonContext`, which keeps the variant of the layer's first call for
-//! all later ones. The port picks the variant per call, as Triton's binder
-//! would. The variants differ only in whether the rank stride of the
-//! gathered LSE is divisible by 16; the golden run found the reused variant
-//! bitwise equal to the fresh one (BEFUND-PHASE4 §4).
+//! all later ones; the port does the same with [`CpTritonContext`]. The
+//! variants of a rank differ only in whether the rank stride of the
+//! gathered LSE (tokens times heads) is divisible by 16; the golden run
+//! found the reused variant bitwise equal to the fresh one (BEFUND-PHASE4
+//! §4). On the server the first call is the startup's warm-up run
+//! ([`CpTritonContext::prime`]), so a layer never compiles another variant
+//! (BEFUND-PHASE4 §8).
+
+use std::cell::RefCell;
 
 use vllm_sys::dist::GroupCommunicator;
 use vllm_sys::triton::TritonArg;
@@ -112,55 +117,157 @@ pub fn localize_dcp_indices(
     Ok(out)
 }
 
-/// `correct_attn_out(out, lses, cp_rank, ctx, is_lse_base_on_e=False)`:
-/// scales this rank's partial output (`[B, H, D]`, in place) by
-/// `2^(lse_rank - lse_all)` from the gathered log2 LSE (`[N, B, H]`) and
-/// returns the combined LSE (`[B, H]`, the B/H strides of `lses`).
-pub fn correct_attn_out(rt: &Runtime, out: &Tensor, lses: &Tensor, rank: i64) -> Result<Tensor> {
-    let [b, h, d] = sizes3(out, "DCP partial output")?;
-    let [n, lb, lh] = sizes3(lses, "gathered LSE")?;
-    if (lb, lh) != (b, h) || !(0..n).contains(&rank) {
-        return Err(Error::new(format!(
-            "gathered LSE [{n}, {lb}, {lh}] for output [{b}, {h}, {d}] on rank {rank}"
-        )));
+/// `CPTritonContext`: the `CorrectAttnCPOutKernel` variant of the first
+/// call, kept for every later call (`inner_kernel[grid](*regular_args)`).
+/// The reference has one per QSA layer (`Qwen4ExpQSAImpl._dcp_combine_ctx`).
+#[derive(Debug, Default)]
+pub struct CpTritonContext {
+    /// The kept variant's Triton cache directory.
+    variant: RefCell<Option<String>>,
+}
+
+impl CpTritonContext {
+    /// The kept variant's Triton cache directory, if a call kept one.
+    pub fn variant(&self) -> Option<String> {
+        self.variant.borrow().clone()
     }
-    let [o_sb, o_sh, o_sd] = strides3(out)?;
-    let [l_sn, l_sb, l_sh] = strides3(lses)?;
-    // torch.empty_strided((B, H), (l_sB, l_sH)).
-    let lse = ops::call_tensor(
-        "aten::empty_strided",
-        "",
-        &[
-            Arg::IntList(&[b, h]),
-            Arg::IntList(&[l_sb, l_sh]),
-            Arg::ScalarType(lses.dtype()?),
-            Arg::None,
-            Arg::Device(lses.device()?),
-            Arg::None,
-        ],
-    )?;
-    rt.triton(
-        CORRECT_ATTN_OUT,
-        [grid_dim(b)?, grid_dim(h)?, 1],
-        &[
-            TritonArg::Tensor(out),
-            TritonArg::Tensor(out),
-            TritonArg::Tensor(lses),
-            TritonArg::Tensor(&lse),
+
+    /// The variant to run `args` with: the kept one, else the one `args`
+    /// select, which is kept.
+    fn variant_for(&self, rt: &Runtime, args: &[TritonArg<'_>]) -> Result<String> {
+        if let Some(kept) = self.variant() {
+            return Ok(kept);
+        }
+        let selected = rt.triton_variant(CORRECT_ATTN_OUT, args)?;
+        *self.variant.borrow_mut() = Some(selected.clone());
+        Ok(selected)
+    }
+
+    /// The first call of the reference's startup, as far as it outlasts the
+    /// startup: the variant a correction of `num_tokens` tokens of `heads`
+    /// gathered heads of `head_dim` on rank `rank` of `world` selects is
+    /// kept, unless a call kept one already. The server's first call is the
+    /// sampler's warm-up in `compile_or_warm_up_model`,
+    /// `_dummy_run(num_tokens=min(max_num_seqs, max_num_batched_tokens))`,
+    /// which runs the attention (the route has no compile sizes and no CUDA
+    /// graphs, so no earlier warm-up run). Nothing is launched.
+    pub fn prime(
+        &self,
+        rt: &Runtime,
+        num_tokens: i64,
+        heads: i64,
+        head_dim: i64,
+        world: i64,
+        rank: i64,
+    ) -> Result<()> {
+        if self.variant().is_some() {
+            return Ok(());
+        }
+        // The tensors of the call: the attention's dense fp32 output and
+        // LSE, the LSE gathered over the group.
+        let device = rt.device();
+        let out = ops::empty(&[num_tokens, heads, head_dim], DType::F32, device)?;
+        let lses = ops::empty(&[world, num_tokens, heads], DType::F32, device)?;
+        let call = Correction::new(&out, &lses, rank)?;
+        self.variant_for(rt, &call.args())?;
+        Ok(())
+    }
+}
+
+/// The arguments of one `CorrectAttnCPOutKernel` call.
+struct Correction<'a> {
+    out: &'a Tensor,
+    lses: &'a Tensor,
+    /// The combined LSE (`[B, H]`, the B/H strides of `lses`).
+    lse: Tensor,
+    rank: i64,
+    sizes: [i64; 3],
+    world: i64,
+    out_strides: [i64; 3],
+    lses_strides: [i64; 3],
+}
+
+impl<'a> Correction<'a> {
+    fn new(out: &'a Tensor, lses: &'a Tensor, rank: i64) -> Result<Self> {
+        let [b, h, d] = sizes3(out, "DCP partial output")?;
+        let [n, lb, lh] = sizes3(lses, "gathered LSE")?;
+        if (lb, lh) != (b, h) || !(0..n).contains(&rank) {
+            return Err(Error::new(format!(
+                "gathered LSE [{n}, {lb}, {lh}] for output [{b}, {h}, {d}] on rank {rank}"
+            )));
+        }
+        let out_strides = strides3(out)?;
+        let lses_strides = strides3(lses)?;
+        let [_, l_sb, l_sh] = lses_strides;
+        // torch.empty_strided((B, H), (l_sB, l_sH)).
+        let lse = ops::call_tensor(
+            "aten::empty_strided",
+            "",
+            &[
+                Arg::IntList(&[b, h]),
+                Arg::IntList(&[l_sb, l_sh]),
+                Arg::ScalarType(lses.dtype()?),
+                Arg::None,
+                Arg::Device(lses.device()?),
+                Arg::None,
+            ],
+        )?;
+        Ok(Self {
+            out,
+            lses,
+            lse,
+            rank,
+            sizes: [b, h, d],
+            world: n,
+            out_strides,
+            lses_strides,
+        })
+    }
+
+    fn grid(&self) -> Result<[u32; 3]> {
+        Ok([grid_dim(self.sizes[0])?, grid_dim(self.sizes[1])?, 1])
+    }
+
+    fn args(&self) -> Vec<TritonArg<'_>> {
+        let [o_sb, o_sh, o_sd] = self.out_strides;
+        let [l_sn, l_sb, l_sh] = self.lses_strides;
+        vec![
+            TritonArg::Tensor(self.out),
+            TritonArg::Tensor(self.out),
+            TritonArg::Tensor(self.lses),
+            TritonArg::Tensor(&self.lse),
             TritonArg::Int(o_sb),
             TritonArg::Int(o_sh),
             TritonArg::Int(o_sd),
             TritonArg::Int(l_sn),
             TritonArg::Int(l_sb),
             TritonArg::Int(l_sh),
-            TritonArg::Int(rank),
+            TritonArg::Int(self.rank),
             // HEAD_DIM, N_ROUNDED (the rank count), IS_BASE_E
-            TritonArg::Int(d),
-            TritonArg::Int(n),
+            TritonArg::Int(self.sizes[2]),
+            TritonArg::Int(self.world),
             TritonArg::Bool(false),
-        ],
-    )?;
-    Ok(lse)
+        ]
+    }
+}
+
+/// `correct_attn_out(out, lses, cp_rank, ctx, is_lse_base_on_e=False)`:
+/// scales this rank's partial output (`[B, H, D]`, in place) by
+/// `2^(lse_rank - lse_all)` from the gathered log2 LSE (`[N, B, H]`) and
+/// returns the combined LSE (`[B, H]`, the B/H strides of `lses`). The
+/// kernel runs with the variant `ctx` keeps.
+pub fn correct_attn_out(
+    rt: &Runtime,
+    ctx: &CpTritonContext,
+    out: &Tensor,
+    lses: &Tensor,
+    rank: i64,
+) -> Result<Tensor> {
+    let call = Correction::new(out, lses, rank)?;
+    let args = call.args();
+    let variant = ctx.variant_for(rt, &args)?;
+    rt.triton_in_variant(CORRECT_ATTN_OUT, &variant, call.grid()?, &args)?;
+    Ok(call.lse)
 }
 
 /// `cp_lse_ag_out_rs(cp_attn_out, cp_attn_lse, cp_group, ctx,
@@ -170,6 +277,7 @@ pub fn correct_attn_out(rt: &Runtime, out: &Tensor, lses: &Tensor, rank: i64) ->
 pub fn cp_lse_ag_out_rs(
     rt: &Runtime,
     group: &GroupCommunicator,
+    ctx: &CpTritonContext,
     out: &Tensor,
     lse: &Tensor,
 ) -> Result<Tensor> {
@@ -184,7 +292,7 @@ pub fn cp_lse_ag_out_rs(
     let lses = ops::reshape(&group.all_gather(&lse, 0)?, &stacked)?;
     observe(rt, "dcp.lses", &[&lses])?;
     let rank = i64::try_from(group.rank()).map_err(|_| Error::new("DCP rank too large"))?;
-    let combined = correct_attn_out(rt, out, &lses, rank)?;
+    let combined = correct_attn_out(rt, ctx, out, &lses, rank)?;
     observe(rt, "dcp.corrected", &[out, &combined])?;
     group.reduce_scatter(out, 1)
 }

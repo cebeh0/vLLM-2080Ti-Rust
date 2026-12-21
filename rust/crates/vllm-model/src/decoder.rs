@@ -118,6 +118,10 @@ impl<'w> DecoderLayer<'w> {
         self.ple.is_some()
     }
 
+    pub fn mixer(&self) -> &Mixer<'w> {
+        &self.mixer
+    }
+
     /// The layer's forward. Returns the new state with this layer's MoE
     /// output pending.
     pub fn forward(

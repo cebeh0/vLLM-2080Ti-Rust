@@ -223,6 +223,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
         )
         .unwrap();
         assert_eq!(ple_meta.is_decode(), decode);
+        let qsa_dims = QsaDims::new(config, tp).unwrap();
         let qsa_meta = QsaMetadata::new(
             &QsaRequest {
                 query_len,
@@ -231,7 +232,10 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
                 ring_block: QSA_RING_BLOCK,
             },
             &qsa_layout(3),
-            &QsaDims::new(config, tp).unwrap(),
+            &qsa_dims,
+            &qsa_layout(3)
+                .compressed_pages(&qsa_dims, PAGE_BYTES)
+                .unwrap(),
             QSA_TABLE_WIDTH,
             device,
         )

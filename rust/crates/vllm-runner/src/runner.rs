@@ -178,6 +178,15 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 config.max_model_len, config.sampler
             )));
         }
+        // compile_or_warm_up_model: the sampler's warm-up runs the model on
+        // min(max_num_seqs, max_num_batched_tokens) tokens before the first
+        // request; with DCP its correction kernels keep that run's variant.
+        if let Some(group) = dcp {
+            let max_num_seqs = i64::try_from(config.sampler.max_num_reqs)
+                .map_err(|_| Error::new("max_num_reqs too large"))?;
+            let warm_up = max_num_seqs.min(config.max_num_batched_tokens);
+            model.prime_dcp_contexts(rt, group, warm_up)?;
+        }
         Ok(Self {
             pools: kv.block_pools()?,
             sampler: Sampler::new(&config.sampler, rt.device())?,
@@ -396,6 +405,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                         },
                         self.kv.qsa_layout()?,
                         self.kv.qsa_dims(),
+                        &self.kv.qsa_compressed_pages()?,
                         self.kv.layout().table_width,
                         device,
                     )?)

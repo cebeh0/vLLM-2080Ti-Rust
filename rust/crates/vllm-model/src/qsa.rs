@@ -310,8 +310,9 @@ pub struct QsaCache {
     /// row the nvfp4 store writes.
     key: Tensor,
     value: Tensor,
-    /// fp16 `[blocks, compressed_rows, 1, index_head_dim]`
-    /// ([`QsaCacheLayout::compressed_rows`]).
+    /// fp16 `[pages, rows, 1, index_head_dim]` in the indexer's pages
+    /// ([`QsaCacheLayout::compressed_pages`]; without DCP a page is a
+    /// block of [`QsaCacheLayout::compressed_rows`] rows).
     compressed: Tensor,
     /// fp16 `[blocks, ring_size, 1, index_head_dim]` and int64
     /// `[blocks, ring_size, 1, 3]` (`QSARawKeyCache.key_cache` and
@@ -324,6 +325,91 @@ impl QsaCacheLayout {
     /// Compressed keys per block: `block_size * dcp_size / compress_ratio`.
     pub fn compressed_rows(&self, dims: &QsaDims) -> i64 {
         dims.compressed_rows(self.block_size, self.dcp_size)
+    }
+
+    /// How the indexer addresses the compressed keys in blocks of
+    /// `block_bytes` (the stride of the main group's pages).
+    ///
+    /// The keys' spec spans `block_size * dcp_size` tokens
+    /// (`QSACompressedKeyCache.get_kv_cache_spec`), while the main group's
+    /// kernel blocks keep the group's `block_size`
+    /// (`prepare_kernel_block_sizes`: a block-outermost packed cache is not
+    /// split group-wide). With DCP, `AttentionGroup.create_metadata_builders`
+    /// therefore gives the compressed keys kernel pages of
+    /// `block_size / compress_ratio` rows, `dcp_size` per block, and
+    /// `map_kv_cache_to_kernel_blocks` views the cache in them: page `j` of
+    /// block `b` is `b * stride + j`, `stride` the block's bytes over a
+    /// page's (`kernel_block_stride`). Without DCP the sizes agree and
+    /// nothing is split.
+    pub fn compressed_pages(&self, dims: &QsaDims, block_bytes: i64) -> Result<CompressedPages> {
+        let rows = self.compressed_rows(dims);
+        if self.dcp_size == 1 {
+            return Ok(CompressedPages {
+                rows,
+                per_block: 1,
+                stride: 0,
+            });
+        }
+        let page_rows = self.block_size / dims.compress_ratio;
+        let page_bytes = page_rows * dims.compressed_row_bytes();
+        // packed_kernel_blocks_are_mappable, and "Packed KV blocks must
+        // contain whole kernel pages".
+        if page_rows <= 0
+            || rows != self.dcp_size * page_rows
+            || block_bytes <= 0
+            || block_bytes % page_bytes != 0
+        {
+            return Err(Error::new(format!(
+                "compressed keys of {rows} rows in kernel pages of {page_rows} rows \
+                 within blocks of {block_bytes} bytes"
+            )));
+        }
+        Ok(CompressedPages {
+            rows: page_rows,
+            per_block: self.dcp_size,
+            stride: block_bytes / page_bytes,
+        })
+    }
+}
+
+/// The pages the indexer addresses the compressed keys in
+/// ([`QsaCacheLayout::compressed_pages`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompressedPages {
+    /// Rows of one page (`storage_block_size`, the cache view's
+    /// `PAGE_SIZE`).
+    pub rows: i64,
+    /// Pages per block.
+    pub per_block: i64,
+    /// The first page of block 1 (`kernel_block_stride`); 0 when every
+    /// block is one page.
+    pub stride: i64,
+}
+
+impl CompressedPages {
+    /// The pages of a block-table row (`map_to_kernel_block_table`): each
+    /// block `b` becomes `b * stride + j` for `j < per_block`, the null
+    /// block and the padding included.
+    pub fn table(&self, row: &[i32]) -> Result<Vec<i32>> {
+        if self.stride == 0 {
+            return Ok(row.to_vec());
+        }
+        row.iter()
+            .flat_map(|&b| (0..self.per_block).map(move |j| i64::from(b) * self.stride + j))
+            .map(|page| {
+                i32::try_from(page).map_err(|_| Error::new(format!("compressed page {page}")))
+            })
+            .collect()
+    }
+
+    /// The pages a view of `blocks` blocks spans
+    /// (`map_kv_cache_to_kernel_blocks`).
+    pub fn num_pages(&self, blocks: i64) -> i64 {
+        if self.stride == 0 {
+            blocks
+        } else {
+            (blocks - 1) * self.stride + self.per_block
+        }
     }
 }
 
@@ -401,10 +487,16 @@ impl QsaCache {
                 at,
             )
         };
+        let pages = layout.compressed_pages(dims, page)?;
+        let page_stride = if pages.stride == 0 {
+            page / 2
+        } else {
+            pages.rows * ihd
+        };
         let compressed = ops::as_strided(
             &main.elements(PARAM_DTYPE)?,
-            &[blocks, compressed_rows, 1, ihd],
-            &[page / 2, ihd, ihd, 1],
+            &[pages.num_pages(blocks), pages.rows, 1, ihd],
+            &[page_stride, ihd, ihd, 1],
             compressed_at / 2,
         )?;
         let (ring_blocks, ring_page) = (ring.blocks(), ring.page_bytes());
@@ -467,10 +559,11 @@ pub fn main_slot(
 }
 
 /// The compressed slot of the token at `position` of a request with the
-/// block-table row `table`, as `_build_qsa_metadata_kernel` gives it for the
-/// compressed cache (`storage_block_size` = `compressed_rows`): a token
-/// ending a group stores its compressed key, unless its block is past the
-/// table or the null block; else -1.
+/// page-table row `table`, as `_build_qsa_metadata_kernel` gives it for the
+/// compressed cache in pages of `compressed_rows` rows
+/// (`storage_block_size`, [`CompressedPages`]): a token ending a group
+/// stores its compressed key, unless its page is past the table or the
+/// null page; else -1.
 pub fn compressed_slot(table: &[i32], position: i64, compressed_rows: i64, ratio: i64) -> i64 {
     let group = position.max(0) / ratio;
     let block = usize::try_from(group / compressed_rows)
@@ -506,9 +599,11 @@ pub struct QsaMetadata {
     max_seq_len: i64,
     /// `split_decodes_and_prefills` with threshold 1.
     is_decode: bool,
-    /// int32 `[1, width]`: the main group's block table row (also the
-    /// compressed keys' table).
+    /// int32 `[1, width]`: the main group's block table row.
     block_table: Tensor,
+    /// int32 `[1, width * per_block]`: the row in the compressed keys'
+    /// pages ([`CompressedPages::table`]), the indexer's page table.
+    compressed_table: Tensor,
     /// int64 `[n]`: the main K/V slots of this rank ([`main_slot`]).
     slot_mapping: Tensor,
     /// The DCP group's size and this rank's place in it.
@@ -534,6 +629,7 @@ impl QsaMetadata {
         request: &QsaRequest<'_>,
         layout: &QsaCacheLayout,
         dims: &QsaDims,
+        compressed: &CompressedPages,
         block_table_width: i64,
         device: Device,
     ) -> Result<Self> {
@@ -558,11 +654,11 @@ impl QsaMetadata {
         }
         let seq_len = num_computed_tokens + query_len;
         let (block_size, ring, ratio) = (layout.block_size, layout.ring_size, dims.compress_ratio);
-        let compressed_rows = layout.compressed_rows(dims);
         // The block table row; columns past the request's blocks hold the
         // null block.
         let mut table = vec![0i32; width];
         table[..blocks.len()].copy_from_slice(blocks);
+        let compressed_table = compressed.table(&table)?;
         let mut slots = Vec::new();
         let mut logical = Vec::new();
         let mut ring_slots = Vec::new();
@@ -585,7 +681,12 @@ impl QsaMetadata {
             } else {
                 -1
             });
-            compressed_slots.push(compressed_slot(&table, p, compressed_rows, ratio));
+            compressed_slots.push(compressed_slot(
+                &compressed_table,
+                p,
+                compressed.rows,
+                ratio,
+            ));
             let seen = ((p + 1) / ratio).min(seq_len / ratio).max(0);
             visible.push(i32::try_from(seen).map_err(|_| Error::new("visible blocks"))?);
         }
@@ -597,6 +698,11 @@ impl QsaMetadata {
             max_seq_len: seq_len,
             is_decode: query_len <= MAX_DECODE_QUERY_LEN,
             block_table: Tensor::from_slice(&table, &[1, block_table_width], device)?,
+            compressed_table: Tensor::from_slice(
+                &compressed_table,
+                &[1, block_table_width * compressed.per_block],
+                device,
+            )?,
             slot_mapping: Tensor::from_slice(&slots, &[n], device)?,
             dcp_size: layout.dcp_size,
             dcp_rank: layout.dcp_rank,
@@ -626,6 +732,18 @@ impl QsaMetadata {
     /// int32 `[1, width]`: the main group's block table row.
     pub fn block_table(&self) -> &Tensor {
         &self.block_table
+    }
+
+    /// int32 `[1, width * per_block]`: the indexer's page table of the
+    /// compressed keys.
+    pub fn compressed_table(&self) -> &Tensor {
+        &self.compressed_table
+    }
+
+    /// int64 `[n]`: the compressed slot of each token ending a group, else
+    /// -1.
+    pub fn compressed_slots(&self) -> &Tensor {
+        &self.compressed_slots
     }
 
     /// The DCP group's size and this rank's place in it.
@@ -740,10 +858,10 @@ pub fn prefill_logits_width(max_seq_len: i64, compress_ratio: i64, columns: i64)
 pub struct IndexerKeys<'a> {
     /// fp16 `[rows, index_heads, index_head_dim]`: the indexer queries.
     pub q: &'a Tensor,
-    /// fp16 `[blocks, page_size, 1, index_head_dim]`: the compressed keys,
-    /// `page_size` = [`QsaCacheLayout::compressed_rows`].
+    /// fp16 `[pages, page_size, 1, index_head_dim]`: the compressed keys in
+    /// the indexer's pages ([`QsaCacheLayout::compressed_pages`]).
     pub k_cache: &'a Tensor,
-    /// int32 `[requests, width]`: the block table.
+    /// int32 `[requests, width]`: the page table of `k_cache`.
     pub page_table: &'a Tensor,
     /// int32 `[rows]`: the compressed keys each query may see.
     pub visible_blocks: &'a Tensor,
@@ -1151,6 +1269,8 @@ pub struct QsaLayer<'w> {
     /// `_k_scale_float` and `_v_scale_float`.
     k_scale: f64,
     v_scale: f64,
+    /// `_dcp_combine_ctx`: the DCP correction's kept kernel variant.
+    dcp_ctx: dcp::CpTritonContext,
 }
 
 impl<'w> QsaLayer<'w> {
@@ -1204,11 +1324,37 @@ impl<'w> QsaLayer<'w> {
             dims,
             w,
             cos_sin_cache,
+            dcp_ctx: dcp::CpTritonContext::default(),
         })
     }
 
     pub fn dims(&self) -> &QsaDims {
         &self.dims
+    }
+
+    /// The DCP correction's kept kernel variant.
+    pub fn dcp_context(&self) -> &dcp::CpTritonContext {
+        &self.dcp_ctx
+    }
+
+    /// [`dcp::CpTritonContext::prime`] for a startup run of `num_tokens`
+    /// tokens on rank `rank` of a DCP group of `world`: the correction sees
+    /// the query heads gathered over the group.
+    pub fn prime_dcp_context(
+        &self,
+        rt: &Runtime,
+        num_tokens: i64,
+        world: i64,
+        rank: i64,
+    ) -> Result<()> {
+        self.dcp_ctx.prime(
+            rt,
+            num_tokens,
+            self.dims.heads * world,
+            self.dims.head_dim,
+            world,
+            rank,
+        )
     }
 
     fn observe(&self, rt: &Runtime, part: &str, outputs: &[&Tensor]) -> Result<()> {
@@ -1503,7 +1649,7 @@ impl<'w> QsaLayer<'w> {
         let keys = IndexerKeys {
             q: &q,
             k_cache: &cache.compressed,
-            page_table: &meta.block_table,
+            page_table: &meta.compressed_table,
             visible_blocks: &meta.visible_blocks,
         };
         // One request: all decode rows or all prefill rows.
@@ -1628,6 +1774,7 @@ impl<'w> QsaLayer<'w> {
                 forward_qsa_dcp(
                     rt,
                     group,
+                    &self.dcp_ctx,
                     dcp::CP_KV_CACHE_INTERLEAVE_SIZE,
                     &attention,
                     out,
@@ -1876,12 +2023,15 @@ pub fn reshape_and_cache_flash(
 ///
 /// The query is gathered over the group along the heads, the attention runs
 /// on this rank's tokens for all gathered heads with the LSE, the partial
-/// outputs are merged by [`dcp::cp_lse_ag_out_rs`], and `output` (fp16
+/// outputs are merged by [`dcp::cp_lse_ag_out_rs`] (its correction kernel
+/// in the variant `ctx` keeps), and `output` (fp16
 /// `[rows, heads, head_dim]`) gets
 /// `merged * sigmoid(output_gate.view_as(merged).float())`.
+#[allow(clippy::too_many_arguments)]
 pub fn forward_qsa_dcp(
     rt: &Runtime,
     group: &GroupCommunicator,
+    ctx: &dcp::CpTritonContext,
     interleave: i64,
     a: &SparseAttention<'_>,
     output: &Tensor,
@@ -1911,7 +2061,7 @@ pub fn forward_qsa_dcp(
         },
     )?;
     dcp::observe(rt, "dcp.attention", &[&partial_out, &partial_lse])?;
-    let merged = dcp::cp_lse_ag_out_rs(rt, group, &partial_out, &partial_lse)?;
+    let merged = dcp::cp_lse_ag_out_rs(rt, group, ctx, &partial_out, &partial_lse)?;
     dcp::observe(rt, "dcp.merged", &[&merged])?;
     let gate = ops::view(output_gate, &merged.sizes()?)?;
     let gated = ops::mul(&merged, &ops::sigmoid(&ops::to_dtype(&gate, DType::F32)?)?)?;

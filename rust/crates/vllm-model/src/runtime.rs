@@ -138,6 +138,27 @@ impl Runtime {
         self.triton
             .launch(self.device, function, grid, args, options)
     }
+
+    /// The cache directory of the variant `function(*args)` would run with
+    /// Triton's default launch options.
+    pub fn triton_variant(&self, function: &str, args: &[TritonArg<'_>]) -> Result<String> {
+        self.triton
+            .cache_dir_for(function, args, TritonOptions::default())
+            .map(str::to_owned)
+    }
+
+    /// `function[grid](*args)` with the variant in `cache_dir`
+    /// ([`Runtime::triton_variant`]), whatever these arguments would select.
+    pub fn triton_in_variant(
+        &self,
+        function: &str,
+        cache_dir: &str,
+        grid: [u32; 3],
+        args: &[TritonArg<'_>],
+    ) -> Result<()> {
+        self.triton
+            .launch_variant(self.device, function, cache_dir, grid, args)
+    }
 }
 
 /// A grid dimension from a Python int; launch dimensions are 32-bit.
