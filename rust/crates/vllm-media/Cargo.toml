@@ -12,9 +12,10 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+vllm-sys = { path = "../vllm-sys" }
 
 [dev-dependencies]
-serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 
 [lints]

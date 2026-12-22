@@ -20,6 +20,8 @@ them side by side:
   exif     a small picture with random EXIF tags around its orientation
   sizes    images whose size matters: the checkpoint's image processor with
            the limits of the launcher and with its own
+  resize   many sizes and limits, for pictures both sides can draw; only
+           OUT/resize.jsonl
 
 Each part writes OUT/<part>.bin, the files one after the other, OUT/<part>.rgb,
 the pixels one after the other, and OUT/<part>.jsonl with a line per file:
@@ -1579,7 +1581,39 @@ def part_sizes(args):
     out.close()
 
 
-PARTS = {"files": part_files, "broken": part_broken, "jpeg": part_jpeg, "webp": part_webp, "exif": part_exif, "sizes": part_sizes}
+def pattern(w, h):
+    """A picture both sides can draw: slopes, edges and noise."""
+    y, x, c = np.meshgrid(np.arange(h), np.arange(w), np.arange(3), indexing="ij")
+    noise = (x * 7919 + y * 104729 + c * 1299709) * 2654435761 % 2**32 >> 27
+    return ((x * (3 + c) >> 1) + (y * 5 >> 2) + (x // 9 + y // 7) % 2 * 90 + noise).astype(np.uint8)
+
+
+def part_resize(args):
+    """Many sizes and limits: the grid for all of them, the patches for some."""
+    from transformers import AutoProcessor
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+
+    processor = AutoProcessor.from_pretrained(args.model, trust_remote_code=True).image_processor
+    rng = random.Random(120)
+    side = lambda: int(2 ** rng.uniform(0, rng.choice((5, 9, 12, 14))))
+    with open(args.out / "resize.jsonl", "w") as out:
+        for number in range(20000):
+            w, h = side(), side()
+            low = rng.choice((65536, 65536, 1, 3136, rng.randrange(1, 300000)))
+            high = rng.choice((1048576, 1048576, 16777216, max(low, rng.randrange(1, 3000000))))
+            case = {"size": [w, h], "limits": [low, high]}
+            try:
+                case["made"] = smart_resize(h, w, 32, low, high)
+            except ValueError as error:
+                case["text"] = str(error)
+            if "made" in case and w * h < 10**6 and case["made"][0] * case["made"][1] < 2 * 10**6 and number % 8 == 0:
+                limits = {"shortest_edge": low, "longest_edge": high}
+                made = processor(images=[pil(pattern(w, h))], size=limits, do_rescale=False, do_normalize=False, return_tensors="pt")
+                case["sha256"] = hashlib.sha256(made["pixel_values"].numpy().tobytes()).hexdigest()
+            print(json.dumps(case), file=out)
+
+
+PARTS = {"files": part_files, "broken": part_broken, "jpeg": part_jpeg, "webp": part_webp, "exif": part_exif, "sizes": part_sizes, "resize": part_resize}
 
 
 def main():

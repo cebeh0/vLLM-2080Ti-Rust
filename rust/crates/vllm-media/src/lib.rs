@@ -10,3 +10,4 @@
 //! step by step, also where a file is damaged.
 
 pub mod image;
+pub mod processor;

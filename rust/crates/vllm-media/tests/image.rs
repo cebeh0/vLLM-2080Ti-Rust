@@ -7,9 +7,10 @@
 
 use std::path::PathBuf;
 
-use serde_json::Value as Json;
+use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
-use vllm_media::image::{decode, ImageError};
+use vllm_media::image::{decode, Image, ImageError};
+use vllm_media::processor::Processor;
 
 const RUN: &str = "p5-image";
 
@@ -22,6 +23,11 @@ fn golden(file: &str) -> PathBuf {
 fn read(file: &str) -> Vec<u8> {
     let path = golden(file);
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn sha256(data: &[u8]) -> String {
+    let hash = Sha256::digest(data);
+    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 struct Part {
@@ -176,14 +182,98 @@ fn webp_streams_that_no_encoder_makes() {
     Part::new("webp", 17300).check("", same_pixels);
 }
 
+fn processor(limits: &Json) -> Processor {
+    let config = json!({
+        "image_processor_type": "Qwen2VLImageProcessorFast",
+        "patch_size": 16,
+        "temporal_patch_size": 2,
+        "merge_size": 2,
+        "size": {"shortest_edge": 65536, "longest_edge": 16777216},
+    });
+    let processor = Processor::from_config(&config).unwrap();
+    processor.with_options(limits).unwrap()
+}
+
+/// What the image processor of the checkpoint makes of files, with its own
+/// limits and with those of the launcher.
+#[test]
+fn files_have_the_patches_of_the_reference() {
+    let part = Part::new("sizes", 42);
+    let launcher = json!({"size": {"shortest_edge": 65536, "longest_edge": 1048576}});
+    part.check("", |part, case| {
+        let image = decode(part.file(case)).unwrap();
+        for (name, options) in [("own", &json!({})), ("launcher", &launcher)] {
+            let want = &case[name];
+            match (processor(options).run(&image), want.get("error")) {
+                (Err(got), Some(_)) if want["text"] == got.to_string() => {}
+                (Err(got), _) => return Err(format!("{name}: {got}")),
+                (Ok(got), _) => {
+                    if want["grid"] != json!(got.grid) {
+                        return Err(format!("{name}: {:?} instead of {want}", got.grid));
+                    }
+                    if want["sha256"] != sha256(&got.pixels) {
+                        return Err(format!("{name}: other pixels"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+}
+
+/// The picture `pattern` in `image.py` draws.
+fn pattern(width: usize, height: usize) -> Image {
+    let mut rgb = Vec::with_capacity(3 * width * height);
+    for y in 0..height as u64 {
+        for x in 0..width as u64 {
+            for c in 0..3 {
+                let noise = (x * 7919 + y * 104_729 + c * 1_299_709) * 2_654_435_761;
+                let noise = (noise & 0xffff_ffff) >> 27;
+                let edges = (x / 9 + y / 7) % 2 * 90;
+                rgb.push(((x * (3 + c) >> 1) + (y * 5 >> 2) + edges + noise) as u8);
+            }
+        }
+    }
+    Image { width, height, rgb }
+}
+
+#[test]
+fn every_size_is_resized_as_in_the_reference() {
+    let lines = String::from_utf8(read("resize.jsonl")).unwrap();
+    let cases: Vec<Json> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(cases.len(), 20000);
+    let check = |case: &Json| {
+        let [width, height] = [0, 1].map(|i| case["size"][i].as_u64().unwrap() as usize);
+        let options = json!({"min_pixels": case["limits"][0], "max_pixels": case["limits"][1]});
+        let processor = processor(&options);
+        match processor.size(height, width) {
+            Ok((h, w)) => assert_eq!(json!([h, w]), case["made"], "{case}"),
+            Err(error) => assert_eq!(error.to_string(), case["text"], "{case}"),
+        }
+        if let Some(sha) = case.get("sha256") {
+            let made = processor.run(&pattern(width, height)).unwrap();
+            assert_eq!(*sha, sha256(&made.pixels), "{case}");
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    std::thread::scope(|scope| {
+        for part in 0..threads {
+            let cases = cases.iter().skip(part).step_by(threads);
+            scope.spawn(move || cases.for_each(check));
+        }
+    });
+}
+
 #[test]
 fn the_golden_files_are_whole() {
     let part = Part::new("files", 1192);
     for case in part.cases.iter().filter(|case| case.get("size").is_some()) {
         let [width, height] = [0, 1].map(|i| case["size"][i].as_u64().unwrap() as usize);
         let at = case["at"].as_u64().unwrap() as usize;
-        let hash = Sha256::digest(&part.pixels[at..at + 3 * width * height]);
-        let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(hash, case["sha256"], "{}", case["name"]);
+        let hash = sha256(&part.pixels[at..at + 3 * width * height]);
+        assert_eq!(case["sha256"], hash, "{}", case["name"]);
     }
 }
