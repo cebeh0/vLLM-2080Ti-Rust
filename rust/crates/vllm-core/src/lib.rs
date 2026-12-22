@@ -17,8 +17,8 @@ pub mod sched;
 
 pub use kv::{AllocateArgs, ComputedBlocks, KvCacheManager, KvError};
 pub use request::{
-    prefix_cache_hit_limit, FinishReason, RepetitionDetection, Request, RequestStatus, StopParams,
-    StopReason,
+    prefix_cache_hit_limit, FinishReason, PrefillStats, RepetitionDetection, Request,
+    RequestStatus, StopParams, StopReason,
 };
 pub use sched::{
     CachedRequestData, EngineCoreOutput, ModelRunnerOutput, NewRequestData, SchedError, Scheduler,

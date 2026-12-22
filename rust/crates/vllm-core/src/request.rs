@@ -34,6 +34,30 @@ pub enum FinishReason {
     Repetition,
 }
 
+impl FinishReason {
+    /// `FinishReason.__str__`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Length => "length",
+            Self::Abort => "abort",
+            Self::Error => "error",
+            Self::Repetition => "repetition",
+        }
+    }
+}
+
+/// Where the tokens of a request's prefill came from (`PrefillStats`,
+/// `v1/metrics/stats.py`; without KV connectors).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PrefillStats {
+    pub num_prompt_tokens: usize,
+    /// Read from the prefix cache.
+    pub num_cached_tokens: usize,
+    /// Computed and written to the prefix cache.
+    pub num_cache_creation_tokens: usize,
+}
+
 impl RequestStatus {
     pub fn is_finished(self) -> bool {
         self.finish_reason().is_some()
@@ -147,6 +171,8 @@ pub struct Request {
     /// (no token is sampled for it).
     pub is_prefill_chunk: bool,
     pub num_preemptions: usize,
+    /// Set when the request is first scheduled, taken with its first output.
+    pub prefill_stats: Option<PrefillStats>,
     cache_salt: Option<String>,
     block_hashes: Vec<BlockHash>,
     hasher: Option<BlockHasher>,
@@ -178,6 +204,7 @@ impl Request {
             next_decode_eligible_step: 0,
             is_prefill_chunk: false,
             num_preemptions: 0,
+            prefill_stats: None,
             cache_salt,
             block_hashes: Vec::new(),
             hasher,

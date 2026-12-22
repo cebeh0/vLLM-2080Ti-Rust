@@ -4,7 +4,7 @@
 
 //! Runs the port's scheduler through the reference's synthetic loads and
 //! compares every step with the reference's (`kernels-aot/golden/
-//! scheduler.py`, run `p5-scheduler`).
+//! scheduler.py`, run `p5-scheduler-2`).
 //!
 //! The test drives the engine core's loop with two steps in flight against
 //! the driver's fake worker, as the golden did: requests arrive and are

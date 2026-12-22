@@ -9,7 +9,7 @@
 use std::collections::BTreeSet;
 
 use crate::kv::KvBlocks;
-use crate::request::{FinishReason, StopReason};
+use crate::request::{FinishReason, PrefillStats, StopReason};
 
 /// A request scheduled for the first time, or again after a preemption
 /// (`NewRequestData`). The worker gets its sampling parameters from the
@@ -71,6 +71,8 @@ pub struct EngineCoreOutput {
     pub new_token_ids: Vec<u32>,
     pub finish_reason: Option<FinishReason>,
     pub stop_reason: Option<StopReason>,
+    /// With the request's first output only.
+    pub prefill_stats: Option<PrefillStats>,
     /// The request's row in the worker's output, where its sample and
     /// prompt logprobs are: the engine takes the first
     /// `new_token_ids.len()` sample logprobs of the row

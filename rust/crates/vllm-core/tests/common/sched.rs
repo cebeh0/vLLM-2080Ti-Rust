@@ -19,7 +19,7 @@ use vllm_core::{
 
 use super::{ids_of, seg_token, splitmix64, usize_of};
 
-pub const RUN: &str = "p5-scheduler";
+pub const RUN: &str = "p5-scheduler-2";
 pub const ROUTES: [&str; 5] = ["4x262K", "3x300K", "2x524K", "1x1M", "4x262K-nocache"];
 
 /// `out_token` of the driver: the fake worker's `k`-th sampled token.
@@ -187,7 +187,12 @@ pub fn outputs_json(outputs: &[EngineCoreOutput]) -> Vec<Json> {
                 o.request_id,
                 o.new_token_ids,
                 o.finish_reason.map(|r| format!("{r:?}").to_uppercase()),
-                stop_reason_json(o.stop_reason)
+                stop_reason_json(o.stop_reason),
+                o.prefill_stats.map(|s| [
+                    s.num_prompt_tokens,
+                    s.num_cached_tokens,
+                    s.num_cache_creation_tokens,
+                ]),
             ])
         })
         .collect()

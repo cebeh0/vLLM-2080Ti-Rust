@@ -40,7 +40,7 @@ use std::fmt;
 use crate::kv::{
     AllocateArgs, GroupKind, KvBlocks, KvCacheConfig, KvCacheManager, KvError, ManagerConfig,
 };
-use crate::request::{Request, RequestStatus};
+use crate::request::{PrefillStats, Request, RequestStatus};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SchedError {
@@ -602,6 +602,14 @@ impl Scheduler {
                 }
                 req.status = RequestStatus::Running;
                 req.num_computed_tokens = num_computed_tokens;
+                // The first prefill counts, not one after a preemption.
+                if req.num_preemptions == 0 {
+                    req.prefill_stats = Some(PrefillStats {
+                        num_prompt_tokens: req.num_prompt_tokens(),
+                        num_cached_tokens: num_new_local_computed_tokens,
+                        num_cache_creation_tokens: 0,
+                    });
+                }
                 scheduled_new.push(id.clone());
                 new_blocks_of.insert(id.clone(), self.kv.get_blocks(&id));
                 num_scheduled.push((id, n));
@@ -750,6 +758,16 @@ impl Scheduler {
                 None
             };
             let stop_reason = req.stop_reason;
+            let mut prefill_stats = None;
+            if emit {
+                prefill_stats = req.prefill_stats.take();
+                if let Some(stats) = &mut prefill_stats {
+                    let cached = self.kv.estimate_cached_tokens(id);
+                    stats.num_cache_creation_tokens = cached
+                        .min(stats.num_prompt_tokens)
+                        .saturating_sub(stats.num_cached_tokens);
+                }
+            }
             if stopped {
                 self.free_request(id);
                 if status_before_stop == RequestStatus::Running {
@@ -764,6 +782,7 @@ impl Scheduler {
                     new_token_ids,
                     finish_reason,
                     stop_reason,
+                    prefill_stats,
                     row,
                 });
             }
