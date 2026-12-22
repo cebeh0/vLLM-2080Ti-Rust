@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+
+[package]
+name = "vllm-text"
+description = "Text side of the server (vLLM renderers and tokenizers): BPE tokenizer and Qwen4 chat encoding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64 = "0.22"
+# The pre-tokenizer needs a lookahead. This is the crate and the version
+# tiktoken 0.14.0 is built with in the reference image; its Unicode tables and
+# its backtracking limit decide token ids and errors, so the version is fixed.
+# Cargo.lock holds the matching regex-automata 0.4.18 and regex-syntax 0.8.11.
+fancy-regex = "=0.19.0"
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+
+[lints]
+workspace = true
