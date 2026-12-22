@@ -47,6 +47,11 @@
 #            differ from fp8kv only in MAX_MODEL_LEN and MAX_NUM_SEQS. Their
 #            parity reference keeps prefix caching as the launcher sets it:
 #            on, with MAMBA_CACHE_MODE=align (decision 4 of PLAN-PHASE5.md).
+#   fp8kv1x  the profile of fp8kv with prefix caching as the launcher sets it
+#            (Phase 5, building block 11): what a server on this profile runs.
+#            fp8kv itself stays without it, so its goldens stay reproducible.
+#   int4align
+#            int4 with prefix caching as the launcher sets it, likewise.
 #
 # Prefix caching: the routes of Phases 2 to 4 run their parity reference
 # without it (--set DISABLE_PREFIX_CACHING=1, PARITY_PREFIX_SETS), so their
@@ -66,9 +71,10 @@ select_route() {
   PARITY_TP=2
   case $ROUTE in
     fp8kv) PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env ;;
-    fp8kv2x | fp8kv3x | fp8kv4x)
+    fp8kv1x | fp8kv2x | fp8kv3x | fp8kv4x)
       local size
       case $ROUTE in
+        fp8kv1x) size=1x1M ;;
         fp8kv2x) size=2x524K ;;
         fp8kv3x) size=3x300K ;;
         fp8kv4x) size=4x262K ;;
@@ -82,7 +88,8 @@ select_route() {
         { echo "$fork lacks the NVFP4-KV opt-in (allow_nvfp4kv_safe.sh)" >&2; return 1; }
       export RUSTPORT_ALLOW_NVFP4_KV_SAFE=1
       ;;
-    int4)
+    int4 | int4align)
+      [[ $ROUTE == int4 ]] || PARITY_PREFIX_SETS=()
       MODEL=$BASE/models/Qwen4-35B-A3B-W4A16-AutoRound-parity
       PROFILE=2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image.env
       PARITY_SETS=(--set GPU_UTIL=0.95)

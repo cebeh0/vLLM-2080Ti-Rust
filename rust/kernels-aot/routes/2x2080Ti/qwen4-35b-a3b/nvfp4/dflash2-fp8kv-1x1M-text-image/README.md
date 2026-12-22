@@ -26,6 +26,7 @@ Am 2026-12-19 lief auf ki-rig je Modus eine Erfassung mit
 | c2 | `aggressive` | 99 (2) |
 | c3 | `parity` | 99 (0) |
 | c4 | `parity`, nur Phasen `sampling` und `chat` | 34 (0) |
+| c10 | `parity` mit Präfix-Caching, alle Phasen | 111 (0) |
 
 Die beiden HTTP-400-Antworten sind in den Läufen c1 und c2 dieselben: `min_p`
 und `logit_bias`. Die Referenz lehnt beide zusammen mit spekulativem Dekodieren
@@ -57,10 +58,29 @@ allein braucht `top_k=0`, sonst läuft immer der kombinierte Filter. Das ergibt
 
 Humming-Kernel kommen nicht dazu.
 
+Lauf c10 (2026-12-22) ist die Referenz, wie sie der Port ab Phase 5 bedient:
+Modus `safe` ohne spekulatives Dekodieren, aber mit dem Präfix-Caching des
+Launchers (`MAMBA_CACHE_MODE=align`, Route `fp8kv1x` in
+`rust/parity/routes.sh`). Der längste Prompt hat 1 048 512 Token. Das ergibt 8
+neue Varianten in 8 Kerneln, die alle schon im Rezept waren. Sie haben zwei
+Gründe:
+- Ein Block der Zustandsgruppen hat ohne DFlash2 2 112 Token statt 2 304, und
+  je Gruppe gibt es einen Zustandsplatz statt acht:
+  `preprocess_mamba_align_fused_kernel`, `postprocess_mamba_fused_kernel`,
+  `get_aligned_state_indices_multi_group_kernel` und
+  `_mamba_align_block_table_kernel`.
+- Mit einem Platz je Gruppe liegen die Zustandsindizes der Gruppen 4 Byte
+  auseinander. Triton übersetzt für Zeiger, die nicht auf 16 Byte ausgerichtet
+  sind, eine eigene Variante: `_gather_initial_states_kernel`,
+  `_causal_conv1d_fwd_kernel`, `_causal_conv1d_update_kernel` und
+  `fused_recurrent_gated_delta_rule_packed_decode_kernel`.
+
+Humming-Kernel kommen nicht dazu.
+
 ## Inhalt
 
-- `triton/specs.jsonl`: 289 Spezialisierungen von 84 Kernels. Jede trägt
-  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 289
+- `triton/specs.jsonl`: 297 Spezialisierungen von 84 Kernels. Jede trägt
+  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 297
   lagen im Referenz-Cache und waren nachgebaut byte-identisch. `modes` und
   `phases` sagen, in welchem Modus und in welcher Phase der Erfassung die
   Variante vorkam.
@@ -68,7 +88,7 @@ Humming-Kernel kommen nicht dazu.
 - `humming/`: 25 Humming-Kernel, ohne `patch_cubin` (die Route nutzt keine
   der Patch-Modi).
 
-`kernels-aot/build.sh` baut daraus zusätzlich 8144 ergänzte Triton-Varianten (mit Lauf c4; mit c3 8141, vorher 8096).
+`kernels-aot/build.sh` baut daraus zusätzlich 8148 ergänzte Triton-Varianten (mit c10; mit c4 8144, mit c3 8141, vorher 8096).
 Davon sind 8042 Kontextlängen des SM75-Kurz-Prefills (`_masked_softmax`,
 `_fill_selection_mask`, nur `fast`). Zahlen zu Größe und Bauzeit stehen in
 `docs/rust-port/BEFUND-PHASE1.md`.

@@ -5,7 +5,8 @@
 //! The routes the port runs, with the parameters of their parity reference
 //! (`rust/parity/routes.sh`: the route's profile in mode `safe` without
 //! speculative decoding; the routes of Phases 2 to 4 also without prefix
-//! caching). The values come from the profiles, from what the launcher and
+//! caching, of which `fp8kv1x` and `int4align` are the launcher's
+//! versions). The values come from the profiles, from what the launcher and
 //! `tools/docker_runtime.sh` of the reference make of them, and from the
 //! reference's server logs.
 
@@ -50,6 +51,16 @@ pub const FP8_KV: Route = Route {
     mamba_align: false,
 };
 
+/// The profile of [`FP8_KV`] with prefix caching in mode `align`, as the
+/// launcher sets it (decision 4 of `PLAN-PHASE5.md`): what a server on this
+/// profile runs. The block count is the same: the pool does not depend on
+/// how the groups fill their blocks.
+pub const FP8_KV_1X: Route = Route {
+    name: "fp8kv1x",
+    mamba_align: true,
+    ..FP8_KV
+};
+
 /// `2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image` on
 /// 2 x 2080 Ti: `KV_CACHE_DTYPE=nvfp4`, for which `docker_runtime.sh` sets
 /// `VLLM_QWEN4_NVFP4_KV=1`, `VLLM_QWEN_AUDIT_COMPACT_KV=1` and
@@ -85,6 +96,13 @@ pub const INT4: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 1,
     mamba_align: false,
+};
+
+/// [`INT4`] with prefix caching in mode `align`, as the launcher sets it.
+pub const INT4_ALIGN: Route = Route {
+    name: "int4align",
+    mamba_align: true,
+    ..INT4
 };
 
 /// `4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, TP4 with DCP2,
@@ -159,8 +177,8 @@ pub const FP8_KV_2X: Route = Route {
     mamba_align: true,
 };
 
-pub const ROUTES: [Route; 7] = [
-    FP8_KV, NVFP4_KV, INT4, SIM_TP4, FP8_KV_4X, FP8_KV_3X, FP8_KV_2X,
+pub const ROUTES: [Route; 9] = [
+    FP8_KV, NVFP4_KV, INT4, SIM_TP4, FP8_KV_4X, FP8_KV_3X, FP8_KV_2X, FP8_KV_1X, INT4_ALIGN,
 ];
 
 impl Route {
@@ -184,6 +202,8 @@ mod tests {
     fn routes_are_found_by_their_parity_name() {
         assert_eq!(Route::named("fp8kv").unwrap(), FP8_KV);
         assert_eq!(Route::named("nvfp4kv").unwrap(), NVFP4_KV);
+        assert_eq!(Route::named("fp8kv1x").unwrap(), FP8_KV_1X);
+        assert_eq!(Route::named("int4align").unwrap(), INT4_ALIGN);
         assert_eq!(Route::named("int4").unwrap(), INT4);
         assert_eq!(Route::named("simtp4").unwrap(), SIM_TP4);
         assert_eq!(Route::named("fp8kv4x").unwrap(), FP8_KV_4X);
