@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -904,3 +904,83 @@ Workspace auf ki-rig, Stand der Crates a687de7887:
 - `cargo test --release`: 39 Testprogramme und 5 Doc-Test-Abschnitte, alle 192 Tests grün. `vllm-core` und `vllm-loader` liefen ohne GPU, `vllm-sys`, `vllm-model` und `vllm-runner` danach mit `--test-threads=1` auf beiden GPUs.
 - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
 - Der erste Port-Lauf auf 4×262K lief vor der Korrektur der Top-Logprobs (§12.3). Er ist mit dem korrigierten Port wiederholt; die Tabellen in §12.2 nennen die Wiederholung.
+
+## 13. Tokenizer und Chat-Kodierung (Baustein 7)
+
+### 13.1 Herkunft und Lizenz (Entscheidung 2)
+
+Der Vergleich mit dem Upstream-Modell `Qwen/Qwen4-35B-A3B` (Revision c93e56b88723, Lizenz Apache-2.0) lief über die Prüfsummen der Dateiliste von Hugging Face. Dateiinhalte mussten dafür nicht geladen werden.
+
+- **Gleich** mit dem NVFP4-Checkpoint: `encoding_qwen4.py`, `tokenization_qwen4.py`, `processing_qwen4.py`, `qwen4_detector.py`, `tokenizer_config.json`, `tiktoken.model`, die Konfigurationen der Bild- und Videoprozessoren, `generation_config.json`, `configuration.json` und `README-tokenizer.md`. `LICENSE.upstream` im Checkpoint ist die Lizenzdatei des Upstream-Modells („Copyright 2026 Alibaba Cloud“).
+- **Verschieden**, wie bei einem quantisierten Checkpoint zu erwarten: `config.json`, README, `LICENSE`, `.gitattributes` und der Gewichtsindex.
+
+Damit gilt der erste Zweig der Entscheidung: Der Port leitet unter Apache-2.0 aus diesen Dateien ab und nennt Alibaba Cloud und das Qwen Team in den abgeleiteten Dateien (`tokenizer.rs`, `chat/encoder.rs`).
+
+### 13.2 Goldens der Referenz
+
+`kernels-aot/golden/text.sh` lässt die Klassen der Referenz auf der CPU rechnen, in vier Teilen nebeneinander (rund 23 s). Der Lauf heißt `p5-text`.
+
+| Datei | Fälle | Inhalt |
+|---|---|---|
+| `tokenizer.json` | 1 | Vokabular, Sondertoken, Oberflächenformen; jeder Codepoint in sechs Umgebungen (Hash je 1 024); `isspace` und `isprintable` |
+| `decode.jsonl` | 6 000 | zufällige IDs, auch ungültiges UTF-8 und Sondertoken: Text, Token-Zeichenketten, Text ohne Sondertoken |
+| `encode.jsonl` | 20 026 | gewählte und zufällige Texte, mit und ohne Erkennung der Sondertoken |
+| `long.jsonl` | 23 | Läufe gleicher Zeichen und Texte bis 1,1 Mio. Zeichen |
+| `render.jsonl` | 1 054 | ganze Anfragen über den Weg der Chat-Route und von `/tokenize`: IDs des Prompts und Reihenfolge der Bilder, oder der Fehler |
+| `encoder.jsonl` | 78 | `Qwen4ChatEncoder.encode` direkt: Segmente oder der Fehler |
+| `prompt.jsonl` | 2 400 | `TokenizeParams` auf Text- und ID-Prompts |
+| `json.jsonl` | 8 073 | `json.loads` und `json.dumps` |
+
+- Der Weg über Hugging Face (Text-Prompts) und der direkte Weg über tiktoken (Chat-Segmente) geben in allen 20 026 Texten dieselben IDs. Der Port hat deshalb nur einen Encoder.
+- Die Anfragen decken Denken an und aus, alle Werte von `reasoning_effort`, mehrere Runden, erhaltenes und verworfenes Denken, Werkzeuge, umgeordnete Werkzeugergebnisse und Bildplatzhalter ab.
+
+### 13.3 Crate `vllm-text`
+
+Reine CPU-Arbeit ohne `unsafe`:
+
+- **`tokenizer`:** Vokabular aus `tiktoken.model`, Sondertoken aus `tokenizer_config.json`, eigene BPE-Verschmelzung mit Halde. Kein Code aus tiktoken ist übernommen. Die Vortokenisierung nutzt `fancy-regex` 0.19.0, `regex-automata` 0.4.18 und `regex-syntax` 0.8.11, die Versionen aus tiktoken 0.14.0 im Referenz-Image. Unicode-Tabellen und Rücksetzgrenze sind damit dieselben.
+- **`chat`:** `parse_chat_messages`, der Qwen4-Encoder und der `Qwen4Renderer` mit der Zusammenführung der `chat_template_kwargs`. Das Ergebnis sind Token-IDs und die Liste der Medien in der Reihenfolge ihrer Platzhalter.
+- **`params`:** `TokenizeParams` mit Längenprüfung, Kürzen und den Meldungen der Referenz.
+- **`pyjson`:** JSON-Werte mit der Semantik von Python. Werkzeugschemata und Argumente kommen über `json.dumps` in den Prompt, also hängen die Token-IDs an Einzelheiten wie `1.0`, `1e-07`, `Infinity`, beliebig langen Ganzzahlen und der Reihenfolge doppelter Schlüssel. Fehlermeldungen zeigen Werte mit `repr`.
+
+Neue Pakete: `fancy-regex` und `base64` (Entscheidung 1), dazu als deren Abhängigkeiten `regex-automata`, `regex-syntax`, `aho-corasick`, `bit-set` und `bit-vec`.
+
+### 13.4 Tests
+
+`crates/vllm-text/tests/golden.rs` spielt alle Goldens ab, soweit sie zum Baustein gehören; dazu kommen fünf Unit-Tests.
+
+| Vergleich | Ergebnis |
+|---|---|
+| Vokabular, Sondertoken, Oberflächenformen | gleich |
+| alle Codepoints ohne Surrogate in sechs Umgebungen | gleich |
+| Decodieren | 6 000/6 000 |
+| Codieren, mit und ohne Sondertoken | 20 026/20 026 |
+| lange Texte | 23/23, einer davon mit derselben Fehlermeldung |
+| ganze Anfragen | 935/935: 885 Prompts, davon 64 mit Bildern in gleicher Reihenfolge; 50 Fehler mit gleicher Meldung und gleichem Parameter |
+| Segmente des Encoders | 78/78 |
+| Längenprüfung und Kürzen | 1 680/1 680 Parametersätze ohne Auffüllen, je als Text und als IDs |
+| JSON | 8 073/8 073; bei Fehlern ist nur verglichen, dass beide Seiten ablehnen |
+
+- **119 Anfragen fehlen** in dem Vergleich: Sie scheitern in der Referenz schon an der Pydantic-Prüfung. Die gehört zum HTTP-Server (Baustein 10); die Fälle liegen dafür im Golden bereit.
+- **Echter Text**, einmalig und ohne Golden im Repo: 20 026 Abschnitte aus dem Quellbaum der Referenz (36,1 Mio. Zeichen, 9,56 Mio. Token) geben dieselben IDs.
+- **Eingebaute Fehler:** 16 absichtliche Änderungen am Port, je eine Regel der Referenz verletzt. 14 fielen sofort auf. Für die beiden anderen (`uuid` an einem Textteil, Reihenfolge der Bilder bei umgeordneten Werkzeugergebnissen) fehlten Fälle im Golden; seit der Ergänzung fallen alle 16 auf.
+- **Fehler im Port, behoben:** Liegt eine Gleitkommazahl genau in der Mitte zwischen zwei gleich kurzen Darstellungen, wählt Python die gerade Ziffer, Rust rundet auf (`-2215599002060575.25`: `.2` gegen `.3`). Das zeigte `json.jsonl`.
+
+### 13.5 Befunde
+
+- **Sehr lange Leerraumläufe:** 1,1 Mio. Leerzeichen vor einem Zeichen beantwortet die Referenz mit HTTP 400 und „Regex error while tokenizing: … Max stack size exceeded for backtracking“. 400 000 gehen. Der Port verhält sich gleich.
+- **`reasoning_content`:** Die Prüfung der Anfrage benennt es in `reasoning` um (`chat_completion/protocol.py:600`), die Nachrichtenverarbeitung liest nur `reasoning`. Der Server in Baustein 10 muss das übernehmen, sonst ginge das Denken früherer Runden verloren.
+
+Abweichungen des Ports:
+
+- `padding` (außer `true`), `return_tensors`, `conversation` und `self` in `chat_template_kwargs` lehnt der Port mit einem Fehler ab. In der Referenz scheitern sie oder ändern die Form des Ergebnisses.
+- `TokenizeParams` hat kein Auffüllen, keine Kleinschreibung und keine Token-Offsets. Keine Route des Ports setzt sie.
+- JSON mit mehr als 1 000 Ebenen lehnt der Port ab. Python bricht an seiner eigenen Rekursionsgrenze ab; verglichen ist das nicht.
+- Ein einzelnes Surrogat (`"\ud800"`) wird schon beim Lesen zu U+FFFD, in der Referenz erst in tiktoken. Die IDs sind gleich.
+- Werte, die Pydantic nicht durchlässt, etwa eine Zahl als Text eines Teils, geben einen Fehler mit eigenem Wortlaut.
+
+### 13.6 Offene Punkte aus Baustein 7
+
+- **Baustein 10:** Prüfung der Anfragen wie Pydantic samt Umbenennung von `reasoning_content`, Werkzeuge in der Form von `model_dump()`, Übergabe der Fehler als HTTP 400.
+- **Teil C:** Laden der Bilder und Auffüllen der Platzhalter. Das Golden hält für 64 Anfragen mit Bildern die Länge nach dem Auffüllen fest; geprüft sind bisher nur die IDs davor. Die Grenzen je Prompt (`--limit-mm-per-prompt`) sind gebaut und nur mit Unit-Tests geprüft.
+- Detokenizer, Stopp-Strings und Parser folgen in den Bausteinen 8 und 9.
