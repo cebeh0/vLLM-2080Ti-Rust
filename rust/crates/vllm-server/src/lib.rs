@@ -6,11 +6,22 @@
 //! the OpenAI routes with their request validation and streaming, `/tokenize`
 //! and `/metrics` (Phase 5, Baustein 10).
 
+mod app;
 pub mod body;
+mod chat;
 mod checks;
+mod completion;
 mod error;
+mod frontend;
 mod json;
+mod metrics;
+mod sampling;
 mod schema;
+mod service;
+mod tokenize;
 mod validate;
 
+pub use app::{handle, serve, VERSION};
 pub use error::ApiError;
+pub use frontend::Frontend;
+pub use service::{ServerConfig, Service};

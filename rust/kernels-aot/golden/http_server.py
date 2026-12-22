@@ -851,7 +851,7 @@ async def play(server, player, path, headers, body, chat, leave=None):
                 exchange.gone.set()
                 await server.settle(exchange.task.done)
                 places = sorted(ids.index(i) for i in core.aborted[before:] if i in ids)
-                return {"path": path, "headers": headers, "body": raw.decode("latin-1"), "engine": engine, "steps": steps,
+                return {"path": path, "sent_headers": headers, "body": raw.decode("latin-1"), "engine": engine, "steps": steps,
                         "left": exchange.step, "aborted": places}
     await exchange.finish()
     await server.settle()
@@ -864,7 +864,7 @@ async def play(server, player, path, headers, body, chat, leave=None):
         await server.engine.abort(list(server.engine.output_processor.request_states), internal=True)
         await server.settle()
     assert not server.engine.output_processor.request_states, "requests left over"
-    return {"path": path, "headers": headers, "body": raw.decode("latin-1"), "engine": engine, "steps": steps,
+    return {"path": path, "sent_headers": headers, "body": raw.decode("latin-1"), "engine": engine, "steps": steps,
             **exchange.response()}
 
 
@@ -893,7 +893,9 @@ class Requests:
             "repetition_detection": ({"max_pattern_size": 4, "min_count": 3}, {"max_pattern_size": 0}, None),
             "stream_interval": (1, 3, 100), "length_penalty": (1.0,), "watermarking": (None, False),
             "return_token_ids": (True, True, False, None), "return_tokens_as_token_ids": (True, False), "session_id": ("s",),
-            "truncate_prompt_tokens": (-1, 3, 5), "truncation_side": ("left", "right"), "kv_transfer_params": (None, {}),
+            "truncate_prompt_tokens": (-1, 3, 5), "truncation_side": ("left", "right"),
+            "kv_transfer_params": (None, {}, {"a": 1}, *[{"prompt_token_ids": ids} for ids in (
+                [5, 6, 700], [248045, 8678, 198, 248068], None, [], [-1], [300000], [True], ["5"], [2.0], "x", 5)]),
             "return_token_offsets": (True, False), "mm_payload": ("none",), "structured_outputs": (None,),
         }
         if self.config != "plain":
@@ -1131,7 +1133,7 @@ def part_misc(args):
                 else:
                     exchange, sent = server.request(method, path, headers, b""), ""
                 await exchange.finish()
-                out.write({"origins": json.loads(origins), "key": key, "method": method, "path": path, "headers": headers, "body": sent,
+                out.write({"origins": json.loads(origins), "key": key, "method": method, "path": path, "sent_headers": headers, "body": sent,
                            **exchange.response(all_headers=True)})
         assert body and rng
         # An engine that died.

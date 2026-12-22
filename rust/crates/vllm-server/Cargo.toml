@@ -12,10 +12,15 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 fancy-regex = "=0.19.0"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
 vllm-core = { path = "../vllm-core" }
+vllm-model = { path = "../vllm-model" }
+vllm-runner = { path = "../vllm-runner" }
 vllm-text = { path = "../vllm-text" }
 
 [lints]

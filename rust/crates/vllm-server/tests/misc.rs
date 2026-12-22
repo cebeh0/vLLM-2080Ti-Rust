@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! What stands around the answers, against the reference's server: the small
+//! routes, wrong methods and paths, CORS, API keys, the metrics page and an
+//! engine that stopped (`kernels-aot/golden/http_server.py`, part `misc`).
+
+mod common;
+
+use std::sync::Arc;
+
+use common::{config_of, headers_of, lines, normal, route, start, texts, Exchange};
+use fancy_regex::Regex;
+use serde_json::{json, Value as Json};
+use vllm_core::FinishReason;
+use vllm_runner::engine::{EngineCommand, EngineEvent, EngineInbox, EngineStats, RequestOutput};
+use vllm_server::Service;
+
+fn json_type() -> Json {
+    json!([["content-type", "application/json"]])
+}
+
+fn service(origins: &[String], key: Option<&str>) -> (Arc<Service>, EngineInbox) {
+    let first = &lines("serve-launcher.jsonl", 2501)[0];
+    let mut config = config_of("launcher", first);
+    config.allowed_origins = origins.to_vec();
+    config.api_keys = key.map(str::to_owned).into_iter().collect();
+    start(config, &route())
+}
+
+/// Every header, with the names as they are sent over the wire in the port.
+fn sorted_headers<'a>(headers: impl Iterator<Item = (&'a str, &'a str)>) -> Vec<(String, String)> {
+    let mut headers: Vec<_> = headers
+        .map(|(name, value)| (name.to_lowercase(), value.to_owned()))
+        .collect();
+    headers.sort();
+    headers
+}
+
+/// Status, all headers, body.
+fn compare(got: &Exchange, want: &Json) {
+    let differs = got.differs(want);
+    assert_eq!(differs, None);
+    let got = got.headers.iter().map(|(n, v)| (n.as_str(), v.as_str()));
+    let want = headers_of(&want["headers"]);
+    assert_eq!(sorted_headers(got), sorted_headers(want.into_iter()));
+}
+
+#[test]
+fn routes_and_middleware() {
+    let cases = lines("misc.jsonl", 405);
+    let mut servers: Vec<(Json, Arc<Service>, EngineInbox)> = Vec::new();
+    let mut checked = 0;
+    for (number, case) in (1..).zip(&cases) {
+        if case.get("dead").is_some() {
+            continue;
+        }
+        let settings = json!([case["origins"], case["key"]]);
+        if servers.last().map(|(own, ..)| own) != Some(&settings) {
+            let (service, inbox) = service(&texts(&case["origins"]), case["key"].as_str());
+            servers.push((settings, service, inbox));
+        }
+        let mut case = case.clone();
+        // Where the redirects go; the test client of the goldens had the
+        // address of the server instead.
+        let sent = case["sent_headers"].as_array_mut().unwrap();
+        sent.push(json!(["host", "127.0.0.1:8000"]));
+        let method = case["method"].as_str().unwrap();
+        let got = Exchange::new(&servers.last().unwrap().1, method, &case);
+        eprintln!(
+            "case {number}: {method} {} {}",
+            case["path"], case["sent_headers"]
+        );
+        if case["path"] == "/metrics" {
+            metrics_like(&got, &case);
+        } else {
+            compare(&got, &case);
+        }
+        checked += 1;
+    }
+    assert_eq!((servers.len(), checked), (3, 397));
+}
+
+/// Each line of the port's page is one of the reference's. That one has more
+/// of them, and is sent without its length.
+fn metrics_like(got: &Exchange, want: &Json) {
+    assert_eq!(got.status, 200);
+    for (name, value) in headers_of(&want["headers"]) {
+        assert_eq!(got.header(&name.to_lowercase()), Some(value));
+    }
+    let time = Regex::new(r"(_created\{.*\}) .*").unwrap();
+    let page = |text: &str| time.replace_all(text, "$1 0").into_owned();
+    let want = page(want["chunks"][0][1].as_str().unwrap());
+    let want: Vec<&str> = want.lines().collect();
+    let got = page(&got.text());
+    assert!(got.lines().count() > 40);
+    for line in got.lines() {
+        assert!(want.contains(&line), "{line}");
+    }
+}
+
+#[test]
+fn an_engine_that_stops() {
+    let (service, _inbox) = service(&["*".into()], None);
+    let ask = |path: &str, body: &str| {
+        let case = json!({"path": path, "body": body, "sent_headers": json_type()});
+        Exchange::new(&service, "POST", &case)
+    };
+    let mut running = [
+        ask("/v1/completions", r#"{"prompt": [1, 2]}"#),
+        ask("/v1/completions", r#"{"prompt": [1], "stream": true}"#),
+        ask(
+            "/v1/chat/completions",
+            r#"{"messages": [{"role": "user", "content": "x"}], "stream": true}"#,
+        ),
+    ];
+    assert!(!running[0].is_over());
+    service.frontend().engine_stopped();
+    for exchange in &mut running {
+        exchange.poll(0);
+    }
+
+    let cases = lines("misc.jsonl", 405);
+    let dead = cases.iter().filter(|case| case.get("dead").is_some());
+    let mut running = running.into_iter();
+    let mut checked = 0;
+    for case in dead {
+        let got = match case.get("method") {
+            None => running.next().unwrap(),
+            Some(method) => {
+                let mut case = case.clone();
+                case["sent_headers"] = json_type();
+                Exchange::new(&service, method.as_str().unwrap(), &case)
+            }
+        };
+        let mut want = case.clone();
+        if case["status"] == 500 {
+            // The app of the goldens was not run by a server, which its
+            // handler of this error wants to stop.
+            let message = "The server had an error while processing your request.";
+            let body = json!({"error": {
+                "message": message, "type": "InternalServerError", "param": null, "code": 500,
+            }});
+            let body = body.to_string();
+            want["headers"] = json!([
+                ["content-length", body.len().to_string()],
+                ["content-type", "application/json"],
+                ["vary", "Origin"],
+            ]);
+            assert_eq!(
+                serde_json::from_str::<Json>(&got.text()).unwrap()["error"]["message"],
+                message
+            );
+            want["chunks"] = json!([[0, normal(&got.text())]]);
+        }
+        compare(&got, &want);
+        checked += 1;
+    }
+    assert_eq!(checked, 8);
+}
+
+/// What the metrics count, and the line the launcher looks for.
+#[test]
+fn metrics_follow_the_engine() {
+    let (service, inbox) = service(&["*".into()], None);
+    let ask = |method: &str, path: &str, body: Json| {
+        let body = if body.is_null() {
+            String::new()
+        } else {
+            body.to_string()
+        };
+        let case = json!({"path": path, "body": body, "sent_headers": json_type()});
+        Exchange::new(&service, method, &case)
+    };
+    let mut exchange = ask(
+        "POST",
+        "/v1/completions",
+        json!({"prompt": [1, 2, 3, 4, 5]}),
+    );
+    let Some(EngineCommand::Add(request)) = inbox.try_command() else {
+        panic!("no request for the engine");
+    };
+    let mut stats = EngineStats {
+        running: 1,
+        waiting: 2,
+        kv_cache_usage: 0.0625,
+        ..EngineStats::default()
+    };
+    stats.totals.prefix_cache_queries = 5;
+    stats.totals.prefix_cache_hits = 2;
+    stats.totals.preemptions = 7;
+    let frontend = service.frontend();
+    frontend.handle(EngineEvent::Outputs(vec![RequestOutput {
+        request_id: request.id.clone(),
+        new_token_ids: vec![19496, 24128, 220],
+        finish_reason: Some(FinishReason::Length),
+        stop_reason: None,
+        prefill_stats: Some(vllm_core::PrefillStats {
+            num_prompt_tokens: 5,
+            num_cached_tokens: 2,
+            num_cache_creation_tokens: 3,
+        }),
+        logprobs: Vec::new(),
+        prompt_logprobs: None,
+        records: Vec::new(),
+    }]));
+    frontend.handle(EngineEvent::Stats(stats));
+    exchange.poll(1);
+    assert_eq!(exchange.status, 200);
+
+    let page = ask("GET", "/metrics", Json::Null).text();
+    let value = |name: &str, label: &str| {
+        let line = page
+            .lines()
+            .find(|line| line.starts_with(&format!("{name}{{")) && line.contains(label));
+        line.unwrap_or_else(|| panic!("{name}"))
+            .rsplit(' ')
+            .next()
+            .unwrap()
+    };
+    // As in `launcher.sh`: the first line with the name, digits only.
+    assert_eq!(value("vllm:kv_cache_usage_perc", ""), "0.0625");
+    for (name, label, want) in [
+        ("vllm:num_requests_running", "", "1.0"),
+        ("vllm:num_requests_waiting", "", "2.0"),
+        ("vllm:prefix_cache_queries_total", "", "5.0"),
+        ("vllm:prefix_cache_hits_total", "", "2.0"),
+        ("vllm:num_preemptions_total", "", "7.0"),
+        ("vllm:prompt_tokens_total", "", "3.0"),
+        ("vllm:generation_tokens_total", "", "3.0"),
+        ("vllm:request_success_total", "=\"length\"", "1.0"),
+        ("vllm:request_success_total", "=\"stop\"", "0.0"),
+    ] {
+        assert_eq!(value(name, label), want, "{name} {label}");
+    }
+}
+
+/// What the reference has and the port does not: an answer that says so,
+/// never one that ignores the wish.
+#[test]
+fn what_is_missing_is_refused() {
+    let (service, inbox) = service(&["*".into()], None);
+    let chat = |more: Json| {
+        let mut body = json!({"messages": [{"role": "user", "content": "x"}]});
+        body.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        ("/v1/chat/completions", body)
+    };
+    let picture =
+        json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]);
+    for ((path, body), want) in [
+        (
+            (
+                "/v1/completions",
+                json!({"prompt": "x", "use_beam_search": true, "n": 2}),
+            ),
+            "does not support beam search",
+        ),
+        (
+            chat(json!({"use_beam_search": true, "n": 2})),
+            "does not support beam search",
+        ),
+        (
+            (
+                "/v1/completions",
+                json!({"prompt": "x", "structured_outputs": {"regex": "a+"}}),
+            ),
+            "guided decoding",
+        ),
+        (
+            chat(json!({"response_format": {"type": "json_object"}})),
+            "guided decoding",
+        ),
+        (
+            chat(json!({"messages": [{"role": "user", "content": picture}]})),
+            "images",
+        ),
+    ] {
+        let case = json!({"path": path, "body": body.to_string(), "sent_headers": json_type()});
+        let got = Exchange::new(&service, "POST", &case);
+        assert_eq!(got.status, 400, "{}", got.text());
+        let text = got.text();
+        assert!(text.contains(want), "{text}");
+        assert!(text.contains("BadRequestError"), "{text}");
+        assert!(inbox.try_command().is_none());
+    }
+}

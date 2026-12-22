@@ -54,6 +54,11 @@ struct ErrorInfo {
 }
 
 impl ApiError {
+    /// `create_error_response` with a parameter, which its text does not name.
+    pub(crate) fn of(parameter: &str, message: &str) -> Self {
+        Self::new(400, "BadRequestError", message, Some(parameter.to_owned()))
+    }
+
     fn new(status: u16, kind: &'static str, message: &str, param: Option<String>) -> Self {
         Self {
             status,
@@ -150,6 +155,16 @@ pub(crate) fn trim(text: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_messages_are_searched_to_their_end() {
+        for part in ["a b ", "/a", " at 0x1", "\n  File \"a", "/home", "\n \n "] {
+            let long = part.repeat(1_000_000);
+            let message = format!("{long} . <x at 0x1f>");
+            let got = sanitize(&message);
+            assert!(got.ends_with(". <x>"), "{part:?}");
+        }
+    }
 
     #[test]
     fn messages_lose_paths_and_addresses() {

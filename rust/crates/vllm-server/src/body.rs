@@ -8,6 +8,7 @@
 //! (`entrypoints/serve/exception_handling/handlers/validation.py`).
 
 use vllm_text::pyjson::{self, Dict, JsonError, Value};
+use vllm_text::Message;
 
 use crate::error::{trim, ApiError};
 use crate::schema::schemas;
@@ -31,16 +32,9 @@ pub struct ValidRequest {
     /// fields are left out: nothing reads them.
     pub fields: Dict,
     pub messages: Vec<Message>,
-}
-
-/// One message of a chat request.
-#[derive(Debug)]
-pub struct Message {
-    pub fields: Dict,
-    /// The reference validates the parts of `content` only while it renders
-    /// them. `content` ends before the first part it refuses; this is the
-    /// error it raises there.
-    pub refused: Option<String>,
+    /// The keys of the body: which fields the client has set
+    /// (`model_fields_set`).
+    keys: Vec<String>,
 }
 
 const MAX_REPORTED_ERRORS: usize = 10;
@@ -118,6 +112,10 @@ impl ValidRequest {
             RequestKind::Tokenize => &schemas.tokenize,
             RequestKind::Detokenize => &schemas.detokenize,
         };
+        let keys = match &value {
+            Value::Dict(body) => body.iter().map(|(key, _)| key.to_owned()).collect(),
+            _ => Vec::new(),
+        };
         let valid = validate(schema, value).map_err(|refused| match refused {
             Refusal::Lines(lines) => of_lines(&lines),
             Refusal::Raised(failure) => failure.into(),
@@ -126,11 +124,12 @@ impl ValidRequest {
             class: valid.class,
             fields: Dict::new(),
             messages: Vec::new(),
+            keys,
         };
         for (name, value) in valid.fields {
             match value {
                 Out::List(messages) if name == "messages" => {
-                    request.messages = messages.into_iter().map(Message::new).collect();
+                    request.messages = messages.into_iter().map(message).collect();
                 }
                 value => {
                     request.fields.insert(name, value.into_value(&mut None));
@@ -139,16 +138,86 @@ impl ValidRequest {
         }
         Ok(request)
     }
+
+    /// Whether the client has set a field.
+    pub(crate) fn sets(&self, name: &str) -> bool {
+        self.keys.iter().any(|key| key == name)
+    }
+
+    /// A field that is not null.
+    pub(crate) fn get(&self, name: &str) -> Option<&Value> {
+        self.fields.get(name).filter(|v| **v != Value::None)
+    }
+
+    pub(crate) fn text(&self, name: &str) -> Option<&str> {
+        self.fields.get_str(name)
+    }
+
+    pub(crate) fn boolean(&self, name: &str) -> Option<bool> {
+        match self.get(name) {
+            Some(Value::Bool(on)) => Some(*on),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn flag(&self, name: &str) -> bool {
+        self.boolean(name) == Some(true)
+    }
+
+    pub(crate) fn int(&self, name: &str) -> Option<i64> {
+        self.get(name).and_then(to_int)
+    }
+
+    pub(crate) fn float(&self, name: &str) -> Option<f64> {
+        match self.get(name)? {
+            Value::Float(value) => Some(*value),
+            Value::Int(digits) => digits.parse().ok(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn ints(&self, name: &str) -> Option<Vec<i64>> {
+        match self.get(name)? {
+            Value::List(list) => Some(list.iter().filter_map(to_int).collect()),
+            _ => None,
+        }
+    }
+
+    /// A list of texts, which may be given as a single one.
+    pub(crate) fn texts(&self, name: &str) -> Option<Vec<String>> {
+        match self.get(name)? {
+            Value::Str(text) => Some(vec![text.clone()]),
+            Value::List(list) => Some(list.iter().map(Value::to_str).collect()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn dict(&self, name: &str) -> Option<&Dict> {
+        match self.get(name)? {
+            Value::Dict(dict) => Some(dict),
+            _ => None,
+        }
+    }
 }
 
-impl Message {
-    fn new(message: Out) -> Self {
-        let mut refused = None;
-        let Value::Dict(fields) = message.into_value(&mut refused) else {
-            unreachable!("a message is an object")
-        };
-        Self { fields, refused }
+/// An integer. The checks that follow treat all beyond 64 bits alike.
+pub(crate) fn to_int(value: &Value) -> Option<i64> {
+    match value {
+        Value::Int(digits) => Some(digits.parse().unwrap_or(match digits.strip_prefix('-') {
+            Some(_) => i64::MIN,
+            None => i64::MAX,
+        })),
+        Value::Bool(on) => Some((*on).into()),
+        _ => None,
     }
+}
+
+fn message(message: Out) -> Message {
+    let mut refused = None;
+    let Value::Dict(fields) = message.into_value(&mut refused) else {
+        unreachable!("a message is an object")
+    };
+    Message { fields, refused }
 }
 
 /// Whether FastAPI reads the body as JSON.

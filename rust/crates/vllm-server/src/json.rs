@@ -17,6 +17,11 @@ pub(crate) fn response(value: &impl Serialize) -> String {
     write(value, PythonFloats)
 }
 
+/// `model_dump_json()`, the chunks of a stream.
+pub(crate) fn stream(value: &impl Serialize) -> String {
+    serde_json::to_string(value).expect("a value is JSON")
+}
+
 /// `json.dumps(value)`: spaces behind the separators and ASCII only.
 pub(crate) fn spaced(value: &impl Serialize) -> String {
     write(value, Spaced)
