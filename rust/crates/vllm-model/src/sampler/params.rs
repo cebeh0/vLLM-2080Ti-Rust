@@ -478,6 +478,179 @@ impl SamplingParams {
                 .and_then(|ids| i64::try_from(ids.len()).ok())
         })
     }
+
+    /// Every field as JSON, the derived ones included: rank 0 hands a
+    /// request's parameters to the other ranks this way, and
+    /// [`SamplingParams::from_json`] reads them back unchanged.
+    pub fn to_json(&self) -> Result<Json> {
+        let float = |name: &str, x: f64| -> Result<Json> {
+            serde_json::Number::from_f64(x)
+                .map(Json::Number)
+                .ok_or_else(|| Error::new(format!("{name} = {x} is not finite")))
+        };
+        let ints = |ids: &[i64]| Json::from(ids.to_vec());
+        let logit_bias = self
+            .logit_bias
+            .iter()
+            .map(|&(id, bias)| Ok(Json::Array(vec![id.into(), float("logit_bias", bias)?])))
+            .collect::<Result<Vec<_>>>()?;
+        let mut out = serde_json::Map::new();
+        for (name, value) in [
+            (
+                "presence_penalty",
+                float("presence_penalty", self.presence_penalty)?,
+            ),
+            (
+                "frequency_penalty",
+                float("frequency_penalty", self.frequency_penalty)?,
+            ),
+            (
+                "repetition_penalty",
+                float("repetition_penalty", self.repetition_penalty)?,
+            ),
+            ("temperature", float("temperature", self.temperature)?),
+            ("top_p", float("top_p", self.top_p)?),
+            ("top_k", self.top_k.into()),
+            ("min_p", float("min_p", self.min_p)?),
+            ("seed", self.seed.into()),
+            ("stop_token_ids", ints(&self.stop_token_ids)),
+            ("ignore_eos", self.ignore_eos.into()),
+            ("max_tokens", self.max_tokens.into()),
+            ("min_tokens", self.min_tokens.into()),
+            ("logprobs", self.logprobs.into()),
+            ("prompt_logprobs", self.prompt_logprobs.into()),
+            (
+                "logprob_token_ids",
+                self.logprob_token_ids.as_deref().map_or(Json::Null, ints),
+            ),
+            ("logit_bias", Json::Array(logit_bias)),
+            (
+                "allowed_token_ids",
+                self.allowed_token_ids.as_deref().map_or(Json::Null, ints),
+            ),
+            ("bad_words", Json::from(self.bad_words.clone())),
+            ("thinking_token_budget", self.thinking_token_budget.into()),
+            (
+                "repetition_detection",
+                self.repetition_detection.map_or(Json::Null, |r| {
+                    Json::from(vec![r.max_pattern_size, r.min_pattern_size, r.min_count])
+                }),
+            ),
+            (
+                "bad_words_token_ids",
+                Json::Array(self.bad_words_token_ids.iter().map(|w| ints(w)).collect()),
+            ),
+            ("eos_token_id", self.eos_token_id.into()),
+            (
+                "all_stop_token_ids",
+                Json::from(self.all_stop_token_ids.iter().copied().collect::<Vec<_>>()),
+            ),
+        ] {
+            out.insert(name.to_owned(), value);
+        }
+        Ok(Json::Object(out))
+    }
+
+    /// The parameters [`SamplingParams::to_json`] wrote.
+    pub fn from_json(json: &Json) -> Result<Self> {
+        let field = |name: &str| -> Result<&Json> {
+            json.get(name)
+                .ok_or_else(|| Error::new(format!("sampling parameters without {name}")))
+        };
+        let bad = |name: &str, v: &Json| Error::new(format!("sampling parameter {name} = {v}"));
+        let float = |name: &str| -> Result<f64> {
+            let v = field(name)?;
+            v.as_f64().ok_or_else(|| bad(name, v))
+        };
+        let int_of =
+            |name: &str, v: &Json| -> Result<i64> { v.as_i64().ok_or_else(|| bad(name, v)) };
+        let int = |name: &str| -> Result<i64> { int_of(name, field(name)?) };
+        let opt_int = |name: &str| -> Result<Option<i64>> {
+            match field(name)? {
+                Json::Null => Ok(None),
+                v => int_of(name, v).map(Some),
+            }
+        };
+        let ints_of = |name: &str, v: &Json| -> Result<Vec<i64>> {
+            v.as_array()
+                .ok_or_else(|| bad(name, v))?
+                .iter()
+                .map(|x| int_of(name, x))
+                .collect()
+        };
+        let ints = |name: &str| -> Result<Vec<i64>> { ints_of(name, field(name)?) };
+        let opt_ints = |name: &str| -> Result<Option<Vec<i64>>> {
+            match field(name)? {
+                Json::Null => Ok(None),
+                v => ints_of(name, v).map(Some),
+            }
+        };
+        let list = |name: &str| -> Result<&Vec<Json>> {
+            let v = field(name)?;
+            v.as_array().ok_or_else(|| bad(name, v))
+        };
+        let logit_bias = list("logit_bias")?
+            .iter()
+            .map(|pair| match pair.as_array().map(Vec::as_slice) {
+                Some([id, b]) => match (id.as_i64(), b.as_f64()) {
+                    (Some(id), Some(b)) => Ok((id, b)),
+                    _ => Err(bad("logit_bias", pair)),
+                },
+                _ => Err(bad("logit_bias", pair)),
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let bad_words = list("bad_words")?
+            .iter()
+            .map(|w| {
+                w.as_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| bad("bad_words", w))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let repetition_detection = match field("repetition_detection")? {
+            Json::Null => None,
+            v => match ints_of("repetition_detection", v)?[..] {
+                [max_pattern_size, min_pattern_size, min_count] => Some(RepetitionDetection {
+                    max_pattern_size,
+                    min_pattern_size,
+                    min_count,
+                }),
+                _ => return Err(bad("repetition_detection", v)),
+            },
+        };
+        let bad_words_token_ids = list("bad_words_token_ids")?
+            .iter()
+            .map(|w| ints_of("bad_words_token_ids", w))
+            .collect::<Result<Vec<_>>>()?;
+        let ignore_eos = field("ignore_eos")?;
+        Ok(Self {
+            presence_penalty: float("presence_penalty")?,
+            frequency_penalty: float("frequency_penalty")?,
+            repetition_penalty: float("repetition_penalty")?,
+            temperature: float("temperature")?,
+            top_p: float("top_p")?,
+            top_k: int("top_k")?,
+            min_p: float("min_p")?,
+            seed: opt_int("seed")?,
+            stop_token_ids: ints("stop_token_ids")?,
+            ignore_eos: ignore_eos
+                .as_bool()
+                .ok_or_else(|| bad("ignore_eos", ignore_eos))?,
+            max_tokens: opt_int("max_tokens")?,
+            min_tokens: int("min_tokens")?,
+            logprobs: opt_int("logprobs")?,
+            prompt_logprobs: opt_int("prompt_logprobs")?,
+            logprob_token_ids: opt_ints("logprob_token_ids")?,
+            logit_bias,
+            allowed_token_ids: opt_ints("allowed_token_ids")?,
+            bad_words,
+            thinking_token_budget: opt_int("thinking_token_budget")?,
+            repetition_detection,
+            bad_words_token_ids,
+            eos_token_id: opt_int("eos_token_id")?,
+            all_stop_token_ids: ints("all_stop_token_ids")?.into_iter().collect(),
+        })
+    }
 }
 
 /// The sampling fields a request may leave unset; `None` takes the
@@ -773,6 +946,54 @@ mod tests {
         assert!(defaults
             .completion_params(&body(r#"{"top_k": 0.5}"#), 4)
             .is_err());
+    }
+
+    #[test]
+    fn every_field_survives_the_json_round_trip() {
+        let p = SamplingParams {
+            presence_penalty: 0.1,
+            frequency_penalty: -0.3,
+            repetition_penalty: 1.05,
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 20,
+            min_p: 0.01,
+            seed: Some(-17),
+            stop_token_ids: vec![9, 3],
+            max_tokens: None,
+            min_tokens: 2,
+            logprobs: Some(5),
+            prompt_logprobs: Some(0),
+            logprob_token_ids: Some(vec![4, 1]),
+            logit_bias: vec![(7, -1.5), (2, 0.1 + 0.2)],
+            allowed_token_ids: Some(vec![1, 2, 3]),
+            bad_words: vec!["ü".to_owned(), "a b".to_owned()],
+            thinking_token_budget: Some(64),
+            repetition_detection: Some(RepetitionDetection::new(4, 2, 3).unwrap()),
+            ..SamplingParams::default()
+        };
+        let mut p = p.finalize().unwrap();
+        p.update_from_generation_config(&route_generation_config(), Some(248_046))
+            .unwrap();
+        p.bad_words_token_ids = vec![vec![11, 12], vec![13]];
+        let json = p.to_json().unwrap();
+        assert_eq!(SamplingParams::from_json(&json).unwrap(), p);
+        let text = serde_json::to_string(&json).unwrap();
+        let reread: Json = serde_json::from_str(&text).unwrap();
+        assert_eq!(SamplingParams::from_json(&reread).unwrap(), p);
+        let default = SamplingParams::default();
+        assert_eq!(
+            SamplingParams::from_json(&default.to_json().unwrap()).unwrap(),
+            default
+        );
+        let mut missing = json.clone();
+        missing.as_object_mut().unwrap().remove("top_k");
+        assert!(SamplingParams::from_json(&missing).is_err());
+        let infinite = SamplingParams {
+            logit_bias: vec![(1, f64::INFINITY)],
+            ..SamplingParams::default()
+        };
+        assert!(infinite.to_json().is_err());
     }
 
     #[test]

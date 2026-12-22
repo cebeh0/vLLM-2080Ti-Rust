@@ -965,6 +965,18 @@ impl KvCache {
         self.layout.qsa_compressed_pages()
     }
 
+    /// `zero_block_ids` of the scheduler's `new_block_ids_to_zero`: clears
+    /// the attention pages of the listed blocks of the shared pool.
+    pub fn zero_listed_blocks(&self, rt: &Runtime, blocks: &[i32]) -> Result<()> {
+        match &self.zeroers {
+            Zeroers::Shared(Some(z)) => z.zero(rt, blocks),
+            Zeroers::Shared(None) => Ok(()),
+            Zeroers::PerGroup(_) => Err(Error::new(
+                "a list of blocks to zero for a cache with a pool per group",
+            )),
+        }
+    }
+
     /// `zero_block_ids`: clears the attention pages of each group's new
     /// `blocks` (one list per group; with a shared pool all lists together).
     pub fn zero_blocks(&self, rt: &Runtime, blocks: &[Vec<i32>]) -> Result<()> {

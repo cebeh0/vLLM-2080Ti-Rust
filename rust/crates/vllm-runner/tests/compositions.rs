@@ -238,7 +238,8 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
             plan.num_scheduled_tokens.push((id.clone(), len as i64));
             plan.new.push(NewRequest {
                 id: id.clone(),
-                prompt_token_ids: prompt(len, k),
+                prefill_token_ids: prompt(len, k),
+                prompt_len: len as i64,
                 params,
                 block_ids,
                 num_computed_tokens: 0,
@@ -363,7 +364,8 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
             } else {
                 plan.new.push(NewRequest {
                     id: r.id.clone(),
-                    prompt_token_ids: r.prompt.clone(),
+                    prefill_token_ids: r.prompt.clone(),
+                    prompt_len: r.prompt.len() as i64,
                     params: self.sampling.params(&r.params, r.prompt.len())?,
                     block_ids: r.blocks.clone(),
                     num_computed_tokens: r.computed,

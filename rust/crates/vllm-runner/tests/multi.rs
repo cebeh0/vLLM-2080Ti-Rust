@@ -530,7 +530,8 @@ fn replay_tape(name: &str, run: TapeRun) {
                         running.insert(id.clone());
                         new.push(NewRequest {
                             id,
-                            prompt_token_ids: prompt,
+                            prompt_len: prompt.len() as i64,
+                            prefill_token_ids: prompt,
                             params,
                             block_ids: block_lists(&n["blocks"]),
                             num_computed_tokens: n["computed"].as_i64().unwrap(),
@@ -568,6 +569,7 @@ fn replay_tape(name: &str, run: TapeRun) {
                             .map(|t| (t[0].as_str().unwrap().to_owned(), t[1].as_i64().unwrap()))
                             .collect(),
                         finished,
+                        ..StepPlan::default()
                     };
                     position.borrow_mut().begin(scenario, k + 1);
                     let recorded = if run.replay_topk {
