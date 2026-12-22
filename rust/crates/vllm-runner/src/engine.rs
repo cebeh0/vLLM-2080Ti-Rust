@@ -1,0 +1,792 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The engine core of rank 0 (`EngineCore`, `v1/engine/core.py`): the
+//! scheduler of `vllm-core` plans each step, every rank runs it, and the
+//! scheduler takes the sampled tokens back.
+//!
+//! [`EngineCore::step`] is `step_with_batch_queue` with the reference's queue
+//! of two steps (asynchronous scheduling): a step is planned while the one
+//! before it has not reported back, and the engine only waits for the oldest
+//! step when the queue is full or nothing else can be planned. The port runs
+//! a step to its end before it plans the next one, so the queue changes when
+//! the engine waits, not what it plans.
+//!
+//! Rank 0 hands each plan to the other ranks ([`RankExecutor`]), which run it
+//! in [`serve_plans`]; the plans go down the process group's sockets, where an
+//! idle rank blocks in its read instead of polling a shared-memory queue as
+//! the reference's workers do. [`run_engine`] is the loop of
+//! `run_busy_loop`: it waits for requests while there is no work, takes the
+//! new ones before each step and sends each step's outputs on.
+//!
+//! [`kv_cache_config`] and [`scheduler_config`] derive what the scheduler
+//! needs from the runner's KV layout and the route. The engine runs the
+//! routes whose groups share one block pool; the pool per group of the
+//! NVFP4-KV route (`KvPlan::Compact`) is refused.
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+
+use vllm_core::kv::{
+    GroupKind as CoreGroupKind, KvBlocks, KvCacheConfig, KvCacheGroup, ManagerConfig,
+};
+use vllm_core::{
+    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, ModelRunnerOutput, Request,
+    RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, StopParams, StopReason,
+};
+use vllm_model::sampler::SamplingParams;
+use vllm_sys::dist::ProcessGroup;
+use vllm_sys::{Error, Result};
+
+use crate::kv_cache::{GroupRole, KvLayout};
+use crate::plan::{encode_shutdown, encode_step, RankMessage};
+use crate::route::Route;
+use crate::runner::{
+    CachedRequest, NewRequest, PromptLogprobs, Runner, SampledRow, StepPlan, StepRecord,
+};
+use crate::stop::stop_params;
+
+/// `batch_queue_size` with asynchronous scheduling.
+const BATCH_QUEUE_SIZE: usize = 2;
+
+fn core_error(e: impl std::fmt::Display) -> Error {
+    Error::new(format!("engine core: {e}"))
+}
+
+fn gcd(a: usize, b: usize) -> usize {
+    if b == 0 {
+        a
+    } else {
+        gcd(b, a % b)
+    }
+}
+
+fn lcm(a: usize, b: usize) -> usize {
+    a / gcd(a, b) * b
+}
+
+fn size(name: &str, v: i64) -> Result<usize> {
+    usize::try_from(v)
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| Error::new(format!("{name} = {v}")))
+}
+
+/// The scheduler's view of the KV cache the runner planned
+/// (`KVCacheConfig` with `resolve_kv_cache_block_sizes`), for a shared pool
+/// of `num_blocks` blocks (the null block included).
+///
+/// Each runner group becomes the reference's group: GDN and PLE are Mamba
+/// groups (`mamba_cache_mode` `align` with prefix caching, whose blocks are
+/// the attention block, else `none` with one block of `max_model_len`),
+/// the QSA ring a circular buffer of its rows (never cached, not split by
+/// DCP), the QSA main keys full attention of `block_size * dcp_size`
+/// tokens. The scheduler's block is the LCM of the groups' blocks; the hash
+/// block the GCD of the cacheable ones with prefix caching, else the
+/// scheduler's. New attention blocks are reported for zeroing
+/// (`needs_kv_cache_zeroing`, set by the QSA layers), and no block spills
+/// to host memory (`qsa_gpu_block_limit` 0 on the routes).
+pub fn kv_cache_config(
+    layout: &KvLayout,
+    num_blocks: usize,
+    prefix_caching: bool,
+) -> Result<(KvCacheConfig, ManagerConfig)> {
+    let block = size("block_size", layout.block_size)?;
+    let dcp = size("dcp_size", layout.dcp_size)?;
+    let max_model_len = size("max_model_len", layout.max_model_len)?;
+    if prefix_caching && dcp > 1 {
+        // No route caches with DCP, and the Mamba block of mode align
+        // under DCP is not derived here.
+        return Err(Error::new(
+            "prefix caching with decode context parallelism is not supported",
+        ));
+    }
+    let mamba_block = if prefix_caching { block } else { max_model_len };
+    let mamba = |spec: &str| KvCacheGroup {
+        kind: CoreGroupKind::Mamba {
+            align: prefix_caching,
+        },
+        block_size: mamba_block,
+        prefix_cacheable: true,
+        spec: spec.to_owned(),
+    };
+    let groups: Vec<KvCacheGroup> = layout
+        .groups
+        .iter()
+        .map(|role| -> Result<KvCacheGroup> {
+            Ok(match role {
+                GroupRole::Gdn => mamba("gdn"),
+                GroupRole::Ple => mamba("ple"),
+                GroupRole::QsaRing => KvCacheGroup {
+                    kind: CoreGroupKind::CircularBuffer,
+                    block_size: size("ring_size", layout.ring_size)?,
+                    prefix_cacheable: false,
+                    spec: "ring".to_owned(),
+                },
+                GroupRole::QsaMain => KvCacheGroup {
+                    kind: CoreGroupKind::FullAttention,
+                    block_size: block * dcp,
+                    prefix_cacheable: true,
+                    spec: "qsa".to_owned(),
+                },
+            })
+        })
+        .collect::<Result<_>>()?;
+    let scheduler_block_size = groups.iter().map(|g| g.block_size).fold(1, lcm);
+    let hash_block_size = if prefix_caching {
+        groups
+            .iter()
+            .filter(|g| g.prefix_cacheable)
+            .map(|g| g.block_size)
+            .fold(0, gcd)
+    } else {
+        scheduler_block_size
+    };
+    Ok((
+        KvCacheConfig {
+            num_blocks,
+            groups,
+            needs_kv_cache_zeroing: true,
+            gpu_block_limit: 0,
+        },
+        ManagerConfig {
+            max_model_len,
+            scheduler_block_size,
+            hash_block_size,
+            enable_caching: prefix_caching,
+            watermark: 0.0,
+        },
+    ))
+}
+
+/// The scheduler settings of a route: its sequences and token budget,
+/// chunked prefill, the reference's `scheduler_reserve_full_isl` (on) and
+/// the launcher's `long_prefill_token_threshold` (0: off).
+pub fn scheduler_config(
+    route: &Route,
+    long_prefill_token_threshold: usize,
+) -> Result<SchedulerConfig> {
+    Ok(SchedulerConfig {
+        max_num_seqs: route.max_num_seqs,
+        max_num_active_seqs: None,
+        max_num_batched_tokens: size("max_num_batched_tokens", route.max_num_batched_tokens)?,
+        max_num_scheduled_tokens: None,
+        long_prefill_token_threshold,
+        enable_chunked_prefill: true,
+        scheduler_reserve_full_isl: true,
+    })
+}
+
+/// A request for the engine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EngineRequest {
+    pub id: String,
+    pub prompt_token_ids: Vec<i64>,
+    /// Finalized sampling parameters (eos applied, vocabulary checked).
+    pub params: SamplingParams,
+    /// What the engine core's stop check reads.
+    pub stop: StopParams,
+    /// `get_prefix_cache_hit_limit`: `Some(0)` reads nothing from the
+    /// prefix cache.
+    pub prefix_cache_hit_limit: Option<usize>,
+    pub cache_salt: Option<String>,
+    /// Teacher forcing (see [`NewRequest::forced_output`]).
+    pub forced_output: Option<Vec<i64>>,
+    /// Record each output position's [`StepRecord`].
+    pub record: bool,
+}
+
+impl EngineRequest {
+    /// A request of the API server: its stop checks and prefix-cache limit
+    /// follow from its parameters (prompt logprobs skip prefix-cache
+    /// reads, `skip_reading_prefix_cache` by default).
+    pub fn new(
+        id: impl Into<String>,
+        prompt_token_ids: Vec<i64>,
+        params: SamplingParams,
+        max_model_len: usize,
+        cache_salt: Option<String>,
+    ) -> Result<Self> {
+        let stop = stop_params(&params, prompt_token_ids.len(), max_model_len)?;
+        Ok(Self {
+            id: id.into(),
+            prefix_cache_hit_limit: prefix_cache_hit_limit(
+                params.prompt_logprobs.is_some(),
+                None,
+                None,
+            ),
+            prompt_token_ids,
+            params,
+            stop,
+            cache_salt,
+            forced_output: None,
+            record: false,
+        })
+    }
+}
+
+/// What a step gave one request (`EngineCoreOutput` with the worker's
+/// logprobs).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RequestOutput {
+    pub request_id: String,
+    pub new_token_ids: Vec<i64>,
+    pub finish_reason: Option<FinishReason>,
+    pub stop_reason: Option<StopReason>,
+    /// The served top logprobs of each new token, for a request that wants
+    /// them.
+    pub logprobs: Vec<Vec<(i64, f64)>>,
+    /// The prompt logprobs, with the request's first output.
+    pub prompt_logprobs: Option<PromptLogprobs>,
+    /// The new tokens' [`StepRecord`]s, for a request that asked for them.
+    pub records: Vec<StepRecord>,
+}
+
+/// Runs a plan on every rank and returns rank 0's rows.
+pub trait StepExecutor {
+    fn execute(&mut self, plan: &StepPlan) -> Result<Vec<SampledRow>>;
+}
+
+/// Rank 0's executor: sends each plan to the other ranks, then runs it.
+#[derive(Debug)]
+pub struct RankExecutor<'a, 'm, 'w, 'c> {
+    runner: &'a mut Runner<'m, 'w, 'c>,
+    group: &'a ProcessGroup,
+}
+
+impl<'a, 'm, 'w, 'c> RankExecutor<'a, 'm, 'w, 'c> {
+    pub fn new(runner: &'a mut Runner<'m, 'w, 'c>, group: &'a ProcessGroup) -> Result<Self> {
+        if group.rank() != 0 {
+            return Err(Error::new(format!(
+                "rank {} plans no steps; it serves rank 0's",
+                group.rank()
+            )));
+        }
+        Ok(Self { runner, group })
+    }
+
+    pub fn runner(&mut self) -> &mut Runner<'m, 'w, 'c> {
+        self.runner
+    }
+
+    /// Ends [`serve_plans`] on the other ranks.
+    pub fn shutdown(&self) -> Result<()> {
+        if self.group.world_size() > 1 {
+            self.group.broadcast(0, &encode_shutdown())?;
+        }
+        Ok(())
+    }
+}
+
+impl StepExecutor for RankExecutor<'_, '_, '_, '_> {
+    fn execute(&mut self, plan: &StepPlan) -> Result<Vec<SampledRow>> {
+        if self.group.world_size() > 1 {
+            self.group.broadcast(0, &encode_step(plan)?)?;
+        }
+        self.runner.step(plan)
+    }
+}
+
+/// The ranks other than 0: run each plan rank 0 sends, until it ends the
+/// run. Waiting for a plan blocks in the socket's read.
+pub fn serve_plans(group: &ProcessGroup, runner: &mut Runner<'_, '_, '_>) -> Result<()> {
+    if group.rank() == 0 {
+        return Err(Error::new("rank 0 plans the steps; it serves none"));
+    }
+    loop {
+        match RankMessage::decode(&group.broadcast(0, &[])?)? {
+            RankMessage::Step(plan) => {
+                runner.step(&plan)?;
+            }
+            RankMessage::Shutdown => return Ok(()),
+        }
+    }
+}
+
+/// What [`EngineCore::step`] lets its caller see and add.
+pub trait StepHooks {
+    /// `_process_aborts_queue`: requests aborted while the oldest step ran,
+    /// aborted before the scheduler takes its output.
+    fn early_aborts(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A step was planned and run.
+    fn scheduled(
+        &mut self,
+        _step: u64,
+        _plan: &SchedulerOutput,
+        _output: &ModelRunnerOutput,
+        _scheduler: &Scheduler,
+    ) {
+    }
+
+    /// The scheduler took the output of step `step`.
+    fn updated(&mut self, _step: u64, _outputs: &[EngineCoreOutput], _scheduler: &Scheduler) {}
+}
+
+/// No hooks.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoHooks;
+
+impl StepHooks for NoHooks {}
+
+/// What one call of [`EngineCore::step`] did.
+#[derive(Debug, Default)]
+pub struct StepResult {
+    pub outputs: Vec<RequestOutput>,
+    /// Whether a step with tokens was planned and run.
+    pub model_executed: bool,
+}
+
+/// What the engine keeps of an admitted request for the runner: a
+/// preempted request is admitted again with them.
+#[derive(Debug)]
+struct Admitted {
+    prompt_len: i64,
+    params: SamplingParams,
+    forced_output: Option<Vec<i64>>,
+    record: bool,
+}
+
+/// A step that has not reported back to the scheduler.
+#[derive(Debug)]
+struct InFlight {
+    step: u64,
+    plan: SchedulerOutput,
+    output: ModelRunnerOutput,
+    rows: Vec<SampledRow>,
+}
+
+fn block_lists(blocks: &KvBlocks) -> Result<Vec<Vec<i32>>> {
+    blocks
+        .iter()
+        .map(|ids| {
+            ids.iter()
+                .map(|&b| i32::try_from(b).map_err(|_| Error::new(format!("block id {b}"))))
+                .collect()
+        })
+        .collect()
+}
+
+fn count(n: usize) -> Result<i64> {
+    i64::try_from(n).map_err(|_| Error::new(format!("count {n}")))
+}
+
+/// The engine core of rank 0.
+#[derive(Debug)]
+pub struct EngineCore<E> {
+    scheduler: Scheduler,
+    executor: E,
+    max_model_len: usize,
+    requests: HashMap<String, Admitted>,
+    /// The newest step first (`batch_queue.appendleft`).
+    queue: VecDeque<InFlight>,
+    next_step: u64,
+}
+
+impl<E: StepExecutor> EngineCore<E> {
+    pub fn new(scheduler: Scheduler, executor: E, max_model_len: usize) -> Self {
+        Self {
+            scheduler,
+            executor,
+            max_model_len,
+            requests: HashMap::new(),
+            queue: VecDeque::new(),
+            next_step: 0,
+        }
+    }
+
+    pub fn scheduler(&self) -> &Scheduler {
+        &self.scheduler
+    }
+
+    pub fn executor_mut(&mut self) -> &mut E {
+        &mut self.executor
+    }
+
+    /// `has_work`: requests to plan, or steps that have not reported back.
+    pub fn has_work(&self) -> bool {
+        self.scheduler.has_requests() || !self.queue.is_empty()
+    }
+
+    /// `add_request`, with the input processor's length check: the prompt
+    /// must leave room for one output token.
+    pub fn add_request(&mut self, request: EngineRequest) -> Result<()> {
+        let id = &request.id;
+        let prompt_len = request.prompt_token_ids.len();
+        if prompt_len == 0 || prompt_len >= self.max_model_len {
+            return Err(Error::new(format!(
+                "request {id}: a prompt of {prompt_len} tokens for max_model_len {}",
+                self.max_model_len
+            )));
+        }
+        if self.requests.contains_key(id) {
+            return Err(Error::new(format!("request {id} is already running")));
+        }
+        let prompt = request
+            .prompt_token_ids
+            .iter()
+            .map(|&t| {
+                u32::try_from(t)
+                    .ok()
+                    .filter(|&t| i32::try_from(t).is_ok())
+                    .ok_or_else(|| Error::new(format!("request {id}: token id {t}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let core = Request::new(
+            id.clone(),
+            prompt,
+            request.stop,
+            request.cache_salt,
+            request.prefix_cache_hit_limit,
+            self.scheduler.kv_cache_manager().block_hasher(),
+        );
+        self.scheduler.add_request(core).map_err(core_error)?;
+        self.requests.insert(
+            request.id,
+            Admitted {
+                prompt_len: count(prompt_len)?,
+                params: request.params,
+                forced_output: request.forced_output,
+                record: request.record,
+            },
+        );
+        Ok(())
+    }
+
+    /// `abort_requests`: the requests among `ids` that were still running.
+    pub fn abort_requests(&mut self, ids: &[&str]) -> Result<Vec<String>> {
+        let aborted = self
+            .scheduler
+            .finish_requests(ids, RequestStatus::FinishedAborted)
+            .map_err(core_error)?;
+        for id in &aborted {
+            self.requests.remove(id);
+        }
+        Ok(aborted)
+    }
+
+    /// The runner's plan of a scheduler step.
+    fn step_plan(&self, out: &SchedulerOutput) -> Result<StepPlan> {
+        let new = out
+            .scheduled_new_reqs
+            .iter()
+            .map(|n| {
+                let a = self.requests.get(&n.req_id).ok_or_else(|| {
+                    Error::new(format!(
+                        "the scheduler admitted unknown request {}",
+                        n.req_id
+                    ))
+                })?;
+                Ok(NewRequest {
+                    id: n.req_id.clone(),
+                    prefill_token_ids: n.prefill_token_ids.iter().map(|&t| i64::from(t)).collect(),
+                    prompt_len: a.prompt_len,
+                    params: a.params.clone(),
+                    block_ids: block_lists(&n.block_ids)?,
+                    num_computed_tokens: count(n.num_computed_tokens)?,
+                    forced_output: a.forced_output.clone(),
+                    record: a.record,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let cached = out
+            .scheduled_cached_reqs
+            .iter()
+            .map(|c| {
+                Ok(CachedRequest {
+                    id: c.req_id.clone(),
+                    num_computed_tokens: count(c.num_computed_tokens)?,
+                    new_block_ids: c.new_block_ids.as_ref().map(block_lists).transpose()?,
+                })
+            })
+            .collect::<Result<_>>()?;
+        let num_scheduled_tokens = out
+            .num_scheduled_tokens
+            .iter()
+            .map(|(id, n)| Ok((id.clone(), count(*n)?)))
+            .collect::<Result<_>>()?;
+        let zero_block_ids = out
+            .new_block_ids_to_zero
+            .iter()
+            .flatten()
+            .map(|&b| i32::try_from(b).map_err(|_| Error::new(format!("block id {b}"))))
+            .collect::<Result<_>>()?;
+        Ok(StepPlan {
+            new,
+            cached,
+            num_scheduled_tokens,
+            finished: out.finished_req_ids.iter().cloned().collect(),
+            preempted: out.preempted_req_ids.iter().cloned().collect(),
+            zero_block_ids: Some(zero_block_ids),
+        })
+    }
+
+    /// Plans a step, runs it on every rank and queues it; returns whether
+    /// it had tokens (`model_executed`).
+    fn schedule_and_run(&mut self, hooks: &mut dyn StepHooks) -> Result<bool> {
+        let out = self.scheduler.schedule().map_err(core_error)?;
+        let plan = self.step_plan(&out)?;
+        let rows = self.executor.execute(&plan)?;
+        let executed = out.total_num_scheduled_tokens > 0;
+        let output = if executed {
+            ModelRunnerOutput {
+                req_ids: rows.iter().map(|r| r.id.clone()).collect(),
+                sampled_token_ids: rows
+                    .iter()
+                    .map(|r| {
+                        r.token
+                            .map(|t| {
+                                u32::try_from(t)
+                                    .map_err(|_| Error::new(format!("sampled token id {t}")))
+                            })
+                            .into_iter()
+                            .collect::<Result<Vec<_>>>()
+                    })
+                    .collect::<Result<_>>()?,
+            }
+        } else {
+            if !rows.is_empty() {
+                return Err(Error::new("a step without tokens sampled rows"));
+            }
+            ModelRunnerOutput::default()
+        };
+        let step = self.next_step;
+        self.next_step += 1;
+        hooks.scheduled(step, &out, &output, &self.scheduler);
+        self.queue.push_front(InFlight {
+            step,
+            plan: out,
+            output,
+            rows,
+        });
+        Ok(executed)
+    }
+
+    /// The scheduler takes the oldest step's output.
+    fn finish_oldest(&mut self, hooks: &mut dyn StepHooks) -> Result<Vec<RequestOutput>> {
+        let Some(mut done) = self.queue.pop_back() else {
+            return Ok(Vec::new());
+        };
+        let early: Vec<String> = hooks.early_aborts();
+        if !early.is_empty() {
+            let ids: Vec<&str> = early.iter().map(String::as_str).collect();
+            self.abort_requests(&ids)?;
+        }
+        let core_outputs = self
+            .scheduler
+            .update_from_output(&done.plan, &done.output)
+            .map_err(core_error)?;
+        hooks.updated(done.step, &core_outputs, &self.scheduler);
+        let mut outputs = Vec::with_capacity(core_outputs.len());
+        for o in core_outputs {
+            let row = done.rows.get_mut(o.row).ok_or_else(|| {
+                Error::new(format!(
+                    "output of {} from missing row {}",
+                    o.request_id, o.row
+                ))
+            })?;
+            if row.id != o.request_id {
+                return Err(Error::new(format!(
+                    "output of {} from the row of {}",
+                    o.request_id, row.id
+                )));
+            }
+            let has_tokens = !o.new_token_ids.is_empty();
+            if o.finish_reason.is_some() {
+                self.requests.remove(&o.request_id);
+            }
+            outputs.push(RequestOutput {
+                request_id: o.request_id,
+                new_token_ids: o.new_token_ids.iter().map(|&t| i64::from(t)).collect(),
+                finish_reason: o.finish_reason,
+                stop_reason: o.stop_reason,
+                logprobs: if has_tokens {
+                    row.top_logprobs.take().into_iter().collect()
+                } else {
+                    Vec::new()
+                },
+                prompt_logprobs: row.prompt_logprobs.take(),
+                records: if has_tokens {
+                    row.record.take().into_iter().collect()
+                } else {
+                    Vec::new()
+                },
+            });
+        }
+        Ok(outputs)
+    }
+
+    /// `step_with_batch_queue`: plans and runs a step while the queue has
+    /// room; waits for the oldest step when the queue is full or nothing
+    /// more can be planned, and returns its outputs.
+    pub fn step(&mut self, hooks: &mut dyn StepHooks) -> Result<StepResult> {
+        let mut model_executed = false;
+        if self.scheduler.has_requests() {
+            model_executed = self.schedule_and_run(hooks)?;
+            if self.queue.len() < BATCH_QUEUE_SIZE
+                && (model_executed || self.scheduler.has_requests())
+            {
+                return Ok(StepResult {
+                    outputs: Vec::new(),
+                    model_executed,
+                });
+            }
+        } else if self.queue.is_empty() {
+            return Ok(StepResult::default());
+        }
+        Ok(StepResult {
+            outputs: self.finish_oldest(hooks)?,
+            model_executed,
+        })
+    }
+
+    pub fn into_executor(self) -> E {
+        self.executor
+    }
+}
+
+/// A command for [`run_engine`].
+#[derive(Debug)]
+pub enum EngineCommand {
+    Add(Box<EngineRequest>),
+    Abort(Vec<String>),
+}
+
+/// What [`run_engine`] sends back.
+#[derive(Debug)]
+pub enum EngineEvent {
+    /// The outputs of a step.
+    Outputs(Vec<RequestOutput>),
+    /// A request the engine did not admit.
+    Rejected { request_id: String, error: String },
+}
+
+/// The frontend's end of the engine's channels.
+#[derive(Debug, Clone)]
+pub struct EngineClient {
+    commands: Sender<EngineCommand>,
+    aborts: Sender<Vec<String>>,
+}
+
+impl EngineClient {
+    /// Queues a request; false once the engine has stopped.
+    pub fn add(&self, request: EngineRequest) -> bool {
+        self.commands
+            .send(EngineCommand::Add(Box::new(request)))
+            .is_ok()
+    }
+
+    /// Aborts requests: before the oldest running step reports back if it
+    /// is running, else with the next commands. False once the engine has
+    /// stopped.
+    pub fn abort(&self, ids: Vec<String>) -> bool {
+        // Every abort also comes as a command, which aborts the requests
+        // the early path missed (as in the reference).
+        let _ = self.aborts.send(ids.clone());
+        self.commands.send(EngineCommand::Abort(ids)).is_ok()
+    }
+}
+
+/// The engine's end of its channels.
+#[derive(Debug)]
+pub struct EngineInbox {
+    commands: Receiver<EngineCommand>,
+    aborts: Receiver<Vec<String>>,
+    events: Sender<EngineEvent>,
+}
+
+/// The channels between a frontend and [`run_engine`]: the client, the
+/// engine's inbox and the receiver of its events.
+pub fn engine_channels() -> (EngineClient, EngineInbox, Receiver<EngineEvent>) {
+    let (commands_tx, commands) = mpsc::channel();
+    let (aborts_tx, aborts) = mpsc::channel();
+    let (events, events_rx) = mpsc::channel();
+    (
+        EngineClient {
+            commands: commands_tx,
+            aborts: aborts_tx,
+        },
+        EngineInbox {
+            commands,
+            aborts,
+            events,
+        },
+        events_rx,
+    )
+}
+
+/// The early aborts of [`run_engine`]'s steps.
+struct AbortQueue<'a>(&'a Receiver<Vec<String>>);
+
+impl StepHooks for AbortQueue<'_> {
+    fn early_aborts(&mut self) -> Vec<String> {
+        self.0.try_iter().flatten().collect()
+    }
+}
+
+/// `run_busy_loop` of rank 0: blocks while there is no work, takes every
+/// queued command before a step, runs the step and sends its outputs.
+/// Returns when every client is gone (or no one receives the events) and
+/// the engine has no work left; a failing step ends it with the error.
+pub fn run_engine<E: StepExecutor>(engine: &mut EngineCore<E>, inbox: &EngineInbox) -> Result<()> {
+    let mut connected = true;
+    loop {
+        if !engine.has_work() {
+            if !connected {
+                return Ok(());
+            }
+            // Idle: every abort also comes as a command.
+            while inbox.aborts.try_recv().is_ok() {}
+            match inbox.commands.recv() {
+                Ok(command) => handle(engine, command, &inbox.events)?,
+                Err(_) => return Ok(()),
+            }
+        }
+        while connected {
+            match inbox.commands.try_recv() {
+                Ok(command) => handle(engine, command, &inbox.events)?,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => connected = false,
+            }
+        }
+        if !engine.has_work() {
+            continue;
+        }
+        let result = engine.step(&mut AbortQueue(&inbox.aborts))?;
+        if !result.outputs.is_empty()
+            && inbox
+                .events
+                .send(EngineEvent::Outputs(result.outputs))
+                .is_err()
+        {
+            // No one takes the outputs: the frontend is gone.
+            connected = false;
+        }
+    }
+}
+
+fn handle<E: StepExecutor>(
+    engine: &mut EngineCore<E>,
+    command: EngineCommand,
+    events: &Sender<EngineEvent>,
+) -> Result<()> {
+    match command {
+        EngineCommand::Add(request) => {
+            let request_id = request.id.clone();
+            if let Err(e) = engine.add_request(*request) {
+                let _ = events.send(EngineEvent::Rejected {
+                    request_id,
+                    error: e.to_string(),
+                });
+            }
+        }
+        EngineCommand::Abort(ids) => {
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            engine.abort_requests(&ids)?;
+        }
+    }
+    Ok(())
+}

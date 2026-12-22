@@ -11,6 +11,8 @@
 // Each test binary uses its own subset.
 #![allow(dead_code)]
 
+pub mod sched;
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 

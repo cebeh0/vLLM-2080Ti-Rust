@@ -1,0 +1,333 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! What the scheduler replays share (`kernels-aot/golden/scheduler.py`):
+//! the driver's requests and fake tokens, its summaries of plans and
+//! scheduler states, and the scheduler settings of `config.json`. The
+//! scheduler's replay (`tests/scheduler.rs`) and the engine's
+//! (`vllm-runner/tests/engine.rs`) use them.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{json, Value as Json};
+use vllm_core::{
+    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, RepetitionDetection, Request,
+    RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, StopParams, StopReason,
+};
+
+use super::{ids_of, seg_token, splitmix64, usize_of};
+
+pub const RUN: &str = "p5-scheduler";
+pub const ROUTES: [&str; 5] = ["4x262K", "3x300K", "2x524K", "1x1M", "4x262K-nocache"];
+
+/// `out_token` of the driver: the fake worker's `k`-th sampled token.
+pub fn out_token(seed: u64, k: u64) -> u32 {
+    (1000 + splitmix64((seed << 40) ^ k.wrapping_mul(0x9E37) ^ 0xAB_CDEF) % 100_000) as u32
+}
+
+/// A request of the load, as the driver specifies it.
+pub struct Spec {
+    pub id: String,
+    pub segments: Vec<(u64, usize)>,
+    pub max_tokens: usize,
+    pub seed: u64,
+    pub at: Option<usize>,
+    pub after: Option<String>,
+    pub salt: Option<String>,
+    pub stop_at: Option<usize>,
+    pub eos_at: Option<usize>,
+    pub repeat: Option<(usize, usize)>,
+    pub min_tokens: usize,
+    pub repetition: Option<RepetitionDetection>,
+    pub ignore_eos: bool,
+    pub prompt_logprobs: bool,
+    pub prompt_logprob_start: Option<usize>,
+    pub abort_at: Option<usize>,
+    /// The conversation so far: another request's prompt and its first
+    /// sampled tokens precede the segments.
+    pub prefix_of: Option<(String, usize)>,
+}
+
+pub fn opt_count(v: &Json) -> Option<usize> {
+    (!v.is_null()).then(|| usize_of(v))
+}
+
+impl Spec {
+    pub fn from_json(r: &Json) -> Self {
+        let pair = |v: &Json| {
+            let ids = ids_of(v);
+            assert_eq!(ids.len(), 2, "{v}");
+            (ids[0], ids[1])
+        };
+        Self {
+            id: r["id"].as_str().unwrap().to_owned(),
+            segments: r["segments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    let (seed, len) = pair(s);
+                    (seed as u64, len)
+                })
+                .collect(),
+            max_tokens: usize_of(&r["max_tokens"]),
+            seed: r["seed"].as_u64().unwrap(),
+            at: opt_count(&r["at"]),
+            after: r["after"].as_str().map(str::to_owned),
+            salt: r["salt"].as_str().map(str::to_owned),
+            stop_at: opt_count(&r["stop_at"]),
+            eos_at: opt_count(&r["eos_at"]),
+            repeat: (!r["repeat"].is_null()).then(|| pair(&r["repeat"])),
+            min_tokens: usize_of(&r["min_tokens"]),
+            repetition: (!r["repetition"].is_null()).then(|| {
+                let v = ids_of(&r["repetition"]);
+                RepetitionDetection {
+                    max_pattern_size: v[0],
+                    min_pattern_size: v[1],
+                    min_count: v[2],
+                }
+            }),
+            ignore_eos: r["ignore_eos"].as_bool().unwrap(),
+            prompt_logprobs: !r["prompt_logprobs"].is_null(),
+            prompt_logprob_start: opt_count(&r["prompt_logprob_start"]),
+            abort_at: opt_count(&r["abort_at"]),
+            prefix_of: (!r["prefix_of"].is_null()).then(|| {
+                let p = r["prefix_of"].as_array().unwrap();
+                (p[0].as_str().unwrap().to_owned(), usize_of(&p[1]))
+            }),
+        }
+    }
+
+    /// The driver's `fake_token`.
+    pub fn token(&self, k: usize, stop_token: u32, eos_token: u32) -> u32 {
+        if self.stop_at == Some(k) {
+            return stop_token;
+        }
+        if self.eos_at == Some(k) {
+            return eos_token;
+        }
+        let k = match self.repeat {
+            Some((from, period)) if k >= from => from + (k - from) % period,
+            _ => k,
+        };
+        out_token(self.seed, k as u64)
+    }
+
+    /// The driver's `full_prompt`.
+    pub fn prompt(&self, specs: &[Spec], stop_token: u32, eos_token: u32) -> Vec<u32> {
+        let mut tokens = Vec::new();
+        if let Some((rid, num_outputs)) = &self.prefix_of {
+            let prev = specs.iter().find(|s| &s.id == rid).unwrap();
+            tokens = prev.prompt(specs, stop_token, eos_token);
+            tokens.extend((0..*num_outputs).map(|k| prev.token(k, stop_token, eos_token)));
+        }
+        tokens.extend(
+            self.segments
+                .iter()
+                .flat_map(|&(seed, len)| (0..len as u64).map(move |i| seg_token(seed, i))),
+        );
+        tokens
+    }
+
+    /// What the driver's request checks for a stop.
+    pub fn stop_params(&self, stop_token: u32, eos_token: u32) -> StopParams {
+        StopParams {
+            max_tokens: self.max_tokens,
+            eos_token_id: (!self.ignore_eos).then_some(eos_token),
+            stop_token_ids: vec![stop_token],
+            min_tokens: self.min_tokens,
+            repetition: self.repetition,
+        }
+    }
+
+    /// The request's prefix-cache limit: the driver sets
+    /// `skip_reading_prefix_cache=False` with a first scored row.
+    pub fn hit_limit(&self) -> Option<usize> {
+        let skip = self.prompt_logprob_start.map(|_| false);
+        prefix_cache_hit_limit(self.prompt_logprobs, self.prompt_logprob_start, skip)
+    }
+
+    pub fn request(
+        &self,
+        specs: &[Spec],
+        sched: &Scheduler,
+        stop_token: u32,
+        eos_token: u32,
+    ) -> Request {
+        Request::new(
+            self.id.clone(),
+            self.prompt(specs, stop_token, eos_token),
+            self.stop_params(stop_token, eos_token),
+            self.salt.clone(),
+            self.hit_limit(),
+            sched.kv_cache_manager().block_hasher(),
+        )
+    }
+}
+
+/// The status of a request that finished with `reason`.
+pub fn finished_status(reason: Option<FinishReason>) -> &'static str {
+    match reason {
+        Some(FinishReason::Stop) => "FINISHED_STOPPED",
+        Some(FinishReason::Length) => "FINISHED_LENGTH_CAPPED",
+        Some(FinishReason::Repetition) => "FINISHED_REPETITION",
+        Some(FinishReason::Abort) => "FINISHED_ABORTED",
+        other => panic!("unexpected finish {other:?}"),
+    }
+}
+
+/// The driver's summary of a step's outputs.
+pub fn outputs_json(outputs: &[EngineCoreOutput]) -> Vec<Json> {
+    outputs
+        .iter()
+        .map(|o| {
+            json!([
+                o.request_id,
+                o.new_token_ids,
+                o.finish_reason.map(|r| format!("{r:?}").to_uppercase()),
+                stop_reason_json(o.stop_reason)
+            ])
+        })
+        .collect()
+}
+
+pub fn status_name(s: RequestStatus) -> &'static str {
+    match s {
+        RequestStatus::Waiting => "WAITING",
+        RequestStatus::Running => "RUNNING",
+        RequestStatus::Preempted => "PREEMPTED",
+        RequestStatus::FinishedStopped => "FINISHED_STOPPED",
+        RequestStatus::FinishedLengthCapped => "FINISHED_LENGTH_CAPPED",
+        RequestStatus::FinishedAborted => "FINISHED_ABORTED",
+        RequestStatus::FinishedIgnored => "FINISHED_IGNORED",
+        RequestStatus::FinishedError => "FINISHED_ERROR",
+        RequestStatus::FinishedRepetition => "FINISHED_REPETITION",
+    }
+}
+
+/// The driver's `summarize` of a plan.
+pub fn plan_json(out: &SchedulerOutput) -> Json {
+    json!({
+        "tokens": out.num_scheduled_tokens.iter().map(|(id, n)| json!([id, n])).collect::<Vec<_>>(),
+        "total": out.total_num_scheduled_tokens,
+        "new": out.scheduled_new_reqs.iter().map(|r| {
+            json!([r.req_id, r.block_ids, r.num_computed_tokens, r.prefill_token_ids.len()])
+        }).collect::<Vec<_>>(),
+        "cached": out.scheduled_cached_reqs.iter().map(|r| {
+            json!([r.req_id, r.new_block_ids, r.num_computed_tokens, r.num_output_tokens])
+        }).collect::<Vec<_>>(),
+        "finished": out.finished_req_ids,
+        "preempted": out.preempted_req_ids,
+        "zero": out.new_block_ids_to_zero,
+    })
+}
+
+/// The driver's `state` of the scheduler.
+pub fn state_json(sched: &Scheduler) -> Json {
+    let reqs: serde_json::Map<String, Json> = sched
+        .requests()
+        .map(|r| {
+            (
+                r.request_id.clone(),
+                json!([
+                    status_name(r.status),
+                    r.num_tokens(),
+                    r.num_computed_tokens,
+                    r.num_in_flight_tokens,
+                    r.num_output_placeholders,
+                    r.num_stale_output_tokens,
+                    r.num_preemptions,
+                    r.is_prefill_chunk
+                ]),
+            )
+        })
+        .collect();
+    json!({
+        "running": sched.running(),
+        "waiting": sched.waiting().collect::<Vec<_>>(),
+        "reqs": reqs,
+        "free": sched.kv_cache_manager().get_num_free_blocks(),
+    })
+}
+
+pub fn stop_reason_json(r: Option<StopReason>) -> Json {
+    match r {
+        None => Json::Null,
+        Some(StopReason::Token(t)) => json!(t),
+        Some(StopReason::RepetitionDetected) => json!("repetition_detected"),
+    }
+}
+
+/// The scheduler's settings as the golden's `config.json` records them;
+/// what the port does not carry must be off.
+pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
+    let s = &cfg["scheduler"];
+    for (key, off) in [
+        ("long_prefill_token_threshold_adaptive", json!(false)),
+        ("policy", json!("FCFS")),
+        ("cache_aware_window", json!(0)),
+        ("local_prefill_interval", json!(1)),
+        ("sm75_isolate_prefill", json!(false)),
+        ("requires_kv_delivery", json!(false)),
+        ("defer_block_free", json!(false)),
+        ("num_sampled_tokens_per_step", json!(1)),
+        ("decode_stagger", json!(1)),
+        ("num_spec_tokens", json!(0)),
+        ("num_lookahead_tokens", json!(0)),
+        ("num_prefill_lookahead", json!(0)),
+        ("prefix_replay_tokens", json!(0)),
+        ("use_eagle_block_drop", json!(false)),
+        ("mamba_partial_cache_hit", json!(false)),
+        ("mamba_has_prefill_checkpoint_blocks", json!(false)),
+        ("mamba_shared_prefix_checkpoint", json!(false)),
+        ("num_hash_lookahead_tokens", json!(0)),
+        ("long_prefill_token_threshold", json!(0)),
+    ] {
+        assert_eq!(s[key], off, "scheduler {key}");
+    }
+    assert_eq!(cfg["scheduler_cls"], "AsyncScheduler");
+    assert_eq!(cfg["async_scheduling"], true);
+    let max_num_seqs = usize_of(&s["max_num_running_reqs"]);
+    let active = usize_of(&s["max_num_active_reqs"]);
+    SchedulerConfig {
+        max_num_seqs,
+        max_num_active_seqs: (active != max_num_seqs).then_some(active),
+        max_num_batched_tokens: usize_of(&s["max_num_batched_tokens"]),
+        max_num_scheduled_tokens: Some(usize_of(&s["max_num_scheduled_tokens"])),
+        long_prefill_token_threshold: threshold,
+        enable_chunked_prefill: s["enable_chunked_prefill"].as_bool().unwrap(),
+        scheduler_reserve_full_isl: s["scheduler_reserve_full_isl"].as_bool().unwrap(),
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Tally {
+    pub scenarios: usize,
+    pub steps: usize,
+    pub events: usize,
+    pub preemptions: usize,
+    pub finishes: BTreeMap<String, usize>,
+}
+
+impl Tally {
+    pub fn add(&mut self, other: Tally) {
+        self.scenarios += other.scenarios;
+        self.steps += other.steps;
+        self.events += other.events;
+        self.preemptions += other.preemptions;
+        for (k, v) in other.finishes {
+            *self.finishes.entry(k).or_default() += v;
+        }
+    }
+}
+
+pub fn context(path: &Path, n: usize, ev: &Json) -> String {
+    format!(
+        "{} event {n} ({} step {})",
+        path.display(),
+        ev["ev"],
+        ev.get("step").unwrap_or(&Json::Null)
+    )
+}

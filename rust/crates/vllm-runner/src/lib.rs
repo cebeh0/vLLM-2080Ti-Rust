@@ -7,8 +7,10 @@
 
 pub mod align;
 pub mod blocks;
+pub mod engine;
 pub mod kv_cache;
 pub mod parity;
+pub mod plan;
 pub mod rank;
 pub mod request;
 pub mod route;
