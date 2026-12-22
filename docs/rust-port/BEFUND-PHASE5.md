@@ -806,3 +806,20 @@ Workspace auf ki-rig, Stand c758395210:
 
 - `cargo test --release --workspace -- --test-threads=1`: 38 Testprogramme und 5 Doc-Test-Abschnitte, alle 187 Tests grün. Darunter ist `tests/engine.rs` mit Messung und beiden Engine-Läufen in einem Prozess.
 - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+
+## 12. Parität der Engine (Baustein 6)
+
+### 12.1 Verfahren
+
+Über HTTP kommt eine Anfrage an, wann sie ankommt, und wer mit wem in einem Schritt rechnet, bestimmt die Bits. Der Vergleich hält deshalb die Ankünfte fest:
+
+1. **Referenzlauf A** (`rust/parity/run_engine.sh <lauf> main`): Ein Client hält `max_num_seqs` + 2 Anfragen offen, es wartet also fast immer jemand. Das Schedule-Tape (`rp_schedule.py`) hält je Anfrage fest, nach wie vielen Plänen (`schedule()`) und wie vielen Ausgaben (`update_from_output()`) sie in den Scheduler kam. Dazu schreibt `rp_topk.py` je Rang jede Blockauswahl des QSA-Indexers mit.
+2. **Referenzlauf B** (`run_engine.sh <lauf> repeat <A>`): dieselben Anfragen an einen neuen Server. `rp_arrivals.py` hält jede zurück und gibt sie an der Stelle frei, an der sie in A eintrat. Das zeigt, was die Referenz bei gleichem Schedule selbst reproduziert.
+3. **Port frei** (`run_engine_port.sh <lauf> <A>`): Das Programm `rustport-engine` lässt dieselben Anfragen mit denselben IDs an denselben Stellen in seine Engine eintreten.
+4. **Port mit Wiedergabe** (`--topk`): wie 3, aber jeder Rang übernimmt die Blockauswahl aus A. Dann bleibt nichts dem Zufall überlassen (Abweichung A6), und jede Anfrage muss bei jeder Länge bitgleich sein.
+
+Die Stellen sind reproduzierbar, weil `step_with_batch_queue` in diesem Fork nicht auf die Zeit schaut: Ob die Engine plant oder eine Ausgabe abholt, hängt allein an der Länge der Queue und an den Anfragen. Die Anfragen tragen feste IDs (`X-Request-Id`), denn der Runner gibt die Plätze gleichzeitig beendeter Anfragen in der Reihenfolge der IDs frei.
+
+`engine_compare.py` vergleicht zwei Läufe: das Schedule-Tape Ereignis für Ereignis (Ankünfte, Token je Anfrage, Präfix-Treffer, Blocklisten, Nullungslisten, Verdrängungen, Abschlüsse, Reihenfolgen), danach je Anfrage Token, Abschlussgrund, Top-Logprobs und Prompt-Logprobs.
+
+Beide Seiten rechnen mit derselben festen Blockzahl, in der Referenz über `--kv-cache-memory-bytes` (12 165 120 Byte je Block).

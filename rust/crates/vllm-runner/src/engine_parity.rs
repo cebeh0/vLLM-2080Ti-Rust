@@ -164,6 +164,8 @@ impl ScheduleTape {
                     });
                 }
                 Some("schedule" | "output") => {}
+                // The server's shutdown aborts whatever still runs: nothing.
+                Some("finish") if r["reqs"] == json!([]) => {}
                 // The client neither aborts nor sends stop strings, and an
                 // error is a gap in the tape.
                 other => return Err(Error::new(format!("a record of kind {other:?}"))),
@@ -658,10 +660,13 @@ mod tests {
                 prompt_token_ids: vec![5, 6],
             }]
         );
+        // The shutdown of an idle server.
+        let idle = json!({"kind": "finish", "reqs": []});
+        assert!(ScheduleTape::from_records(&[config.clone(), idle]).is_ok());
         // A gap in the tape, an abort, a second scheduler, no settings.
-        for bad in ["error", "finish"] {
-            let records = [config.clone(), json!({ "kind": bad })];
-            assert!(ScheduleTape::from_records(&records).is_err(), "{bad}");
+        let abort = json!({"kind": "finish", "reqs": ["cmpl-a-0-00000000"]});
+        for bad in [json!({"kind": "error"}), abort] {
+            assert!(ScheduleTape::from_records(&[config.clone(), bad]).is_err());
         }
         assert!(ScheduleTape::from_records(&[config.clone(), config]).is_err());
         assert!(ScheduleTape::from_records(&[add]).is_err());

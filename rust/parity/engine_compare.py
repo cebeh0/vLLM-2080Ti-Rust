@@ -40,7 +40,9 @@ def load_tape(run: str) -> list[dict]:
     if len(paths) != 1:
         raise SystemExit(f"{run}: {len(paths)} schedule tapes")
     with open(paths[0], encoding="utf-8") as f:
-        return [json.loads(line) for line in f]
+        events = [json.loads(line) for line in f]
+    # The server's shutdown aborts whatever still runs: nothing.
+    return [e for e in events if e["kind"] != "finish" or e["reqs"]]
 
 
 def name(req: str) -> str:
@@ -60,7 +62,7 @@ def normalized(e: dict) -> dict:
             out[key] = [{**r, "req": name(r["req"])} for r in out[key]]
     if "tokens" in out:
         out["tokens"] = [[name(r), n] for r, n in out["tokens"]]
-    for key in ("finished", "preempted"):
+    for key in ("finished", "preempted", "reqs"):
         if key in out:
             out[key] = [name(r) for r in out[key]]
     for r in out.get("outs", ()):
