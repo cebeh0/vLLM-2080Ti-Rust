@@ -12,7 +12,8 @@
 #   trace/topk/rank<r>.bin      with RUSTPORT_TOPK=1 the QSA block selections
 #                               (probes/rp_topk.py)
 #
-# Usage: run_engine.sh <run-name> <main|tight|preempt|plp>  natural arrivals
+# Usage: run_engine.sh <run-name> <main|tight|preempt|long|plp>
+#                                                           natural arrivals
 #        run_engine.sh <run-name> repeat <run>              the requests of an
 #                                                           earlier run at its
 #                                                           arrivals (probes/

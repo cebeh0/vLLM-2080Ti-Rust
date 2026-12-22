@@ -33,6 +33,8 @@ Loads:
   preempt   for a KV cache of 140 blocks: three long prompts whose outputs
             grow past the blocks left next to short sampled requests, then the
             same next to one with prompt logprobs: preemption and resumption
+  long      a prompt that nearly fills the route's max_model_len next to short
+            and long ones, then its document again with another question
   plp       one long prompt with prompt logprobs, alone and next to decodes,
             for a server with the profile's own KV cache size
 
@@ -257,6 +259,24 @@ def preempt_load(b: Builder) -> None:
     b.add("prompt-logprobs-1k", "sampled", ids, greedy(200, True, prompt_logprobs=20))
 
 
+def long_load(b: Builder) -> None:
+    # Room for the question, the chat template and the output.
+    doc, start = b.src.document(0, b.max_model_len - 1500)
+    other, _ = b.src.document(start + 3, 30000)
+    b.phase("long")
+    ids = b.chat(doc + QUESTIONS[0])
+    b.add("full-q0", "very-long", ids, greedy(256, True))
+    chat = b.chat(CHATS[0], SYSTEM)
+    b.add("chat-0", "short", chat, bounded(chat, 160, False))
+    b.add("other", "long", b.chat(other + QUESTIONS[1]), greedy(256, True))
+    chat = b.chat(CHATS[1], SYSTEM)
+    b.add("chat-1", "short", chat, bounded(chat, 160, False))
+    b.phase("long-again")
+    b.add("full-q1", "very-long", b.chat(doc + QUESTIONS[1]), greedy(64, True))
+    chat = b.chat(CHATS[2], SYSTEM)
+    b.add("chat-2", "short", chat, bounded(chat, 160, False))
+
+
 def plp_load(b: Builder) -> None:
     doc, _ = b.src.document(230, 4000)
     ids = b.chat(doc + QUESTIONS[1])
@@ -270,7 +290,7 @@ def plp_load(b: Builder) -> None:
 
 
 LOADS = {"main": main_load, "tight": tight_load, "preempt": preempt_load,
-         "plp": plp_load}
+         "long": long_load, "plp": plp_load}
 # Seconds between the requests of a phase, for a load whose order of arrival
 # matters: sent at once, a short prompt overtakes a long one on its way in.
 SPACING = {"preempt": 0.3}
