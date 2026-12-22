@@ -7,7 +7,8 @@
 # the CPU, one container per part, side by side. No GPU, no network.
 #
 # Usage: text.sh <run-name> <model-dir> [part...]     (default: all parts)
-#   GOLDEN_SCRIPT=output.py runs the output goldens instead (output.sh).
+#   GOLDEN_SCRIPT=output.py runs the output goldens instead (output.sh),
+#   GOLDEN_SCRIPT=chat_parser.py the parser goldens (chat_parser.sh).
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
 #   env.txt, <part>.log, out/
 set -euo pipefail
@@ -18,6 +19,7 @@ SCRIPT=${GOLDEN_SCRIPT:-text.py}
 case $SCRIPT in
   text.py) ALL=(tokens encode chat json) ;;
   output.py) ALL=(text stop logprobs words) ;;
+  chat_parser.py) ALL=(full stream lag args request) ;;
   *) echo "unknown script $SCRIPT" >&2; exit 64 ;;
 esac
 (( ${#PARTS[@]} > 0 )) || PARTS=("${ALL[@]}")
