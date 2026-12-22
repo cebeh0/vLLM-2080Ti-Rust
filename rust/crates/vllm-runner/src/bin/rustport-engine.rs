@@ -1,0 +1,329 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! Repeats an engine parity run of the reference
+//! (`rust/parity/run_engine.sh`, Phase 5, Baustein 6) with the port's engine:
+//! the same requests with the same ids enter the scheduler between the same
+//! plans and outputs, over a KV cache of the same number of blocks. Writes
+//! to `--out`:
+//!   requests.jsonl       per request what the reference's client recorded
+//!   schedule/port.jsonl  the port's schedule tape
+//! which `rust/parity/engine_compare.py` sets beside the reference's.
+//!
+//! With `--topk` every rank takes the reference's recorded QSA block
+//! selections instead of its own (`trace/topk/rank<r>.bin`, deviation A6):
+//! then nothing in the forward is left to chance, and every request of any
+//! length must match bit for bit.
+//!
+//! One process per rank, as in `rustport-parity`.
+//!
+//! Usage: rustport-engine --run DIR --out DIR --route fp8kv2x|fp8kv3x|fp8kv4x
+//!            [--topk] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR]
+//!            [--devices 0,1]
+//!
+//! The directories default as in `rustport-parity`.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::time::Instant;
+
+use vllm_core::Scheduler;
+use vllm_loader::Checkpoint;
+use vllm_model::{TextConfig, TpRank};
+use vllm_runner::engine::{
+    kv_cache_config, scheduler_config, serve_plans, EngineCore, EngineRequest, RankExecutor,
+};
+use vllm_runner::engine_parity::{
+    request_name, run_arrivals, EngineRecord, PlacedRequest, ScheduleTape, TapeConfig, TapeWriter,
+    TopkTape,
+};
+use vllm_runner::kv_cache::KvLayout;
+use vllm_runner::rank::{KvBlockCount, RankSetup, RouteFiles};
+use vllm_runner::request::RouteSampling;
+use vllm_runner::route::Route;
+use vllm_runner::runner::Runner;
+use vllm_sys::dist::{run_ranks, ProcessGroup};
+use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::{Error, Result};
+
+const USAGE: &str = "usage: rustport-engine --run DIR --out DIR --route fp8kv2x|fp8kv3x|fp8kv4x \
+[--topk] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]";
+
+#[derive(Debug)]
+struct Args {
+    run: PathBuf,
+    out: PathBuf,
+    files: RouteFiles,
+    devices: Vec<i32>,
+    route: Route,
+    topk: bool,
+}
+
+fn parse_args() -> Result<Args> {
+    let env_dir = |name: &str| std::env::var_os(name).map(PathBuf::from);
+    let (mut run, mut out, mut route) = (None, None, None);
+    let mut model_dir = env_dir("RUSTPORT_MODEL_DIR");
+    let mut triton_aot = env_dir("RUSTPORT_TRITON_AOT");
+    let mut humming_aot = env_dir("RUSTPORT_HUMMING_AOT");
+    let mut devices = vec![0, 1];
+    let mut topk = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(flag) = args.next() {
+        let mut value = || {
+            args.next()
+                .ok_or_else(|| Error::new(format!("{flag} needs a value\n{USAGE}")))
+        };
+        match flag.as_str() {
+            "--run" => run = Some(PathBuf::from(value()?)),
+            "--out" => out = Some(PathBuf::from(value()?)),
+            "--route" => route = Some(Route::named(&value()?)?),
+            "--topk" => topk = true,
+            "--model-dir" => model_dir = Some(PathBuf::from(value()?)),
+            "--triton-aot" => triton_aot = Some(PathBuf::from(value()?)),
+            "--humming-aot" => humming_aot = Some(PathBuf::from(value()?)),
+            "--devices" => {
+                devices = value()?
+                    .split(',')
+                    .map(|d| {
+                        d.trim()
+                            .parse()
+                            .map_err(|_| Error::new(format!("device {d:?}")))
+                    })
+                    .collect::<Result<_>>()?
+            }
+            "-h" | "--help" => return Err(Error::new(USAGE)),
+            other => return Err(Error::new(format!("unknown argument {other:?}\n{USAGE}"))),
+        }
+    }
+    let need = |v: Option<PathBuf>, what: &str| {
+        v.ok_or_else(|| Error::new(format!("{what} is required\n{USAGE}")))
+    };
+    Ok(Args {
+        run: need(run, "--run")?,
+        out: need(out, "--out")?,
+        files: RouteFiles {
+            model_dir: need(model_dir, "--model-dir (or RUSTPORT_MODEL_DIR)")?,
+            triton_aot: need(triton_aot, "--triton-aot (or RUSTPORT_TRITON_AOT)")?,
+            humming_aot: need(humming_aot, "--humming-aot (or RUSTPORT_HUMMING_AOT)")?,
+        },
+        devices,
+        route: route.ok_or_else(|| Error::new(format!("--route is required\n{USAGE}")))?,
+        topk,
+    })
+}
+
+/// The run's requests in arrival order with the parameters the reference's
+/// server gives them, and the client's records by engine id.
+fn placed_requests(
+    tape: &ScheduleTape,
+    records: Vec<EngineRecord>,
+    sampling: &RouteSampling,
+) -> Result<(Vec<PlacedRequest>, HashMap<String, EngineRecord>)> {
+    let mut by_name: HashMap<String, EngineRecord> =
+        records.into_iter().map(|r| (r.id.clone(), r)).collect();
+    let mut by_id = HashMap::new();
+    let mut placed = Vec::with_capacity(tape.arrivals.len());
+    for a in &tape.arrivals {
+        let id = &a.request_id;
+        let record = request_name(id)
+            .and_then(|name| by_name.remove(name))
+            .ok_or_else(|| Error::new(format!("{id}: not in requests.jsonl")))?;
+        if record.prompt_token_ids != a.prompt_token_ids {
+            return Err(Error::new(format!("{id}: the tape has another prompt")));
+        }
+        let params = sampling
+            .params(&record.body, record.prompt_token_ids.len())
+            .map_err(|e| Error::new(format!("{id}: {e}")))?;
+        placed.push(PlacedRequest {
+            schedules: a.schedules,
+            updates: a.updates,
+            request: EngineRequest::new(
+                id.clone(),
+                record.prompt_token_ids.clone(),
+                params,
+                tape.config.max_model_len,
+                record.salt.clone(),
+            )?,
+        });
+        by_id.insert(id.clone(), record);
+    }
+    if !by_name.is_empty() {
+        let mut left: Vec<&String> = by_name.keys().collect();
+        left.sort();
+        return Err(Error::new(format!("requests that never arrived: {left:?}")));
+    }
+    Ok((placed, by_id))
+}
+
+fn create(path: &Path) -> Result<BufWriter<File>> {
+    File::create(path)
+        .map(BufWriter::new)
+        .map_err(|e| Error::new(format!("{}: {e}", path.display())))
+}
+
+/// Rank 0: the engine over both ranks' runners.
+fn drive(
+    args: &Args,
+    setup: &RankSetup<'_>,
+    runner: &mut Runner<'_, '_, '_>,
+    tape: &ScheduleTape,
+) -> Result<()> {
+    let route = &args.route;
+    let layout = KvLayout::new(
+        setup.config,
+        TpRank::new(0, setup.group.world_size())?,
+        route.dcp_size,
+        route.max_model_len,
+        route.kv_cache_dtype,
+    )?;
+    let c = &tape.config;
+    let (kv, manager) = kv_cache_config(&layout, c.num_blocks, route.mamba_align)?;
+    let settings = scheduler_config(route, c.long_prefill_token_threshold)?;
+    // What the reference's scheduler ran with must be the route's.
+    let own = TapeConfig {
+        num_blocks: kv.num_blocks,
+        prefix_caching: manager.enable_caching,
+        max_model_len: manager.max_model_len,
+        max_num_seqs: settings.max_num_seqs,
+        max_num_batched_tokens: settings.max_num_batched_tokens,
+        long_prefill_token_threshold: settings.long_prefill_token_threshold,
+    };
+    if own != *c {
+        return Err(Error::new(format!(
+            "the run's scheduler settings {c:?}, the route's {own:?}"
+        )));
+    }
+    let records = EngineRecord::read_all(&args.run.join("requests.jsonl"))?;
+    let (requests, by_id) = placed_requests(tape, records, &setup.route_sampling()?)?;
+    let total = requests.len();
+    let scheduler =
+        Scheduler::new(settings, kv, &manager).map_err(|e| Error::new(e.to_string()))?;
+    let executor = RankExecutor::new(runner, setup.group)?;
+    let mut engine = EngineCore::new(scheduler, executor, c.max_model_len);
+    let mut results = create(&args.out.join("requests.jsonl"))?;
+    let mut writer = TapeWriter::new(create(&args.out.join("schedule/port.jsonl"))?);
+    writer.config(&own);
+    let start = Instant::now();
+    let run = run_arrivals(
+        &mut engine,
+        requests,
+        &mut writer,
+        |id, outputs, arrived| {
+            let record = by_id
+                .get(id)
+                .ok_or_else(|| Error::new(format!("output of unknown request {id}")))?;
+            let mut line = record.result_line(outputs);
+            let seconds = |t: Instant| (t.duration_since(start).as_secs_f64() * 1e3).round() / 1e3;
+            line["sent_s"] = seconds(arrived).into();
+            line["done_s"] = seconds(Instant::now()).into();
+            println!(
+                "{:>36}: {:>7} + {:>4} {:<6} {:8.1} .. {:8.1} s",
+                record.id,
+                record.prompt_token_ids.len(),
+                line["output_token_ids"].as_array().map_or(0, Vec::len),
+                line["finish_reason"].as_str().unwrap_or("-"),
+                seconds(arrived),
+                seconds(Instant::now()),
+            );
+            writeln!(results, "{line}")
+                .and_then(|()| results.flush())
+                .map_err(|e| Error::new(format!("requests.jsonl: {e}")))
+        },
+    )?;
+    writer.finish()?;
+    engine.into_executor().shutdown()?;
+    println!(
+        "done: {total} requests, {} plans, {} outputs, {:.1} s",
+        run.schedules,
+        run.updates,
+        start.elapsed().as_secs_f64()
+    );
+    if !run.forced.is_empty() {
+        println!(
+            "the schedule left the tape: {} requests let in early, first {}",
+            run.forced.len(),
+            run.forced[0]
+        );
+    }
+    Ok(())
+}
+
+/// One rank's part of [`run`].
+fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
+    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+    let trace = args.run.join("trace");
+    let tape = ScheduleTape::read(&ScheduleTape::find(&trace.join("schedule"))?)?;
+    let selections = if args.topk {
+        let path = trace.join(format!("topk/rank{}.bin", group.rank()));
+        Some(Rc::new(RefCell::new(TopkTape::open(&path)?)))
+    } else {
+        None
+    };
+    let ckpt = Checkpoint::open(&args.files.model_dir)?;
+    let config = TextConfig::from_checkpoint(&args.files.model_dir)?;
+    let setup = RankSetup {
+        files: &args.files,
+        ckpt: &ckpt,
+        config: &config,
+        group,
+        devices: &args.devices,
+        route: args.route,
+    };
+    let blocks = KvBlockCount::Fixed(tape.config.num_blocks);
+    setup.with_sized_runner(blocks, |runner, _| {
+        if let Some(selections) = &selections {
+            let source = Rc::clone(selections);
+            runner
+                .runtime()
+                .set_topk_replay(Some(Box::new(move |visible, out| {
+                    source.borrow_mut().replay(visible, out)
+                })));
+        }
+        if group.rank() == 0 {
+            drive(args, &setup, runner, &tape)?;
+        } else {
+            serve_plans(group, runner)?;
+        }
+        runner.runtime().set_topk_replay(None);
+        Ok(())
+    })?;
+    if let Some(selections) = &selections {
+        let mut selections = selections.borrow_mut();
+        let used = selections.calls();
+        if selections.next_selection()?.is_some() {
+            return Err(Error::new(format!(
+                "rank {}: the run ended after {used} selections, the tape has more",
+                group.rank()
+            )));
+        }
+        println!("rank {}: {used} recorded selections replayed", group.rank());
+    }
+    Ok(())
+}
+
+fn run() -> Result<()> {
+    let args = parse_args()?;
+    let schedule = args.out.join("schedule");
+    std::fs::create_dir_all(&schedule)
+        .map_err(|e| Error::new(format!("{}: {e}", schedule.display())))?;
+    let rank_args: Vec<_> = std::env::args_os().skip(1).collect();
+    run_ranks(args.devices.len(), &rank_args, |group| {
+        run_group(&args, group)
+    })
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# Engine parity run of the reference (Phase 5, building block 6): a route with
+# several requests at a time (RUSTPORT_ROUTE fp8kv4x, fp8kv3x or fp8kv2x,
+# parity/routes.sh), started like every parity reference (server.sh), driven
+# with a load of engine_set.py. Writes $RUSTPORT_BASE/parity/<run>/:
+#   requests.jsonl              what each request got (engine_load.py)
+#   trace/schedule/<pid>.jsonl  the schedule tape (probes/rp_schedule.py)
+#   trace/topk/rank<r>.bin      with RUSTPORT_TOPK=1 the QSA block selections
+#                               (probes/rp_topk.py)
+#
+# Usage: run_engine.sh <run-name> <main|tight|plp>    natural arrivals
+#        run_engine.sh <run-name> repeat <run>        the requests of an earlier
+#                                                     run at its arrivals
+#                                                     (probes/rp_arrivals.py)
+#
+# RUSTPORT_KV_BLOCKS  the KV cache's block count, fixed with
+#                     --kv-cache-memory-bytes as decision 5 of PLAN-PHASE5.md
+#                     asks for parity runs (default 550; "profile" leaves the
+#                     size to the profile's GPU_UTIL). A repeated run takes the
+#                     earlier run's count. The launcher refuses a count that
+#                     cannot hold every sequence at full length; the load
+#                     "tight" needs one and the opt-in of allow_tight_kv.sh in
+#                     the fork copy.
+# RUSTPORT_IN_FLIGHT  requests in flight in a natural run (default
+#                     max_num_seqs + 2, so that some always wait)
+set -euo pipefail
+RUN=$1 LOAD=$2 SOURCE=${3:-}
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# shellcheck source=server.sh
+source "$HERE/server.sh"
+(( MAX_NUM_SEQS > 1 )) || { echo "route $ROUTE serves one request at a time" >&2; exit 64; }
+OUT=$BASE/parity/$RUN
+[[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
+BLOCKS=${RUSTPORT_KV_BLOCKS:-550}
+# Bytes of a block of the FP8-KV routes on TP2 (the port's KvLayout::page_bytes).
+BLOCK_BYTES=12165120
+if [[ $LOAD == repeat ]]; then
+  SRC=$BASE/parity/$SOURCE
+  [[ -f "$SRC/requests.jsonl" ]] || { echo "no run $SRC" >&2; exit 1; }
+  grep -qx "engine route=$ROUTE" "$SRC/env.txt" || { echo "$SOURCE ran another route" >&2; exit 1; }
+  BLOCKS=$(sed -n 's/^engine kv_blocks=//p' "$SRC/env.txt")
+fi
+if [[ $BLOCKS != profile ]]; then
+  [[ $BLOCKS =~ ^[0-9]+$ ]] || { echo "bad block count $BLOCKS" >&2; exit 64; }
+  # Half a block more: the count is the size divided by a block, rounded down.
+  export RUSTPORT_VLLM_EXTRA="--kv-cache-memory-bytes $((BLOCKS * BLOCK_BYTES + BLOCK_BYTES / 2))"
+fi
+if [[ $BLOCKS != profile ]] && (( BLOCKS < 500 )); then
+  grep -q RUSTPORT_ALLOW_TIGHT_KV "$FORK/launcher.sh" ||
+    { echo "$FORK lacks the small-cache opt-in (allow_tight_kv.sh)" >&2; exit 1; }
+  export RUSTPORT_ALLOW_TIGHT_KV=1
+fi
+require_free_gpus
+mkdir -p "$OUT/trace/site"
+cp "$HERE/engine/sitecustomize.py" "$HERE"/probes/rp_{schedule,arrivals,topk}.py "$OUT/trace/site/"
+write_env "$OUT" "run=$RUN engine load=$LOAD source=${SOURCE:-<none>} topk=${RUSTPORT_TOPK:-0}"
+{
+  echo "engine route=$ROUTE"
+  echo "engine kv_blocks=$BLOCKS"
+} >>"$OUT/env.txt"
+if [[ $LOAD == repeat ]]; then
+  mkdir -p "$OUT/source/schedule"
+  cp "$SRC/requests.jsonl" "$OUT/source/"
+  cp "$SRC"/trace/schedule/*.jsonl "$OUT/source/schedule/"
+  ARGS=(--repeat "$OUT/source")
+else
+  ARGS=(--load "$LOAD" --in-flight "${RUSTPORT_IN_FLIGHT:-$((MAX_NUM_SEQS + 2))}"
+        --max-model-len "$MAX_MODEL_LEN")
+fi
+[[ ${RUSTPORT_TOPK:-0} != 1 ]] || ARGS+=(--topk)
+trap 'stop_server "$OUT"' EXIT
+export RUSTPORT_TRACE_DIR=$OUT/trace
+start_server "$OUT"
+RC=0
+client "$OUT" engine_load.py --trace-dir "$OUT/trace" --out "$OUT/requests.jsonl" "${ARGS[@]}" \
+  2>&1 | tee "$OUT/client.log" || RC=$?
+echo "client status $RC: $OUT"
+exit "$RC"

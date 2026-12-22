@@ -10,9 +10,14 @@
 # Scheduler class (AsyncScheduler inherits them) and writes one JSON line per
 # event to $RUSTPORT_TRACE_DIR/schedule/<pid>.jsonl:
 #
+#   config    once, before the first event: the pool's block count and the
+#             scheduler settings the run used.
 #   add       Scheduler.add_request: the request id, the number of schedule()
-#             calls before it (step), prompt length, max_tokens, whether it
-#             carries multimodal features, and its prompt token ids.
+#             calls (step) and update_from_output() calls (updates) before it,
+#             prompt length, max_tokens, whether it carries multimodal
+#             features, and its prompt token ids. The two counts place the
+#             arrival between the engine's steps, so that a later run
+#             (probes/rp_arrivals.py) or the port can repeat it.
 #   schedule  Scheduler.schedule: the step index; the new requests with their
 #             computed tokens (prefix-cache hit) and block ids per KV cache
 #             group; the running requests with their computed tokens, output
@@ -94,11 +99,30 @@ def _install(module) -> None:
     def steps(self) -> int:
         return getattr(self, "_rp_steps", 0)
 
+    def record_config(self):
+        if getattr(self, "_rp_configured", False):
+            return
+        self._rp_configured = True
+        manager = self.kv_cache_manager
+        cfg = self.scheduler_config
+        _record("config", lambda: {
+            "kind": "config",
+            "num_blocks": manager.block_pool.num_gpu_blocks,
+            "prefix_caching": bool(manager.enable_caching),
+            "max_model_len": self.vllm_config.model_config.max_model_len,
+            "max_num_seqs": cfg.max_num_seqs,
+            "max_num_batched_tokens": cfg.max_num_batched_tokens,
+            "long_prefill_token_threshold": cfg.long_prefill_token_threshold,
+            "enable_chunked_prefill": bool(cfg.enable_chunked_prefill),
+        })
+
     def wrapped_add_request(self, request):
+        record_config(self)
         params = request.sampling_params
         _record("add", lambda: {
             "kind": "add",
             "step": steps(self),
+            "updates": getattr(self, "_rp_updates", 0),
             "req": request.request_id,
             "prompt_len": request.num_prompt_tokens,
             "max_tokens": getattr(params, "max_tokens", None),
@@ -141,6 +165,7 @@ def _install(module) -> None:
 
     def wrapped_update_from_output(self, scheduler_output, model_runner_output):
         result = update_from_output(self, scheduler_output, model_runner_output)
+        self._rp_updates = getattr(self, "_rp_updates", 0) + 1
         step = self.__dict__.get("_rp_step_of", {}).pop(id(scheduler_output), None)
         _record("output", lambda: {
             "kind": "output",

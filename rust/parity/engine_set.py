@@ -1,0 +1,247 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+"""The loads of the engine parity runs (Phase 5, building block 6).
+
+A load is a list of phases; a phase is a list of requests the client sends in
+order, keeping a fixed number of them in flight (engine_load.py). A request:
+
+  id        "<phase>-<number>-<name>", sent as X-Request-Id. The runner frees
+            the slots of requests that end together in the order of their ids,
+            so the number keeps that order the same in every run
+  kind      short | medium | long | very-long | raw | shared | sampled
+  prompt    token ids, or
+  follow    (id, token ids): the prompt and the answer of an earlier request
+            of the phase, then these tokens
+  body      the sampling fields of /v1/completions
+  salt      cache_salt, or None
+
+Loads:
+  main      plain   the 50 prompts of the Phase-2 parity set (prompts.py), as
+                    far as the route's context holds them, in a fixed shuffled
+                    order: no two share a prefix. Among them requests with a
+                    seed and with penalties, two without a seed, and two with
+                    prompt logprobs, one of them over more than 1024 rows
+            prefix  requests that share prefixes: documents of 4,500 to 20,000
+                    tokens asked several times, a shorter part of one of them,
+                    the same prompt twice, one with a cache salt, one with
+                    prompt logprobs (reads nothing from the cache), prompts of
+                    exactly two blocks and one token more, continued answers,
+                    and short chats with a common system prompt below a block
+  tight     four long prompts and short ones for a KV cache that cannot hold
+            them all to their end: preemption and resumption
+  plp       one long prompt with prompt logprobs, alone and next to decodes,
+            for a server with the profile's own KV cache size
+
+Lengths: above the QSA indexer budget (2048 tokens of context) the reference
+is not deterministic (deviation A6), so a request whose prompt and max_tokens
+pass it ignores eos. Its length, and with it the schedule, then does not
+depend on what it samples. A prompt just below the budget gets fewer output
+tokens instead of crossing it.
+"""
+from __future__ import annotations
+
+import random
+
+import prompts
+
+BUDGET = 2048
+BLOCK = 2112
+
+QUESTIONS = [
+    "Summarize the code above in three sentences.",
+    "Which function above would you test first, and why?",
+    "Name two classes from the code above and explain them briefly.",
+    "What does the first file above depend on?",
+]
+SYSTEM = (
+    "You are the assistant of a small workshop that repairs bicycles, sewing machines and radios. "
+    "Answer in at most three sentences. Name the tool first, then the step. Never recommend working "
+    "on a plugged-in device. If a part is missing, say which one and where such parts are usually "
+    "sold. Prices are in euros and only estimates. The workshop opens at nine and closes at six; on "
+    "Saturdays it closes at one. Repairs that take longer than an hour need an appointment. "
+)
+CHATS = [
+    "The chain of my bicycle keeps jumping. What can I do?",
+    "My sewing machine skips stitches on thick fabric.",
+    "The radio hums as soon as I touch the antenna.",
+    "Can I bring a tandem on Saturday afternoon?",
+    "How do I find a slow leak in a tube?",
+    "Which oil is right for an old sewing machine?",
+]
+
+
+def greedy(max_tokens: int, ignore_eos: bool, **extra) -> dict:
+    return {"max_tokens": max_tokens, "ignore_eos": ignore_eos, "temperature": 0.0,
+            "logprobs": 20, **extra}
+
+
+def bounded(ids: list[int], max_tokens: int, ignore_eos: bool, **extra) -> dict:
+    """A greedy body that stays on one side of the indexer budget."""
+    n = len(ids)
+    if n + max_tokens > BUDGET:
+        if n + 32 <= BUDGET:
+            max_tokens = BUDGET - n
+        else:
+            ignore_eos = True
+    return greedy(max_tokens, ignore_eos, **extra)
+
+
+class Builder:
+    """Numbers the requests of a load."""
+
+    def __init__(self, tokenizer, tokenize, max_model_len: int):
+        self.tok = tokenizer
+        self.tokenize = tokenize  # request dict of prompts.py -> token ids
+        self.max_model_len = max_model_len
+        self.src = prompts.Sources(tokenizer)
+        self.out = []
+        self.skipped = []
+
+    def phase(self, name: str) -> list[dict]:
+        self.name, self.requests = name, []
+        self.out.append((name, self.requests))
+        return self.requests
+
+    def add(self, name: str, kind: str, prompt: list[int] | None, body: dict, *,
+            follow: tuple | None = None, salt: str | None = None) -> str:
+        rid = f"{self.name}-{len(self.requests):03d}-{name}"
+        if prompt is not None and len(prompt) + body["max_tokens"] > self.max_model_len:
+            self.skipped.append((name, len(prompt)))
+            return ""
+        self.requests.append({"id": rid, "kind": kind, "prompt": prompt, "follow": follow,
+                              "body": body, "salt": salt})
+        return rid
+
+    def chat(self, content: str, system: str | None = None) -> list[int]:
+        messages = [{"role": "user", "content": content}]
+        if system is not None:
+            messages.insert(0, {"role": "system", "content": system})
+        return self.tokenize({"messages": messages})
+
+    def raw(self, text: str) -> list[int]:
+        return self.tok.encode(text, add_special_tokens=False)
+
+
+def main_load(b: Builder) -> None:
+    b.phase("plain")
+    items = []
+    for p in prompts.build(b.tok):
+        ids = b.tokenize(p)
+        items.append((p["id"], p["kind"], ids, bounded(ids, p["max_tokens"], p["ignore_eos"])))
+    short = {p["id"]: p for p in prompts.short_prompts()}
+
+    def sampled(name, pid, **body):
+        ids = b.tokenize(short[pid])
+        items.append((name, "sampled", ids, {"logprobs": 5, **body}))
+
+    sampled("seed-topk-topp", "short-planets", max_tokens=128, ignore_eos=False,
+            temperature=0.7, top_k=20, top_p=0.9, seed=1234)
+    sampled("seed-topp", "short-sky-blue", max_tokens=128, ignore_eos=False,
+            temperature=1.0, top_k=0, top_p=0.9, seed=12)
+    sampled("seed-minp-penalties", "short-e-auto", max_tokens=128, ignore_eos=False,
+            temperature=1.0, min_p=0.05, seed=99, presence_penalty=0.5, frequency_penalty=0.5)
+    sampled("greedy-repetition", "short-haiku", max_tokens=128, ignore_eos=False,
+            temperature=0.0, repetition_penalty=1.1)
+    sampled("free-a", "short-lovelace", max_tokens=96, ignore_eos=True, temperature=1.0)
+    sampled("free-b", "short-palindrome", max_tokens=96, ignore_eos=True, temperature=0.8, top_k=40)
+    doc, _ = b.src.document(200, 1500)
+    ids = b.chat(doc + QUESTIONS[0])
+    items.append(("prompt-logprobs-1k", "sampled", ids, bounded(ids, 8, False, prompt_logprobs=20)))
+    doc, _ = b.src.document(230, 3600)
+    ids = b.chat(doc + QUESTIONS[1])
+    items.append(("prompt-logprobs-3k", "sampled", ids, bounded(ids, 8, False, prompt_logprobs=20)))
+    random.Random(20261222).shuffle(items)
+    for name, kind, ids, body in items:
+        b.add(name, kind, ids, body)
+
+    b.phase("prefix")
+    docs = {}
+    start = 300
+    for name, target in (("d4k", 4500), ("d9k", 9000), ("d13k", 13000), ("d20k", 20000)):
+        docs[name], start = b.src.document(start, target)
+        start += 7
+
+    def ask(doc: str, q: int, max_tokens: int = 64, **extra) -> str:
+        salt = extra.pop("salt", None)
+        ids = b.chat(docs[doc] + QUESTIONS[q])
+        return b.add(f"{doc}-q{q}", "shared", ids, bounded(ids, max_tokens, False, **extra), salt=salt)
+
+    def chat(q: int) -> str:
+        ids = b.chat(CHATS[q], SYSTEM)
+        return b.add(f"chat-{q}", "short", ids, bounded(ids, 160, False))
+
+    ask("d4k", 0, 96)
+    chat(0)
+    ask("d4k", 1)
+    chat(1)
+    first = ask("d9k", 0, 96)
+    ask("d4k", 0)
+    ask("d9k", 1)
+    chat(2)
+    ask("d13k", 0)
+    # The first 6,000 tokens of the 9k document, then other text.
+    ids = b.chat(docs["d9k"] + QUESTIONS[0])[:6000] + b.raw(docs["d20k"])[:500]
+    b.add("d9k-part", "shared", ids, bounded(ids, 64, False))
+    ask("d13k", 1)
+    ask("d4k", 0, salt="a")
+    b.add("d9k-more", "shared", None, greedy(64, True),
+          follow=(first, b.raw("\n\nNow say the same in one sentence.\n")))
+    chat(3)
+    ask("d13k", 0, 8, prompt_logprobs=1)
+    # Three requests for a document nobody has asked for yet.
+    ask("d20k", 0)
+    ask("d20k", 1)
+    ask("d20k", 2)
+    chat(4)
+    exact = b.raw(docs["d13k"])
+    b.add("two-blocks", "raw", exact[:2 * BLOCK], greedy(32, True))
+    b.add("two-blocks-again", "raw", exact[:2 * BLOCK], greedy(32, True))
+    b.add("two-blocks-one-more", "raw", exact[:2 * BLOCK + 1], greedy(32, True))
+    ask("d9k", 0)
+    chat(5)
+    ask("d20k", 3)
+    ask("d4k", 3)
+
+
+def tight_load(b: Builder) -> None:
+    """Prompts whose last block fills up during their output, so every
+    request needs one more block while the pool is full."""
+    b.phase("tight")
+    text, start = "", 420
+    for name, blocks in (("a", 31), ("b", 31), ("c", 31), ("d", 24)):
+        doc, start = b.src.document(start, (blocks + 1) * BLOCK)
+        ids = b.raw(doc)[:blocks * BLOCK - 60]
+        b.add(f"long-{name}", "very-long", ids, greedy(160, True))
+        start += 3
+        text = doc
+    for q in range(4):
+        ids = b.chat(CHATS[q], SYSTEM)
+        b.add(f"chat-{q}", "short", ids, bounded(ids, 160, False))
+    ids = b.raw(text)[:3 * BLOCK - 40]
+    b.add("late", "long", ids, greedy(160, True))
+
+
+def plp_load(b: Builder) -> None:
+    doc, _ = b.src.document(230, 4000)
+    ids = b.chat(doc + QUESTIONS[1])
+    b.phase("alone")
+    b.add("prompt-logprobs-4k", "sampled", ids, greedy(4, True, prompt_logprobs=20))
+    b.phase("beside")
+    for q in range(3):
+        c = b.chat(CHATS[q], SYSTEM)
+        b.add(f"chat-{q}", "short", c, greedy(256, True))
+    b.add("prompt-logprobs-4k", "sampled", ids[1:], greedy(4, True, prompt_logprobs=20))
+
+
+LOADS = {"main": main_load, "tight": tight_load, "plp": plp_load}
+
+
+def build(load: str, tokenizer, tokenize, max_model_len: int):
+    """(phases, skipped prompts) of a load."""
+    b = Builder(tokenizer, tokenize, max_model_len)
+    LOADS[load](b)
+    ids = [r["id"] for _, reqs in b.out for r in reqs]
+    if len(set(ids)) != len(ids):
+        raise RuntimeError("request ids repeat")
+    return b.out, b.skipped
