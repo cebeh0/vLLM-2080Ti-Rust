@@ -73,10 +73,11 @@ const GPU_UTIL: f64 = 0.95;
 
 /// The runners' pool in the engine tests on the GPUs: the scenarios there
 /// use blocks below 62 and a pool must hold a request of `max_model_len`
-/// (136 blocks on fp8kv4x). The measured count (about 660) leaves too
-/// little memory for these scenarios' prompt logprobs and allocator
-/// fragmentation (BEFUND-PHASE5 §11). Not a multiple of 16, for which the
-/// route's kernels have no variant ([`vllm_runner::rank::aot_block_count`]).
+/// (130 blocks and the null block on fp8kv4x). The measured count (about
+/// 660) leaves too little memory for these scenarios' prompt logprobs and
+/// allocator fragmentation (BEFUND-PHASE5 §11). Not a multiple of 16, for
+/// which the route's kernels have no variant
+/// ([`vllm_runner::rank::aot_block_count`]).
 const ENGINE_TEST_BLOCKS: usize = 300;
 
 use support::{route_files, DEVICES, WORLD};

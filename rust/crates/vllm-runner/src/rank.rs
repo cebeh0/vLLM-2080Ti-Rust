@@ -175,6 +175,25 @@ impl RankSetup<'_> {
         // The reference worker's torch.cuda.set_device: the FlashQLA
         // prefill launches on the current device.
         cuda::set_device(device_index)?;
+        let result = self.run_sized(device_index, blocks, f);
+        // The rank's model, KV cache and runner are gone: the caching
+        // allocator hands their memory back, so that a rank built later in
+        // the same process (the next test) starts from the device's memory
+        // as a new worker process of the reference does.
+        let released = cuda::synchronize(device_index).and_then(|()| cuda::empty_cache());
+        let value = result?;
+        released?;
+        Ok(value)
+    }
+
+    /// [`RankSetup::with_sized_runner`] on the current device.
+    fn run_sized<R>(
+        &self,
+        device_index: i32,
+        blocks: KvBlockCount,
+        f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
+    ) -> Result<R> {
+        let rank = self.group.rank();
         let comm = tp_communicator(self.group, self.devices)?;
         // initialize_model_parallel builds the DCP groups after the TP
         // group; a group of one rank has no communicator.
