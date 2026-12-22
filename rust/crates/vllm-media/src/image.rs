@@ -21,6 +21,7 @@ mod inflate;
 mod jpeg;
 mod png;
 mod raster;
+mod webp;
 
 use exif::Notes;
 use file::Raised;
@@ -130,6 +131,8 @@ fn open(data: &[u8]) -> Result<Box<dyn Reader + '_>, ImageError> {
         jpeg::Jpeg::open(data).map(|reader| Box::new(reader) as _)
     } else if data.starts_with(png::MAGIC) {
         png::Png::open(data).map(|reader| Box::new(reader) as _)
+    } else if webp::accepts(data) {
+        webp::WebP::open(data).map(|reader| Box::new(reader) as _)
     } else {
         Err(Raised::syntax("no format of ours"))
     };

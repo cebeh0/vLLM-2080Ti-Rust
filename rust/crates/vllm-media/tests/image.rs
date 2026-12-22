@@ -127,7 +127,7 @@ fn same_error(got: &ImageError, case: &Json) -> Result<(), String> {
     Err(format!("{got:?} instead of {} {text}", case["error"]))
 }
 
-const FORMATS: [&str; 4] = ["png-", "gif-", "bmp-", "jpeg-"];
+const FORMATS: [&str; 6] = ["png-", "gif-", "bmp-", "jpeg-", "webp-", "real-"];
 
 #[test]
 fn files_have_the_pixels_of_the_reference() {
@@ -169,6 +169,11 @@ fn jpeg_files_with_gaps_have_the_pixels_of_the_reference() {
         }
         same_pixels(part, case)
     });
+}
+
+#[test]
+fn webp_streams_that_no_encoder_makes() {
+    Part::new("webp", 17300).check("", same_pixels);
 }
 
 #[test]

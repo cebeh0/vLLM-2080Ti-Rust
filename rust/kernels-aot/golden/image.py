@@ -15,6 +15,8 @@ them side by side:
   broken   the small ones of them again, damaged at random
   jpeg     JPEG files with scans or data missing, large ones, and ones with
            arithmetic coding, made with the library that Pillow comes with
+  webp     random WebP streams, whole and with their end missing, and the
+           files with other data in them
   exif     a small picture with random EXIF tags around its orientation
   sizes    images whose size matters: the checkpoint's image processor with
            the limits of the launcher and with its own
@@ -615,6 +617,284 @@ def webp_files():
     scaled = bytearray(lossy[0][1])
     scaled[7] |= 0x40
     yield "webp-scaled", riff((b"VP8 ", bytes(scaled)))
+
+
+class LosslessStream:
+    """A random picture in the lossless format, with all that a stream may
+    have and no encoder makes."""
+
+    order = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+
+    def __init__(self, rng, w, h, header=True, palette_only=False):
+        self.rng, self.value, self.size, self.data = rng, 0, 0, bytearray()
+        if header:
+            self.put(0x2F, 8), self.put(w - 1, 14), self.put(h - 1, 14), self.put(rng.randrange(2), 1), self.put(0, 3)
+        kinds = [3] if palette_only else rng.sample(range(4), rng.choice((0, 1, 1, 2, 3, 4)))
+        for kind in kinds:
+            self.put(1, 1), self.put(kind, 2)
+            if kind < 2:
+                bits = rng.randrange(8)
+                self.put(bits, 3)
+                self.image(-(-w >> bits + 2), -(-h >> bits + 2))
+            elif kind == 3:
+                count = rng.choice((1, 2, 3, 4, 5, 9, 16, 17, 100, 256))
+                self.put(count - 1, 8)
+                self.image(count, 1)
+                w = -(-w >> (0 if count > 16 else 1 if count > 4 else 2 if count > 2 else 3))
+        self.put(0, 1)
+        self.image(w, h, top=True, gray=palette_only)
+        self.data = bytes(self.data) + self.value.to_bytes((self.size + 7) // 8, "little")
+
+    def put(self, value, bits):
+        self.value |= value << self.size
+        self.size += bits
+        if self.size >= 1024:
+            self.data += (self.value & (1 << 1024) - 1).to_bytes(128, "little")
+            self.value >>= 1024
+            self.size -= 1024
+
+    def code(self, lengths):
+        """The code words for these lengths, first bit lowest."""
+        words, word, last = {}, 0, 0
+        for length, symbol in sorted((int(l), symbol) for symbol, l in enumerate(lengths) if l):
+            word <<= length - last
+            words[symbol] = int(format(word, f"0{length}b")[::-1], 2), length
+            word, last = word + 1, length
+        return words if len(words) > 1 else {symbol: (0, 0) for symbol in words}
+
+    def random_code(self, alphabet, least=1, likely=0.4):
+        rng = self.rng
+        if rng.random() < likely and least == 1:
+            count = rng.choice((1, 2))
+            symbols = [rng.randrange(min(alphabet, 256)) for _ in range(count)]
+            self.put(1, 1), self.put(count - 1, 1)
+            short = symbols[0] < 2 and rng.random() < 0.5
+            self.put(not short, 1), self.put(symbols[0], 1 if short else 8)
+            if count == 2:
+                self.put(symbols[1], 8)
+            return self.code([s in symbols for s in range(alphabet)])
+        leaves, done = [0], []
+        for _ in range(min(rng.choice((least, 2, 5, 30, alphabet // 2, alphabet)), alphabet) - 1):
+            if not leaves:
+                break
+            length = leaves.pop(rng.randrange(max(len(leaves) - 3, 0) if rng.random() < 0.3 else 0, len(leaves))) + 1
+            (leaves if length < 15 else done).extend((length, length))
+        leaves += done
+        lengths = [0] * alphabet
+        for symbol, length in zip(rng.sample(range(alphabet), len(leaves)), leaves):
+            lengths[symbol] = max(length, 1)
+        self.put(0, 1), self.put(15, 4)
+        of_lengths = [4] * 13 + [5] * 6
+        rng.shuffle(of_lengths)
+        for symbol in self.order:
+            self.put(of_lengths[symbol], 3)
+        words, at, previous = self.code(of_lengths), 0, 8
+        self.put(0, 1)
+        while at < alphabet:
+            run = 1
+            while at + run < alphabet and run < 138 and lengths[at + run] == lengths[at]:
+                run += 1
+            if lengths[at] == 0 and run >= 11:
+                self.put(*words[18]), self.put(run - 11, 7)
+            elif lengths[at] == 0 and run >= 3:
+                self.put(*words[17]), self.put(run - 3, 3)
+            elif lengths[at] == previous and run >= 3:
+                run = min(run, 6)
+                self.put(*words[16]), self.put(run - 3, 2)
+            else:
+                run = 1
+                self.put(*words[lengths[at]])
+                previous = lengths[at] or previous
+            at += run
+        return self.code(lengths)
+
+    def image(self, w, h, top=False, gray=False, is_map=False):
+        rng, cache, groups, tiles, tile_bits = self.rng, 0, 1, None, 0
+        if not gray and rng.random() < 0.4:
+            cache = rng.choice((1, 2, 5, 8, 11))
+            self.put(1, 1), self.put(cache, 4)
+        else:
+            self.put(0, 1)
+        if top:
+            has_map = rng.random() < 0.4
+            self.put(has_map, 1)
+            if has_map:
+                tile_bits = rng.randrange(4)
+                self.put(tile_bits, 3)
+                tile_bits += 2
+                across = -(-w >> tile_bits)
+                tiles = self.image(across, -(-h >> tile_bits), is_map=True)
+                tiles = {(i % across, i // across): t for i, t in enumerate(tiles)}
+                groups = max(tiles.values()) + 1
+        codes, likely = [], 0.4 if groups < 10 else 0.95
+        for _ in range(groups):
+            green = self.random_code(280 + (cache and 1 << cache), 1 if groups >= 10 or rng.random() < 0.3 else 40, likely)
+            literals = [s for s in green if s < 256 or s >= 280]
+            if not literals:
+                raise ValueError("only copies")
+            if gray:
+                others = []
+                for _ in range(3):
+                    self.put(1, 4)
+                    others.append({0: (0, 0)})
+            else:
+                others = []
+                if is_map:
+                    # Red is the high byte of the number of a group.
+                    high = 5 if rng.random() < 0.05 else 0
+                    self.put(0b101, 3), self.put(high, 8)
+                    others.append({high: (0, 0)})
+                others += [self.random_code(256, likely=likely) for _ in range(3 - len(others))]
+            codes.append((green, literals, others, self.random_code(40, likely=likely)))
+        at, seen, known = 0, [], tiles is None and not top and w * h <= 65536
+        while at < w * h:
+            x, y = at % w, at // w
+            group = tiles[x >> tile_bits, y >> tile_bits] if tiles else 0
+            green, literals, others, distances = codes[group]
+            symbol = rng.choice(list(green))
+            if 256 <= symbol < 280:
+                extra = (symbol - 258) >> 1 if symbol >= 260 else 0
+                more = rng.randrange(1 << extra)
+                length = (symbol - 256 if symbol < 260 else (2 + (symbol & 1) << extra) + more) + 1
+                far = rng.choice(list(distances)) if distances else None
+                extra_far = (far - 2) >> 1 if far >= 4 else 0
+                more_far = rng.randrange(1 << extra_far)
+                code = (far if far < 4 else (2 + (far & 1) << extra_far) + more_far) + 1
+                if code > 120:
+                    distance = code - 120
+                else:
+                    near = self.near[code - 1]
+                    distance = max((near >> 4) * w + 8 - (near & 15), 1)
+                if distance <= at and length <= w * h - at:
+                    self.put(*green[symbol]), self.put(more, extra), self.put(*distances[far]), self.put(more_far, extra_far)
+                    for _ in range(length):
+                        seen.append(seen[-distance])
+                    at += length
+                    continue
+                symbol = rng.choice(literals)
+            self.put(*green[symbol])
+            value = [symbol]
+            if symbol < 256:
+                for other in others:
+                    value.append(rng.choice(list(other)))
+                    self.put(*other[value[-1]])
+                seen.append(value[1] << 8 | value[0])
+            else:
+                seen.append(None)
+            at += 1
+        if known and None in seen:
+            raise ValueError("needs the color cache")
+        return seen
+
+
+class LossyStream:
+    """A key frame of random data: every value there is gives some picture."""
+
+    def __init__(self, rng, w, h):
+        self.rng, self.low, self.range, self.bits = rng, 0, 255, 0
+        across, down = -(-w // 16), -(-h // 16)
+        some = lambda bits: [self.flag(rng.random() < 0.5) and (self.number(rng.randrange(1 << bits), bits), self.flag(rng.randrange(2)))]
+        self.number(rng.randrange(4), 2)
+        if self.flag(rng.random() < 0.5):
+            has_map = self.flag(rng.random() < 0.8)
+            if self.flag(rng.random() < 0.8):
+                self.flag(rng.randrange(2))
+                for bits in (7,) * 4 + (6,) * 4:
+                    some(bits)
+            for _ in range(3 * has_map):
+                if self.flag(rng.random() < 0.8):
+                    self.number(rng.randrange(256), 8)
+        self.flag(rng.random() < 0.3)
+        self.number(rng.choice((0, 1, 5, 14, 15, 30, 40, 63)), 6)
+        self.number(rng.randrange(8), 3)
+        if self.flag(rng.random() < 0.5) and self.flag(rng.random() < 0.8):
+            for _ in range(8):
+                some(6)
+        parts = rng.randrange(4)
+        self.number(parts, 2)
+        self.number(rng.choice((0, 1, 10, 60, 127)), 7)
+        for _ in range(5):
+            some(4)
+        for _ in range(3000 + 100 * across * down):
+            self.flag(rng.randrange(2))
+        first = self.finish()
+        parts = [rng.randbytes(1200 * across * (down // (1 << parts) + 1)) for _ in range(1 << parts)]
+        sizes = b"".join(struct.pack("<I", len(part))[:3] for part in parts[:-1])
+        head = struct.pack("<I", len(first) << 5 | 1 << 4 | rng.randrange(4) << 1)[:3] + b"\x9d\x01\x2a" + struct.pack("<HH", w, h)
+        self.data = head + first + sizes + b"".join(parts)
+
+    def flag(self, bit):
+        """A bit with even chances, as an exact number of any length."""
+        split = 1 + (self.range - 1) * 128 // 256
+        if bit:
+            self.low += split
+            self.range -= split
+        else:
+            self.range = split
+        while self.range < 128:
+            self.range *= 2
+            self.low *= 2
+            self.bits += 1
+        return bit
+
+    def number(self, value, bits):
+        for i in reversed(range(bits)):
+            self.flag(value >> i & 1)
+
+    def finish(self):
+        more = -(self.bits + 8) % 8 + 8
+        return (self.low << more).to_bytes((self.bits + 8 + more) // 8, "big")
+
+
+def more_webp_files():
+    """Random streams in both formats, also as the alpha of a picture."""
+    import PIL
+
+    rng = random.Random(100)
+    library = Path(glob.glob(str(Path(PIL.__file__).parents[1] / "pillow.libs" / "libwebp-*"))[0]).read_bytes()
+    at = library.index(bytes([0x18, 0x07, 0x17, 0x19, 0x28, 0x06, 0x27, 0x29]))
+    LosslessStream.near = library[at: at + 120]
+    sides = (1, 2, 3, 7, 8, 9, 16, 17, 31, 40)
+    lossy = dict(webp_chunks(webp(photo(40, 31, 3, 101), 50)))[b"VP8 "]
+
+    def lossless(*args, **options):
+        while True:
+            try:
+                return LosslessStream(rng, *args, **options).data
+            except ValueError:
+                pass
+
+    for number in range(2500):
+        w, h = rng.choice(sides), rng.choice(sides)
+        data = lossless(w, h)
+        yield f"lossless-{w}x{h}-{number}", riff((b"VP8L", data))
+        cut = data[:-rng.choice((1, 1, 2, 3))]
+        yield f"lossless-{w}x{h}-{number}-cut", riff((b"VP8L", cut))
+    for number in range(1500):
+        w, h = rng.choice(sides), rng.choice(sides)
+        data = LossyStream(rng, w, h).data
+        yield f"lossy-{w}x{h}-{number}", riff((b"VP8 ", data))
+    for number in range(2500):
+        head = bytes([1 | rng.randrange(4) << 2 | rng.choice((0, 0, 0, 1, 2, 3)) << 4 | rng.choice((0, 0, 0, 0, 1, 2, 3)) << 6])
+        alpha = head + lossless(40, 31, header=False, palette_only=number % 5 != 0)
+        for cut in (0, 1, 2):
+            data = alpha[:len(alpha) - cut]
+            yield f"alpha-{number}-cut-{cut}", riff(vp8x(40, 31, 16), (b"ALPH", data), (b"VP8 ", lossy))
+
+
+def part_webp(args):
+    out = Out(args, "webp")
+    for name, data in more_webp_files():
+        out.put(name, data, outcome(data, out.pixels))
+    rng = random.Random(110)
+    for name, data in webp_files():
+        # Data is changed, sizes are not.
+        for number in range(20 if 60 < len(data) < 6000 else 0):
+            file = bytearray(data)
+            for _ in range(rng.choice((1, 1, 2, 5))):
+                file[rng.randrange(40, len(file))] = rng.randrange(256)
+            out.put(f"{name}+{number}", bytes(file), outcome(bytes(file), out.pixels))
+    out.close()
 
 
 # --------------------------------------------------------------------- GIF
@@ -1299,7 +1579,7 @@ def part_sizes(args):
     out.close()
 
 
-PARTS = {"files": part_files, "broken": part_broken, "jpeg": part_jpeg, "exif": part_exif, "sizes": part_sizes}
+PARTS = {"files": part_files, "broken": part_broken, "jpeg": part_jpeg, "webp": part_webp, "exif": part_exif, "sizes": part_sizes}
 
 
 def main():
