@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -691,11 +691,11 @@ Die Punkte für Baustein 4 aus §7, §8.6 und §9.6 sind erledigt: Schwellen-Gol
 `vllm-runner/src/engine.rs` und `plan.rs` (581862415f):
 
 - `EngineCore::step` entspricht `step_with_batch_queue` (`v1/engine/core.py:758-870`) mit der Queue von zwei Schritten. Frühe Abbrüche greifen vor `update_from_output`.
-- Der Port rechnet einen Schritt zu Ende, bevor er den nächsten plant. Die Queue ändert daher, wann die Engine wartet, nicht was sie plant.
+- Der Port rechnet einen Schritt zu Ende, bevor er den nächsten plant. Die Queue ändert daher, wann die Engine wartet, nicht was sie plant. Anfragen, die in dieser Zeit eintreffen, behandelt sie seit Baustein 11 wie die Referenz (§17.5).
 - `kv_cache_config` und `scheduler_config` leiten die Einstellungen des Schedulers aus dem KV-Layout des Runners und der Route ab.
 - `RankExecutor` schickt jeden Plan an die übrigen Ränge, die ihn in `serve_plans` ausführen. Die Pläne sind binär kodiert (`plan.rs`).
 - `run_engine` ist die Schleife von `run_busy_loop` über Kanäle: Ohne Arbeit wartet sie auf Anfragen, vor jedem Schritt nimmt sie die neuen auf, nach jedem Schritt schickt sie die Ausgaben weiter.
-- Die Engine fährt nur Routen mit einem gemeinsamen Blockpool. Die NVFP4-KV-Route mit einem Pool je Gruppe (`KvPlan::Compact`) lehnt sie ab (§11.6).
+- Die Engine fährt nur Routen mit einem gemeinsamen Blockpool. Die NVFP4-KV-Route mit einem Pool je Gruppe (`KvPlan::Compact`) lehnte sie ab (§11.6), bis Baustein 11 (§17.2).
 
 ### 11.3 Blockzahl aus dem eigenen Speicher
 
@@ -1234,9 +1234,9 @@ Bewusste Abweichungen:
 
 ### 16.6 Offene Punkte aus Baustein 10
 
-- **Baustein 11:** der Paritätssatz mit `reference.py` und `profile_request.py` mit allen Prüfungen des Launchers, auf allen Profilen.
-- **Route 1 × 1M:** Sie läuft im Server ohne Präfix-Caching, der Launcher schaltet es ein (Entscheidung 4, schon in §11.6 offen). Der Vergleich über HTTP braucht `align` auch dort.
-- **NVFP4-KV:** `rustport-server` lehnt die Route ab, weil der Scheduler für ihren KV-Plan noch fehlt (§11.6).
+- **Baustein 11:** der Paritätssatz mit `reference.py` und `profile_request.py` mit allen Prüfungen des Launchers, auf allen Profilen. Erledigt für die sechs Routen auf zwei Karten (§17).
+- **Route 1 × 1M:** Sie läuft im Server ohne Präfix-Caching, der Launcher schaltet es ein (Entscheidung 4, schon in §11.6 offen). Der Vergleich über HTTP braucht `align` auch dort. Erledigt (§17.1).
+- **NVFP4-KV:** `rustport-server` lehnt die Route ab, weil der Scheduler für ihren KV-Plan noch fehlt (§11.6). Erledigt (§17.2).
 - **Speicherreserve des Servers:** unverändert offen (§11.6). Sie wird vor dem Launcher entschieden.
 - **Schalter:** Der Launcher setzt auch Schalter, für die der Port keine Entsprechung braucht (`--dtype`, `--enforce-eager` und andere). `rustport-server` weist unbekannte ab. Phase 7 übersetzt sie.
 
@@ -1245,4 +1245,117 @@ Bewusste Abweichungen:
 Workspace auf ki-rig, Stand der Crates 6aa1e97fb7:
 
 - `cargo test --release`: alle 254 Tests grün. Ohne GPU liefen `vllm-core`, `vllm-loader` und `vllm-text` (43 Tests) und `vllm-server` (34 Tests), auf den GPUs `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` (177 Tests).
+- `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+
+
+## 17. Parität über HTTP (Baustein 11)
+
+Bis Baustein 10 war die Engine gegen aufgezeichnete Token-Prompts und der Server über einer erfundenen Engine geprüft. Baustein 11 stellt beides zusammen: Referenz und Port starten auf derselben Route und bekommen dieselben Anfragen über HTTP, in derselben Reihenfolge und mit demselben Client.
+
+### 17.1 Präfix-Caching auf 1×1M und INT4
+
+- **Anlass:** Der Launcher schaltet für jede Qwen-Route mit FP8-KV Präfix-Caching mit `MAMBA_CACHE_MODE=align` ein, auch bei nur einer Anfrage (`launcher.sh:1862-1885, 1971-1989, 5390-5402`). Die Routen der Phasen 2 bis 4 liefen ohne (Abweichung A2).
+- **Routen:** `fp8kv1x` und `int4align` in `rust/parity/routes.sh` und `vllm-runner/src/route.rs` sind die Fassungen des Launchers. `fp8kv` und `int4` bleiben, damit ihre Goldens gelten.
+- **NVFP4-KV:** Dort läuft kein Präfix-Caching, auch nicht im Launcher.
+- **Mitschnitt c10** (`fp8kv1x`, 2026-12-22): 111 Anfragen ohne Fehler, der längste Prompt mit 1 048 512 Token. Gegenüber dem alten Rezept kommen 8 Varianten in 8 bekannten Kerneln dazu, kein neuer Kernel. Alle 297 sind byte-identisch nachgebaut. Der volle Bau hat 8 445 Varianten und ändert keine der alten.
+- **Mitschnitt c11** (`int4align`, 2026-12-22): 111 Anfragen ohne Fehler, der längste Prompt mit 419 936 Token. Neun Spezialisierungen kommen dazu, fünf davon in Kerneln, die das INT4-Rezept noch nicht hatte (`preprocess_`, `precopy_` und `postprocess_mamba_…`, `get_aligned_state_indices_multi_group_kernel`, `_mamba_align_block_table_kernel`). Alle 123 sind byte-identisch nachgebaut.
+
+### 17.2 Blockpool je Gruppe für NVFP4-KV
+
+Der kompakte KV-Plan der Referenz (`VLLM_QWEN_AUDIT_COMPACT_KV=1`) gibt jeder KV-Gruppe einen eigenen Pool: je 2 Blöcke für die sieben Zustands- und Hilfsgruppen, 100 für die Aufmerksamkeit, zusammen 810 489 728 Byte. `vllm-core` kannte nur den gemeinsamen Pool.
+
+- **Verwalter** (`kv/coordinator.rs`, `kv/manager.rs`), nach `kv_cache_coordinator.py`:
+  - ein `BlockPool` je Gruppe, jeder mit eigenem Null-Block;
+  - eine Anfrage bekommt nur Blöcke, wenn der Bedarf jeder Gruppe in ihren Pool passt; freie Blöcke in anderen Pools helfen nicht;
+  - die Zahl freier Blöcke ist die Summe, die Auslastung die des vollsten Pools;
+  - zu nullende Blöcke werden je Gruppe gemeldet.
+- **Abgelehnt mit Fehler:** Präfix-Caching mit Pools je Gruppe. Der Launcher fährt diese Verbindung nicht.
+- **Goldens** (`kernels-aot/golden/scheduler.sh` mit `GOLDEN_KV_DTYPE=nvfp4`): 26 Lasten mit einer Anfrage und 29 mit zwei, zusammen 16 036 Ereignisse. Drei der Lasten verkleinern gezielt einen Pool: Verdrängung an der Grenze des Aufmerksamkeitspools, Zulassung hinter einer zu großen Anfrage und ein Zustandspool für nur eine Anfrage. Der Port trifft alle Schrittfolgen.
+- **Speicher:** Der Plan ist fest. Der Server misst trotzdem wie sonst und lehnt den Start ab, wenn der Plan nicht in das Budget passt („Compact QSA KV requires …“ in der Referenz). `--kv-cache-memory-bytes` prüft ebenso.
+
+### 17.3 Werkzeuge
+
+| Datei in `rust/parity/` | Aufgabe |
+|---|---|
+| `run_http.sh` | startet Referenz oder Port auf einer Route und fährt vier Schritte: Paritätssatz, dessen lange Prompts noch einmal aus dem Präfix-Cache, 56 Einzelanfragen, Startprüfungen des Launchers |
+| `reference.py` | der Paritätssatz, unverändert |
+| `http_answers.py` | 56 Anfragen, die Status, Kopfzeilen und ganze Antworten festhalten: Text und Chat, ganz und als Strom, Logprobs, Stopp-Strings, Sampling mit Seed, `n` = 2, Denken, Werkzeuge, Präfix-Treffer, Fehler |
+| `launcher_checks.sh` | schneidet die Prüffunktionen aus dem Launcher der Referenz und lässt sie unverändert laufen, `profile_request.py` ebenso |
+| `http_compare.py`, `http_report.sh` | Vergleich zweier Läufe |
+
+Beide Seiten bekommen dieselbe Blockzahl (550, Entscheidung 5) über `--kv-cache-memory-bytes`; bei NVFP4-KV legt der Plan sie fest.
+
+Nicht verglichen werden, was zwischen zwei beliebigen Läufen anders ist (IDs, `created`, `date`), der Wert von `system_fingerprint` (§16.5) und die Kopfzeile `server`: Der Port gibt sich nicht als uvicorn aus.
+
+### 17.4 Ergebnisse
+
+Gemessen am 2026-12-22 auf 2 × 2080 Ti, Modus `safe` ohne Spec-Decode, Greedy. Das sind Vergleiche der Ausgaben, keine Messungen der Geschwindigkeit. Paritätssatz und Startprüfungen des Ports auf den Routen mit NVFP4-Gewichten liefen vor der Korrektur in §17.5. Sie ändert nur, wann eine Anfrage hinter einer anderen startet, und diese Schritte schicken eine nach der anderen. Die Wiederholung auf 4×262K und INT4 liefen danach.
+
+**Paritätssatz** (50 Prompts, bei NVFP4-KV 49), je Route gegen die Referenz über HTTP. Über 2 048 Token wiederholt sich die Referenz selbst nicht (Abweichung A6). Verglichen wird dort der Abstand des Ports zu jedem Referenzlauf mit dem Abstand der Referenzläufe untereinander. Bei NVFP4-KV sind das die drei Läufe aus Phase 3. Bei FP8-KV zählen alle vier Referenzläufe, denn eine einzelne Anfrage rechnet auf jeder dieser Routen gleich: Bis 2 048 Token sind auch sie untereinander 32/32 bitgleich.
+
+| Route | bis 2 048 Token bitgleich | darüber: gleiches erstes Token | am weitesten außen (erwartet) | lange Prompts aus dem Präfix-Cache: gleiches erstes Token | am weitesten außen (erwartet) |
+|---|---|---|---|---|---|
+| 1×1M | 32/32 | 18/18 | 6 von 18 (7,2) | 18/18 | 9 von 18 (7,2) |
+| 2×524K | 32/32 | 18/18 | 7 von 18 (7,2) | 18/18 | 10 von 18 (7,2) |
+| 3×300K | 32/32 | 18/18 | 4 von 18 (7,2) | 18/18 | 10 von 18 (7,2) |
+| 4×262K | 32/32 | 18/18 | 7 von 18 (7,2) | 18/18 | 14 von 18 (7,2) |
+| NVFP4-KV 1×208K | 32/32 | 17/17 | 5 von 17 (8,5) | kein Präfix-Caching | – |
+
+„Am weitesten außen“ zählt die Prompts, bei denen der Port weiter von einem Referenzlauf liegt als zwei Referenzläufe voneinander (größter Abstand der Logprobs an der ersten Stelle).
+
+- **4×262K aus dem Präfix-Cache:** 14 von 18 kommt bei einem weiteren Lauf derselben Verteilung nur mit P = 0,001 vor, bei acht solchen Vergleichen also mit knapp 1 %. Eine unabhängige Wiederholung dieser Route, vorab als einzelner Vergleich festgelegt, liegt mit 7 von 18 beim erwarteten Wert (erster Durchgang: 32/32 bitgleich, 9 von 18). Das spricht dafür, dass der erste Wert Zufall war.
+- **Alle Läufe zusammen:** Ein Permutationstest über vier Port- und vier Referenzläufe trennt die beiden Gruppen nicht (Rang 14 von 35 im ersten Durchgang, 12 von 35 aus dem Präfix-Cache; mittlerer Abstand Port gegen Referenz 1,000 und 1,005 des Mittels über alle Paare). Gemessen ist dabei der quadratische Mittelwert der Logprob-Abstände an der ersten Stelle; mit dem größten Abstand sind es Rang 23 und 6 von 35.
+
+**INT4 1×420K:** Hier wiederholt sich die Referenz bei keiner Länge (BEFUND-PHASE3, Baustein 10). Zwei Referenzläufe haben bis 2 048 Token nur 3 bis 4 von 32 Antworten mit gleichen Token, der Port mit jedem von ihnen ebenso viele. Der Port wird deshalb bei jeder Länge an der Streuung gemessen (`spread.py --budget 0`):
+
+| Vergleich | gleiches erstes Token | am weitesten außen (erwartet) | P |
+|---|---|---|---|
+| Port gegen beide Läufe über HTTP | 48/50 | 37 von 50 (33,3) | 0,17 |
+| Port gegen diese und die beiden Läufe aus Phase 3 | 47/50 | 22 von 50 (20,0) | 0,33 |
+| zum Maßstab: ein Referenzlauf gegen die drei anderen | 47/50 | 30 von 50 (25,0) | 0,10 |
+| Port aus dem Präfix-Cache, nur lange Prompts | 18/18 | 9 von 18 (12,0) | 0,96 |
+
+Das ist derselbe Befund wie in Phase 3, jetzt mit Präfix-Caching und über HTTP. Das Kriterium selbst ist noch nicht bestätigt (§17.6).
+
+**56 Einzelanfragen:**
+
+| Route | gleich | gleicher Inhalt, Stücke anders geteilt | verschieden |
+|---|---|---|---|
+| 1×1M | 56 | – | – |
+| 2×524K | 56 | – | – |
+| 3×300K | 55 | 1 (`text-n2-stream`) | – |
+| 4×262K | 56 | – | – |
+| NVFP4-KV 1×208K | 56 | – | – |
+
+INT4 1×420K, gegen drei Aufnahmen der Referenz: 45 sind gleich einer von ihnen, bei 10 sind sich auch die Aufnahmen nicht einig. Bei `chat-quiet` antworten alle drei gleich und der Port kürzer; ein früherer Lauf des Ports gibt dort genau den Text der Referenz. Paarweise stimmen Port und Referenz in 38 bis 43 von 56 Antworten überein (zwei Läufe des Ports, drei der Referenz), die Referenz mit sich selbst in 38 bis 45.
+
+Gleich heißt: Status, Kopfzeilen und Körper stimmen bis auf die Werte aus §17.3. Die Läufe auf den FP8-Routen sind die nach der Korrektur in §17.5; der auf NVFP4-KV liegt davor, dort läuft aber ohnehin nur eine Anfrage zugleich. Eine Probe auf 2×524K dazu: Zwei Prompts hinter einem Prefill starten bei zehn Ankunftszeiten zwischen 0,02 und 0,5 s und zwei Prefill-Längen in 40 von 40 Versuchen gemeinsam.
+
+**Zähler in `/metrics`:** Präfix-Cache-Anfragen und -Treffer, Verdrängungen, Prompt- und Ausgabe-Token und beendete Anfragen nach Grund sind auf den Routen mit FP8-KV und NVFP4-Gewichten nach jedem Schritt gleich. Auf den FP8-Routen kommen nach dem zweiten Durchgang 661 056 von 1 370 154 Prompt-Token aus dem Präfix-Cache, auf beiden Seiten. Bei NVFP4-KV lief die Referenz ohne den Paritätssatz, dort stimmen die Zuwächse je Schritt. Bei INT4 sind die Zähler von Präfix-Cache, Verdrängungen und Prompt-Token gleich; Ausgabe-Token und Abschlüsse nach Grund hängen an den Texten und weichen mit ihnen ab.
+
+**Startprüfungen des Launchers:** Auf jeder Route bestehen Port und Referenz alle sechs: Rauchtest, Eignung, Aufwärmen mit 4 096 + 128 Token, dreimal 4 096 + 128 und einmal 32 768 + 512 mit `profile_request.py`, KV-Auslastung aus `/metrics`. `profile_request.py` läuft unverändert.
+
+### 17.5 Befunde und Abweichungen
+
+- **Späte Anfragen (behoben, 9c7976505e):** Die Referenz startet einen Schritt und plant sofort den nächsten, mit den Anfragen, die sie dann hat. Danach wartet sie auf eine Ausgabe. Der Port rechnet einen Schritt in der Schleife selbst und nahm danach auch auf, was in dieser Zeit eintraf. Auf 2×524K startete so von zwei Folgen hinter einem Prefill nur eine sofort, weil die beendete Anfrage ihren Platz noch belegte; in der Referenz starten beide im Schritt nach deren Ausgabe. Der Text war richtig gerechnet, aber mit anderer Batch-Zusammensetzung und dadurch ein anderer. Jetzt übergeht die Schleife neue Anfragen an dieser Stelle (`StepResult::plans_on`), abgesichert durch einen Test.
+- **Zwei Folgen aus dem Leerlauf** (`n` = 2 oder zwei Prompts): Auf Routen mit mehreren Anfragen liefert die Referenz von Lauf zu Lauf verschiedene Texte. Die zweite Folge startet ein oder zwei Schritte nach der ersten, je nachdem, wann sie eintrifft, und die Logits hängen vom Batch ab. Der Vergleich schickt deshalb eine Anfrage voraus, hinter deren Prefill beide warten.
+- **Zusammengefasste Stücke im Strom:** Kommen die Token zweier Schritte an, bevor das erste Stück unterwegs ist, fassen beide Server sie zusammen. Im Port trifft das am ehesten die letzten beiden Token einer Antwort, denn dann holt er zwei fertige Schritte direkt nacheinander ab. Der Text ist derselbe.
+- **Ausgabe einen Schritt später:** Weil der Port den nächsten Schritt erst rechnet und dann die Ausgabe des vorigen meldet, verlässt jedes Token die Engine einen Schritt später als nötig, auch das erste. Am Inhalt ändert das nichts. Ob es bei der Latenz zählt, zeigen die Benchmarks (Baustein 15).
+- **Zu große `max_tokens`** kürzt die Referenz auf den Rest des Kontexts, ohne Fehler. Der Port tut dasselbe.
+- **`--kv-cache-dtype` bei NVFP4-KV** bleibt in der Referenz `fp8`; allein `VLLM_QWEN4_NVFP4_KV=1` stellt den Inhalt um.
+- **Kopfzeile `server`:** fehlt im Port; die Referenz nennt `uvicorn`.
+
+### 17.6 Offene Punkte aus Baustein 11
+
+- **Speicherreserve des Servers:** unverändert offen (§11.6), Entscheidung vor dem Launcher. Alle Läufe hier hatten eine feste Blockzahl.
+- **Aus Phase 3 unverändert offen:** `GPU_UTIL` 0,95 statt 0,9685 bei INT4 und das Streuungskriterium für INT4 unter 2 048 Token.
+- **Ausgabe einen Schritt später** (§17.5): nach Baustein 15 entscheiden.
+- **Spec-Decode, Modi `fast`, `normal`, `aggressive`:** Phase 6. Die Startprüfungen liefen in `safe`.
+- **Bilder:** Bausteine 12 bis 14.
+
+### 17.7 Regression
+
+Workspace auf ki-rig, Stand der Crates 9c7976505e:
+
+- `cargo test --release`: alle 259 Tests grün. Ohne GPU liefen `vllm-core`, `vllm-loader`, `vllm-text` und `vllm-server` (81 Tests), auf den GPUs `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` (178 Tests).
 - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.

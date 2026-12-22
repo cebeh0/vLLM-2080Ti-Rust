@@ -48,7 +48,7 @@ Die Tests brauchen die GPUs des Referenz-Hosts. Eine CPU-Ausweichroute gibt es n
 
 ## Server starten
 
-`rustport-server` bedient eine Route mit den vorkompilierten Kernels, die `kernels-aot` für sie erzeugt hat. Was er kann und was nicht, steht in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §16.
+`rustport-server` bedient eine Route mit den vorkompilierten Kernels, die `kernels-aot` für sie erzeugt hat. Was er kann und was nicht, steht in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §16 und §17. Routen sind `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `int4align` und `nvfp4kv`.
 
 ```bash
 export RUSTPORT_NETWORK=host
