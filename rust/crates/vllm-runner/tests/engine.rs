@@ -49,7 +49,7 @@ use golden::sched::{
     scheduler_config as golden_scheduler_config, state_json, Spec, Tally, GROUP_POOL_ROUTES,
     GROUP_POOL_RUN, ROUTES, RUN,
 };
-use golden::{configs, golden_dir, read_json, seg_token, usize_of};
+use golden::{configs, golden_dir, group_counts, read_json, seg_token, usize_of};
 use serde_json::{json, Value as Json};
 use vllm_core::{
     EngineCoreOutput, FinishReason, ModelRunnerOutput, Scheduler, SchedulerOutput, StopParams,
@@ -417,7 +417,8 @@ fn engine_request(
 
 /// The scheduler of a golden scenario.
 fn golden_scheduler(cfg: &Json, golden: &Json) -> Scheduler {
-    let (kv, settings) = configs(cfg, usize_of(&golden["num_blocks"]));
+    let (mut kv, settings) = configs(cfg, usize_of(&golden["num_blocks"]));
+    kv.num_blocks_per_group = group_counts(golden).or(kv.num_blocks_per_group);
     Scheduler::new(
         golden_scheduler_config(cfg, usize_of(&golden["threshold"])),
         kv,
@@ -602,10 +603,10 @@ fn scenario_files(rdir: &Path) -> Vec<PathBuf> {
 
 #[test]
 fn engine_core_matches_reference_step_sequences() {
-    let dir = golden_dir(RUN);
     let mut total = Tally::default();
-    for route in ROUTES {
-        let rdir = dir.join(route);
+    let pooled = GROUP_POOL_ROUTES.map(|route| (GROUP_POOL_RUN, route));
+    for (run, route) in ROUTES.map(|route| (RUN, route)).into_iter().chain(pooled) {
+        let rdir = golden_dir(run).join(route);
         let cfg = read_json(&rdir.join("config.json"));
         let max_model_len = usize_of(&cfg["max_model_len"]);
         let mut tally = Tally::default();
