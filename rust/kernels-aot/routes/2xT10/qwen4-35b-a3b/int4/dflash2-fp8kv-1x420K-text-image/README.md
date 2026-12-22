@@ -19,8 +19,10 @@ geschrieben; erfasst wurde auf 2 × RTX 2080 Ti (ki-rig). Status:
 
 ## Herkunft
 
-Erfasst ist nur der Modus `parity`: `safe` ohne spekulatives Dekodieren und
-ohne Prefix-Caching (Abweichung A2 in `docs/rust-port/PHASENPLAN.md`). Die
+Erfasst ist nur der Modus `parity`: `safe` ohne spekulatives Dekodieren
+(Abweichung A2 in `docs/rust-port/PHASENPLAN.md`), in Lauf c6 auch ohne
+Prefix-Caching, in Lauf c11 mit dem des Launchers (`MAMBA_CACHE_MODE=align`,
+Route `int4align` in `rust/parity/routes.sh`). Die
 Referenz läuft dabei mit `GPU_UTIL=0.95` statt der 0,9685 des Profils
 (`rust/parity/routes.sh`): Mit 0,9685 brach der erste Prefill gewöhnlichen
 Texts ab etwa 3 000 Token mit CUDA-OOM ab (`docs/rust-port/BEFUND-PHASE3.md`,
@@ -34,17 +36,22 @@ NVFP4-Checkpoints (byte-gleich geprüft). Code aus dem Download läuft nicht.
 | Lauf | Modus | Anfragen (davon Fehler) |
 |---|---|---|
 | c6 (2026-12-21) | `parity`, alle Phasen | 111 (0) |
+| c11 (2026-12-22) | `parity` mit Präfix-Caching, alle Phasen | 111 (0) |
 
-Der längste Prompt hat 419 936 Token.
+Der längste Prompt hat in beiden Läufen 419 936 Token.
 
 ## Inhalt
 
-- `triton/specs.jsonl`: 114 Spezialisierungen von 60 Kerneln. Jede trägt
-  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 114
+- `triton/specs.jsonl`: 123 Spezialisierungen von 65 Kerneln. Jede trägt
+  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 123
   lagen im Referenz-Cache und waren nachgebaut byte-identisch
   (`triton/build.py --require-reference`).
-  - Kernel und Zahl der Spezialisierungen gleichen der FP8-KV-Route
-    (Modus `parity`). Zehn Spezialisierungen haben andere Konstanten:
+  - Neun davon kamen mit c11 dazu: die fünf Kernel, die mit `align` die
+    Zustände der Gruppen verwalten, und je eine Variante der vier Kernel, die
+    Zustandsindizes lesen. Die Indizes der Gruppen liegen dann 4 Byte
+    auseinander, nicht mehr auf 16 Byte ausgerichtet.
+  - Kernel und Zahl der übrigen 114 gleichen der FP8-KV-Route
+    (Modus `parity` ohne Präfix-Caching). Zehn Spezialisierungen haben andere Konstanten:
     - `moe_fused_mul_sum_kernel` mit `already_weighted=False`: Die
       INT4-Experten gewichten erst in der Summe;
     - drei QSA-Kernel (`_build_qsa_metadata_kernel`, 7 des
@@ -58,6 +65,6 @@ Der längste Prompt hat 419 936 Token.
   - `dense-tables.json`: je Schichtform der INT4-Linearschichten eine
     Tabelle.
 
-`kernels-aot/build.sh` baut daraus 136 Triton-Varianten: die 114 erfassten
-und 22 ergänzte in 6 Kerneln. Die 59 Humming-Cubins sind byte-identisch mit
+`kernels-aot/build.sh` baut daraus 144 Triton-Varianten: die 123 erfassten
+und 21 ergänzte in 6 Kerneln. Die 59 Humming-Cubins sind byte-identisch mit
 `expected.jsonl`.
