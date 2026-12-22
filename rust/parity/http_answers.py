@@ -16,6 +16,13 @@ bitwise. The exceptions are the two "hit" requests: their prompt fills more
 than one KV block (2,112 tokens), so the second one shows the prefix cache in
 its usage. They generate one token.
 
+A request with two prompts or two choices (TWO_SEQUENCES) comes while the
+engine prefills another one, which ends with its first token. Both of its
+sequences then start in the same step. Put to an idle engine, the second one
+starts one or two steps after the first, as its arrival falls: on a route
+that serves several requests at a time every step computes another batch
+then, and the reference itself gives different answers.
+
 Left out is what the port rejects (BEFUND-PHASE5.md section 16.5): images,
 beam search and whatever needs a grammar.
 
@@ -26,6 +33,7 @@ import argparse
 import http.client
 import json
 import sys
+import threading
 import time
 
 WEATHER = {
@@ -60,6 +68,9 @@ TURNS = [
     {"role": "assistant", "content": "Red."},
     {"role": "user", "content": [{"type": "text", "text": "Another "}, {"type": "text", "text": "one."}]},
 ]
+TWO_SEQUENCES = ("text-two-prompts", "text-n2", "text-n2-stream", "chat-n2")
+# The request before them: its prefill takes a few hundred milliseconds.
+AHEAD = {"prompt": [1000 + i for i in range(1500)], "max_tokens": 1, "temperature": 0}
 QUIET = {"chat_template_kwargs": {"enable_thinking": False}}
 USAGE = {"stream": True, "stream_options": {"include_usage": True}}
 EACH_USAGE = {"stream": True, "stream_options": {"include_usage": True, "continuous_usage_stats": True}}
@@ -160,6 +171,20 @@ def ask(port: int, method: str, path: str, body) -> dict:
         connection.close()
 
 
+def ask_behind(port: int, model: str, *request) -> dict:
+    """`ask` while the engine is at AHEAD's prefill."""
+    ahead = {}
+    body = {"model": model, **AHEAD}
+    thread = threading.Thread(target=lambda: ahead.update(ask(port, "POST", "/v1/completions", body)))
+    thread.start()
+    time.sleep(0.1)
+    answer = ask(port, *request)
+    thread.join()
+    if ahead.get("status") != 200:
+        raise RuntimeError(f"the request ahead failed: {ahead}")
+    return answer
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", help="taken for the common client arguments, not read")
@@ -171,9 +196,13 @@ def main() -> int:
     with open(a.out, "w", encoding="utf-8") as out:
         for name, method, path, body in cases(a.served_name, a.max_model_len):
             start = time.perf_counter()
-            answer = ask(a.port, method, path, body)
+            if name in TWO_SEQUENCES:
+                answer = ask_behind(a.port, a.served_name, method, path, body)
+            else:
+                answer = ask(a.port, method, path, body)
             wall = round(time.perf_counter() - start, 3)
-            record = {"id": name, "method": method, "path": path, "request": body, **answer, "wall_s": wall}
+            record = {"id": name, "method": method, "path": path, "request": body,
+                      "behind": AHEAD if name in TWO_SEQUENCES else None, **answer, "wall_s": wall}
             out.write(json.dumps(record, ensure_ascii=False) + "\n")
             out.flush()
             print(f"{name:>24}: HTTP {answer['status']}, {len(answer['body'])} characters, {wall:.1f}s", flush=True)

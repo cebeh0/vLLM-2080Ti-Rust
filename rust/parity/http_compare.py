@@ -7,14 +7,15 @@ and the counters of their /metrics pages.
 Two answers are equal when status, headers and body are, but for what differs
 between any two runs: the ids a server makes up, "created", the value of
 "system_fingerprint" (the port hashes its own settings) and the headers
-"date" and "server" (the port does not call itself uvicorn). A stream whose events differ is compared once more with neighbouring
-events put together, since the reference puts the tokens of two steps in one
-event when its API server falls behind; such an answer counts as equal and is
+"date" and "server" (the port does not call itself uvicorn). A stream whose
+events differ is compared once more with neighbouring events put together:
+both servers put the tokens of two steps in one event when the second step's
+arrive before the first event is on its way. Most often these are the last
+two, whose steps end close together. Such an answer counts as equal and is
 named.
 
-The reference does not repeat every answer: on a route that serves several
-requests at a time, a request with two prompts or two choices runs them in one
-batch or not, as their arrival falls, and the logits depend on the batch.
+The reference may not repeat every answer: the logits depend on the requests
+that share a step, and with several requests at a time on their arrival.
 With several reference recordings an answer has to equal one of them. If it
 equals none and the recordings differ among themselves too, the answer is
 "unsteady": it still has to have the status, the headers (but for the length)
@@ -137,7 +138,7 @@ def load(path: str) -> dict[str, dict]:
 
 def judge(own: dict, refs: list[dict]) -> tuple[str, str]:
     """The best result over the reference recordings, see the module doc."""
-    if any(own["request"] != ref["request"] for ref in refs):
+    if any((own["request"], own.get("behind")) != (ref["request"], ref.get("behind")) for ref in refs):
         return "differs", "the requests are not the same"
     results = [compare(own, ref) for ref in refs]
     for wanted in ("equal", "merged"):
