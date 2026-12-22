@@ -1114,7 +1114,7 @@ Die Parser-Engine der Referenz kann mehr, als Qwen4 braucht: JSON-Argumente als 
 - **Aufrufe als JSON:** Schreibt das Modell statt der Parameter ein JSON-Objekt in den Aufruf, behält die Referenz den Namen und verliert die Argumente (`{}`). Der Weg, der sie lesen würde, greift nur, wenn der Schlüssel `name` mit einem Escape geschrieben ist. Der Port übernimmt das.
 - **Argumente beim Streamen:** Nur Parameter, deren Schema allein `string` zulässt, gehen Zeichen für Zeichen hinaus. Andere kommen am Stück, sobald der nächste Parameter oder das Ende da ist. Wiederholt das Modell einen Schlüssel mit anderem Wert, bricht das gesendete JSON ab (`{"a": "eins", "b": "2`), weil der frühere Wert schon hinausging. In der ganzen Antwort gilt der letzte Wert. Der Port übernimmt beides.
 - **Ungültige Schemata:** Ist `properties` eines Werkzeugs kein Objekt, nimmt die Referenz die Anfrage an und scheitert erst beim Lesen des Aufrufs. Der Port auch.
-- **Eine Abweichung:** Hat der Prompt den Denkblock schon geschlossen, zählt die Referenz beim Streamen die Denk-Token am Ende, indem sie die ganze Antwort noch einmal liest. In 6 der 14 000 Ströme scheitert sie dabei an einem kaputten Aufruf als JSON, obwohl alle Stücke schon gesendet sind. Der Port meldet dort 0 Denk-Token und beendet den Strom normal.
+- **Eine Abweichung** (seit Baustein 10 behoben, §16.5)**:** Hat der Prompt den Denkblock schon geschlossen, zählt die Referenz beim Streamen die Denk-Token am Ende, indem sie die ganze Antwort noch einmal liest. In 6 der 14 000 Ströme scheitert sie dabei an einem kaputten Aufruf als JSON, obwohl alle Stücke schon gesendet sind. Der Port meldet dort 0 Denk-Token und beendet den Strom normal.
 
 ### 15.5 Offene Punkte aus Baustein 9
 
@@ -1127,4 +1127,122 @@ Workspace auf ki-rig, Stand der Crates 80c6627345:
 
 - `cargo test --release`: alle 219 Tests grün. `vllm-core`, `vllm-loader` und `vllm-text` liefen ohne GPU (42 Tests), `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` auf den GPUs (177 Tests, einschließlich der zwei Tests mit dem Feature `sim-tp`).
 - Testprogramme, die nur eine GPU brauchen, liefen in zwei Bahnen nebeneinander, je eine GPU. Alle anderen folgten einzeln auf beiden GPUs.
+- `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+
+## 16. HTTP-Server (Baustein 10)
+
+### 16.1 Goldens der Referenz
+
+`kernels-aot/golden/http_server.sh` startet auf der CPU die echte Anwendung der Referenz (`build_app` mit allen Schichten) über einer erfundenen Engine. Der Generator schickt ihr Anfragen, reicht die Ausgaben der Engine in festgelegter Reihenfolge ein und schreibt mit, was die Engine bekommt und wann welches Stück der Antwort hinausgeht. Der Lauf heißt `p5-http` und dauert ein bis zwei Minuten.
+
+| Datei | Fälle | Inhalt |
+|---|---:|---|
+| `schema.json` | – | die Pydantic-Schemata der vier Anfragearten, wie die Referenz sie zur Laufzeit hat |
+| `numbers.jsonl` | 57 633 | als Text geschriebene Zahlen: jede bis zu fünf Zeichen lange Folge der Zeichen, aus denen Zahlen bestehen, und lange an der Grenze für die Stellen |
+| `check-*.jsonl` | 26 390 | Anfragen an die vier Routen, die meisten falsch: Status und Fehlertext oder die geprüfte Anfrage |
+| `serve-launcher`, `serve-tools`, `serve-plain` | je 2 500 | ganze Austausche mit und ohne Streaming, auch mehrere Prompts und Antworten je Anfrage, Clients, die gehen, und Fehler mitten im Strom, dazu was `/metrics` davon zählt; je eine Einstellung des Servers |
+| `long.jsonl` | 73 | Prompts an der Grenze des Kontexts |
+| `misc.jsonl` | 461 | kleine Routen, falsche Pfade und Methoden, CORS, API-Schlüssel, abgelehnte Prompts, eine gestorbene Engine |
+
+Die drei Einstellungen: die Voreinstellung des Launchers (Denk-Parser, Angaben zu Prompt-Token), dieselbe mit Werkzeugen, und keins von beiden mit `--default-chat-template-kwargs` und zwei Modellnamen.
+
+### 16.2 Port
+
+Neues Crate `vllm-server` auf axum und tokio (Entscheidung 1). Der Workspace wächst damit von 48 auf 82 Pakete im Lockfile. Aus `vllm-frontend-rs` ist nichts übernommen: Die Referenz antwortet mit den Eigenheiten von Pydantic, Starlette und ihren eigenen Fehlertexten, und die ließen sich leichter aus ihr selbst ableiten.
+
+- **`schema`, `validate`, `checks`, `body`:** Prüfung der Anfragen. Das Schema stammt aus der Referenz und liegt als JSON im Crate. Der Prüfer kennt die Knoten, die darin vorkommen, samt der Regeln von Pydantic für Umwandlungen und für die Wahl zwischen Alternativen. `checks` enthält die handgeschriebenen Prüfungen der Referenz.
+- **`completion`, `chat`, `tokenize`, `service`:** die Routen und ihre Antworten, ganz oder als Strom.
+- **`frontend`:** verteilt die Ausgaben der Engine auf die Antworten. Lässt ein Client die Verbindung fallen, bricht es dessen Anfragen ab.
+- **`app`:** Pfade und Methoden, API-Schlüssel, CORS.
+- **`metrics`:** `/metrics` mit den Werten von Scheduler und Token.
+- **`args`, `run`, `rustport-server`:** das Programm. Es ist ein Prozess je Rang; in Rang 0 laufen die Engine auf dem Hauptthread, ein Thread für ihre Ausgaben und der HTTP-Server mit vier Arbeitern. Die Schalter heißen wie bei `vllm serve`; dazu kommen Route, Kernel-Verzeichnisse und Geräte.
+
+| Route | Methode |
+|---|---|
+| `/v1/completions`, `/v1/chat/completions`, `/tokenize`, `/detokenize` | `POST` |
+| `/v1/models`, `/health`, `/version`, `/load`, `/metrics` | `GET` |
+| `/ping` | `GET`, `POST` |
+
+### 16.3 Tests
+
+| Vergleich | Ergebnis |
+|---|---|
+| Als Text geschriebene Zahlen | 57 633/57 633 |
+| Prüfung der Anfragen: Status, Fehlertext oder geprüfte Anfrage | alle vergleichbaren der 26 390 |
+| Austausche: Anfragen an die Engine mit allen Parametern, Status, Kopfzeilen, jedes Stück mit dem Schritt, in dem es hinausgeht, Abbrüche, Zähler für Token und Enden in `/metrics` | 7 500/7 500 |
+| Dasselbe mit einem zweiten Satz anderer Zufallsfälle | 7 500/7 500 |
+| Kleine Routen, CORS, Schlüssel, abgelehnte Prompts, gestorbene Engine | 461/461 |
+| Prompts an der Grenze des Kontexts (262 142 bis 262 145 Token), ein Text mit mehr Zeichen, als 262 144 Token haben können | 73/73 |
+
+- **Ausgelassen** sind bei der Prüfung der Anfragen höchstens sechs Fälle je Datei, deren Fehlertext einzelne Surrogate zitiert oder deren Feldnamen welche enthalten (§16.5). Lehnt der Port eine Anfrage ab, weil sie eine Grammatik braucht, zählt das als richtig, egal was die Referenz antwortet.
+- **IDs und Zeitstempel** ersetzt der Test auf beiden Seiten durch feste Werte.
+- **Der Server als Ganzes** (`tests/run.rs`) läuft über echte Sockets mit einem Ersatz für den Runner: zwölf Clients zugleich, Clients, die gehen, Beenden mit offenen Antworten, eine Engine, die scheitert, ein Client, der seine Anfrage nie zu Ende schickt, ein belegter Port.
+- **Eingebaute Fehler:** 1 293 absichtliche Änderungen, je eine auf einmal; 452 davon ließen sich nicht übersetzen. Von den übrigen 841 fielen 705 beim ersten Durchgang auf. Für den Rest bekamen die Goldens neue Fälle, und Code ohne Wirkung ist gestrichen. Die neuen Fälle fanden drei Fehler im Port, alle behoben: Felder, die ihr Schema nicht kennt, blieben unbeachtet, und zwei Zähler in `/metrics` stimmten nicht (§16.5). 73 Änderungen bleiben unbemerkt:
+  - Sie betreffen nur den Betrieb: Meldungen auf der Konsole, der Hilfetext, die Zahl der Arbeiter, Wartezeiten, Einstellungen der Sockets, eine Abfrage für die Tests.
+  - Sie ändern Vorgaben und Zweige für Werte, die nach der Prüfung der Anfrage nicht mehr vorkommen.
+  - Sie treffen Regeln von Pydantic, auf die es in den Schemata der vier Anfragearten nicht ankommt: den Vorrang genauer vor umgewandelten Werten, wo keine Alternative einen hat, und die Länge von `cache_salt`, das eine eigene Prüfung vorher ablehnt.
+  - Sie entfernen eine von mehreren Prüfungen auf eine gestorbene Engine; die übrigen melden denselben Fehler.
+  - Eine wird erst mit Bildern sichtbar (Teil C): Prompt-IDs in `kv_transfer_params` gelten bei `/tokenize` nicht, wenn eine Nachricht mehr als Text enthält.
+  - Eine wäre sichtbar, ist aber nicht verglichen: `echo` mit einem gekürzten Text von mehr als 33 Millionen Zeichen.
+
+### 16.4 Lauf auf den GPUs
+
+`rustport-server` auf 2 × 2080 Ti mit Route `fp8kv4x`. Das sind Funktionsproben. Den Paritätssatz über HTTP fährt Baustein 11, Messungen der Geschwindigkeit Baustein 15.
+
+| Probe | Ergebnis |
+|---|---|
+| Start mit `--gpu-memory-utilization 0.95` | `/health` antwortet nach 22 s; 658 Blöcke |
+| Start mit `--kv-cache-memory-bytes 2G` | 175 Blöcke (176 wären ein Vielfaches von 16, §11) |
+| Chat mit und ohne Denken, ganz und als Strom | sinnvolle Antworten, `usage` mit Denk-Token |
+| sechs Anfragen zugleich | vier laufen, zwei warten, `vllm:kv_cache_usage_perc` steigt und fällt auf 0 |
+| `profile_request.py`, `completions` mit `--repeat-text`, 4 096 + 128 Token | `repeat_text_matches`; beim zweiten Mal 2 112 Token aus dem Präfix-Cache |
+| `profile_request.py`, `chat-text` | `PROFILE_OK` |
+| Werkzeugaufruf, ganz und als Strom | `get_weather` mit `{"city": "Kiel"}` |
+| Client geht | Anfrage endet, Blöcke frei; `vllm:request_success_total` bleibt gleich |
+| SIGTERM mit offener Antwort | Fehlerstück und `[DONE]` beim Client, Prozess nach 0,9 s beendet, GPU-Speicher frei |
+| Rang 1 stirbt | Server endet nach 30 s (§16.5) |
+
+### 16.5 Befunde und Abweichungen
+
+**Berichtigung zu §15.4.** Der Parser zählt Denk-Token beim Streamen jetzt wie die Referenz und scheitert wie sie, wenn der Prompt den Denkblock geschlossen hat und die Antwort einen kaputten Aufruf als JSON enthält. Die Referenz zählt nicht nur am Ende: Mit `continuous_usage_stats` liest sie die Antwort bei jedem Schritt neu, und der Fehler bricht den Strom ab.
+
+Der Port übernimmt diese Eigenheiten der Referenz:
+
+- Ist `messages` leer und `add_generation_prompt` aus, scheitert die Referenz erst bei der ersten Ausgabe, mit HTTP 500.
+- Ganze Zahlen dürfen als Text kommen, und Pydantic liest dabei mehr als erwartet: `"0__1"` ist 1 und `"0-1"` ist −1, `"1__1"` und `"-_1"` sind Fehler.
+- Auch Felder, die ihr Schema nicht kennt, liest die Referenz: `mm_processor_kwargs` und `media_io_kwargs` bei `/v1/completions` und `/tokenize` (abgelehnt mit HTTP 400), `kv_transfer_params` und `echo` bei `/tokenize` mit Nachrichten.
+- `echo` in einem Chat scheitert beim Streamen, sobald die letzte Nachricht Text hat und ihre Rolle die der Antwort ist: Der Text liegt als Liste von Teilen vor, das Stück des Stroms nimmt nur eine Zeichenkette. Ohne Streaming geht es.
+- `vllm:prompt_tokens_total` zählt auch die Token aus dem Präfix-Cache. Bricht ein Client ab, zählt `vllm:request_success_total` seine Anfrage nicht, auch nicht unter `abort`.
+- Mit `n` größer als 1 bekommt jede Antwort den Seed plus ihre Nummer.
+- `/load` ist immer 0. Die Referenz zählt nur mit `--enable-server-load-tracking`, und den Schalter setzt der Launcher nicht.
+- Ein Stopp durch SIGTERM bricht offene Anfragen ab, statt sie auslaufen zu lassen (`--shutdown-timeout` 0).
+
+Bewusste Abweichungen:
+
+| Punkt | Referenz | Port |
+|---|---|---|
+| Beam Search, Grammatiken (`response_format` mit Schema, `structured_outputs`, erzwungene Aufrufe) | führt sie aus | HTTP 400 mit dem Namen des Feldes (Entscheidung 7) |
+| Bilder in Nachrichten | führt sie aus | HTTP 400, bis Teil C sie bringt |
+| Übrige Routen (`/v1/responses`, `/v1/messages`, `/docs` und andere) | vorhanden | 404 |
+| Einzelne Surrogate in JSON (`"\ud800"`) | behält sie und zitiert sie in Fehlern | liest sie als U+FFFD |
+| CORS-Kopfzeilen bei HTTP 500 | fehlen, der Fehler entsteht außerhalb der Schicht | vorhanden |
+| Fehler des Parsers im Strom | gibt die Anfrage erst beim Aufräumen des Speichers frei | bricht sie sofort ab |
+| `/metrics` | 92 Messgrößen, je nach `Accept` auch OpenMetrics | Gauges und Zähler von Scheduler und Token im Textformat; keine Histogramme, nichts über den Prozess |
+| `system_fingerprint` | Hash über die ganze Konfiguration von vLLM | gleiche Form, eigener Hash über `config.json`, Route und KV-Einstellung |
+| Ein Rang stirbt | die Engine gilt sofort als tot | Rang 0 hat 30 s Zeit, seinen eigenen Fehler zu melden, dann endet der Prozess; offene Verbindungen reißen ab |
+| Protokoll je Anfrage | uvicorn schreibt eine Zeile | keins |
+
+### 16.6 Offene Punkte aus Baustein 10
+
+- **Baustein 11:** der Paritätssatz mit `reference.py` und `profile_request.py` mit allen Prüfungen des Launchers, auf allen Profilen.
+- **Route 1 × 1M:** Sie läuft im Server ohne Präfix-Caching, der Launcher schaltet es ein (Entscheidung 4, schon in §11.6 offen). Der Vergleich über HTTP braucht `align` auch dort.
+- **NVFP4-KV:** `rustport-server` lehnt die Route ab, weil der Scheduler für ihren KV-Plan noch fehlt (§11.6).
+- **Speicherreserve des Servers:** unverändert offen (§11.6). Sie wird vor dem Launcher entschieden.
+- **Schalter:** Der Launcher setzt auch Schalter, für die der Port keine Entsprechung braucht (`--dtype`, `--enforce-eager` und andere). `rustport-server` weist unbekannte ab. Phase 7 übersetzt sie.
+
+### 16.7 Regression
+
+Workspace auf ki-rig, Stand der Crates 6aa1e97fb7:
+
+- `cargo test --release`: alle 254 Tests grün. Ohne GPU liefen `vllm-core`, `vllm-loader` und `vllm-text` (43 Tests) und `vllm-server` (34 Tests), auf den GPUs `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` (177 Tests).
 - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.

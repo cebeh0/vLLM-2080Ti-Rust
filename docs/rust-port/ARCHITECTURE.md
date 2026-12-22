@@ -128,6 +128,8 @@ Frontend: Wiederverwendet wird `vllm-frontend-rs` aus Upstream-vLLM (Zweig `0.2.
 - Die Qwen4-spezifischen Parser des Forks werden portiert: `vllm/parser/qwen4.py`, `reasoning/qwen4_engine_reasoning_parser.py`, `tool_parsers/qwen4_engine_tool_parser.py`.
 - Entfernt wird der ZMQ/MessagePack-Pfad zur Python-EngineCore.
 
+Stand Phase 5: Der Server ist ein eigener auf axum und tokio (Entscheidung 1 in [PLAN-PHASE5.md](PLAN-PHASE5.md) §8). Aus `vllm-frontend-rs` ist nichts übernommen, die Antworten sind aus der Python-Referenz abgeleitet ([BEFUND-PHASE5.md](BEFUND-PHASE5.md) §16.2).
+
 ## 5. Laufzeit-erzeugte Kernel: Vorschlag je Klasse
 
 Die Vorgabe lautet: nicht stillschweigend ersetzen. Grundsatz: **vorkompilieren mit genau dem Compiler der Referenz.** Ein Nachbau in CUDA/C++ kommt nur in Frage, wenn der Variantenraum nicht beherrschbar ist, und nur nach Freigabe. Die Einzelliste mit Vorschlag je Kernel steht in [INVENTORY.md](INVENTORY.md), Abschnitt 7.
