@@ -4,10 +4,10 @@
 
 //! `SamplingParams` (`vllm/sampling_params.py`) with the fields the sampler
 //! and the engine read: their normalization (`__post_init__`), checks
-//! (`_verify_args` and the vocabulary checks of `verify`), the eos update
-//! (`update_from_generation_config`) and the bad-word tokenization
-//! (`update_from_tokenizer`). Stop strings, detokenizer flags, structured
-//! outputs and `n` belong to the API server.
+//! (`_verify_args` and the vocabulary checks of `verify`) and the eos update
+//! (`update_from_generation_config`). Stop strings, detokenizer flags, `n`
+//! and the token ids of `bad_words` come from the text side of the server
+//! (`vllm-text`).
 //!
 //! [`SamplingDefaults`] are the defaults the completions and chat APIs take
 //! from `generation_config.json` with `--generation-config auto`
@@ -391,65 +391,9 @@ impl SamplingParams {
         Ok(())
     }
 
-    /// `update_from_tokenizer`: the token ids of each bad word, with and
-    /// without a leading space. `encode` is `tokenizer.encode(text,
-    /// add_special_tokens=False)`; `max_token_id` is the tokenizer's.
-    pub fn update_from_tokenizer(
-        &mut self,
-        mut encode: impl FnMut(&str) -> Result<Vec<i64>>,
-        max_token_id: i64,
-    ) -> Result<()> {
-        if self.bad_words.is_empty() {
-            return Ok(());
-        }
-        let mut ids: Vec<Vec<i64>> = Vec::new();
-        for bad_word in &self.bad_words {
-            for add_prefix_space in [false, true] {
-                let prefix = if add_prefix_space { " " } else { "" };
-                let prompt = format!("{prefix}{}", bad_word.trim_start());
-                let tokens = encode(&prompt)?;
-                if tokens.is_empty() {
-                    if !add_prefix_space {
-                        return Err(Error::new(
-                            "bad_words entries must tokenize to at least one token.",
-                        ));
-                    }
-                    continue;
-                }
-                let new_word = match ids.last() {
-                    Some(last) if add_prefix_space => {
-                        tokens[0] != last[0] && tokens.len() == last.len()
-                    }
-                    _ => true,
-                };
-                if !add_prefix_space || new_word {
-                    ids.push(tokens);
-                    if ids.len() > MAX_NUM_BAD_WORDS {
-                        return Err(Error::new(format!(
-                            "Too many bad words after tokenization: {}. The max number is \
-                             {MAX_NUM_BAD_WORDS}.",
-                            ids.len()
-                        )));
-                    }
-                }
-            }
-        }
-        let invalid: Vec<i64> = ids
-            .iter()
-            .flatten()
-            .copied()
-            .filter(|&t| t < 0 || t > max_token_id)
-            .collect();
-        if !invalid.is_empty() {
-            return Err(Error::new(format!(
-                "The model vocabulary size is {}, but the following tokens were specified as \
-                 bad: {invalid:?}. All token id values should be integers satisfying: 0 <= \
-                 token_id <= {max_token_id}.",
-                max_token_id + 1
-            )));
-        }
+    /// The token sequences of `bad_words` (`vllm_text::bad_words`).
+    pub fn set_bad_words_token_ids(&mut self, ids: Vec<Vec<i64>>) {
         self.bad_words_token_ids = ids;
-        Ok(())
     }
 
     pub fn is_greedy(&self) -> bool {
@@ -744,7 +688,7 @@ impl SamplingDefaults {
     /// ([`SamplingParams::finalize`]). `max_tokens` is what the server's
     /// `get_max_tokens` made of the request's. A field outside this list
     /// is an error, so no request field is dropped unnoticed; bad words
-    /// still need [`SamplingParams::update_from_tokenizer`].
+    /// still need [`SamplingParams::set_bad_words_token_ids`].
     pub fn completion_params(&self, request: &Json, max_tokens: i64) -> Result<SamplingParams> {
         let fields = request
             .as_object()
@@ -1125,40 +1069,5 @@ mod tests {
             .num_logprobs(),
             Some(3)
         );
-    }
-
-    #[test]
-    fn bad_words_take_the_prefixed_form_only_if_it_is_a_new_word() {
-        // " the" is one new token: both forms are kept.
-        let mut p = SamplingParams {
-            bad_words: vec!["the".to_owned(), "hello world".to_owned()],
-            ..SamplingParams::default()
-        }
-        .finalize()
-        .unwrap();
-        let encode = |text: &str| -> Result<Vec<i64>> {
-            Ok(match text {
-                "the" => vec![1820],
-                " the" => vec![279],
-                "hello world" => vec![14990, 1879],
-                // Same first token as without the space: dropped.
-                " hello world" => vec![14990, 1879],
-                other => panic!("{other:?}"),
-            })
-        };
-        p.update_from_tokenizer(encode, 248_319).unwrap();
-        assert_eq!(
-            p.bad_words_token_ids(),
-            &[vec![1820], vec![279], vec![14990, 1879]]
-        );
-        let mut p = SamplingParams {
-            bad_words: vec!["x".to_owned()],
-            ..SamplingParams::default()
-        }
-        .finalize()
-        .unwrap();
-        assert!(p
-            .update_from_tokenizer(|_| Ok(vec![300_000]), 248_319)
-            .is_err());
     }
 }

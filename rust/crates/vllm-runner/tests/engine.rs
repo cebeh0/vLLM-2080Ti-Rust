@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The engine core (`vllm_runner::engine`) against the scheduler goldens of
-//! `kernels-aot/golden/scheduler.py` (run `p5-scheduler`), without a GPU:
+//! `kernels-aot/golden/scheduler.py` (run `p5-scheduler-2`), without a GPU:
 //! - the scheduler settings the engine derives from the runner's KV layout
 //!   and the route equal those the reference recorded per route;
 //! - every scenario run through the engine core gives the golden's events
@@ -14,6 +14,8 @@
 //!   the ranks' encoding first;
 //! - aborts that arrive while a step runs apply before its output;
 //! - the engine loop serves requests and aborts from its channels;
+//! - a stop string found in the text ends its request in the engine, and
+//!   the readers get text, finish reasons and prefix-cache counts;
 //! - a parity run's schedule tape repeats: the arrivals read back from the
 //!   port's own tape give the same tape again.
 //!
@@ -71,6 +73,8 @@ use vllm_runner::runner::{
 use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, Error, Result};
+use vllm_text::output::StopReason;
+use vllm_text::{OutputParams, OutputProcessor, Tokenizer};
 
 /// `GPU_UTIL` of the FP8 profiles for 2 × 2080 Ti
 /// (`profiles/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-*.env`).
@@ -766,6 +770,86 @@ fn the_engine_loop_serves_its_channels() {
         assert_eq!(finishes[id], [FinishReason::Length], "{id}");
     }
     assert!(!tokens.contains_key("c") && !finishes.contains_key("c"));
+}
+
+/// The engine's outputs through the text side: the stop string is only
+/// known there, so the engine gets an abort.
+#[test]
+fn a_stop_string_ends_its_request_in_the_engine() {
+    let dir = std::env::var("RUSTPORT_MODEL_DIR").expect("RUSTPORT_MODEL_DIR");
+    let tokenizer = std::sync::Arc::new(Tokenizer::from_dir(Path::new(&dir)).unwrap());
+    let (scheduler, max_model_len) = route_scheduler(667);
+    let mut engine = EngineCore::new(scheduler, StandIn::default(), max_model_len);
+    let mut processor = OutputProcessor::new(tokenizer.clone());
+    let mut rec = Recorder::default();
+    let mut answers: HashMap<String, Vec<vllm_text::RequestOutput>> = HashMap::new();
+    let text = "One two three. STOP four five six seven eight nine ten eleven twelve";
+    let forced: Vec<i64> = tokenizer
+        .encode(text, false)
+        .unwrap()
+        .into_iter()
+        .map(i64::from)
+        .collect();
+    let mut run = |id: &str, params: &OutputParams| {
+        // Long enough for the prefix cache; the same prompt each time.
+        let mut request = plain_request(id, 7, 5000, forced.len());
+        request.forced_output = Some([&forced[..], &[0, 0]].concat());
+        let prompt: Vec<u32> = (0..5000).map(|i| seg_token(7, i)).collect();
+        for engine_id in processor.add_request(id, &prompt, params) {
+            request.id = engine_id;
+            engine.add_request(request.clone()).unwrap();
+        }
+        let mut num_tokens = 0;
+        while engine.has_work() {
+            let outputs = engine.step(&mut rec).unwrap().outputs;
+            num_tokens += outputs.iter().map(|o| o.new_token_ids.len()).sum::<usize>();
+            let outputs = outputs.into_iter().map(|o| o.into_engine_output().unwrap());
+            let done = processor.process(outputs.collect());
+            rec.early.extend(done.to_abort);
+            for (id, output) in done.outputs {
+                answers.entry(id).or_default().push(output);
+            }
+        }
+        assert!(!processor.has_unfinished_requests());
+        num_tokens
+    };
+
+    let stop = OutputParams {
+        stream: true,
+        stop: vec![" STOP".to_owned()],
+        ..OutputParams::default()
+    };
+    let computed = run("stopped", &stop);
+    assert!(computed < forced.len(), "the engine ran on: {computed}");
+    let two = OutputParams {
+        n: 2,
+        ..OutputParams::default()
+    };
+    assert_eq!(run("whole", &two), 2 * forced.len());
+    assert!(engine.into_executor().requests.is_empty());
+
+    let pieces = &answers["stopped"];
+    let shown: String = pieces.iter().map(|o| o.outputs[0].text.as_str()).collect();
+    assert_eq!(shown, "One two three.");
+    let (last, before) = pieces.split_last().unwrap();
+    assert!(last.finished && before.iter().all(|o| !o.finished));
+    assert_eq!(last.outputs[0].finish_reason, Some(FinishReason::Stop));
+    assert_eq!(
+        last.outputs[0].stop_reason,
+        Some(StopReason::String(" STOP".to_owned()))
+    );
+    assert_eq!(last.num_cached_tokens, 0);
+    assert!(last.num_cache_creation_tokens > 0);
+
+    let [whole] = &answers["whole"][..] else {
+        panic!("without streaming there is one output");
+    };
+    assert!(whole.finished && whole.num_cached_tokens > 0);
+    for (i, answer) in whole.outputs.iter().enumerate() {
+        assert_eq!((answer.index, answer.text.as_str()), (i, text));
+        assert_eq!(answer.finish_reason, Some(FinishReason::Length));
+    }
+    assert_eq!(whole.outputs.len(), 2);
 }
 
 /// Runs `requests` with a fresh engine; returns the schedule tape, each

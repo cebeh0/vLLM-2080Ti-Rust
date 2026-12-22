@@ -15,7 +15,7 @@
 
 mod common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -89,20 +89,12 @@ fn params_of(case: &Json, golden: &Json) -> SamplingParams {
     let mut p = p.finalize().unwrap();
     p.update_from_generation_config(&golden["generation_config"], golden["eos"].as_i64())
         .unwrap();
-    let words: BTreeMap<String, Vec<i64>> = golden["bad_word_tokens"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .map(|(text, t)| (text.clone(), ids(t)))
-        .collect();
-    let vocab = golden["vocab_size"].as_i64().unwrap();
-    p.update_from_tokenizer(|text| Ok(words[text].clone()), vocab - 1)
-        .unwrap();
-    let expected: Vec<Vec<i64>> = case["bad_words_token_ids"]
-        .as_array()
-        .map(|w| w.iter().map(ids).collect())
-        .unwrap_or_default();
-    assert_eq!(p.bad_words_token_ids(), expected, "bad words token ids");
+    p.set_bad_words_token_ids(
+        case["bad_words_token_ids"]
+            .as_array()
+            .map(|w| w.iter().map(ids).collect())
+            .unwrap_or_default(),
+    );
     p
 }
 

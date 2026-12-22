@@ -236,24 +236,13 @@ impl EngineRecord {
             "body": self.body,
             "salt": self.salt,
             "output_token_ids": tokens,
-            "finish_reason": outputs.iter().find_map(|o| o.finish_reason).map(finish_name),
+            "finish_reason": outputs.iter().find_map(|o| o.finish_reason).map(FinishReason::as_str),
             "top_logprobs": top,
             "prompt_logprobs": outputs
                 .iter()
                 .find_map(|o| o.prompt_logprobs.as_ref())
                 .map(prompt_logprobs_json),
         })
-    }
-}
-
-/// `FinishReason.__str__`.
-fn finish_name(reason: FinishReason) -> &'static str {
-    match reason {
-        FinishReason::Stop => "stop",
-        FinishReason::Length => "length",
-        FinishReason::Abort => "abort",
-        FinishReason::Error => "error",
-        FinishReason::Repetition => "repetition",
     }
 }
 
@@ -538,7 +527,7 @@ impl<W: Write> StepHooks for TapeWriter<W> {
                 json!({
                     "req": o.request_id,
                     "tokens": o.new_token_ids,
-                    "finish": o.finish_reason.map(finish_name),
+                    "finish": o.finish_reason.map(FinishReason::as_str),
                     "stop_reason": match o.stop_reason {
                         None => Json::Null,
                         Some(StopReason::Token(t)) => json!(t),

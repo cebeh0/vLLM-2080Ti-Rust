@@ -32,12 +32,14 @@ use vllm_core::kv::{
     GroupKind as CoreGroupKind, KvBlocks, KvCacheConfig, KvCacheGroup, ManagerConfig,
 };
 use vllm_core::{
-    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, ModelRunnerOutput, Request,
-    RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, StopParams, StopReason,
+    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, ModelRunnerOutput, PrefillStats,
+    Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, StopParams, StopReason,
 };
 use vllm_model::sampler::SamplingParams;
 use vllm_sys::dist::ProcessGroup;
 use vllm_sys::{Error, Result};
+use vllm_text::logprobs::PromptLogprobRows;
+use vllm_text::EngineOutput;
 
 use crate::kv_cache::{GroupRole, KvLayout};
 use crate::plan::{encode_shutdown, encode_step, RankMessage};
@@ -234,6 +236,8 @@ pub struct RequestOutput {
     pub new_token_ids: Vec<i64>,
     pub finish_reason: Option<FinishReason>,
     pub stop_reason: Option<StopReason>,
+    /// Where the prompt's tokens came from; with the first output only.
+    pub prefill_stats: Option<PrefillStats>,
     /// The served top logprobs of each new token, for a request that wants
     /// them.
     pub logprobs: Vec<Vec<(i64, f64)>>,
@@ -241,6 +245,36 @@ pub struct RequestOutput {
     pub prompt_logprobs: Option<PromptLogprobs>,
     /// The new tokens' [`StepRecord`]s, for a request that asked for them.
     pub records: Vec<StepRecord>,
+}
+
+impl RequestOutput {
+    /// For the text side's `OutputProcessor`.
+    pub fn into_engine_output(self) -> Result<EngineOutput> {
+        let id = |t: i64| u32::try_from(t).map_err(|_| Error::new(format!("token id {t}")));
+        let ids = |tokens: Vec<i64>| tokens.into_iter().map(id).collect::<Result<Vec<u32>>>();
+        let prompt_logprobs = self.prompt_logprobs.map(|p| -> Result<_> {
+            Ok(PromptLogprobRows {
+                width: p.width,
+                token_ids: ids(p.token_ids)?,
+                logprobs: p.logprobs,
+                ranks: p.ranks,
+            })
+        });
+        let logprobs = self.logprobs.into_iter().map(|row| {
+            row.into_iter()
+                .map(|(t, logprob)| Ok((id(t)?, logprob)))
+                .collect()
+        });
+        Ok(EngineOutput {
+            request_id: self.request_id,
+            new_token_ids: ids(self.new_token_ids)?,
+            finish_reason: self.finish_reason,
+            stop_reason: self.stop_reason,
+            logprobs: logprobs.collect::<Result<_>>()?,
+            prompt_logprobs: prompt_logprobs.transpose()?,
+            prefill_stats: self.prefill_stats,
+        })
+    }
 }
 
 /// Runs a plan on every rank and returns rank 0's rows.
@@ -603,6 +637,7 @@ impl<E: StepExecutor> EngineCore<E> {
                 new_token_ids: o.new_token_ids.iter().map(|&t| i64::from(t)).collect(),
                 finish_reason: o.finish_reason,
                 stop_reason: o.stop_reason,
+                prefill_stats: o.prefill_stats,
                 logprobs: if has_tokens {
                     row.top_logprobs.take().into_iter().collect()
                 } else {

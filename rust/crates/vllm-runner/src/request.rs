@@ -6,15 +6,18 @@
 //! completions request body on the route: `get_max_tokens`, then
 //! `to_sampling_params` with the defaults of `generation_config.json`
 //! (`--generation-config auto`), then the input processor's
-//! `update_from_generation_config` (eos and stop tokens) and the vocabulary
-//! checks (`SamplingParams.verify`). Stop strings and bad words need the
-//! tokenizer of the API server (Phase 5); a body with them is refused.
+//! `update_from_generation_config` (eos and stop tokens) and
+//! `update_from_tokenizer` (bad words), and the vocabulary checks
+//! (`SamplingParams.verify`). What shapes the output only, such as stop
+//! strings, is not a sampling parameter (`vllm_text::OutputParams`); a body
+//! with it is refused.
 
 use std::path::Path;
 
 use serde_json::Value as Json;
 use vllm_model::sampler::{SamplingDefaults, SamplingParams};
 use vllm_sys::{Error, Result};
+use vllm_text::{bad_words, Tokenizer};
 
 use crate::stop::StopTokens;
 
@@ -23,8 +26,9 @@ use crate::stop::StopTokens;
 const COMPLETIONS_MAX_TOKENS: i64 = 16;
 
 /// What the route needs to turn a request body into sampling parameters.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug)]
 pub struct RouteSampling {
+    tokenizer: Tokenizer,
     defaults: SamplingDefaults,
     generation_config: Json,
     eos_token_id: i64,
@@ -63,6 +67,7 @@ impl RouteSampling {
     pub fn from_model_dir(model_dir: &Path, vocab_size: i64, max_model_len: i64) -> Result<Self> {
         let generation_config = read_json(&model_dir.join("generation_config.json"))?;
         Ok(Self {
+            tokenizer: Tokenizer::from_dir(model_dir).map_err(|e| Error::new(e.to_string()))?,
             defaults: SamplingDefaults::from_generation_config(&generation_config)?,
             eos_token_id: StopTokens::from_model_dir(model_dir)?.eos_token_id,
             generation_config,
@@ -91,12 +96,15 @@ impl RouteSampling {
             self.defaults.max_tokens,
         )?;
         let mut params = self.defaults.completion_params(body, max_tokens)?;
-        if !params.bad_words.is_empty() {
-            return Err(Error::new(
-                "bad_words need the API server's tokenizer (Phase 5)",
-            ));
-        }
         params.update_from_generation_config(&self.generation_config, Some(self.eos_token_id))?;
+        let words = bad_words::token_ids(&self.tokenizer, &params.bad_words)
+            .map_err(|e| Error::new(e.to_string()))?;
+        params.set_bad_words_token_ids(
+            words
+                .into_iter()
+                .map(|w| w.into_iter().map(i64::from).collect())
+                .collect(),
+        );
         params.verify(self.vocab_size)?;
         Ok(params)
     }
@@ -107,20 +115,11 @@ mod tests {
     use super::*;
 
     fn route() -> RouteSampling {
-        let generation_config: Json = serde_json::from_str(
-            r#"{"bos_token_id": 248044, "do_sample": true, "eos_token_id": [248046, 248044],
-                "pad_token_id": 248044, "temperature": 1.0, "top_k": 20, "top_p": 0.95}"#,
-        )
-        .unwrap();
-        RouteSampling {
-            defaults: SamplingDefaults::from_generation_config(&generation_config).unwrap(),
-            generation_config,
-            eos_token_id: 248_046,
-            vocab_size: 248_320,
-            max_model_len: 1_048_576,
-        }
+        let dir = std::env::var("RUSTPORT_MODEL_DIR").expect("RUSTPORT_MODEL_DIR");
+        RouteSampling::from_model_dir(Path::new(&dir), 248_320, 1_048_576).unwrap()
     }
 
+    /// Needs `RUSTPORT_MODEL_DIR` (`scripts/cargo-in-reference.sh` sets it).
     #[test]
     fn bodies_become_the_servers_sampling_params() {
         let body = |s: &str| serde_json::from_str::<Json>(s).unwrap();
@@ -152,6 +151,11 @@ mod tests {
         assert!(route()
             .params(&body(r#"{"logit_bias": {"248320": 1}}"#), 3)
             .is_err());
-        assert!(route().params(&body(r#"{"bad_words": ["x"]}"#), 3).is_err());
+        // Bad words with and without a space before them.
+        let p = route()
+            .params(&body(r#"{"bad_words": ["the", "hello"]}"#), 3)
+            .unwrap();
+        assert_eq!(p.bad_words_token_ids().len(), 4);
+        assert!(route().params(&body(r#"{"bad_words": [" "]}"#), 3).is_err());
     }
 }
