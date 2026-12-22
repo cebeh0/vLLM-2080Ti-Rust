@@ -4,7 +4,7 @@
 
 [package]
 name = "vllm-text"
-description = "Text side of the server (vLLM renderers, tokenizers and output processor): BPE tokenizer, Qwen4 chat encoding, detokenizer, stop strings, logprobs"
+description = "Text side of the server (vLLM renderers, tokenizers, output processor and parser): BPE tokenizer, Qwen4 chat encoding, detokenizer, stop strings, logprobs, reasoning and tool calls"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

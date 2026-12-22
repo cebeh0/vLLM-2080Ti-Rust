@@ -7,7 +7,8 @@
 //! files of the Qwen4 checkpoint: the BPE tokenizer with the checkpoint's
 //! special tokens and the chat encoding that turns messages into token ids
 //! (Phase 5, Baustein 7); the way back from the engine's tokens to text with
-//! stop strings, logprobs and usage (Baustein 8).
+//! stop strings, logprobs and usage (Baustein 8); and the parser that takes
+//! an answer apart into reasoning, content and tool calls (Baustein 9).
 //!
 //! Pure CPU code without I/O except for loading the vocabulary. Values that
 //! come from a request keep Python's semantics ([`pyjson`]), because the
@@ -20,6 +21,7 @@ mod error;
 pub mod logprobs;
 pub mod output;
 pub mod params;
+pub mod parser;
 pub mod pyjson;
 pub mod response;
 pub mod tokenizer;
