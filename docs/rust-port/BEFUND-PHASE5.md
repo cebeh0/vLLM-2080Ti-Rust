@@ -984,3 +984,12 @@ Abweichungen des Ports:
 - **Baustein 10:** Prüfung der Anfragen wie Pydantic samt Umbenennung von `reasoning_content`, Werkzeuge in der Form von `model_dump()`, Übergabe der Fehler als HTTP 400.
 - **Teil C:** Laden der Bilder und Auffüllen der Platzhalter. Das Golden hält für 64 Anfragen mit Bildern die Länge nach dem Auffüllen fest; geprüft sind bisher nur die IDs davor. Die Grenzen je Prompt (`--limit-mm-per-prompt`) sind gebaut und nur mit Unit-Tests geprüft.
 - Detokenizer, Stopp-Strings und Parser folgen in den Bausteinen 8 und 9.
+
+### 13.7 Regression
+
+Workspace auf ki-rig, Stand der Crates 4149961a7c:
+
+- `cargo test --release`: alle 207 Tests grün. `vllm-core`, `vllm-loader` und `vllm-text` liefen ohne GPU (30 Tests), `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` auf den GPUs (177 Tests).
+- Testprogramme, die nur eine GPU brauchen, liefen in zwei Bahnen nebeneinander, je eine GPU. Alle anderen folgten einzeln auf beiden GPUs.
+- Die zwei Tests des simulierten TP (`vllm-sys/tests/sim_tp.rs`) brauchen das Feature `sim-tp`. Es fehlt, wenn `vllm-sys` allein gebaut wird; sie sind deshalb nachgeholt.
+- `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
