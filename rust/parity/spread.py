@@ -24,6 +24,10 @@ script counts it and gives the binomial tail probability of a count at least
 that high. A low tail probability means the candidate is farther from the
 references than they are from each other.
 
+A request that samples without a seed draws other tokens in every process, so
+neither part can judge it; it is listed and left to engine_compare.py
+--unseeded. Only the records of engine_load.py carry the sampling settings.
+
 Usage: spread.py CANDIDATE.jsonl REF.jsonl REF.jsonl [REF.jsonl ...] [--budget 2048]
 Exit status 0 when every prompt up to the budget is bitwise equal and every
 prompt of the references is in the candidate.
@@ -38,6 +42,11 @@ import sys
 def load(path: str) -> dict[str, dict]:
     with open(path, encoding="utf-8") as f:
         return {r["id"]: r for r in map(json.loads, f)}
+
+
+def unseeded(r: dict) -> bool:
+    body = r.get("body", {"temperature": 0})
+    return body.get("temperature") != 0 and body.get("seed") is None
 
 
 def logprob_dist0(a: dict, b: dict) -> float:
@@ -76,6 +85,9 @@ def main() -> int:
         if pid not in cand:
             print(f"{pid}: missing in {args.candidate}")
             ok = False
+            continue
+        if unseeded(r0):
+            print(f"{pid}: samples without a seed, not judged here")
             continue
         context = len(r0["prompt_token_ids"]) + len(r0["output_token_ids"])
         (below if context <= args.budget else above).append((pid, context))
