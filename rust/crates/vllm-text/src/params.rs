@@ -95,7 +95,7 @@ impl TokenizeParams {
 
     /// The ids of a text prompt.
     pub fn encode(&self, tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, ClientError> {
-        let text = self.check_text(tokenizer, text)?;
+        let text = self.cut_text(tokenizer, text)?;
         let mut ids = tokenizer.encode(text, true)?;
         // The reference has the tokenizer cut the ids already, from the left:
         // to the truncated length, or to one token more than the context so
@@ -115,7 +115,7 @@ impl TokenizeParams {
     }
 
     /// Truncates and checks a prompt that is token ids already.
-    pub fn apply(&self, mut ids: Vec<u32>) -> Result<Vec<u32>, ClientError> {
+    pub fn apply<T>(&self, mut ids: Vec<T>) -> Result<Vec<T>, ClientError> {
         if let Some(keep) = self.keep().filter(|&keep| keep < ids.len()) {
             match self.truncation_side {
                 Some(TruncationSide::Right) => ids.truncate(keep),
@@ -142,8 +142,12 @@ impl TokenizeParams {
     }
 
     /// Refuses or cuts a text that has too many characters for the context,
-    /// before any time goes into tokenizing it.
-    fn check_text<'a>(&self, tokenizer: &Tokenizer, text: &'a str) -> Result<&'a str, ClientError> {
+    /// before any time goes into tokenizing it (`apply_pre_tokenization`).
+    pub fn cut_text<'a>(
+        &self,
+        tokenizer: &Tokenizer,
+        text: &'a str,
+    ) -> Result<&'a str, ClientError> {
         let Some(total) = self.max_total_tokens else {
             return Ok(text);
         };

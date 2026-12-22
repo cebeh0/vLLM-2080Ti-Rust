@@ -27,7 +27,9 @@ pub mod pyjson;
 pub mod response;
 pub mod tokenizer;
 
-pub use chat::{ChatOptions, MediaItem, MediaLimits, Modality, Qwen4Renderer, RenderedChat};
+pub use chat::{
+    ChatOptions, MediaItem, MediaLimits, Message, Modality, Qwen4Renderer, RenderedChat,
+};
 pub use error::ClientError;
 pub use output::{EngineOutput, OutputParams, OutputProcessor, RequestOutput};
 pub use params::TokenizeParams;

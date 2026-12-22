@@ -246,7 +246,15 @@ fn modalities<S: Serializer>(tokens: &[(String, usize)], serializer: S) -> Resul
     if tokens.is_empty() {
         return serializer.serialize_none();
     }
-    serializer.collect_map(tokens.iter().map(|(modality, n)| (modality, n)))
+    ByModality(tokens).serialize(serializer)
+}
+
+struct ByModality<'a>(&'a [(String, usize)]);
+
+impl Serialize for ByModality<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_map(self.0.iter().map(|(modality, n)| (modality, n)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -272,6 +280,52 @@ impl UsageInfo {
             completion_tokens,
             ..Self::default()
         }
+    }
+
+    /// As the last chunk of a stream shows it: without the fields that have
+    /// no value.
+    pub fn without_nulls(&self) -> impl Serialize + '_ {
+        UsageWithoutNulls(self)
+    }
+}
+
+struct UsageWithoutNulls<'a>(&'a UsageInfo);
+
+impl Serialize for UsageWithoutNulls<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        struct Details<'a>(&'a PromptTokenUsageInfo);
+
+        impl Serialize for Details<'_> {
+            fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut map = serializer.serialize_map(None)?;
+                for (name, tokens) in [
+                    ("cached_tokens", self.0.cached_tokens),
+                    ("created_cache_tokens", self.0.created_cache_tokens),
+                ] {
+                    if let Some(tokens) = tokens {
+                        map.serialize_entry(name, &tokens)?;
+                    }
+                }
+                if !self.0.multimodal_tokens.is_empty() {
+                    let tokens = ByModality(&self.0.multimodal_tokens);
+                    map.serialize_entry("multimodal_tokens", &tokens)?;
+                }
+                map.end()
+            }
+        }
+
+        let usage = self.0;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("prompt_tokens", &usage.prompt_tokens)?;
+        map.serialize_entry("total_tokens", &usage.total_tokens)?;
+        map.serialize_entry("completion_tokens", &usage.completion_tokens)?;
+        if let Some(details) = &usage.prompt_tokens_details {
+            map.serialize_entry("prompt_tokens_details", &Details(details))?;
+        }
+        if let Some(details) = &usage.completion_tokens_details {
+            map.serialize_entry("completion_tokens_details", details)?;
+        }
+        map.end()
     }
 }
 

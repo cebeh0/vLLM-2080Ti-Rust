@@ -18,6 +18,11 @@ use std::collections::BTreeSet;
 
 use serde_json::Value as Json;
 use vllm_sys::{Error, Result};
+use vllm_text::pyjson::float_repr;
+use vllm_text::ClientError;
+
+/// Of the checks whose errors go to the client.
+type Checked<T> = std::result::Result<T, ClientError>;
 
 /// `_SAMPLING_EPS`: below this temperature a request is greedy.
 const SAMPLING_EPS: f64 = 1e-5;
@@ -140,8 +145,9 @@ fn dedup<T: PartialEq + Clone>(items: &[T]) -> Vec<T> {
 
 impl SamplingParams {
     /// `__post_init__`: normalizes the fields and checks them
-    /// (`_verify_args`).
-    pub fn finalize(mut self) -> Result<Self> {
+    /// (`_verify_args`). Empty bad words are refused where they become
+    /// tokens (`vllm_text::bad_words`).
+    pub fn finalize(mut self) -> Checked<Self> {
         if 0.0 < self.temperature && self.temperature < MAX_TEMP {
             self.temperature = self.temperature.max(MAX_TEMP);
         }
@@ -151,10 +157,12 @@ impl SamplingParams {
         self.thinking_token_budget =
             match self.thinking_token_budget {
                 None | Some(-1) => None,
-                Some(b) if b < 0 => return Err(Error::new(
+                Some(budget) if budget < 0 => return Err(ClientError::of(
+                    "thinking_token_budget",
                     "`thinking_token_budget` must be a non-negative integer or -1 for unlimited.",
-                )),
-                Some(b) => Some(b),
+                )
+                .with_value(budget)),
+                Some(budget) => Some(budget),
             };
         self.stop_token_ids = dedup(&self.stop_token_ids);
         self.bad_words = dedup(&self.bad_words);
@@ -170,52 +178,45 @@ impl SamplingParams {
         Ok(self)
     }
 
-    fn verify_args(&self) -> Result<()> {
-        let fail = |m: String| Err(Error::new(m));
-        if !(-2.0..=2.0).contains(&self.presence_penalty) {
-            return fail(format!(
-                "presence_penalty must be in [-2, 2], got {}.",
-                self.presence_penalty
-            ));
+    fn verify_args(&self) -> Checked<()> {
+        let fail = |message: String| Err(ClientError::new(message));
+        let of = |parameter, message: String, value: String| {
+            Err(ClientError::of(parameter, message).with_value(value))
+        };
+        for (name, penalty) in [
+            ("presence_penalty", self.presence_penalty),
+            ("frequency_penalty", self.frequency_penalty),
+        ] {
+            if !(-2.0..=2.0).contains(&penalty) {
+                let penalty = float_repr(penalty);
+                return fail(format!("{name} must be in [-2, 2], got {penalty}."));
+            }
         }
-        if !(-2.0..=2.0).contains(&self.frequency_penalty) {
-            return fail(format!(
-                "frequency_penalty must be in [-2, 2], got {}.",
-                self.frequency_penalty
-            ));
-        }
+        let penalty = float_repr(self.repetition_penalty);
         if !self.repetition_penalty.is_finite() {
             return fail(format!(
-                "repetition_penalty must be a finite number, got {}.",
-                self.repetition_penalty
+                "repetition_penalty must be a finite number, got {penalty}."
             ));
         }
         if self.repetition_penalty <= 0.0 {
             return fail(format!(
-                "repetition_penalty must be greater than zero, got {}.",
-                self.repetition_penalty
+                "repetition_penalty must be greater than zero, got {penalty}."
             ));
         }
-        if !self.temperature.is_finite() {
-            return fail(format!(
-                "temperature must be a finite number, got {}.",
-                self.temperature
-            ));
-        }
-        if self.temperature < 0.0 {
-            return fail(format!(
-                "temperature must be non-negative, got {}.",
-                self.temperature
-            ));
-        }
-        if self.temperature > 2.0 {
-            return fail(format!(
-                "temperature must be in [0, 2], got {}.",
-                self.temperature
-            ));
+        let must = match self.temperature {
+            t if !t.is_finite() => Some("be a finite number"),
+            t if t < 0.0 => Some("be non-negative"),
+            t if t > 2.0 => Some("be in [0, 2]"),
+            _ => None,
+        };
+        if let Some(must) = must {
+            let got = float_repr(self.temperature);
+            let message = format!("temperature must {must}, got {got}.");
+            return of("temperature", message, got);
         }
         if !(0.0 < self.top_p && self.top_p <= 1.0) {
-            return fail(format!("top_p must be in (0, 1], got {}.", self.top_p));
+            let got = float_repr(self.top_p);
+            return of("top_p", format!("top_p must be in (0, 1], got {got}."), got);
         }
         if self.top_k < -1 {
             return fail(format!(
@@ -224,12 +225,15 @@ impl SamplingParams {
             ));
         }
         if !(0.0..=1.0).contains(&self.min_p) {
-            return fail(format!("min_p must be in [0, 1], got {}.", self.min_p));
+            let got = float_repr(self.min_p);
+            return fail(format!("min_p must be in [0, 1], got {got}."));
         }
-        if let Some(max_tokens) = self.max_tokens {
-            if max_tokens < 1 {
-                return fail(format!("max_tokens must be at least 1, got {max_tokens}."));
-            }
+        if let Some(max_tokens) = self.max_tokens.filter(|&n| n < 1) {
+            return of(
+                "max_tokens",
+                format!("max_tokens must be at least 1, got {max_tokens}."),
+                max_tokens.to_string(),
+            );
         }
         if self.min_tokens < 0 {
             return fail(format!(
@@ -237,31 +241,20 @@ impl SamplingParams {
                 self.min_tokens
             ));
         }
-        if let Some(max_tokens) = self.max_tokens {
-            if self.min_tokens > max_tokens {
-                return fail(format!(
-                    "min_tokens must be less than or equal to max_tokens={max_tokens}, got {}.",
-                    self.min_tokens
-                ));
-            }
-        }
-        if let Some(n) = self.logprobs {
-            if n != -1 && n < 0 {
-                return fail(format!("logprobs must be non-negative or -1, got {n}."));
-            }
-        }
-        if let Some(n) = self.prompt_logprobs {
-            if n != -1 && n < 0 {
-                return fail(format!(
-                    "prompt_logprobs must be non-negative or -1, got {n}."
-                ));
-            }
-        }
-        if self.bad_words.iter().any(String::is_empty) {
+        if let Some(max_tokens) = self.max_tokens.filter(|&n| self.min_tokens > n) {
             return fail(format!(
-                "bad_words cannot contain an empty string. Got bad_words={:?}",
-                self.bad_words
+                "min_tokens must be less than or equal to max_tokens={max_tokens}, got {}.",
+                self.min_tokens
             ));
+        }
+        for (name, count) in [
+            ("logprobs", self.logprobs),
+            ("prompt_logprobs", self.prompt_logprobs),
+        ] {
+            if let Some(count) = count.filter(|&n| n < -1) {
+                let message = format!("{name} must be non-negative or -1, got {count}.");
+                return of(name, message, count.to_string());
+            }
         }
         Ok(())
     }
@@ -270,76 +263,78 @@ impl SamplingParams {
     /// `_validate_logit_bias`, `_validate_stop_token_ids`,
     /// `_validate_allowed_token_ids`) for a model with `vocab_size` entries
     /// (`ModelConfig.get_vocab_size()`).
-    pub fn verify(&self, vocab_size: i64) -> Result<()> {
-        let max_logprobs = MAX_LOGPROBS;
-        let out_of_vocab = |ids: &mut dyn Iterator<Item = i64>| -> Vec<i64> {
+    pub fn verify(&self, vocab_size: i64) -> Checked<()> {
+        let at_most = |name: &'static str, what: &str, count: Option<i64>| {
+            // -1 stands for the whole vocabulary.
+            let count = match count {
+                Some(-1) => vocab_size,
+                Some(n) => n,
+                None => 0,
+            };
+            if count <= MAX_LOGPROBS {
+                return Ok(());
+            }
+            Err(ClientError::of(
+                name,
+                format!(
+                    "Requested {what} logprobs of {count}, which is greater than max allowed: \
+                     {MAX_LOGPROBS}"
+                ),
+            )
+            .with_value(count))
+        };
+        let outside = |ids: &mut dyn Iterator<Item = i64>| -> Vec<i64> {
             ids.filter(|&t| t < 0 || t >= vocab_size).collect()
         };
-        if let Some(n) = self.logprobs.filter(|&n| n != 0) {
-            let n = if n == -1 { vocab_size } else { n };
-            if n > max_logprobs {
-                return Err(Error::new(format!(
-                    "Requested sample logprobs of {n}, which is greater than max allowed: \
-                     {max_logprobs}"
-                )));
+        let in_vocab = |name: &'static str, ids: &mut dyn Iterator<Item = i64>| {
+            let invalid = outside(ids);
+            if invalid.is_empty() {
+                return Ok(());
             }
-        }
+            Err(ClientError::of(
+                name,
+                format!(
+                    "token_id(s) {invalid:?} in {name} contain out-of-vocab token ids. \
+                     Vocabulary size: {vocab_size}"
+                ),
+            )
+            .with_value(format!("{invalid:?}")))
+        };
+        at_most("logprobs", "sample", self.logprobs)?;
         if let Some(ids) = &self.logprob_token_ids {
             let n = ids.len();
+            let refused =
+                |message: String| Err(ClientError::of("logprob_token_ids", message).with_value(n));
             if n > MAX_LOGPROB_TOKEN_IDS {
-                return Err(Error::new(format!(
+                return refused(format!(
                     "Requested logprob_token_ids of length {n}, which is greater than max \
                      allowed: {MAX_LOGPROB_TOKEN_IDS}"
-                )));
+                ));
             }
-            let invalid = out_of_vocab(&mut ids.iter().copied());
-            if !invalid.is_empty() {
-                return Err(Error::new(format!(
-                    "token_id(s) {invalid:?} in logprob_token_ids contain out-of-vocab token \
-                     ids. Vocabulary size: {vocab_size}"
-                )));
-            }
+            in_vocab("logprob_token_ids", &mut ids.iter().copied())?;
             if let Some(logprobs) = self.logprobs {
                 if usize::try_from(logprobs).ok() != Some(n) {
-                    return Err(Error::new(format!(
+                    return refused(format!(
                         "When both logprobs and logprob_token_ids are set, logprobs must equal \
                          len(logprob_token_ids). Got logprobs={logprobs}, \
                          len(logprob_token_ids)={n}."
-                    )));
+                    ));
                 }
             }
         }
-        if let Some(n) = self.prompt_logprobs.filter(|&n| n != 0) {
-            let n = if n == -1 { vocab_size } else { n };
-            if n > max_logprobs {
-                return Err(Error::new(format!(
-                    "Requested prompt logprobs of {n}, which is greater than max allowed: \
-                     {max_logprobs}"
-                )));
-            }
-        }
-        let invalid = out_of_vocab(&mut self.logit_bias.iter().map(|&(t, _)| t));
-        if !invalid.is_empty() {
-            return Err(Error::new(format!(
-                "token_id(s) {invalid:?} in logit_bias contain out-of-vocab token ids. \
-                 Vocabulary size: {vocab_size}"
-            )));
-        }
-        let invalid = out_of_vocab(&mut self.stop_token_ids.iter().copied());
-        if !invalid.is_empty() {
-            return Err(Error::new(format!(
-                "token_id(s) {invalid:?} in stop_token_ids contain out-of-vocab token ids. \
-                 Vocabulary size: {vocab_size}"
-            )));
-        }
+        at_most("prompt_logprobs", "prompt", self.prompt_logprobs)?;
+        in_vocab("logit_bias", &mut self.logit_bias.iter().map(|&(t, _)| t))?;
+        in_vocab("stop_token_ids", &mut self.stop_token_ids.iter().copied())?;
         if let Some(allowed) = &self.allowed_token_ids {
+            let refused = |message: &str| {
+                Err(ClientError::of("allowed_token_ids", message)
+                    .with_value(format!("{allowed:?}")))
+            };
             if allowed.is_empty() {
-                return Err(Error::new("allowed_token_ids is not None and empty!"));
+                return refused("allowed_token_ids is not None and empty!");
             }
-            if !out_of_vocab(&mut allowed.iter().copied()).is_empty() {
-                return Err(Error::new(
-                    "allowed_token_ids contains out-of-vocab token id!",
-                ));
+            if !outside(&mut allowed.iter().copied()).is_empty() {
+                return refused("allowed_token_ids contains out-of-vocab token id!");
             }
         }
         Ok(())
@@ -804,6 +799,7 @@ impl SamplingDefaults {
             ..self.params(&requested)
         }
         .finalize()
+        .map_err(|e| Error::new(e.to_string()))
     }
 }
 

@@ -33,7 +33,7 @@ pub use message::{ChatMessage, DeltaFunctionCall, DeltaMessage, DeltaToolCall, T
 use crate::chat::ChatOptions;
 use crate::error::ClientError;
 use crate::pydantic::{self, Finding};
-use crate::pyjson::{Dict, JsonError, Value};
+use crate::pyjson::{JsonError, Value};
 use crate::response::chat_finish_reason;
 use crate::tokenizer::Tokenizer;
 use engine::ParserEngine;
@@ -156,10 +156,11 @@ impl ParserRequest {
 
 /// `Qwen4Parser.__init__` on the keyword arguments of `build_chat_params`.
 fn thinking(options: &ChatOptions) -> bool {
-    let user: &Dict = &options.chat_template_kwargs;
-    let toggle = user.get("thinking").or_else(|| user.get("enable_thinking"));
-    let effort = options.reasoning_effort.as_deref();
-    let effort = effort.or_else(|| user.get_str("reasoning_effort"));
+    let kwargs = options.parser_kwargs();
+    let toggle = kwargs
+        .get("thinking")
+        .or_else(|| kwargs.get("enable_thinking"));
+    let effort = kwargs.get_str("reasoning_effort");
     toggle != Some(&Value::Bool(false)) && !matches!(effort, Some("off" | "none"))
 }
 
@@ -301,6 +302,8 @@ impl ChatParsers {
     pub fn stream(&self, request: &ParserRequest, prompt: &[u32]) -> ChatStream {
         ChatStream {
             parser: ChatParser::new(self, request, prompt),
+            ids: Vec::new(),
+            call_started: false,
             saw_tokens: false,
             sent_calls: false,
         }
@@ -490,6 +493,11 @@ impl ChatParser {
 #[derive(Debug)]
 pub struct ChatStream {
     parser: ChatParser,
+    /// The answer so far, if only a second look at it counts its reasoning
+    /// tokens.
+    ids: Vec<u32>,
+    /// There is a `<tool_call>` in `ids`.
+    call_started: bool,
     saw_tokens: bool,
     sent_calls: bool,
 }
@@ -502,12 +510,17 @@ impl ChatStream {
         (config.reasoning || config.tools) && !self.parser.request.include_reasoning
     }
 
-    /// The reasoning tokens so far. If the prompt closed the thinking block
-    /// there are none; the reference parses the whole answer once more to
-    /// find that out, and can fail on a malformed tool call in it.
-    pub fn reasoning_tokens(&self) -> usize {
+    /// `count_reasoning_tokens`: the reasoning tokens so far. If the prompt
+    /// closed the thinking block there are none, but the reference parses
+    /// the whole answer again to find that out and can fail on a malformed
+    /// tool call, even one that nobody gets to see. Without a call there is
+    /// nothing to fail on.
+    pub fn reasoning_tokens(&self) -> Result<usize, ParserError> {
+        if self.call_started {
+            return self.parser.count_reasoning(&self.ids);
+        }
         let engine = self.parser.reasoning.as_ref();
-        engine.map_or(0, ParserEngine::reasoning_tokens)
+        Ok(engine.map_or(0, ParserEngine::reasoning_tokens))
     }
 
     /// The next output of the engine.
@@ -524,6 +537,11 @@ impl ChatStream {
             self.parser.step(text, ids, finish_reason.is_some())?
         };
         self.saw_tokens |= !ids.is_empty();
+        if self.parser.reasoning.is_some() && self.parser.start == State::Content {
+            let grammar = &self.parser.shared.grammar;
+            self.call_started |= ids.iter().any(|&id| grammar.starts_call(id));
+            self.ids.extend(ids);
+        }
         if let Some(message) = delta.as_mut().filter(|d| !d.tool_calls.is_empty()) {
             if self.parser.request.mode == ToolMode::Auto {
                 self.sent_calls = true;

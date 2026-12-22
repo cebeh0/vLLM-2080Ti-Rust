@@ -153,6 +153,11 @@ impl Grammar {
         self.tokens.get(&id).copied()
     }
 
+    /// Whether a token id opens a tool call.
+    pub(super) fn starts_call(&self, id: u32) -> bool {
+        self.token(id) == Some(Terminal::ToolStart)
+    }
+
     /// The longest literal `text` starts with, and its length.
     pub(super) fn literal_at(&self, text: &str) -> Option<(Terminal, usize)> {
         self.literals

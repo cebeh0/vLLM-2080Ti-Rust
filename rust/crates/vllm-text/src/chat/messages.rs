@@ -7,6 +7,7 @@
 //! with the content format `openai` and `normalize_for_jinja=False`), and
 //! the media they refer to, in the order of their placeholders.
 
+use super::Message;
 use crate::error::ClientError;
 use crate::pyjson::{self, str_repr, Dict, JsonError, Value};
 
@@ -76,7 +77,7 @@ impl Default for MediaLimits {
 }
 
 pub(super) fn parse(
-    messages: &[Dict],
+    messages: &[Message],
     limits: &MediaLimits,
 ) -> Result<(Vec<Dict>, Vec<MediaItem>), ClientError> {
     let mut parser = Parser {
@@ -100,7 +101,11 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     /// `parse_chat_message_content`.
-    fn message(&mut self, message: &Dict) -> Result<Dict, ClientError> {
+    fn message(&mut self, message: &Message) -> Result<Dict, ClientError> {
+        let Message {
+            fields: message,
+            refused,
+        } = message;
         let role = message.get("role").cloned().unwrap_or(Value::None);
         let is = |name: &str| matches!(&role, Value::Str(role) if role == name);
 
@@ -134,6 +139,10 @@ impl Parser<'_> {
                     other.type_name()
                 )))
             }
+        }
+
+        if let Some(refused) = refused {
+            return Err(ClientError::new(refused.as_str()));
         }
 
         let mut out = Dict::new();
@@ -259,7 +268,7 @@ fn no_mm_embeds(kind: &'static str) -> ClientError {
     )
 }
 
-fn no_prompt_embeds(data: Option<&Value>) -> ClientError {
+pub(super) fn no_prompt_embeds(data: Option<&Value>) -> ClientError {
     let message = if data.is_some_and(Value::truthy) {
         "You must set `--enable-prompt-embeds` to input `prompt_embeds`"
     } else {
@@ -413,9 +422,9 @@ fn normalize_tool_calls(message: &mut Dict) -> Result<(), ClientError> {
 mod tests {
     use super::*;
 
-    fn message(json: &str) -> Dict {
+    fn message(json: &str) -> Message {
         match pyjson::loads(json).unwrap() {
-            Value::Dict(dict) => dict,
+            Value::Dict(dict) => dict.into(),
             other => panic!("not a message: {other:?}"),
         }
     }

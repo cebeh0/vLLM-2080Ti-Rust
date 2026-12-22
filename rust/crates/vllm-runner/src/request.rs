@@ -2,22 +2,27 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The sampling parameters the reference's API server makes of a
-//! completions request body on the route: `get_max_tokens`, then
-//! `to_sampling_params` with the defaults of `generation_config.json`
-//! (`--generation-config auto`), then the input processor's
+//! The sampling parameters the reference's API server makes of a request on
+//! the route: `get_max_tokens`, then `to_sampling_params` with the defaults
+//! of `generation_config.json` (`--generation-config auto`), then the input
+//! processor's checks against the vocabulary (`SamplingParams.verify`),
 //! `update_from_generation_config` (eos and stop tokens) and
-//! `update_from_tokenizer` (bad words), and the vocabulary checks
-//! (`SamplingParams.verify`). What shapes the output only, such as stop
-//! strings, is not a sampling parameter (`vllm_text::OutputParams`); a body
-//! with it is refused.
+//! `update_from_tokenizer` (bad words).
+//!
+//! The HTTP server takes these steps one by one ([`RouteSampling::max_tokens`],
+//! [`RouteSampling::defaults`], [`RouteSampling::process`]);
+//! [`RouteSampling::params`] takes them all for the tools that have a request
+//! body but no server. What shapes the output only, such as stop strings, is
+//! not a sampling parameter (`vllm_text::OutputParams`); a body with it is
+//! refused there.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::Value as Json;
 use vllm_model::sampler::{SamplingDefaults, SamplingParams};
 use vllm_sys::{Error, Result};
-use vllm_text::{bad_words, Tokenizer};
+use vllm_text::{bad_words, ClientError, Tokenizer};
 
 use crate::stop::StopTokens;
 
@@ -25,10 +30,10 @@ use crate::stop::StopTokens;
 /// server default).
 const COMPLETIONS_MAX_TOKENS: i64 = 16;
 
-/// What the route needs to turn a request body into sampling parameters.
-#[derive(Debug)]
+/// What the route needs to turn a request into sampling parameters.
+#[derive(Debug, Clone)]
 pub struct RouteSampling {
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     defaults: SamplingDefaults,
     generation_config: Json,
     eos_token_id: i64,
@@ -42,32 +47,17 @@ fn read_json(path: &Path) -> Result<Json> {
     serde_json::from_str(&text).map_err(|e| Error::new(format!("{}: {e}", path.display())))
 }
 
-/// `get_max_tokens` without prompt truncation and without
-/// `--max-tokens` override (the route sets neither); the platform limit of
-/// CUDA is none.
-fn server_max_tokens(
-    max_model_len: i64,
-    requested: Option<i64>,
-    prompt_len: i64,
-    default: Option<i64>,
-) -> Result<i64> {
-    if max_model_len < prompt_len {
-        return Err(Error::new(format!(
-            "Input length ({prompt_len}) exceeds model's maximum context length ({max_model_len})."
-        )));
-    }
-    let model_max_tokens = max_model_len - prompt_len;
-    Ok(requested
-        .or(default)
-        .map_or(model_max_tokens, |m| m.min(model_max_tokens)))
+fn client(error: ClientError) -> Error {
+    Error::new(error.to_string())
 }
 
 impl RouteSampling {
     /// The route's settings for the checkpoint in `model_dir`.
     pub fn from_model_dir(model_dir: &Path, vocab_size: i64, max_model_len: i64) -> Result<Self> {
         let generation_config = read_json(&model_dir.join("generation_config.json"))?;
+        let tokenizer = Tokenizer::from_dir(model_dir).map_err(|e| Error::new(e.to_string()))?;
         Ok(Self {
-            tokenizer: Tokenizer::from_dir(model_dir).map_err(|e| Error::new(e.to_string()))?,
+            tokenizer: Arc::new(tokenizer),
             defaults: SamplingDefaults::from_generation_config(&generation_config)?,
             eos_token_id: StopTokens::from_model_dir(model_dir)?.eos_token_id,
             generation_config,
@@ -76,11 +66,78 @@ impl RouteSampling {
         })
     }
 
-    /// The parameters of a request body's sampling fields for a prompt of
-    /// `prompt_len` tokens.
+    pub fn tokenizer(&self) -> &Arc<Tokenizer> {
+        &self.tokenizer
+    }
+
+    /// The server's defaults for what a request leaves unset.
+    pub fn defaults(&self) -> &SamplingDefaults {
+        &self.defaults
+    }
+
+    pub fn vocab_size(&self) -> i64 {
+        self.vocab_size
+    }
+
+    pub fn max_model_len(&self) -> i64 {
+        self.max_model_len
+    }
+
+    /// `get_max_tokens` without `--max-tokens` override (the route sets
+    /// none; the platform limit of CUDA is none): the tokens to generate
+    /// after a prompt of `prompt_len` tokens.
+    pub fn max_tokens(
+        &self,
+        requested: Option<i64>,
+        prompt_len: usize,
+        truncate_prompt_tokens: Option<i64>,
+    ) -> std::result::Result<i64, ClientError> {
+        let mut prompt_len = i64::try_from(prompt_len).unwrap_or(i64::MAX);
+        if let Some(limit) = truncate_prompt_tokens {
+            let limit = if limit < 0 { self.max_model_len } else { limit };
+            prompt_len = prompt_len.min(limit);
+        }
+        if self.max_model_len < prompt_len {
+            return Err(ClientError::new(format!(
+                "Input length ({prompt_len}) exceeds model's maximum context length ({}).",
+                self.max_model_len
+            )));
+        }
+        let rest = self.max_model_len - prompt_len;
+        let wanted = requested.or(self.defaults.max_tokens);
+        Ok(wanted.map_or(rest, |wanted| wanted.min(rest)))
+    }
+
+    /// What the input processor does with finalized parameters.
+    pub fn process(
+        &self,
+        params: SamplingParams,
+    ) -> std::result::Result<SamplingParams, ClientError> {
+        params.verify(self.vocab_size)?;
+        self.complete(params)
+    }
+
+    /// The end-of-text tokens and the tokens of the bad words.
+    pub fn complete(
+        &self,
+        mut params: SamplingParams,
+    ) -> std::result::Result<SamplingParams, ClientError> {
+        params
+            .update_from_generation_config(&self.generation_config, Some(self.eos_token_id))
+            .map_err(|e| ClientError::new(e.message()))?;
+        let words = bad_words::token_ids(&self.tokenizer, &params.bad_words)?;
+        params.set_bad_words_token_ids(
+            words
+                .into_iter()
+                .map(|word| word.into_iter().map(i64::from).collect())
+                .collect(),
+        );
+        Ok(params)
+    }
+
+    /// The parameters of a completions request body's sampling fields for a
+    /// prompt of `prompt_len` tokens.
     pub fn params(&self, body: &Json, prompt_len: usize) -> Result<SamplingParams> {
-        let prompt_len =
-            i64::try_from(prompt_len).map_err(|_| Error::new("prompt of more than 2^63 tokens"))?;
         let requested = match &body["max_tokens"] {
             Json::Null if body.get("max_tokens").is_some() => None,
             Json::Null => Some(COMPLETIONS_MAX_TOKENS),
@@ -89,24 +146,11 @@ impl RouteSampling {
                     .ok_or_else(|| Error::new(format!("max_tokens = {v}")))?,
             ),
         };
-        let max_tokens = server_max_tokens(
-            self.max_model_len,
-            requested,
-            prompt_len,
-            self.defaults.max_tokens,
-        )?;
-        let mut params = self.defaults.completion_params(body, max_tokens)?;
-        params.update_from_generation_config(&self.generation_config, Some(self.eos_token_id))?;
-        let words = bad_words::token_ids(&self.tokenizer, &params.bad_words)
-            .map_err(|e| Error::new(e.to_string()))?;
-        params.set_bad_words_token_ids(
-            words
-                .into_iter()
-                .map(|w| w.into_iter().map(i64::from).collect())
-                .collect(),
-        );
-        params.verify(self.vocab_size)?;
-        Ok(params)
+        let max_tokens = self
+            .max_tokens(requested, prompt_len, None)
+            .map_err(client)?;
+        let params = self.defaults.completion_params(body, max_tokens)?;
+        self.process(params).map_err(client)
     }
 }
 

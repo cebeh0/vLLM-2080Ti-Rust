@@ -45,6 +45,12 @@ pub enum Value {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Dict(Vec<(String, Value)>);
 
+impl AsRef<Dict> for Dict {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
 impl Dict {
     pub fn new() -> Self {
         Self::default()
@@ -52,6 +58,10 @@ impl Dict {
 
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.0.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        self.0.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
     /// The string under `key`, if there is one.

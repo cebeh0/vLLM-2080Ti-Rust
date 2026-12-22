@@ -163,7 +163,7 @@ fn check_full(case: &Json, seen: &Seen) {
     }
     let got = got.unwrap_or_else(|e| panic!("{e}: {case}"));
     assert_eq!(
-        Ids::default().port(&got.message),
+        Ids::default().port(&got.message.with_role("assistant")),
         Ids::default().reference(&case["message"]),
         "{case}"
     );
@@ -204,10 +204,13 @@ fn check_stream(case: &Json, seen: &Seen) {
         assert_eq!(delta, want, "step {i}: {case}");
         assert_eq!(got.finish_reason, step[1].as_str(), "step {i}: {case}");
         match step[2].as_u64() {
-            Some(tokens) => assert_eq!(stream.reasoning_tokens() as u64, tokens, "{i}: {case}"),
-            // The reference fails when it counts the tokens; the port does not.
+            Some(tokens) => {
+                let got = stream.reasoning_tokens();
+                assert_eq!(got.unwrap() as u64, tokens, "{i}: {case}");
+            }
             None => {
-                assert_eq!(stream.reasoning_tokens(), 0, "{i}: {case}");
+                let got = stream.reasoning_tokens();
+                assert!(got.is_err(), "{i}: {case}");
                 count(seen, "error of the count");
             }
         }

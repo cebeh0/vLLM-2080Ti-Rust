@@ -33,7 +33,7 @@ pub struct DeltaToolCall {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct DeltaMessage {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<&'static str>,
+    pub role: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<Option<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,19 +109,35 @@ pub struct ChatMessage {
     pub reasoning: Option<String>,
 }
 
-impl Serialize for ChatMessage {
+impl ChatMessage {
+    /// The message with its role, as a response shows it.
+    pub fn with_role<'a>(&'a self, role: &'a str) -> impl Serialize + 'a {
+        RoleMessage {
+            role,
+            message: self,
+        }
+    }
+}
+
+struct RoleMessage<'a> {
+    role: &'a str,
+    message: &'a ChatMessage,
+}
+
+impl Serialize for RoleMessage<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("role", "assistant")?;
-        map.serialize_entry("content", &self.content)?;
+        let message = self.message;
+        map.serialize_entry("role", self.role)?;
+        map.serialize_entry("content", &message.content)?;
         // Fields of the OpenAI format this server has no values for.
         for field in ["refusal", "audio", "function_call"] {
             map.serialize_entry(field, &())?;
         }
-        if !self.tool_calls.is_empty() {
-            map.serialize_entry("tool_calls", &self.tool_calls)?;
+        if !message.tool_calls.is_empty() {
+            map.serialize_entry("tool_calls", &message.tool_calls)?;
         }
-        map.serialize_entry("reasoning", &self.reasoning)?;
+        map.serialize_entry("reasoning", &message.reasoning)?;
         map.end()
     }
 }

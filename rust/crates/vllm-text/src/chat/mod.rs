@@ -20,6 +20,31 @@ use crate::error::ClientError;
 use crate::pyjson::{Dict, Value};
 use crate::tokenizer::Tokenizer;
 
+/// A message of a request after its validation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Message {
+    pub fields: Dict,
+    /// The reference validates the parts of `content` only while it renders
+    /// them. `content` ends before the first part it refuses; this is the
+    /// error it raises there.
+    pub refused: Option<String>,
+}
+
+impl AsRef<Dict> for Message {
+    fn as_ref(&self) -> &Dict {
+        &self.fields
+    }
+}
+
+impl From<Dict> for Message {
+    fn from(fields: Dict) -> Self {
+        Self {
+            fields,
+            refused: None,
+        }
+    }
+}
+
 /// The fields of a request that shape the prompt, besides its messages.
 #[derive(Debug, Clone)]
 pub struct ChatOptions {
@@ -30,6 +55,8 @@ pub struct ChatOptions {
     pub continue_final_message: bool,
     pub chat_template: Option<String>,
     pub chat_template_kwargs: Dict,
+    /// `--default-chat-template-kwargs` of the server.
+    pub default_chat_template_kwargs: Dict,
 }
 
 impl Default for ChatOptions {
@@ -41,8 +68,57 @@ impl Default for ChatOptions {
             continue_final_message: false,
             chat_template: None,
             chat_template_kwargs: Dict::new(),
+            default_chat_template_kwargs: Dict::new(),
         }
     }
+}
+
+impl ChatOptions {
+    /// `validate_chat_template`: no template comes with a request.
+    pub fn check_template(&self) -> Result<(), ClientError> {
+        let given = |v: Option<&Value>| v.is_some_and(|v| *v != Value::None);
+        if self.chat_template.is_some() || given(self.chat_template_kwargs.get("chat_template")) {
+            return Err(ClientError::new(
+                "Chat template is passed with request, but --trust-request-chat-template is not \
+                 set. Refused request with untrusted chat template.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The keyword arguments of `build_chat_params`: fields of the request
+    /// win over its `chat_template_kwargs`.
+    fn request_kwargs(&self) -> Dict {
+        let mut kwargs = self.chat_template_kwargs.clone();
+        kwargs.insert("continue_final_message", self.continue_final_message.into());
+        if let Some(effort) = self.reasoning_effort.as_deref() {
+            kwargs.insert("reasoning_effort", effort.into());
+            if !self.chat_template_kwargs.contains_key("enable_thinking") {
+                kwargs.insert("enable_thinking", (effort != "none").into());
+            }
+        }
+        kwargs
+    }
+
+    /// `with_defaults` for the parser, which leaves the arguments as they are
+    /// if there are no defaults.
+    pub(crate) fn parser_kwargs(&self) -> Dict {
+        let defaults = &self.default_chat_template_kwargs;
+        if defaults.is_empty() {
+            return self.request_kwargs();
+        }
+        merge_kwargs(defaults.clone(), &self.request_kwargs())
+    }
+}
+
+/// `merge_kwargs`: `None` and "auto" override nothing.
+fn merge_kwargs(mut defaults: Dict, overrides: &Dict) -> Dict {
+    for (key, value) in overrides.iter() {
+        if *value != Value::None && *value != Value::Str("auto".into()) {
+            defaults.insert(key, value.clone());
+        }
+    }
+    defaults
 }
 
 /// A chat request as the engine takes it.
@@ -51,6 +127,8 @@ pub struct RenderedChat {
     pub token_ids: Vec<u32>,
     /// One item per placeholder in `token_ids`, in the same order.
     pub media: Vec<MediaItem>,
+    /// The last message as the encoder got it, for `echo`.
+    pub last_message: Option<Dict>,
 }
 
 /// `Qwen4Renderer`: renders prompts with the checkpoint's chat encoder.
@@ -72,22 +150,15 @@ impl Qwen4Renderer {
     /// `render_messages`.
     pub fn render(
         &self,
-        messages: Vec<Dict>,
+        messages: Vec<Message>,
         options: &ChatOptions,
     ) -> Result<RenderedChat, ClientError> {
-        let given = |v: Option<&Value>| v.is_some_and(|v| *v != Value::None);
-        if options.chat_template.is_some()
-            || given(options.chat_template_kwargs.get("chat_template"))
-        {
-            return Err(ClientError::new(
-                "Chat template is passed with request, but --trust-request-chat-template is not \
-                 set. Refused request with untrusted chat template.",
-            ));
-        }
+        options.check_template()?;
         // Results of tools move before the media are collected, so that both
         // keep the same order.
         let messages = encoder::reorder_tool_results(messages);
         let (conversation, media) = messages::parse(&messages, &self.limits)?;
+        let last_message = conversation.last().cloned();
         let kwargs = Kwargs::new(options)?;
         let segments = encode(conversation, kwargs.tools.as_ref(), &kwargs.encode)?;
         let mut token_ids = Vec::new();
@@ -98,7 +169,11 @@ impl Qwen4Renderer {
         if let Some(max_length) = kwargs.max_length {
             token_ids.truncate(slice_end(token_ids.len(), max_length));
         }
-        Ok(RenderedChat { token_ids, media })
+        Ok(RenderedChat {
+            token_ids,
+            media,
+            last_message,
+        })
     }
 }
 
@@ -112,26 +187,19 @@ struct Kwargs {
 
 impl Kwargs {
     fn new(options: &ChatOptions) -> Result<Self, ClientError> {
-        let user = &options.chat_template_kwargs;
-        // Fields of the request win over `chat_template_kwargs`.
-        let mut kwargs = user.clone();
-        kwargs.insert(
-            "continue_final_message",
-            options.continue_final_message.into(),
-        );
-        if let Some(effort) = options.reasoning_effort.as_deref() {
-            kwargs.insert("reasoning_effort", effort.into());
-            if !user.contains_key("enable_thinking") {
-                kwargs.insert("enable_thinking", (effort != "none").into());
-            }
+        // The request's tools win over the server's defaults, and
+        // `chat_template_kwargs` over both.
+        let mut kwargs = options.default_chat_template_kwargs.clone();
+        if let Some(tools) = options
+            .tools
+            .as_ref()
+            .filter(|tools| **tools != Value::None)
+        {
+            kwargs.insert("tools", tools.clone());
         }
-        // `merge_kwargs` drops None and "auto"; what is left wins over the
-        // request's tools.
-        let mut take = |key: &str| {
-            let value = kwargs.remove(key)?;
-            (value != Value::None && value != Value::Str("auto".into())).then_some(value)
-        };
-        let tools = take("tools").or_else(|| options.tools.clone());
+        let mut kwargs = merge_kwargs(kwargs, &options.request_kwargs());
+        let mut take = |key: &str| kwargs.remove(key).filter(|value| *value != Value::None);
+        let tools = take("tools");
         if take("continue_final_message").is_some_and(|v| v.truthy()) {
             return Err(ClientError::of(
                 "continue_final_message",

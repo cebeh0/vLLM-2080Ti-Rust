@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use vllm_text::chat::{encode, EncodeOptions};
 use vllm_text::params::{TokenizeRequest, TruncationSide};
 use vllm_text::pyjson::{self, Dict, Value};
-use vllm_text::{ChatOptions, ClientError, MediaLimits, Qwen4Renderer, TokenizeParams};
+use vllm_text::{ChatOptions, ClientError, MediaLimits, Message, Qwen4Renderer, TokenizeParams};
 
 const RUN: &str = "p5-text";
 
@@ -223,8 +223,11 @@ fn chat_requests() {
             continue_final_message: case["continue_final_message"].as_bool().unwrap(),
             chat_template: case["chat_template"].as_str().map(str::to_owned),
             chat_template_kwargs: kwargs,
+            default_chat_template_kwargs: Dict::new(),
         };
-        match renderer.render(dicts(&case["messages"]), &options) {
+        let messages = dicts(&case["messages"]);
+        let messages = messages.into_iter().map(Message::from).collect();
+        match renderer.render(messages, &options) {
             Ok(chat) => {
                 assert!(case.get("ids").is_some(), "the reference refuses {case}");
                 assert_eq!(chat.token_ids, ids(&case["ids"]), "{case}");

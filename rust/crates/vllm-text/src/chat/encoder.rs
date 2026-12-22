@@ -185,15 +185,15 @@ fn normalize_messages(
 
 /// Puts each run of `tool` messages into the order of the calls they answer.
 /// A run with an answer to an unknown call stays as it is.
-pub(super) fn reorder_tool_results(messages: Vec<Dict>) -> Vec<Dict> {
-    let mut out: Vec<Dict> = Vec::with_capacity(messages.len());
+pub(super) fn reorder_tool_results<M: AsRef<Dict>>(messages: Vec<M>) -> Vec<M> {
+    let mut out: Vec<M> = Vec::with_capacity(messages.len());
     let mut calls: HashMap<String, usize> = HashMap::new();
     let mut messages = messages.into_iter().peekable();
     while let Some(message) = messages.next() {
-        match message.get_str("role") {
+        match message.as_ref().get_str("role") {
             Some("assistant") => {
                 calls.clear();
-                if let Some(Value::List(list)) = message.get("tool_calls") {
+                if let Some(Value::List(list)) = message.as_ref().get("tool_calls") {
                     for (position, call) in list.iter().enumerate() {
                         let Value::Dict(call) = call else { continue };
                         if let Some(id) = call.get("id").filter(|id| **id != Value::None) {
@@ -205,11 +205,13 @@ pub(super) fn reorder_tool_results(messages: Vec<Dict>) -> Vec<Dict> {
             }
             Some("tool") => {
                 let mut run = vec![message];
-                while let Some(next) = messages.next_if(|next| next.get_str("role") == Some("tool"))
+                while let Some(next) =
+                    messages.next_if(|next| next.as_ref().get_str("role") == Some("tool"))
                 {
                     run.push(next);
                 }
-                let position = |message: &Dict| {
+                let position = |message: &M| {
+                    let message = message.as_ref();
                     let id = message.get("tool_call_id").or_else(|| message.get("id"));
                     let id = id.filter(|id| **id != Value::None)?;
                     calls.get(&id.to_str()).copied()
