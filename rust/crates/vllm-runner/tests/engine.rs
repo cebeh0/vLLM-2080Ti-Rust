@@ -13,7 +13,9 @@
 //!   tokens as forced outputs, in an order of its own; every plan passes
 //!   the ranks' encoding first;
 //! - aborts that arrive while a step runs apply before its output;
-//! - the engine loop serves requests and aborts from its channels.
+//! - the engine loop serves requests and aborts from its channels;
+//! - a parity run's schedule tape repeats: the arrivals read back from the
+//!   port's own tape give the same tape again.
 //!
 //! On the GPUs, rank 0's engine core drives the real runner of route
 //! fp8kv4x on both ranks (`RankExecutor`, `serve_plans`) through a subset
@@ -55,6 +57,9 @@ use vllm_model::{TextConfig, TpRank};
 use vllm_runner::engine::{
     engine_channels, kv_cache_config, run_engine, scheduler_config, serve_plans, EngineCore,
     EngineEvent, EngineRequest, RankExecutor, RequestOutput, StepExecutor, StepHooks,
+};
+use vllm_runner::engine_parity::{
+    run_arrivals, ArrivalRun, PlacedRequest, ScheduleTape, TapeConfig, TapeWriter,
 };
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::plan::RankMessage;
@@ -761,6 +766,99 @@ fn the_engine_loop_serves_its_channels() {
         assert_eq!(finishes[id], [FinishReason::Length], "{id}");
     }
     assert!(!tokens.contains_key("c") && !finishes.contains_key("c"));
+}
+
+/// Runs `requests` with a fresh engine; returns the schedule tape, each
+/// request's tokens and what the driver saw.
+fn taped_run(requests: Vec<PlacedRequest>) -> (Vec<u8>, HashMap<String, Vec<i64>>, ArrivalRun) {
+    let (scheduler, max_model_len) = route_scheduler(667);
+    let mut engine = EngineCore::new(scheduler, StandIn::default(), max_model_len);
+    let mut bytes = Vec::new();
+    let mut tape = TapeWriter::new(&mut bytes);
+    tape.config(&TapeConfig {
+        num_blocks: 667,
+        prefix_caching: true,
+        max_model_len,
+        max_num_seqs: 4,
+        max_num_batched_tokens: 4096,
+        long_prefill_token_threshold: 0,
+    });
+    let mut tokens: HashMap<String, Vec<i64>> = HashMap::new();
+    let run = run_arrivals(&mut engine, requests, &mut tape, |_, outputs, _| {
+        collect(&mut tokens, outputs.to_vec());
+        Ok(())
+    })
+    .unwrap();
+    tape.finish().unwrap();
+    assert!(engine.into_executor().requests.is_empty());
+    (bytes, tokens, run)
+}
+
+#[test]
+fn recorded_arrivals_repeat_the_schedule() {
+    let request = |id: &str| match id {
+        // `twin` finds the blocks of `long` cached, `late` comes to an idle
+        // engine.
+        "long" | "twin" => plain_request(id, 1, 9000, 40),
+        "short" => plain_request(id, 2, 50, 70),
+        "chunks" => plain_request(id, 3, 12_000, 5),
+        _ => plain_request(id, 4, 300, 3),
+    };
+    let place = |id: &str, schedules, updates| PlacedRequest {
+        schedules,
+        updates,
+        request: request(id),
+    };
+    let (tape, tokens, first) = taped_run(vec![
+        place("long", 0, 0),
+        place("short", 1, 0),
+        place("chunks", 9, 8),
+        place("twin", 30, 29),
+        place("late", 100_000, 100_000),
+    ]);
+    assert_eq!(first.forced, ["late"], "let in once the engine was idle");
+    let path = std::env::temp_dir().join(format!("rustport-tape-{}.jsonl", std::process::id()));
+    std::fs::write(&path, &tape).unwrap();
+    let read = ScheduleTape::read(&path);
+    std::fs::remove_file(&path).unwrap();
+    let read = read.unwrap();
+    assert_eq!(read.config.num_blocks, 667);
+    let places: Vec<(&str, u64, u64)> = read
+        .arrivals
+        .iter()
+        .map(|a| (a.request_id.as_str(), a.schedules, a.updates))
+        .collect();
+    assert_eq!(
+        places[..4],
+        [
+            ("long", 0, 0),
+            ("short", 1, 0),
+            ("chunks", 9, 8),
+            ("twin", 30, 29)
+        ]
+    );
+    assert_eq!(places[4], ("late", places[4].1, places[4].1), "idle");
+    let replayed = |shift: u64| {
+        read.arrivals
+            .iter()
+            .map(|a| {
+                let shift = if a.request_id == "chunks" { shift } else { 0 };
+                place(&a.request_id, a.schedules + shift, a.updates + shift)
+            })
+            .collect::<Vec<_>>()
+    };
+    let (again, same_tokens, second) = taped_run(replayed(0));
+    assert!(second.forced.is_empty(), "{:?}", second.forced);
+    assert_eq!(
+        (second.schedules, second.updates),
+        (first.schedules, first.updates)
+    );
+    assert_eq!(same_tokens, tokens);
+    assert!(again == tape, "the repeated run's tape differs");
+    // One step later is another schedule with the same tokens.
+    let (shifted, same_tokens, _) = taped_run(replayed(1));
+    assert!(shifted != tape, "a later arrival left no trace");
+    assert_eq!(same_tokens, tokens);
 }
 
 /// Scenarios of route 4x262K on the ranks: aborts, continuations, edge
