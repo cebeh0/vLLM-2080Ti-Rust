@@ -896,3 +896,11 @@ Auf 4×262K reicht schon der Hauptsatz mit 256 000 Token nahe an die Grenze.
 - **Text:** Die Anfragen kommen als Token-IDs. Tokenizer, Chat-Encoding, Stoppstrings und Parser folgen in den Bausteinen 7 bis 9.
 
 Offen aus §11.6 bleiben der Speicherrand des Servers, die NVFP4-KV-Route in der Engine, `align` auf 1×1M und die Blockzahl der TP4-Routen. Die beiden Punkte für Baustein 6 sind erledigt.
+
+### 12.5 Regression
+
+Workspace auf ki-rig, Stand der Crates a687de7887:
+
+- `cargo test --release`: 39 Testprogramme und 5 Doc-Test-Abschnitte, alle 192 Tests grün. `vllm-core` und `vllm-loader` liefen ohne GPU, `vllm-sys`, `vllm-model` und `vllm-runner` danach mit `--test-threads=1` auf beiden GPUs.
+- `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+- Der erste Port-Lauf auf 4×262K lief vor der Korrektur der Top-Logprobs (§12.3). Er ist mit dem korrigierten Port wiederholt; die Tabellen in §12.2 nennen die Wiederholung.
