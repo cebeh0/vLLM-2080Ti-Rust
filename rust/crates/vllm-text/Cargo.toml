@@ -4,7 +4,7 @@
 
 [package]
 name = "vllm-text"
-description = "Text side of the server (vLLM renderers and tokenizers): BPE tokenizer and Qwen4 chat encoding"
+description = "Text side of the server (vLLM renderers, tokenizers and output processor): BPE tokenizer, Qwen4 chat encoding, detokenizer, stop strings, logprobs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -18,9 +18,11 @@ base64 = "0.22"
 # its backtracking limit decide token ids and errors, so the version is fixed.
 # Cargo.lock holds the matching regex-automata 0.4.18 and regex-syntax 0.8.11.
 fancy-regex = "=0.19.0"
+serde = { version = "1", features = ["derive"] }
+vllm-core = { path = "../vllm-core" }
 
 [dev-dependencies]
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 
 [lints]

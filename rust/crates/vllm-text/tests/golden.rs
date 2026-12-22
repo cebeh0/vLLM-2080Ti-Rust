@@ -9,58 +9,17 @@
 //! (`scripts/cargo-in-reference.sh` sets both). Best run with `--release`:
 //! the sweep tokenizes every code point.
 
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+mod common;
 
+use common::{assert_error, golden, ids, in_parallel, lines, tokenizer};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use vllm_text::chat::{encode, EncodeOptions};
 use vllm_text::params::{TokenizeRequest, TruncationSide};
 use vllm_text::pyjson::{self, Dict, Value};
-use vllm_text::{ChatOptions, ClientError, MediaLimits, Qwen4Renderer, TokenizeParams, Tokenizer};
+use vllm_text::{ChatOptions, ClientError, MediaLimits, Qwen4Renderer, TokenizeParams};
 
-fn env(name: &str) -> PathBuf {
-    std::env::var(name)
-        .unwrap_or_else(|_| panic!("{name} (run through scripts/cargo-in-reference.sh)"))
-        .into()
-}
-
-fn golden(file: &str) -> String {
-    let path = env("RUSTPORT_GOLDEN_DIR").join("p5-text/out").join(file);
-    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
-}
-
-fn lines(file: &str, count: usize) -> Vec<Json> {
-    let cases: Vec<Json> = golden(file)
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(cases.len(), count, "{file}");
-    cases
-}
-
-fn tokenizer() -> &'static Arc<Tokenizer> {
-    static TOKENIZER: OnceLock<Arc<Tokenizer>> = OnceLock::new();
-    TOKENIZER.get_or_init(|| {
-        let dir = env("RUSTPORT_MODEL_DIR");
-        Arc::new(Tokenizer::from_dir(Path::new(&dir)).unwrap())
-    })
-}
-
-/// Splits `items` over the cores and runs `check` on each part.
-fn in_parallel<T: Sync>(items: &[T], check: impl Fn(&[T]) + Sync) {
-    let threads = std::thread::available_parallelism().map_or(1, usize::from);
-    std::thread::scope(|scope| {
-        for part in items.chunks(items.len().div_ceil(threads)) {
-            scope.spawn(|| check(part));
-        }
-    });
-}
-
-fn ids(v: &Json) -> Vec<u32> {
-    let list = v.as_array().unwrap_or_else(|| panic!("not ids: {v}"));
-    list.iter().map(|id| id.as_u64().unwrap() as u32).collect()
-}
+const RUN: &str = "p5-text";
 
 fn hash_ids(hash: &mut Sha256, ids: &[u32]) {
     for id in ids {
@@ -91,14 +50,9 @@ fn dicts(v: &Json) -> Vec<Dict> {
         .collect()
 }
 
-fn assert_error(got: &ClientError, want: &Json, context: &dyn std::fmt::Display) {
-    assert_eq!(got.message, want["message"].as_str().unwrap(), "{context}");
-    assert_eq!(got.parameter, want["parameter"].as_str(), "{context}");
-}
-
 #[test]
 fn vocabulary() {
-    let want: Json = serde_json::from_str(&golden("tokenizer.json")).unwrap();
+    let want: Json = serde_json::from_str(&golden(RUN, "tokenizer.json")).unwrap();
     let tok = tokenizer();
     assert_eq!(tok.vocab_size() as u64, want["len"].as_u64().unwrap());
     assert_eq!(
@@ -132,7 +86,7 @@ fn vocabulary() {
 /// Every code point in six surroundings: the Unicode tables of the split.
 #[test]
 fn code_points() {
-    let want: Json = serde_json::from_str(&golden("tokenizer.json")).unwrap();
+    let want: Json = serde_json::from_str(&golden(RUN, "tokenizer.json")).unwrap();
     let rows: Vec<(u32, &str)> = (0..)
         .step_by(0x400)
         .zip(want["sweep_sha256"].as_array().unwrap())
@@ -155,7 +109,7 @@ fn code_points() {
 
 #[test]
 fn character_classes() {
-    let want: Json = serde_json::from_str(&golden("tokenizer.json")).unwrap();
+    let want: Json = serde_json::from_str(&golden(RUN, "tokenizer.json")).unwrap();
     let space: Vec<u32> = (0..0x110000)
         .filter(|&cp| char::from_u32(cp).is_some_and(pyjson::is_space))
         .collect();
@@ -171,7 +125,7 @@ fn character_classes() {
 #[test]
 fn decoding() {
     let tok = tokenizer();
-    for case in lines("decode.jsonl", 6000) {
+    for case in lines(RUN, "decode.jsonl", 6000) {
         let ids = ids(&case["ids"]);
         assert_eq!(
             tok.decode(&ids).unwrap(),
@@ -200,7 +154,7 @@ fn decoding() {
 
 #[test]
 fn encoding() {
-    let cases = lines("encode.jsonl", 20_026);
+    let cases = lines(RUN, "encode.jsonl", 20_026);
     in_parallel(&cases, |cases| {
         for case in cases {
             let text = case["text"].as_str().unwrap();
@@ -214,7 +168,7 @@ fn encoding() {
 
 #[test]
 fn long_texts() {
-    let cases = lines("long.jsonl", 23);
+    let cases = lines(RUN, "long.jsonl", 23);
     let errors = cases.iter().filter(|c| c.get("error").is_some()).count();
     assert_eq!(errors, 1);
     std::thread::scope(|scope| {
@@ -252,7 +206,7 @@ fn long_texts() {
 fn chat_requests() {
     let renderer = Qwen4Renderer::new(tokenizer().clone(), MediaLimits::default());
     let (mut prompts, mut errors, mut invalid, mut media) = (0, 0, 0, 0);
-    for case in lines("render.jsonl", 1054) {
+    for case in lines(RUN, "render.jsonl", 1054) {
         if case.get("invalid").is_some() {
             invalid += 1;
             continue;
@@ -306,7 +260,7 @@ fn chat_requests() {
 /// request cannot have, and the segments themselves.
 #[test]
 fn chat_segments() {
-    for case in lines("encoder.jsonl", 78) {
+    for case in lines(RUN, "encoder.jsonl", 78) {
         let Some(Value::Dict(mut kwargs)) = python(&case["kwargs"]) else {
             panic!("kwargs of {case}");
         };
@@ -341,7 +295,7 @@ fn chat_segments() {
 #[test]
 fn prompt_lengths() {
     let mut checked = 0;
-    for case in lines("prompt.jsonl", 2400) {
+    for case in lines(RUN, "prompt.jsonl", 2400) {
         // No route of the server pads.
         if !case["pad_prompt_tokens"].is_null() {
             continue;
@@ -383,7 +337,7 @@ fn prompt_lengths() {
 
 #[test]
 fn json_values() {
-    for case in lines("json.jsonl", 8073) {
+    for case in lines(RUN, "json.jsonl", 8073) {
         let text = case["text"].as_str().unwrap();
         match pyjson::loads(text) {
             Ok(value) => assert_eq!(

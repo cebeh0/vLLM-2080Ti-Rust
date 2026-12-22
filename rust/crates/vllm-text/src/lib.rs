@@ -3,21 +3,29 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The text side of the server, after the reference's `vllm/tokenizers`,
-//! `vllm/renderers` and the Python files of the Qwen4 checkpoint
-//! (Phase 5, Baustein 7): the BPE tokenizer with the checkpoint's special
-//! tokens, and the chat encoding that turns messages into token ids.
+//! `vllm/renderers`, the frontend part of `vllm/v1/engine` and the Python
+//! files of the Qwen4 checkpoint: the BPE tokenizer with the checkpoint's
+//! special tokens and the chat encoding that turns messages into token ids
+//! (Phase 5, Baustein 7); the way back from the engine's tokens to text with
+//! stop strings, logprobs and usage (Baustein 8).
 //!
 //! Pure CPU code without I/O except for loading the vocabulary. Values that
 //! come from a request keep Python's semantics ([`pyjson`]), because the
 //! reference prints them into the prompt with `json.dumps`.
 
+pub mod bad_words;
 pub mod chat;
+mod detokenizer;
 mod error;
+pub mod logprobs;
+pub mod output;
 pub mod params;
 pub mod pyjson;
+pub mod response;
 pub mod tokenizer;
 
 pub use chat::{ChatOptions, MediaItem, MediaLimits, Modality, Qwen4Renderer, RenderedChat};
 pub use error::ClientError;
+pub use output::{EngineOutput, OutputParams, OutputProcessor, RequestOutput};
 pub use params::TokenizeParams;
 pub use tokenizer::{Tokenizer, TokenizerError};

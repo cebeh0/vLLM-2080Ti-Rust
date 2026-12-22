@@ -69,6 +69,7 @@ pub struct Tokenizer {
     ranks: HashMap<Box<[u8]>, u32>,
     special: HashMap<String, u32>,
     longest_special: usize,
+    added_ids: Vec<u32>,
     all_special_ids: Vec<u32>,
     eos_token_id: u32,
     pad_token_id: u32,
@@ -125,6 +126,7 @@ impl Tokenizer {
                 .collect(),
             tokens,
             ranks,
+            added_ids: config.added_ids,
             all_special_ids: config.all_special_ids,
             eos_token_id: config.eos_token_id,
             pad_token_id: config.pad_token_id,
@@ -148,6 +150,12 @@ impl Tokenizer {
     /// the reference's order. Not every special token is one of them.
     pub fn all_special_ids(&self) -> &[u32] {
         &self.all_special_ids
+    }
+
+    /// Whether the checkpoint names the token (`added_tokens_decoder`). The
+    /// reserved special tokens are none of these.
+    pub fn is_added(&self, id: u32) -> bool {
+        self.added_ids.contains(&id)
     }
 
     /// The most characters one token can stand for.
@@ -327,6 +335,7 @@ fn base_tokens(text: &str) -> Result<Vec<Box<[u8]>>, String> {
 struct Config {
     /// Names of the special tokens, from the first id behind the vocabulary.
     special: Vec<String>,
+    added_ids: Vec<u32>,
     all_special_ids: Vec<u32>,
     eos_token_id: u32,
     pad_token_id: u32,
@@ -344,13 +353,17 @@ impl Config {
         let Some(Value::Dict(added)) = config.get("added_tokens_decoder") else {
             return Err("no added_tokens_decoder".into());
         };
+        let mut added_ids = Vec::with_capacity(added.len());
         for (id, token) in added.iter() {
-            let slot = id
+            let (slot, id) = id
                 .parse::<u32>()
                 .ok()
-                .and_then(|id| id.checked_sub(first_special))
-                .and_then(|at| special.get_mut(at as usize))
+                .and_then(|id| {
+                    let at = id.checked_sub(first_special)?;
+                    Some((special.get_mut(at as usize)?, id))
+                })
                 .ok_or_else(|| format!("added token {id} is not a special token"))?;
+            added_ids.push(id);
             let Value::Dict(token) = token else {
                 return Err(format!("added token {id} is not an object"));
             };
@@ -417,6 +430,7 @@ impl Config {
         }
         Ok(Self {
             special,
+            added_ids,
             all_special_ids,
             eos_token_id,
             pad_token_id,
