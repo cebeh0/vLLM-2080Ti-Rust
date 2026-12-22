@@ -711,8 +711,8 @@ fn integer(input: &Value, ge: Option<i64>, le: Option<i64>, state: &mut State) -
                     }
                     Value::Float(number) if fits_i64(*number) => (*number as i64).to_string(),
                     Value::Float(_) => return Err(too_big()),
+                    Value::Str(text) if starts_too_long(text) => return Err(too_big()),
                     Value::Str(text) => match digits_of(text) {
-                        Some(digits) if digits.len() > 4300 => return Err(too_big()),
                         Some(digits) => digits,
                         None => return Err(error(
                             "int_parsing",
@@ -759,28 +759,53 @@ fn integer(input: &Value, ge: Option<i64>, le: Option<i64>, state: &mut State) -
     Ok(Out::Value(Value::Int(digits)))
 }
 
-/// The digits of an integer written as text: with a sign, with single
-/// underscores, or with zeros behind a point.
+/// The most digits an integer in a text may have.
+const MAX_INT_DIGITS: usize = 4300;
+
+/// Whether the text starts like a JSON integer with too many digits, whatever
+/// follows. That is the first thing pydantic-core tries.
+fn starts_too_long(text: &str) -> bool {
+    let text = text.strip_prefix('-').unwrap_or(text);
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    digits > MAX_INT_DIGITS && !text.starts_with('0')
+}
+
+/// The digits of an integer written as text, as pydantic-core cleans it up:
+/// with a sign, with single underscores, with zeros behind a point. In front
+/// may be zeros and any underscores between them; even a minus may follow.
 fn digits_of(text: &str) -> Option<String> {
     let text = text.trim();
     let (sign, text) = match text.strip_prefix('-') {
         Some(rest) => ("-", rest),
         None => ("", text.strip_prefix('+').unwrap_or(text)),
     };
+    let text = match text.bytes().next()? {
+        b'0' => {
+            let rest = text.trim_start_matches(['0', '_']);
+            match rest.bytes().next() {
+                Some(b'1'..=b'9' | b'-') => rest,
+                // The last zero stays.
+                _ => &text[text.len() - rest.len() - 1..],
+            }
+        }
+        b'1'..=b'9' => text,
+        _ => return None,
+    };
     let whole = match text.split_once('.') {
         Some((whole, zeros)) if !zeros.is_empty() && zeros.bytes().all(|b| b == b'0') => whole,
         Some(_) => return None,
         None => text,
     };
-    let digits = without_underscores(whole)?;
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+    let number = without_underscores(&format!("{sign}{whole}"))?;
+    let digits = number.strip_prefix('-').unwrap_or(&number);
+    let read = match digits.bytes().next()? {
+        b'0' => digits.len() == 1,
+        _ => digits.len() <= MAX_INT_DIGITS && digits.bytes().all(|b| b.is_ascii_digit()),
+    };
+    if digits == "0" {
+        return Some("0".to_owned());
     }
-    let digits = digits.trim_start_matches('0');
-    Some(match digits {
-        "" => "0".to_owned(),
-        digits => format!("{sign}{digits}"),
-    })
+    read.then_some(number)
 }
 
 fn without_underscores(text: &str) -> Option<String> {
@@ -793,8 +818,9 @@ fn float(input: &Value, state: &mut State) -> Validated {
         Value::Float(_) => return Ok(Out::Value(input.clone())),
         Value::Str(text) => {
             state.floor(Exactness::Lax);
-            without_underscores(text.trim())
-                .and_then(|text| text.parse().ok())
+            let plain = text.trim().parse().ok();
+            plain
+                .or_else(|| without_underscores(text)?.parse().ok())
                 .ok_or_else(|| {
                     error(
                         "float_parsing",

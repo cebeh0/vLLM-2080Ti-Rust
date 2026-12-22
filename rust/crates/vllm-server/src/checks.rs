@@ -490,12 +490,10 @@ fn has_non_text_content(messages: Option<&Value>) -> bool {
                 let Value::Dict(part) = part else {
                     return false;
                 };
+                // A type that is no text does not get past the schema.
+                let kind = part.get_str("type");
                 MEDIA_KEYS.iter().any(|key| part.contains_key(key))
-                    || match part.get("type") {
-                        None => false,
-                        Some(Value::Str(kind)) => !TEXT_PART_TYPES.contains(&kind.as_str()),
-                        Some(_) => true,
-                    }
+                    || kind.is_some_and(|kind| !TEXT_PART_TYPES.contains(&kind))
             }),
             _ => false,
         };

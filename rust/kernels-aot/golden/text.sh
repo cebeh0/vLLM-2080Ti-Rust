@@ -22,8 +22,8 @@ case $SCRIPT in
   text.py) ALL=(tokens encode chat json) ;;
   output.py) ALL=(text stop logprobs words) ;;
   chat_parser.py) ALL=(full stream lag args request) ;;
-  http_server.py) ALL=(schema check-chat check-chat2 check-completion check-tokenize check-detokenize
-                       serve-launcher serve-tools serve-plain misc) ;;
+  http_server.py) ALL=(schema numbers check-chat check-chat2 check-completion check-tokenize check-detokenize
+                       serve-launcher serve-tools serve-plain long misc) ;;
   *) echo "unknown script $SCRIPT" >&2; exit 64 ;;
 esac
 (( ${#PARTS[@]} > 0 )) || PARTS=("${ALL[@]}")

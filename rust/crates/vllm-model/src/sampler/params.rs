@@ -326,15 +326,18 @@ impl SamplingParams {
         in_vocab("logit_bias", &mut self.logit_bias.iter().map(|&(t, _)| t))?;
         in_vocab("stop_token_ids", &mut self.stop_token_ids.iter().copied())?;
         if let Some(allowed) = &self.allowed_token_ids {
-            let refused = |message: &str| {
-                Err(ClientError::of("allowed_token_ids", message)
-                    .with_value(format!("{allowed:?}")))
+            let refused = |message: &str, ids: &[i64]| {
+                Err(ClientError::of("allowed_token_ids", message).with_value(format!("{ids:?}")))
             };
             if allowed.is_empty() {
-                return refused("allowed_token_ids is not None and empty!");
+                return refused("allowed_token_ids is not None and empty!", allowed);
             }
-            if !outside(&mut allowed.iter().copied()).is_empty() {
-                return refused("allowed_token_ids contains out-of-vocab token id!");
+            let invalid = outside(&mut allowed.iter().copied());
+            if !invalid.is_empty() {
+                return refused(
+                    "allowed_token_ids contains out-of-vocab token id!",
+                    &invalid,
+                );
             }
         }
         Ok(())

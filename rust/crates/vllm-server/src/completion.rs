@@ -81,9 +81,7 @@ pub(crate) async fn create(
                 .int("prompt_logprobs")
                 .or(answer.logprobs.filter(|_| answer.echo)),
             skip_special_tokens: request.boolean("skip_special_tokens").unwrap_or(true),
-            spaces_between_special_tokens: request
-                .boolean("spaces_between_special_tokens")
-                .unwrap_or(true),
+            spaces_between_special_tokens: request.flag("spaces_between_special_tokens"),
         };
         samplings.push(Sampling::new(request, asked, &service.route)?);
     }

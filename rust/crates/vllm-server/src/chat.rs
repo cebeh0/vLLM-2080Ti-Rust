@@ -74,9 +74,7 @@ pub(crate) async fn create(
     }
 
     let mut skip_special_tokens = request.boolean("skip_special_tokens").unwrap_or(true);
-    let mut spaces_between_special_tokens = request
-        .boolean("spaces_between_special_tokens")
-        .unwrap_or(true);
+    let mut spaces_between_special_tokens = request.flag("spaces_between_special_tokens");
     service.parsers.adjust_output(
         mode,
         &mut skip_special_tokens,
@@ -84,7 +82,7 @@ pub(crate) async fn create(
         request.sets("spaces_between_special_tokens"),
     );
 
-    let include_reasoning = request.boolean("include_reasoning").unwrap_or(true);
+    let include_reasoning = request.flag("include_reasoning");
     let parser = ParserRequest::new(
         mode,
         &options,
@@ -157,7 +155,7 @@ fn options(service: &Service, request: &ValidRequest) -> ChatOptions {
     ChatOptions {
         tools: request.get("tools").cloned(),
         reasoning_effort: request.text("reasoning_effort").map(str::to_owned),
-        add_generation_prompt: request.boolean("add_generation_prompt").unwrap_or(true),
+        add_generation_prompt: request.flag("add_generation_prompt"),
         continue_final_message: request.flag("continue_final_message"),
         chat_template: request.text("chat_template").map(str::to_owned),
         chat_template_kwargs: request
@@ -349,7 +347,7 @@ impl Answer {
                 true => Some(decode(service.tokenizer(), prompt)?),
                 false => None,
             },
-            include_reasoning: request.boolean("include_reasoning").unwrap_or(true),
+            include_reasoning: request.flag("include_reasoning"),
             parser,
         })
     }

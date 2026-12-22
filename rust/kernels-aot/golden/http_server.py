@@ -11,11 +11,14 @@ gives back prescribed outputs, step by step. The parts run on their own, so
 
   schema           OUT/schema.json         the request models as pydantic-core
                                            validates them
+  numbers          OUT/numbers.jsonl       numbers written as text -> the number
+                                           or the kind of the error
   check-<route>    OUT/check-<route>.jsonl  request bodies -> the refusal, or the
                                            validated fields
   serve-<config>   OUT/serve-<config>.jsonl requests with the core's outputs ->
                                            what the core got and what the
                                            client got, chunk by chunk
+  long             OUT/long.jsonl          prompts at the limit of the context
   misc             OUT/misc.jsonl          the other routes, headers and methods
 
 Ids, times and the hash in `system_fingerprint` differ from run to run; they
@@ -289,6 +292,38 @@ def part_schema(args):
     print(f"schema.json: {len(text)} bytes written")
 
 
+# ---------------------------------------------------------------- numbers
+
+
+def part_numbers(args):
+    """Every short text over the characters of a number, and long ones around
+    the limit for the digits of an integer."""
+    from itertools import product
+
+    from pydantic import TypeAdapter, ValidationError
+
+    full = "9" * 4300
+    long = [sign + zeros + full + more for sign in ("", "-", "+", " ", " -", "--", "-_") for zeros in ("", "0", "0_", "00000")
+            for more in ("", "9", ".0", "9.0", ".5", "9.5", "_9", "9_9", " ", "9 ", "x", "9x", "9_", "e5", "9e5")]
+    long += [sign + text for sign in ("", "-") for text in (
+        "0" * 4300, "0" * 4301, "0" * 5000 + "1", "1" + "0" * 4299, "1" + "0" * 4300, "1." + "0" * 5000, "_".join(full), "_".join(full + "9"))]
+    spaces = [f"{a}1{b}" for c in "\t\n\x0b\x0c\r\x1c\x1f\x85\u00a0\u1680\u180e\u2003\u200b\u2028\u202f\u205f\u3000\ufeff" for a, b in ((c, ""), ("", c))]
+    words = [sign + word for sign in ("", "-", "+", "_") for word in (
+        "inf", "Inf", "INF", "infinity", "iNfinity", "infinit", "nan", "NaN", "nan1", "1e400", "1e-400", "1_0.5", "1e1_0", "1_e1", "0x10", "1f", "1.7976931348623159e308")]
+    kinds = {"int": (int, "01_.-+ ", long + spaces), "float": (float, "01_.-+e ", words + spaces)}
+    with open(args.out / "numbers.jsonl", "w") as f:
+        for kind, (cls, letters, texts) in kinds.items():
+            adapter = TypeAdapter(cls)
+            texts = ["".join(t) for n in range(6) for t in product(letters, repeat=n)] + texts
+            for text in texts:
+                try:
+                    got = repr(adapter.validate_python(text))
+                except ValidationError as e:
+                    got = e.errors()[0]["type"]
+                f.write(json.dumps([kind, text, got]) + "\n")
+            print(f"{kind}: {len(texts)} cases")
+
+
 # ------------------------------------------------------------------ check
 
 BIG = 10**400
@@ -297,7 +332,7 @@ SCALARS = [
     2.0, 1e300, float("nan"), float("inf"), float("-inf"), 1e22, 123456789012345680.0,
     "", "x", "1", "0", "-1", " 7 ", "1.0", "1.5", "+3", "1_000", "0x10", "1e3", "true", "false", "True", "yes", "no", "on", "off",
     "t", "f", "y", "n", "nan", "inf", "auto", "none", "required", "function", "text", "left", "right", "high", "NaN", "é中😀", "a\nb'c\"",
-    "z" * 250, "١٢", "9" * 5000,
+    "z" * 250, "١٢", "9" * 5000, "9" * 4300, "-" + "9" * 4300, "9" * 4301,
 ]
 BOXES = [[], {}, [1], ["a"], [1, "a"], [[1, 2], [3]], ["a", 1.5], {"a": 1}, {"a": "b"}, [None], [{}], {"1": 2.0}, [True], [1.0], ["1"],
          [1.5], ["a", "b", "c", "d"], ["a", "b", "c", "d", "e"], {"a": {"b": 1}}, {"a": [1, "x", 2.5]}, {"a": None}, {"name": "f"},
@@ -522,6 +557,38 @@ class Bodies:
         return body
 
 
+def edge_bodies(name, valid):
+    """What the random bodies meet too seldom."""
+    if name not in ("chat", "completion"):
+        return
+    for salt in ("", "x", "é" * 1024, "x" * 1025):
+        yield {**valid, "cache_salt": salt}
+    for length in (*range(840, 880), 3000):  # the text of an error ends after 1 000 characters
+        yield {**valid, "logit_bias": {"k" * length: "x"}}
+    if name == "completion":
+        for count in (1024, 1025):  # the most prompts of a request
+            yield {"prompt": ["x"] * count}
+            yield {"prompt": [[1]] * count}
+            yield {"prompt": [1] * count}
+            yield {"prompt": None, "prompt_embeds": ["AA"] * count}
+            yield {"prompt": ["x"] * count, "prompt_embeds": ["AA"] * 2}
+        return
+    # Prompt ids of a chat count only if it has nothing but text.
+    ids = {"kv_transfer_params": {"prompt_token_ids": [1, 2], "a": 1}}
+    contents = ["x", None, [], ["x"], [{"text": "x"}], [{"type": "text", "text": "x"}], [{"type": "text", "text": "x"}, {"type": "image_url", "image_url": {"url": "x"}}]]
+    contents += [[{"type": kind, "text": "x", "refusal": "x", "thinking": "x", "name": "f", "closed": True}] for kind in (
+        "text", "refusal", "input_text", "output_text", "thinking", "tool_reference", "other", "")]
+    for key in ("audio_embeds", "audio_url", "image_embeds", "image_pil", "image_url", "input_audio", "input_image", "prompt_embeds", "video_embeds",
+                "video_url", "refusal", "thinking", "file"):
+        contents += [[{key: value}] for value in ("AA", {"url": "x"}, None)] + [[{"type": "text", "text": "x", key: "AA"}]]
+    for role in ("user", "assistant", "developer"):
+        for content in contents:
+            yield {"messages": [{"role": "user", "content": "x"}, {"role": role, "content": content}], **ids}
+    for field in ("reasoning", "reasoning_content", "thinking"):
+        for value in ({"type": "prompt_embeds", "data": "AA"}, {"type": "text", "text": "x"}, {"type": "prompt_embeds"}, "x", None):
+            yield {"messages": [{"role": "assistant", "content": "x", field: value}, {"role": "user", "content": "x"}], **ids}
+
+
 def raw_bodies(valid):
     """Bodies that are no JSON object, with the content types that may come."""
     text = json.dumps(valid)
@@ -644,6 +711,7 @@ def part_check(args, name):
             valid = {"chat": {"messages": [{"role": "user", "content": "x"}]}, "completion": {"prompt": "x"},
                      "tokenize": {"prompt": "x"}, "detokenize": {"tokens": [1]}}[name]
             cases += raw_bodies(valid)
+            cases += [(json.dumps(body).encode(), [("content-type", "application/json")]) for body in edge_bodies(name, valid)]
         for _ in range(count):
             text = json.dumps(body_of(), ensure_ascii=rng.random() < 0.7)
             if rng.random() < 0.01:  # lone surrogates
@@ -895,7 +963,7 @@ class Requests:
             "return_token_ids": (True, True, False, None), "return_tokens_as_token_ids": (True, False), "session_id": ("s",),
             "truncate_prompt_tokens": (-1, 3, 5), "truncation_side": ("left", "right"),
             "kv_transfer_params": (None, {}, {"a": 1}, *[{"prompt_token_ids": ids} for ids in (
-                [5, 6, 700], [248045, 8678, 198, 248068], None, [], [-1], [300000], [True], ["5"], [2.0], "x", 5)]),
+                [5, 6, 700], [248045, 8678, 198, 248068], [0, 5], None, [], [-1], [5, 300000, 6], [True], ["5"], [2.0], "x", 5)]),
             "return_token_offsets": (True, False), "mm_payload": ("none",), "structured_outputs": (None,),
         }
         if self.config != "plain":
@@ -904,11 +972,11 @@ class Requests:
             body[name] = rng.choice(choices[name])
         bad = {
             "temperature": (-1, 3, 1e400), "top_p": (0, 1.5, -0.5), "top_k": (-2,), "min_p": (-0.1, 1.2), "presence_penalty": (3, -2.5),
-            "frequency_penalty": (-3,), "repetition_penalty": (0, -1), "min_tokens": (-1, 10**6), "stop_token_ids": ([-1], [300000]),
-            "logit_bias": ({"300000": 1}, {"x": 1}, {"-1": 1, "-2": 3}), "allowed_token_ids": ([], [300000]), "bad_words": ([""], [" "]),
-            "stop": ("", ["a", ""]), "n": (0, -1), "seed": (2**62,), "priority": (3,), "thinking_token_budget": (5,),
+            "frequency_penalty": (-3,), "repetition_penalty": (0, -1), "min_tokens": (-1, 10**6), "stop_token_ids": ([-1], [300000], [5, 300000]),
+            "logit_bias": ({"300000": 1}, {"x": 1}, {"-1": 1, "-2": 3}), "allowed_token_ids": ([], [300000], [6, 300000, 5]), "bad_words": ([""], [" "]),
+            "stop": ("", ["a", ""]), "n": (0, -1, 16385), "vllm_xargs": ({"a": 2**64}, {"a": -2**63 - 1}, {"a": 2**64 - 1}, {"a": [1, 2**70]}), "seed": (2**62,), "priority": (3,), "thinking_token_budget": (5,),
             "truncate_prompt_tokens": (MAX_LEN + 1, MAX_LEN), "max_tokens": (MAX_LEN + 5, -1), "model": ("andere", 'x"y'),
-            "prompt_logprobs": (-1, 21), "logprob_token_ids": ([300000], [5] * 200, [-3]), "suffix": ("x", ""),
+            "stream_interval": (0, -1), "prompt_logprobs": (-1, 21), "logprob_token_ids": ([300000], [5] * 200, [-3], [5, 300000]), "suffix": ("x", ""),
             "cache_salt": ("x",), "truncation_side": ("right",),
         }
         if rng.random() < 0.12:
@@ -929,7 +997,7 @@ class Requests:
         elif rng.random() < 0.1:
             body["stream"] = rng.choice((False, None))
         if rng.random() < 0.3 and "n" not in body:
-            body["n"] = rng.choice((1, 2, 3))
+            body["n"] = rng.choice((1, 2, 3, 2, 3, None))
         if rng.random() < 0.3 and "stop" not in body:
             body["stop"] = pick_stops(rng, self.text()) or rng.choice(("e", None, []))
         return body
@@ -946,7 +1014,7 @@ class Requests:
         else:
             prompt = [self.text() for _ in range(rng.choice((1, 2)))]
         if rng.random() < 0.02:
-            prompt = rng.choice(([], [[]], [300000], [[1], []], [2**40], [248320], ["", "x"], [-5]))
+            prompt = rng.choice(([], [[]], [300000], [[1], []], [2**40], [7, 300000, 7], [7, -5, 8], [248320], ["", "x"], [-5]))
         body = {"prompt": prompt}
         if rng.random() < 0.6:
             body["max_tokens"] = rng.choice((1, 5, 100, None) if rng.random() < 0.97 else (0,))
@@ -1002,6 +1070,8 @@ class Requests:
             body[rng.choice(("mm_processor_kwargs", "media_io_kwargs"))] = rng.choice(({"image": {"a": 1}}, {}))
         if rng.random() < 0.01:
             body["chat_template"] = "{{ x }}"
+            if rng.random() < 0.5:
+                body["mm_processor_kwargs"] = {"image": {"a": 1}}
         if rng.random() < 0.01:
             body["continue_final_message"], body["add_generation_prompt"] = True, False
         if rng.random() < 0.03:
@@ -1033,6 +1103,8 @@ class Requests:
                 body["continue_final_message"], body["add_generation_prompt"] = True, False
             if rng.random() < 0.05:
                 body["chat_template"] = "x"
+            if rng.random() < 0.05 or "chat_template" in body and rng.random() < 0.5:
+                body["mm_processor_kwargs"] = rng.choice(({"image": {"a": 1}}, {}))
         if rng.random() < 0.4:
             body["return_token_strs"] = rng.choice((True, True, False, None))
         if rng.random() < 0.5:
@@ -1098,6 +1170,40 @@ def part_serve(args, config, count):
 # ------------------------------------------------------------------- misc
 
 
+def part_long(args):
+    """`count` is how often the token 5 stands in the prompt; it is not
+    written out in the golden."""
+    async def run():
+        out = Out(args.out / "long.jsonl")
+        server = await Server.start(server_args(args.model, CONFIGS["launcher"]))
+        json_type = ("content-type", "application/json")
+        for path in ("/v1/completions", "/v1/chat/completions"):
+            for count in (MAX_LEN - 2, MAX_LEN - 1, MAX_LEN, MAX_LEN + 1):
+                for fields in ({}, {"max_tokens": 1}, {"max_tokens": 2}, {"max_tokens": 1, "stream": True}, {"max_tokens": 0}, {"max_tokens": 0, "echo": True},
+                               {"truncate_prompt_tokens": -1}, {"truncate_prompt_tokens": MAX_LEN - 1}, {"truncate_prompt_tokens": MAX_LEN, "max_tokens": 1}):
+                    ids = [5] * count
+                    body = {"prompt": ids} if path == "/v1/completions" else {
+                        "messages": [{"role": "user", "content": "x"}], "kv_transfer_params": {"prompt_token_ids": ids}}
+                    server.core.requests.clear()
+                    exchange = server.request("POST", path, [json_type], json.dumps({**body, **fields}).encode())
+                    await server.settle(lambda: exchange.task.done() or len(server.core.requests) > 0)
+                    case = {"path": path, "count": count, "fields": fields}
+                    if server.core.requests:
+                        request = server.core.requests[0]
+                        case["accepted"] = [len(request.prompt_token_ids), request.sampling_params.max_tokens]
+                        exchange.gone.set()
+                        exchange.task.cancel()
+                        await asyncio.gather(exchange.task, return_exceptions=True)
+                        await server.settle()
+                    else:
+                        await exchange.finish()
+                        case |= exchange.response()
+                    out.write(case)
+        out.close()
+
+    asyncio.run(run())
+
+
 def part_misc(args):
     async def run():
         out = Out(args.out / "misc.jsonl")
@@ -1154,7 +1260,15 @@ def part_misc(args):
             out.write({"dead": name, **e.response(all_headers=True)})
         for method, path, sent in (("GET", "/health", b""), ("POST", "/v1/completions", body.encode()),
                                    ("POST", "/v1/completions", json.dumps({"prompt": [1], "stream": True}).encode()),
-                                   ("GET", "/v1/models", b""), ("POST", "/tokenize", b'{"prompt": "x"}')):
+                                   ("GET", "/v1/models", b""), ("POST", "/tokenize", b'{"prompt": "x"}'),
+                                   # What is wrong with a request shows only as far as it is looked at.
+                                   ("POST", "/v1/completions", b'{"prompt": [300000]}'), ("POST", "/v1/completions", b'{"prompt": "x", "model": "y"}'),
+                                   ("POST", "/v1/completions", b'{"prompt": "x", "n": -1}'),
+                                   ("POST", "/v1/chat/completions", b'{"messages": [{"role": "user", "content": "x"}], "stream": true}'),
+                                   ("POST", "/v1/chat/completions", b'{"messages": [{"role": "user", "content": "x"}], "model": "y"}'),
+                                   ("POST", "/v1/chat/completions", b'{"messages": [{"role": "user", "content": "x"}], "tool_choice": "auto", "tools": [{"type": "function", "function": {"name": "f"}}]}'),
+                                   ("POST", "/v1/chat/completions", b'{"messages": [{"role": "user", "content": "x"}], "temperature": -1}'),
+                                   ("POST", "/v1/chat/completions", b'{"messages": []}')):
             e = server.request(method, path, [json_type], sent)
             await e.finish()
             out.write({"dead": "later", "method": method, "path": path, "body": sent.decode(), **e.response(all_headers=True)})
@@ -1173,10 +1287,14 @@ def main():
     kind, _, name = args.part.partition("-")
     if kind == "schema":
         part_schema(args)
+    elif kind == "numbers":
+        part_numbers(args)
     elif kind == "check":
         part_check(args, name)
     elif kind == "serve":
         part_serve(args, name, args.count)
+    elif kind == "long":
+        part_long(args)
     else:
         assert kind == "misc", args.part
         part_misc(args)

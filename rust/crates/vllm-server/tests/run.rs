@@ -332,6 +332,24 @@ fn a_client_that_leaves_frees_its_blocks() {
     server.stop().unwrap();
 }
 
+/// A client that never sends the rest of its request does not keep the
+/// server from ending.
+#[test]
+fn a_client_that_hangs_gets_a_deadline() {
+    let mut server = Server::start(Duration::ZERO);
+    let mut half = TcpStream::connect(server.address).unwrap();
+    let head = "POST /v1/completions HTTP/1.1\r\nhost: x\r\ncontent-length: 100\r\n\r\n{";
+    half.write_all(head.as_bytes()).unwrap();
+    // The server has read the head once it answers a later request.
+    assert_eq!(server.get("/health").0, 200);
+    let start = Instant::now();
+    server.stop.take().unwrap().send(()).unwrap();
+    server.thread.join().unwrap().unwrap();
+    let took = start.elapsed().as_secs_f64();
+    assert!((4.0..9.0).contains(&took), "{took}");
+    drop(half);
+}
+
 /// The open answers end with the reference's error, whatever ends them.
 fn check_open_answers(stream: TcpStream, whole: TcpStream) {
     let (status, body) = read(stream);

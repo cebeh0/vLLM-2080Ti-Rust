@@ -16,10 +16,12 @@ use vllm_server::body::{RequestKind, ValidRequest};
 use vllm_text::pyjson::{self, Dict, Value};
 
 /// The reference keeps lone surrogates and quotes them in its errors, this
-/// port reads them as U+FFFD.
+/// port reads them as U+FFFD. In the name of a field they are an error, too.
 fn quotes_a_surrogate(case: &Json) -> bool {
     let error = case["error"].as_str().unwrap_or_default();
-    error.contains("string_unicode") || error.contains("\\\\ud8")
+    error.contains("string_unicode")
+        || error.contains("\\\\ud8")
+        || case["body"].as_str().unwrap().contains(r"e\ud800tra")
 }
 
 /// What the port refuses because it has no grammars; the reference compiles
@@ -151,9 +153,52 @@ fn compare(file: &str, count: usize, kind: RequestKind) {
     assert!(skipped <= 6, "{skipped} skipped");
 }
 
+/// Numbers written as text: every short one over the characters of a number,
+/// and long ones around the limit for digits (part `numbers`).
+#[test]
+fn numbers_in_text_are_read_as_in_the_reference() {
+    let wrong = Mutex::new(Vec::new());
+    in_parallel(&lines("numbers.jsonl", 57_633), |cases| {
+        for case in cases {
+            let [kind, text, want] = [0, 1, 2].map(|i| case[i].as_str().unwrap());
+            let field = match kind {
+                "int" => "max_tokens",
+                _ => "temperature",
+            };
+            let body = serde_json::json!({"prompt": "x", field: text}).to_string();
+            let json = Some("application/json");
+            let got = match ValidRequest::read(RequestKind::Completion, json, body.as_bytes()) {
+                Ok(request) => request.fields.get(field).unwrap().to_str(),
+                Err(error) => {
+                    let error = error.to_json();
+                    let start = error.find("{'type': '").unwrap() + "{'type': '".len();
+                    error[start..].split('\'').next().unwrap().to_owned()
+                }
+            };
+            if got != want {
+                let short = |text: &str| text.chars().take(40).collect::<String>();
+                let line = format!(
+                    "{kind} {:?}: {} for {}",
+                    short(text),
+                    short(&got),
+                    short(want)
+                );
+                wrong.lock().unwrap().push(line);
+            }
+        }
+    });
+    let wrong = wrong.into_inner().unwrap();
+    assert!(
+        wrong.is_empty(),
+        "{}: {:#?}",
+        wrong.len(),
+        &wrong[..wrong.len().min(20)]
+    );
+}
+
 #[test]
 fn chat_requests_are_checked_as_in_the_reference() {
-    compare("check-chat.jsonl", 7055, RequestKind::Chat);
+    compare("check-chat.jsonl", 7316, RequestKind::Chat);
 }
 
 #[test]
@@ -163,7 +208,7 @@ fn more_chat_requests_are_checked_as_in_the_reference() {
 
 #[test]
 fn completion_requests_are_checked_as_in_the_reference() {
-    compare("check-completion.jsonl", 6055, RequestKind::Completion);
+    compare("check-completion.jsonl", 6110, RequestKind::Completion);
 }
 
 #[test]

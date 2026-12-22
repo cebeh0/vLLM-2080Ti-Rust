@@ -3,8 +3,9 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! What stands around the answers, against the reference's server: the small
-//! routes, wrong methods and paths, CORS, API keys, the metrics page and an
-//! engine that stopped (`kernels-aot/golden/http_server.py`, part `misc`).
+//! routes, wrong methods and paths, CORS, API keys, the metrics page, prompts
+//! at the limit of the context and an engine that stopped
+//! (`kernels-aot/golden/http_server.py`, parts `misc` and `long`).
 
 mod common;
 
@@ -49,7 +50,7 @@ fn compare(got: &Exchange, want: &Json) {
 
 #[test]
 fn routes_and_middleware() {
-    let cases = lines("misc.jsonl", 405);
+    let cases = lines("misc.jsonl", 413);
     let mut servers: Vec<(Json, Arc<Service>, EngineInbox)> = Vec::new();
     let mut checked = 0;
     for (number, case) in (1..).zip(&cases) {
@@ -100,6 +101,44 @@ fn metrics_like(got: &Exchange, want: &Json) {
     }
 }
 
+/// The longest prompts, and those that are too long.
+#[test]
+fn prompts_at_the_limit_of_the_context() {
+    let (service, inbox) = service(&["*".into()], None);
+    for case in lines("long.jsonl", 72) {
+        let ids = vec![5; case["count"].as_u64().unwrap() as usize];
+        let mut body = case["fields"].clone();
+        if case["path"] == "/v1/completions" {
+            body["prompt"] = json!(ids);
+        } else {
+            body["messages"] = json!([{"role": "user", "content": "x"}]);
+            body["kv_transfer_params"] = json!({"prompt_token_ids": ids});
+        }
+        let request = json!({
+            "path": case["path"], "body": body.to_string(), "sent_headers": json_type(),
+        });
+        let got = Exchange::new(&service, "POST", &request);
+        let what = format!("{} {} {}", case["path"], case["count"], case["fields"]);
+        let sent = match inbox.try_command() {
+            Some(EngineCommand::Add(request)) => {
+                json!([request.prompt_token_ids.len(), request.stop.max_tokens])
+            }
+            Some(_) => panic!("{what}: another command"),
+            None => Json::Null,
+        };
+        assert_eq!(sent, case["accepted"], "{what}");
+        if sent.is_null() {
+            assert_eq!(got.differs(&case), None, "{what}");
+        } else {
+            drop(got);
+            assert!(
+                matches!(inbox.try_command(), Some(EngineCommand::Abort(_))),
+                "{what}"
+            );
+        }
+    }
+}
+
 #[test]
 fn an_engine_that_stops() {
     let (service, _inbox) = service(&["*".into()], None);
@@ -121,7 +160,7 @@ fn an_engine_that_stops() {
         exchange.poll(0);
     }
 
-    let cases = lines("misc.jsonl", 405);
+    let cases = lines("misc.jsonl", 413);
     let dead = cases.iter().filter(|case| case.get("dead").is_some());
     let mut running = running.into_iter();
     let mut checked = 0;
@@ -157,7 +196,39 @@ fn an_engine_that_stops() {
         compare(&got, &want);
         checked += 1;
     }
-    assert_eq!(checked, 8);
+    assert_eq!(checked, 16);
+}
+
+/// A token below 0 ends the server's trust in its engine.
+#[test]
+fn an_engine_that_returns_nonsense() {
+    let (service, inbox) = service(&["*".into()], None);
+    let ask = |method: &str, path: &str, body: &str| {
+        let case = json!({"path": path, "body": body, "sent_headers": json_type()});
+        Exchange::new(&service, method, &case)
+    };
+    let mut running = ask("POST", "/v1/completions", r#"{"prompt": [1, 2]}"#);
+    let Some(EngineCommand::Add(request)) = inbox.try_command() else {
+        panic!("no request for the engine");
+    };
+    assert_eq!(ask("GET", "/health", "").status, 200);
+    let output = RequestOutput {
+        request_id: request.id.clone(),
+        new_token_ids: vec![5, -1],
+        finish_reason: None,
+        stop_reason: None,
+        prefill_stats: None,
+        logprobs: Vec::new(),
+        prompt_logprobs: None,
+        records: Vec::new(),
+    };
+    service
+        .frontend()
+        .handle(EngineEvent::Outputs(vec![output]));
+    running.poll(0);
+    assert!(running.is_over());
+    assert_eq!(running.status, 500);
+    assert_eq!(ask("GET", "/health", "").status, 503);
 }
 
 /// What the metrics count, and the line the launcher looks for.
@@ -234,6 +305,28 @@ fn metrics_follow_the_engine() {
     ] {
         assert_eq!(value(name, label), want, "{name} {label}");
     }
+    // Every family has its type and at least one value of that name; a
+    // counter has the time of its creation next to it.
+    let mut families = 0;
+    for line in page.lines() {
+        let Some(family) = line.strip_prefix("# TYPE ") else {
+            continue;
+        };
+        let (name, kind) = family.split_once(' ').unwrap();
+        let shown: f64 = value(name, "").parse().unwrap();
+        if name.ends_with("_created") {
+            assert!(shown > 1.7e9, "{name} {shown}");
+        }
+        if let Some(counter) = name.strip_suffix("_total") {
+            assert_eq!(kind, "counter", "{name}");
+            value(&format!("{counter}_created"), "");
+        } else {
+            assert_eq!(kind, "gauge", "{name}");
+        }
+        assert!(page.contains(&format!("# HELP {name} ")), "{name}");
+        families += 1;
+    }
+    assert_eq!(families, 3 + 2 * 6);
 }
 
 /// What the reference has and the port does not: an answer that says so,
