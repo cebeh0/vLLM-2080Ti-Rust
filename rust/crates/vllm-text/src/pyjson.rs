@@ -143,6 +143,23 @@ impl Value {
         out
     }
 
+    /// `repr(value)` as pydantic shows it in an error: at most 50 bytes, the
+    /// middle left out.
+    pub fn repr_short(&self) -> String {
+        let repr = self.repr();
+        if repr.len() <= 50 {
+            return repr;
+        }
+        let (mut head, mut tail) = (25, repr.len() - 24);
+        while !repr.is_char_boundary(head) {
+            head -= 1;
+        }
+        while !repr.is_char_boundary(tail) {
+            tail += 1;
+        }
+        format!("{}...{}", &repr[..head], &repr[tail..])
+    }
+
     /// `str(value)`.
     pub fn to_str(&self) -> String {
         match self {
@@ -307,7 +324,7 @@ pub fn is_space(c: char) -> bool {
 
 /// `repr(f)`: the shortest digits that read back as `f`, with an exponent
 /// below 1e-4 and from 1e16 on.
-fn float_repr(f: f64) -> String {
+pub fn float_repr(f: f64) -> String {
     if f.is_nan() {
         return "nan".into();
     }
@@ -346,8 +363,8 @@ fn float_repr(f: f64) -> String {
 /// Why [`loads`] refused a text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonError {
-    /// Not JSON (`json.JSONDecodeError`), at this byte.
-    Syntax(usize),
+    /// Not JSON (`json.JSONDecodeError`): Python's message and the byte.
+    Syntax { message: &'static str, at: usize },
     /// An integer with more digits than Python converts (`ValueError`).
     IntDigits(usize),
     /// Nested deeper than this port reads.
@@ -357,7 +374,7 @@ pub enum JsonError {
 impl fmt::Display for JsonError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Syntax(at) => write!(f, "invalid JSON at byte {at}"),
+            Self::Syntax { message, at } => write!(f, "{message}: byte {at}"),
             Self::IntDigits(n) => write!(
                 f,
                 "Exceeds the limit ({MAX_INT_DIGITS} digits) for integer string conversion: \
@@ -377,7 +394,7 @@ pub fn loads(text: &str) -> Result<Value, JsonError> {
     let value = parser.value(0)?;
     parser.skip_space();
     if parser.at < text.len() {
-        return Err(parser.syntax());
+        return Err(parser.syntax("Extra data"));
     }
     Ok(value)
 }
@@ -388,8 +405,11 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    fn syntax(&self) -> JsonError {
-        JsonError::Syntax(self.at)
+    fn syntax(&self, message: &'static str) -> JsonError {
+        JsonError::Syntax {
+            message,
+            at: self.at,
+        }
     }
 
     fn peek(&self) -> Option<u8> {
@@ -434,7 +454,7 @@ impl Parser<'_> {
             Some(b'I') if self.take("Infinity") => Ok(Value::Float(f64::INFINITY)),
             Some(b'-') if self.take("-Infinity") => Ok(Value::Float(f64::NEG_INFINITY)),
             Some(b'-' | b'0'..=b'9') => self.number(),
-            _ => Err(self.syntax()),
+            _ => Err(self.syntax("Expecting value")),
         }
     }
 
@@ -452,7 +472,7 @@ impl Parser<'_> {
         let first = self.at;
         if !self.take("0") && self.digits() == 0 {
             self.at = start;
-            return Err(self.syntax());
+            return Err(self.syntax("Expecting value"));
         }
         let integer_end = self.at;
         // A fraction or an exponent without digits is not part of the number.
@@ -480,6 +500,10 @@ impl Parser<'_> {
 
     /// The rest of a string after its opening quote.
     fn string(&mut self) -> Result<String, JsonError> {
+        let unterminated = JsonError::Syntax {
+            message: "Unterminated string starting at",
+            at: self.at - 1,
+        };
         let mut out = String::new();
         loop {
             let run = self.at;
@@ -493,8 +517,9 @@ impl Parser<'_> {
                     return Ok(out);
                 }
                 Some(b'\\') => {
-                    self.at += 1;
-                    let escape = self.peek().ok_or_else(|| self.syntax())?;
+                    let Some(&escape) = self.text.as_bytes().get(self.at + 1) else {
+                        return Err(unterminated);
+                    };
                     let c = match escape {
                         b'"' | b'\\' | b'/' => escape as char,
                         b'b' => '\x08',
@@ -507,34 +532,41 @@ impl Parser<'_> {
                             out.push(self.unicode_escape()?);
                             continue;
                         }
-                        _ => return Err(self.syntax()),
+                        _ => return Err(self.syntax("Invalid \\escape")),
                     };
-                    self.at += 1;
+                    self.at += 2;
                     out.push(c);
                 }
-                // The end of the text or a control character.
-                _ => return Err(self.syntax()),
+                None => return Err(unterminated),
+                Some(_) => return Err(self.syntax("Invalid control character at")),
             }
         }
     }
 
+    /// `XXXX` of an escape, from its `u` on.
     fn hex4(&mut self) -> Result<u32, JsonError> {
-        let hex = self.text.as_bytes().get(self.at..self.at + 4);
+        let hex = self.text.as_bytes().get(self.at + 1..self.at + 5);
         let code = hex
             .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
             .and_then(|h| std::str::from_utf8(h).ok())
             .and_then(|h| u32::from_str_radix(h, 16).ok())
-            .ok_or_else(|| self.syntax())?;
-        self.at += 4;
+            .filter(|_| self.has_chars(6))
+            .ok_or_else(|| self.syntax("Invalid \\uXXXX escape"))?;
+        self.at += 5;
         Ok(code)
     }
 
-    /// The character of `\uXXXX` (after the `u`) or of a surrogate pair.
+    fn has_chars(&self, n: usize) -> bool {
+        self.text[self.at..].chars().nth(n - 1).is_some()
+    }
+
+    /// The character of `\uXXXX` (from the `u` on) or of a surrogate pair.
     fn unicode_escape(&mut self) -> Result<char, JsonError> {
         let code = self.hex4()?;
         if (0xd800..0xdc00).contains(&code) {
             let after_high = self.at;
-            if self.take("\\u") {
+            if self.has_chars(7) && self.take("\\u") {
+                self.at -= 1;
                 let low = self.hex4()?;
                 if (0xdc00..0xe000).contains(&low) {
                     let joined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
@@ -560,7 +592,7 @@ impl Parser<'_> {
                 return Ok(Value::List(items));
             }
             if !self.take(",") {
-                return Err(self.syntax());
+                return Err(self.syntax("Expecting ',' delimiter"));
             }
         }
     }
@@ -574,13 +606,14 @@ impl Parser<'_> {
         }
         loop {
             self.skip_space();
-            if !self.take("\"") {
-                return Err(self.syntax());
+            if self.peek() != Some(b'"') {
+                return Err(self.syntax("Expecting property name enclosed in double quotes"));
             }
+            self.at += 1;
             let key = self.string()?;
             self.skip_space();
             if !self.take(":") {
-                return Err(self.syntax());
+                return Err(self.syntax("Expecting ':' delimiter"));
             }
             self.skip_space();
             let value = self.value(depth + 1)?;
@@ -596,7 +629,7 @@ impl Parser<'_> {
                 return Ok(Value::Dict(Dict(entries)));
             }
             if !self.take(",") {
-                return Err(self.syntax());
+                return Err(self.syntax("Expecting ',' delimiter"));
             }
         }
     }
@@ -645,6 +678,39 @@ mod tests {
         );
         let value = loads(r#"{"a": [1, null, true, 1.0], "b": {}}"#).unwrap();
         assert_eq!(value.repr(), "{'a': [1, None, True, 1.0], 'b': {}}");
+    }
+
+    #[test]
+    fn syntax_errors_are_pythons() {
+        for (text, message, at) in [
+            ("", "Expecting value", 0),
+            ("[1,", "Expecting value", 3),
+            ("[1 2]", "Expecting ',' delimiter", 3),
+            ("-x", "Expecting value", 0),
+            (r#""a"#, "Unterminated string starting at", 0),
+            (r#"["a\"#, "Unterminated string starting at", 1),
+            (r#"["\q"]"#, "Invalid \\escape", 2),
+            ("\"\t\"", "Invalid control character at", 1),
+            (r#""\u12"#, "Invalid \\uXXXX escape", 2),
+            // Python wants a character after the four digits.
+            (r#""\u1234"#, "Invalid \\uXXXX escape", 2),
+            (r#""\u12g4""#, "Invalid \\uXXXX escape", 2),
+            (r#""\ud800\u12g4""#, "Invalid \\uXXXX escape", 8),
+            (r#"{"a": 1 "b""#, "Expecting ',' delimiter", 8),
+            (
+                r#"{"a": 1, b"#,
+                "Expecting property name enclosed in double quotes",
+                9,
+            ),
+            ("1 1", "Extra data", 2),
+        ] {
+            assert_eq!(
+                loads(text),
+                Err(JsonError::Syntax { message, at }),
+                "{text}"
+            );
+        }
+        assert_eq!(loads(r#""\ud800\u0041""#), Ok("\u{fffd}A".into()));
     }
 
     #[test]

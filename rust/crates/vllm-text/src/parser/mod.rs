@@ -32,6 +32,7 @@ pub use message::{ChatMessage, DeltaFunctionCall, DeltaMessage, DeltaToolCall, T
 
 use crate::chat::ChatOptions;
 use crate::error::ClientError;
+use crate::pydantic::{self, Finding};
 use crate::pyjson::{Dict, JsonError, Value};
 use crate::response::chat_finish_reason;
 use crate::tokenizer::Tokenizer;
@@ -41,7 +42,7 @@ use message::append;
 use schema::ToolSchemas;
 
 /// An answer the reference's parser fails on; the request ends with an error.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ParserError {
     /// `parameters.properties` of the tool is not an object but of the type
     /// `found`, which has no such attribute in Python.
@@ -50,7 +51,7 @@ pub enum ParserError {
         attribute: &'static str,
     },
     /// A call written as JSON names its tool with something else than text.
-    Name,
+    Name(Value),
     /// A call written as JSON holds an integer with too many digits.
     Json(JsonError),
 }
@@ -61,7 +62,15 @@ impl fmt::Display for ParserError {
             Self::Schema { found, attribute } => {
                 write!(f, "'{found}' object has no attribute '{attribute}'")
             }
-            Self::Name => f.write_str("the name of a tool call is not a string"),
+            Self::Name(name) => f.write_str(&pydantic::error_text(
+                "FunctionCall",
+                &[Finding {
+                    place: "name".into(),
+                    kind: "string_type",
+                    message: "Input should be a valid string".into(),
+                    input: name.clone(),
+                }],
+            )),
             Self::Json(e) => e.fmt(f),
         }
     }

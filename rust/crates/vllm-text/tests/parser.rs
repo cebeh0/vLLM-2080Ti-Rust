@@ -133,7 +133,7 @@ impl Ids {
 fn assert_same_error(got: &ParserError, want: &str, case: &Json) {
     let expected = match got {
         ParserError::Schema { .. } => format!("AttributeError: {got}"),
-        ParserError::Name => "ValidationError: 1 validation error for FunctionCall\nname\n".into(),
+        ParserError::Name(_) => format!("ValidationError: {got}"),
         ParserError::Json(_) => format!("ValueError: {got}"),
     };
     // The goldens cut long messages.

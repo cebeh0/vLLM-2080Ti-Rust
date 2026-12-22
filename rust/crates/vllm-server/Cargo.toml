@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+
+[package]
+name = "vllm-server"
+description = "HTTP server of the route (vLLM entrypoints): request validation, the OpenAI routes with streaming, metrics and the frontend over the engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fancy-regex = "=0.19.0"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+vllm-core = { path = "../vllm-core" }
+vllm-text = { path = "../vllm-text" }
+
+[lints]
+workspace = true

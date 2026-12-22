@@ -417,7 +417,7 @@ fn name_and_arguments(raw: &str) -> Result<(String, String), ParserError> {
     };
     let name = match call.remove("name") {
         Some(Value::Str(name)) => name,
-        Some(other) if other.truthy() => return Err(ParserError::Name),
+        Some(other) if other.truthy() => return Err(ParserError::Name(other)),
         _ => String::new(),
     };
     let arguments = ["arguments", "parameters"]

@@ -22,6 +22,7 @@ pub mod logprobs;
 pub mod output;
 pub mod params;
 pub mod parser;
+pub mod pydantic;
 pub mod pyjson;
 pub mod response;
 pub mod tokenizer;

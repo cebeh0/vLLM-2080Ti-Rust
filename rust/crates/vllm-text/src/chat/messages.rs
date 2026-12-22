@@ -395,7 +395,7 @@ fn normalize_tool_calls(message: &mut Dict) -> Result<(), ClientError> {
             Some(Value::Dict(dict)) => dict.clone(),
             Some(Value::Str(text)) if !text.is_empty() => match pyjson::loads(text) {
                 Ok(Value::Dict(dict)) => dict,
-                Ok(_) | Err(JsonError::Syntax(_)) => Dict::new(),
+                Ok(_) | Err(JsonError::Syntax { .. }) => Dict::new(),
                 Err(e) => return Err(ClientError::new(e.to_string())),
             },
             _ => Dict::new(),

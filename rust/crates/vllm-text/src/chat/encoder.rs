@@ -288,7 +288,7 @@ fn normalize_arguments(arguments: Option<&Value>) -> Result<Vec<(String, Value)>
                 return Ok(Vec::new());
             }
             parsed = pyjson::loads(text).map_err(|e| match e {
-                JsonError::Syntax(_) => {
+                JsonError::Syntax { .. } => {
                     let repr = arguments.unwrap_or(&Value::None).repr();
                     ClientError::new(format!("tool arguments not valid JSON: {repr}"))
                 }

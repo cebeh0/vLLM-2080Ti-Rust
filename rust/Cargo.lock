@@ -362,6 +362,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-server"
+version = "0.1.0"
+dependencies = [
+ "fancy-regex",
+ "serde",
+ "serde_json",
+ "vllm-core",
+ "vllm-text",
+]
+
+[[package]]
 name = "vllm-sys"
 version = "0.1.0"
 dependencies = [
