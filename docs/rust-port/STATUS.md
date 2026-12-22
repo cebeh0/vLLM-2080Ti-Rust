@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-22, Phase 5 nach Baustein 8 (Detokenizer und Ausgabe). Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-22, Phase 5 nach Baustein 9 (Parser für Denken und Werkzeugaufrufe). Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 
@@ -17,7 +17,7 @@ Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der R
 
 Kein Profil läuft heute als Ganzes im Port. Der Stand in den Tabellen gilt für den Rechenweg einer Anfrage, wie ihn das Paritätswerkzeug `rustport-parity` fährt; bei den Profilen mit mehreren Anfragen für die Engine, wie sie `rustport-engine` fährt. Es fehlen noch:
 
-- **Phase 5:** HTTP-Server, Parser für Denken und Werkzeugaufrufe, Bilder. Scheduler mit mehreren Anfragen je Schritt und Präfix-Caching sind gebaut und auf den drei Profilen mit mehreren Anfragen gegen die Referenz geprüft. Tokenizer, Chat-Kodierung, Detokenizer, Stopp-Strings, Logprobs und `usage` sind gebaut und gegen die Klassen der Referenz geprüft ([BEFUND-PHASE5](BEFUND-PHASE5.md) §13, §14), aber noch an keinen Server angeschlossen;
+- **Phase 5:** HTTP-Server und Bilder. Scheduler mit mehreren Anfragen je Schritt und Präfix-Caching sind gebaut und auf den drei Profilen mit mehreren Anfragen gegen die Referenz geprüft. Tokenizer, Chat-Kodierung, Detokenizer, Stopp-Strings, Logprobs, `usage` und der Parser für Denken und Werkzeugaufrufe sind gebaut und gegen die Klassen der Referenz geprüft ([BEFUND-PHASE5](BEFUND-PHASE5.md) §13 bis §15), aber noch an keinen Server angeschlossen. Werkzeugaufrufe, die eine Grammatik erzwingen müsste, lehnt der Port ab (BEFUND-PHASE5 §15.4);
 - **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen;
 - **Phase 7:** der Launcher, der `profiles/` liest.
 

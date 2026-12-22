@@ -1058,3 +1058,65 @@ Workspace auf ki-rig, Stand der Crates 9af89abe9e:
 - `cargo test --release`: alle 213 Tests grün. `vllm-core`, `vllm-loader` und `vllm-text` liefen ohne GPU (36 Tests), `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` auf den GPUs (177 Tests, einschließlich der zwei Tests mit dem Feature `sim-tp`).
 - Testprogramme, die nur eine GPU brauchen, liefen in zwei Bahnen nebeneinander, je eine GPU. Alle anderen folgten einzeln auf beiden GPUs.
 - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+
+## 15. Parser für Denken und Werkzeugaufrufe (Baustein 9)
+
+### 15.1 Goldens der Referenz
+
+`kernels-aot/golden/chat_parser.sh` lässt auf der CPU den Parser der Referenz laufen: `DelegatingParser` mit `Qwen4Parser`, dazu `ChatStreamProcessor` und die Funktionen, mit denen die Chat-Route eine Nachricht zusammensetzt. Aufgezeichnete Antworten des Modells enthalten fast nur wohlgeformte Aufrufe. Die Antworten sind deshalb erfunden: Aufrufe nach der Chat-Vorlage, solche mit fehlenden, doppelten und vertauschten Marken, Marken als gewöhnlicher Text, Zeichen über mehrere Token und zufällige Folgen von Marken. Der Lauf heißt `p5-parser` und dauert rund eine Minute.
+
+| Datei | Fälle | Inhalt |
+|---|---:|---|
+| `full.jsonl` | 12 000 | ganze Antworten, 2 903 davon mit Aufruf, 99 mit einer Ausnahme der Referenz |
+| `stream.jsonl` | 7 000 | dasselbe beim Streamen, 376 631 Schritte; die Stücke kommen aus dem Detokenizer der Referenz, auch mit Stopp-Strings und langsamen Lesern |
+| `lag.jsonl` | 7 000 | 407 666 Schritte, in denen der Text bis zu 60 Zeichen hinter seinen Token zurückliegt; Abbrüche ohne Token |
+| `args.jsonl` | 3 512 | 106 Texte gegen 48 Schemata, Aufrufe mit Leerraum in den Tags oder wiederholten Schlüsseln, Aufrufe als JSON; jeder Fall ganz und als Strom |
+| `request-1.jsonl`, `request-0.jsonl` | je 1 176 | Anfragen mit Werkzeugen und Denk-Einstellungen, mit und ohne `VLLM_ENFORCE_STRICT_TOOL_CALLING` |
+
+Alle Fälle verteilen sich auf vier Konfigurationen des Servers: Denken und Werkzeuge, nur Denken (die Voreinstellung des Launchers), nur Werkzeuge, keins von beiden.
+
+### 15.2 Port
+
+`vllm-text::parser`, rund 2 200 Zeilen ohne neue Pakete:
+
+- **`grammar`, `lexer`, `scanner`, `events`:** die Zustandsmaschine über die Marken. `<think>`, `</think>`, `<tool_call>`, `</tool_call>` und alle übrigen Sondertoken erkennt sie an der Token-ID, die inneren Marken (`<function=`, `<parameter=`) am Text.
+- **`engine`:** macht aus den Ereignissen Nachrichten und Stücke; hält Leerraum und Text nach einem Aufruf zurück, wie die Referenz.
+- **`arguments`, `schema`:** Parameter zu JSON, Umwandlung in die Typen des Schemas. Statt der regulären Ausdrücke der Referenz prüft handgeschriebener Code die Tags; ein Ausdruck mit Backtracking könnte bei langen Argumenten an seine Grenze stoßen.
+- **`ChatParsers`:** die Schnittstelle für den Server. `check_tools` prüft die Anfrage, `adjust_output` stellt den Detokenizer ein, `parse` zerlegt eine ganze Antwort, `stream` liefert den Parser eines Stroms.
+
+Die Parser-Engine der Referenz kann mehr, als Qwen4 braucht: JSON-Argumente als eigenes Format, mehrere Aufrufe in einem JSON-Feld, Nachrichtenköpfe, Prüfung der Werkzeugnamen. Mit der Qwen4-Grammatik ist dieser Code nicht erreichbar. Er ist nicht portiert.
+
+### 15.3 Tests
+
+| Vergleich | Ergebnis |
+|---|---|
+| Ganze Antworten: Nachricht als JSON, `finish_reason`, Denk-Token | 12 000/12 000 |
+| Streamen aus dem Detokenizer: jedes Stück als JSON, `finish_reason`, Denk-Token je Schritt | 7 000/7 000 |
+| Streamen mit Text hinter seinen Token | 7 000/7 000 |
+| Argumente und ihre Typen, ganz und als Strom | 3 512/3 512 |
+| Anfragen: Ablehnung, Detokenizer-Einstellung, Denken an oder aus | 1 864/1 864 |
+
+- **Ausnahmen:** Wo die Referenz scheitert, scheitert der Port an derselben Stelle mit demselben Grund. Verglichen sind Typ und Text der Ausnahme; bei einem Namen, der kein Text ist, nur der Typ und das Feld.
+- **IDs der Aufrufe** sind zufällig. Der Test nummeriert sie auf beiden Seiten nach ihrem ersten Auftreten.
+- **Nicht verglichen** sind 488 Anfragen, die schon an der Prüfung der Anfrage oder an der Chat-Kodierung scheitern. Die Chat-Kodierung prüft §13, die Prüfung der Anfrage folgt in Baustein 10.
+- **Eingebaute Fehler:** 155 absichtliche Änderungen, je eine auf einmal; 149 fallen auf. Ein erster Durchgang ließ 34 von 154 durch. Die Hälfte davon traf Code ohne Wirkung, der gestrichen ist, vor allem das Zurücksetzen von Engines, die nur einmal laufen. Für die andere Hälfte bekamen die Goldens neue Fälle. Diese Fälle fanden auch einen Fehler im Port: die falsche Meldung bei einem ungültigen Schema, und eine Meldung ohne Argumente, wo die Referenz keine hat. Die sechs verbliebenen Änderungen sind gleichwertig:
+  - zwei Signale der Grammatik, die niemand liest: das Ende des Denkens durch `<tool_call>` außerhalb des Denk-Durchgangs und das Ende eines Aufrufs ohne Namen;
+  - die Wahl der längsten Marke, denn keine Marke beginnt mit einer anderen;
+  - ein Merker, der nur Zeit spart;
+  - ein Wert aus einem einzigen Zeilenumbruch beim Fortschreiben eines offenen Parameters, der dort nie ankommt;
+  - das Vorzeichen von `-0.0`, das als Ganzzahl entfällt.
+
+### 15.4 Befunde
+
+- **Ein vierter Fall braucht Grammatik.** Der Plan nannte `required`, eine benannte Funktion und Werkzeuge mit `strict: true`. Dazu kommt `tool_choice` `auto` mit `parallel_tool_calls: false`: Die Referenz begrenzt die Zahl der Aufrufe dann mit einer Grammatik. Nach Entscheidung 7 lehnt der Port auch das ab, mit dem Parameter in der Meldung. Ohne `VLLM_ENFORCE_STRICT_TOOL_CALLING` brauchen nur `required` und die benannte Funktion eine Grammatik; der Launcher setzt die Variable aber, sobald er Werkzeuge einschaltet.
+- **Voreinstellung des Launchers:** Ohne `ENABLE_AUTO_TOOL_CHOICE=1` hat der Server keinen Parser für Werkzeuge. Jede Anfrage mit Werkzeugen und `tool_choice` `auto`, das ist auch die Vorgabe der API, bekommt einen Fehler 400. Der Port meldet dasselbe.
+- **Marken als Text:** Schreibt das Modell `<tool_call>` mit gewöhnlichen Token, ist das beim Streamen Inhalt, in der ganzen Antwort aber der Anfang eines Aufrufs. Die ganze Antwort liest die Referenz ohne Token-IDs. Der Port übernimmt den Unterschied.
+- **Aufrufe als JSON:** Schreibt das Modell statt der Parameter ein JSON-Objekt in den Aufruf, behält die Referenz den Namen und verliert die Argumente (`{}`). Der Weg, der sie lesen würde, greift nur, wenn der Schlüssel `name` mit einem Escape geschrieben ist. Der Port übernimmt das.
+- **Argumente beim Streamen:** Nur Parameter, deren Schema allein `string` zulässt, gehen Zeichen für Zeichen hinaus. Andere kommen am Stück, sobald der nächste Parameter oder das Ende da ist. Wiederholt das Modell einen Schlüssel mit anderem Wert, bricht das gesendete JSON ab (`{"a": "eins", "b": "2`), weil der frühere Wert schon hinausging. In der ganzen Antwort gilt der letzte Wert. Der Port übernimmt beides.
+- **Ungültige Schemata:** Ist `properties` eines Werkzeugs kein Objekt, nimmt die Referenz die Anfrage an und scheitert erst beim Lesen des Aufrufs. Der Port auch.
+- **Eine Abweichung:** Hat der Prompt den Denkblock schon geschlossen, zählt die Referenz beim Streamen die Denk-Token am Ende, indem sie die ganze Antwort noch einmal liest. In 6 der 14 000 Ströme scheitert sie dabei an einem kaputten Aufruf als JSON, obwohl alle Stücke schon gesendet sind. Der Port meldet dort 0 Denk-Token und beendet den Strom normal.
+
+### 15.5 Offene Punkte aus Baustein 9
+
+- **Baustein 10:** Prüfung der Anfrage vor `check_tools` (`tools: []` gilt als nicht gesetzt, fehlendes `tool_choice` wird `auto`); Fehler des Parsers als HTTP-Fehler, im Strom als Fehlerstück; `usage` mit `reasoning_tokens` nur mit Denk-Parser; Logprobs und Token-IDs auslassen, wenn `hides_metadata` es verlangt; der Zähler `vllm:tool_call_parser_invocations_total`.
+- **Baustein 10, Formate:** Ein Antwortformat mit JSON-Schema braucht ebenfalls Grammatik und bekommt einen Fehler.

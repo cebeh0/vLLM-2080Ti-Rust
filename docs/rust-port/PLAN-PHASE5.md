@@ -192,6 +192,7 @@ Der Nutzer hat am 2026-12-21 alle acht Fragen wie vorgeschlagen entschieden:
 - **Zu 6:** Bilder und Vision-Turm gehören als Teil C zu Phase 5.
 - **Zu 7:** Phase 5 portiert den Tool-Parser, nicht das Decodieren mit Grammatik. Anfragen, die es brauchen, bekommen einen Fehler.
   Nachtrag aus Baustein 1: Mit `ENABLE_AUTO_TOOL_CHOICE=1` setzt der Launcher auch `VLLM_ENFORCE_STRICT_TOOL_CALLING=1` (`launcher.sh:6662-6676`). Grammatik bekommt eine Anfrage dann nur mit `tool_choice` `required` oder einer benannten Funktion oder mit einem Werkzeug mit `strict: true`. `tool_choice` `auto` ohne `strict` läuft ohne Grammatik (`parser/beam.py:156-172`; `tool_parsers/structural_tag_registry.py:175-197`). Nur diese drei Fälle bekommen im Port einen Fehler.
+  Berichtigung aus Baustein 9: Maßgeblich für Qwen4 ist nicht `parser/beam.py`, sondern `DelegatingParser._apply_structural_tag` in `parser/abstract_parser.py:513`. Dort kommt ein vierter Fall hinzu: `tool_choice` `auto` mit `parallel_tool_calls: false` ([BEFUND-PHASE5](BEFUND-PHASE5.md) §15.4).
 - **Zu 8:** Teil A, dann B, dann C. Der Branch `rust-port/phase5-server` beginnt bei `3a4ce97c03`, dem Abschluss von Phase 4 (`7e9fe7b8d2`) plus diesem Planentwurf. Jeder Baustein startet auf ausdrücklichen Wunsch.
 
 Die Fragen im Wortlaut:
