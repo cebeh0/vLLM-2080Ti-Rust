@@ -1050,3 +1050,11 @@ Nicht übernommen, weil keine Route des Auftrags es ausgibt oder braucht: Rang u
 - **Baustein 10:** eindeutige Anfrage-IDs; Warteschlange je Leser (`RequestOutput::merge` ist da); Aufbau der Antworten und SSE-Stücke, Echo; Grenze für die Zahl der Stopp-Strings; Fehler der Engine (`error`) als HTTP 500; ein gemeinsamer Tokenizer für Server und `RouteSampling`.
 - **Baustein 10, Zahlenformat:** Antworten ohne Streaming schreibt die Referenz mit `json.dumps`, Stücke beim Streamen mit Pydantic. Sehr kleine Zahlen sehen verschieden aus (`1e-05` gegen `0.00001`). Die Goldens prüfen bisher die Pydantic-Form.
 - **Baustein 9:** Parser für Denken und Werkzeugaufrufe; `reasoning_tokens` in `usage` kommt aus ihm.
+
+### 14.6 Regression
+
+Workspace auf ki-rig, Stand der Crates 9af89abe9e:
+
+- `cargo test --release`: alle 213 Tests grün. `vllm-core`, `vllm-loader` und `vllm-text` liefen ohne GPU (36 Tests), `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` auf den GPUs (177 Tests, einschließlich der zwei Tests mit dem Feature `sim-tp`).
+- Testprogramme, die nur eine GPU brauchen, liefen in zwei Bahnen nebeneinander, je eine GPU. Alle anderen folgten einzeln auf beiden GPUs.
+- `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
