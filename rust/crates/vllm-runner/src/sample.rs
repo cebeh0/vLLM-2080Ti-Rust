@@ -10,21 +10,21 @@
 /// The floor the serving layer clamps logprobs to (`max(lp, -9999.0)`).
 const LOGPROB_FLOOR: f64 = -9999.0;
 
-/// `dict(zip(ids, logprobs))` in insertion order (a repeated token keeps
-/// its first place and takes the later value), cut to the first
-/// `num_logprobs + 1` entries (all of them for -1, the whole vocabulary)
-/// and clamped to the floor, as the server sends them.
+/// The request's columns of a sampled row as a dict, clamped to the floor,
+/// as the server sends them. `append_logprobs_for_next_position` zips the
+/// row with `num_logprobs + 1` ranks (all columns for -1, the whole
+/// vocabulary): the row is as wide as the batch's largest request needs, so
+/// it is cut first. In the dict a repeated token keeps its first place and
+/// takes the later value.
 pub(crate) fn served_entries(ids: &[i64], logprobs: &[f32], num_logprobs: i64) -> Vec<(i64, f64)> {
-    let mut entries: Vec<(i64, f64)> = Vec::with_capacity(ids.len());
-    for (&id, &lp) in ids.iter().zip(logprobs) {
+    let columns = usize::try_from(num_logprobs).map_or(ids.len(), |n| n + 1);
+    let mut entries: Vec<(i64, f64)> = Vec::with_capacity(columns.min(ids.len()));
+    for (&id, &lp) in ids.iter().zip(logprobs).take(columns) {
         let lp = f64::from(lp);
         match entries.iter_mut().find(|(t, _)| *t == id) {
             Some(entry) => entry.1 = lp,
             None => entries.push((id, lp)),
         }
-    }
-    if num_logprobs >= 0 {
-        entries.truncate(usize::try_from(num_logprobs + 1).unwrap_or(usize::MAX));
     }
     for entry in &mut entries {
         entry.1 = entry.1.max(LOGPROB_FLOOR);
@@ -53,6 +53,14 @@ mod tests {
             served_entries(&ids, &lps, 2),
             vec![(5, -9.0), (1, -0.5), (2, -1.0)]
         );
+        // A row wider than the request asked for (a neighbour in the batch
+        // wants more): the sampled token among the request's own top tokens
+        // is not replaced by a further one.
+        let ids = [1, 1, 2, 3, 4];
+        let lps = [-0.5f32, -0.5, -1.0, -2.0, -3.0];
+        assert_eq!(served_entries(&ids, &lps, 2), vec![(1, -0.5), (2, -1.0)]);
+        // -1: every column.
+        assert_eq!(served_entries(&ids, &lps, -1).len(), 4);
         // f32 values widen exactly.
         let ids = [220];
         let lps = [-0.001_791_064_4_f32];

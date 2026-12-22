@@ -52,5 +52,5 @@ cp -r "$WORK"/. "$OUT/"
 rm -rf "$WORK"
 echo "port status $RC: $OUT"
 [[ $RC == 0 ]] || { tail -n 20 "$OUT/port.log"; exit "$RC"; }
-python3 -I "$HERE/engine_compare.py" "$OUT" "$SRC" ${TOPK:+--exact} 2>&1 | tee "$OUT/compare.log" || RC=$?
+python3 -I "$HERE/engine_compare.py" "$OUT" "$SRC" --unseeded ${TOPK:+--exact} 2>&1 | tee "$OUT/compare.log" || RC=$?
 exit "$RC"

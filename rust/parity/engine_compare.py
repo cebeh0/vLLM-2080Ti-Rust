@@ -20,8 +20,10 @@ budget must be equal bit by bit (tokens, finish reason, top logprobs, prompt
 logprobs). Above it the reference scatters against itself (deviation A6); with
 --exact (both runs used the same block selections) those must be equal too,
 without it the script counts them. Requests without a seed sample from the
-global generator: their tokens are compared like the others', and --unseeded
-excuses them.
+global generator, which the port does not reproduce (decision of Phase 3: exact
+only with a seed). With --unseeded such a request may draw other tokens; up to
+and including the position where the tokens part, both runs saw the same
+context, so there the tokens both lists hold must have the same logprobs.
 
 Usage: engine_compare.py CANDIDATE_DIR REFERENCE_DIR [--exact] [--unseeded]
          [--budget 2048]
@@ -152,6 +154,18 @@ def differences(x: dict, y: dict) -> list[str]:
     return out
 
 
+def until_parting(x: dict, y: dict) -> list[str]:
+    """Where the logprobs differ although the tokens so far are the same."""
+    for i, (p, q) in enumerate(zip(x["top_logprobs"], y["top_logprobs"])):
+        p, q = dict(map(tuple, p)), dict(map(tuple, q))
+        if any(p[t] != q[t] for t in p.keys() & q.keys()):
+            return [f"top_logprobs at {i} with the same context"]
+        if x["output_token_ids"][i] != y["output_token_ids"][i]:
+            print(f"{y['id']}: no seed, tokens part at {i}, logprobs equal up to there")
+            break
+    return []
+
+
 def compare_requests(cand: dict, ref: dict, a) -> int:
     bad = 0
     if cand.keys() != ref.keys():
@@ -170,15 +184,18 @@ def compare_requests(cand: dict, ref: dict, a) -> int:
         side = "within" if n <= a.budget else "above"
         if unseeded(y):
             side = "unseeded"
-        must = a.exact or side == "within" or (side == "unseeded" and not a.unseeded)
+        must = a.exact or side != "above"
         diff = differences(x, y)
+        if side == "unseeded" and a.unseeded and n <= a.budget:
+            diff = until_parting(x, y)
         ok, total = tally.get(side, (0, 0))
         tally[side] = (ok + (not diff), total + 1)
         if diff:
             bad += must
             print(f"{rid} ({n} tokens): {'DIFFERENT ' if must else 'differs (allowed) '}{'; '.join(diff)}")
     for side, (ok, total) in tally.items():
-        print(f"requests {side}: {ok} of {total} bitwise equal")
+        what = "equal up to where the tokens part" if side == "unseeded" and a.unseeded else "bitwise equal"
+        print(f"requests {side}: {ok} of {total} {what}")
     return bad
 
 
