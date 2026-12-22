@@ -8,7 +8,10 @@ Schedule: the tapes' plans and outputs must agree event by event: arrivals and
 their places, new and running requests with computed tokens (the prefix hits)
 and block lists, tokens per request, finished and preempted requests, blocks
 to zero, and the order of all of these. The server appends random characters
-to every request id; they are left out. Sampled tokens are compared per
+to every request id; they are left out. The reference also takes requests in
+while it waits for a step's output (EngineCore._wait_for_output); the next plan
+comes after that output either way, so such an arrival counts as one right
+after the output. Sampled tokens are compared per
 request below, not in the schedule: above the indexer budget they may differ
 while the schedule is the same.
 
@@ -70,13 +73,31 @@ def normalized(e: dict) -> dict:
     return out
 
 
+def settled(events: list) -> list:
+    """The events with every arrival inside a step (the next event that is no
+    arrival is an output) moved behind that output."""
+    out, held = [], []
+    for e in events:
+        if e["kind"] == "add":
+            held.append(e)
+            continue
+        if e["kind"] == "output":
+            out.append(e)
+            out += [{**a, "updates": a["updates"] + 1} for a in held]
+        else:
+            out += held
+            out.append(e)
+        held = []
+    return out + held
+
+
 def shorten(v) -> str:
     s = json.dumps(v)
     return s if len(s) <= 300 else s[:300] + " ..."
 
 
 def compare_tapes(cand: list, ref: list) -> int:
-    a, b = [normalized(e) for e in cand], [normalized(e) for e in ref]
+    a, b = [settled([normalized(e) for e in t]) for t in (cand, ref)]
     kinds = {}
     for e in b:
         kinds[e["kind"]] = kinds.get(e["kind"], 0) + 1
