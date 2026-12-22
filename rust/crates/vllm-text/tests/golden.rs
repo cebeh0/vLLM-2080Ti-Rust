@@ -251,8 +251,8 @@ fn long_texts() {
 #[test]
 fn chat_requests() {
     let renderer = Qwen4Renderer::new(tokenizer().clone(), MediaLimits::default());
-    let (mut prompts, mut errors, mut invalid) = (0, 0, 0);
-    for case in lines("render.jsonl", 1050) {
+    let (mut prompts, mut errors, mut invalid, mut media) = (0, 0, 0, 0);
+    for case in lines("render.jsonl", 1054) {
         if case.get("invalid").is_some() {
             invalid += 1;
             continue;
@@ -280,6 +280,13 @@ fn chat_requests() {
                 if !case.to_string().contains("max_length") {
                     assert_eq!(chat.media.len(), pads, "{case}");
                 }
+                if let Some(want) = case["uuids"].as_object() {
+                    assert!(want.keys().eq(["image"]), "{case}");
+                    let got = chat.media.iter().map(|m| m.uuid.as_deref());
+                    let want = want["image"].as_array().unwrap().iter();
+                    assert!(got.eq(want.map(Json::as_str)), "{case}");
+                    media += 1;
+                }
                 prompts += 1;
             }
             Err(e) => {
@@ -291,8 +298,8 @@ fn chat_requests() {
             }
         }
     }
-    println!("{prompts} prompts, {errors} errors, {invalid} left out");
-    assert!(prompts > 800 && errors > 40);
+    println!("{prompts} prompts ({media} with media), {errors} errors, {invalid} left out");
+    assert!(prompts > 800 && errors > 40 && media > 40);
 }
 
 /// `Qwen4ChatEncoder.encode` called directly: forms of messages and tools a

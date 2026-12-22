@@ -435,6 +435,12 @@ def chosen_requests():
         if reasoning is not None:
             message["reasoning"] = reasoning
         yield {"messages": [u, message, u]}
+    # A uuid makes the keys of a part count instead of its type; images of
+    # tool results move with their messages.
+    yield {"messages": [{"role": "user", "content": [text | {"uuid": "t"}]}]}
+    yield {"messages": [u, turn[0]] + [
+        {"role": "tool", "tool_call_id": t, "content": [img | {"uuid": f"{t}{i}"} for i in range(2)]}
+        for t in "cab"]}
 
 
 def random_requests(rng, specials, n):
@@ -556,6 +562,17 @@ def part_chat(args):
 
     renderer._apply_chat_template_async = recorded
 
+    # The uuids of the media, in the order the renderer collects them.
+    uuids = []
+    render = renderer.render_messages_async
+
+    async def rendered(messages, params):
+        conversation, prompt = await render(messages, params)
+        uuids.append(prompt.get("multi_modal_uuids"))
+        return conversation, prompt
+
+    renderer.render_messages_async = rendered
+
     def has_media(request):
         return any(
             isinstance(m.get("content"), list)
@@ -599,6 +616,7 @@ def part_chat(args):
             out.write(case)
             return
         prompts.clear()
+        uuids.clear()
         try:
             if tokenize_route:
                 refused = online.validate_chat_template(request.chat_template, request.chat_template_kwargs, False)
@@ -612,6 +630,8 @@ def part_chat(args):
             else:
                 (engine_input,) = result[1]
                 case["ids"] = prompts[0]
+                if uuids[0]:
+                    case["uuids"] = uuids[0]
                 if engine_input["prompt_token_ids"] != prompts[0]:
                     assert has_media(raw), "engine ids differ without media"
                     case["expanded"] = len(engine_input["prompt_token_ids"])
