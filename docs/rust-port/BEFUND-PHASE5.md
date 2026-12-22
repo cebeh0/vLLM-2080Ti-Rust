@@ -824,7 +824,52 @@ Die Stellen sind reproduzierbar, weil `step_with_batch_queue` in diesem Fork nic
 
 Beide Seiten rechnen mit derselben festen Blockzahl, in der Referenz über `--kv-cache-memory-bytes` (12 165 120 Byte je Block).
 
-### 12.2 Befunde
+### 12.2 Läufe und Ergebnisse
+
+Der Hauptsatz (`engine_set.py`, Last `main`) hat 84 Anfragen in zwei Phasen: 58 gemischte (kurze, mittlere und lange Prompts bis 256 000 Token, Sampling mit und ohne Seed, Strafen, Prompt-Logprobs) und 26 mit gemeinsamen Präfixen (gleiche Dokumente mit anderen Fragen, ein Teil eines Dokuments, fortgesetzte Antworten, `cache_salt`, Prompts mit genau zwei Blöcken und einem Token mehr). Alle Läufe rechnen auf 2 × 2080 Ti mit dem NVFP4-Checkpoint, FP8-KV, 550 Blöcken und Präfix-Caching mit align; Spec-Decode ist aus.
+
+43 Anfragen bleiben bis 2 048 Token Kontext, 39 liegen darüber, 2 ziehen ohne Seed. „Bitgleich“ heißt: gleiche Token, gleicher Abschlussgrund, gleiche Top-Logprobs und Prompt-Logprobs.
+
+| Route | Vergleich | Schedule | bis 2 048 | darüber | ohne Seed |
+|---|---|---|---|---|---|
+| 4×262K | Port mit Wiedergabe gegen A | gleich, 3 783 Schritte | 43/43 | 39/39 | 2/2 ¹ |
+| 4×262K | Port frei gegen A | gleich | 43/43 | 0/39 | 2/2 ¹ |
+| 4×262K | Referenz B gegen A | gleich | 43/43 | 0/39 | 2/2 |
+| 3×300K | Port mit Wiedergabe gegen A | gleich, 4 967 Schritte | 43/43 | 39/39 | 2/2 ¹ |
+| 3×300K | Port frei gegen A | gleich | 43/43 | 0/39 | 2/2 ¹ |
+| 3×300K | Referenz B gegen A | gleich | 43/43 | 0/39 | 2/2 |
+| 2×524K | Port mit Wiedergabe gegen A | gleich, 7 343 Schritte | 43/43 | 39/39 | 2/2 ¹ |
+| 2×524K | Port frei gegen A | gleich | 43/43 | 0/39 | 2/2 ¹ |
+| 2×524K | Referenz B gegen A | gleich | 43/43 | 0/39 | 2/2 |
+
+¹ Der Port zieht ohne Seed andere Token (Entscheidung aus Phase 3). Bis zu der Stelle, an der sich die Token trennen, sind die Logprobs gleich.
+
+In jedem dieser Läufe kommen 12 Anfragen mit zusammen 111 936 Token aus dem Präfix-Cache. Trefferlängen und Blocklisten stehen im Schedule-Tape und sind gleich.
+
+**Streuung über 2 048 Token** (`spread.py`, Port frei gegen A und B): Gezählt wird, wie oft der Port am ersten Ausgabetoken weiter von einem der beiden Referenzläufe entfernt ist als diese voneinander. Ein dritter Lauf der Referenz käme im Mittel auf zwei Drittel der Anfragen.
+
+| Route | Port am weitesten entfernt | erwartet | P(mindestens so viele) | Port trennt sich zuerst |
+|---|---|---|---|---|
+| 4×262K | 26/39 | 26,0 | 0,575 | 7/39 |
+| 3×300K | 28/39 | 26,0 | 0,311 | 7/39 |
+| 2×524K | 25/39 | 26,0 | 0,699 | 8/39 |
+
+Mit nur zwei Referenzläufen ist dieser Test schwach: Auffällig (P < 0,05) wären erst 32 von 39. Die exakte Aussage über 2 048 Token liefert die Wiedergabe.
+
+**Kleiner KV-Cache** (4×262K mit 140 Blöcken, keine ausgelieferte Konfiguration):
+
+| Last | Vergleich | Schedule | bis 2 048 | darüber |
+|---|---|---|---|---|
+| `tight` | Port mit Wiedergabe gegen A | gleich, 516 Schritte, Anfragen warten auf Blöcke | 4/4 | 5/5 |
+| `tight` | Port frei gegen A | gleich | 4/4 | 0/5 |
+| `tight` | Referenz B gegen A | gleich | 4/4 | 0/5 |
+| `preempt` | Port mit Wiedergabe gegen A | gleich, 1 118 Schritte, 12 Verdrängungen | 5/5 | 6/6 |
+| `preempt` | Port frei gegen A | gleich | 5/5 | 0/6 |
+| `preempt` | Referenz B gegen A | gleich | 5/5 | 0/6 |
+
+Streuung: `tight` 3/5 (erwartet 3,3), `preempt` 6/6 (erwartet 4,0; P = 0,088). Die sechs von `preempt` sind für sich nicht auffällig, und der Hauptsatz bestätigt sie nicht.
+
+### 12.3 Befunde
 
 - **Ankünfte während eines Schritts:** Die Referenz nimmt Anfragen auch auf, während sie auf die Ausgabe eines Schritts wartet (`EngineCore._wait_for_output`, `v1/engine/core.py:1928`). Der Port rechnet den Schritt zu Ende und nimmt sie danach auf. Am Plan ändert das nichts: Der nächste entsteht in beiden Fällen erst nach dieser Ausgabe. `engine_compare.py` stellt solche Ankünfte deshalb hinter die Ausgabe.
 - **Fehler im Port, behoben** (a687de7887): Verlangt eine Anfrage weniger Top-Logprobs als eine andere im selben Batch, ist ihre Zeile breiter als `num_logprobs + 1`. Die Referenz schneidet die Zeile auf die Spalten der Anfrage und fasst danach doppelte Token zusammen (`append_logprobs_for_next_position`, `logprobs.py:178`). Der Port tat es umgekehrt und lieferte einen Eintrag zu viel. Token und Werte waren richtig. Allein hat eine Anfrage genau diese Spalten, daher zeigte es keiner der früheren Läufe.
