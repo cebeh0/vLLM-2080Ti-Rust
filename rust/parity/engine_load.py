@@ -19,7 +19,7 @@ Output, one line per request in the load's order:
   usage, sent_s, done_s
 
 Usage: engine_load.py --model-dir DIR --served-name NAME --trace-dir DIR --out FILE
-         (--load main|tight|plp --in-flight N --max-model-len N | --repeat DIR)
+         (--load main|tight|preempt|plp --in-flight N --max-model-len N | --repeat DIR)
          [--topk] [--port 8000]
 """
 import argparse
@@ -104,9 +104,14 @@ class Run:
                 self.cond.notify_all()
             print(f"{r['id']:>36}: FAILED {e!r}"[:600], flush=True)
 
-    def phase(self, requests_: list, in_flight: int) -> None:
+    def phase(self, requests_: list, in_flight: int, spacing: float) -> None:
         with concurrent.futures.ThreadPoolExecutor(in_flight) as pool:
-            list(pool.map(self.send, requests_))
+            sent = []
+            for r in requests_:
+                sent.append(pool.submit(self.send, r))
+                time.sleep(spacing)
+            for s in sent:
+                s.result()
 
 
 def recorded_arrivals(source: str) -> list:
@@ -149,7 +154,7 @@ def main() -> int:
         with open(os.path.join(a.trace_dir, "ARRIVALS.json"), "w", encoding="utf-8") as f:
             json.dump({"arrivals": arrivals}, f)
         phases = [("repeat", reqs)]
-        in_flight = len(reqs)
+        in_flight, spacing = len(reqs), 0.0
     else:
         from transformers import AutoTokenizer
 
@@ -158,7 +163,7 @@ def main() -> int:
         tok = AutoTokenizer.from_pretrained(a.model_dir, trust_remote_code=True)
         phases, skipped = engine_set.build(
             a.load, tok, lambda p: reference.tokenize(base, a.served_name, p), a.max_model_len)
-        in_flight = a.in_flight
+        in_flight, spacing = a.in_flight, engine_set.SPACING.get(a.load, 0.0)
         for name, n in skipped:
             print(f"{name:>36}: {n:>7} tokens, skipped (max_model_len {a.max_model_len})", flush=True)
     if a.topk:
@@ -166,7 +171,7 @@ def main() -> int:
     run = Run(base, a.served_name)
     for name, reqs in phases:
         print(f"== {name}: {len(reqs)} requests, {in_flight} in flight", flush=True)
-        run.phase(reqs, in_flight)
+        run.phase(reqs, in_flight, spacing)
     with open(a.out, "w", encoding="utf-8") as out:
         for _, reqs in phases:
             for r in reqs:

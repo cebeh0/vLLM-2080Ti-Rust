@@ -29,7 +29,10 @@ Loads:
                     exactly two blocks and one token more, continued answers,
                     and short chats with a common system prompt below a block
   tight     four long prompts and short ones for a KV cache that cannot hold
-            them all to their end: preemption and resumption
+            them all: admissions that wait for free blocks
+  preempt   for a KV cache of 140 blocks: three long prompts whose outputs
+            grow past the blocks left next to short sampled requests, then the
+            same next to one with prompt logprobs: preemption and resumption
   plp       one long prompt with prompt logprobs, alone and next to decodes,
             for a server with the profile's own KV cache size
 
@@ -205,8 +208,7 @@ def main_load(b: Builder) -> None:
 
 
 def tight_load(b: Builder) -> None:
-    """Prompts whose last block fills up during their output, so every
-    request needs one more block while the pool is full."""
+    """Prompts that leave no room for the next one until a request ends."""
     b.phase("tight")
     text, start = "", 420
     for name, blocks in (("a", 31), ("b", 31), ("c", 31), ("d", 24)):
@@ -222,6 +224,39 @@ def tight_load(b: Builder) -> None:
     b.add("late", "long", ids, greedy(160, True))
 
 
+def preempt_load(b: Builder) -> None:
+    """Three prompts of 39 blocks fit into 140 with one block each for the
+    other groups and a short request beside them; their last block fills up
+    during their output, and the pool has no three more."""
+    longs, start = [], 560
+    for _ in range(6):
+        doc, start = b.src.document(start, 40 * BLOCK)
+        longs.append(b.raw(doc)[:39 * BLOCK - 60 - 40 * (len(longs) % 3)])
+        start += 3
+    if any(len(ids) < 38 * BLOCK for ids in longs):
+        raise RuntimeError("a long prompt of the preemption load is too short")
+
+    def short(q: int, name: str, **body) -> None:
+        ids = b.chat(CHATS[q], SYSTEM)
+        b.add(name, "sampled", ids, {"max_tokens": 200, "ignore_eos": True, "logprobs": 5, **body})
+
+    b.phase("preempt")
+    for i in range(3):
+        b.add(f"long-{i}", "very-long", longs[i], greedy(300, True))
+    short(0, "seed-penalties", temperature=1.0, min_p=0.05, seed=99,
+          presence_penalty=0.5, frequency_penalty=0.5)
+    short(1, "greedy-repetition", temperature=0.0, repetition_penalty=1.1)
+    short(2, "seed-topk-topp", temperature=0.7, top_k=20, top_p=0.9, seed=1234)
+    short(3, "greedy", temperature=0.0)
+
+    b.phase("preempt-plp")
+    for i in range(3, 6):
+        b.add(f"long-{i}", "very-long", longs[i], greedy(300, True))
+    doc, _ = b.src.document(200, 1200)
+    ids = b.chat(doc + QUESTIONS[0])
+    b.add("prompt-logprobs-1k", "sampled", ids, greedy(200, True, prompt_logprobs=20))
+
+
 def plp_load(b: Builder) -> None:
     doc, _ = b.src.document(230, 4000)
     ids = b.chat(doc + QUESTIONS[1])
@@ -234,7 +269,11 @@ def plp_load(b: Builder) -> None:
     b.add("prompt-logprobs-4k", "sampled", ids[1:], greedy(4, True, prompt_logprobs=20))
 
 
-LOADS = {"main": main_load, "tight": tight_load, "plp": plp_load}
+LOADS = {"main": main_load, "tight": tight_load, "preempt": preempt_load,
+         "plp": plp_load}
+# Seconds between the requests of a phase, for a load whose order of arrival
+# matters: sent at once, a short prompt overtakes a long one on its way in.
+SPACING = {"preempt": 0.3}
 
 
 def build(load: str, tokenizer, tokenize, max_model_len: int):

@@ -8,7 +8,7 @@
 # RUSTPORT_ALLOW_TIGHT_KV=1, launcher.sh keeps a server whose KV cache cannot
 # hold MAX_NUM_SEQS requests of MAX_MODEL_LEN. The launcher refuses such a
 # server, so on its routes no request is ever preempted; the parity run
-# "tight" (run_engine.sh, Phase 5, building block 6) needs preemptions and
+# "preempt" (run_engine.sh, Phase 5, building block 6) needs preemptions and
 # therefore a smaller cache. The engine itself accepts it. Not a served
 # configuration.
 #

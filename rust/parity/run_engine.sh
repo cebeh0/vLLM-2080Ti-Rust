@@ -12,19 +12,20 @@
 #   trace/topk/rank<r>.bin      with RUSTPORT_TOPK=1 the QSA block selections
 #                               (probes/rp_topk.py)
 #
-# Usage: run_engine.sh <run-name> <main|tight|plp>    natural arrivals
-#        run_engine.sh <run-name> repeat <run>        the requests of an earlier
-#                                                     run at its arrivals
-#                                                     (probes/rp_arrivals.py)
+# Usage: run_engine.sh <run-name> <main|tight|preempt|plp>  natural arrivals
+#        run_engine.sh <run-name> repeat <run>              the requests of an
+#                                                           earlier run at its
+#                                                           arrivals (probes/
+#                                                           rp_arrivals.py)
 #
 # RUSTPORT_KV_BLOCKS  the KV cache's block count, fixed with
 #                     --kv-cache-memory-bytes as decision 5 of PLAN-PHASE5.md
 #                     asks for parity runs (default 550; "profile" leaves the
 #                     size to the profile's GPU_UTIL). A repeated run takes the
 #                     earlier run's count. The launcher refuses a count that
-#                     cannot hold every sequence at full length; the load
-#                     "tight" needs one and the opt-in of allow_tight_kv.sh in
-#                     the fork copy.
+#                     cannot hold every sequence at full length; the loads
+#                     "tight" and "preempt" need one and the opt-in of
+#                     allow_tight_kv.sh in the fork copy.
 # RUSTPORT_IN_FLIGHT  requests in flight in a natural run (default
 #                     max_num_seqs + 2, so that some always wait)
 set -euo pipefail
