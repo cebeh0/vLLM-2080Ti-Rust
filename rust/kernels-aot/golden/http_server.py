@@ -20,6 +20,8 @@ gives back prescribed outputs, step by step. The parts run on their own, so
                                            client got, chunk by chunk
   long             OUT/long.jsonl          prompts at the limit of the context
   misc             OUT/misc.jsonl          the other routes, headers and methods
+  images           OUT/images.jsonl        chats with images -> what the core gets
+                                           (ids, places, pixels) or the refusal
 
 Ids, times and the hash in `system_fingerprint` differ from run to run; they
 are replaced (`normal`).
@@ -1332,6 +1334,226 @@ def part_misc(args):
     asyncio.run(run())
 
 
+# ----------------------------------------------------------------- images
+
+
+def picture(rng, w, h, kind="PNG", shades=True):
+    """A small file with some shades."""
+    import io
+
+    import numpy as np
+    from PIL import Image
+
+    y, x = np.mgrid[0:h, 0:w]
+    a, b, c = (rng.randrange(1, 9) if shades else 0 for _ in range(3))
+    pixels = np.stack([(x * a) // 4 + y, (y * b) // 3, (x + y) // c], axis=-1) if shades else np.full((h, w, 3), 99)
+    buffer = io.BytesIO()
+    Image.fromarray(pixels.astype(np.uint8), "RGB").save(buffer, kind)
+    return buffer.getvalue()
+
+
+def data_url(data, kind="png"):
+    import base64
+
+    return f"data:image/{kind};base64," + base64.b64encode(data).decode()
+
+
+def image_bodies(rng, site, count):
+    """path, body"""
+    from image_urls import whole
+
+    good = [data_url(picture(rng, w, h)) for w, h in ((32, 32), (1, 1), (28, 28), (64, 64), (100, 40), (33, 500), (640, 480), (300, 2), (257, 255), (900, 5))]
+    good += [data_url(picture(rng, 200, 150, kind), kind) for kind in ("JPEG", "WEBP", "GIF", "BMP")]
+    good += [data_url(picture(rng, 2000, 1500, "JPEG"), "jpeg"), data_url(picture(rng, 90, 3000, "JPEG"), "jpeg")]
+    small = [data_url(picture(rng, 8 + i, 9)) for i in range(5)]
+    site.answers["ok"] = [[whole(picture(rng, 120, 90))]]
+    site.answers["gone"] = [[whole(b"", status="404 x")]]
+    site.answers["down"] = [[whole(b"", status="503 so sorry")]]
+    site.answers["text"] = [[whole(b"<html></html>")]]
+    site.answers["there"] = [["HTTP/1.1 302 x\r\nLocation: ../ok/x\r\nContent-Length: 0\r\n\r\n"]]
+    good += ["http://{base}/ok/a.png", "http://{base}/there/b?c=d", "HTTP://{base}/ok/a b"]
+    flat = picture(rng, 30, 30)
+    bad = ["", None, "x", "http://", "file:///etc/hosts", "ftp://{base}/a", "data:", "data:image/png,abc", "data:image/png;base64,*", "data:image/png;base64,AA==", data_url(b"<html></html>"), data_url(flat[:-40]),
+           data_url(flat[:60]), data_url(picture(rng, 2010, 10)), data_url(picture(rng, 1, 201)), "http://{base}/gone/x", "http://{base}/down/x", "http://{base}/text/x", "http://127.0.0.1:1/x", "http://127.0.0.1:99999/x",
+           "http://127.0.0.1/a\nb c", "http://[::1", "http://a\tb/"]
+    word = lambda: " ".join(rng.choice(("Was", "ist", "das", "?", "Bild", "\n", "a", "<|image_pad|>", "Ä")) for _ in range(rng.randrange(1, 9)))
+
+    def image(url):
+        k = rng.random()
+        if k < 0.7:
+            part = {"type": "image_url", "image_url": {"url": url}}
+        elif k < 0.8:
+            part = {"type": "image_url", "image_url": {"url": url, "detail": rng.choice(("auto", "low", "high"))}}
+        elif k < 0.9:
+            part = {"type": "input_image", "image_url": url, "detail": "auto"}
+        elif k < 0.91:
+            part = {"type": "input_image", "image_url": url}
+        elif k < 0.93:
+            return {"type": "image_url", "image_url": None, "uuid": "u1"}
+        else:
+            part = {"image_url": url}
+        if rng.random() < 0.05:
+            part["uuid"] = rng.choice(("u1", "u2"))
+        return part
+
+    def content(share):
+        parts = []
+        for _ in range(rng.choice((1, 1, 2, 2, 3, 4))):
+            if rng.random() < 0.5:
+                parts.append({"type": "text", "text": word()})
+            else:
+                parts.append(image(rng.choice(bad if rng.random() < share else good)))
+        return parts
+
+    for number in range(count):
+        share = rng.choice((0, 0, 0, 0.3, 1))
+        roles = rng.choice((["user"], ["user"], ["system", "user"], ["user", "assistant", "user"], ["user", "assistant", "user", "assistant"], ["user", "tool", "user"]))
+        messages = []
+        for role in roles:
+            message = {"role": role, "content": content(share) if role == "user" or rng.random() < 0.2 else word()}
+            if role == "tool":
+                message["tool_call_id"] = "t"
+            messages.append(message)
+        body = {"messages": messages}
+        path = "/tokenize" if rng.random() < 0.3 else "/v1/chat/completions"
+        if path != "/tokenize":
+            if rng.random() < 0.35:
+                body["truncate_prompt_tokens"] = rng.choice((-1, 1, 5, 20, 70, 100, 200, 400, 1000, 3000, MAX_LEN, MAX_LEN + 1))
+                if rng.random() < 0.4:
+                    body["truncation_side"] = rng.choice(("left", "right"))
+            if rng.random() < 0.3:
+                body[rng.choice(("max_tokens", "max_completion_tokens"))] = rng.choice((0, 1, 9, MAX_LEN - 300, MAX_LEN - 60, MAX_LEN - 1, MAX_LEN))
+            if rng.random() < 0.1:
+                body["echo"] = True
+            if rng.random() < 0.2:
+                body["stream"] = True
+        if rng.random() < 0.1:
+            body["add_generation_prompt"] = False
+        if rng.random() < 0.1:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        yield path, body
+    # What the reference looks at only when it reads the part.
+    fine = small[0]
+    marks = (None, {}, {"mode": "explicit"}, {"mode": "x", "ttl": 5}, {"mode": "explicit", "ttl": "30m"}, {"mode": "explicit", "ttl": "1h"}, 5)
+    odd = []
+    for kind in ("image_url", "video_url", "audio_url"):
+        inner = [None, fine, 5, [], {}, {"url": None}, {"url": 5}, {"url": ""}, {"url": fine}, {"url": fine, "extra": 1}, {"detail": "auto"}, {"url": 5, "detail": "x"}]
+        inner += [{"url": fine, "detail": detail} for detail in ("auto", "low", "high", "original", "x", None, 5)]
+        odd += [{"type": kind, kind: value} for value in inner] + [{kind: value} for value in inner] + [{"type": kind, kind: value, "uuid": "u"} for value in inner]
+        odd += [{"type": kind}, {"type": kind, "uuid": "u"}, {"type": kind, kind: {"url": 5}, "prompt_cache_breakpoint": 5}]
+        odd += [{"type": kind, kind: {"url": fine}, "prompt_cache_breakpoint": mark} for mark in marks]
+    for value in (None, fine, "", 5, {"url": fine}):
+        odd += [{"type": "input_image", "image_url": value, **more} for more in (
+            {}, {"detail": "auto"}, {"detail": "original"}, {"detail": "x"}, {"detail": None}, {"detail": "auto", "file_id": "f"}, {"detail": "auto", "file_id": 5}, {"detail": 5, "file_id": 5}, {"uuid": "u"})]
+    odd += [{"type": "input_image", "image_url": fine, "detail": "low", "prompt_cache_breakpoint": mark} for mark in marks]
+    odd += [{"type": "input_image", "detail": "auto"}, {"type": "input_image", "detail": "auto", "file_id": "f"}, {"type": "input_image"}]
+    for part in odd:
+        yield "/tokenize", {"messages": [{"role": "user", "content": [part]}]}
+    good_part = {"type": "image_url", "image_url": {"url": fine}}
+    video = {"type": "video_url", "video_url": {"url": "x"}}
+    for parts in ([good_part, odd[5]], [odd[5], video], [video, odd[5]], [{"type": "image_url", "image_url": {"url": "x"}}, odd[5]], [good_part, video], [good_part] * 64 + [odd[5]], [good_part] * 65 + [odd[5]]):
+        yield "/tokenize", {"messages": [{"role": "user", "content": parts}]}
+    # Truncated from the left, a prompt can lose its placeholders and keep a
+    # text that looks like one.
+    look = "<|image_pad|>"
+    for text in (look, f"a{look}b", f"ab {look} {look}Ä c", f"<|im_end|>{look} <|vision_start|>x", f"{look} Ä🎉 " * 3, "<|image_pad"):
+        for images in (1, 2):
+            for limit in (12, 14, 17, 20, 30, 80, 100, 200):
+                yield "/v1/chat/completions", {"messages": [
+                    {"role": "user", "content": [*({"type": "image_url", "image_url": {"url": url}} for url in small[:images]), {"type": "text", "text": text}]}],
+                    "truncate_prompt_tokens": limit}
+    many = lambda n: [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": small[i % 5]}} for i in range(n)]}]
+    for n in (63, 64, 65):
+        for path in ("/tokenize", "/v1/chat/completions"):
+            yield path, {"messages": many(n)}
+    # 1 024 tokens each: near the end of the context
+    large = {"type": "image_url", "image_url": {"url": data_url(picture(rng, 1024, 1024, shades=False))}}
+    full = [{"role": "user", "content": [large] * 64}]
+    for n in (190000, 196600, 196650, 196700, 197000):
+        yield "/v1/chat/completions", {"messages": [*full, {"role": "user", "content": "x " * n}]}
+    yield "/v1/chat/completions", {"messages": full, "max_tokens": MAX_LEN - 64 * 1024}
+    yield "/v1/chat/completions", {"messages": full, "max_tokens": MAX_LEN - 60 * 1024}
+    ids = {"kv_transfer_params": {"prompt_token_ids": [5, 6, 7]}}
+    for path in ("/tokenize", "/v1/chat/completions"):
+        yield path, {"messages": many(1), **ids}
+        yield path, {"messages": many(1), "mm_processor_kwargs": {"size": {"shortest_edge": 65536, "longest_edge": 262144}}}
+        yield path, {"messages": many(1), "media_io_kwargs": {"image": {"image_mode": "L"}}}
+
+
+def packed(ids):
+    """Runs of the same id as [id, count]."""
+    from itertools import groupby
+
+    out = []
+    for token, run in groupby(ids):
+        count = len(list(run))
+        out += [[token, count]] if count > 3 else [token] * count
+    return out
+
+
+def part_images(args):
+    import hashlib
+    import os
+    import tempfile
+
+    from image_urls import Site
+
+    def feature(item):
+        made = [item.modality, item.mm_position.offset, item.mm_position.length]
+        for name, field in sorted(item.data.items()):
+            value = field.data
+            made.append([name, str(value.dtype).removeprefix("torch."), list(value.shape), hashlib.sha256(value.contiguous().numpy().tobytes()).hexdigest() if value.numel() > 9 else value.tolist()])
+        return made
+
+    async def run():
+        rng = random.Random("images")
+        out = Out(args.out / "images.jsonl")
+        # Without its pauses the reference gives the same answers sooner.
+        os.environ["VLLM_MEDIA_FETCH_MAX_RETRIES"] = "1"
+        json_type = ("content-type", "application/json")
+        with tempfile.TemporaryDirectory() as place:
+            site = await Site.start(Path(place))
+            for domains in (None, ["localhost", "a.test"]):
+                extra = [*CONFIGS["launcher"], "--mm-processor-cache-gb", "0"]
+                if domains:
+                    extra += ["--allowed-media-domains", *domains]
+                server = await Server.start(server_args(args.model, extra))
+                # A generator: the answers of the site come with the first body.
+                bodies = list(image_bodies(rng, site, args.count if domains is None else 40))
+                out.write({"names": (NAME,), "fingerprint": server.fingerprint, "root": args.model, "domains": domains or [],
+                           "answers": {case: answers[0][0] for case, answers in site.answers.items()}})
+                for path, body in bodies:
+                    raw = json.dumps(body, ensure_ascii=False)
+                    if domains and "http://" not in raw.lower():
+                        continue
+                    server.core.requests.clear()
+                    exchange = server.request("POST", path, [json_type], site.real(raw).encode())
+                    while not exchange.task.done() and not server.core.requests:
+                        await asyncio.sleep(0.001)
+                    case = {"path": path, "body": raw}
+                    if server.core.requests:
+                        request = server.core.requests[0]
+                        case["accepted"] = {"prompt": packed(request.prompt_token_ids), "max_tokens": request.sampling_params.max_tokens, "features": [feature(item) for item in request.mm_features or []]}
+                        exchange.gone.set()
+                        exchange.task.cancel()
+                        await asyncio.gather(exchange.task, return_exceptions=True)
+                        await server.settle()
+                    else:
+                        await exchange.finish()
+                        made = exchange.response()
+                        made["chunks"] = [site.named(text) for _, text in made["chunks"]]
+                        if case["path"] == "/tokenize" and made["status"] == 200:
+                            answer = json.loads(made.pop("chunks")[0])
+                            made["tokens"] = [answer["count"], packed(answer["tokens"])]
+                        case |= made
+                    out.write(case)
+                    kind = case.get("status", "accepted")
+                    print("images", path, kind, ascii(case.get("chunks", ""))[:300] if kind != 200 else "")
+        out.close()
+
+    asyncio.run(run())
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--part", required=True)
@@ -1350,6 +1572,9 @@ def main():
         part_serve(args, name, args.count)
     elif kind == "long":
         part_long(args)
+    elif kind == "images":
+        args.count = min(args.count, 600)
+        part_images(args)
     else:
         assert kind == "misc", args.part
         part_misc(args)
