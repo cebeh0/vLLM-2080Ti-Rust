@@ -1,0 +1,1186 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+"""Goldens of the HTTP server (Phase 5, Baustein 10).
+
+Runs the reference's own FastAPI application with the server arguments of the
+launcher (route `4x262K`) over the reference's `AsyncLLM`. Only the engine core
+behind it is made up here: it takes the requests as the core would get them and
+gives back prescribed outputs, step by step. The parts run on their own, so
+`http_server.sh` starts them side by side:
+
+  schema           OUT/schema.json         the request models as pydantic-core
+                                           validates them
+  check-<route>    OUT/check-<route>.jsonl  request bodies -> the refusal, or the
+                                           validated fields
+  serve-<config>   OUT/serve-<config>.jsonl requests with the core's outputs ->
+                                           what the core got and what the
+                                           client got, chunk by chunk
+  misc             OUT/misc.jsonl          the other routes, headers and methods
+
+Ids, times and the hash in `system_fingerprint` differ from run to run; they
+are replaced (`normal`).
+
+Test-time only; the Rust runtime does not use Python.
+"""
+import argparse
+import asyncio
+import copy
+import dataclasses
+import gc
+import json
+import random
+import re
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from chat_parser import Speech, tools_of  # noqa: E402
+from output import Tokens, entries, finish_of, logprob_row, pick_stops, steps_of  # noqa: E402
+from text import Out, png, random_requests, random_text  # noqa: E402
+
+NAME = "Qwen4-35B-A3B-UNCENSORED-NVFP4"
+MAX_LEN = 262144
+CONFIGS = {
+    # The launcher's defaults: a reasoning parser, no tool parser.
+    "launcher": ["--reasoning-parser", "qwen4", "--enable-prompt-tokens-details"],
+    # The launcher with ENABLE_AUTO_TOOL_CHOICE=1.
+    "tools": ["--reasoning-parser", "qwen4", "--tool-call-parser", "qwen4", "--enable-auto-tool-choice",
+              "--enable-prompt-tokens-details"],
+    # Neither, with what else the launcher can set.
+    "plain": ["--default-chat-template-kwargs", '{"enable_thinking": false}'],
+}
+
+
+# ----------------------------------------------------------------- server
+
+
+def server_args(model, extra, origins='["*"]', names=(NAME,)):
+    from vllm.entrypoints.common.cli_args import make_arg_parser, validate_parsed_serve_args
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    args = make_arg_parser(FlexibleArgumentParser()).parse_args([
+        "--host", "127.0.0.1", "--port", "8000", "--model", model, "--served-model-name", *names,
+        "--dtype", "half", "--tensor-parallel-size", "2", "--generation-config", "auto",
+        "--gpu-memory-utilization", "0.95", "--max-model-len", str(MAX_LEN), "--enable-chunked-prefill",
+        "--max-num-seqs", "4", "--max-num-batched-tokens", "4096", "--trust-remote-code",
+        "--kernel-config.enable_jit_warmup=false", "--engram-config", '{"disk_offload":true}',
+        "--no-enable-extensible-kv-cache", "--allowed-origins", origins,
+        "--quantization", "modelopt_mixed", "--kv-cache-dtype", "fp8", "--mamba-cache-mode", "align",
+        "--enforce-eager", "--enable-prefix-caching",
+        "--limit-mm-per-prompt", '{"image":64,"video":0,"audio":0}',
+        "--mm-processor-kwargs", '{"size":{"shortest_edge":65536,"longest_edge":1048576}}', *extra,
+    ])
+    validate_parsed_serve_args(args)
+    return args
+
+
+class Core:
+    """The engine core's client, as `AsyncLLM` uses it."""
+
+    engine_ranks_managed = [0]
+    engine_status = {"status": "healthy"}
+
+    def __init__(self):
+        self.resources = SimpleNamespace(engine_dead=False)
+        self.outputs = asyncio.Queue()
+        self.requests, self.aborted = [], []
+        self.idle = False
+
+    async def get_supported_tasks_async(self):
+        return ("generate",)
+
+    async def add_request_async(self, request):
+        self.requests.append(request)
+
+    async def get_output_async(self):
+        self.idle = self.outputs.empty()
+        made = await self.outputs.get()
+        self.idle = False
+        if isinstance(made, Exception):
+            raise made
+        return made
+
+    async def abort_requests_async(self, ids):
+        self.aborted += ids
+
+    def shutdown(self, timeout=None):
+        pass
+
+
+class Server:
+    """The reference's application on one event loop."""
+
+    @classmethod
+    async def start(cls, args):
+        from vllm.engine.arg_utils import AsyncEngineArgs
+        from vllm.entrypoints.launchers.api_server.app_state import init_app_state
+        from vllm.entrypoints.launchers.app import build_app
+        from vllm.v1.engine.async_llm import AsyncLLM
+        from vllm.v1.engine.core_client import EngineCoreClient
+
+        self = cls()
+        self.args = args
+        self.core = Core()
+        EngineCoreClient.make_async_mp_client = staticmethod(lambda **_: self.core)
+        config = AsyncEngineArgs.from_cli_args(args).create_engine_config()
+        self.engine = AsyncLLM.from_vllm_config(config)
+        self.app = build_app(args, ("generate",), self.engine.model_config)
+        await init_app_state(self.engine, self.app.state, args, ("generate",))
+        self.tok = self.engine.get_tokenizer()
+        self.fingerprint = self.app.state.openai_serving_chat.system_fingerprint
+        return self
+
+    def request(self, method, path, headers, body):
+        return Exchange(self, method, path, headers, body)
+
+    async def settle(self, done=lambda: True):
+        """Waits until `done` holds and nothing is left to run."""
+        for _ in range(100000):
+            queues = [s.queue for s in self.engine.output_processor.request_states.values()]
+            if self.core.idle and done() and all(q is None or q.output is None for q in queues):
+                break
+            await asyncio.sleep(0)
+        else:
+            raise RuntimeError("the server does not come to rest")
+        for _ in range(60):
+            await asyncio.sleep(0)
+
+
+class Exchange:
+    """One HTTP request over the ASGI interface."""
+
+    def __init__(self, server, method, path, headers, body):
+        self.server, self.step = server, 0
+        self.status, self.headers, self.chunks = None, None, []
+        self.gone = asyncio.Event()
+        sent = [False]
+        path, _, query = path.partition("?")
+        scope = {
+            "type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
+            "method": method, "scheme": "http", "path": path, "raw_path": path.encode(), "query_string": query.encode(),
+            "root_path": "", "headers": [(k.lower().encode(), v.encode("latin-1")) for k, v in headers],
+            "client": ("127.0.0.1", 1), "server": ("127.0.0.1", 8000), "state": {},
+        }
+
+        async def receive():
+            if not sent[0]:
+                sent[0] = True
+                return {"type": "http.request", "body": body, "more_body": False}
+            await self.gone.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                self.status = message["status"]
+                self.headers = [(k.decode(), v.decode("latin-1")) for k, v in message["headers"]]
+            elif message.get("body"):
+                self.chunks.append((self.step, message["body"].decode()))
+
+        self.task = asyncio.ensure_future(server.app(scope, receive, send))
+
+    async def finish(self):
+        try:
+            await asyncio.wait_for(self.task, 20)
+        except asyncio.TimeoutError:
+            raise
+        except Exception:
+            # Starlette sends the response to an unexpected error, then
+            # raises it again for the server's log.
+            if self.status is None:
+                raise
+
+    def response(self, all_headers=False):
+        kept = [(k, v) for k, v in self.headers
+                if all_headers or k.lower() in ("content-type", "allow")]
+        chunks = [[step, normal(text)] for step, text in self.chunks]
+        return {"status": self.status, "headers": kept, "chunks": chunks}
+
+
+NORMAL = [
+    (re.compile(r'"created":( ?)\d{10}'), r'"created":\g<1>0'),
+    (re.compile(r"\b(cmpl|chatcmpl|chatcmpl-tool|modelperm)-[0-9a-f]{16}\b"), r"\1-R"),
+]
+
+
+def normal(text):
+    for pattern, by in NORMAL:
+        text = pattern.sub(by, text)
+    return text
+
+
+# ----------------------------------------------------------------- schema
+
+
+def part_schema(args):
+    """The core schemas, without what does not change a result: titles,
+    documentation and serialization."""
+    import enum
+
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+    from vllm.entrypoints.serve.tokenize.protocol import (
+        DetokenizeRequest,
+        TokenizeChatRequest,
+        TokenizeCompletionRequest,
+    )
+
+    dropped = {"serialization", "metadata", "computed_fields", "serialization_alias", "root_model", "custom_init",
+               "model_name", "dataclass_name", "collect_init_only", "slots", "frozen", "kw_only", "init"}
+
+    def conv(node, used):
+        if isinstance(node, (list, tuple)):
+            return [conv(v, used) for v in node]
+        if isinstance(node, enum.Enum):
+            return node.value
+        if isinstance(node, type):
+            return node.__name__
+        if not isinstance(node, dict):
+            assert node is None or isinstance(node, (str, int, float, bool)), node
+            return node
+        out = {}
+        for k, v in node.items():
+            if k in dropped or (k == "ref" and v not in used):
+                continue
+            if k == "function":
+                assert v["type"] == "no-info", v
+                name = v["function"].__qualname__
+                out[k] = "null_is_zero" if name == "<lambda>" else name
+            elif k == "config":
+                extra = v.get("extra_fields_behavior")
+                assert set(v) <= {"title", "extra_fields_behavior"}, v
+                if extra is not None:
+                    out["extra_fields_behavior"] = extra
+            elif k == "default_factory":
+                out[k] = v.__name__
+            elif k == "fields" and isinstance(v, dict):
+                # The order counts.
+                out[k] = [[name, conv(field, used)] for name, field in v.items()]
+            else:
+                out[k] = conv(v, used)
+        return out
+
+    def refs(node, found):
+        if isinstance(node, dict):
+            if node.get("type") == "definition-ref":
+                found.add(node["schema_ref"])
+            for v in node.values():
+                refs(v, found)
+        elif isinstance(node, (list, tuple)):
+            for v in node:
+                refs(v, found)
+        return found
+
+    def short(node, names):
+        """References by number: their names hold addresses."""
+        if isinstance(node, dict):
+            return {k: names.setdefault(v, f"d{len(names)}") if k in ("ref", "schema_ref") else short(v, names)
+                    for k, v in node.items()}
+        return [short(v, names) for v in node] if isinstance(node, list) else node
+
+    out = {}
+    for model in (ChatCompletionRequest, CompletionRequest, TokenizeCompletionRequest, TokenizeChatRequest,
+                  DetokenizeRequest):
+        schema = model.__pydantic_core_schema__
+        out[model.__name__] = short(conv(schema, refs(schema, set())), {})
+    text = json.dumps(out, ensure_ascii=True, separators=(",", ":"))
+    (args.out / "schema.json").write_text(text + "\n")
+    print(f"schema.json: {len(text)} bytes written")
+
+
+# ------------------------------------------------------------------ check
+
+BIG = 10**400
+SCALARS = [
+    None, True, False, 0, 1, -1, 2, 5, -2, 2**31, 2**63 - 1, 2**63, -(2**63), -(2**63) - 1, 10**30, 0.0, 1.0, 0.5, 1.5, -0.5,
+    2.0, 1e300, float("nan"), float("inf"), float("-inf"), 1e22, 123456789012345680.0,
+    "", "x", "1", "0", "-1", " 7 ", "1.0", "1.5", "+3", "1_000", "0x10", "1e3", "true", "false", "True", "yes", "no", "on", "off",
+    "t", "f", "y", "n", "nan", "inf", "auto", "none", "required", "function", "text", "left", "right", "high", "NaN", "é中😀", "a\nb'c\"",
+    "z" * 250, "١٢", "9" * 5000,
+]
+BOXES = [[], {}, [1], ["a"], [1, "a"], [[1, 2], [3]], ["a", 1.5], {"a": 1}, {"a": "b"}, [None], [{}], {"1": 2.0}, [True], [1.0], ["1"],
+         [1.5], ["a", "b", "c", "d"], ["a", "b", "c", "d", "e"], {"a": {"b": 1}}, {"a": [1, "x", 2.5]}, {"a": None}, {"name": "f"},
+         [[]], [["a"]], [-1], [2**70]]
+
+
+class Bodies:
+    """Request bodies, valid and damaged."""
+
+    def __init__(self, rng, tok):
+        self.rng, self.tok = rng, tok
+        self.names = list(tok.special_tokens)
+        self.texts = [r["messages"] for r in random_requests(rng, self.names, 300)]
+
+    def scalar(self):
+        return self.rng.choice(SCALARS)
+
+    def anything(self):
+        return copy.deepcopy(self.rng.choice(SCALARS * 2 + BOXES * 3))
+
+    def part(self):
+        rng = self.rng
+        kind = rng.choice(("text", "text", "text", "image_url", "input_audio", "video_url", "audio_url", "refusal", "file",
+                           "thinking", "image_embeds", "tool_reference", "image_pil", "input_text", "prompt_embeds", "x"))
+        body = {
+            "text": {"text": "hallo"}, "image_url": {"image_url": {"url": "data:,", "detail": rng.choice(("auto", "low", "x"))}},
+            "input_audio": {"input_audio": {"data": "AA", "format": rng.choice(("wav", "mp3", "ogg"))}},
+            "video_url": {"video_url": {"url": "x"}}, "audio_url": {"audio_url": {"url": "x"}}, "refusal": {"refusal": "nein"},
+            "file": {"file": {"file_id": "a", "filename": "b"}}, "thinking": {"thinking": "hm", "closed": True},
+            "image_embeds": {"image_embeds": rng.choice(("AA", {"a": "b"}, None))}, "tool_reference": {"name": "f"},
+            "image_pil": {"image_pil": None}, "input_text": {"text": "t"}, "prompt_embeds": {"data": "AA"}, "x": {},
+        }[kind]
+        part = {"type": kind, **body}
+        k = rng.random()
+        if k < 0.12:
+            part.pop(rng.choice(list(part)))
+        elif k < 0.24:
+            part[rng.choice(list(part))] = self.anything()
+        elif k < 0.3:
+            part[rng.choice(("uuid", "extra", "cache_control", "prompt_cache_breakpoint"))] = self.anything()
+        elif k < 0.34:
+            return self.anything()
+        return part
+
+    def content(self):
+        rng = self.rng
+        k = rng.random()
+        if k < 0.35:
+            return rng.choice(("hallo", "", "x\ny", "é"))
+        if k < 0.85:
+            return [self.part() for _ in range(rng.choice((0, 1, 1, 2, 3)))]
+        return self.anything()
+
+    def tool_call(self):
+        rng = self.rng
+        call = {"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
+        k = rng.random()
+        if k < 0.15:
+            call = {"id": "c2", "type": "custom", "custom": {"name": "f", "input": "x"}}
+        elif k < 0.3:
+            call.pop(rng.choice(list(call)))
+        elif k < 0.45:
+            call[rng.choice(list(call))] = self.anything()
+        elif k < 0.6:
+            call["function"][rng.choice(("name", "arguments", "x"))] = self.anything()
+        elif k < 0.65:
+            return self.anything()
+        return call
+
+    def message(self):
+        rng = self.rng
+        k = rng.random()
+        if k < 0.04:
+            return self.anything()
+        if k < 0.1:  # the shape of `openai_harmony.Message`
+            message = {"author": {"role": rng.choice(("user", "assistant", "tool", "x"))}, "content": rng.choice(([{}], [], "x")),
+                       "recipient": rng.choice((None, "a", 5))}
+            for key in ("author", "content", "recipient"):
+                if rng.random() < 0.2:
+                    del message[key]
+            if rng.random() < 0.3:
+                message["role"] = "user"
+            return message
+        role = rng.choice(("user", "user", "assistant", "assistant", "system", "developer", "tool", "function", "robot"))
+        message = {"role": role, "content": self.content()}
+        if role == "assistant":
+            for key, make in (("tool_calls", lambda: [self.tool_call() for _ in range(rng.choice((0, 1, 2)))]),
+                              ("reasoning", self.content), ("reasoning_content", self.content), ("refusal", self.scalar),
+                              ("audio", self.anything), ("function_call", self.anything), ("name", self.scalar)):
+                if rng.random() < 0.2:
+                    message[key] = make()
+            if rng.random() < 0.2:
+                message.pop("content")
+        if role == "tool" and rng.random() < 0.8:
+            message["tool_call_id"] = rng.choice(("c1", "c1", 5, None))
+        if role in ("system", "developer") and rng.random() < 0.2:
+            message["tools"] = self.anything() if rng.random() < 0.5 else self.tools()
+        if rng.random() < 0.15:
+            message[rng.choice(("name", "extra", "role", "content", "tool_calls", "tool_call_id", "task", "mask"))] = self.anything()
+        if rng.random() < 0.05:
+            message.pop("role", None)
+        if rng.random() < 0.1:  # the order of the keys
+            items = list(message.items())
+            rng.shuffle(items)
+            message = dict(items)
+        return message
+
+    def messages(self):
+        rng = self.rng
+        k = rng.random()
+        if k < 0.5:
+            return [{"role": "user", "content": "x"}]
+        if k < 0.65:
+            return copy.deepcopy(rng.choice(self.texts))
+        if k < 0.97:
+            return [self.message() for _ in range(rng.choice((1, 1, 1, 2, 2, 3, 6)))]
+        return self.anything()
+
+    def tools(self):
+        rng = self.rng
+        k = rng.random()
+        if k < 0.1:
+            return self.anything()
+        tools = []
+        for _ in range(rng.choice((0, 1, 1, 2))):
+            function = {"name": rng.choice(("f", "g")), "description": "d", "parameters": {"type": "object", "properties": {}}}
+            tool = {"type": "function", "function": function}
+            k = rng.random()
+            if k < 0.2:
+                function[rng.choice(("name", "description", "parameters", "strict", "defer_loading", "x"))] = self.anything()
+            elif k < 0.3:
+                function.pop(rng.choice(list(function)))
+            elif k < 0.45:
+                tool[rng.choice(("type", "function", "defer_loading", "x"))] = self.anything()
+            elif k < 0.5:
+                tool.pop(rng.choice(list(tool)))
+            tools.append(tool)
+        return tools
+
+    def tool_choice(self):
+        rng = self.rng
+        k = rng.random()
+        if k < 0.45:
+            return rng.choice(("auto", "none", "required", None))
+        choice = {"type": "function", "function": {"name": rng.choice(("f", "f", "g", "h", "", 5, None))}}
+        if k < 0.75:
+            return choice
+        if k < 0.85:
+            choice.pop(rng.choice(list(choice)))
+        elif k < 0.92:
+            choice["function"] = self.anything()
+        else:
+            return self.anything()
+        return choice
+
+    def response_format(self):
+        rng = self.rng
+        k = rng.random()
+        made = {"type": rng.choice(("text", "json_object", "json_schema", "xml"))}
+        if made["type"] == "json_schema" and rng.random() < 0.8:
+            made["json_schema"] = {"name": "n", "schema": {"type": "object"}, "strict": True}
+        if k < 0.25:
+            made["json_schema"] = self.anything()
+        elif k < 0.35 and isinstance(made.get("json_schema"), dict):
+            made["json_schema"][rng.choice(("name", "schema", "strict", "description", "x"))] = self.anything()
+        elif k < 0.45:
+            made[rng.choice(("type", "x"))] = self.anything()
+        elif k < 0.5:
+            return self.anything()
+        if made.get("type") == "structural_tag":
+            made["type"] = "text"
+        return made
+
+    def structured_outputs(self):
+        rng = self.rng
+        k = rng.random()
+        if k < 0.1:
+            return self.anything()
+        fields = {"json": {"type": "object"}, "regex": "a+", "choice": ["a", "b"], "grammar": "root ::= \"a\"", "json_object": True,
+                  "disable_any_whitespace": True, "disable_additional_properties": True, "whitespace_pattern": "x"}
+        made = {name: fields[name] for name in rng.sample(list(fields), rng.choice((0, 1, 1, 1, 2, 3)))}
+        if rng.random() < 0.3:
+            made[rng.choice(list(fields) + ["x", "_backend"])] = self.anything()
+        return made
+
+    def special(self, name):
+        rng = self.rng
+        if name == "stream_options":
+            options = {k: rng.choice((True, False, None, 1, "yes", "x")) for k in ("include_usage", "continuous_usage_stats", "x")
+                       if rng.random() < 0.5}
+            return options
+        if name == "stop":
+            return rng.choice(("x", "", ["a"], ["a", ""], [], ["a", "b", "c", "d"], ["a", "b", "c", "d", "e"], [5], None, 5))
+        if name == "logit_bias":
+            return rng.choice(({"5": 1}, {"5": 1.5, "6": -200}, {"x": 1}, {"5": "a"}, {"5": "1.5"}, {}, {"-1": 0}, None, [[5, 1]]))
+        if name == "repetition_detection":
+            fields = {"max_pattern_size": rng.choice((5, 0, 3, "5", -1)), "min_pattern_size": rng.choice((0, 2, 9)),
+                      "min_count": rng.choice((2, 0, 1, 3))}
+            return {k: v for k, v in fields.items() if rng.random() < 0.8} | ({"x": 1} if rng.random() < 0.1 else {})
+        if name == "vllm_xargs":
+            return rng.choice(({"a": 1}, {"a": "1"}, {"a": 1.0}, {"a": [1, "2", 3.5]}, {"a": True}, {"a": None}, {"a": {"b": 1}}, {}, None))
+        if name == "kv_transfer_params":
+            return rng.choice(({"prompt_token_ids": [1]}, {"a": 1}, {}, None, "x"))
+        if name in ("return_mm_kwargs", "mm_payload"):
+            return rng.choice((False, True, None, "none", "tensors", "x"))
+        if name == "cache_salt":
+            return rng.choice(("salz", "", "a@b", "a/b", "a\\b", "a\x00", "x" * 128, "x" * 129, "x" * 1025, None, 5))
+        if name == "reasoning_effort":
+            return rng.choice(("none", "minimal", "low", "medium", "high", "xhigh", "max", "x", "LOW", None, 5))
+        return self.anything()
+
+    def fields(self, body, names, count):
+        rng = self.rng
+        for name in rng.sample(names, count):
+            maker = getattr(self, name, None) if name in ("tools", "tool_choice", "response_format", "structured_outputs") else None
+            if maker is not None:
+                body[name] = maker()
+            elif rng.random() < 0.5:
+                body[name] = self.special(name)
+            else:
+                body[name] = self.anything() if rng.random() < 0.6 else self.scalar()
+        return body
+
+
+def raw_bodies(valid):
+    """Bodies that are no JSON object, with the content types that may come."""
+    text = json.dumps(valid)
+    json_type = [("content-type", "application/json")]
+    for body in ("", " ", "{", "[]", "null", "5", '"x"', "true", "{\"a\":}", "{'a': 1}", text[:-1], text + "x", "[1,]", "{\"a\" 1}",
+                 "\ufeff" + text, "NaN", "-", "{\"a\": 01}", "\"\\x\"", "\"\n\"", "{\"a\":1,}", "[" * 5, "nul", "é", "{\n\n  x"):
+        yield body.encode(), json_type
+    yield text.encode("utf-16"), json_type
+    yield text.encode("utf-16-le"), json_type
+    yield text.encode("utf-32"), json_type
+    yield b"\xff\xfe", json_type
+    yield b'{"a": "\xff"}', json_type
+    yield b"\x80", json_type
+    for kind in ("application/json; charset=utf-8", "APPLICATION/JSON", "application/json;", " application/json ", "text/plain",
+                 "application/x-www-form-urlencoded", "application/vnd.api+json", "application/json-patch+json", "", "json",
+                 "multipart/form-data; boundary=x"):
+        yield text.encode(), [("content-type", kind)]
+        yield b"{", [("content-type", kind)]
+    yield text.encode(), []
+    yield b"{", []
+
+
+def plain(value):
+    """A validated value as JSON can hold it."""
+    from pydantic import BaseModel
+
+    if isinstance(value, BaseModel):
+        return plain(value.model_dump())
+    if dataclasses.is_dataclass(value):
+        return {f.name: plain(getattr(value, f.name)) for f in dataclasses.fields(value) if not f.name.startswith("_")}
+    if isinstance(value, dict):
+        return {k: plain(v) for k, v in value.items()}
+    if isinstance(value, (str, int, float, bool, type(None))):
+        return value
+    return [plain(v) for v in value]
+
+
+CHECKS = {
+    "chat": ("/v1/chat/completions", 7000), "chat2": ("/v1/chat/completions", 7000),
+    "completion": ("/v1/completions", 6000), "tokenize": ("/tokenize", 5000), "detokenize": ("/detokenize", 800),
+}
+
+
+def part_check(args, name):
+    from starlette.exceptions import HTTPException
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+    from vllm.entrypoints.openai.completion.protocol import CompletionRequest
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+    from vllm.entrypoints.serve.tokenize.protocol import DetokenizeRequest, TokenizeChatRequest, TokenizeCompletionRequest
+    from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
+
+    path, count = CHECKS[name]
+    rng = random.Random(f"check-{name}")
+    seen = {}
+    result = {}
+
+    async def dump(self, request, raw_request=None):
+        try:
+            fields = {k: plain(getattr(request, k)) for k in type(request).model_fields}
+            # The default is random.
+            if "request_id" not in request.model_fields_set:
+                fields.pop("request_id", None)
+            # As text: some values are no JSON.
+            result.update(model=type(request).__name__, valid=json.dumps(fields), set=sorted(request.model_fields_set))
+        except Exception as e:  # content is validated where it is read
+            seen["late"] = seen.get("late", 0) + 1
+            result.update(late=f"{type(e).__name__}: {e}")
+        raise HTTPException(status_code=299)
+
+    OpenAIServingChat.create_chat_completion = dump
+    OpenAIServingCompletion.create_completion = dump
+    ServingTokenization.create_tokenize = dump
+    ServingTokenization.create_detokenize = dump
+
+    async def run():
+        server = await Server.start(server_args(args.model, CONFIGS["tools"]))
+        bodies = Bodies(rng, server.tok)
+        out = Out(args.out / f"check-{name}.jsonl")
+        chat = [f for f in ChatCompletionRequest.model_fields if f != "messages"]
+        completion = [f for f in CompletionRequest.model_fields if f != "prompt"]
+        tokenize = [f for f in TokenizeChatRequest.model_fields if f != "messages"] + ["add_special_tokens", "return_token_strs"]
+        assert {"prompt"} | set(tokenize) >= set(TokenizeCompletionRequest.model_fields)
+
+        def body_of():
+            some = rng.choice((0, 1, 1, 1, 2, 2, 3))
+            if name.startswith("chat"):
+                body = {"messages": bodies.messages()}
+                bodies.fields(body, chat, some)
+                if rng.random() < 0.25:
+                    body["tools"], body["tool_choice"] = bodies.tools(), bodies.tool_choice()
+                if rng.random() < 0.03:
+                    del body["messages"]
+            elif name == "completion":
+                body = {"prompt": rng.choice(("x", "", [1, 2], [[1], [2, 3]], ["a", "b"], None, bodies.anything(), bodies.anything()))}
+                bodies.fields(body, completion, some)
+                if rng.random() < 0.03:
+                    del body["prompt"]
+            elif name == "tokenize":
+                key = rng.random()
+                body = {"prompt": rng.choice(("x", "", bodies.anything()))} if key < 0.3 else {"messages": bodies.messages()}
+                if key > 0.95:
+                    body["prompt"] = "x"
+                bodies.fields(body, tokenize, some)
+            else:
+                body = {"tokens": bodies.anything()}
+                bodies.fields(body, list(DetokenizeRequest.model_fields), rng.choice((0, 0, 1)))
+                if rng.random() < 0.1:
+                    body.pop("tokens", None)
+            for key in ("response_format", "structured_outputs"):  # these need the grammar library
+                value = body.get(key)
+                if isinstance(value, dict) and (value.get("type") == "structural_tag" or value.get("structural_tag") is not None):
+                    del body[key]
+            if rng.random() < 0.05:
+                body[rng.choice(("extra", "guided_json", "é"))] = bodies.anything()
+            return body
+
+        cases = []
+        if name != "chat2":
+            valid = {"chat": {"messages": [{"role": "user", "content": "x"}]}, "completion": {"prompt": "x"},
+                     "tokenize": {"prompt": "x"}, "detokenize": {"tokens": [1]}}[name]
+            cases += raw_bodies(valid)
+        for _ in range(count):
+            text = json.dumps(body_of(), ensure_ascii=rng.random() < 0.7)
+            if rng.random() < 0.01:  # lone surrogates
+                text = text.replace("x", "\\ud800", 1)
+            cases.append((text.encode("utf-8", "replace"), [("content-type", "application/json")]))
+        for body, headers in cases:
+            result.clear()
+            exchange = server.request("POST", path, headers, body)
+            await exchange.finish()
+            kind = int(exchange.status)
+            seen[kind] = seen.get(kind, 0) + 1
+            case = {"path": path, "headers": headers, "body": body.decode("latin-1"), "status": kind}
+            assert bool(result) == (kind == 299), exchange.chunks
+            case |= result or {"error": "".join(t for _, t in exchange.chunks)}
+            out.write(case)
+        print("answers written", seen)
+        out.close()
+
+    asyncio.run(run())
+
+
+# ------------------------------------------------------------------ serve
+
+
+def sampling_of(params):
+    """The fields of `SamplingParams` the engine and its frontend read."""
+    detection = params.repetition_detection
+    return {
+        "presence_penalty": params.presence_penalty, "frequency_penalty": params.frequency_penalty,
+        "repetition_penalty": params.repetition_penalty, "temperature": params.temperature, "top_p": params.top_p,
+        "top_k": params.top_k, "min_p": params.min_p, "seed": params.seed,
+        "stop_token_ids": sorted(params.stop_token_ids), "ignore_eos": params.ignore_eos, "max_tokens": params.max_tokens,
+        "min_tokens": params.min_tokens, "logprobs": params.logprobs, "prompt_logprobs": params.prompt_logprobs,
+        "logprob_token_ids": params.logprob_token_ids,
+        "logit_bias": [[t, b] for t, b in (params.logit_bias or {}).items()],
+        "allowed_token_ids": params.allowed_token_ids, "bad_words": params.bad_words or [],
+        "thinking_token_budget": params.thinking_token_budget,
+        "repetition_detection": None if detection is None else [
+            detection.max_pattern_size, detection.min_pattern_size, detection.min_count],
+        "bad_words_token_ids": params.bad_words_token_ids or [], "eos_token_id": params.eos_token_id,
+        "all_stop_token_ids": sorted(params.all_stop_token_ids),
+    }
+
+
+class Play:
+    """The engine core's part in one exchange."""
+
+    def __init__(self, rng, server):
+        self.rng, self.server = rng, server
+        self.gen, self.speech = Tokens(server.tok, rng), Speech(server.tok, rng)
+
+    def tokens(self, request, chat):
+        """What the model says to a request."""
+        rng = self.rng
+        if chat is None:
+            return self.gen.sequence(1, rng.choice((3, 12, 30)))
+        tail = request.prompt_token_ids[-4:]
+        thinking = self.server.tok.special_tokens["</think>"] not in tail
+        return self.speech.output(chat, thinking) or [220]
+
+    def outputs(self, requests, chat, stops):
+        """The steps of the requests: lists of outputs, each with the place of
+        its request."""
+        rng = self.rng
+        plans = []
+        for place, request in enumerate(requests):
+            params = request.sampling_params
+            ids = self.tokens(request, chat)
+            finish, stop, ids = finish_of(rng, ids)
+            if finish == "error" and rng.random() < 0.7:
+                finish = "length"
+            steps = steps_of(rng, ids, rng.choice((1, 1, 1, 3, 40)))
+            if rng.random() < 0.05:  # a chunk of the prompt before the first token
+                steps.insert(0, [])
+            plans.append({"place": place, "params": params, "steps": steps, "finish": finish, "stop": stop, "first": True,
+                          "prompt": request.prompt_token_ids, "group": request.external_req_id})
+        while plans:
+            # Requests of different prompts reach the client over different
+            # queues; the reference leaves their order open within a step.
+            group = rng.choice(plans)["group"]
+            made = []
+            for plan in [p for p in plans if p["group"] == group]:
+                if made and rng.random() < 0.3:
+                    continue
+                made.append(self.output(plan))
+                if not plan["steps"]:
+                    plans.remove(plan)
+            aborted = yield made
+            plans = [p for p in plans if p["place"] not in aborted]
+
+    def output(self, plan):
+        rng, params = self.rng, plan["params"]
+        tokens = plan["steps"].pop(0)
+        last = not plan["steps"]
+        made = {"place": plan["place"], "tokens": tokens, "finish": plan["finish"] if last else None,
+                "stop": plan["stop"] if last else None}
+        if params.logprobs is not None or params.logprob_token_ids:
+            if params.logprob_token_ids:
+                rows = []
+                for t in tokens:
+                    ids = [t, *params.logprob_token_ids]
+                    rows.append((ids, [-rng.random() * 9 for _ in ids], rng.randrange(1, 99)))
+                num = -1
+            else:
+                num = params.logprobs
+                width = 1 + (12 if num == -1 else num + rng.choice((0, 0, 2)))
+                rows = [logprob_row(rng, self.gen, t, width) for t in tokens]
+            made["rows"] = rows
+            made["logprobs"] = [entries(row, num) for row in rows]
+        if plan["first"]:
+            prompt = plan["prompt"]
+            hit = rng.choice((0, 0, len(prompt) // 2))
+            made["prefill"] = [len(prompt), hit, rng.choice((0, len(prompt) - hit))]
+            if params.prompt_logprobs is not None and len(prompt) > 1:
+                width = 1 + (9 if params.prompt_logprobs == -1 else params.prompt_logprobs)
+                made["prompt_rows"] = [logprob_row(rng, self.gen, t, width) for t in prompt[1:]]
+            plan["first"] = False
+        return made
+
+    def core_outputs(self, requests, made):
+        import numpy as np
+        import torch
+        from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
+        from vllm.v1.metrics.stats import PrefillStats, SchedulerStats
+        from vllm.v1.outputs import LogprobsLists, LogprobsTensors
+
+        ecos, log = [], []
+        for o in made:
+            eco = EngineCoreOutput(
+                request_id=requests[o["place"]].request_id, new_token_ids=list(o["tokens"]),
+                finish_reason=None if o["finish"] is None else FinishReason[o["finish"].upper()], stop_reason=o["stop"])
+            item = {k: o[k] for k in ("place", "tokens", "finish", "stop")}
+            if o.get("rows"):
+                ids, lps, ranks = zip(*o["rows"])
+                eco.new_logprobs = LogprobsLists(np.array(ids, dtype=np.int64), np.array(lps, dtype=np.float64),
+                                                 np.array(ranks, dtype=np.int64))
+                item["logprobs"] = o["logprobs"]
+            if o.get("prompt_rows"):
+                ids, lps, ranks = zip(*o["prompt_rows"])
+                eco.new_prompt_logprobs_tensors = LogprobsTensors(
+                    torch.tensor(ids, dtype=torch.int64), torch.tensor(lps, dtype=torch.float32),
+                    torch.tensor(ranks, dtype=torch.int64))
+                item["prompt_logprobs"] = {
+                    "width": len(ids[0]), "ids": [t for row in ids for t in row],
+                    "logprobs": np.array(lps, dtype=np.float32).view(np.uint32).ravel().tolist(), "ranks": list(ranks)}
+            if o.get("prefill"):
+                prompt, hit, created = o["prefill"]
+                stats = PrefillStats()
+                stats.set(prompt, hit, 0)
+                stats.finalize(created)
+                eco.prefill_stats = stats
+                item["prefill"] = [prompt, stats.num_cached_tokens, stats.num_cache_creation_tokens]
+            ecos.append(eco)
+            log.append(item)
+        return EngineCoreOutputs(outputs=ecos, scheduler_stats=SchedulerStats()), log
+
+
+def expected_requests(path, body):
+    """How many requests a valid body puts into the engine."""
+    if not isinstance(body, dict) or "tokenize" in path:
+        return 0
+    n = body.get("n")
+    prompts = 1
+    if path == "/v1/completions":
+        prompt = body.get("prompt")
+        if isinstance(prompt, list) and prompt and isinstance(prompt[0], (list, str)):
+            prompts = len(prompt)
+    return prompts * (1 if n is None else n)
+
+
+async def play(server, player, path, headers, body, chat, leave=None):
+    """Runs one exchange; returns the case."""
+    core, rng = server.core, player.rng
+    core.requests.clear()
+    core.aborted.clear()
+    raw = json.dumps(body, ensure_ascii=rng.random() < 0.5).encode("utf-8", "surrogatepass")
+    exchange = server.request("POST", path, headers, raw)
+    want = expected_requests(path, body)
+    await server.settle(lambda: exchange.task.done() or (want > 0 and len(core.requests) >= want))
+    requests = list(core.requests)
+    steps, engine = [], []
+    if requests and not exchange.task.done():
+        for r in requests:
+            engine.append({"prompt": list(r.prompt_token_ids), "salt": r.cache_salt, "params": sampling_of(r.sampling_params)})
+        script = player.outputs(requests, chat, None)
+        aborted = None
+        while True:
+            try:
+                made = script.send(aborted)
+            except StopIteration:
+                break
+            message, log = player.core_outputs(requests, made)
+            exchange.step += 1
+            before = len(core.aborted)
+            core.outputs.put_nowait(message)
+            await asyncio.sleep(0)
+            await server.settle()
+            ids = [r.request_id for r in requests]
+            places = sorted(ids.index(i) for i in core.aborted[before:] if i in ids)
+            steps.append({"outputs": log, "aborted": places})
+            aborted = places
+            if exchange.task.done():
+                break
+            if leave is not None and exchange.step >= leave:
+                exchange.gone.set()
+                await server.settle(exchange.task.done)
+                places = sorted(ids.index(i) for i in core.aborted[before:] if i in ids)
+                return {"path": path, "headers": headers, "body": raw.decode("latin-1"), "engine": engine, "steps": steps,
+                        "left": exchange.step, "aborted": places}
+    await exchange.finish()
+    await server.settle()
+    # After an error in the stream's parser the reference lets go of the request
+    # when Python collects its generator.
+    left = list(server.engine.output_processor.request_states)
+    if left:
+        gc.collect()
+        await server.settle()
+        await server.engine.abort(list(server.engine.output_processor.request_states), internal=True)
+        await server.settle()
+    assert not server.engine.output_processor.request_states, "requests left over"
+    return {"path": path, "headers": headers, "body": raw.decode("latin-1"), "engine": engine, "steps": steps,
+            **exchange.response()}
+
+
+class Requests:
+    """Valid requests, and ones the server refuses after validation."""
+
+    def __init__(self, rng, server, config):
+        self.rng, self.tok, self.config = rng, server.tok, config
+        self.gen = Tokens(server.tok, rng)
+        self.names = list(server.tok.special_tokens)
+
+    def text(self):
+        return random_text(self.rng, self.names)
+
+    def common(self, body):
+        """Fields both APIs have."""
+        rng = self.rng
+        choices = {
+            "temperature": (0, 0.0, 0.7, 1, 0.001, 2.0), "top_p": (0.5, 1, 1.0, 0.95), "top_k": (0, -1, 5, 40), "min_p": (0.0, 0.1),
+            "presence_penalty": (0, 1.5, -2), "frequency_penalty": (0.0, 0.25), "repetition_penalty": (1.0, 1.1),
+            "seed": (0, 7, -1, 2**63 - 1), "stop_token_ids": ([], [5], [248044, 5, 5], None), "ignore_eos": (True, False),
+            "min_tokens": (0, 1), "skip_special_tokens": (True, False, None), "spaces_between_special_tokens": (True, False),
+            "include_stop_str_in_output": (True, False), "logit_bias": ({"5": 1.5, "7": -100}, {}, {"9": 0}),
+            "allowed_token_ids": ([5, 6, 7], None), "bad_words": ([], ["böse"], ["the", "a b", "the"]),
+            "cache_salt": ("salz", None), "user": ("u",), "vllm_xargs": ({"a": 1}, {}), "priority": (0,),
+            "repetition_detection": ({"max_pattern_size": 4, "min_count": 3}, {"max_pattern_size": 0}, None),
+            "stream_interval": (1, 3, 100), "length_penalty": (1.0,), "watermarking": (None, False),
+            "return_token_ids": (True, True, False, None), "return_tokens_as_token_ids": (True, False), "session_id": ("s",),
+            "truncate_prompt_tokens": (-1, 3, 5), "truncation_side": ("left", "right"), "kv_transfer_params": (None, {}),
+            "return_token_offsets": (True, False), "mm_payload": ("none",), "structured_outputs": (None,),
+        }
+        if self.config != "plain":
+            choices["thinking_token_budget"] = (5, 0, -1, None)
+        for name in rng.sample(list(choices), rng.choice((0, 1, 2, 3, 5))):
+            body[name] = rng.choice(choices[name])
+        bad = {
+            "temperature": (-1, 3, 1e400), "top_p": (0, 1.5, -0.5), "top_k": (-2,), "min_p": (-0.1, 1.2), "presence_penalty": (3, -2.5),
+            "frequency_penalty": (-3,), "repetition_penalty": (0, -1), "min_tokens": (-1, 10**6), "stop_token_ids": ([-1], [300000]),
+            "logit_bias": ({"300000": 1}, {"x": 1}, {"-1": 1, "-2": 3}), "allowed_token_ids": ([], [300000]), "bad_words": ([""], [" "]),
+            "stop": ("", ["a", ""]), "n": (0, -1), "seed": (2**62,), "priority": (3,), "thinking_token_budget": (5,),
+            "truncate_prompt_tokens": (MAX_LEN + 1, MAX_LEN), "max_tokens": (MAX_LEN + 5, -1), "model": ("andere", 'x"y'),
+            "prompt_logprobs": (-1, 21), "logprob_token_ids": ([300000], [5] * 200, [-3]), "suffix": ("x", ""),
+            "cache_salt": ("x",), "truncation_side": ("right",),
+        }
+        if rng.random() < 0.12:
+            name = rng.choice(list(bad))
+            body[name] = rng.choice(bad[name])
+            if name == "logprob_token_ids":
+                body["logprobs"] = True if "messages" in body else rng.choice((1, len(body[name])))
+        k = rng.random()
+        if k < 0.35:
+            body["model"] = NAME
+        elif k < 0.38:
+            body["model"] = ""
+        if rng.random() < 0.5:
+            body["stream"] = True
+            if rng.random() < 0.5:
+                body["stream_options"] = rng.choice(({"include_usage": True}, {"include_usage": True, "continuous_usage_stats": True},
+                                                     {"continuous_usage_stats": True}, {"include_usage": False}, {}))
+        elif rng.random() < 0.1:
+            body["stream"] = rng.choice((False, None))
+        if rng.random() < 0.3 and "n" not in body:
+            body["n"] = rng.choice((1, 2, 3))
+        if rng.random() < 0.3 and "stop" not in body:
+            body["stop"] = pick_stops(rng, self.text()) or rng.choice(("e", None, []))
+        return body
+
+    def completion(self):
+        rng = self.rng
+        k = rng.random()
+        if k < 0.5:
+            prompt = self.gen.sequence(1, 12)
+        elif k < 0.6:
+            prompt = [self.gen.sequence(1, 6) for _ in range(rng.choice((1, 2, 3)))]
+        elif k < 0.9:
+            prompt = self.text()
+        else:
+            prompt = [self.text() for _ in range(rng.choice((1, 2)))]
+        if rng.random() < 0.02:
+            prompt = rng.choice(([], [[]], [300000], [[1], []], [2**40], [248320], ["", "x"], [-5]))
+        body = {"prompt": prompt}
+        if rng.random() < 0.6:
+            body["max_tokens"] = rng.choice((1, 5, 100, None) if rng.random() < 0.97 else (0,))
+        self.common(body)
+        if rng.random() < 0.4:
+            body["logprobs"] = rng.choice((0, 1, 3, 20) if rng.random() < 0.96 else (-1, 21))
+        if rng.random() < 0.3:
+            body["echo"] = True
+        if rng.random() < 0.15 and not body.get("stream"):
+            body["prompt_logprobs"] = rng.choice((0, 1, 4))
+        if rng.random() < 0.08 and "logprob_token_ids" not in body:
+            body["logprob_token_ids"] = [5, 6, 700]
+            body["logprobs"] = rng.choice((3, 3, 1))
+        if rng.random() < 0.1:
+            body["add_special_tokens"] = rng.choice((True, False))
+        if rng.random() < 0.05:
+            body["echo"], body["max_tokens"] = True, 0
+        return body
+
+    def chat(self):
+        rng = self.rng
+        while True:
+            body = next(random_requests(rng, self.names, 1))
+            if body["messages"]:
+                break
+        if rng.random() < 0.9:  # `input_text` is refused
+            for message in body["messages"]:
+                for part in message["content"] if isinstance(message["content"], list) else ():
+                    part["type"] = "text"
+        if rng.random() < 0.05:
+            body["messages"].append({"role": "assistant", "content": rng.choice(("vor", None, [{"type": "text", "text": "vor"}]))})
+            body["echo"] = True
+        if rng.random() < 0.6:
+            body["max_tokens" if rng.random() < 0.5 else "max_completion_tokens"] = rng.choice((1, 5, 100, None))
+        self.common(body)
+        if rng.random() < 0.35:
+            body["logprobs"] = True
+            if rng.random() < 0.8:
+                body["top_logprobs"] = rng.choice((0, 1, 3, 20, None) if rng.random() < 0.93 else (21, -1))
+        if rng.random() < 0.15:
+            body["echo"] = True
+        if rng.random() < 0.1 and not body.get("stream"):
+            body["prompt_logprobs"] = rng.choice((0, 1, 4))
+        if rng.random() < 0.06 and "logprob_token_ids" not in body:
+            body["logprob_token_ids"], body["logprobs"] = [5, 6, 700], True
+        if rng.random() < 0.15:
+            body["include_reasoning"] = False
+        if rng.random() < 0.1:
+            body["return_prompt_text"] = rng.choice((True, None))
+        if rng.random() < 0.15:
+            body["reasoning_effort"] = rng.choice(("none", "low", "high", "xhigh", None) if rng.random() < 0.9 else ("max", "medium"))
+        if rng.random() < 0.015:
+            body[rng.choice(("mm_processor_kwargs", "media_io_kwargs"))] = rng.choice(({"image": {"a": 1}}, {}))
+        if rng.random() < 0.01:
+            body["chat_template"] = "{{ x }}"
+        if rng.random() < 0.01:
+            body["continue_final_message"], body["add_generation_prompt"] = True, False
+        if rng.random() < 0.03:
+            body["messages"] = rng.choice(([], [{"role": "user", "content": [{"type": "bogus"}]}],
+                                           [{"role": "user", "content": [{"type": "text"}]}], [{"role": "x\u200b", "content": "a"}]))
+        # Tools that need no grammar.
+        body.pop("tools", None)
+        if rng.random() < (0.7 if self.config == "tools" else 0.05):
+            body["tools"] = tools_of(rng)
+            if body["tools"] is None:
+                del body["tools"]
+            elif rng.random() < 0.6:
+                body["tool_choice"] = rng.choice(("auto", "auto", "none", None))
+        if rng.random() < 0.1:
+            body["parallel_tool_calls"] = rng.choice((True, None))
+        if rng.random() < 0.05:
+            body["response_format"] = {"type": "text"}
+        return body
+
+    def tokenize(self):
+        rng = self.rng
+        if rng.random() < 0.4:
+            body = {"prompt": self.text()}
+            if rng.random() < 0.4:
+                body["add_special_tokens"] = rng.choice((True, False))
+        else:
+            body = next(random_requests(rng, self.names, 1))
+            if rng.random() < 0.05:
+                body["continue_final_message"], body["add_generation_prompt"] = True, False
+            if rng.random() < 0.05:
+                body["chat_template"] = "x"
+        if rng.random() < 0.4:
+            body["return_token_strs"] = rng.choice((True, True, False, None))
+        if rng.random() < 0.5:
+            body["model"] = rng.choice((NAME, NAME, "andere"))
+        return body
+
+    def detokenize(self):
+        rng = self.rng
+        kinds = Tokens.KINDS + (("outside",) if rng.random() < 0.1 else ())
+        body = {"tokens": self.gen.sequence(0, 20, kinds)}
+        if rng.random() < 0.5:
+            body["model"] = rng.choice((NAME, NAME, "andere"))
+        return body
+
+    def headers(self):
+        rng = self.rng
+        headers = [("content-type", "application/json")]
+        k = rng.random()
+        if k < 0.6:
+            headers.append(("x-request-id", f"req-{rng.randrange(1000)}"))
+        return headers
+
+
+def part_serve(args, config, count):
+    async def run():
+        from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+
+        rng = random.Random(f"serve-{config}")
+        names = (NAME, "zweiter Name") if config == "plain" else (NAME,)
+        server = await Server.start(server_args(args.model, CONFIGS[config], names=names))
+        requests, player = Requests(rng, server, config), Play(rng, server)
+        out = Out(args.out / f"serve-{config}.jsonl")
+        out.write({"config": config, "names": names, "fingerprint": server.fingerprint, "root": args.model})
+        seen = {}
+        for number in range(count):
+            k = rng.random()
+            chat = None
+            if k < 0.42:
+                path, body = "/v1/completions", requests.completion()
+            elif k < 0.9:
+                path, body = "/v1/chat/completions", requests.chat()
+                chat = SimpleNamespace(tools=None)
+                try:
+                    chat = ChatCompletionRequest.model_validate(copy.deepcopy(body))
+                except Exception:
+                    pass
+            elif k < 0.98:
+                path, body = "/tokenize", requests.tokenize()
+            else:
+                path, body = "/detokenize", requests.detokenize()
+            leave = rng.choice((1, 2)) if number % 40 == 7 else None
+            case = await play(server, player, path, requests.headers(), body, chat, leave)
+            kind = (path.rsplit("/", 1)[1], "left" if "left" in case else case["status"], bool(body.get("stream")))
+            seen[kind] = seen.get(kind, 0) + 1
+            out.write(case)
+        for kind in sorted(seen, key=str):
+            print("answers written", *kind, seen[kind])
+        out.close()
+
+    asyncio.run(run())
+
+
+# ------------------------------------------------------------------- misc
+
+
+def part_misc(args):
+    async def run():
+        out = Out(args.out / "misc.jsonl")
+        rng = random.Random("misc")
+        body = json.dumps({"prompt": [1, 2]})
+        json_type = ("content-type", "application/json")
+        for origins, key in (('["*"]', None), ('["http://a.test", "https://b.test:8080"]', None), ("[]", "geheim")):
+            extra = CONFIGS["launcher"] + (["--api-key", key] if key else [])
+            server = await Server.start(server_args(args.model, extra, origins=origins))
+            requests = [("GET", p, []) for p in ("/health", "/v1/models", "/version", "/load", "/ping", "/nix", "/v1/completions", "/",
+                                                 "/v1/models/", "/health/", "/v1/nix", "/tokenize", "/health?x=1")]
+            requests += [(m, p, []) for m in ("HEAD", "PUT", "DELETE", "PATCH", "OPTIONS")
+                         for p in ("/health", "/v1/models", "/v1/completions", "/v1/chat/completions", "/metrics", "/nix")]
+            requests += [("POST", p, []) for p in ("/health", "/v1/models", "/ping", "/v1/completions", "/tokenize")]
+            for origin in ("http://a.test", "http://c.test", "null", ""):
+                requests += [("GET", p, [("origin", origin)]) for p in ("/health", "/v1/models", "/nix")]
+                requests.append(("GET", "/health", [("origin", origin), ("cookie", "a=b")]))
+                requests.append(("POST", "/v1/completions", [("origin", origin)]))
+                for path in ("/v1/completions", "/nix"):
+                    for more in ([], [("access-control-request-headers", "content-type, x-a")]):
+                        for method in ("POST", "GET", "X"):
+                            requests.append(("OPTIONS", path, [("origin", origin), ("access-control-request-method", method), *more]))
+            if key is not None:
+                for value in ("Bearer geheim", "bearer geheim", "Bearer falsch", "geheim", "Bearer", "Bearer  geheim", "Basic geheim", ""):
+                    for path in ("/v1/models", "/health", "/v1/nix", "/v2/x", "/version", "/tokenize"):
+                        requests.append(("GET", path, [("authorization", value)]))
+                requests.append(("OPTIONS", "/v1/models", []))
+            for method, path, headers in requests:
+                if method == "POST" and path == "/v1/completions":
+                    continue_with = [*headers, json_type]
+                    exchange = server.request(method, path, continue_with, b"{}")
+                    headers, sent = continue_with, "{}"
+                else:
+                    exchange, sent = server.request(method, path, headers, b""), ""
+                await exchange.finish()
+                out.write({"origins": json.loads(origins), "key": key, "method": method, "path": path, "headers": headers, "body": sent,
+                           **exchange.response(all_headers=True)})
+        assert body and rng
+        # An engine that died.
+        server = await Server.start(server_args(args.model, CONFIGS["launcher"]))
+        exchange = server.request("POST", "/v1/completions", [json_type], body.encode())
+        await server.settle(lambda: len(server.core.requests) == 1)
+        streamed = server.request("POST", "/v1/completions", [json_type], json.dumps({"prompt": [1], "stream": True}).encode())
+        await server.settle(lambda: len(server.core.requests) == 2)
+        chat = server.request("POST", "/v1/chat/completions", [json_type],
+                              json.dumps({"messages": [{"role": "user", "content": "x"}], "stream": True}).encode())
+        await server.settle(lambda: len(server.core.requests) == 3)
+        from vllm.v1.engine.exceptions import EngineDeadError
+
+        server.core.resources.engine_dead = True
+        server.core.outputs.put_nowait(EngineDeadError())
+        for name, e in (("running", exchange), ("running-stream", streamed), ("running-chat-stream", chat)):
+            await e.finish()
+            out.write({"dead": name, **e.response(all_headers=True)})
+        for method, path, sent in (("GET", "/health", b""), ("POST", "/v1/completions", body.encode()),
+                                   ("POST", "/v1/completions", json.dumps({"prompt": [1], "stream": True}).encode()),
+                                   ("GET", "/v1/models", b""), ("POST", "/tokenize", b'{"prompt": "x"}')):
+            e = server.request(method, path, [json_type], sent)
+            await e.finish()
+            out.write({"dead": "later", "method": method, "path": path, "body": sent.decode(), **e.response(all_headers=True)})
+        out.close()
+
+    asyncio.run(run())
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--part", required=True)
+    p.add_argument("--model", required=True)
+    p.add_argument("--out", required=True, type=Path)
+    p.add_argument("--count", type=int, default=2500)
+    args = p.parse_args()
+    kind, _, name = args.part.partition("-")
+    if kind == "schema":
+        part_schema(args)
+    elif kind == "check":
+        part_check(args, name)
+    elif kind == "serve":
+        part_serve(args, name, args.count)
+    else:
+        assert kind == "misc", args.part
+        part_misc(args)
+    sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    assert png
+    main()

@@ -8,7 +8,9 @@
 #
 # Usage: text.sh <run-name> <model-dir> [part...]     (default: all parts)
 #   GOLDEN_SCRIPT=output.py runs the output goldens instead (output.sh),
-#   GOLDEN_SCRIPT=chat_parser.py the parser goldens (chat_parser.sh).
+#   GOLDEN_SCRIPT=chat_parser.py the parser goldens (chat_parser.sh),
+#   GOLDEN_SCRIPT=http_server.py the server goldens (http_server.sh).
+#   GOLDEN_GPUS=all lets the containers see the GPUs (no part uses their memory).
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
 #   env.txt, <part>.log, out/
 set -euo pipefail
@@ -20,6 +22,8 @@ case $SCRIPT in
   text.py) ALL=(tokens encode chat json) ;;
   output.py) ALL=(text stop logprobs words) ;;
   chat_parser.py) ALL=(full stream lag args request) ;;
+  http_server.py) ALL=(schema check-chat check-chat2 check-completion check-tokenize check-detokenize
+                       serve-launcher serve-tools serve-plain misc) ;;
   *) echo "unknown script $SCRIPT" >&2; exit 64 ;;
 esac
 (( ${#PARTS[@]} > 0 )) || PARTS=("${ALL[@]}")
@@ -36,9 +40,11 @@ mkdir -p "$OUT/out"
   (cd "$MODEL" && sha256sum tiktoken.model tokenizer_config.json tokenization_qwen4.py encoding_qwen4.py)
 } >>"$OUT/env.txt" 2>&1
 
+GPUS=()
+[[ -z "${GOLDEN_GPUS:-}" ]] || GPUS=(--gpus "$GOLDEN_GPUS")
 pids=()
 for PART in "${PARTS[@]}"; do
-  docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  docker run --rm "${GPUS[@]}" --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
     --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
     --mount "type=bind,source=$OUT,target=$OUT" \
