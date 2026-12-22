@@ -9,7 +9,8 @@
 # Usage: text.sh <run-name> <model-dir> [part...]     (default: all parts)
 #   GOLDEN_SCRIPT=output.py runs the output goldens instead (output.sh),
 #   GOLDEN_SCRIPT=chat_parser.py the parser goldens (chat_parser.sh),
-#   GOLDEN_SCRIPT=http_server.py the server goldens (http_server.sh).
+#   GOLDEN_SCRIPT=http_server.py the server goldens (http_server.sh),
+#   GOLDEN_SCRIPT=image.py the image goldens (image.sh).
 #   GOLDEN_GPUS=all lets the containers see the GPUs (no part uses their memory).
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
 #   env.txt, <part>.log, out/
@@ -24,6 +25,7 @@ case $SCRIPT in
   chat_parser.py) ALL=(full stream lag args request) ;;
   http_server.py) ALL=(schema numbers check-chat check-chat2 check-completion check-tokenize check-detokenize
                        serve-launcher serve-tools serve-plain long misc) ;;
+  image.py) ALL=(files broken jpeg exif sizes) ;;
   *) echo "unknown script $SCRIPT" >&2; exit 64 ;;
 esac
 (( ${#PARTS[@]} > 0 )) || PARTS=("${ALL[@]}")
