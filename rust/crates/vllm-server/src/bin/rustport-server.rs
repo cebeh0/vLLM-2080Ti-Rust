@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The OpenAI-compatible server of a route, the port's `vllm serve`. One
+//! process per rank, as in the other programs of the port: rank 0 has the
+//! engine and the HTTP server, the others run the steps it plans.
+//!
+//! `/health` answers once the model is loaded. SIGTERM and SIGINT end the
+//! server.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::process::ExitCode;
+
+use sha2::{Digest, Sha256};
+use tokio::net::TcpSocket;
+use tokio::runtime::Builder;
+use tokio::signal::unix::{signal, SignalKind};
+use vllm_core::Scheduler;
+use vllm_loader::Checkpoint;
+use vllm_model::{TextConfig, TpRank};
+use vllm_runner::engine::{
+    engine_channels, kv_cache_config, scheduler_config, serve_plans, EngineCore, RankExecutor,
+};
+use vllm_runner::kv_cache::{KvLayout, KvPlan};
+use vllm_runner::rank::{aot_block_count, KvBlockCount, KvSizing, RankSetup};
+use vllm_runner::runner::Runner;
+use vllm_server::args::{KvMemory, ServerArgs, USAGE};
+use vllm_server::{run, Frontend, ServerConfig, Service, VERSION};
+use vllm_sys::dist::{run_ranks, ProcessGroup};
+use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::{Error, Result};
+
+/// `system_fingerprint`: the reference's form, with a hash of what the port
+/// is configured with. Not the reference's hash, which covers settings the
+/// port does not have.
+fn system_fingerprint(args: &ServerArgs) -> Result<String> {
+    let path = args.files.model_dir.join("config.json");
+    let config =
+        std::fs::read(&path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
+    let settings = format!(
+        "{:?} {:?} {}",
+        args.route, args.kv_memory, args.long_prefill_token_threshold
+    );
+    let hash = Sha256::new()
+        .chain_update(config)
+        .chain_update(settings)
+        .finalize();
+    let hash: String = hash[..4].iter().map(|byte| format!("{byte:02x}")).collect();
+    let ranks = match args.devices.len() {
+        1 => String::new(),
+        ranks => format!("-tp{ranks}"),
+    };
+    Ok(format!("vllm-{VERSION}{ranks}-{hash}"))
+}
+
+/// SIGTERM or SIGINT.
+async fn stop_signal() {
+    let signals = signal(SignalKind::terminate())
+        .and_then(|terminate| Ok((terminate, signal(SignalKind::interrupt())?)));
+    match signals {
+        Ok((mut terminate, mut interrupt)) => {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        }
+        Err(e) => {
+            eprintln!("no signal can stop the server: {e}");
+            std::future::pending().await
+        }
+    }
+}
+
+/// Ctrl-C reaches every rank's process. The ranks other than 0 end when
+/// rank 0 tells them to, or with its process.
+fn leave_signals_to_rank_0() -> std::io::Result<()> {
+    let runtime = Builder::new_current_thread().enable_io().build()?;
+    let _context = runtime.enter();
+    // Once taken, a signal never gets its default effect back.
+    for kind in [SignalKind::interrupt(), SignalKind::terminate()] {
+        drop(signal(kind)?);
+    }
+    Ok(())
+}
+
+/// Rank 0: the engine over all ranks' runners, and the server.
+fn serve(
+    args: &ServerArgs,
+    setup: &RankSetup<'_>,
+    runner: &mut Runner<'_, '_, '_>,
+    layout: &KvLayout,
+    sizing: &KvSizing,
+    socket: TcpSocket,
+) -> Result<()> {
+    let route = &args.route;
+    let KvPlan::Shared { num_blocks } = sizing.plan else {
+        return Err(Error::new(format!("no scheduler for {:?}", sizing.plan)));
+    };
+    // `_check_enough_kv_cache_memory`; one block stands for none.
+    let needed = layout.blocks_per_request(route.max_model_len) + 1;
+    if num_blocks < needed {
+        return Err(Error::new(format!(
+            "a request of {} tokens needs {needed} blocks of {} bytes, the KV cache has \
+             {num_blocks}: give it more memory (--gpu-memory-utilization or \
+             --kv-cache-memory-bytes)",
+            route.max_model_len, layout.page_bytes
+        )));
+    }
+    let (kv, manager) = kv_cache_config(layout, num_blocks, route.mamba_align)?;
+    let settings = scheduler_config(route, args.long_prefill_token_threshold)?;
+    println!(
+        "route {}: {} requests of up to {} tokens, {num_blocks} blocks of {} bytes per rank, \
+         prefix caching {}",
+        route.name,
+        route.max_num_seqs,
+        route.max_model_len,
+        layout.page_bytes,
+        if route.mamba_align { "on" } else { "off" },
+    );
+    let max_model_len = manager.max_model_len;
+    let scheduler =
+        Scheduler::new(settings, kv, &manager).map_err(|e| Error::new(e.to_string()))?;
+    let sampling = setup.route_sampling()?;
+    let config = ServerConfig {
+        served_model_names: args.served_model_names.clone(),
+        model: args.model.clone(),
+        system_fingerprint: system_fingerprint(args)?,
+        parsers: args.parsers,
+        default_chat_template_kwargs: args.default_chat_template_kwargs.clone(),
+        enable_prompt_tokens_details: args.enable_prompt_tokens_details,
+        allowed_origins: args.allowed_origins.clone(),
+        api_keys: args.api_keys.clone(),
+    };
+    let executor = RankExecutor::new(runner, setup.group)?;
+    let mut engine = EngineCore::new(scheduler, executor, max_model_len);
+    let (client, inbox, events) = engine_channels();
+    let tokenizer = sampling.tokenizer().clone();
+    let name = &args.served_model_names[0];
+    let frontend = Frontend::new(tokenizer, client, max_model_len, name);
+    let service = Service::new(config, sampling, frontend);
+    run::run(&mut engine, inbox, events, service, socket, stop_signal())?;
+    engine.into_executor().shutdown()
+}
+
+/// One rank's part.
+fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
+    let socket = if group.rank() == 0 {
+        let socket = run::bind(&args.host, args.port);
+        Some(socket.map_err(|e| Error::new(format!("port {}: {e}", args.port)))?)
+    } else {
+        leave_signals_to_rank_0().map_err(|e| Error::new(format!("signals: {e}")))?;
+        None
+    };
+    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+    let ckpt = Checkpoint::open(&args.files.model_dir)?;
+    let config = TextConfig::from_checkpoint(&args.files.model_dir)?;
+    let setup = RankSetup {
+        files: &args.files,
+        ckpt: &ckpt,
+        config: &config,
+        group,
+        devices: &args.devices,
+        route: args.route,
+    };
+    let layout = KvLayout::new(
+        &config,
+        TpRank::new(group.rank(), group.world_size())?,
+        args.route.dcp_size,
+        args.route.max_model_len,
+        args.route.kv_cache_dtype,
+    )?;
+    let blocks = match args.kv_memory {
+        KvMemory::Utilization(gpu_memory_utilization) => KvBlockCount::Measured {
+            gpu_memory_utilization,
+        },
+        KvMemory::Bytes(bytes) => {
+            let blocks = bytes / layout.page_bytes.unsigned_abs();
+            let blocks = usize::try_from(blocks)
+                .map_err(|_| Error::new(format!("a KV cache of {bytes} bytes")))?;
+            KvBlockCount::Fixed(aot_block_count(blocks))
+        }
+    };
+    setup.with_sized_runner(blocks, |runner, sizing| match socket {
+        Some(socket) => serve(args, &setup, runner, &layout, sizing, socket),
+        None => serve_plans(group, runner),
+    })
+}
+
+fn main() -> ExitCode {
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    if given.iter().any(|arg| arg == "-h" || arg == "--help") {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let rank_args: Vec<OsString> = given.iter().map(OsString::from).collect();
+    let args = match ServerArgs::parse(given, |name| std::env::var(name).ok()) {
+        Ok(args) => args,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(2);
+        }
+    };
+    match run_ranks(args.devices.len(), &rank_args, |group| {
+        run_group(&args, group)
+    }) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}

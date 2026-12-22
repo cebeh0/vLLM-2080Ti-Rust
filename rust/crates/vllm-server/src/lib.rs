@@ -7,6 +7,7 @@
 //! and `/metrics` (Phase 5, Baustein 10).
 
 mod app;
+pub mod args;
 pub mod body;
 mod chat;
 mod checks;
@@ -15,6 +16,7 @@ mod error;
 mod frontend;
 mod json;
 mod metrics;
+pub mod run;
 mod sampling;
 mod schema;
 mod service;

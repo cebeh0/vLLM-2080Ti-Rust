@@ -16,6 +16,8 @@
 #   RUSTPORT_GPUS       value for docker --gpus (default all); "none" gives the
 #                       container the driver library but no GPU device, for
 #                       building and host-only tests while the GPUs are busy
+#   RUSTPORT_NETWORK    value for docker --network; "host" lets a server that runs
+#                       in the container answer on the machine's own ports
 #   RUSTPORT_JOBS       parallel compile jobs (default 8; ki-rig has 12 cores, 64 GB RAM)
 #   RUSTPORT_MODEL_DIR  checkpoint of the route, mounted read-only at the same
 #                       path and passed on (default: the Qwen4-35B-A3B NVFP4
@@ -154,6 +156,10 @@ if [[ -d $parity_dir ]]; then
 fi
 if [[ -n ${PYTORCH_CUDA_ALLOC_CONF:-} ]]; then
     cache_args+=(-e PYTORCH_CUDA_ALLOC_CONF="$PYTORCH_CUDA_ALLOC_CONF")
+fi
+
+if [[ -n ${RUSTPORT_NETWORK:-} ]]; then
+    cache_args+=(--network "$RUSTPORT_NETWORK")
 fi
 
 for required in "$toolchain/cargo/bin/cargo" "$toolchain/py/cmake/data/bin/cmake"; do

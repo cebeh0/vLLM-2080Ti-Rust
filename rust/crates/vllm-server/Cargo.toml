@@ -17,10 +17,13 @@ fancy-regex = "=0.19.0"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 vllm-core = { path = "../vllm-core" }
+vllm-loader = { path = "../vllm-loader" }
 vllm-model = { path = "../vllm-model" }
 vllm-runner = { path = "../vllm-runner" }
+vllm-sys = { path = "../vllm-sys" }
 vllm-text = { path = "../vllm-text" }
 
 [lints]
