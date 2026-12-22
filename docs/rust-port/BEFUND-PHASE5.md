@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -993,3 +993,60 @@ Workspace auf ki-rig, Stand der Crates 4149961a7c:
 - Testprogramme, die nur eine GPU brauchen, liefen in zwei Bahnen nebeneinander, je eine GPU. Alle anderen folgten einzeln auf beiden GPUs.
 - Die zwei Tests des simulierten TP (`vllm-sys/tests/sim_tp.rs`) brauchen das Feature `sim-tp`. Es fehlt, wenn `vllm-sys` allein gebaut wird; sie sind deshalb nachgeholt.
 - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+
+## 14. Detokenizer und Ausgabe (Baustein 8)
+
+### 14.1 Goldens der Referenz
+
+`kernels-aot/golden/output.sh` lässt auf der CPU den `OutputProcessor` der Referenz laufen, mit ihrem langsamen Detokenizer, ihrem Logprobs-Prozessor und ihrer Warteschlange je Anfrage. Dazu kommen die Funktionen der Routen, die daraus Antworten machen. Die Ausgaben der Engine sind erfunden, damit jede Tokenfolge vorkommen kann. Der Lauf heißt `p5-output`.
+
+| Datei | Fälle | Inhalt |
+|---|---:|---|
+| `text.jsonl` | 6 500 | Text je Token für 124 162 Token: Zeichen über mehrere Token, ungültiges UTF-8, Sondertoken, IDs außerhalb des Vokabulars; 500 Prompts, die mitten in einem Zeichen enden |
+| `stop.jsonl` | 4 000 | 7 004 Anfragen, davon 2 779 mit `n` > 1: Stopp-Strings, mehrere Token je Schritt, `min_tokens`, `stream_interval`, Abbrüche, langsame Leser; 4 600 Enden durch einen Stopp-String |
+| `logprobs.jsonl` | 1 500 | Logprobs der Ausgabe und des Prompts; 5 955 Antworten in den Formaten der Completions- und der Chat-Route, 798 davon mit Echo des Prompts |
+| `words.jsonl` | 3 021 | `bad_words` als Tokenfolgen, 215 davon mit Fehler |
+| `format.json` | 122 | `usage`, `finish_reason` der Chat-Route, Prüfung von `stop` |
+
+`scheduler.sh` schreibt jetzt auch die Prefill-Statistik der ersten Ausgabe mit: Prompt-Token, Treffer im Präfix-Cache, neu gecachte Token. Der neue Lauf `p5-scheduler-2` gleicht `p5-scheduler` in allen 185 Dateien bis auf diese 889 Einträge.
+
+### 14.2 Port
+
+- **`vllm-text::output`:** `OutputProcessor` hält je Anfrage Text, Logprobs und Zähler. Er nimmt die Ausgaben eines Schritts und gibt zwei Listen zurück: was die Leser bekommen, und welche Anfragen die Engine abbrechen muss. Kanäle und Aufgaben kennt er nicht; die gehören zum Server.
+- **`detokenizer`, `logprobs`, `bad_words`:** der langsame Detokenizer mit Stopp-Strings, die Texte zu den Logprobs und die Tokenfolgen zu `bad_words`.
+- **`response`:** Logprobs in beiden Formaten der API, Prompt-Logprobs, `usage`, `finish_reason`. Die Ausgabe schreibt `serde`; neue Pakete kamen nicht hinzu.
+- **`vllm-core`:** `PrefillStats` je Anfrage, ausgegeben mit ihrer ersten Ausgabe.
+- **`vllm-runner`:** `RouteSampling` lädt den Tokenizer und nimmt `bad_words` an, die es bisher ablehnte. `RequestOutput::into_engine_output` verbindet Engine und Textseite.
+
+### 14.3 Tests
+
+| Vergleich | Ergebnis |
+|---|---|
+| Text je Token | 6 500/6 500 |
+| Stopp-Strings, Schritte, Abbrüche, Leser | 4 000/4 000 Fälle, darin 3 881 Abbrüche an die Engine |
+| Logprobs und ihre Formate | 1 500/1 500, das JSON zeichengleich |
+| `bad_words` | 3 021/3 021, Fehler mit gleicher Meldung und gleichem Parameter |
+| `usage`, `finish_reason`, Prüfung von `stop` | 122/122 |
+| Prefill-Statistik | 889/889, in den Wiedergaben des Schedulers und des Engine-Kerns |
+
+- **Durch die Engine:** `a_stop_string_ends_its_request_in_the_engine` fährt den Engine-Kern mit dem Stellvertreter des Runners. Der Stopp-String beendet die Anfrage in der Engine vor ihrer letzten Ausgabe. Eine zweite Anfrage mit `n` = 2 und demselben Prompt bekommt ihren ganzen Text und meldet Treffer im Präfix-Cache.
+- **Eine Lockerung:** Bricht ein Client eine Anfrage mit mehreren laufenden Antworten ab, geht die Referenz diese in der Reihenfolge einer Python-Menge durch. Reihenfolge und Cache-Zahlen der letzten Ausgabe sind dort Zufall. Der Test sortiert in diesem Fall und verlangt nur, dass die Zahlen zu einer der Antworten gehören.
+- **Eingebaute Fehler:** 78 absichtliche Änderungen, je eine auf einmal. 68 fielen auf, zwei davon erst nach Ergänzungen im Golden: Prompts, deren letztes Zeichen durch Sondertoken zerteilt ist, und Ränge bei gleich großen Logits. Die übrigen zehn:
+  - Vier trafen Code, der nichts bewirkt. Er ist gestrichen: ein doppelter Versatz für das Stopp-Token, der Abzug eines stets leeren Textes bei zerteilten Zeichen, ein Merker für die erste Ausgabe, der Vergleich der ersten Token bei `bad_words`.
+  - Sechs sind gleichwertig: Fenster 4 statt 5; `<` statt `<=` bei `min_tokens`; der Rücksprung ohne neuen Text; drei statt vier Token Umgebung für ein Zeichen; Treffer mit statt ohne KV-Konnektoren, die der Port nicht hat; die Begrenzung der neu gecachten Token auf den Prompt. Letztere greift in keinem Szenario; sie bleibt wie in der Referenz.
+
+### 14.4 Befunde
+
+- **Text und Token laufen beim Streamen auseinander:** Mit Stopp-Strings hält der Detokenizer `max(len(stop)) - 1` Zeichen zurück, die Token-IDs gehen sofort hinaus. Ein Stück kann also Token ohne Text haben und umgekehrt.
+- **Nach einem Stopp-String** rechnet die Engine weiter, bis der Abbruch ankommt. Diese Token verwirft die Textseite; sie zählen nicht in `usage`.
+- **Logprobs zerteilter Zeichen:** Jedes Token vor dem letzten hat leeren Text, das letzte trägt den ganzen. Steht vor dem angefangenen Zeichen im selben Token noch Text, wandert auch der zum letzten Token.
+- **Prompt-Logprobs beim Streamen:** Das erste Stück jeder Antwort trägt sie, die späteren eine leere Liste, nicht `null`.
+- **`bytes` in den Chat-Logprobs:** Mit `return_tokens_as_token_ids` zeigt der Eintrag selbst die Bytes des Textes, seine `top_logprobs` dagegen die Bytes von `token_id:…`. Der Port übernimmt das.
+
+Nicht übernommen, weil keine Route des Auftrags es ausgibt oder braucht: Rang und Summe der Logprobs der Ausgabe, Eingaben als Strom, Pooling, LoRA, Tracing, KV-Übertragung, `detokenize=False`.
+
+### 14.5 Offene Punkte aus Baustein 8
+
+- **Baustein 10:** eindeutige Anfrage-IDs; Warteschlange je Leser (`RequestOutput::merge` ist da); Aufbau der Antworten und SSE-Stücke, Echo; Grenze für die Zahl der Stopp-Strings; Fehler der Engine (`error`) als HTTP 500; ein gemeinsamer Tokenizer für Server und `RouteSampling`.
+- **Baustein 10, Zahlenformat:** Antworten ohne Streaming schreibt die Referenz mit `json.dumps`, Stücke beim Streamen mit Pydantic. Sehr kleine Zahlen sehen verschieden aus (`1e-05` gegen `0.00001`). Die Goldens prüfen bisher die Pydantic-Form.
+- **Baustein 9:** Parser für Denken und Werkzeugaufrufe; `reasoning_tokens` in `usage` kommt aus ihm.
