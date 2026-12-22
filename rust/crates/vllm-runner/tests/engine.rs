@@ -742,6 +742,7 @@ fn the_engine_loop_serves_its_channels() {
     let mut tokens: HashMap<String, Vec<i64>> = HashMap::new();
     let mut finishes: HashMap<String, Vec<FinishReason>> = HashMap::new();
     let mut rejected = Vec::new();
+    let mut last_stats = None;
     for event in events {
         match event {
             EngineEvent::Outputs(outputs) => {
@@ -755,6 +756,7 @@ fn the_engine_loop_serves_its_channels() {
                     }
                 }
             }
+            EngineEvent::Stats(stats) => last_stats = Some(stats),
             EngineEvent::Rejected { request_id, error } => {
                 rejected.push(request_id);
                 assert!(!error.is_empty());
@@ -764,6 +766,9 @@ fn the_engine_loop_serves_its_channels() {
     let stand_in = runner.join().unwrap().unwrap();
     assert!(stand_in.requests.is_empty());
     assert_eq!(rejected, ["a", "empty"]);
+    let last_stats = last_stats.unwrap();
+    assert_eq!((last_stats.running, last_stats.waiting), (0, 0));
+    assert_eq!(last_stats.kv_cache_usage, 0.0);
     for (id, seed) in [("a", 1), ("b", 2)] {
         let want: Vec<i64> = (0..6).map(|k| i64::from(out_token(seed, k))).collect();
         assert_eq!(tokens[id], want, "{id}");

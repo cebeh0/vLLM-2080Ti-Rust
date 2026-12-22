@@ -22,5 +22,5 @@ pub use request::{
 };
 pub use sched::{
     CachedRequestData, EngineCoreOutput, ModelRunnerOutput, NewRequestData, SchedError, Scheduler,
-    SchedulerConfig, SchedulerOutput,
+    SchedulerConfig, SchedulerOutput, SchedulerTotals,
 };

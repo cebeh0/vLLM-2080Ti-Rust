@@ -123,6 +123,17 @@ pub struct Scheduler {
     finished_req_ids: BTreeSet<String>,
     reset_preempted_req_ids: BTreeSet<String>,
     current_step: u64,
+    totals: SchedulerTotals,
+}
+
+/// Counts since the start, for the server's metrics.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchedulerTotals {
+    /// Tokens of admitted requests that were looked up in the prefix cache.
+    pub prefix_cache_queries: usize,
+    /// Those of them that were found.
+    pub prefix_cache_hits: usize,
+    pub preemptions: usize,
 }
 
 impl Scheduler {
@@ -203,7 +214,12 @@ impl Scheduler {
             finished_req_ids: BTreeSet::new(),
             reset_preempted_req_ids: BTreeSet::new(),
             current_step: 0,
+            totals: SchedulerTotals::default(),
         })
+    }
+
+    pub fn totals(&self) -> SchedulerTotals {
+        self.totals
     }
 
     pub fn config(&self) -> &SchedulerConfig {
@@ -348,6 +364,7 @@ impl Scheduler {
         req.num_stale_output_tokens = req.num_in_flight_tokens;
         req.num_output_placeholders = 0;
         req.num_preemptions += 1;
+        self.totals.preemptions += 1;
         self.waiting.push_front(request_id.to_owned());
         self.reset_preempted_req_ids.insert(request_id.to_owned());
         Ok(())
@@ -587,6 +604,14 @@ impl Scheduler {
                 };
                 if self.kv.allocate_slots(req, n, args)?.is_none() {
                     break;
+                }
+                // Counted at admission, and only for the first one.
+                if hit_blocks.is_some()
+                    && req.num_preemptions == 0
+                    && self.kv.prefix_cache_lookup_enabled(req)
+                {
+                    self.totals.prefix_cache_queries += req.num_tokens();
+                    self.totals.prefix_cache_hits += num_new_local_computed_tokens;
                 }
                 self.waiting.pop_front();
                 self.running.push(id.clone());

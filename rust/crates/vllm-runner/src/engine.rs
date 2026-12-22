@@ -33,7 +33,8 @@ use vllm_core::kv::{
 };
 use vllm_core::{
     prefix_cache_hit_limit, EngineCoreOutput, FinishReason, ModelRunnerOutput, PrefillStats,
-    Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, StopParams, StopReason,
+    Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, SchedulerTotals,
+    StopParams, StopReason,
 };
 use vllm_model::sampler::SamplingParams;
 use vllm_sys::dist::ProcessGroup;
@@ -695,8 +696,31 @@ pub enum EngineCommand {
 pub enum EngineEvent {
     /// The outputs of a step.
     Outputs(Vec<RequestOutput>),
+    /// The engine's state after a step, and when it has no more work.
+    Stats(EngineStats),
     /// A request the engine did not admit.
     Rejected { request_id: String, error: String },
+}
+
+/// What the server's metrics show of the engine (`SchedulerStats`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct EngineStats {
+    pub running: usize,
+    pub waiting: usize,
+    /// The share of the KV cache's blocks in use, from 0 to 1.
+    pub kv_cache_usage: f64,
+    pub totals: SchedulerTotals,
+}
+
+impl EngineStats {
+    pub fn of(scheduler: &Scheduler) -> Self {
+        Self {
+            running: scheduler.running().len(),
+            waiting: scheduler.waiting().count(),
+            kv_cache_usage: scheduler.kv_cache_manager().usage(),
+            totals: scheduler.totals(),
+        }
+    }
 }
 
 /// The frontend's end of the engine's channels.
@@ -753,6 +777,18 @@ pub fn engine_channels() -> (EngineClient, EngineInbox, Receiver<EngineEvent>) {
     )
 }
 
+impl EngineInbox {
+    fn send_stats(&self, scheduler: &Scheduler) -> bool {
+        let stats = EngineStats::of(scheduler);
+        self.events.send(EngineEvent::Stats(stats)).is_ok()
+    }
+
+    /// The next command, if there is one: for a stand-in of [`run_engine`].
+    pub fn try_command(&self) -> Option<EngineCommand> {
+        self.commands.try_recv().ok()
+    }
+}
+
 /// The early aborts of [`run_engine`]'s steps.
 struct AbortQueue<'a>(&'a Receiver<Vec<String>>);
 
@@ -775,6 +811,8 @@ pub fn run_engine<E: StepExecutor>(engine: &mut EngineCore<E>, inbox: &EngineInb
             }
             // Idle: every abort also comes as a command.
             while inbox.aborts.try_recv().is_ok() {}
+            // An abort may have changed the state since the last step.
+            let _ = inbox.send_stats(engine.scheduler());
             match inbox.commands.recv() {
                 Ok(command) => handle(engine, command, &inbox.events)?,
                 Err(_) => return Ok(()),
@@ -800,6 +838,7 @@ pub fn run_engine<E: StepExecutor>(engine: &mut EngineCore<E>, inbox: &EngineInb
             // No one takes the outputs: the frontend is gone.
             connected = false;
         }
+        let _ = inbox.send_stats(engine.scheduler());
     }
 }
 
