@@ -11,7 +11,9 @@
 //! before it has not reported back, and the engine only waits for the oldest
 //! step when the queue is full or nothing else can be planned. The port runs
 //! a step to its end before it plans the next one, so the queue changes when
-//! the engine waits, not what it plans.
+//! the engine waits, not what it plans. What came in during that time stays
+//! out of the next plan where the reference had made it by then
+//! ([`StepResult::plans_on`]).
 //!
 //! Rank 0 hands each plan to the other ranks ([`RankExecutor`]), which run it
 //! in [`serve_plans`]; the plans go down the process group's sockets, where an
@@ -383,6 +385,11 @@ pub struct StepResult {
     pub outputs: Vec<RequestOutput>,
     /// Whether a step with tokens was planned and run.
     pub model_executed: bool,
+    /// The step ran and the queue has room for another. The reference plans
+    /// that one as soon as this one has started, with the requests it had
+    /// then: a request that came in while this step ran joins only after an
+    /// output was taken back, when the slots of finished requests are free.
+    pub plans_on: bool,
 }
 
 /// What the engine keeps of an admitted request for the runner: a
@@ -685,6 +692,7 @@ impl<E: StepExecutor> EngineCore<E> {
                 return Ok(StepResult {
                     outputs: Vec::new(),
                     model_executed,
+                    plans_on: model_executed,
                 });
             }
         } else if self.queue.is_empty() {
@@ -693,6 +701,7 @@ impl<E: StepExecutor> EngineCore<E> {
         Ok(StepResult {
             outputs: self.finish_oldest(hooks)?,
             model_executed,
+            plans_on: false,
         })
     }
 
@@ -816,11 +825,13 @@ impl StepHooks for AbortQueue<'_> {
 }
 
 /// `run_busy_loop` of rank 0: blocks while there is no work, takes every
-/// queued command before a step, runs the step and sends its outputs.
+/// queued command before a step (but see [`StepResult::plans_on`]), runs the
+/// step and sends its outputs.
 /// Returns when every client is gone (or no one receives the events) and
 /// the engine has no work left; a failing step ends it with the error.
 pub fn run_engine<E: StepExecutor>(engine: &mut EngineCore<E>, inbox: &EngineInbox) -> Result<()> {
     let mut connected = true;
+    let mut plans_on = false;
     loop {
         if !engine.has_work() {
             if !connected {
@@ -835,7 +846,7 @@ pub fn run_engine<E: StepExecutor>(engine: &mut EngineCore<E>, inbox: &EngineInb
                 Err(_) => return Ok(()),
             }
         }
-        while connected {
+        while connected && !plans_on {
             match inbox.commands.try_recv() {
                 Ok(command) => handle(engine, command, &inbox.events)?,
                 Err(TryRecvError::Empty) => break,
@@ -846,6 +857,7 @@ pub fn run_engine<E: StepExecutor>(engine: &mut EngineCore<E>, inbox: &EngineInb
             continue;
         }
         let result = engine.step(&mut AbortQueue(&inbox.aborts))?;
+        plans_on = result.plans_on;
         if !result.outputs.is_empty()
             && inbox
                 .events

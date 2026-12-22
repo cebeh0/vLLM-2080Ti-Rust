@@ -58,8 +58,8 @@ use vllm_loader::Checkpoint;
 use vllm_model::sampler::{SamplerConfig, SamplingParams};
 use vllm_model::{TextConfig, TpRank};
 use vllm_runner::engine::{
-    engine_channels, kv_cache_config, run_engine, scheduler_config, serve_plans, EngineCore,
-    EngineEvent, EngineRequest, RankExecutor, RequestOutput, StepExecutor, StepHooks,
+    engine_channels, kv_cache_config, run_engine, scheduler_config, serve_plans, EngineClient,
+    EngineCore, EngineEvent, EngineRequest, RankExecutor, RequestOutput, StepExecutor, StepHooks,
 };
 use vllm_runner::engine_parity::{
     run_arrivals, ArrivalRun, PlacedRequest, ScheduleTape, TapeConfig, TapeWriter,
@@ -668,7 +668,11 @@ fn plain_request(id: &str, seed: u64, len: u64, max_tokens: usize) -> EngineRequ
 
 /// The 4x262K route's scheduler with `num_blocks` blocks.
 fn route_scheduler(num_blocks: usize) -> (Scheduler, usize) {
-    let cfg = read_json(&golden_dir(RUN).join("4x262K").join("config.json"));
+    scheduler_of("4x262K", num_blocks)
+}
+
+fn scheduler_of(route: &str, num_blocks: usize) -> (Scheduler, usize) {
+    let cfg = read_json(&golden_dir(RUN).join(route).join("config.json"));
     let (kv, settings) = configs(&cfg, num_blocks);
     let scheduler = Scheduler::new(golden_scheduler_config(&cfg, 0), kv, &settings).unwrap();
     (scheduler, usize_of(&cfg["max_model_len"]))
@@ -775,6 +779,61 @@ fn the_engine_loop_serves_its_channels() {
         assert_eq!(finishes[id], [FinishReason::Length], "{id}");
     }
     assert!(!tokens.contains_key("c") && !finishes.contains_key("c"));
+}
+
+/// A stand-in during whose first step two requests come in.
+#[derive(Debug)]
+struct Arrivals {
+    inner: StandIn,
+    client: Option<EngineClient>,
+    /// The requests each step admitted, for the steps that did.
+    admitted: Vec<Vec<String>>,
+}
+
+impl StepExecutor for Arrivals {
+    fn execute(&mut self, plan: &StepPlan) -> Result<Vec<SampledRow>> {
+        if !plan.new.is_empty() {
+            self.admitted
+                .push(plan.new.iter().map(|new| new.id.clone()).collect());
+        }
+        if let Some(client) = self.client.take() {
+            assert!(client.add(plain_request("b", 2, 300, 4)));
+            assert!(client.add(plain_request("c", 3, 200, 4)));
+        }
+        self.inner.execute(plan)
+    }
+}
+
+/// The route takes two requests at a time. `ahead` ends with its first
+/// token, so in the reference both others start in the step after its output:
+/// by the time they come in, it has planned as far as it can.
+#[test]
+fn requests_that_come_in_during_a_step_wait_for_its_output() {
+    let (client, inbox, events) = engine_channels();
+    assert!(client.add(plain_request("ahead", 1, 1500, 1)));
+    let (scheduler, max_model_len) = scheduler_of("2x524K", 667);
+    let stand_in = Arrivals {
+        inner: StandIn::default(),
+        client: Some(client),
+        admitted: Vec::new(),
+    };
+    let mut engine = EngineCore::new(scheduler, stand_in, max_model_len);
+    run_engine(&mut engine, &inbox).unwrap();
+    drop(inbox);
+    let mut tokens: HashMap<String, Vec<i64>> = HashMap::new();
+    for event in events {
+        if let EngineEvent::Outputs(outputs) = event {
+            collect(&mut tokens, outputs);
+        }
+    }
+    assert_eq!(
+        engine.into_executor().admitted,
+        [vec!["ahead"], vec!["b", "c"]]
+    );
+    for (id, seed, len) in [("ahead", 1, 1), ("b", 2, 4), ("c", 3, 4)] {
+        let want: Vec<i64> = (0..len).map(|k| i64::from(out_token(seed, k))).collect();
+        assert_eq!(tokens[id], want, "{id}");
+    }
 }
 
 /// The engine's outputs through the text side: the stop string is only
