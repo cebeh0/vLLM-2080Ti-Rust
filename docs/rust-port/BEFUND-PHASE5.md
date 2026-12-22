@@ -1120,3 +1120,11 @@ Die Parser-Engine der Referenz kann mehr, als Qwen4 braucht: JSON-Argumente als 
 
 - **Baustein 10:** Prüfung der Anfrage vor `check_tools` (`tools: []` gilt als nicht gesetzt, fehlendes `tool_choice` wird `auto`); Fehler des Parsers als HTTP-Fehler, im Strom als Fehlerstück; `usage` mit `reasoning_tokens` nur mit Denk-Parser; Logprobs und Token-IDs auslassen, wenn `hides_metadata` es verlangt; der Zähler `vllm:tool_call_parser_invocations_total`.
 - **Baustein 10, Formate:** Ein Antwortformat mit JSON-Schema braucht ebenfalls Grammatik und bekommt einen Fehler.
+
+### 15.6 Regression
+
+Workspace auf ki-rig, Stand der Crates 80c6627345:
+
+- `cargo test --release`: alle 219 Tests grün. `vllm-core`, `vllm-loader` und `vllm-text` liefen ohne GPU (42 Tests), `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` auf den GPUs (177 Tests, einschließlich der zwei Tests mit dem Feature `sim-tp`).
+- Testprogramme, die nur eine GPU brauchen, liefen in zwei Bahnen nebeneinander, je eine GPU. Alle anderen folgten einzeln auf beiden GPUs.
+- `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
