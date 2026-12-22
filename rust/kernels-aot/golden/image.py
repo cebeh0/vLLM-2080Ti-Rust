@@ -20,6 +20,7 @@ them side by side:
   exif     a small picture with random EXIF tags around its orientation
   sizes    images whose size matters: the checkpoint's image processor with
            the limits of the launcher and with its own
+  urls, fetch  images by URL, see image_urls.py
   resize   many sizes and limits, for pictures both sides can draw; only
            OUT/resize.jsonl
 
@@ -44,6 +45,7 @@ import zlib
 from pathlib import Path
 
 import numpy as np
+from image_urls import part_fetch, part_urls
 
 # ---------------------------------------------------------------- pictures
 
@@ -1613,7 +1615,8 @@ def part_resize(args):
             print(json.dumps(case), file=out)
 
 
-PARTS = {"files": part_files, "broken": part_broken, "jpeg": part_jpeg, "webp": part_webp, "exif": part_exif, "sizes": part_sizes, "resize": part_resize}
+PARTS = {"files": part_files, "broken": part_broken, "jpeg": part_jpeg, "webp": part_webp, "exif": part_exif, "sizes": part_sizes, "resize": part_resize,
+         "urls": part_urls, "fetch": part_fetch}
 
 
 def main():
