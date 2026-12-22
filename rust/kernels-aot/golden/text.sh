@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# Tokenizer and chat-encoding goldens (text.py): the reference's classes on
+# the CPU, one container per part, side by side. No GPU, no network.
+#
+# Usage: text.sh <run-name> <model-dir> [part...]     (default: all parts)
+# Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
+#   env.txt, <part>.log, out/
+set -euo pipefail
+RUN=$1 MODEL=$2
+shift 2
+PARTS=("$@")
+(( ${#PARTS[@]} > 0 )) || PARTS=(tokens encode chat json)
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+BASE=${RUSTPORT_BASE:-$HOME/rustport}
+IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
+OUT=$BASE/golden/$RUN
+[[ -d "$MODEL" ]] || { echo "no model $MODEL" >&2; exit 64; }
+mkdir -p "$OUT/out"
+{
+  date -Is
+  echo "run=$RUN model=$MODEL parts=${PARTS[*]}"
+  echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
+  (cd "$MODEL" && sha256sum tiktoken.model tokenizer_config.json tokenization_qwen4.py encoding_qwen4.py)
+} >>"$OUT/env.txt" 2>&1
+
+pids=()
+for PART in "${PARTS[@]}"; do
+  docker run --rm --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
+    --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
+    --mount "type=bind,source=$OUT,target=$OUT" \
+    --entrypoint python3 "$IMAGE" /rp-golden/text.py \
+    --part "$PART" --model "$MODEL" --out "$OUT/out" >"$OUT/$PART.log" 2>&1 &
+  pids+=($!)
+done
+failed=0
+for i in "${!PARTS[@]}"; do
+  if wait "${pids[$i]}"; then
+    grep -E "cases$|written$|differ|^long run" "$OUT/${PARTS[$i]}.log" || true
+  else
+    echo "part ${PARTS[$i]} failed, see $OUT/${PARTS[$i]}.log" >&2
+    failed=1
+  fi
+done
+exit "$failed"
