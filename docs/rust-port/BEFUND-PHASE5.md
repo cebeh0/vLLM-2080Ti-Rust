@@ -1077,7 +1077,7 @@ Alle Fälle verteilen sich auf vier Konfigurationen des Servers: Denken und Werk
 
 ### 15.2 Port
 
-`vllm-text::parser`, rund 2 200 Zeilen ohne neue Pakete:
+`vllm-text::parser`, rund 2 500 Zeilen ohne neue Pakete:
 
 - **`grammar`, `lexer`, `scanner`, `events`:** die Zustandsmaschine über die Marken. `<think>`, `</think>`, `<tool_call>`, `</tool_call>` und alle übrigen Sondertoken erkennt sie an der Token-ID, die inneren Marken (`<function=`, `<parameter=`) am Text.
 - **`engine`:** macht aus den Ereignissen Nachrichten und Stücke; hält Leerraum und Text nach einem Aufruf zurück, wie die Referenz.
@@ -1099,7 +1099,7 @@ Die Parser-Engine der Referenz kann mehr, als Qwen4 braucht: JSON-Argumente als 
 - **Ausnahmen:** Wo die Referenz scheitert, scheitert der Port an derselben Stelle mit demselben Grund. Verglichen sind Typ und Text der Ausnahme; bei einem Namen, der kein Text ist, nur der Typ und das Feld.
 - **IDs der Aufrufe** sind zufällig. Der Test nummeriert sie auf beiden Seiten nach ihrem ersten Auftreten.
 - **Nicht verglichen** sind 488 Anfragen, die schon an der Prüfung der Anfrage oder an der Chat-Kodierung scheitern. Die Chat-Kodierung prüft §13, die Prüfung der Anfrage folgt in Baustein 10.
-- **Eingebaute Fehler:** 155 absichtliche Änderungen, je eine auf einmal; 149 fallen auf. Ein erster Durchgang ließ 34 von 154 durch. Die Hälfte davon traf Code ohne Wirkung, der gestrichen ist, vor allem das Zurücksetzen von Engines, die nur einmal laufen. Für die andere Hälfte bekamen die Goldens neue Fälle. Diese Fälle fanden auch einen Fehler im Port: die falsche Meldung bei einem ungültigen Schema, und eine Meldung ohne Argumente, wo die Referenz keine hat. Die sechs verbliebenen Änderungen sind gleichwertig:
+- **Eingebaute Fehler:** 155 absichtliche Änderungen, je eine auf einmal; 149 fallen auf. Ein erster Durchgang ließ 34 von 154 durch. 17 davon trafen Code ohne Wirkung, der gestrichen ist, vor allem das Zurücksetzen von Engines, die nur einmal laufen. Für 12 weitere bekamen die Goldens neue Fälle. Diese Fälle fanden auch einen Fehler im Port: die falsche Meldung bei einem ungültigen Schema, und eine Meldung ohne Argumente, wo die Referenz keine hat. Die sechs verbliebenen Änderungen sind gleichwertig:
   - zwei Signale der Grammatik, die niemand liest: das Ende des Denkens durch `<tool_call>` außerhalb des Denk-Durchgangs und das Ende eines Aufrufs ohne Namen;
   - die Wahl der längsten Marke, denn keine Marke beginnt mit einer anderen;
   - ein Merker, der nur Zeit spart;
