@@ -16,6 +16,7 @@ serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 sha2 = "0.10"
 vllm-core = { path = "../vllm-core" }
 vllm-loader = { path = "../vllm-loader" }
+vllm-media = { path = "../vllm-media" }
 vllm-model = { path = "../vllm-model" }
 vllm-sys = { path = "../vllm-sys" }
 vllm-text = { path = "../vllm-text" }

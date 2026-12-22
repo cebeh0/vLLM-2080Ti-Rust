@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 use vllm_core::FinishReason;
+use vllm_media::processor::PromptImage;
 use vllm_text::output::{CompletionOutput, StopReason};
 use vllm_text::params::TokenizeRequest;
 use vllm_text::parser::{ChatStream, DeltaMessage, ParserError, ParserRequest, ToolChoice};
@@ -64,7 +65,7 @@ pub(crate) async fn create(
         last.map(|last| last.fields.get_str("role").unwrap_or_default())
     };
     let role = role.map(str::to_owned);
-    let rendered = render(service, &mut request, &options)?;
+    let rendered = render(service, &mut request, &options).await?;
     if request.flag("use_beam_search") {
         return Err(ClientError::of(
             "use_beam_search",
@@ -91,7 +92,7 @@ pub(crate) async fn create(
     );
     let id = format!("chatcmpl-{}", base_request_id(request_id, &request));
     let answer = Answer::new(service, &request, id, role, parser, &rendered)?;
-    let prompt = rendered.prompt;
+    let Rendered { prompt, images, .. } = rendered;
     let (max_tokens, _) = max_tokens(&request);
     let truncate = request.int("truncate_prompt_tokens");
     let top_logprobs = request.int("top_logprobs");
@@ -110,9 +111,18 @@ pub(crate) async fn create(
 
     let submit = || {
         sampling.params = process_inputs(service, &request, &prompt, sampling.params)?;
+        if !images.is_empty() && !service.config.media.in_engine {
+            return Err(ClientError::of(
+                "messages",
+                "This server does not answer to images yet, it only counts their tokens \
+                 (/tokenize).",
+            )
+            .into());
+        }
         service.frontend.submit(vec![Job {
             id: answer.id.clone(),
             prompt,
+            images,
             sampling,
             cache_salt: request.text("cache_salt").map(str::to_owned),
         }])
@@ -176,11 +186,12 @@ fn max_tokens(request: &ValidRequest) -> (Option<i64>, &'static str) {
 
 struct Rendered {
     prompt: Vec<i64>,
+    images: Vec<PromptImage>,
     last_message: Option<Dict>,
 }
 
 /// `preprocess_chat`: the messages as token ids.
-fn render(
+async fn render(
     service: &Service,
     request: &mut ValidRequest,
     options: &ChatOptions,
@@ -197,36 +208,37 @@ fn render(
     if let Some(prompt) = forwarded_ids(service, request)? {
         return Ok(Rendered {
             prompt,
+            images: Vec::new(),
             last_message: None,
         });
     }
-    render_messages(service, request, options, &tokenize)
+    render_messages(service, request, options, &tokenize).await
 }
 
-fn render_messages(
+async fn render_messages(
     service: &Service,
     request: &mut ValidRequest,
     options: &ChatOptions,
     tokenize: &TokenizeParams,
 ) -> Result<Rendered, Failure> {
     let messages = std::mem::take(&mut request.messages);
-    let rendered = service.renderer.render(messages, options)?;
-    if !rendered.media.is_empty() {
-        return Err(ClientError::of(
-            "messages",
-            "This server does not support images and videos.",
-        )
-        .into());
-    }
+    let mut chat = service.renderer.parse(messages)?;
+    let media = std::mem::take(&mut chat.media);
+    let media = service.media.load(media).await?;
+    let rendered = service.renderer.encode(chat, options)?;
     let ids = tokenize.apply(rendered.token_ids)?;
+    let (ids, images) = service
+        .media
+        .place(service.tokenizer(), ids, media, tokenize)?;
     Ok(Rendered {
         prompt: ids.into_iter().map(i64::from).collect(),
+        images,
         last_message: rendered.last_message,
     })
 }
 
 /// The ids of a chat for `/tokenize`.
-pub(crate) fn tokenize_ids(
+pub(crate) async fn tokenize_ids(
     service: &Service,
     request: &mut ValidRequest,
 ) -> Result<Vec<i64>, Failure> {
@@ -240,7 +252,8 @@ pub(crate) fn tokenize_ids(
     if let Some(prompt) = forwarded_ids(service, request)? {
         return Ok(prompt);
     }
-    Ok(render_messages(service, request, &options, &tokenize)?.prompt)
+    let rendered = render_messages(service, request, &options, &tokenize).await?;
+    Ok(rendered.prompt)
 }
 
 /// `_reused_prompt_token_ids`: the prompt another server has tokenized. The

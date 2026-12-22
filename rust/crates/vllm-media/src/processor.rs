@@ -11,6 +11,8 @@
 //! The patches keep the 8-bit values of the pixels; the vision tower
 //! normalizes them on the GPU.
 
+use std::sync::Arc;
+
 use serde_json::Value;
 use vllm_sys::{Arg, DType, Device, Operator, Tensor};
 
@@ -65,6 +67,15 @@ pub struct Patches {
     /// `pixel_values`: for each patch its channels, for each of them two
     /// equal frames.
     pub pixels: Vec<u8>,
+}
+
+/// An image and the tokens of the prompt that stand for it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptImage {
+    /// The place of the first of them.
+    pub offset: usize,
+    pub tokens: usize,
+    pub patches: Arc<Patches>,
 }
 
 /// `Qwen2VLImageProcessor`

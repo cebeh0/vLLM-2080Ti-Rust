@@ -26,6 +26,7 @@ fn service(origins: &[String], key: Option<&str>) -> (Arc<Service>, EngineInbox)
     let first = &lines("serve-launcher.jsonl", 2501)[0];
     let mut config = config_of("launcher", first);
     config.allowed_origins = origins.to_vec();
+    config.media.limits.video = 1;
     config.api_keys = key.map(str::to_owned).into_iter().collect();
     start(config, &route())
 }
@@ -347,8 +348,7 @@ fn what_is_missing_is_refused() {
             .extend(more.as_object().unwrap().clone());
         ("/v1/chat/completions", body)
     };
-    let picture =
-        json!([{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]);
+    let clip = json!([{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}}]);
     for ((path, body), want) in [
         (
             (
@@ -377,8 +377,8 @@ fn what_is_missing_is_refused() {
             "Structural tags need guided decoding",
         ),
         (
-            chat(json!({"messages": [{"role": "user", "content": picture}]})),
-            "images",
+            chat(json!({"messages": [{"role": "user", "content": clip}]})),
+            "does not support videos",
         ),
     ] {
         let case = json!({"path": path, "body": body.to_string(), "sent_headers": json_type()});

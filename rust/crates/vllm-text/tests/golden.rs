@@ -227,7 +227,13 @@ fn chat_requests() {
         };
         let messages = dicts(&case["messages"]);
         let messages = messages.into_iter().map(Message::from).collect();
-        match renderer.render(messages, &options) {
+        let mut items = Vec::new();
+        let rendered = options.check_template().and_then(|()| {
+            let mut chat = renderer.parse(messages)?;
+            items = std::mem::take(&mut chat.media);
+            renderer.encode(chat, &options)
+        });
+        match rendered {
             Ok(chat) => {
                 assert!(case.get("ids").is_some(), "the reference refuses {case}");
                 assert_eq!(chat.token_ids, ids(&case["ids"]), "{case}");
@@ -235,11 +241,11 @@ fn chat_requests() {
                 let pads = chat.token_ids.iter().filter(|id| pads.contains(id)).count();
                 // `max_length` can cut placeholders off.
                 if !case.to_string().contains("max_length") {
-                    assert_eq!(chat.media.len(), pads, "{case}");
+                    assert_eq!(items.len(), pads, "{case}");
                 }
                 if let Some(want) = case["uuids"].as_object() {
                     assert!(want.keys().eq(["image"]), "{case}");
-                    let got = chat.media.iter().map(|m| m.uuid.as_deref());
+                    let got = items.iter().map(|m| m.uuid.as_deref());
                     let want = want["image"].as_array().unwrap().iter();
                     assert!(got.eq(want.map(Json::as_str)), "{case}");
                     media += 1;

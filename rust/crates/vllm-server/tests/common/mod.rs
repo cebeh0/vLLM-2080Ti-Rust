@@ -16,12 +16,14 @@ use axum::http::Request;
 use axum::response::Response;
 use fancy_regex::{Regex, RegexBuilder};
 use futures_util::task::noop_waker;
-use serde_json::Value as Json;
+use serde_json::{json, Value as Json};
+use vllm_media::load::Settings;
 use vllm_runner::engine::{engine_channels, EngineInbox};
 use vllm_runner::request::RouteSampling;
-use vllm_server::{handle, Frontend, ServerConfig, Service};
+use vllm_server::{handle, image_processor, Frontend, MediaConfig, ServerConfig, Service};
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{Dict, Value};
+use vllm_text::MediaLimits;
 
 pub fn env(name: &str) -> PathBuf {
     std::env::var(name)
@@ -120,6 +122,24 @@ pub fn config_of(config: &str, first: &Json) -> ServerConfig {
         enable_prompt_tokens_details: config != "plain",
         allowed_origins: vec!["*".into()],
         api_keys: Vec::new(),
+        media: media(),
+    }
+}
+
+/// What the goldens' server does with images: the launcher's options, and one
+/// try per download.
+pub fn media() -> MediaConfig {
+    let options = json!({"size": {"shortest_edge": 65536, "longest_edge": 1_048_576}});
+    let only_once = |name: &str| (name == "VLLM_MEDIA_FETCH_MAX_RETRIES").then(|| "1".to_owned());
+    MediaConfig {
+        limits: MediaLimits {
+            image: 64,
+            video: 0,
+        },
+        processor: image_processor(&env("RUSTPORT_MODEL_DIR"), &options).unwrap(),
+        loading: Settings::from_env(only_once).unwrap(),
+        allowed_domains: Vec::new(),
+        in_engine: true,
     }
 }
 

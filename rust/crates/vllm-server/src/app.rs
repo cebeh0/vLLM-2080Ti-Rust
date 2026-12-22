@@ -279,7 +279,7 @@ async fn answer(service: &Arc<Service>, route: Route, request: Request) -> Resul
     match kind {
         RequestKind::Chat => chat::create(service, valid, request_id.as_deref()).await,
         RequestKind::Completion => completion::create(service, &valid, request_id.as_deref()).await,
-        RequestKind::Tokenize => tokenize::tokenize(service, valid).map(Reply::Json),
+        RequestKind::Tokenize => tokenize::tokenize(service, valid).await.map(Reply::Json),
         RequestKind::Detokenize => tokenize::detokenize(service, &valid).map(Reply::Json),
     }
 }

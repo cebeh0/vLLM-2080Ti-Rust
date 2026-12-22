@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
+use vllm_media::processor::PromptImage;
 use vllm_runner::engine::{EngineClient, EngineEvent, EngineRequest};
 use vllm_text::parser::random_id;
 use vllm_text::{OutputProcessor, RequestOutput, Tokenizer};
@@ -37,6 +38,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct Job {
     pub id: String,
     pub prompt: Vec<i64>,
+    pub images: Vec<PromptImage>,
     /// With the parameters after `process_inputs`.
     pub sampling: Sampling,
     pub cache_salt: Option<String>,
@@ -261,7 +263,10 @@ impl Frontend {
                 job.cache_salt.clone(),
             );
             match request {
-                Ok(request) => requests.push(request),
+                Ok(mut request) => {
+                    request.images.clone_from(&job.images);
+                    requests.push(request);
+                }
                 Err(error) => {
                     state.processor.abort(&id);
                     return Err(Failure::Internal(error.to_string()));

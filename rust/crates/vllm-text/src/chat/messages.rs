@@ -9,6 +9,7 @@
 
 use super::Message;
 use crate::error::ClientError;
+use crate::pydantic::{error_text, Finding};
 use crate::pyjson::{self, str_repr, Dict, JsonError, Value};
 
 /// `MM_PARSER_MAP`, sorted as the error lists them.
@@ -230,6 +231,8 @@ impl Parser<'_> {
         let url = match content {
             None => None,
             Some(Value::Str(url)) => Some(url.clone()),
+            // `if image_url`: nothing to load.
+            Some(other) if !other.truthy() => None,
             Some(other) => {
                 return Err(ClientError::of(
                     name,
@@ -301,6 +304,12 @@ fn part_kind(part: &Dict) -> Result<(&'static str, Option<&Value>), ClientError>
             )
             .with_value(kind));
         };
+        if matches!(
+            kind,
+            "image_url" | "input_image" | "video_url" | "audio_url"
+        ) {
+            check_url_part(part, kind)?;
+        }
         let content = match kind {
             "input_text" | "output_text" => part.get("text"),
             "input_image" => part.get("image_url"),
@@ -347,6 +356,114 @@ fn part_kind(part: &Dict) -> Result<(&'static str, Option<&Value>), ClientError>
         "type",
         "Invalid 'type' field in multimodal part.",
     ))
+}
+
+/// What `TypeAdapter.validate_python` finds in a part with a URL. The
+/// validation of the request lets more through than these types hold.
+fn check_url_part(part: &Dict, kind: &'static str) -> Result<(), ClientError> {
+    const DETAIL: &str = "detail";
+    let mut findings = Findings(Vec::new());
+    let title = match kind {
+        "input_image" => {
+            findings.choice(part, "", DETAIL, &["low", "high", "auto", "original"]);
+            for name in ["file_id", "image_url"] {
+                if part.get(name).is_some_and(|value| *value != Value::None) {
+                    findings.text(part, "", name);
+                }
+            }
+            "ResponseInputImageParam"
+        }
+        _ => {
+            if let Some(url) = findings.object(part, kind) {
+                findings.text(url, kind, "url");
+                if kind == "image_url" && url.contains_key(DETAIL) {
+                    findings.choice(url, kind, DETAIL, &["auto", "low", "high", "original"]);
+                }
+            }
+            match kind {
+                "image_url" => "ChatCompletionContentPartImageParam",
+                "video_url" => "ChatCompletionContentPartVideoParam",
+                _ => "ChatCompletionContentPartAudioParam",
+            }
+        }
+    };
+    const MARK: &str = "prompt_cache_breakpoint";
+    if matches!(kind, "image_url" | "input_image") && part.contains_key(MARK) {
+        if let Some(mark) = findings.object(part, MARK) {
+            findings.choice(mark, MARK, "mode", &["explicit"]);
+            if mark.contains_key("ttl") {
+                findings.choice(mark, MARK, "ttl", &["30m", "12h"]);
+            }
+        }
+    }
+    match findings.0.is_empty() {
+        true => Ok(()),
+        false => Err(ClientError::new(error_text(title, &findings.0))),
+    }
+}
+
+/// What a validation finds. Each check is for the field `name` of an object
+/// at the place `at`.
+struct Findings(Vec<Finding>);
+
+impl Findings {
+    fn add(&mut self, at: &str, name: &str, kind: &'static str, message: &str, input: &Value) {
+        let dot = if at.is_empty() { "" } else { "." };
+        self.0.push(Finding {
+            place: format!("{at}{dot}{name}"),
+            kind,
+            message: message.to_owned(),
+            input: input.clone(),
+        });
+    }
+
+    fn required<'a>(&mut self, object: &'a Dict, at: &str, name: &str) -> Option<&'a Value> {
+        let value = object.get(name);
+        if value.is_none() {
+            let object = Value::Dict(object.clone());
+            self.add(at, name, "missing", "Field required", &object);
+        }
+        value
+    }
+
+    fn object<'a>(&mut self, part: &'a Dict, name: &str) -> Option<&'a Dict> {
+        match self.required(part, "", name)? {
+            Value::Dict(object) => Some(object),
+            other => {
+                let message = "Input should be a valid dictionary";
+                self.add("", name, "dict_type", message, other);
+                None
+            }
+        }
+    }
+
+    fn text(&mut self, object: &Dict, at: &str, name: &str) {
+        match self.required(object, at, name) {
+            None | Some(Value::Str(_)) => {}
+            Some(other) => {
+                let message = "Input should be a valid string";
+                self.add(at, name, "string_type", message, other);
+            }
+        }
+    }
+
+    fn choice(&mut self, object: &Dict, at: &str, name: &str, choices: &[&str]) {
+        match self.required(object, at, name) {
+            None => {}
+            Some(Value::Str(text)) if choices.contains(&text.as_str()) => {}
+            Some(other) => {
+                let names: Vec<String> = choices.iter().map(|name| str_repr(name)).collect();
+                let names = match names.split_last() {
+                    Some((last, rest)) if !rest.is_empty() => {
+                        format!("{} or {last}", rest.join(", "))
+                    }
+                    _ => names.join(""),
+                };
+                let message = format!("Input should be {names}");
+                self.add(at, name, "literal_error", &message, other);
+            }
+        }
+    }
 }
 
 /// `_strip_claude_code_billing_header`: a system text without the header line

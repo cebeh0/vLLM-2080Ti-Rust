@@ -8,6 +8,8 @@
 //! Left out are the options no route of this server sets: padding, lower
 //! case and token offsets.
 
+use std::ops::Range;
+
 use crate::error::ClientError;
 use crate::tokenizer::Tokenizer;
 
@@ -114,13 +116,26 @@ impl TokenizeParams {
         self.apply(ids)
     }
 
+    /// `_truncation_slice`: what truncation leaves of `count` tokens; `None`
+    /// if that is all of them.
+    pub fn truncation(&self, count: usize) -> Option<Range<usize>> {
+        let keep = self.keep().filter(|&keep| keep < count)?;
+        Some(match self.truncation_side {
+            Some(TruncationSide::Right) => 0..keep,
+            Some(TruncationSide::Left) | None => count - keep..count,
+        })
+    }
+
+    /// The number of tokens to keep as the request says it.
+    pub fn truncate_prompt_tokens(&self) -> Option<i64> {
+        self.truncate_prompt_tokens
+    }
+
     /// Truncates and checks a prompt that is token ids already.
     pub fn apply<T>(&self, mut ids: Vec<T>) -> Result<Vec<T>, ClientError> {
-        if let Some(keep) = self.keep().filter(|&keep| keep < ids.len()) {
-            match self.truncation_side {
-                Some(TruncationSide::Right) => ids.truncate(keep),
-                Some(TruncationSide::Left) | None => drop(ids.drain(..ids.len() - keep)),
-            }
+        if let Some(kept) = self.truncation(ids.len()) {
+            ids.truncate(kept.end);
+            ids.drain(..kept.start);
         }
         let count = ids.len();
         match self.max_total_tokens {

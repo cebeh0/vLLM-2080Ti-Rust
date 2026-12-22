@@ -121,12 +121,19 @@ fn merge_kwargs(mut defaults: Dict, overrides: &Dict) -> Dict {
     defaults
 }
 
-/// A chat request as the engine takes it.
+/// The messages of a chat request, read but not encoded yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Conversation {
+    messages: Vec<Dict>,
+    /// One item per placeholder of the encoded chat, in the same order.
+    pub media: Vec<MediaItem>,
+}
+
+/// A chat request as token ids.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderedChat {
+    /// With one placeholder per image or video.
     pub token_ids: Vec<u32>,
-    /// One item per placeholder in `token_ids`, in the same order.
-    pub media: Vec<MediaItem>,
     /// The last message as the encoder got it, for `echo`.
     pub last_message: Option<Dict>,
 }
@@ -147,20 +154,26 @@ impl Qwen4Renderer {
         &self.tokenizer
     }
 
-    /// `render_messages`.
-    pub fn render(
-        &self,
-        messages: Vec<Message>,
-        options: &ChatOptions,
-    ) -> Result<RenderedChat, ClientError> {
-        options.check_template()?;
+    /// The first half of `render_messages`: what the messages hold. The
+    /// reference loads the media next, before it looks at anything else.
+    pub fn parse(&self, messages: Vec<Message>) -> Result<Conversation, ClientError> {
         // Results of tools move before the media are collected, so that both
         // keep the same order.
         let messages = encoder::reorder_tool_results(messages);
-        let (conversation, media) = messages::parse(&messages, &self.limits)?;
-        let last_message = conversation.last().cloned();
+        let (messages, media) = messages::parse(&messages, &self.limits)?;
+        Ok(Conversation { messages, media })
+    }
+
+    /// The second half: the conversation as token ids.
+    pub fn encode(
+        &self,
+        conversation: Conversation,
+        options: &ChatOptions,
+    ) -> Result<RenderedChat, ClientError> {
+        let messages = conversation.messages;
+        let last_message = messages.last().cloned();
         let kwargs = Kwargs::new(options)?;
-        let segments = encode(conversation, kwargs.tools.as_ref(), &kwargs.encode)?;
+        let segments = encode(messages, kwargs.tools.as_ref(), &kwargs.encode)?;
         let mut token_ids = Vec::new();
         for segment in &segments {
             self.tokenizer
@@ -171,7 +184,6 @@ impl Qwen4Renderer {
         }
         Ok(RenderedChat {
             token_ids,
-            media,
             last_message,
         })
     }

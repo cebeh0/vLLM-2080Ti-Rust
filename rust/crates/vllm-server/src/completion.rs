@@ -96,6 +96,7 @@ pub(crate) async fn create(
                 Ok(Job {
                     id: format!("{}-{i}", answer.id),
                     prompt: prompt.ids,
+                    images: Vec::new(),
                     sampling,
                     cache_salt: request.text("cache_salt").map(str::to_owned),
                 })

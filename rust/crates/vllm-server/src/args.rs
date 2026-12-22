@@ -9,10 +9,12 @@
 
 use std::path::PathBuf;
 
+use vllm_media::load::Settings;
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::Route;
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{loads, Dict, Value};
+use vllm_text::MediaLimits;
 
 pub const USAGE: &str = "usage: rustport-server --route ROUTE
     [--model DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
@@ -20,11 +22,13 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE
     [--allowed-origins JSON] [--gpu-memory-utilization 0.92 | --kv-cache-memory-bytes N]
     [--long-prefill-token-threshold 0] [--reasoning-parser qwen4]
     [--tool-call-parser qwen4 --enable-auto-tool-choice] [--enable-prompt-tokens-details]
-    [--default-chat-template-kwargs JSON]
+    [--default-chat-template-kwargs JSON] [--limit-mm-per-prompt JSON]
+    [--mm-processor-kwargs JSON] [--allowed-media-domains DOMAIN...]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT,
-the key to VLLM_API_KEY.";
+the key to VLLM_API_KEY. The limits for loading images are the reference's variables
+(VLLM_IMAGE_FETCH_TIMEOUT, VLLM_MAX_IMAGE_PIXELS and so on).";
 
 /// The parser of the route's model, for reasoning and for tools.
 const PARSER: &str = "qwen4";
@@ -56,6 +60,11 @@ pub struct ServerArgs {
     pub parsers: ParserConfig,
     pub enable_prompt_tokens_details: bool,
     pub default_chat_template_kwargs: Dict,
+    pub limit_mm_per_prompt: MediaLimits,
+    pub mm_processor_kwargs: serde_json::Value,
+    pub allowed_media_domains: Vec<String>,
+    /// From the environment.
+    pub media_loading: Settings,
 }
 
 impl ServerArgs {
@@ -85,7 +94,10 @@ impl ServerArgs {
             if let Some(value) = inline.take() {
                 values.push(value);
             } else {
-                let many = matches!(flag.as_str(), "--served-model-name" | "--api-key");
+                let many = matches!(
+                    flag.as_str(),
+                    "--served-model-name" | "--api-key" | "--allowed-media-domains"
+                );
                 while (values.is_empty() || many)
                     && args.peek().is_some_and(|next| !next.starts_with("--"))
                 {
@@ -119,6 +131,9 @@ struct Given {
     auto_tool_choice: bool,
     prompt_tokens_details: bool,
     template_kwargs: Dict,
+    media_limits: MediaLimits,
+    processor_kwargs: Option<serde_json::Value>,
+    media_domains: Vec<String>,
 }
 
 impl Given {
@@ -174,6 +189,18 @@ impl Given {
                     Ok(Value::Dict(kwargs)) => self.template_kwargs = kwargs,
                     _ => return Err(format!("{flag} is not a JSON object: {text}")),
                 }
+            }
+            "--limit-mm-per-prompt" => self.media_limits = media_limits(&first()?)?,
+            "--mm-processor-kwargs" => {
+                let text = first()?;
+                let kwargs = serde_json::from_str(&text).ok();
+                let kwargs = kwargs.filter(serde_json::Value::is_object);
+                self.processor_kwargs =
+                    Some(kwargs.ok_or_else(|| format!("{flag} is not a JSON object: {text}"))?);
+            }
+            "--allowed-media-domains" => {
+                first()?;
+                self.media_domains = values;
             }
             _ => return Err(format!("unknown argument {flag:?}\n{USAGE}")),
         }
@@ -237,6 +264,12 @@ impl Given {
             },
             enable_prompt_tokens_details: self.prompt_tokens_details,
             default_chat_template_kwargs: self.template_kwargs,
+            limit_mm_per_prompt: self.media_limits,
+            mm_processor_kwargs: self
+                .processor_kwargs
+                .unwrap_or_else(|| serde_json::json!({})),
+            allowed_media_domains: self.media_domains,
+            media_loading: Settings::from_env(&env)?,
         })
     }
 }
@@ -264,6 +297,29 @@ fn origins(text: &str) -> Result<Vec<String>, String> {
     };
     list.collect::<Option<_>>()
         .ok_or_else(|| format!("--allowed-origins holds more than strings: {text}"))
+}
+
+/// The number of items per modality. The model has no audio, so its number
+/// limits nothing.
+fn media_limits(text: &str) -> Result<MediaLimits, String> {
+    let fail =
+        || format!("--limit-mm-per-prompt is not a JSON object with a number per modality: {text}");
+    let mut limits = MediaLimits::default();
+    let given: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(text).map_err(|_| fail())?;
+    for (modality, limit) in given {
+        // `{"count": N}` with options for the warm-up, which the port has not.
+        let count = limit.get("count").unwrap_or(&limit);
+        let count = count.as_u64().and_then(|n| usize::try_from(n).ok());
+        let count = count.ok_or_else(fail)?;
+        match modality.as_str() {
+            "image" => limits.image = count,
+            "video" => limits.video = count,
+            "audio" => {}
+            _ => return Err(fail()),
+        }
+    }
+    Ok(limits)
 }
 
 /// `human_readable_int`: `25.6k` is 25,600 and `1K` is 1,024.
@@ -319,6 +375,11 @@ mod tests {
         assert!(args.parsers.strict_tools);
         assert!(!args.enable_prompt_tokens_details);
         assert!(args.default_chat_template_kwargs.is_empty());
+        let limits = args.limit_mm_per_prompt;
+        assert_eq!((limits.image, limits.video), (999, 999));
+        assert_eq!(args.mm_processor_kwargs, serde_json::json!({}));
+        assert!(args.allowed_media_domains.is_empty());
+        assert_eq!(args.media_loading.tries, 3);
     }
 
     #[test]
@@ -328,7 +389,10 @@ mod tests {
              --gpu-memory-utilization 0.95 --allowed-origins [\"http://x\"] \
              --long-prefill-token-threshold 2048 --enable-prompt-tokens-details \
              --reasoning-parser qwen4 --tool-call-parser qwen4 --enable-auto-tool-choice \
-             --default-chat-template-kwargs={{\"enable_thinking\":false}} --api-key k1 k2"
+             --default-chat-template-kwargs={{\"enable_thinking\":false}} --api-key k1 k2 \
+             --limit-mm-per-prompt {{\"image\":4,\"video\":0,\"audio\":0}} \
+             --mm-processor-kwargs {{\"size\":{{\"longest_edge\":1048576}}}} \
+             --allowed-media-domains a.test b.test"
         );
         let args = parse(&line, &[("VLLM_API_KEY", "other")]).unwrap();
         assert_eq!(args.devices, [1, 0]);
@@ -342,6 +406,11 @@ mod tests {
         assert!(args.parsers.reasoning && args.parsers.tools);
         let kwargs = &args.default_chat_template_kwargs;
         assert_eq!(kwargs.get("enable_thinking"), Some(&Value::Bool(false)));
+        let limits = args.limit_mm_per_prompt;
+        assert_eq!((limits.image, limits.video), (4, 0));
+        let size = &args.mm_processor_kwargs["size"];
+        assert_eq!(size["longest_edge"], 1_048_576);
+        assert_eq!(args.allowed_media_domains, ["a.test", "b.test"]);
     }
 
     #[test]
@@ -352,11 +421,14 @@ mod tests {
             ("RUSTPORT_HUMMING_AOT", "/h"),
             ("VLLM_API_KEY", "key"),
             ("VLLM_ENFORCE_STRICT_TOOL_CALLING", "False"),
+            ("VLLM_MEDIA_FETCH_MAX_RETRIES", "1"),
         ];
         let args = parse("--route fp8kv", &env).unwrap();
         assert_eq!(args.files.humming_aot, PathBuf::from("/h"));
         assert_eq!(args.api_keys, ["key"]);
         assert!(!args.parsers.strict_tools);
+        assert_eq!(args.media_loading.tries, 1);
+        assert!(parse(DIRS, &[("VLLM_MAX_IMAGE_PIXELS", "x")]).is_err());
         assert!(parse("--route fp8kv", &env[1..]).is_err());
         let no_key = [("VLLM_API_KEY", "")];
         assert!(parse(DIRS, &no_key).unwrap().api_keys.is_empty());
@@ -405,6 +477,11 @@ mod tests {
             "--enable-prompt-tokens-details=1",
             "--served-model-name --port 1",
             "--speculative-config {}",
+            "--limit-mm-per-prompt 4",
+            "--limit-mm-per-prompt {\"image\":-1}",
+            "--limit-mm-per-prompt {\"smell\":1}",
+            "--mm-processor-kwargs []",
+            "--allowed-media-domains",
             "stray",
         ] {
             assert!(parse(&format!("{DIRS} {wrong}"), &[]).is_err(), "{wrong}");

@@ -407,6 +407,7 @@ fn engine_request(
         id: spec.id.clone(),
         params: params(raw, prompt_token_ids.len()),
         prompt_token_ids,
+        images: Vec::new(),
         stop: spec.stop_params(stop_token, eos_token),
         prefix_cache_hit_limit: spec.hit_limit(),
         cache_salt: spec.salt.clone(),
@@ -647,6 +648,7 @@ fn plain_request(id: &str, seed: u64, len: u64, max_tokens: usize) -> EngineRequ
     EngineRequest {
         id: id.to_owned(),
         prompt_token_ids: (0..len).map(|i| i64::from(seg_token(seed, i))).collect(),
+        images: Vec::new(),
         params: SamplingParams::default(),
         stop: StopParams {
             max_tokens,

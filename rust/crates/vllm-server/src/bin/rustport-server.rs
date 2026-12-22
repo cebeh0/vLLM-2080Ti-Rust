@@ -27,7 +27,7 @@ use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::rank::{aot_block_count, KvBlockCount, KvSizing, RankSetup};
 use vllm_runner::runner::Runner;
 use vllm_server::args::{KvMemory, ServerArgs, USAGE};
-use vllm_server::{run, Frontend, ServerConfig, Service, VERSION};
+use vllm_server::{image_processor, run, Frontend, MediaConfig, ServerConfig, Service, VERSION};
 use vllm_sys::dist::{run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{Error, Result};
@@ -85,6 +85,30 @@ fn leave_signals_to_rank_0() -> std::io::Result<()> {
     Ok(())
 }
 
+/// What rank 0 needs besides the engine, made before the model is loaded: a
+/// wrong setting shows at once.
+struct Front {
+    socket: TcpSocket,
+    media: MediaConfig,
+}
+
+impl Front {
+    fn new(args: &ServerArgs) -> Result<Self> {
+        let processor = image_processor(&args.files.model_dir, &args.mm_processor_kwargs);
+        let socket = run::bind(&args.host, args.port);
+        Ok(Self {
+            media: MediaConfig {
+                limits: args.limit_mm_per_prompt,
+                processor: processor.map_err(Error::new)?,
+                loading: args.media_loading.clone(),
+                allowed_domains: args.allowed_media_domains.clone(),
+                in_engine: false,
+            },
+            socket: socket.map_err(|e| Error::new(format!("port {}: {e}", args.port)))?,
+        })
+    }
+}
+
 /// Rank 0: the engine over all ranks' runners, and the server.
 fn serve(
     args: &ServerArgs,
@@ -92,7 +116,7 @@ fn serve(
     runner: &mut Runner<'_, '_, '_>,
     layout: &KvLayout,
     sizing: &KvSizing,
-    socket: TcpSocket,
+    front: Front,
 ) -> Result<()> {
     let route = &args.route;
     let blocks = match sizing.plan {
@@ -139,6 +163,7 @@ fn serve(
         enable_prompt_tokens_details: args.enable_prompt_tokens_details,
         allowed_origins: args.allowed_origins.clone(),
         api_keys: args.api_keys.clone(),
+        media: front.media,
     };
     let executor = RankExecutor::new(runner, setup.group)?;
     let mut engine = EngineCore::new(scheduler, executor, max_model_len);
@@ -147,15 +172,15 @@ fn serve(
     let name = &args.served_model_names[0];
     let frontend = Frontend::new(tokenizer, client, max_model_len, name);
     let service = Service::new(config, sampling, frontend);
-    run::run(&mut engine, inbox, events, service, socket, stop_signal())?;
+    let stop = stop_signal();
+    run::run(&mut engine, inbox, events, service, front.socket, stop)?;
     engine.into_executor().shutdown()
 }
 
 /// One rank's part.
 fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
-    let socket = if group.rank() == 0 {
-        let socket = run::bind(&args.host, args.port);
-        Some(socket.map_err(|e| Error::new(format!("port {}: {e}", args.port)))?)
+    let front = if group.rank() == 0 {
+        Some(Front::new(args)?)
     } else {
         leave_signals_to_rank_0().map_err(|e| Error::new(format!("signals: {e}")))?;
         None
@@ -193,8 +218,8 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
             KvBlockCount::Route
         }
     };
-    setup.with_sized_runner(blocks, |runner, sizing| match socket {
-        Some(socket) => serve(args, &setup, runner, &layout, sizing, socket),
+    setup.with_sized_runner(blocks, |runner, sizing| match front {
+        Some(front) => serve(args, &setup, runner, &layout, sizing, front),
         None => serve_plans(group, runner),
     })
 }

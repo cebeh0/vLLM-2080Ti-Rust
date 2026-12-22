@@ -28,7 +28,8 @@ pub mod response;
 pub mod tokenizer;
 
 pub use chat::{
-    ChatOptions, MediaItem, MediaLimits, Message, Modality, Qwen4Renderer, RenderedChat,
+    ChatOptions, Conversation, MediaItem, MediaLimits, Message, Modality, Qwen4Renderer,
+    RenderedChat,
 };
 pub use error::ClientError;
 pub use output::{EngineOutput, OutputParams, OutputProcessor, RequestOutput};

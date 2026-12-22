@@ -36,6 +36,7 @@ use vllm_core::{
     Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, SchedulerTotals,
     StopParams, StopReason,
 };
+use vllm_media::processor::PromptImage;
 use vllm_model::sampler::SamplingParams;
 use vllm_sys::dist::ProcessGroup;
 use vllm_sys::{Error, Result};
@@ -198,6 +199,8 @@ pub fn scheduler_config(
 pub struct EngineRequest {
     pub id: String,
     pub prompt_token_ids: Vec<i64>,
+    /// The images whose placeholders are in the prompt, in their order.
+    pub images: Vec<PromptImage>,
     /// Finalized sampling parameters (eos applied, vocabulary checked).
     pub params: SamplingParams,
     /// What the engine core's stop check reads.
@@ -232,6 +235,7 @@ impl EngineRequest {
                 None,
             ),
             prompt_token_ids,
+            images: Vec::new(),
             params,
             stop,
             cache_salt,
@@ -475,6 +479,11 @@ impl<E: StepExecutor> EngineCore<E> {
         }
         if self.requests.contains_key(id) {
             return Err(Error::new(format!("request {id} is already running")));
+        }
+        if !request.images.is_empty() {
+            return Err(Error::new(format!(
+                "request {id} has images, and the engine has no vision tower"
+            )));
         }
         let prompt = request
             .prompt_token_ids

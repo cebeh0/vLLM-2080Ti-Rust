@@ -26,10 +26,13 @@ struct Text {
     prompt: String,
 }
 
-pub(crate) fn tokenize(service: &Service, mut request: ValidRequest) -> Result<String, ApiError> {
+pub(crate) async fn tokenize(
+    service: &Service,
+    mut request: ValidRequest,
+) -> Result<String, ApiError> {
     service.check_model(&request)?;
     let tokens = if request.class == "TokenizeChatRequest" {
-        chat::tokenize_ids(service, &mut request)?
+        chat::tokenize_ids(service, &mut request).await?
     } else {
         completion::tokenize_ids(service, &request)?
     };

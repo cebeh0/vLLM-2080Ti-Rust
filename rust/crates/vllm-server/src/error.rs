@@ -18,6 +18,11 @@ pub(crate) enum Failure {
     /// The request is at fault: `VLLMValidationError`, and the `ValueError`
     /// and `TypeError` the reference answers with status 400 as well.
     Client(ClientError),
+    /// `VLLMUnprocessableEntityError`: the request names something that
+    /// cannot be had.
+    Unprocessable(ClientError),
+    /// `NotImplementedError`
+    NotImplemented(String),
     /// Any other exception of the reference.
     Internal(String),
 }
@@ -115,6 +120,13 @@ impl From<Failure> for ApiError {
     fn from(failure: Failure) -> Self {
         match failure {
             Failure::Client(error) => error.into(),
+            Failure::Unprocessable(error) => {
+                let param = error.parameter.map(str::to_owned);
+                Self::new(422, "UnprocessableEntityError", &error.to_string(), param)
+            }
+            Failure::NotImplemented(message) => {
+                Self::new(501, "NotImplementedError", &message, None)
+            }
             Failure::Internal(message) => Self::internal(&message),
         }
     }

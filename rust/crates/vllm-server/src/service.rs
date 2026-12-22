@@ -16,11 +16,12 @@ use vllm_runner::request::RouteSampling;
 use vllm_text::params::TruncationSide;
 use vllm_text::parser::{random_id, ChatParsers, ParserConfig};
 use vllm_text::pyjson::{Dict, Value};
-use vllm_text::{ClientError, MediaLimits, Qwen4Renderer, RequestOutput, Tokenizer};
+use vllm_text::{ClientError, Qwen4Renderer, RequestOutput, Tokenizer};
 
 use crate::body::ValidRequest;
 use crate::error::{ApiError, Failure};
 use crate::frontend::{Frontend, Outputs};
+use crate::media::{Media, MediaConfig};
 
 /// What the server was started with. The names are those of the reference's
 /// `vllm serve`.
@@ -41,6 +42,7 @@ pub struct ServerConfig {
     pub allowed_origins: Vec<String>,
     /// `--api-key`; without one everybody may ask.
     pub api_keys: Vec<String>,
+    pub media: MediaConfig,
 }
 
 /// The server behind its routes.
@@ -50,6 +52,7 @@ pub struct Service {
     pub(crate) route: RouteSampling,
     pub(crate) parsers: ChatParsers,
     pub(crate) renderer: Qwen4Renderer,
+    pub(crate) media: Media,
     pub(crate) frontend: Arc<Frontend>,
 }
 
@@ -58,7 +61,8 @@ impl Service {
         let tokenizer = route.tokenizer().clone();
         Arc::new(Self {
             parsers: ChatParsers::new(tokenizer.clone(), config.parsers),
-            renderer: Qwen4Renderer::new(tokenizer, MediaLimits::default()),
+            renderer: Qwen4Renderer::new(tokenizer, config.media.limits),
+            media: Media::new(&config.media),
             config,
             route,
             frontend,

@@ -21,6 +21,7 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 vllm-core = { path = "../vllm-core" }
 vllm-loader = { path = "../vllm-loader" }
+vllm-media = { path = "../vllm-media" }
 vllm-model = { path = "../vllm-model" }
 vllm-runner = { path = "../vllm-runner" }
 vllm-sys = { path = "../vllm-sys" }
