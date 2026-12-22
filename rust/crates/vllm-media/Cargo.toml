@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+
+[package]
+name = "vllm-media"
+description = "Images of a request (vLLM's multimodal/media and the image processor of the checkpoint): PNG, JPEG, WebP, GIF and BMP decoders, EXIF orientation, resizing and patches"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
+sha2 = "0.10"
+
+[lints]
+workspace = true

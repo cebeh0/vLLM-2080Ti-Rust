@@ -4,7 +4,7 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/vllm-sys", "crates/vllm-loader", "crates/vllm-model", "crates/vllm-runner", "crates/vllm-core", "crates/vllm-text", "crates/vllm-server"]
+members = ["crates/vllm-sys", "crates/vllm-loader", "crates/vllm-model", "crates/vllm-runner", "crates/vllm-core", "crates/vllm-text", "crates/vllm-media", "crates/vllm-server"]
 
 [workspace.package]
 version = "0.1.0"
@@ -31,3 +31,7 @@ debug = 1
 # dominate their run time.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# The image tests decode tens of thousands of files.
+[profile.dev.package.vllm-media]
+opt-level = 2
