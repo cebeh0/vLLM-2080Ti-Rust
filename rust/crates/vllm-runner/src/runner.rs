@@ -59,7 +59,7 @@ use vllm_sys::{DType, Error, Result, Tensor};
 
 use crate::align::AlignStates;
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
-use crate::kv_cache::{GroupRole, KvCache};
+use crate::kv_cache::{GroupRole, KvCache, KvLayout};
 use crate::parity::FinishReason;
 use crate::sample::served_entries;
 use crate::stop::stop_params;
@@ -348,6 +348,51 @@ pub struct Runner<'m, 'w, 'c> {
 
 /// The tokens a step schedules: the rest of the prompt up to the budget,
 /// then one.
+/// The prompt logprobs of the memory profile's requests: the server's
+/// `max_logprobs` (`ModelConfig.max_logprobs`, 20).
+pub const PROFILE_PROMPT_LOGPROBS: i64 = 20;
+
+/// The token counts of the memory profile's requests (`_dummy_run` with
+/// `is_profile`, `InputBatch.make_dummy`): the step's budget spread over
+/// `max_num_seqs` requests, one more token each for the last of them that
+/// the remainder covers. In align mode no request's chunk passes a Mamba
+/// block, as the scheduler splits it there
+/// (`need_mamba_block_aligned_split`).
+pub fn profile_request_lens(config: &RunnerConfig, layout: &KvLayout) -> Result<Vec<i64>> {
+    let budget = config.max_num_batched_tokens;
+    let max_num_reqs = i64::try_from(config.sampler.max_num_reqs)
+        .map_err(|_| Error::new("max_num_reqs too large"))?;
+    let num_reqs = budget.min(max_num_reqs);
+    if num_reqs <= 0 {
+        return Err(Error::new(format!(
+            "a profile run of {budget} tokens over {max_num_reqs} requests"
+        )));
+    }
+    let mut lens = vec![budget / num_reqs; num_reqs as usize];
+    let extra = (budget % num_reqs) as usize;
+    let first_extra = lens.len() - extra;
+    for len in &mut lens[first_extra..] {
+        *len += 1;
+    }
+    if config.mamba_align {
+        let block = layout.block_size * layout.dcp_size;
+        for len in &mut lens {
+            *len = (*len).min(block);
+        }
+    }
+    Ok(lens)
+}
+
+/// The blocks of the memory profile's pool: those of its requests and the
+/// null block.
+pub fn profile_run_blocks(config: &RunnerConfig, layout: &KvLayout) -> Result<usize> {
+    Ok(profile_request_lens(config, layout)?
+        .iter()
+        .map(|&len| layout.blocks_per_request(len))
+        .sum::<usize>()
+        + 1)
+}
+
 fn schedule(prompt_len: i64, num_computed_tokens: i64, budget: i64) -> i64 {
     if num_computed_tokens < prompt_len {
         (prompt_len - num_computed_tokens).min(budget)
@@ -604,6 +649,9 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 kinds.len()
             )));
         }
+        self.pools
+            .check_ids(&new.block_ids)
+            .map_err(|e| Error::new(format!("request {id}: {e}")))?;
         if self.requests.contains_key(id) {
             return Err(Error::new(format!("request {id} is already running")));
         }
@@ -685,6 +733,9 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     kinds.len()
                 )));
             }
+            self.pools
+                .check_ids(new_ids)
+                .map_err(|e| Error::new(format!("request {id}: {e}")))?;
             for (((kind, ids), have), zero) in kinds
                 .iter()
                 .zip(new_ids)
@@ -705,6 +756,61 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
 
     /// Generates until the engine's stop checks end the request; its slot
     /// and blocks are free again afterwards.
+    /// `profile_run` of the memory profile: one step of the requests of
+    /// [`profile_request_lens`] (token 0, nothing computed before, the
+    /// sampler's default parameters), each sampling a token
+    /// (`_dummy_sampler_run`), then the step that finishes them.
+    ///
+    /// Unlike the reference's run, the requests also ask for prompt
+    /// logprobs ([`PROFILE_PROMPT_LOGPROBS`]): they take logits of every
+    /// token of the step in chunks of 1 024 rows (`PromptLogprobsWorker`),
+    /// more than the forward's own peak, and a step with them must fit the
+    /// pool the profile leaves. The reference's profiles of text and
+    /// images also profile the vision encoder, which the port does not
+    /// have yet (Part C).
+    pub fn profile_run(&mut self) -> Result<()> {
+        let lens = profile_request_lens(&self.config, self.kv.layout())?;
+        let kinds = self.kv.group_kinds();
+        let mut held = Vec::with_capacity(lens.len());
+        let mut plan = StepPlan::default();
+        let mut taken = Ok(());
+        for (i, &len) in lens.iter().enumerate() {
+            let id = format!("profile-run-{i}");
+            let mut blocks = RequestBlocks::new(&kinds);
+            if let Err(e) = blocks.grow(&mut self.pools, len) {
+                taken = Err(e);
+                held.push(blocks);
+                break;
+            }
+            let block_ids = (0..kinds.len()).map(|g| blocks.group(g).to_vec()).collect();
+            held.push(blocks);
+            let mut params = SamplingParams::default();
+            params.prompt_logprobs = Some(PROFILE_PROMPT_LOGPROBS);
+            plan.new.push(NewRequest {
+                id: id.clone(),
+                prefill_token_ids: vec![0; len as usize],
+                prompt_len: len,
+                params,
+                block_ids,
+                num_computed_tokens: 0,
+                forced_output: None,
+                record: false,
+            });
+            plan.num_scheduled_tokens.push((id, len));
+        }
+        let ran = taken.and_then(|()| self.step(&plan).map(drop));
+        let finished = plan.new.iter().map(|r| r.id.clone()).collect();
+        let done = self.step(&StepPlan {
+            finished,
+            ..StepPlan::default()
+        });
+        for mut blocks in held {
+            blocks.free(&mut self.pools);
+        }
+        ran?;
+        done.map(drop)
+    }
+
     pub fn generate(&mut self, request: &GenerateRequest<'_>) -> Result<Generation> {
         let start = Instant::now();
         if self.requests.contains_key(GENERATE_ID) {

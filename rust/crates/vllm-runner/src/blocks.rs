@@ -130,6 +130,32 @@ impl BlockPools {
     pub fn num_free(&self, g: usize) -> usize {
         self.pools[self.pool_of[g]].num_free()
     }
+
+    /// The blocks of group `g`'s pool, the null block included.
+    pub fn num_blocks(&self, g: usize) -> usize {
+        self.pools[self.pool_of[g]].num_blocks()
+    }
+
+    /// Fails unless every id of `groups` (one list per group) names a
+    /// block of its group's pool: ids from a plan address the KV buffer.
+    pub fn check_ids(&self, groups: &[Vec<i32>]) -> Result<()> {
+        if groups.len() != self.num_groups() {
+            return Err(Error::new(format!(
+                "blocks of {} groups for {}",
+                groups.len(),
+                self.num_groups()
+            )));
+        }
+        for (g, ids) in groups.iter().enumerate() {
+            let n = self.num_blocks(g);
+            if let Some(bad) = ids.iter().find(|&&id| id < 0 || id as usize >= n) {
+                return Err(Error::new(format!(
+                    "block {bad} of group {g} is outside its pool of {n}"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A request's blocks in each KV-cache group.
@@ -220,6 +246,18 @@ impl RequestBlocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ids_from_plans_stay_in_their_pools() {
+        let shared = BlockPools::shared(2, 8).unwrap();
+        shared.check_ids(&[vec![1, 7], vec![]]).unwrap();
+        assert!(shared.check_ids(&[vec![8], vec![]]).is_err());
+        assert!(shared.check_ids(&[vec![], vec![-1]]).is_err());
+        assert!(shared.check_ids(&[vec![1]]).is_err());
+        let per_group = BlockPools::per_group(&[4, 16]).unwrap();
+        per_group.check_ids(&[vec![3], vec![15]]).unwrap();
+        assert!(per_group.check_ids(&[vec![4], vec![15]]).is_err());
+    }
 
     /// The route's groups: three GDN groups, PLE, the QSA ring and the QSA
     /// main KV.

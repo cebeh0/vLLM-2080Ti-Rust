@@ -5,6 +5,13 @@
 //! One TP rank of the route in its own process (`vllm_sys::dist::run_ranks`):
 //! the reference worker's device, communicator, weights, kernels, model and
 //! KV cache, handed to a runner.
+//!
+//! The rank's shared KV pool has the route's block count, a fixed one, or
+//! one measured from the rank's own memory as the reference's worker does
+//! (`determine_available_memory`, `memory_profiling`): the memory free
+//! after the communicators, the memory the weights, kernels and a profile
+//! run took, and that run's peak above what it left allocated; the
+//! smallest count of all ranks.
 
 use std::path::PathBuf;
 
@@ -14,13 +21,56 @@ use vllm_model::model::TextModel;
 use vllm_model::ngram::ngram_eos_token_id;
 use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
 use vllm_model::{ModelWeights, Runtime, TextConfig, TpRank};
+use vllm_sys::cuda::MemInfo;
 use vllm_sys::dist::{dcp_group_ranks, GroupCommunicator, ProcessGroup, TpCommunicator};
-use vllm_sys::{cuda, Device, Result};
+use vllm_sys::{cuda, Device, Error, Result};
 
-use crate::kv_cache::{KvCache, KvLayout};
+use crate::kv_cache::{KvCache, KvLayout, KvPlan};
 use crate::request::RouteSampling;
 use crate::route::Route;
-use crate::runner::{Runner, RunnerConfig};
+use crate::runner::{profile_run_blocks, Runner, RunnerConfig};
+
+/// The blocks of a rank's shared KV pool.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum KvBlockCount {
+    /// The route's plan (the reference's counts of the parity runs).
+    Route,
+    /// The same count on every rank, as `--kv-cache-memory-bytes` fixes
+    /// it in the reference.
+    Fixed(usize),
+    /// Measured from each rank's memory with `gpu_memory_utilization`.
+    Measured { gpu_memory_utilization: f64 },
+}
+
+/// What one rank's memory profile found (bytes; `MemoryProfilingResult`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MemoryProfile {
+    pub total: i64,
+    /// Free after the communicators (`init_snapshot`).
+    pub init_free: i64,
+    /// `requested_memory`: `ceil(total * gpu_memory_utilization)`.
+    pub requested: i64,
+    /// `total_consumed`: free memory the weights, kernels and the profile
+    /// run took.
+    pub consumed: i64,
+    /// `transient_peak_headroom`: the profile run's peak above what stayed
+    /// allocated, less the profile run's own KV pool.
+    pub peak_headroom: i64,
+    /// `available_kv_cache_memory_bytes`.
+    pub available: i64,
+    /// Bytes of a block of the shared pool.
+    pub page_bytes: i64,
+    /// This rank's count; the pool gets the smallest of all ranks.
+    pub num_blocks: usize,
+}
+
+/// How the rank's KV pool was sized.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct KvSizing {
+    pub plan: KvPlan,
+    /// The memory profile of a measured count.
+    pub profile: Option<MemoryProfile>,
+}
 
 /// Where the route's files are.
 #[derive(Debug, Clone)]
@@ -107,6 +157,16 @@ impl RankSetup<'_> {
         &self,
         f: impl FnOnce(&mut Runner<'_, '_, '_>) -> Result<R>,
     ) -> Result<R> {
+        self.with_sized_runner(KvBlockCount::Route, |runner, _| f(runner))
+    }
+
+    /// [`RankSetup::with_runner`] with a pool of `blocks`; `f` also gets
+    /// how the pool was sized.
+    pub fn with_sized_runner<R>(
+        &self,
+        blocks: KvBlockCount,
+        f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
+    ) -> Result<R> {
         let rank = self.group.rank();
         let device_index = *self
             .devices
@@ -127,6 +187,15 @@ impl RankSetup<'_> {
                 "dcp",
             )?),
         };
+        // init_snapshot: after the communicators, with the cache emptied.
+        let init = match blocks {
+            KvBlockCount::Measured { .. } => {
+                cuda::synchronize(device_index)?;
+                cuda::empty_cache()?;
+                Some(cuda::mem_get_info(device_index)?)
+            }
+            _ => None,
+        };
         let device = Device::Cuda(device_index);
         let tp = TpRank::new(rank, self.devices.len())?;
         let kernels = HummingKernels::open(&self.files.humming_aot)?;
@@ -142,8 +211,152 @@ impl RankSetup<'_> {
             self.route.max_model_len,
             self.route.kv_cache_dtype,
         )?;
-        let kv = KvCache::new(&rt, layout, self.route.kv_plan)?;
-        let mut runner = Runner::new(&model, &rt, &comm, dcp.as_ref(), kv, self.runner_config()?)?;
-        f(&mut runner)
+        let config = self.runner_config()?;
+        let (plan, profile) = match (self.route.kv_plan, blocks, init) {
+            (plan, KvBlockCount::Route, _) => (plan, None),
+            (KvPlan::Shared { .. }, KvBlockCount::Fixed(num_blocks), _) => {
+                (KvPlan::Shared { num_blocks }, None)
+            }
+            (
+                KvPlan::Shared { .. },
+                KvBlockCount::Measured {
+                    gpu_memory_utilization,
+                },
+                Some(init),
+            ) => {
+                let profile = measure_kv_blocks(
+                    MeasureInputs {
+                        model: &model,
+                        rt: &rt,
+                        comm: &comm,
+                        dcp: dcp.as_ref(),
+                        layout: &layout,
+                        config: &config,
+                        device: device_index,
+                    },
+                    init,
+                    gpu_memory_utilization,
+                )?;
+                let counts = self.group.all_gather_u64(profile.num_blocks as u64)?;
+                let least = counts.into_iter().min().unwrap_or(0) as usize;
+                let num_blocks = aot_block_count(least);
+                (KvPlan::Shared { num_blocks }, Some(profile))
+            }
+            (plan, blocks, _) => {
+                return Err(Error::new(format!(
+                    "a KV pool of {blocks:?} for the plan {plan:?}"
+                )))
+            }
+        };
+        let kv = KvCache::new(&rt, layout, plan)?;
+        let sizing = KvSizing { plan, profile };
+        let mut runner = Runner::new(&model, &rt, &comm, dcp.as_ref(), kv, config)?;
+        f(&mut runner, &sizing)
+    }
+}
+
+/// The block count a measured pool gets: one less for a multiple of 16.
+/// The precompiled Triton kernels take the pool's block count as an
+/// argument (`_compress_qsa_groups_kernel`, the QSA ring's pages) and are
+/// specialized on it like Triton's JIT (`tt.divisibility` 16); the routes'
+/// recipes hold the variants of their counts (667, 668), and a multiple of
+/// 16 is another variant. A fixed count is taken as it is: a missing
+/// variant then fails with the kernel's name.
+pub fn aot_block_count(measured: usize) -> usize {
+    if measured > 0 && measured % 16 == 0 {
+        measured - 1
+    } else {
+        measured
+    }
+}
+
+/// What the memory profile runs on.
+struct MeasureInputs<'a, 'm, 'w, 'c> {
+    model: &'m TextModel<'w, 'c>,
+    rt: &'m Runtime,
+    comm: &'m TpCommunicator,
+    dcp: Option<&'m GroupCommunicator>,
+    layout: &'a KvLayout,
+    config: &'a RunnerConfig,
+    device: i32,
+}
+
+/// `determine_available_memory` of one rank: a runner on a pool just large
+/// enough for [`Runner::profile_run`] runs it, and the blocks are what
+/// the requested memory leaves after the memory taken since `init` and the
+/// run's peak above what stayed allocated (`memory_profiling`). The
+/// profile pool's own bytes come off the peak: the pool the rank then gets
+/// takes their place. No CUDA graphs are captured (the routes run eager),
+/// so none are estimated.
+fn measure_kv_blocks(
+    inputs: MeasureInputs<'_, '_, '_, '_>,
+    init: MemInfo,
+    gpu_memory_utilization: f64,
+) -> Result<MemoryProfile> {
+    let valid = gpu_memory_utilization > 0.0 && gpu_memory_utilization <= 1.0;
+    if !valid {
+        return Err(Error::new(format!(
+            "gpu_memory_utilization {gpu_memory_utilization}"
+        )));
+    }
+    let device = inputs.device;
+    cuda::synchronize(device)?;
+    cuda::empty_cache()?;
+    cuda::reset_peak_memory_stats(device)?;
+    let kv = KvCache::for_profile_run(
+        inputs.rt,
+        inputs.layout.clone(),
+        profile_run_blocks(inputs.config, inputs.layout)?,
+    )?;
+    let profile_kv = kv.bytes();
+    {
+        let mut runner = Runner::new(
+            inputs.model,
+            inputs.rt,
+            inputs.comm,
+            inputs.dcp,
+            kv,
+            inputs.config.clone(),
+        )?;
+        runner.profile_run()?;
+    }
+    cuda::synchronize(device)?;
+    cuda::empty_cache()?;
+    let stats = cuda::memory_stats(device)?;
+    let after = cuda::mem_get_info(device)?;
+    let requested = (init.total_bytes as f64 * gpu_memory_utilization).ceil() as i64;
+    let consumed = init.free_bytes - after.free_bytes;
+    let peak_headroom = stats.allocated_peak_bytes - stats.allocated_bytes - profile_kv;
+    let available = requested - consumed - peak_headroom;
+    let page_bytes = inputs.layout.page_bytes;
+    let num_blocks = if available > 0 {
+        usize::try_from(available / page_bytes)
+            .map_err(|_| Error::new(format!("{available} bytes for the KV cache")))?
+    } else {
+        0
+    };
+    Ok(MemoryProfile {
+        total: init.total_bytes,
+        init_free: init.free_bytes,
+        requested,
+        consumed,
+        peak_headroom,
+        available,
+        page_bytes,
+        num_blocks,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measured_pools_avoid_multiples_of_16() {
+        assert_eq!(aot_block_count(660), 660);
+        assert_eq!(aot_block_count(667), 667);
+        assert_eq!(aot_block_count(656), 655);
+        assert_eq!(aot_block_count(672), 671);
+        assert_eq!(aot_block_count(0), 0);
     }
 }

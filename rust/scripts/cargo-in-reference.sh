@@ -70,6 +70,10 @@
 #                       /reference-cache and passed as VLLM_REFERENCE_CACHE;
 #                       tests that compare against it fail without it
 #                       (default: the reference installation on the ki-rig host)
+#   PYTORCH_CUDA_ALLOC_CONF
+#                       passed to the container when set (libtorch's caching
+#                       allocator); unset, as in the reference runs of the
+#                       2 x 2080 Ti routes
 set -euo pipefail
 
 image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
@@ -147,6 +151,9 @@ fi
 parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
 if [[ -d $parity_dir ]]; then
     cache_args+=(-v "$parity_dir:$parity_dir:ro" -e RUSTPORT_PARITY_DIR="$parity_dir")
+fi
+if [[ -n ${PYTORCH_CUDA_ALLOC_CONF:-} ]]; then
+    cache_args+=(-e PYTORCH_CUDA_ALLOC_CONF="$PYTORCH_CUDA_ALLOC_CONF")
 fi
 
 for required in "$toolchain/cargo/bin/cargo" "$toolchain/py/cmake/data/bin/cmake"; do

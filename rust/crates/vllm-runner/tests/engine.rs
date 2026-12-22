@@ -15,16 +15,30 @@
 //! - aborts that arrive while a step runs apply before its output;
 //! - the engine loop serves requests and aborts from its channels.
 //!
+//! On the GPUs, rank 0's engine core drives the real runner of route
+//! fp8kv4x on both ranks (`RankExecutor`, `serve_plans`) through a subset
+//! of the scenarios, with and without prefix caching: the same events,
+//! with the runner admitting, preempting, resuming and finishing requests
+//! from the plans, its forced tokens, and prompt logprobs with a request's
+//! first tokens (their values are Baustein 6's). The runners' pools are a
+//! fixed [`ENGINE_TEST_BLOCKS`]; after each scenario rank 0 reports its
+//! device memory. A further test measures the block count of the four FP8
+//! routes from the ranks' own memory with the profiles' `GPU_UTIL` 0.95
+//! and runs the profile's step beside the pool it leaves.
+//!
 //! Needs `RUSTPORT_GOLDEN_DIR` and the checkpoint's `config.json`
-//! (`scripts/cargo-in-reference.sh` provides both).
+//! (`scripts/cargo-in-reference.sh` provides both); the tests named
+//! `ranks_*` need the GPUs.
 
 #[path = "../../vllm-model/tests/common/mod.rs"]
 mod common;
 #[path = "../../vllm-core/tests/common/mod.rs"]
 mod golden;
+mod support;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use golden::sched::{
     context, finished_status, out_token, outputs_json, plan_json,
@@ -35,17 +49,37 @@ use serde_json::{json, Value as Json};
 use vllm_core::{
     EngineCoreOutput, FinishReason, ModelRunnerOutput, Scheduler, SchedulerOutput, StopParams,
 };
-use vllm_model::sampler::SamplingParams;
+use vllm_loader::Checkpoint;
+use vllm_model::sampler::{SamplerConfig, SamplingParams};
 use vllm_model::{TextConfig, TpRank};
 use vllm_runner::engine::{
-    engine_channels, kv_cache_config, run_engine, scheduler_config, EngineCore, EngineEvent,
-    EngineRequest, RequestOutput, StepExecutor, StepHooks,
+    engine_channels, kv_cache_config, run_engine, scheduler_config, serve_plans, EngineCore,
+    EngineEvent, EngineRequest, RankExecutor, RequestOutput, StepExecutor, StepHooks,
 };
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::plan::RankMessage;
+use vllm_runner::rank::{KvBlockCount, KvSizing, RankSetup};
 use vllm_runner::route::{Route, FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X};
-use vllm_runner::runner::{SampledRow, StepPlan};
-use vllm_sys::{Error, Result};
+use vllm_runner::runner::{
+    profile_request_lens, profile_run_blocks, PromptLogprobs, RunnerConfig, SampledRow, StepPlan,
+};
+use vllm_sys::dist::{run_ranks, test_args};
+use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::{cuda, Error, Result};
+
+/// `GPU_UTIL` of the FP8 profiles for 2 × 2080 Ti
+/// (`profiles/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-*.env`).
+const GPU_UTIL: f64 = 0.95;
+
+/// The runners' pool in the engine tests on the GPUs: the scenarios there
+/// use blocks below 62 and a pool must hold a request of `max_model_len`
+/// (136 blocks on fp8kv4x). The measured count (about 660) leaves too
+/// little memory for these scenarios' prompt logprobs and allocator
+/// fragmentation (BEFUND-PHASE5 §11). Not a multiple of 16, for which the
+/// route's kernels have no variant ([`vllm_runner::rank::aot_block_count`]).
+const ENGINE_TEST_BLOCKS: usize = 300;
+
+use support::{route_files, DEVICES, WORLD};
 
 /// The runner route of a golden route, and whether it caches prefixes.
 fn route_of(name: &str) -> (Route, bool) {
@@ -56,6 +90,62 @@ fn route_of(name: &str) -> (Route, bool) {
         "2x524K" => (FP8_KV_2X, true),
         "1x1M" => (FP8_KV, true),
         other => panic!("no runner route for {other}"),
+    }
+}
+
+/// The memory profile's requests on the FP8 routes: the 4 096 tokens of a
+/// step over the route's sequences, the remainder on the last ones, at most
+/// a Mamba block each in align mode.
+#[test]
+fn profile_requests_spread_the_step_budget() {
+    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let align_1x = Route {
+        mamba_align: true,
+        ..FP8_KV
+    };
+    let expected: [(Route, &[i64]); 5] = [
+        (FP8_KV, &[4096]),
+        (align_1x, &[2112]),
+        (FP8_KV_2X, &[2048, 2048]),
+        (FP8_KV_3X, &[1365, 1365, 1366]),
+        (FP8_KV_4X, &[1024, 1024, 1024, 1024]),
+    ];
+    for (route, lens) in expected {
+        let layout = KvLayout::new(
+            &config,
+            TpRank::new(0, 2).unwrap(),
+            route.dcp_size,
+            route.max_model_len,
+            route.kv_cache_dtype,
+        )
+        .unwrap();
+        let runner = RunnerConfig {
+            max_num_batched_tokens: route.max_num_batched_tokens,
+            max_model_len: route.max_model_len,
+            ngram_eos_token_id: 0,
+            ngram_context_len: 0,
+            mamba_align: route.mamba_align,
+            sampler: SamplerConfig {
+                max_num_reqs: route.max_num_seqs,
+                max_model_len: route.max_model_len as usize,
+                vocab_size: config.vocab_size,
+                engine_seed: 0,
+                use_flashinfer: route.flashinfer_sampler,
+                reasoning: None,
+            },
+        };
+        let name = format!("{} align {}", route.name, route.mamba_align);
+        assert_eq!(
+            profile_request_lens(&runner, &layout).unwrap(),
+            lens,
+            "{name}"
+        );
+        let blocks: usize = lens.iter().map(|&n| layout.blocks_per_request(n)).sum();
+        assert_eq!(
+            profile_run_blocks(&runner, &layout).unwrap(),
+            blocks + 1,
+            "{name}"
+        );
     }
 }
 
@@ -288,15 +378,26 @@ fn forced(spec: &Spec, stop_token: u32, eos_token: u32) -> Vec<i64> {
         .collect()
 }
 
-fn engine_request(spec: &Spec, specs: &[Spec], stop_token: u32, eos_token: u32) -> EngineRequest {
+/// Sampling parameters for a golden request (its JSON) of `prompt_len`
+/// prompt tokens.
+type ParamsOf<'a> = &'a dyn Fn(&Json, usize) -> SamplingParams;
+
+fn engine_request(
+    spec: &Spec,
+    raw: &Json,
+    specs: &[Spec],
+    (stop_token, eos_token): (u32, u32),
+    params: ParamsOf<'_>,
+) -> EngineRequest {
+    let prompt_token_ids: Vec<i64> = spec
+        .prompt(specs, stop_token, eos_token)
+        .into_iter()
+        .map(i64::from)
+        .collect();
     EngineRequest {
         id: spec.id.clone(),
-        prompt_token_ids: spec
-            .prompt(specs, stop_token, eos_token)
-            .into_iter()
-            .map(i64::from)
-            .collect(),
-        params: SamplingParams::default(),
+        params: params(raw, prompt_token_ids.len()),
+        prompt_token_ids,
         stop: spec.stop_params(stop_token, eos_token),
         prefix_cache_hit_limit: spec.hit_limit(),
         cache_salt: spec.salt.clone(),
@@ -326,15 +427,19 @@ fn tokens_of(cfg: &Json) -> (u32, u32) {
 
 /// Runs one scenario through the engine core and compares it event by
 /// event.
-fn replay<E: StepExecutor>(cfg: &Json, path: &Path, engine: &mut EngineCore<E>, tally: &mut Tally) {
+/// Returns the engine's outputs.
+fn replay<E: StepExecutor>(
+    cfg: &Json,
+    path: &Path,
+    engine: &mut EngineCore<E>,
+    tally: &mut Tally,
+    params: ParamsOf<'_>,
+) -> Vec<RequestOutput> {
     let golden = read_json(path);
     let (stop_token, eos_token) = tokens_of(cfg);
-    let specs: Vec<Spec> = golden["requests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(Spec::from_json)
-        .collect();
+    let raw = golden["requests"].as_array().unwrap();
+    let specs: Vec<Spec> = raw.iter().map(Spec::from_json).collect();
+    let mut served: Vec<RequestOutput> = Vec::new();
     let mut pending: Vec<&Spec> = specs.iter().collect();
     let mut aborts: Vec<(usize, String)> = specs
         .iter()
@@ -378,7 +483,8 @@ fn replay<E: StepExecutor>(cfg: &Json, path: &Path, engine: &mut EngineCore<E>, 
             .collect();
         for spec in arrivals {
             pending.retain(|s| s.id != spec.id);
-            let req = engine_request(spec, &specs, stop_token, eos_token);
+            let at = specs.iter().position(|s| s.id == spec.id).unwrap();
+            let req = engine_request(spec, &raw[at], &specs, (stop_token, eos_token), params);
             check(json!({
                 "ev": "add", "req": spec.id, "num_tokens": req.prompt_token_ids.len(),
                 "hit_limit": req.prefix_cache_hit_limit,
@@ -435,8 +541,9 @@ fn replay<E: StepExecutor>(cfg: &Json, path: &Path, engine: &mut EngineCore<E>, 
                 (ours.finish_reason, ours.stop_reason),
                 (core.finish_reason, core.stop_reason)
             );
-            assert!(ours.logprobs.is_empty() && ours.prompt_logprobs.is_none());
+            assert!(ours.logprobs.is_empty());
         }
+        served.extend(result.outputs);
         for o in &outputs {
             if o.finish_reason.is_some() {
                 finished.push(o.request_id.clone());
@@ -471,6 +578,7 @@ fn replay<E: StepExecutor>(cfg: &Json, path: &Path, engine: &mut EngineCore<E>, 
     tally.steps += usize_of(&golden["stats"]["steps"]);
     tally.events += next;
     tally.preemptions += rec.preemptions;
+    served
 }
 
 fn scenario_files(rdir: &Path) -> Vec<PathBuf> {
@@ -499,7 +607,10 @@ fn engine_core_matches_reference_step_sequences() {
                 StandIn::default(),
                 max_model_len,
             );
-            replay(&cfg, &path, &mut engine, &mut tally);
+            let served = replay(&cfg, &path, &mut engine, &mut tally, &|_, _| {
+                SamplingParams::default()
+            });
+            assert!(served.iter().all(|o| o.prompt_logprobs.is_none()));
             let stand_in = engine.into_executor();
             assert!(
                 stand_in.requests.is_empty(),
@@ -649,4 +760,301 @@ fn the_engine_loop_serves_its_channels() {
         assert_eq!(finishes[id], [FinishReason::Length], "{id}");
     }
     assert!(!tokens.contains_key("c") && !finishes.contains_key("c"));
+}
+
+/// Scenarios of route 4x262K on the ranks: aborts, continuations, edge
+/// lengths, prefix hits at block junctions, prompt logprobs, a pool of 30
+/// blocks (LRU), preemption with and without resumption, salts, stops and
+/// twins in one step.
+const RANK_SCENARIOS: [&str; 11] = [
+    "aborts",
+    "continuation",
+    "edges",
+    "junction",
+    "logprobs",
+    "lru",
+    "preempt_queue@1024",
+    "preempt_resume",
+    "repeat_and_salt",
+    "stops",
+    "twins_same_step@512",
+];
+
+const RANK_SCENARIOS_NOCACHE: [&str; 4] =
+    ["junction", "preempt_queue@1024", "preempt_resume", "stops"];
+
+#[test]
+fn ranks_run_the_engine_on_the_route() {
+    on_the_ranks(
+        "ranks_run_the_engine_on_the_route",
+        "4x262K",
+        FP8_KV_4X,
+        &RANK_SCENARIOS,
+    );
+}
+
+#[test]
+fn ranks_run_the_engine_without_prefix_caching() {
+    on_the_ranks(
+        "ranks_run_the_engine_without_prefix_caching",
+        "4x262K-nocache",
+        Route {
+            mamba_align: false,
+            ..FP8_KV_4X
+        },
+        &RANK_SCENARIOS_NOCACHE,
+    );
+}
+
+/// The prompt logprobs of a request that asked for `n` of them: once, with
+/// its first tokens, a row per prompt position after the first, each led
+/// by the prompt token.
+fn prompt_logprob_problems(
+    id: &str,
+    prompt: &[i64],
+    n: i64,
+    outputs: &[&RequestOutput],
+) -> Vec<String> {
+    let with: Vec<&PromptLogprobs> = outputs
+        .iter()
+        .filter_map(|o| o.prompt_logprobs.as_ref())
+        .collect();
+    let first = outputs.iter().position(|o| !o.new_token_ids.is_empty());
+    let p = match (with.as_slice(), first) {
+        ([p], Some(i)) if outputs[i].prompt_logprobs.is_some() => *p,
+        _ => {
+            return vec![format!(
+                "{id}: prompt logprobs in {} outputs, first tokens in output {first:?}",
+                with.len()
+            )]
+        }
+    };
+    let mut problems = Vec::new();
+    let width = usize::try_from(n).expect("a count of prompt logprobs") + 1;
+    if p.width != width || p.num_rows() + 1 != prompt.len() {
+        problems.push(format!(
+            "{id}: {} rows of {} columns for a prompt of {} tokens and {n} logprobs",
+            p.num_rows(),
+            p.width,
+            prompt.len()
+        ));
+        return problems;
+    }
+    for r in 0..p.num_rows() {
+        let lp = p.logprobs[r * width];
+        if p.token_ids[r * width] != prompt[r + 1] || p.ranks[r] < 1 || lp.is_nan() || lp > 0.0 {
+            problems.push(format!(
+                "{id}: row {r}: token {} (prompt {}), rank {}, logprob {lp}",
+                p.token_ids[r * width],
+                prompt[r + 1],
+                p.ranks[r]
+            ));
+            break;
+        }
+    }
+    problems
+}
+
+/// Replays `scenarios` of `golden_route` with rank 0's engine core over
+/// the runners of both ranks.
+fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]) {
+    let _gpus = support::gpus();
+    let problems = run_ranks(WORLD, &test_args(name), |group| {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        let files = route_files(&route);
+        let ckpt = Checkpoint::open(&files.model_dir)?;
+        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let setup = RankSetup {
+            files: &files,
+            ckpt: &ckpt,
+            config: &config,
+            group,
+            devices: &DEVICES,
+            route,
+        };
+        let sampling = setup.route_sampling()?;
+        let blocks = KvBlockCount::Fixed(ENGINE_TEST_BLOCKS);
+        let (problems, sizing) = setup.with_sized_runner(blocks, |runner, sizing| {
+            if group.rank() != 0 {
+                serve_plans(group, runner)?;
+                return Ok((Vec::new(), sizing_line(sizing)));
+            }
+            let rdir = golden_dir(RUN).join(golden_route);
+            let cfg = read_json(&rdir.join("config.json"));
+            let caching = cfg["prefix_caching"].as_bool().unwrap();
+            assert_eq!(caching, route.mamba_align, "the runner's align mode");
+            let max_model_len = usize_of(&cfg["max_model_len"]);
+            let tokens = tokens_of(&cfg);
+            let layout = KvLayout::new(
+                &config,
+                TpRank::new(0, WORLD)?,
+                route.dcp_size,
+                route.max_model_len,
+                route.kv_cache_dtype,
+            )?;
+            // The request bodies: prompt logprobs from the first position
+            // (the API sets no other start).
+            let params = |raw: &Json, prompt_len: usize| {
+                let mut body = json!({ "max_tokens": raw["max_tokens"] });
+                if raw["prompt_logprob_start"].is_null() {
+                    body["prompt_logprobs"] = raw["prompt_logprobs"].clone();
+                }
+                sampling.params(&body, prompt_len).unwrap()
+            };
+            let mut problems = Vec::new();
+            let mut tally = Tally::default();
+            let mut executor = RankExecutor::new(runner, group)?;
+            for scenario in scenarios {
+                let path = rdir.join(format!("{scenario}.json"));
+                let golden = read_json(&path);
+                let (kv, settings) =
+                    kv_cache_config(&layout, usize_of(&golden["num_blocks"]), caching)?;
+                let scheduler = Scheduler::new(
+                    scheduler_config(&route, usize_of(&golden["threshold"]))?,
+                    kv,
+                    &settings,
+                )
+                .map_err(|e| Error::new(e.to_string()))?;
+                let start = Instant::now();
+                let mut engine = EngineCore::new(scheduler, executor, max_model_len);
+                let served = replay(&cfg, &path, &mut engine, &mut tally, &params);
+                executor = engine.into_executor();
+                let raw = golden["requests"].as_array().unwrap();
+                let specs: Vec<Spec> = raw.iter().map(Spec::from_json).collect();
+                for (spec, raw) in specs.iter().zip(raw) {
+                    let outputs: Vec<&RequestOutput> =
+                        served.iter().filter(|o| o.request_id == spec.id).collect();
+                    match raw["prompt_logprobs"].as_i64() {
+                        Some(n) if raw["prompt_logprob_start"].is_null() => {
+                            let prompt: Vec<i64> = spec
+                                .prompt(&specs, tokens.0, tokens.1)
+                                .into_iter()
+                                .map(i64::from)
+                                .collect();
+                            problems
+                                .extend(prompt_logprob_problems(&spec.id, &prompt, n, &outputs));
+                        }
+                        _ => {
+                            if outputs.iter().any(|o| o.prompt_logprobs.is_some()) {
+                                problems.push(format!(
+                                    "{scenario}: {}: prompt logprobs unasked",
+                                    spec.id
+                                ));
+                            }
+                        }
+                    }
+                }
+                eprintln!(
+                    "{golden_route}/{scenario}: {:.1} s; {}",
+                    start.elapsed().as_secs_f64(),
+                    memory_line(DEVICES[0])?
+                );
+            }
+            executor.shutdown()?;
+            eprintln!(
+                "{golden_route}: {} scenarios, {} steps, {} events, {} preemptions, finishes {:?}",
+                tally.scenarios, tally.steps, tally.events, tally.preemptions, tally.finishes
+            );
+            Ok((problems, sizing_line(sizing)))
+        })?;
+        for line in group.all_gather_strings(&[sizing])?.concat() {
+            if group.rank() == 0 {
+                eprintln!("{golden_route}: {line}");
+            }
+        }
+        group.all_gather_strings(&problems)
+    })
+    .unwrap();
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+const GIB: f64 = (1u64 << 30) as f64;
+
+/// The device's free memory and the caching allocator's counters (GiB).
+fn memory_line(device: i32) -> Result<String> {
+    let info = cuda::mem_get_info(device)?;
+    let stats = cuda::memory_stats(device)?;
+    Ok(format!(
+        "free {:.2} GiB, allocated {:.2} (peak {:.2}), reserved {:.2} (peak {:.2})",
+        info.free_bytes as f64 / GIB,
+        stats.allocated_bytes as f64 / GIB,
+        stats.allocated_peak_bytes as f64 / GIB,
+        stats.reserved_bytes as f64 / GIB,
+        stats.reserved_peak_bytes as f64 / GIB,
+    ))
+}
+
+/// A rank's pool and memory profile on one line.
+fn sizing_line(sizing: &KvSizing) -> String {
+    match &sizing.profile {
+        None => format!("{:?}", sizing.plan),
+        Some(p) => format!(
+            "{:?}; rank's count {}: total {:.2} GiB, free after the communicators {:.2}, \
+             requested {:.2}, consumed {:.2}, peak headroom {:.2}, available {:.2} GiB, \
+             block {:.2} MiB",
+            sizing.plan,
+            p.num_blocks,
+            p.total as f64 / GIB,
+            p.init_free as f64 / GIB,
+            p.requested as f64 / GIB,
+            p.consumed as f64 / GIB,
+            p.peak_headroom as f64 / GIB,
+            p.available as f64 / GIB,
+            p.page_bytes as f64 / (1u64 << 20) as f64,
+        ),
+    }
+}
+
+#[test]
+fn ranks_measure_their_kv_blocks() {
+    let _gpus = support::gpus();
+    let lines = run_ranks(
+        WORLD,
+        &test_args("ranks_measure_their_kv_blocks"),
+        |group| {
+            load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+            let mut lines = Vec::new();
+            for route in [FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X] {
+                let files = route_files(&route);
+                let ckpt = Checkpoint::open(&files.model_dir)?;
+                let config = TextConfig::from_checkpoint(&files.model_dir)?;
+                let setup = RankSetup {
+                    files: &files,
+                    ckpt: &ckpt,
+                    config: &config,
+                    group,
+                    devices: &DEVICES,
+                    route,
+                };
+                let measured = KvBlockCount::Measured {
+                    gpu_memory_utilization: GPU_UTIL,
+                };
+                let line = setup.with_sized_runner(measured, |runner, sizing| {
+                    let KvPlan::Shared { num_blocks } = sizing.plan else {
+                        return Err(Error::new("a measured pool that is not shared"));
+                    };
+                    // The pool the rank got, and the reference's.
+                    let KvPlan::Shared { num_blocks: theirs } = route.kv_plan else {
+                        return Err(Error::new("a route without a shared pool"));
+                    };
+                    assert_eq!(runner.kv_cache().plan(), sizing.plan);
+                    // The profile's step fits beside the pool it left.
+                    runner.profile_run()?;
+                    Ok(format!(
+                        "{} rank {}: {num_blocks} blocks (reference {theirs}); {}",
+                        route.name,
+                        group.rank(),
+                        sizing_line(sizing)
+                    ))
+                })?;
+                lines.push(line);
+            }
+            group.all_gather_strings(&lines)
+        },
+    )
+    .unwrap();
+    for line in lines.concat() {
+        eprintln!("{line}");
+    }
 }

@@ -613,11 +613,17 @@ impl KvLayout {
 
     /// Where each group's pool lies in the buffer.
     pub fn pools(&self, plan: KvPlan) -> Result<Vec<GroupPool>> {
+        self.pools_for(plan, true)
+    }
+
+    /// [`KvLayout::pools`]; a shared pool must hold a request of
+    /// `max_model_len` only with `whole_requests`.
+    fn pools_for(&self, plan: KvPlan, whole_requests: bool) -> Result<Vec<GroupPool>> {
         let n = self.groups.len();
         match plan {
             KvPlan::Shared { num_blocks } => {
                 let needed = self.blocks_per_request(self.max_model_len) + 1;
-                if num_blocks < needed {
+                if whole_requests && num_blocks < needed {
                     return Err(Error::new(format!(
                         "{num_blocks} blocks cannot hold a request of max_model_len {} \
                          ({needed} needed)",
@@ -819,6 +825,7 @@ pub struct KvCache {
     plan: KvPlan,
     pools: Vec<GroupPool>,
     buffer: Tensor,
+    bytes: i64,
     caches: Vec<LayerCache>,
     zeroers: Zeroers,
 }
@@ -827,7 +834,23 @@ impl KvCache {
     /// Allocates the zeroed buffer of `plan` (`torch.zeros`) and binds the
     /// layers' views.
     pub fn new(rt: &Runtime, layout: KvLayout, plan: KvPlan) -> Result<Self> {
-        let pools = layout.pools(plan)?;
+        Self::allocate(rt, layout, plan, true)
+    }
+
+    /// A shared pool of `num_blocks` blocks for the memory profile's run
+    /// ([`crate::runner::Runner::profile_run`]), which need not hold a
+    /// request of `max_model_len`.
+    pub fn for_profile_run(rt: &Runtime, layout: KvLayout, num_blocks: usize) -> Result<Self> {
+        Self::allocate(rt, layout, KvPlan::Shared { num_blocks }, false)
+    }
+
+    fn allocate(
+        rt: &Runtime,
+        layout: KvLayout,
+        plan: KvPlan,
+        whole_requests: bool,
+    ) -> Result<Self> {
+        let pools = layout.pools_for(plan, whole_requests)?;
         let blocks_of = |p: &GroupPool| {
             i64::try_from(p.blocks).map_err(|_| Error::new(format!("{} blocks", p.blocks)))
         };
@@ -904,6 +927,7 @@ impl KvCache {
             plan,
             pools,
             buffer,
+            bytes: total,
             caches,
             zeroers,
         })
@@ -911,6 +935,11 @@ impl KvCache {
 
     pub fn layout(&self) -> &KvLayout {
         &self.layout
+    }
+
+    /// The bytes of the buffer.
+    pub fn bytes(&self) -> i64 {
+        self.bytes
     }
 
     pub fn plan(&self) -> KvPlan {
@@ -968,6 +997,16 @@ impl KvCache {
     /// `zero_block_ids` of the scheduler's `new_block_ids_to_zero`: clears
     /// the attention pages of the listed blocks of the shared pool.
     pub fn zero_listed_blocks(&self, rt: &Runtime, blocks: &[i32]) -> Result<()> {
+        if let KvPlan::Shared { num_blocks } = self.plan {
+            if let Some(bad) = blocks
+                .iter()
+                .find(|&&id| id < 0 || id as usize >= num_blocks)
+            {
+                return Err(Error::new(format!(
+                    "block {bad} to zero is outside the pool of {num_blocks}"
+                )));
+            }
+        }
         match &self.zeroers {
             Zeroers::Shared(Some(z)) => z.zero(rt, blocks),
             Zeroers::Shared(None) => Ok(()),
