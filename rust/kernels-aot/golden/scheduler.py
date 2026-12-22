@@ -20,7 +20,8 @@ Logged per scenario, in order:
   it, and the scheduler's state afterwards (queues, per-request counters,
   free blocks);
 - every `update_from_output()`: the engine-core outputs (new tokens, finish
-  and stop reasons) and the state afterwards.
+  and stop reasons, the first one's prefill statistics) and the state
+  afterwards.
 
 The loads are the KV-manager scenarios plus stop criteria, aborts, prompt
 logprobs, a prompt at the model's length limit and a queue under
@@ -194,6 +195,17 @@ def summarize(out):
     }
 
 
+def prefill_stats(output):
+    """Where a prefill's tokens came from; only with a request's first
+    output."""
+    s = output.prefill_stats
+    if s is None:
+        return None
+    assert s.num_external_cached_tokens == 0 and s.num_cached_tokens == s.num_local_cached_tokens
+    assert s.num_computed_tokens == s.num_prompt_tokens - s.num_cached_tokens
+    return [s.num_prompt_tokens, s.num_cached_tokens, s.num_cache_creation_tokens]
+
+
 def state(sched):
     assert not sched.kv_holding_waiting and not sched.async_kv_waiting
     reqs = {rid: [r.status.name, r.num_tokens, r.num_computed_tokens, r.num_in_flight_tokens,
@@ -288,7 +300,8 @@ def run_scenario(sc, eng, make_request, route):
             assert set(engine_outputs) <= {0}, engine_outputs
             eco = engine_outputs.get(0)
             outs = [[o.request_id, list(o.new_token_ids),
-                     None if o.finish_reason is None else o.finish_reason.name, o.stop_reason]
+                     None if o.finish_reason is None else o.finish_reason.name, o.stop_reason,
+                     prefill_stats(o)]
                     for o in (eco.outputs if eco is not None else [])]
             assert eco is None or not eco.finished_requests
             events.append({"ev": "update", "step": out_step, "outputs": outs,

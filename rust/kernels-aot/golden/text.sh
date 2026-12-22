@@ -7,13 +7,20 @@
 # the CPU, one container per part, side by side. No GPU, no network.
 #
 # Usage: text.sh <run-name> <model-dir> [part...]     (default: all parts)
+#   GOLDEN_SCRIPT=output.py runs the output goldens instead (output.sh).
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
 #   env.txt, <part>.log, out/
 set -euo pipefail
 RUN=$1 MODEL=$2
 shift 2
 PARTS=("$@")
-(( ${#PARTS[@]} > 0 )) || PARTS=(tokens encode chat json)
+SCRIPT=${GOLDEN_SCRIPT:-text.py}
+case $SCRIPT in
+  text.py) ALL=(tokens encode chat json) ;;
+  output.py) ALL=(text stop logprobs words) ;;
+  *) echo "unknown script $SCRIPT" >&2; exit 64 ;;
+esac
+(( ${#PARTS[@]} > 0 )) || PARTS=("${ALL[@]}")
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
 IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
@@ -33,14 +40,14 @@ for PART in "${PARTS[@]}"; do
     --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
     --mount "type=bind,source=$OUT,target=$OUT" \
-    --entrypoint python3 "$IMAGE" /rp-golden/text.py \
+    --entrypoint python3 "$IMAGE" "/rp-golden/$SCRIPT" \
     --part "$PART" --model "$MODEL" --out "$OUT/out" >"$OUT/$PART.log" 2>&1 &
   pids+=($!)
 done
 failed=0
 for i in "${!PARTS[@]}"; do
   if wait "${pids[$i]}"; then
-    grep -E "cases$|written$|differ|^long run" "$OUT/${PARTS[$i]}.log" || true
+    grep -E "cases$|written$|differ|^long run|^finish" "$OUT/${PARTS[$i]}.log" || true
   else
     echo "part ${PARTS[$i]} failed, see $OUT/${PARTS[$i]}.log" >&2
     failed=1
