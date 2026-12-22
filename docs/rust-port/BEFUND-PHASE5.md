@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-21. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -335,7 +335,7 @@ c7 und c8 liefen in Baustein 1 noch mit den ersten `max_num_seqs` Einträgen der
 |---|---|
 | `align` über den ersten Block hinaus: Zustand in den nächsten Block verschieben (`precopy_mamba_align_fused_kernel`), Präfix-Treffer, Chunks in Schritten mit mehreren Anfragen, neue Anfragen mit berechneten Token. Der Runner lehnt all das bisher ausdrücklich ab. | Baustein 3 |
 | Der Sweep über die Batch-Zusammensetzungen (§8.4) mit langen Kontexten, Chunks und Präfix-Treffern, sobald der Runner sie bildet. | Baustein 3 |
-| Die Blockzahl schwankt zwischen Läufen derselben Route um einen Block (c7: 666, `p5-b2-tape4x`: 667). Für Paritätsläufe gilt deshalb Entscheidung 5, feste KV-Größe auf beiden Seiten. | Baustein 5 |
+| Die Blockzahl schwankt zwischen Läufen derselben Route um einen Block (c7: 666, `p5-b2-tape4x`: 667). Für Paritätsläufe gilt deshalb Entscheidung 5, feste KV-Größe auf beiden Seiten. | Baustein 5, erledigt: feste und gemessene Zahl (§11.3); Paritätsläufe mit fester Zahl in Baustein 6 |
 | Abschlüsse, die erst im nächsten Plan gemeldet werden (§8.1), erzeugt der Scheduler mit asynchronem Scheduling selbst. | Baustein 4, erledigt (§10.2) |
 | API-Felder der Anfrage (`stream`, `return_token_ids`, `return_tokens_as_token_ids`) liest der Server, nicht die Sampling-Parameter. | Baustein 10 |
 
@@ -491,9 +491,9 @@ Die beiden Punkte aus §8.6 für Baustein 3 sind erledigt: `align` über den ers
 | Punkt | Wohin |
 |---|---|
 | Der Scheduler, der die Chunks schneidet (`_mamba_block_aligned_split`), Abzweigungen erkennt (`shared_prefix_boundary`), aufgeschobene Treffer wartet und asynchron plant. Bis dahin plant ein Test die Schritte selbst (Sweep) oder liest sie aus dem Tape. | Baustein 4, erledigt (§10.2) |
-| `KvCacheManager` und Runner in der Engine-Schleife, die Blockzahl aus dem eigenen Speicher (Entscheidung 5); `Runner::generate` für lange Prompts in `align`. | Baustein 5 |
+| `KvCacheManager` und Runner in der Engine-Schleife, die Blockzahl aus dem eigenen Speicher (Entscheidung 5); `Runner::generate` für lange Prompts in `align`. | Baustein 5, erledigt (§11.2, §11.3). Lange Prompts in `align` laufen über die Engine, deren Scheduler an Blockgrenzen schneidet (`preempt_resume`, 4 000 Token, §11.4); `Runner::generate` bleibt der Einzelpfad der Tapes |
 | `_fill_num_accepted_kernel` und `postprocess_mamba_fused_kernel` mit Spec-Decode. | mit Spec-Decode |
-| Die Blockzahl schwankt zwischen Läufen derselben Route um einen Block (§8.6). | Baustein 5 |
+| Die Blockzahl schwankt zwischen Läufen derselben Route um einen Block (§8.6). | Baustein 5, erledigt (§11.3) |
 
 ### 9.7 Nachtrag: Portkollision im Test `tp_comm`
 
@@ -670,7 +670,139 @@ Die Punkte für Baustein 4 aus §7, §8.6 und §9.6 sind erledigt: Schwellen-Gol
 
 | Punkt | Wohin |
 |---|---|
-| Scheduler in Rang 0 der Engine-Schleife, `ModelRunnerOutput` aus dem Runner, Pläne an die Ränge. Die Stoppprüfung des Runners (`vllm-runner/src/stop.rs`, seit Phase 2) entfällt dann zugunsten von `check_stop` in `vllm-core`. | Baustein 5 |
-| Prompt-Logprobs des Runners in `EngineCoreOutput` durchreichen. Die Referenz liefert sie nur zusammen mit einem Ausgabetoken, nie für einen Chunk davor (Invariante in `update_from_output`). | Baustein 5 |
+| Scheduler in Rang 0 der Engine-Schleife, `ModelRunnerOutput` aus dem Runner, Pläne an die Ränge. Die Stoppprüfung des Runners (`vllm-runner/src/stop.rs`, seit Phase 2) entfällt dann zugunsten von `check_stop` in `vllm-core`. | Baustein 5, erledigt (§11.1, §11.2) |
+| Prompt-Logprobs des Runners in `EngineCoreOutput` durchreichen. Die Referenz liefert sie nur zusammen mit einem Ausgabetoken, nie für einen Chunk davor (Invariante in `update_from_output`). | Baustein 5, erledigt (§11.1, §11.4) |
 | Stopp-Strings: Das Frontend bricht die Anfrage über `finish_requests` ab (PLAN §2.8). | Baustein 8 |
 | Die Goldens decken die Blocklayouts der Routen auf TP2 ab, wie in §9. Für die TP4-Routen auf 4 × T10 ist das Layout nicht geprüft; Mamba-Block und Gruppen übernimmt der Scheduler aus der KV-Konfiguration. | Lauf auf 4 × T10 |
+
+## 11. Engine-Schleife und Ränge (Baustein 5)
+
+### 11.1 Runner
+
+- **Pläne an die Ränge** (0ef6b3e9b4): `ProcessGroup::broadcast` von Rang 0 schreibt den Plan direkt in die Verbindungen. Rang 0 wartet auf keinen anderen Rang; die übrigen blockieren im Lesen, bis der Plan kommt. Es gibt kein aktives Warten. vllm-sys bekommt dazu `cuda::mem_get_info` und `cuda::empty_cache`.
+- **Runner** (ab8b239066):
+  - Eine neue Anfrage trägt `prefill_token_ids` und `prompt_len`. Eine verdrängte Anfrage kommt so mit ihren bisherigen Ausgaben zurück. Der Plan trägt die verdrängten Anfragen und die Nullungsliste des Schedulers.
+  - Prompt-Logprobs rechnet der Runner wie `PromptLogprobsWorker`: Zeilen über alle Chunks, zurückgegeben mit dem ersten Ausgabetoken. Eine wiederaufgenommene Anfrage liefert keine zweiten.
+  - Die Stoppprüfung läuft über `check_stop` aus `vllm-core`. `stop.rs` leitet nur noch die `StopParams` aus den Sampling-Parametern ab.
+  - Block-IDs aus Plänen prüft der Runner gegen seinen Pool (ad094a3834). Eine ID außerhalb des Pools ist ein Fehler und kein Schreibzugriff hinter den KV-Puffer.
+
+### 11.2 Engine-Kern und Eingangsschleife
+
+`vllm-runner/src/engine.rs` und `plan.rs` (581862415f):
+
+- `EngineCore::step` entspricht `step_with_batch_queue` (`v1/engine/core.py:758-870`) mit der Queue von zwei Schritten. Frühe Abbrüche greifen vor `update_from_output`.
+- Der Port rechnet einen Schritt zu Ende, bevor er den nächsten plant. Die Queue ändert daher, wann die Engine wartet, nicht was sie plant.
+- `kv_cache_config` und `scheduler_config` leiten die Einstellungen des Schedulers aus dem KV-Layout des Runners und der Route ab.
+- `RankExecutor` schickt jeden Plan an die übrigen Ränge, die ihn in `serve_plans` ausführen. Die Pläne sind binär kodiert (`plan.rs`).
+- `run_engine` ist die Schleife von `run_busy_loop` über Kanäle: Ohne Arbeit wartet sie auf Anfragen, vor jedem Schritt nimmt sie die neuen auf, nach jedem Schritt schickt sie die Ausgaben weiter.
+- Die Engine fährt nur Routen mit einem gemeinsamen Blockpool. Die NVFP4-KV-Route mit einem Pool je Gruppe (`KvPlan::Compact`) lehnt sie ab (§11.6).
+
+### 11.3 Blockzahl aus dem eigenen Speicher
+
+`vllm-runner/src/rank.rs` (ad094a3834). Der Pool eines Rangs hat eine von drei Größen:
+
+- die Zahl der Route, wie bisher;
+- eine feste Zahl, gleich auf allen Rängen. Das ist der Weg für Paritätsläufe; die Referenz fixiert ihre Zahl dort über `--kv-cache-memory-bytes`;
+- eine gemessene Zahl. Sie folgt der Rechnung der Referenz:
+  - `determine_available_memory` (`v1/worker/gpu_worker.py:678-801`), `memory_profiling` (`utils/mem_utils.py:245-345`) und `request_memory` (`v1/worker/utils.py:843`);
+  - Startpunkt ist der freie Speicher nach den Kommunikatoren, mit geleertem Cache;
+  - danach laden Gewichte und Kernel, und ein Probelauf rechnet einen Schritt;
+  - verbraucht ist, was danach weniger frei ist; dazu kommt die Spitze des Probelaufs über dem, was belegt bleibt;
+  - verfügbar ist `ceil(total × gpu_memory_utilization)` abzüglich beider. Die Blöcke sind verfügbar ÷ Seitengröße, das Minimum über die Ränge;
+  - eine CUDA-Graph-Schätzung entfällt, denn die Routen laufen eager.
+
+**Abweichungen des Probelaufs von der Referenz:**
+
+| Punkt | Referenz | Port |
+|---|---|---|
+| Anfragen | `_dummy_run(max_num_tokens, is_profile=True)`: 4 096 Token über `max_num_seqs` Anfragen, der Rest je ein Token auf den letzten (`gpu/input_batch.py:135-162`) | gleich. In `align` höchstens ein Mamba-Block je Anfrage, wie der Scheduler schneidet; auf keiner heutigen Route wirksam |
+| Attention | `skip_attn=True` | ein echter Schritt mit Attention auf einem kleinen Pool. Dessen Bytes zieht der Port von der Spitze ab |
+| Sampler | zwei Durchgänge, der zweite mit `SamplingParams.for_sampler_warmup()` (`sampling_params.py:1480-1496`, `gpu/model_runner.py:1041-1064`) | ein Schritt mit Standardparametern. Bei höchstens vier Zeilen geht es um wenige MiB (erschlossen) |
+| Prompt-Logprobs | nicht im Probelauf | im Probelauf, 20 je Anfrage. Ohne sie reicht die Zahl nicht (unten) |
+| Allokator | `_scoped_allocator_max_split(max_split_size_mb=20)` im Probelauf | nicht nachgebildet; die Rechnung nutzt die belegte Spitze, nicht die reservierte |
+| Vielfache von 16 | – | eine gemessene Zahl, die ein Vielfaches von 16 ist, wird um eins kleiner. Die AOT-Kernel sind auf die Blockzahl spezialisiert wie Triton per JIT (`_compress_qsa_groups_kernel`, Ringseiten), und die Rezepte enthalten nur die Variante der Routenzahlen. Eine feste Zahl bleibt, wie sie ist; mit 256 Blöcken meldet der Kernel die fehlende Variante |
+| erweiterbarer KV-Cache | auf TP4 ohne `--kv-cache-memory-bytes` an (§1) | nicht portiert; die TP2-Routen laufen mit `--no-enable-extensible-kv-cache` |
+
+**Gemessen** auf ki-rig, beide Ränge, `GPU_UTIL` 0,95 wie in den FP8-Profilen für 2×2080 Ti:
+
+| Route | Referenz | Port ohne Prompt-Logprobs im Probelauf | Port mit Prompt-Logprobs |
+|---|---:|---:|---:|
+| fp8kv (1×1M) | 668 | 725 | 659 |
+| fp8kv2x (2×524K) | 668 | 726 | 660 |
+| fp8kv3x (3×300K) | 668 | 726 | 660 |
+| fp8kv4x (4×262K) | 667 | 726 | 660 |
+
+Aufschlüsselung für fp8kv4x auf Rang 0:
+
+- gesamt 21,48 GiB; frei nach den Kommunikatoren 21,03 GiB; angefordert 20,41 GiB;
+- verbraucht 11,71 GiB;
+- Spitze 0,46 GiB, mit Prompt-Logprobs 1,22 GiB;
+- verfügbar 8,22 GiB bzw. 7,48 GiB;
+- ein Block hat 11,60 MiB.
+
+Der Port braucht ohne Prompt-Logprobs 0,66 GiB weniger als die Referenz außerhalb des KV-Cache (Referenz: 7,56 GiB verfügbar, §4). Mit ihnen liegt er 7 bis 9 Blöcke unter ihr. Auf den drei Profilen mit mehreren Anfragen hält jede gemessene Zahl weiter so viele Anfragen voller Länge, wie das Profil verspricht. Nach den Serverlogs der Referenz braucht eine solche Anfrage 134 Blöcke auf 4×262K, 152 auf 3×300K und 258 auf 2×524K (§8.3); das sind 536, 456 und 516 Blöcke.
+
+### 11.4 Tests
+
+- **Ohne GPU** (`vllm-runner/tests/engine.rs`):
+  - Alle 180 Szenarien der fünf Routen laufen über den Engine-Kern, ereignisgleich zur Referenz. Ein Stellvertreter des Runners spiegelt den Zustand aus den Plänen, mit Kodierung und Rückweg der Pläne.
+  - Geprüft werden außerdem die abgeleiteten Einstellungen gegen `config.json`, frühe Abbrüche, die Kanalschleife und die Anfragen des Probelaufs auf den vier FP8-Routen und einer `align`-Variante von 1×1M.
+  - Unit-Tests für die Kodierung der Pläne, die Bereichsprüfung der Block-IDs und die Rundung um Vielfache von 16.
+- **Auf den GPUs:**
+  - `ranks_measure_their_kv_blocks` misst die vier FP8-Routen (§11.3). Danach rechnet der Test den Schritt des Probelaufs neben dem gemessenen Pool.
+  - `ranks_run_the_engine_on_the_route` und `ranks_run_the_engine_without_prefix_caching`: Rang 0 fährt den Engine-Kern über die echten Runner beider Ränge. Der Pool hat fest 300 Blöcke. Die Szenarien kommen aus den Goldens.
+  - Verglichen werden die Ereignisse wie ohne GPU. Für Anfragen mit Prompt-Logprobs ab der ersten Zeile prüft der Test außerdem den Aufbau: einmal, mit dem ersten Token, Zeilen gleich Prompt − 1, Prompt-Token und Rang ≥ 1 je Zeile, Logprob ≤ 0. Die Werte selbst sind Sache von Baustein 6.
+  - **Ergebnis: grün.**
+
+    | Lauf | Szenarien | Schritte | Ereignisse | Verdrängungen | Enden: Länge / Stopp / Wiederholung / Abbruch |
+    |---|---:|---:|---:|---:|---|
+    | 4×262K | 11 | 990 | 2 118 | 42 | 54 / 5 / 2 / 5 |
+    | 4×262K ohne Präfix-Caching | 4 | 498 | 1 038 | 1 | 15 / 4 / 2 / 0 |
+
+    Die 11 Szenarien sind `aborts`, `continuation`, `edges`, `junction`, `logprobs`, `lru`, `preempt_queue@1024`, `preempt_resume`, `repeat_and_salt`, `stops` und `twins_same_step@512`; ohne Präfix-Caching `junction`, `preempt_queue@1024`, `preempt_resume` und `stops`. `logprobs` läuft ohne die erste bewertete Zeile 2 500 der Goldens, denn die API kennt keinen Startpunkt.
+- **Workspace** auf ki-rig: siehe §11.7.
+
+### 11.5 Befunde zum Speicher
+
+Die Engine-Tests liefen zuerst mit der Zahl der Route und mit gemessenen Zahlen. Vier Läufe auf 4×262K, die ersten drei ohne `PYTORCH_CUDA_ALLOC_CONF`, wie die Referenz auf 2×2080 Ti läuft:
+
+| Pool | Ergebnis |
+|---|---|
+| 667 (Zahl der Route) | Abbruch in `preempt_resume`: libtorch bekommt die 486 MiB für einen Logits-Chunk der Prompt-Logprobs nicht (1 024 Zeilen × 248 832 × bf16). 21,08 GiB belegt, davon 19,90 GiB durch libtorch und 0,59 GiB reserviert, aber frei |
+| 726 (gemessen, ohne Prompt-Logprobs im Probelauf) | Abbruch in `logprobs`, dieselbe Anforderung |
+| 659 (gemessen, mit Prompt-Logprobs) | Abbruch in `preempt_queue@1024`: `cuLaunchKernelEx` für `_qsa_sparse_paged_gqa_splitk_kernel` meldet `CUDA_ERROR_OUT_OF_MEMORY` |
+| 659, `expandable_segments:True` | beide Tests grün. Am Ende 0,38 GiB frei, ohne Präfix-Caching 0,21 GiB |
+
+Die Speicherwerte nach jedem Szenario mit festen 300 Blöcken erklären den dritten Lauf:
+
+- Belegt bleiben 15,01 GiB, davon 3,40 GiB KV-Cache. Die belegte Spitze liegt 1,21 GiB darüber, genau die Spitze des Probelaufs.
+- Reserviert sind bis zu 17,04 GiB, also 0,82 GiB über der belegten Spitze. Das ist Fragmentierung des Caching-Allokators.
+- Außerhalb von libtorch wächst der Speicher in `preempt_queue@1024` um 0,26 GiB: frei sinkt, reserviert bleibt gleich. Das ist der Treiber beim ersten Start eines Kernels, vermutlich lokaler Speicher oder ein Modul (erschlossen).
+- Die Rechnung der Referenz lässt über `requested` nur 21,48 − 20,41 GiB, abzüglich des Kontexts vor dem Startpunkt (0,35 bis 0,45 GiB), also rund 0,65 GiB. Fragmentierung und Treiber brauchten zusammen 1,08 GiB.
+- Mit erweiterbaren Segmenten sinkt die Fragmentierung auf 0,21 bis 0,38 GiB, und die Läufe passen knapp.
+
+Weitere Befunde:
+
+- Ob die Referenz bei 0,95 Prompt-Logprobs über 1 024 Zeilen und mehr ausliefert, ist nicht gemessen. Sie profiliert sie nicht und hat dieselben 0,65 GiB Rand (erschlossen).
+- Läuft auf einer GPU noch ein Prozess aus, misst ein Rang zu hoch: Im letzten Lauf hatte Rang 1 am Startpunkt 0,3 GiB weniger frei und kam auf 665 Blöcke. Das Minimum über die Ränge fing das ab. Die Referenz rechnet gleich.
+- Rang 0 der Tests ist der Testprozess selbst. In der ersten Workspace-Regression hielt sein Caching-Allokator nach dem Messtest dessen Speicher. Der folgende Engine-Test hing mit 21,6 GiB auf GPU 0 ohne Last, während GPU 1 voll lief; Rang 1 wartete vermutlich in einem Kollektiv (erschlossen). Seit c758395210 leert `with_sized_runner` den Cache nach dem Lauf. Damit läuft `tests/engine.rs` in einem Prozess durch: Messung, dann beide Engine-Tests mit 300 Blöcken.
+
+### 11.6 Offene Punkte aus Baustein 5
+
+Die Punkte für Baustein 5 aus §8.6, §9.6 und §10.5 sind erledigt: Blockzahl (§11.3), Engine-Schleife und Ränge (§11.2), Stoppprüfung über `vllm-core` und Prompt-Logprobs in den Ausgaben (§11.1).
+
+| Punkt | Wohin |
+|---|---|
+| Speicherrand des Servers: Mit der Rechnung der Referenz reicht der Rand nicht für Fragmentierung und Treiberspeicher (§11.5). Möglich sind erweiterbare Segmente (0,2 bis 0,4 GiB Rand gemessen), ein fester Abzug oder ein kleineres `GPU_UTIL`. Das berührt das Host-Ziel „mindestens die Kapazität der Referenz“ | Entscheidung, vor dem Launcher |
+| Paritätsläufe mit fester Blockzahl auf beiden Seiten, in der Referenz über `--kv-cache-memory-bytes` | Baustein 6 |
+| Ob die Referenz bei 0,95 Prompt-Logprobs über 1 024 Zeilen ausliefert | Baustein 6 |
+| NVFP4-KV-Route (Pool je Gruppe, ohne Präfix-Caching) in der Engine | vor Baustein 10 |
+| Die Route `fp8kv` (1×1M) läuft im Runner ohne `align`, der Launcher schaltet für FP8-KV Präfix-Caching mit `align` ein (Entscheidung 4). Die Goldens von 1×1M laufen mit `align` | vor Baustein 10 |
+| Blockzahl der TP4-Routen über den erweiterbaren KV-Cache | Lauf auf 4 × T10 |
+
+### 11.7 Regression
+
+Workspace auf ki-rig, Stand c758395210:
+
+- `cargo test --release --workspace -- --test-threads=1`: 38 Testprogramme und 5 Doc-Test-Abschnitte, alle 187 Tests grün. Darunter ist `tests/engine.rs` mit Messung und beiden Engine-Läufen in einem Prozess.
+- `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
