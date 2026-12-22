@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -783,7 +783,7 @@ Die Speicherwerte nach jedem Szenario mit festen 300 Blöcken erklären den drit
 
 Weitere Befunde:
 
-- Ob die Referenz bei 0,95 Prompt-Logprobs über 1 024 Zeilen und mehr ausliefert, ist nicht gemessen. Sie profiliert sie nicht und hat dieselben 0,65 GiB Rand (erschlossen).
+- Ob die Referenz bei 0,95 Prompt-Logprobs über 1 024 Zeilen und mehr ausliefert, war hier noch nicht gemessen. Baustein 6 hat es geprüft: Sie tut es nicht (§12.3).
 - Läuft auf einer GPU noch ein Prozess aus, misst ein Rang zu hoch: Im letzten Lauf hatte Rang 1 am Startpunkt 0,3 GiB weniger frei und kam auf 665 Blöcke. Das Minimum über die Ränge fing das ab. Die Referenz rechnet gleich.
 - Rang 0 der Tests ist der Testprozess selbst. In der ersten Workspace-Regression hielt sein Caching-Allokator nach dem Messtest dessen Speicher. Der folgende Engine-Test hing mit 21,6 GiB auf GPU 0 ohne Last, während GPU 1 voll lief; Rang 1 wartete vermutlich in einem Kollektiv (erschlossen). Seit c758395210 leert `with_sized_runner` den Cache nach dem Lauf. Damit läuft `tests/engine.rs` in einem Prozess durch: Messung, dann beide Engine-Tests mit 300 Blöcken.
 
@@ -869,6 +869,17 @@ Mit nur zwei Referenzläufen ist dieser Test schwach: Auffällig (P < 0,05) wär
 
 Streuung: `tight` 3/5 (erwartet 3,3), `preempt` 6/6 (erwartet 4,0; P = 0,088). Die sechs von `preempt` sind für sich nicht auffällig, und der Hauptsatz bestätigt sie nicht.
 
+**Nahe der Kontextgrenze** (Last `long`): ein Prompt, der `max_model_len` bis auf rund 1 500 Token füllt, neben zwei kurzen Anfragen und einer mit 30 000 Token, danach dasselbe Dokument mit einer anderen Frage aus dem Präfix-Cache.
+
+| Route | Längster Prompt | Präfix-Treffer | Vergleich | Schedule | bis 2 048 | darüber |
+|---|---|---|---|---|---|---|
+| 2×524K | 522 817 Token | 521 664 Token | Port mit Wiedergabe gegen A | gleich, 940 Schritte | 3/3 | 3/3 |
+| 2×524K | | | Port frei gegen A | gleich | 3/3 | 0/3 |
+| 2×524K | | | Referenz B gegen A | gleich | 3/3 | 0/3 |
+| 3×300K | 298 526 Token | 297 792 Token | Port mit Wiedergabe gegen A | gleich, 575 Schritte | 3/3 | 3/3 |
+
+Auf 4×262K reicht schon der Hauptsatz mit 256 000 Token nahe an die Grenze.
+
 ### 12.3 Befunde
 
 - **Ankünfte während eines Schritts:** Die Referenz nimmt Anfragen auch auf, während sie auf die Ausgabe eines Schritts wartet (`EngineCore._wait_for_output`, `v1/engine/core.py:1928`). Der Port rechnet den Schritt zu Ende und nimmt sie danach auf. Am Plan ändert das nichts: Der nächste entsteht in beiden Fällen erst nach dieser Ausgabe. `engine_compare.py` stellt solche Ankünfte deshalb hinter die Ausgabe.
@@ -876,3 +887,12 @@ Streuung: `tight` 3/5 (erwartet 3,3), `preempt` 6/6 (erwartet 4,0; P = 0,088). D
 - **Prompt-Logprobs bei der Cache-Größe des Profils:** Die Referenz liefert sie über 1 024 Zeilen und mehr nicht aus (Lauf `p5-b6-plp`, 4×262K, 667 Blöcke, `GPU_UTIL` 0,95). Eine einzelne Anfrage mit 4 000 Prompt-Token und `prompt_logprobs` 20 endet mit `torch.OutOfMemoryError` in `compute_prompt_logprobs`: Angefordert sind 486 MiB, frei sind 248 MiB. Der Engine-Prozess endet damit, und jede weitere Anfrage bekommt HTTP 500. Der Port zählt Prompt-Logprobs im Probelauf mit und kommt deshalb auf 7 Blöcke weniger (§11.3). An der Referenz ist nichts geändert.
 - **Verdrängung auf den Profilen:** Der Launcher beendet einen Server, dessen KV-Cache nicht `MAX_NUM_SEQS` Anfragen mit `MAX_MODEL_LEN` Token fasst (`validate_configured_kv_concurrency`). Auf den Profilen gibt es deshalb praktisch keine Verdrängung. Für die Läufe `tight` und `preempt` (140 Blöcke) überspringt die Fork-Kopie diese Prüfung auf ausdrücklichen Wunsch (`allow_tight_kv.sh`, `RUSTPORT_ALLOW_TIGHT_KV=1`).
 - **Verdrängung und Wiederaufnahme:** Im Lauf `preempt` verdrängt die Referenz zwölfmal: zwei Anfragen mit 82 228 Token je dreimal und zwei kurze je dreimal, eine mit Seed und Strafen, eine mit Prompt-Logprobs. Lange kommen teils mit 78 144 oder 80 256 Token aus dem Präfix-Cache zurück, teils von vorn. Der Port verdrängt in denselben Schritten und liefert mit der Blockauswahl der Referenz alle 11 Anfragen bitgleich. Im Lauf `tight` wird nichts verdrängt; dort warten Anfragen, bis genug Blöcke frei sind.
+
+### 12.4 Was die Läufe nicht abdecken
+
+- **Spec-Decode:** Alle Läufe rechnen ohne DFlash2 und damit ohne die Schwelle für lange Prefills (§1, Punkt 2). Mit DFlash2 folgt der Vergleich in Phase 6.
+- **Blockzahl der Profile:** Beide Seiten rechnen mit 550 Blöcken statt mit den 667 des Profils, damit Prompt-Logprobs in die Referenz passen.
+- **Abbrüche durch den Client:** Der Paritätssatz bricht keine Anfrage ab. Den Schedule mit Abbrüchen prüft das Szenario `aborts` aus §11.4, ohne GPU und auf beiden Rängen; die Ausgaben der übrigen Anfragen sind dabei nicht gegen die Referenz verglichen. Abbrüche über getrennte Verbindungen gehören zum HTTP-Server (Bausteine 10 und 11).
+- **Text:** Die Anfragen kommen als Token-IDs. Tokenizer, Chat-Encoding, Stoppstrings und Parser folgen in den Bausteinen 7 bis 9.
+
+Offen aus §11.6 bleiben der Speicherrand des Servers, die NVFP4-KV-Route in der Engine, `align` auf 1×1M und die Blockzahl der TP4-Routen. Die beiden Punkte für Baustein 6 sind erledigt.

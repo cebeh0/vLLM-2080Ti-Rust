@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-21, Abschluss der Phase 4. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-22, Phase 5 nach Baustein 6 (Parität der Engine). Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 
@@ -15,9 +15,9 @@ Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der R
 
 ## Was allen Profilen noch fehlt
 
-Kein Profil läuft heute als Ganzes im Port. Der Stand in den Tabellen gilt für den Rechenweg einer Anfrage, wie ihn das Paritätswerkzeug `rustport-parity` fährt. Es fehlen noch:
+Kein Profil läuft heute als Ganzes im Port. Der Stand in den Tabellen gilt für den Rechenweg einer Anfrage, wie ihn das Paritätswerkzeug `rustport-parity` fährt; bei den Profilen mit mehreren Anfragen für die Engine, wie sie `rustport-engine` fährt. Es fehlen noch:
 
-- **Phase 5:** HTTP-Server, Scheduler mit mehreren Anfragen je Schritt, Prefix-Caching, Stopp-Strings;
+- **Phase 5:** HTTP-Server, Tokenizer und Chat-Encoding, Stopp-Strings, Bilder. Scheduler mit mehreren Anfragen je Schritt und Präfix-Caching sind gebaut und auf den drei Profilen mit mehreren Anfragen gegen die Referenz geprüft;
 - **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen;
 - **Phase 7:** der Launcher, der `profiles/` liest.
 
@@ -28,11 +28,11 @@ Solange DFlash2 fehlt, ist die Parität nur gegen die Referenz in `safe` ohne Sp
 | Profil | Gewichte / KV | Anfragen × Kontext | Stand | Profilbezogen offen | Belege |
 |---|---|---|---|---|---|
 | `nvfp4/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **Parität gemessen** auf 2 × 2080 Ti: 50 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 18/18 in der Streuung; Sampling mit Seed ebenso | – | [BEFUND-PHASE2](BEFUND-PHASE2.md) §8, [BEFUND-PHASE3](BEFUND-PHASE3.md) §8 |
-| `nvfp4/dflash2-fp8kv-2x524K-text-image` | NVFP4 / FP8 | 2 × 524 288 | **noch nicht gebaut** | mehrere Anfragen je Schritt (Phase 5) | – |
-| `nvfp4/dflash2-fp8kv-3x300K-text-image` | NVFP4 / FP8 | 3 × 300 000 | **noch nicht gebaut** | mehrere Anfragen je Schritt (Phase 5) | – |
-| `nvfp4/dflash2-fp8kv-4x262K-text-image` | NVFP4 / FP8 | 4 × 262 144 | **noch nicht gebaut** | mehrere Anfragen je Schritt (Phase 5) | – |
+| `nvfp4/dflash2-fp8kv-2x524K-text-image` | NVFP4 / FP8 | 2 × 524 288 | **Parität der Engine gemessen** auf 2 × 2080 Ti, noch kein HTTP-Server: 84 Anfragen, Schedule gleich; bis 2 048 Token 43/43 bitgleich, darüber 39/39 mit der Blockauswahl der Referenz, sonst in der Streuung | HTTP-Server (Phase 5) | [BEFUND-PHASE5](BEFUND-PHASE5.md) §12 |
+| `nvfp4/dflash2-fp8kv-3x300K-text-image` | NVFP4 / FP8 | 3 × 300 000 | **Parität der Engine gemessen** auf 2 × 2080 Ti, noch kein HTTP-Server: 84 Anfragen, Schedule gleich; bis 2 048 Token 43/43 bitgleich, darüber 39/39 mit der Blockauswahl der Referenz, sonst in der Streuung | HTTP-Server (Phase 5) | [BEFUND-PHASE5](BEFUND-PHASE5.md) §12 |
+| `nvfp4/dflash2-fp8kv-4x262K-text-image` | NVFP4 / FP8 | 4 × 262 144 | **Parität der Engine gemessen** auf 2 × 2080 Ti, noch kein HTTP-Server: 84 Anfragen, Schedule gleich; bis 2 048 Token 43/43 bitgleich, darüber 39/39 mit der Blockauswahl der Referenz, sonst in der Streuung | HTTP-Server (Phase 5) | [BEFUND-PHASE5](BEFUND-PHASE5.md) §12 |
 
-Die drei Profile mit mehreren Anfragen rechnen mit denselben Gewichten und demselben KV wie das 1×1M-Profil. Ein Schritt mit mehreren Anfragen braucht aber andere Kernel-Spezialisierungen und den Scheduler. Beides ist nicht mitgeschnitten und nicht geprüft.
+Die drei Profile mit mehreren Anfragen rechnen mit denselben Gewichten und demselben KV wie das 1×1M-Profil. Ein Schritt mit mehreren Anfragen braucht aber andere Kernel-Spezialisierungen und den Scheduler. Beides ist seit Phase 5, Baustein 6 geprüft, mit fester Blockzahl (550) auf beiden Seiten.
 
 ## 2 × T10 (TP2)
 
