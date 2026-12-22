@@ -80,13 +80,6 @@ impl Sampling {
         let params = params.finalize()?;
 
         let stream_interval = request.int("stream_interval").unwrap_or(1);
-        if stream_interval < 1 {
-            return Err(ClientError::of(
-                "stream_interval",
-                format!("stream_interval must be at least 1, got {stream_interval}."),
-            )
-            .with_value(stream_interval));
-        }
         let size = |value: i64| usize::try_from(value).unwrap_or(usize::MAX);
         let output = OutputParams {
             n: size(n),
@@ -326,6 +319,15 @@ pub(crate) fn verify_token_ids(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_has_1_to_16384_answers() {
+        let allowed = |n| verify_num_sequences(n).is_ok();
+        assert_eq!(
+            [0, 1, 16384, 16385].map(allowed),
+            [false, true, true, false]
+        );
+    }
 
     #[test]
     fn keys_of_a_bias_are_read_as_python_does() {

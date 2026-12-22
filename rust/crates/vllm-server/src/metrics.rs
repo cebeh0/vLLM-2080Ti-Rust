@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use vllm_core::FinishReason;
 use vllm_runner::engine::EngineStats;
-use vllm_text::EngineOutput;
+use vllm_text::output::Processed;
 
 const FINISH_REASONS: [FinishReason; 5] = [
     FinishReason::Stop,
@@ -63,22 +63,14 @@ impl Metrics {
         self.update(|values| values.engine = stats);
     }
 
-    /// Counts the tokens of an output of the engine.
-    pub fn count(&self, output: &EngineOutput) {
+    /// Counts what a step of the engine brought. A request that its client
+    /// gave up is not among those that ended.
+    pub fn count(&self, step: &Processed) {
         self.update(|values| {
-            values.generation_tokens += output.new_token_ids.len();
-            if let Some(prefill) = output.prefill_stats {
-                // The tokens that were computed, without those from the cache.
-                values.prompt_tokens += prefill.num_prompt_tokens - prefill.num_cached_tokens;
-            }
-        });
-    }
-
-    pub fn count_finished(&self, reason: FinishReason) {
-        let at = FINISH_REASONS.iter().position(|own| *own == reason);
-        self.update(|values| {
-            if let Some(at) = at {
-                values.finished[at] += 1;
+            values.prompt_tokens += step.prompt_tokens;
+            values.generation_tokens += step.generation_tokens;
+            for (reason, count) in FINISH_REASONS.iter().zip(&mut values.finished) {
+                *count += step.finished.iter().filter(|own| *own == reason).count();
             }
         });
     }

@@ -26,8 +26,9 @@ fn quotes_a_surrogate(case: &Json) -> bool {
 
 /// What the port refuses because it has no grammars; the reference compiles
 /// these and may answer in another way.
-fn needs_a_grammar(error: &str) -> bool {
+fn needs_a_grammar(case: &Json, error: &str) -> bool {
     error.contains("Structural tags need guided decoding")
+        && case["body"].as_str().unwrap().contains("structural_tag")
 }
 
 fn check(case: &Json, kind: RequestKind) -> Result<(), String> {
@@ -41,7 +42,9 @@ fn check(case: &Json, kind: RequestKind) -> Result<(), String> {
                 error.to_json(),
                 case["error"].as_str().unwrap_or("accepted"),
             );
-            return if needs_a_grammar(&got) || (u64::from(error.status), &*got) == (status, want) {
+            return if needs_a_grammar(case, &got)
+                || (u64::from(error.status), &*got) == (status, want)
+            {
                 Ok(())
             } else {
                 Err(difference(&got, want))
@@ -198,7 +201,7 @@ fn numbers_in_text_are_read_as_in_the_reference() {
 
 #[test]
 fn chat_requests_are_checked_as_in_the_reference() {
-    compare("check-chat.jsonl", 7316, RequestKind::Chat);
+    compare("check-chat.jsonl", 7343, RequestKind::Chat);
 }
 
 #[test]
@@ -208,7 +211,7 @@ fn more_chat_requests_are_checked_as_in_the_reference() {
 
 #[test]
 fn completion_requests_are_checked_as_in_the_reference() {
-    compare("check-completion.jsonl", 6110, RequestKind::Completion);
+    compare("check-completion.jsonl", 6137, RequestKind::Completion);
 }
 
 #[test]

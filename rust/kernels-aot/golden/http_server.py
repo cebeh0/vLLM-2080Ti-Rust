@@ -563,6 +563,12 @@ def edge_bodies(name, valid):
         return
     for salt in ("", "x", "é" * 1024, "x" * 1025):
         yield {**valid, "cache_salt": salt}
+    for sizes in ((3, -1), (-1, 3), (0, 0)):
+        yield {**valid, "repetition_detection": {"max_pattern_size": sizes[0], "min_pattern_size": sizes[1], "min_count": 2}}
+    for count in (0, 1, -1, -2, "0", None):
+        for stream in (True, False):
+            yield {**valid, "prompt_logprobs": count, "stream": stream}
+            yield {**valid, "logprobs": True, "top_logprobs": count, "stream": stream} if name == "chat" else {**valid, "logprobs": count, "stream": stream}
     for length in (*range(840, 880), 3000):  # the text of an error ends after 1 000 characters
         yield {**valid, "logit_bias": {"k" * length: "x"}}
     if name == "completion":
@@ -936,6 +942,11 @@ async def play(server, player, path, headers, body, chat, leave=None):
             **exchange.response()}
 
 
+# `kv_transfer_params` with a prompt that another server has tokenized.
+PROMPT_IDS = (None, {}, {"a": 1}, *({"prompt_token_ids": ids} for ids in (
+    [5, 6, 700], [248045, 8678, 198, 248068], [0, 5], None, [], [-1], [5, 300000, 6], [True], ["5"], [2.0], "x", 5)))
+
+
 class Requests:
     """Valid requests, and ones the server refuses after validation."""
 
@@ -955,15 +966,14 @@ class Requests:
             "presence_penalty": (0, 1.5, -2), "frequency_penalty": (0.0, 0.25), "repetition_penalty": (1.0, 1.1),
             "seed": (0, 7, -1, 2**63 - 1), "stop_token_ids": ([], [5], [248044, 5, 5], None), "ignore_eos": (True, False),
             "min_tokens": (0, 1), "skip_special_tokens": (True, False, None), "spaces_between_special_tokens": (True, False),
-            "include_stop_str_in_output": (True, False), "logit_bias": ({"5": 1.5, "7": -100}, {}, {"9": 0}),
+            "include_stop_str_in_output": (True, False), "logit_bias": ({"5": 1.5, "7": -100}, {}, {"9": 0}, {"5": 150, "7": -1e9, " 5": 2}, {"6": float("nan"), "7": 101}),
             "allowed_token_ids": ([5, 6, 7], None), "bad_words": ([], ["böse"], ["the", "a b", "the"]),
             "cache_salt": ("salz", None), "user": ("u",), "vllm_xargs": ({"a": 1}, {}), "priority": (0,),
             "repetition_detection": ({"max_pattern_size": 4, "min_count": 3}, {"max_pattern_size": 0}, None),
             "stream_interval": (1, 3, 100), "length_penalty": (1.0,), "watermarking": (None, False),
             "return_token_ids": (True, True, False, None), "return_tokens_as_token_ids": (True, False), "session_id": ("s",),
             "truncate_prompt_tokens": (-1, 3, 5), "truncation_side": ("left", "right"),
-            "kv_transfer_params": (None, {}, {"a": 1}, *[{"prompt_token_ids": ids} for ids in (
-                [5, 6, 700], [248045, 8678, 198, 248068], [0, 5], None, [], [-1], [5, 300000, 6], [True], ["5"], [2.0], "x", 5)]),
+            "kv_transfer_params": PROMPT_IDS,
             "return_token_offsets": (True, False), "mm_payload": ("none",), "structured_outputs": (None,),
         }
         if self.config != "plain":
@@ -1002,6 +1012,11 @@ class Requests:
             body["stop"] = pick_stops(rng, self.text()) or rng.choice(("e", None, []))
         return body
 
+    def media_options(self, body):
+        """No fields of a request with a prompt, but the reference reads them."""
+        if self.rng.random() < 0.03:
+            body[self.rng.choice(("mm_processor_kwargs", "media_io_kwargs"))] = self.rng.choice(({"image": {"a": 1}}, {}, "x", 0, None))
+
     def completion(self):
         rng = self.rng
         k = rng.random()
@@ -1032,6 +1047,7 @@ class Requests:
             body["add_special_tokens"] = rng.choice((True, False))
         if rng.random() < 0.05:
             body["echo"], body["max_tokens"] = True, 0
+        self.media_options(body)
         return body
 
     def chat(self):
@@ -1072,8 +1088,10 @@ class Requests:
             body["chat_template"] = "{{ x }}"
             if rng.random() < 0.5:
                 body["mm_processor_kwargs"] = {"image": {"a": 1}}
-        if rng.random() < 0.01:
+        if rng.random() < 0.03:
             body["continue_final_message"], body["add_generation_prompt"] = True, False
+            if rng.random() < 0.5:
+                body["echo"] = True
         if rng.random() < 0.03:
             body["messages"] = rng.choice(([], [{"role": "user", "content": [{"type": "bogus"}]}],
                                            [{"role": "user", "content": [{"type": "text"}]}], [{"role": "x\u200b", "content": "a"}]))
@@ -1105,6 +1123,12 @@ class Requests:
                 body["chat_template"] = "x"
             if rng.random() < 0.05 or "chat_template" in body and rng.random() < 0.5:
                 body["mm_processor_kwargs"] = rng.choice(({"image": {"a": 1}}, {}))
+            if rng.random() < 0.15:  # no field of this request, but the reference reads it
+                body["kv_transfer_params"] = rng.choice(PROMPT_IDS)
+                if rng.random() < 0.2:
+                    body["echo"] = rng.choice((True, False, "false", 0, None))
+        if "prompt" in body:
+            self.media_options(body)
         if rng.random() < 0.4:
             body["return_token_strs"] = rng.choice((True, True, False, None))
         if rng.random() < 0.5:
@@ -1126,6 +1150,15 @@ class Requests:
         if k < 0.6:
             headers.append(("x-request-id", f"req-{rng.randrange(1000)}"))
         return headers
+
+
+def counters():
+    """The counters of `/metrics` that the outputs of the engine move."""
+    from prometheus_client import REGISTRY
+
+    return {(sample.name, sample.labels.get("finished_reason", "")): int(sample.value)
+            for metric in REGISTRY.collect() for sample in metric.samples
+            if sample.name in ("vllm:prompt_tokens_total", "vllm:generation_tokens_total", "vllm:request_success_total")}
 
 
 def part_serve(args, config, count):
@@ -1156,7 +1189,9 @@ def part_serve(args, config, count):
             else:
                 path, body = "/detokenize", requests.detokenize()
             leave = rng.choice((1, 2)) if number % 40 == 7 else None
+            before = counters()
             case = await play(server, player, path, requests.headers(), body, chat, leave)
+            case["counted"] = [[*key, value - before[key]] for key, value in sorted(counters().items()) if value != before[key]]
             kind = (path.rsplit("/", 1)[1], "left" if "left" in case else case["status"], bool(body.get("stream")))
             seen[kind] = seen.get(kind, 0) + 1
             out.write(case)
@@ -1171,8 +1206,8 @@ def part_serve(args, config, count):
 
 
 def part_long(args):
-    """`count` is how often the token 5 stands in the prompt; it is not
-    written out in the golden."""
+    """`count` is how often the token 5 stands in the prompt, or the letter x
+    in its text; it is not written out in the golden."""
     async def run():
         out = Out(args.out / "long.jsonl")
         server = await Server.start(server_args(args.model, CONFIGS["launcher"]))
@@ -1199,6 +1234,11 @@ def part_long(args):
                         await exchange.finish()
                         case |= exchange.response()
                     out.write(case)
+        # A text with more characters than any prompt can have.
+        count = MAX_LEN * 128 + 1
+        exchange = server.request("POST", "/v1/completions", [json_type], json.dumps({"prompt": "x" * count}).encode())
+        await exchange.finish()
+        out.write({"path": "/v1/completions", "count": count, "fields": {}, "text": True, "accepted": None, **exchange.response()})
         out.close()
 
     asyncio.run(run())
@@ -1222,6 +1262,9 @@ def part_misc(args):
                 requests += [("GET", p, [("origin", origin)]) for p in ("/health", "/v1/models", "/nix")]
                 requests.append(("GET", "/health", [("origin", origin), ("cookie", "a=b")]))
                 requests.append(("POST", "/v1/completions", [("origin", origin)]))
+                asks = ("access-control-request-method", "GET")
+                requests += [("OPTIONS", "/health", [("origin", origin)]), ("GET", "/health", [("origin", origin), asks]),
+                             ("OPTIONS", "/health", [("origin", origin), asks, ("access-control-request-private-network", "true")])]
                 for path in ("/v1/completions", "/nix"):
                     for more in ([], [("access-control-request-headers", "content-type, x-a")]):
                         for method in ("POST", "GET", "X"):
@@ -1242,6 +1285,18 @@ def part_misc(args):
                 out.write({"origins": json.loads(origins), "key": key, "method": method, "path": path, "sent_headers": headers, "body": sent,
                            **exchange.response(all_headers=True)})
         assert body and rng
+        # Prompts the server does not take.
+        server = await Server.start(server_args(args.model, CONFIGS["launcher"]))
+        embeds = {"prompt": "x", "prompt_embeds": "AA"}
+        for refused in (embeds, {**embeds, "echo": True}, {**embeds, "prompt_logprobs": 1}, {**embeds, "suffix": "s"},
+                        *({"prompt": prompt, "suffix": "s"} for prompt in ("x", ["x"], [1], [[1]], [])),
+                        {"prompt": "x", "suffix": "s", "echo": True}, {"prompt": "x", "suffix": "s", "truncate_prompt_tokens": 3},
+                        {"prompt": "x", "mm_processor_kwargs": {"image": {"a": 1}}}):
+            sent = json.dumps(refused)
+            exchange = server.request("POST", "/v1/completions", [json_type], sent.encode())
+            await exchange.finish()
+            out.write({"origins": ["*"], "key": None, "method": "POST", "path": "/v1/completions", "sent_headers": [json_type], "body": sent,
+                       **exchange.response(all_headers=True)})
         # An engine that died.
         server = await Server.start(server_args(args.model, CONFIGS["launcher"]))
         exchange = server.request("POST", "/v1/completions", [json_type], body.encode())

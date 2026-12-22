@@ -121,7 +121,7 @@ pub(crate) fn refuse_mm_kwargs(request: &ValidRequest) -> Result<(), ClientError
         ("mm_processor_kwargs", "preprocessing"),
         ("media_io_kwargs", "media loading"),
     ] {
-        if request.get(name).is_some_and(Value::truthy) {
+        if request.attribute(name).is_some_and(Value::truthy) {
             return Err(ClientError::of(
                 name,
                 format!(

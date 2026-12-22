@@ -10,6 +10,7 @@
 use vllm_text::pyjson::{self, Dict, JsonError, Value};
 use vllm_text::Message;
 
+use crate::checks;
 use crate::error::{trim, ApiError};
 use crate::schema::schemas;
 use crate::validate::{validate, ErrorLine, Loc, Out, Refusal};
@@ -28,9 +29,11 @@ pub enum RequestKind {
 pub struct ValidRequest {
     /// The model it was validated against; `/tokenize` knows two.
     pub class: String,
-    /// All fields but the messages, with their defaults. Keys that are no
-    /// fields are left out: nothing reads them.
+    /// All fields but the messages, with their defaults.
     pub fields: Dict,
+    /// Keys that are no fields, as far as the reference reads them all the
+    /// same: its models keep what they do not know.
+    extras: Dict,
     pub messages: Vec<Message>,
     /// The keys of the body: which fields the client has set
     /// (`model_fields_set`).
@@ -106,16 +109,35 @@ impl ValidRequest {
             }]));
         }
         let schemas = schemas();
-        let schema = match kind {
-            RequestKind::Chat => &schemas.chat,
-            RequestKind::Completion => &schemas.completion,
-            RequestKind::Tokenize => &schemas.tokenize,
-            RequestKind::Detokenize => &schemas.detokenize,
+        let (schema, read_anyway): (_, &[&str]) = match kind {
+            RequestKind::Chat => (&schemas.chat, &[]),
+            RequestKind::Completion => (
+                &schemas.completion,
+                &["mm_processor_kwargs", "media_io_kwargs"],
+            ),
+            RequestKind::Tokenize => (
+                &schemas.tokenize,
+                &[
+                    "mm_processor_kwargs",
+                    "media_io_kwargs",
+                    "kv_transfer_params",
+                    "echo",
+                ],
+            ),
+            RequestKind::Detokenize => (&schemas.detokenize, &[]),
         };
-        let keys = match &value {
-            Value::Dict(body) => body.iter().map(|(key, _)| key.to_owned()).collect(),
-            _ => Vec::new(),
-        };
+        let (mut keys, mut extras) = (Vec::new(), Dict::new());
+        if let Value::Dict(body) = &value {
+            keys.extend(body.iter().map(|(key, _)| key.to_owned()));
+            for name in read_anyway {
+                if let Some(value) = body.get(name) {
+                    extras.insert(*name, value.clone());
+                }
+            }
+            if checks::has_non_text_content(body.get("messages")) {
+                checks::drop_prompt_ids(&mut extras);
+            }
+        }
         let valid = validate(schema, value).map_err(|refused| match refused {
             Refusal::Lines(lines) => of_lines(&lines),
             Refusal::Raised(failure) => failure.into(),
@@ -123,6 +145,7 @@ impl ValidRequest {
         let mut request = Self {
             class: valid.class,
             fields: Dict::new(),
+            extras,
             messages: Vec::new(),
             keys,
         };
@@ -147,6 +170,26 @@ impl ValidRequest {
     /// A field that is not null.
     pub(crate) fn get(&self, name: &str) -> Option<&Value> {
         self.fields.get(name).filter(|v| **v != Value::None)
+    }
+
+    /// A value that is not null, be it a field or not: `getattr`.
+    pub(crate) fn attribute(&self, name: &str) -> Option<&Value> {
+        let extra = || self.extras.get(name).filter(|v| **v != Value::None);
+        self.get(name).or_else(extra)
+    }
+
+    /// Takes the prompt another server has tokenized out of
+    /// `kv_transfer_params`.
+    pub(crate) fn take_prompt_ids(&mut self) -> Option<Value> {
+        let name = "kv_transfer_params";
+        let params = match self.fields.get_mut(name) {
+            None => self.extras.get_mut(name),
+            params => params,
+        };
+        match params {
+            Some(Value::Dict(params)) => params.remove("prompt_token_ids"),
+            _ => None,
+        }
     }
 
     pub(crate) fn text(&self, name: &str) -> Option<&str> {

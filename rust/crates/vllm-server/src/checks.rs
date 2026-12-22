@@ -116,11 +116,8 @@ pub(crate) fn before(check: Check, body: &mut Value) -> Checked {
     match check {
         Check::SystemContent => system_content(body),
         Check::PromptIdsWithMedia => {
-            let media = has_non_text_content(body.get("messages"));
-            if let Some(Value::Dict(params)) = get_mut(body, "kv_transfer_params") {
-                if media && given(params, "prompt_token_ids").is_some() {
-                    params.remove("prompt_token_ids");
-                }
+            if has_non_text_content(body.get("messages")) {
+                drop_prompt_ids(body);
             }
             Ok(())
         }
@@ -472,8 +469,17 @@ fn system_content(body: &Dict) -> Checked {
     Ok(())
 }
 
+/// Prompt ids of a chat count only if it has nothing but text.
+pub(crate) fn drop_prompt_ids(request: &mut Dict) {
+    if let Some(Value::Dict(params)) = get_mut(request, "kv_transfer_params") {
+        if given(params, "prompt_token_ids").is_some() {
+            params.remove("prompt_token_ids");
+        }
+    }
+}
+
 /// `has_non_text_content`.
-fn has_non_text_content(messages: Option<&Value>) -> bool {
+pub(crate) fn has_non_text_content(messages: Option<&Value>) -> bool {
     let Some(Value::List(messages)) = messages else {
         return false;
     };

@@ -156,6 +156,13 @@ pub struct Processed {
     pub outputs: Vec<(String, RequestOutput)>,
     /// Engine requests that a stop string ended: the engine does not know.
     pub to_abort: Vec<String>,
+    /// For the statistics (`IterationStats`): the tokens of the prompts whose
+    /// first output this is, also those from the cache.
+    pub prompt_tokens: usize,
+    /// The tokens of the engine, also those behind a stop string.
+    pub generation_tokens: usize,
+    /// Why engine requests ended, one entry for each.
+    pub finished: Vec<FinishReason>,
 }
 
 /// One answer in progress (`RequestState`).
@@ -252,7 +259,9 @@ impl OutputProcessor {
             if let Some(stats) = output.prefill_stats {
                 answer.num_cached_tokens = stats.num_cached_tokens;
                 answer.num_cache_creation_tokens = stats.num_cache_creation_tokens;
+                processed.prompt_tokens += stats.num_prompt_tokens;
             }
+            processed.generation_tokens += output.new_token_ids.len();
             let mut finish_reason = output.finish_reason;
             let mut stop_reason = output.stop_reason.map(StopReason::from);
             let num_previous = answer.detokenizer.token_ids().len();
@@ -273,6 +282,7 @@ impl OutputProcessor {
             if let Some(rows) = &output.prompt_logprobs {
                 answer.logprobs.add_prompt(rows);
             }
+            processed.finished.extend(finish_reason);
             let made = self.make_output(&engine_id, finish_reason, stop_reason);
             processed.outputs.extend(made);
         }

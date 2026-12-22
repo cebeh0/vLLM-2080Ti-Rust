@@ -223,6 +223,7 @@ fn tokenize_prompts(
 
 /// The ids of all prompts of `/tokenize`, one behind the other.
 pub(crate) fn tokenize_ids(service: &Service, request: &ValidRequest) -> Result<Vec<i64>, Failure> {
+    refuse_mm_kwargs(request)?;
     let prompt = request.get("prompt").map_or(&[][..], std::slice::from_ref);
     let params = TokenizeParams::new(TokenizeRequest {
         max_output_tokens: Some(0),
@@ -295,11 +296,6 @@ impl Answer {
     fn check(&self, output: &CompletionOutput) -> Result<(), Failure> {
         if output.finish_reason == Some(FinishReason::Error) {
             return Err(Failure::Internal("Internal server error".into()));
-        }
-        if self.max_tokens.is_none() {
-            // An assertion of the reference: without a limit it generates
-            // the answer and then fails to return it.
-            return Err(Failure::Internal(String::new()));
         }
         Ok(())
     }

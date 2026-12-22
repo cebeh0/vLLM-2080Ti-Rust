@@ -125,6 +125,12 @@ impl Frontend {
         !self.dead.load(Ordering::Acquire)
     }
 
+    /// Whether nothing is left of any request.
+    pub fn is_idle(&self) -> bool {
+        let state = lock(&self.state);
+        state.readers.is_empty() && !state.processor.has_unfinished_requests()
+    }
+
     pub(crate) fn check_alive(&self) -> Result<(), Failure> {
         if self.is_alive() {
             Ok(())
@@ -169,16 +175,9 @@ impl Frontend {
 
     fn deliver(&self, outputs: Vec<vllm_text::EngineOutput>) {
         let mut state = lock(&self.state);
-        for output in &outputs {
-            self.metrics.count(output);
-        }
         let processed = state.processor.process(outputs);
+        self.metrics.count(&processed);
         for (request_id, output) in processed.outputs {
-            for answer in &output.outputs {
-                if let Some(reason) = answer.finish_reason {
-                    self.metrics.count_finished(reason);
-                }
-            }
             let finished = output.finished;
             if let Some(reader) = state.readers.get(&request_id) {
                 reader.queue.put(reader.place, output);
@@ -282,9 +281,6 @@ impl Frontend {
             engine_ids.extend(state.processor.abort(&id).0);
         }
         if !engine_ids.is_empty() {
-            for _ in &engine_ids {
-                self.metrics.count_finished(vllm_core::FinishReason::Abort);
-            }
             self.engine.abort(engine_ids);
         }
     }

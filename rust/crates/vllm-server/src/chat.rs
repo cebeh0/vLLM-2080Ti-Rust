@@ -237,6 +237,9 @@ pub(crate) fn tokenize_ids(
         max_output_tokens: Some(0),
         ..TokenizeRequest::default()
     })?;
+    if let Some(prompt) = forwarded_ids(service, request)? {
+        return Ok(prompt);
+    }
     Ok(render_messages(service, request, &options, &tokenize)?.prompt)
 }
 
@@ -247,14 +250,11 @@ fn forwarded_ids(
     request: &mut ValidRequest,
 ) -> Result<Option<Vec<i64>>, ClientError> {
     const PARAMETER: &str = "kv_transfer_params.prompt_token_ids";
-    let ids = match request.fields.get_mut("kv_transfer_params") {
-        Some(Value::Dict(params)) => params.remove("prompt_token_ids"),
-        _ => None,
-    };
+    let ids = request.take_prompt_ids();
     let Some(ids) = ids.filter(|ids| *ids != Value::None) else {
         return Ok(None);
     };
-    if request.flag("echo") {
+    if request.attribute("echo").is_some_and(Value::truthy) {
         return Ok(None);
     }
     let read = match &ids {
@@ -288,7 +288,7 @@ struct Answer {
     /// None if it is the role of the last message and there is none.
     role: Option<String>,
     /// The content of the last message, for `echo`.
-    last_content: Option<Value>,
+    last_content: Vec<Value>,
     echo: bool,
     logprobs: bool,
     /// The request says itself whose logprobs it wants
@@ -326,8 +326,12 @@ impl Answer {
                 .last_message
                 .as_ref()
                 .filter(|message| echo && message.get_str("role") == role.as_deref())
-                .and_then(|message| message.get("content").cloned())
-                .filter(Value::truthy),
+                .and_then(|message| match message.get("content") {
+                    // The renderer makes parts of every content.
+                    Some(Value::List(parts)) => Some(parts.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
             role,
             echo,
             logprobs: request.flag("logprobs"),
@@ -352,20 +356,11 @@ impl Answer {
         })
     }
 
-    fn logprobs(
-        &self,
-        output: &CompletionOutput,
-    ) -> Result<Option<ChatCompletionLogProbs>, Failure> {
-        if !self.logprobs {
-            return Ok(None);
-        }
+    fn logprobs(&self, output: &CompletionOutput) -> Option<ChatCompletionLogProbs> {
+        // The engine has them for every token: `top_logprobs` is never null.
         let positions = output.logprobs.as_deref().unwrap_or_default();
-        if positions.len() < output.token_ids.len() {
-            // As in the reference, whose engine returns nothing for a request
-            // that wants logprobs but no candidates.
-            return Err(Failure::Internal("list index out of range".into()));
-        }
-        Ok(Some(ChatCompletionLogProbs::new(positions, self.style)))
+        self.logprobs
+            .then(|| ChatCompletionLogProbs::new(positions, self.style))
     }
 
     /// The usage of the whole request.
@@ -394,17 +389,16 @@ impl Answer {
         let parsers = &self.service.parsers;
         let config = parsers.config();
         let hidden = (config.reasoning || config.tools) && !self.include_reasoning;
-        let echoed = match (&self.last_content, self.echo) {
-            (_, false) => None,
-            (None, true) => Some(String::new()),
-            (Some(Value::List(parts)), true) => Some(join_parts(parts)?),
-            (Some(content), true) => Some(content.to_str()),
+        let echoed = if self.echo {
+            Some(join_parts(&self.last_content)?)
+        } else {
+            None
         };
         let mut messages = Vec::with_capacity(output.outputs.len());
         let mut reasoning_tokens = 0;
         for piece in &output.outputs {
             check(piece)?;
-            let logprobs = self.logprobs(piece)?;
+            let logprobs = self.logprobs(piece);
             let ids = &piece.token_ids;
             let mut parsed = parsers.parse(
                 &self.parser,
@@ -652,36 +646,21 @@ impl ChatEvents {
             };
             events.push_back(event(&json::stream(&chunk)));
         }
-        let content = match &answer.last_content {
-            None => return Ok(()),
-            Some(Value::Str(content)) => content,
-            Some(other) => {
-                // The delta of the reference takes no parts.
-                let message = pydantic::error_text(
-                    "DeltaMessage",
-                    &[Finding {
-                        place: "content".into(),
-                        kind: "string_type",
-                        message: "Input should be a valid string".into(),
-                        input: other.clone(),
-                    }],
-                );
-                return Err(ClientError::new(message).into());
-            }
-        };
-        for index in 0..self.choices.len() {
-            let delta = DeltaMessage {
-                content: Some(Some(content.clone())),
-                ..DeltaMessage::default()
-            };
-            let choices = [StreamChoice::opening(index, delta)];
-            let chunk = Chunk {
-                usage: usage(),
-                ..self.chunk(&choices)
-            };
-            events.push_back(event(&json::stream(&chunk)));
+        if answer.last_content.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // An echo that streams fails: the delta of the reference takes no
+        // parts.
+        let message = pydantic::error_text(
+            "DeltaMessage",
+            &[Finding {
+                place: "content".into(),
+                kind: "string_type",
+                message: "Input should be a valid string".into(),
+                input: Value::List(answer.last_content.clone()),
+            }],
+        );
+        Err(ClientError::new(message).into())
     }
 
     /// The chunk of an output, if it has something to show.
@@ -692,7 +671,7 @@ impl ChatEvents {
         }
         check(output)?;
         let answer = &self.answer;
-        let mut logprobs = answer.logprobs(output)?;
+        let mut logprobs = answer.logprobs(output);
         let ids = &output.token_ids;
         let last = output.finish_reason.is_some();
         if output.text.is_empty() && ids.is_empty() && state.tokens == 0 && !last {

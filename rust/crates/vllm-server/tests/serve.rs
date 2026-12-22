@@ -10,16 +10,27 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use common::{config_of, in_parallel, lines, route, start, Exchange};
-use serde_json::Value as Json;
+use fancy_regex::Regex;
+use serde_json::{json, Value as Json};
 use vllm_core::{FinishReason, PrefillStats, StopReason};
 use vllm_model::sampler::SamplingParams;
 use vllm_runner::engine::{EngineCommand, EngineEvent, EngineInbox, EngineRequest, RequestOutput};
 use vllm_runner::request::RouteSampling;
 use vllm_runner::runner::PromptLogprobs;
 use vllm_server::Service;
+
+static COUNTER: LazyLock<Regex> = LazyLock::new(|| {
+    let names = "prompt_tokens|generation_tokens|request_success";
+    let reason = r#"(?:.*finished_reason="(\w+)")?"#;
+    Regex::new(&format!(
+        r"(?m)^(vllm:(?:{names})_total)\{{{reason}.*\}} (.*)$"
+    ))
+    .unwrap()
+});
 
 fn ints(v: &Json) -> Vec<i64> {
     let list = v.as_array().unwrap();
@@ -127,7 +138,45 @@ impl Server {
         (added, aborted)
     }
 
+    /// The counters of `/metrics` that the outputs of the engine move.
+    fn counters(&self) -> BTreeMap<(String, String), i64> {
+        let page = json!({"path": "/metrics", "body": "", "sent_headers": []});
+        let page = Exchange::new(&self.service, "GET", &page).text();
+        COUNTER
+            .captures_iter(&page)
+            .map(|found| {
+                let found = found.unwrap();
+                let part = |at| found.get(at).map_or("", |part| part.as_str()).to_owned();
+                ((part(1), part(2)), part(3).parse::<f64>().unwrap() as i64)
+            })
+            .collect()
+    }
+
+    /// Plays an exchange, and looks at what `/metrics` counts of it.
     fn check(&self, case: &Json) -> Result<(), String> {
+        let before = self.counters();
+        self.play(case)?;
+        if !self.service.frontend().is_idle() {
+            return Err("something is left of the request".into());
+        }
+        let counted: Vec<Json> = self
+            .counters()
+            .into_iter()
+            .filter(|(key, value)| *value != before[key])
+            .map(|(key, value)| json!([key.0, key.1, value - before[&key]]))
+            .collect();
+        if json!(counted) == case["counted"] {
+            Ok(())
+        } else {
+            Err(format!(
+                "counted {}\nwant    {}",
+                json!(counted),
+                case["counted"]
+            ))
+        }
+    }
+
+    fn play(&self, case: &Json) -> Result<(), String> {
         let mut exchange = Exchange::new(&self.service, "POST", case);
 
         let (added, _) = self.commands();

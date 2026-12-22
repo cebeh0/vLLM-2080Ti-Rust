@@ -381,13 +381,16 @@ mod tests {
         assert_eq!(bytes("1k"), Some(1000));
         assert_eq!(bytes("1K"), Some(1024));
         assert_eq!(bytes("25.6k"), Some(25_600));
-        assert_eq!(bytes("4G"), Some(4 << 30));
+        assert_eq!(bytes(" 4G\n"), Some(4 << 30));
+        assert_eq!(bytes("1"), Some(1));
         for wrong in ["", "0", "-1", "1.5G", "x", "G", "20000000T", "é"] {
             assert_eq!(bytes(wrong), None, "{wrong:?}");
         }
         let line = format!("{DIRS} --gpu-memory-utilization 0.9 --kv-cache-memory-bytes 2G");
         let args = parse(&line, &[]).unwrap();
         assert_eq!(args.kv_memory, KvMemory::Bytes(2 << 30));
+        let all = parse(&format!("{DIRS} --gpu-memory-utilization 1"), &[]).unwrap();
+        assert_eq!(all.kv_memory, KvMemory::Utilization(1.0));
     }
 
     #[test]

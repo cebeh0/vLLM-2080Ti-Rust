@@ -170,6 +170,7 @@ mod tests {
     fn messages_lose_paths_and_addresses() {
         for (message, want) in [
             ("<object at 0x7f3a> in /home/x/a.py", "<object> in <path>"),
+            ("<a at 0x90AFaf0> <b at 0x9g>", "<a> <b at 0x9g>"),
             ("  see a/b/c.txt, a/b", "see a<path>, a/b"),
             ("no /a/b/c here", "no /a/b/c here"),
             ("/opt/x y", "<path> y"),

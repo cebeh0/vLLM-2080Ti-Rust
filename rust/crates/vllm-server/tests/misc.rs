@@ -50,7 +50,7 @@ fn compare(got: &Exchange, want: &Json) {
 
 #[test]
 fn routes_and_middleware() {
-    let cases = lines("misc.jsonl", 413);
+    let cases = lines("misc.jsonl", 461);
     let mut servers: Vec<(Json, Arc<Service>, EngineInbox)> = Vec::new();
     let mut checked = 0;
     for (number, case) in (1..).zip(&cases) {
@@ -80,7 +80,7 @@ fn routes_and_middleware() {
         }
         checked += 1;
     }
-    assert_eq!((servers.len(), checked), (3, 397));
+    assert_eq!((servers.len(), checked), (4, 445));
 }
 
 /// Each line of the port's page is one of the reference's. That one has more
@@ -105,12 +105,15 @@ fn metrics_like(got: &Exchange, want: &Json) {
 #[test]
 fn prompts_at_the_limit_of_the_context() {
     let (service, inbox) = service(&["*".into()], None);
-    for case in lines("long.jsonl", 72) {
-        let ids = vec![5; case["count"].as_u64().unwrap() as usize];
+    for case in lines("long.jsonl", 73) {
+        let count = case["count"].as_u64().unwrap() as usize;
         let mut body = case["fields"].clone();
-        if case["path"] == "/v1/completions" {
-            body["prompt"] = json!(ids);
+        if case["text"] == true {
+            body["prompt"] = json!("x".repeat(count));
+        } else if case["path"] == "/v1/completions" {
+            body["prompt"] = json!(vec![5; count]);
         } else {
+            let ids = vec![5; count];
             body["messages"] = json!([{"role": "user", "content": "x"}]);
             body["kv_transfer_params"] = json!({"prompt_token_ids": ids});
         }
@@ -160,7 +163,7 @@ fn an_engine_that_stops() {
         exchange.poll(0);
     }
 
-    let cases = lines("misc.jsonl", 413);
+    let cases = lines("misc.jsonl", 461);
     let dead = cases.iter().filter(|case| case.get("dead").is_some());
     let mut running = running.into_iter();
     let mut checked = 0;
@@ -262,7 +265,7 @@ fn metrics_follow_the_engine() {
     stats.totals.prefix_cache_hits = 2;
     stats.totals.preemptions = 7;
     let frontend = service.frontend();
-    frontend.handle(EngineEvent::Outputs(vec![RequestOutput {
+    let output = RequestOutput {
         request_id: request.id.clone(),
         new_token_ids: vec![19496, 24128, 220],
         finish_reason: Some(FinishReason::Length),
@@ -275,7 +278,10 @@ fn metrics_follow_the_engine() {
         logprobs: Vec::new(),
         prompt_logprobs: None,
         records: Vec::new(),
-    }]));
+    };
+    frontend.handle(EngineEvent::Outputs(vec![output.clone()]));
+    // A request that is gone does not count anymore.
+    frontend.handle(EngineEvent::Outputs(vec![output]));
     frontend.handle(EngineEvent::Stats(stats));
     exchange.poll(1);
     assert_eq!(exchange.status, 200);
@@ -298,7 +304,7 @@ fn metrics_follow_the_engine() {
         ("vllm:prefix_cache_queries_total", "", "5.0"),
         ("vllm:prefix_cache_hits_total", "", "2.0"),
         ("vllm:num_preemptions_total", "", "7.0"),
-        ("vllm:prompt_tokens_total", "", "3.0"),
+        ("vllm:prompt_tokens_total", "", "5.0"),
         ("vllm:generation_tokens_total", "", "3.0"),
         ("vllm:request_success_total", "=\"length\"", "1.0"),
         ("vllm:request_success_total", "=\"stop\"", "0.0"),
@@ -365,6 +371,10 @@ fn what_is_missing_is_refused() {
         (
             chat(json!({"response_format": {"type": "json_object"}})),
             "guided decoding",
+        ),
+        (
+            chat(json!({"structured_outputs": {"structural_tag": "{}"}})),
+            "Structural tags need guided decoding",
         ),
         (
             chat(json!({"messages": [{"role": "user", "content": picture}]})),
