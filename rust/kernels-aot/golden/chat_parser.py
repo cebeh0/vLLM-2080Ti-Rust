@@ -87,7 +87,7 @@ STRINGS = [
     "{}", "[]", "[1, 2.0, \"3\"]", "{\"a\": 1, \"a\": 2}", "{\"b\": {\"c\": [null, true]}}", "[1e999]", "{\"a\": NaN}",
     "{a: 1}", "[1,", "\"quoted\"", "\"\\u00e9\\n\"", " {\"x\":1} ", "[[[[]]]]", "<", ">", "a < b > c", "</", "</para",
     "< / parameter", "</parameter", "</parameters>", "<parameter", "<b>fett</b>", "<parameter>", "x</function", "if a<b:\n  c",
-    "\xa01\xa0", "\x1c2\x1d", "\x1c\u0663", "\u0663_\uff11", "\u200a-7.50\x0b", "+.5", "1.e3", "3_.5", "\x7f1", "\u20093", "\u200b4", "&lt;x&gt;", "Kelvin K", "ſ", "tRuE", "FALSE", "0.1", "100000000000000000000",
+    "\xa01\xa0", "\x1c2\x1d", "\x1c\u0663", "\x1ctrue\x1f", "\U00010d43", "\u0663_\uff11", "\u200a-7.50\x0b", "+.5", "1.e3", "3_.5", "\x7f1", "\u20093", "\u200b4", "&lt;x&gt;", "Kelvin K", "ſ", "tRuE", "FALSE", "0.1", "100000000000000000000",
 ]
 SCHEMAS = [
     {"type": "string"}, {"type": "string"}, {"type": "string"}, {"type": "integer"}, {"type": "number"},
@@ -306,7 +306,7 @@ class Speech:
 
     def chaos(self):
         rng = self.rng
-        pool = [(m,) for m in self.markers] * 2 + ["<function=", "f", ">", "</function>", "<parameter=", "a", "</parameter>", "\n",
+        pool = [(m,) for m in self.markers] * 2 + [("<|im_start|>",), "<function=", "f", ">", "</function>", "<parameter=", "a", "</parameter>", "\n",
                 " ", "<", "</", "x", "1", "\"name\": \"g\"", "\"name\": \"\"", "<function", "=f>", "parameter", "/parameter>",
                 (rng.choice(self.others),), (rng.choice(self.not_dropped),), "\x1c", "中"]
         return [rng.choice(pool) for _ in range(rng.randrange(1, 24))]
@@ -532,7 +532,11 @@ def part_lag(args):
             rng, speech, tok, classes, restart, config=rng.choice(("both", "both", "both", "reasoning", "tools")))
         if not ids:
             continue
-        result = stream_result(case, request, cls, parser, lagging(rng, tok, ids + [EOS], adjusted))
+        chunks = lagging(rng, tok, ids + [EOS], adjusted)
+        if rng.random() < 0.1:  # an abort comes without tokens
+            chunks[-1] = (*chunks[-1][:2], None)
+            chunks.append(("", [], "abort"))
+        result = stream_result(case, request, cls, parser, chunks)
         summary(seen, result)
         out.write({**case, **result})
     print("finish", seen)
@@ -542,13 +546,68 @@ def part_lag(args):
 # ------------------------------------------------------------------ args
 
 
+# Bodies of a call that no template asks for: tags with white space in them or
+# around other tags, keys that repeat or are missing, ends that never come.
+ODD = [
+    "<para<parameter=a>1</parameter>meter=b>2", "<para<parameter=a>1</parameter>meter=>x<parameter=b>y",
+    "<para<parameter=a>1<parameter=c>2</parameter>meter=b>3", "<parameter=\t >x</parameter>", "<parameter=\t >x", "<parameter= \t>x",
+    "<parameter=>x", "<parameter=>x</parameter><parameter=b>y", "<parameter>x</parameter><parameter=a>2",
+    "<parameter=a>1< / parameter >\n< parameter = b >2\n< /parameter><parameter=c>3",
+    "<parameter=a>\"name\": \"f\"< / parameter ><parameter=b>2</parameter>", "<parameter=a>\n\"name\": \"f\"\n< /parameter>",
+    "<parameter=a>\"name\": \"f\" und mehr\n\n</parameter>", "<parameter=a>\"name\": \"f\"</parameter><parameter=a>2</parameter>",
+    "<parameter=a>x</parameter\n\n>", "<parameter=a>x<\n/\nparameter\n", "<parameter=a>x< parameter y\n", "<parameter=a><<</parameter>",
+    "<parameter=a></parameterx>y</parameter>", "<parameter=a>\n\n\nx\n\n\n</parameter>", "<parameter=a>\n</parameter>", "<parameter=a>\n",
+    "<parameter=a>eins</parameter><parameter=b>2</parameter><parameter=a>zwei</parameter>",
+    "<parameter=a>eins</parameter><parameter=a>eins und</parameter>", "<parameter=a>7</parameter><parameter=a>70</parameter><parameter=b>1</parameter>",
+    "davor<parameter=a>1</parameter>dazwischen<parameter=b>2</parameter>danach",
+]
+# Calls written as JSON, which keep the types the model gave them.
+VALUES = [
+    {"a": "7", "b": 7, "c": 7.0}, {"a": ["7", 7, None], "b": [], "c": [["1"], {"a": 1}]},
+    {"a": {"a": 1, "b": {"c": "5"}}, "b": {"b": {"c": 5}}, "c": {}}, {"a": True, "b": None, "c": "true"},
+    {"a": 1e22, "b": -0.0, "c": 1.5, "d": "1"},
+]
+
+
+def json_calls():
+    for value in VALUES:
+        yield {"name": "f", "arguments": value}
+        yield {"name": "f", "parameters": json.dumps(value, separators=(",", ":"))}
+        yield {"name": "f", **value}
+    yield {"name": "f", "parameters": {"a": "2"}, "arguments": {"a": "1"}}
+    yield {"name": "f", "arguments": "kein JSON"}
+    yield {"name": " f ", "arguments": {"a": "1"}}
+    yield {"name": "f"}
+
+
 def part_args(args):
-    """Every string against every schema, as whole outputs and token by token."""
+    """Every string against every schema, as whole outputs and token by token;
+    calls with an odd body."""
     tok = load_tokenizer(args.model)
     rng = random.Random(94)
     restart = count_ids()
     cls = parser_class("both", tok)
     out = Out(args.out / "args.jsonl")
+    start, end = (tok.special_tokens[name] for name in ("<tool_call>", "</tool_call>"))
+
+    def record(properties, body, name="f", ended=True):
+        tools = [{"type": "function", "function": {
+            "name": "f", "parameters": {"type": "object", "properties": properties}}}]
+        request = validated({"messages": [{"role": "user", "content": "x"}], "tools": tools})
+        text = f"\n<function={name}>\n{body}" + "</function>\n" * ended
+        ids = [start, *tok.tokenize_segment(text, allow_special=False), *[end] * ended]
+        text = "<tool_call>" + text + "</tool_call>" * ended
+        assert tok.decode(ids) == text
+        case = {"config": "both", "thinking": False, "prompt": [], **request_fields(request)}
+        kwargs = {"enable_thinking": False}
+        restart()
+        full = full_result(case, request, cls, cls(tok, request.tools, chat_template_kwargs=kwargs),
+                           tok, text, ids, "stop")
+        restart()
+        chunks = lagging(rng, tok, ids + [EOS], True)
+        streamed = stream_result(case, request, cls, cls(tok, request.tools, chat_template_kwargs=kwargs), chunks)
+        out.write({**case, "text": text, "ids": ids, "reason": "stop", **full, **streamed})
+
     values = STRINGS + ["[" * 40 + "]" * 40]
     # Python converts at most 4300 digits.
     huge = ["0" * 4299 + "7", "0" * 4300 + "7", "-" + "9" * 4300, "9" * 4300 + ".0", "[" + "1" * 4301 + "]"]
@@ -556,26 +615,24 @@ def part_args(args):
         order = rng.sample(values, len(values))
         if schema in ({"type": "integer"}, {"type": "number"}, {"type": "array"}, {}):
             order += [""] * (-len(order) % 8) + huge
-        for start in range(0, len(order), 8):
-            part = order[start : start + 8]
-            properties = {f"p{i}": schema for i in range(len(part))}
-            tools = [{"type": "function", "function": {
-                "name": "f", "parameters": {"type": "object", "properties": properties}}}]
-            request = validated({"messages": [{"role": "user", "content": "x"}], "tools": tools})
-            text = "<tool_call>\n<function=f>\n" + "".join(
-                f"<parameter=p{i}>\n{v}\n</parameter>\n" for i, v in enumerate(part)) + "</function>\n</tool_call>"
-            case = {"config": "both", "thinking": False, "prompt": [], **request_fields(request)}
-            ids = [tok.special_tokens["<tool_call>"], *tok.tokenize_segment(text[11:-12], allow_special=False),
-                   tok.special_tokens["</tool_call>"]]
-            assert tok.decode(ids) == text
-            kwargs = {"enable_thinking": False}
-            restart()
-            full = full_result(case, request, cls, cls(tok, request.tools, chat_template_kwargs=kwargs),
-                               tok, text, ids, "stop")
-            restart()
-            chunks = lagging(rng, tok, ids + [EOS], True)
-            streamed = stream_result(case, request, cls, cls(tok, request.tools, chat_template_kwargs=kwargs), chunks)
-            out.write({**case, "text": text, "ids": ids, "reason": "stop", **full, **streamed})
+        for at in range(0, len(order), 8):
+            part = order[at : at + 8]
+            record({f"p{i}": schema for i in range(len(part))},
+                   "".join(f"<parameter=p{i}>\n{v}\n</parameter>\n" for i, v in enumerate(part)))
+    for body in ODD:
+        for schema in ({"type": "string"}, {"type": "integer"}):
+            for name in ("f", "g", ""):
+                for ended in (True, False):
+                    for _ in range(3):
+                        record({"a": schema, "b": schema, "\t": schema}, body, name, ended)
+    for call in json_calls():
+        schemas = SCHEMAS + [{"type": "array", "items": {"type": "integer"}}]
+        # The last one is not an object, which fails only where it is read.
+        for properties in [{key: schema for key in "abc"} for schema in schemas] + [["a"]]:
+            # The parser takes the name from the text, and then no arguments
+            # from the JSON, unless the key is written with an escape.
+            for key in ('"name"', '"n\\u0061me"'):
+                record(properties, json.dumps(call).replace('"name"', key), "")
     out.close()
 
 
