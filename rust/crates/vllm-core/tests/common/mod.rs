@@ -55,9 +55,14 @@ pub fn ids_of(v: &Json) -> Vec<usize> {
     v.as_array().unwrap().iter().map(usize_of).collect()
 }
 
+/// The block counts of `v["num_blocks_per_group"]`; `None` with one pool.
+pub fn group_counts(v: &Json) -> Option<Vec<usize>> {
+    let counts = v.get("num_blocks_per_group").filter(|c| !c.is_null());
+    counts.map(ids_of)
+}
+
 /// The manager's configuration as the golden's `config.json` records it.
 pub fn configs(cfg: &Json, num_blocks: usize) -> (KvCacheConfig, ManagerConfig) {
-    assert!(cfg["num_blocks_per_group"].is_null(), "per-group pools");
     assert_eq!(cfg["retention_interval"], 0);
     assert_eq!(cfg["watermark_blocks"], 0);
     assert_eq!(cfg["use_eagle"], false);
@@ -116,6 +121,7 @@ pub fn configs(cfg: &Json, num_blocks: usize) -> (KvCacheConfig, ManagerConfig) 
         .collect();
     let kv = KvCacheConfig {
         num_blocks,
+        num_blocks_per_group: group_counts(cfg),
         groups,
         needs_kv_cache_zeroing: zeroing,
         gpu_block_limit: usize_of(&cfg["qsa_gpu_block_limit"]),

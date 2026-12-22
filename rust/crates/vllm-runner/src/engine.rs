@@ -21,15 +21,13 @@
 //! new ones before each step and sends each step's outputs on.
 //!
 //! [`kv_cache_config`] and [`scheduler_config`] derive what the scheduler
-//! needs from the runner's KV layout and the route. The engine runs the
-//! routes whose groups share one block pool; the pool per group of the
-//! NVFP4-KV route (`KvPlan::Compact`) is refused.
+//! needs from the runner's KV layout and the route.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use vllm_core::kv::{
-    GroupKind as CoreGroupKind, KvBlocks, KvCacheConfig, KvCacheGroup, ManagerConfig,
+    GroupKind as CoreGroupKind, KvBlocks, KvCacheConfig, KvCacheGroup, ManagerConfig, NewBlockIds,
 };
 use vllm_core::{
     prefix_cache_hit_limit, EngineCoreOutput, FinishReason, ModelRunnerOutput, PrefillStats,
@@ -42,11 +40,11 @@ use vllm_sys::{Error, Result};
 use vllm_text::logprobs::PromptLogprobRows;
 use vllm_text::EngineOutput;
 
-use crate::kv_cache::{GroupRole, KvLayout};
+use crate::kv_cache::{GroupRole, KvLayout, KvPlan};
 use crate::plan::{encode_shutdown, encode_step, RankMessage};
 use crate::route::Route;
 use crate::runner::{
-    CachedRequest, NewRequest, PromptLogprobs, Runner, SampledRow, StepPlan, StepRecord,
+    CachedRequest, NewRequest, PromptLogprobs, Runner, SampledRow, StepPlan, StepRecord, ZeroBlocks,
 };
 use crate::stop::stop_params;
 
@@ -77,8 +75,9 @@ fn size(name: &str, v: i64) -> Result<usize> {
 }
 
 /// The scheduler's view of the KV cache the runner planned
-/// (`KVCacheConfig` with `resolve_kv_cache_block_sizes`), for a shared pool
-/// of `num_blocks` blocks (the null block included).
+/// (`KVCacheConfig` with `resolve_kv_cache_block_sizes`), for the pools of
+/// `plan`. The compact plan's aggregate count is the reference's: all
+/// pools' blocks with one null block (`sum(capacities) - len + 1`).
 ///
 /// Each runner group becomes the reference's group: GDN and PLE are Mamba
 /// groups (`mamba_cache_mode` `align` with prefix caching, whose blocks are
@@ -92,7 +91,7 @@ fn size(name: &str, v: i64) -> Result<usize> {
 /// to host memory (`qsa_gpu_block_limit` 0 on the routes).
 pub fn kv_cache_config(
     layout: &KvLayout,
-    num_blocks: usize,
+    plan: KvPlan,
     prefix_caching: bool,
 ) -> Result<(KvCacheConfig, ManagerConfig)> {
     let block = size("block_size", layout.block_size)?;
@@ -146,9 +145,20 @@ pub fn kv_cache_config(
     } else {
         scheduler_block_size
     };
+    let (num_blocks, num_blocks_per_group) = match plan {
+        KvPlan::Shared { num_blocks } => (num_blocks, None),
+        KvPlan::Compact => {
+            let blocks: Vec<usize> = layout.pools(plan)?.iter().map(|p| p.blocks).collect();
+            (
+                blocks.iter().sum::<usize>() + 1 - blocks.len(),
+                Some(blocks),
+            )
+        }
+    };
     Ok((
         KvCacheConfig {
             num_blocks,
+            num_blocks_per_group,
             groups,
             needs_kv_cache_zeroing: true,
             gpu_block_limit: 0,
@@ -394,15 +404,14 @@ struct InFlight {
     rows: Vec<SampledRow>,
 }
 
-fn block_lists(blocks: &KvBlocks) -> Result<Vec<Vec<i32>>> {
-    blocks
-        .iter()
-        .map(|ids| {
-            ids.iter()
-                .map(|&b| i32::try_from(b).map_err(|_| Error::new(format!("block id {b}"))))
-                .collect()
-        })
+fn block_list(ids: &[usize]) -> Result<Vec<i32>> {
+    ids.iter()
+        .map(|&b| i32::try_from(b).map_err(|_| Error::new(format!("block id {b}"))))
         .collect()
+}
+
+fn block_lists(blocks: &KvBlocks) -> Result<Vec<Vec<i32>>> {
+    blocks.iter().map(|ids| block_list(ids)).collect()
 }
 
 fn count(n: usize) -> Result<i64> {
@@ -543,12 +552,20 @@ impl<E: StepExecutor> EngineCore<E> {
             .iter()
             .map(|(id, n)| Ok((id.clone(), count(*n)?)))
             .collect::<Result<_>>()?;
-        let zero_block_ids = out
-            .new_block_ids_to_zero
-            .iter()
-            .flatten()
-            .map(|&b| i32::try_from(b).map_err(|_| Error::new(format!("block id {b}"))))
-            .collect::<Result<_>>()?;
+        // An empty list when there is nothing to zero: the runner then does
+        // not derive its own.
+        let zero_block_ids = match &out.new_block_ids_to_zero {
+            None => ZeroBlocks::Shared(Vec::new()),
+            Some(NewBlockIds::Shared(ids)) => ZeroBlocks::Shared(block_list(ids)?),
+            Some(NewBlockIds::PerGroup(groups)) => {
+                let mut lists =
+                    vec![Vec::new(); self.scheduler.kv_cache_manager().num_kv_cache_groups()];
+                for (g, ids) in groups {
+                    lists[*g] = block_list(ids)?;
+                }
+                ZeroBlocks::PerGroup(lists)
+            }
+        };
         Ok(StepPlan {
             new,
             cached,

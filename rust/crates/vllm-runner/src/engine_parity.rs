@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde_json::{json, Value as Json};
+use vllm_core::kv::NewBlockIds;
 use vllm_core::{
     EngineCoreOutput, FinishReason, ModelRunnerOutput, Scheduler, SchedulerOutput, StopReason,
 };
@@ -243,6 +244,19 @@ impl EngineRecord {
                 .find_map(|o| o.prompt_logprobs.as_ref())
                 .map(prompt_logprobs_json),
         })
+    }
+}
+
+/// The blocks a plan lists for zeroing, as the reference's tape holds them:
+/// a list for the shared pool, per group a list by its number else.
+fn zero_json(ids: &NewBlockIds) -> Json {
+    match ids {
+        NewBlockIds::Shared(ids) => json!(ids),
+        NewBlockIds::PerGroup(groups) => groups
+            .iter()
+            .map(|(g, ids)| (g.to_string(), json!(ids)))
+            .collect::<serde_json::Map<String, Json>>()
+            .into(),
     }
 }
 
@@ -511,7 +525,7 @@ impl<W: Write> StepHooks for TapeWriter<W> {
             "total": plan.total_num_scheduled_tokens,
             "finished": plan.finished_req_ids,
             "preempted": plan.preempted_req_ids,
-            "zero": plan.new_block_ids_to_zero,
+            "zero": plan.new_block_ids_to_zero.as_ref().map(zero_json),
             // The port's scheduler plans no block copies.
             "copies": [],
             "running": scheduler.running().len(),

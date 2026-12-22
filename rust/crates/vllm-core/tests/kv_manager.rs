@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use common::{configs, golden_dir, ids_of, opt_usize, read_json, seg_token, usize_of};
 use serde_json::{json, Value as Json};
-use vllm_core::kv::{AllocateArgs, KvCacheManager, ManagerSnapshot};
+use vllm_core::kv::{AllocateArgs, KvCacheManager, ManagerSnapshot, NewBlockIds};
 use vllm_core::{Request, RequestStatus, StopParams};
 
 const RUN: &str = "p5-kv-manager";
@@ -78,12 +78,15 @@ fn pool_json(snap: &ManagerSnapshot, cfg: &Json) -> Json {
             rec
         })
         .collect();
-    let blocks: Vec<Json> = snap
+    let [pool] = snap.pools.as_slice() else {
+        panic!("{} pools, these goldens have one", snap.pools.len());
+    };
+    let blocks: Vec<Json> = pool
         .blocks
         .iter()
         .map(|&(id, r, t)| json!([id, r, t]))
         .collect();
-    json!({ "free_order": snap.free_order, "blocks": blocks, "managers": managers })
+    json!({ "free_order": pool.free_order, "blocks": blocks, "managers": managers })
 }
 
 fn compare_pool(ours: &Json, golden: &Json, ctx: &str) {
@@ -291,7 +294,10 @@ fn replay(route: &str, cfg: &Json, path: &Path) -> Tally {
                 Json::Null
             }
             "get_blocks" => blocks_json(&mgr.get_blocks(args[0].as_str().unwrap())),
-            "take_new_block_ids" => json!(mgr.take_new_block_ids()),
+            "take_new_block_ids" => match mgr.take_new_block_ids() {
+                NewBlockIds::Shared(ids) => json!(ids),
+                other => panic!("{ctx}: a shared pool, {other:?}"),
+            },
             "take_boundary_state_offloads" => {
                 let map: serde_json::Map<String, Json> = mgr
                     .take_boundary_state_offloads()

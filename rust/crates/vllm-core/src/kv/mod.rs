@@ -6,7 +6,8 @@
 //! `kv_cache_coordinator.py`, `single_type_kv_cache_manager.py`,
 //! `block_pool.py`), for the configurations the launcher's routes run:
 //!
-//! - one pool shared by all groups (`num_blocks_per_group` unset);
+//! - one pool shared by all groups, or without prefix caching one per
+//!   group (`num_blocks_per_group`, the compact QSA plan of NVFP4 KV);
 //! - prefix caching on, with full-attention groups, the QSA ring
 //!   (`CircularBufferSpec`) and Mamba groups in `align` mode, hash block,
 //!   scheduler block and every cacheable group's block of one size (so no
@@ -16,10 +17,11 @@
 //!
 //! [`KvCacheConfig`] has no way to express the rest (sliding windows,
 //! eagle and speculative blocks, checkpoint blocks, retention intervals,
-//! per-group pools, KV connectors and events). Building a manager refuses
-//! with [`KvError::Unsupported`] a cacheable group whose block differs from
-//! the hash block (partial-block hits) and prefix caching over a single
-//! group (the reference's unitary coordinator); nothing is approximated.
+//! KV connectors and events). Building a manager refuses with
+//! [`KvError::Unsupported`] a cacheable group whose block differs from the
+//! hash block (partial-block hits), prefix caching over a single group (the
+//! reference's unitary coordinator) and prefix caching with a pool per
+//! group; nothing is approximated.
 
 pub mod block_pool;
 pub mod config;
@@ -29,11 +31,11 @@ mod manager;
 mod single_type;
 
 pub use block_pool::{BlockPool, KvBlock, NULL_BLOCK_ID};
-pub use config::{GroupKind, KvCacheConfig, KvCacheGroup, ManagerConfig};
+pub use config::{GroupKind, KvCacheConfig, KvCacheGroup, ManagerConfig, NewBlockIds};
 pub use hash::{BlockHash, BlockHasher, HashKey};
 pub use manager::{
     AllocateArgs, BoundaryOffloads, ComputedBlocks, GroupSnapshot, KvBlocks, KvCacheManager,
-    ManagerSnapshot, RequestSnapshot,
+    ManagerSnapshot, PoolSnapshot, RequestSnapshot,
 };
 
 use std::fmt;

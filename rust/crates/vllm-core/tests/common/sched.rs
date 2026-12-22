@@ -12,15 +12,20 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde_json::{json, Value as Json};
+use vllm_core::kv::NewBlockIds;
 use vllm_core::{
-    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, RepetitionDetection, Request,
-    RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, StopParams, StopReason,
+    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, KvCacheManager, RepetitionDetection,
+    Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, StopParams, StopReason,
 };
 
 use super::{ids_of, seg_token, splitmix64, usize_of};
 
 pub const RUN: &str = "p5-scheduler-2";
 pub const ROUTES: [&str; 5] = ["4x262K", "3x300K", "2x524K", "1x1M", "4x262K-nocache"];
+
+/// NVFP4 KV, a pool per group: the route, and with two sequences.
+pub const GROUP_POOL_RUN: &str = "p5-scheduler-pools";
+pub const GROUP_POOL_ROUTES: [&str; 2] = ["1x208K-nvfp4kv", "2x208K-nvfp4kv"];
 
 /// `out_token` of the driver: the fake worker's `k`-th sampled token.
 pub fn out_token(seed: u64, k: u64) -> u32 {
@@ -225,8 +230,32 @@ pub fn plan_json(out: &SchedulerOutput) -> Json {
         }).collect::<Vec<_>>(),
         "finished": out.finished_req_ids,
         "preempted": out.preempted_req_ids,
-        "zero": out.new_block_ids_to_zero,
+        "zero": out.new_block_ids_to_zero.as_ref().map(zero_json),
     })
+}
+
+/// The blocks to zero: a list, or with a pool per group one per group that
+/// has any, by the group's number.
+fn zero_json(ids: &NewBlockIds) -> Json {
+    match ids {
+        NewBlockIds::Shared(ids) => json!(ids),
+        NewBlockIds::PerGroup(groups) => groups
+            .iter()
+            .map(|(g, ids)| (g.to_string(), json!(ids)))
+            .collect::<serde_json::Map<String, Json>>()
+            .into(),
+    }
+}
+
+/// The free blocks of the shared pool, or of every group's.
+fn free_json(mgr: &KvCacheManager) -> Json {
+    if mgr.config().num_blocks_per_group.is_none() {
+        return json!(mgr.get_num_free_blocks());
+    }
+    let pools = mgr.snapshot().pools;
+    let free: Vec<usize> = pools.iter().map(|p| p.free_order.len()).collect();
+    assert_eq!(free.iter().sum::<usize>(), mgr.get_num_free_blocks());
+    json!(free)
 }
 
 /// The driver's `state` of the scheduler.
@@ -253,7 +282,7 @@ pub fn state_json(sched: &Scheduler) -> Json {
         "running": sched.running(),
         "waiting": sched.waiting().collect::<Vec<_>>(),
         "reqs": reqs,
-        "free": sched.kv_cache_manager().get_num_free_blocks(),
+        "free": free_json(sched.kv_cache_manager()),
     })
 }
 

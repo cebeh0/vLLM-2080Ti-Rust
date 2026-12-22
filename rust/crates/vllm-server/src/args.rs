@@ -9,19 +9,20 @@
 
 use std::path::PathBuf;
 
-use vllm_runner::kv_cache::KvPlan;
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::Route;
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{loads, Dict, Value};
 
-pub const USAGE: &str = "usage: rustport-server --route fp8kv|fp8kv2x|fp8kv3x|fp8kv4x|int4
+pub const USAGE: &str = "usage: rustport-server --route ROUTE
     [--model DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
     [--host ADDRESS] [--port 8000] [--served-model-name NAME...] [--api-key KEY...]
     [--allowed-origins JSON] [--gpu-memory-utilization 0.92 | --kv-cache-memory-bytes N]
     [--long-prefill-token-threshold 0] [--reasoning-parser qwen4]
     [--tool-call-parser qwen4 --enable-auto-tool-choice] [--enable-prompt-tokens-details]
     [--default-chat-template-kwargs JSON]
+ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
+does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT,
 the key to VLLM_API_KEY.";
 
@@ -187,12 +188,6 @@ impl Given {
         let route = self
             .route
             .ok_or_else(|| format!("--route is required\n{USAGE}"))?;
-        if !matches!(route.kv_plan, KvPlan::Shared { .. }) {
-            return Err(format!(
-                "route {}: the scheduler has no plan for its KV cache yet",
-                route.name
-            ));
-        }
         if self.auto_tool_choice && !self.tool_parser {
             return Err("--enable-auto-tool-choice requires --tool-call-parser".into());
         }
@@ -396,7 +391,6 @@ mod tests {
     #[test]
     fn refuses_what_it_does_not_have() {
         for wrong in [
-            "--route nvfp4kv",
             "--route other",
             "--port 70000",
             "--port",

@@ -26,7 +26,10 @@ Logged per scenario, in order:
 The loads are the KV-manager scenarios plus stop criteria, aborts, prompt
 logprobs, a prompt at the model's length limit and a queue under
 preemption; a subset runs again with the long-prefill threshold the
-launcher sets with DFlash (2560, from TP4 512).
+launcher sets with DFlash (2560, from TP4 512). With a pool per group
+(NVFP4 KV) the loads that need a small shared pool give way to ones with
+small group pools (`group_pool_scenarios`), and the states hold every pool's
+free blocks.
 
 Writes OUT/config.json and OUT/<scenario>.json.
 
@@ -149,6 +152,41 @@ def scheduler_scenarios(max_num_seqs, max_model_len):
     return out
 
 
+def group_pool_scenarios(scenarios, config):
+    """The loads for a pool per group: those that keep the route's counts,
+    and with more than one sequence some whose pools hold less than the
+    sequences need. The main group is the one that grows by blocks."""
+    counts = config["num_blocks_per_group"]
+    main = [i for i, g in enumerate(config["groups"]) if g["manager"] == "FullAttentionManager"]
+    assert len(main) == 1 and config["groups"][main[0]]["block_size"] == B, config["groups"]
+    out = [sc for sc in scenarios if sc["num_blocks"] is None]
+    if config["max_num_seqs"] < 2:
+        return out
+
+    def limits(main_blocks, others=None):
+        return [1 + (main_blocks if i == main[0] else others or n - 1)
+                for i, n in enumerate(counts)]
+
+    # Two requests of eight blocks each run; the main pool has no block for
+    # the ninth of either: preemption, though the other pools have room.
+    pair = [sreq(f"m{n}", [(300 + n, 8 * B - 5)], 14, at=n, seed=230 + n) for n in range(3)]
+    out.append({"name": "main_limit", "num_blocks": limits(16), "threshold": 0,
+                "requests": pair})
+    # The second request does not fit the main pool next to the first, a
+    # third one behind it would.
+    out.append({"name": "main_admission", "num_blocks": limits(9), "threshold": 0, "requests": [
+        sreq("n0", [(310, 5 * B)], 20, at=0, seed=240),
+        sreq("n1", [(311, 6 * B)], 10, at=1, seed=241),
+        sreq("n2", [(312, 500)], 10, at=1, seed=242),
+    ]})
+    # The state pools hold one request, the main pool many.
+    out.append({"name": "state_limit", "num_blocks": limits(counts[main[0]] - 1, others=1),
+                "threshold": 0, "requests": [
+                    sreq(f"o{n}", [(320 + n, 700 + 900 * n)], 12, at=n, seed=250 + n)
+                    for n in range(4)]})
+    return out
+
+
 def fake_token(spec, k):
     """The fake worker's `k`-th sampled token of the request (Rust: same)."""
     if spec["stop_at"] is not None and k == spec["stop_at"]:
@@ -214,7 +252,14 @@ def state(sched):
             for rid, r in sched.requests.items()}
     return {"running": [r.request_id for r in sched.running],
             "waiting": [r.request_id for r in sched.waiting], "reqs": reqs,
-            "free": sched.kv_cache_manager.block_pool.get_num_free_blocks()}
+            "free": free_blocks(sched.kv_cache_manager)}
+
+
+def free_blocks(mgr):
+    """The shared pool's free blocks, or every group's."""
+    if mgr.kv_cache_config.num_blocks_per_group is None:
+        return mgr.block_pool.get_num_free_blocks()
+    return [pool.get_num_free_blocks() for pool in mgr.coordinator.block_pools]
 
 
 def run_scenario(sc, eng, make_request, route):
@@ -315,7 +360,8 @@ def run_scenario(sc, eng, make_request, route):
     stats["chunk_sizes"] = len(chunk_sizes)
     stats["events"] = len(events)
     return {"route": route, "scenario": sc["name"], "threshold": sc["threshold"],
-            "num_blocks": sched.kv_cache_manager.block_pool.num_gpu_blocks,
+            "num_blocks": sched.kv_cache_config.num_blocks,
+            "num_blocks_per_group": sched.kv_cache_config.num_blocks_per_group,
             "requests": sc["requests"], "stats": dict(stats), "events": events}
 
 
@@ -392,7 +438,10 @@ def main() -> int:
               f"mamba block {config['scheduler']['mamba_block_size']}", flush=True)
 
         only = {s for s in args.only.split(",") if s}
-        for sc in scheduler_scenarios(args.max_num_seqs, args.max_model_len):
+        scenarios = scheduler_scenarios(args.max_num_seqs, args.max_model_len)
+        if config["num_blocks_per_group"] is not None:
+            scenarios = group_pool_scenarios(scenarios, config)
+        for sc in scenarios:
             if only and sc["name"] not in only:
                 continue
             result = run_scenario(sc, eng, make_request, args.route)

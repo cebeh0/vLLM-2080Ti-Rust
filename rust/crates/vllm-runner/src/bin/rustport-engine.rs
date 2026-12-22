@@ -43,7 +43,7 @@ use vllm_runner::engine_parity::{
     request_name, run_arrivals, EngineRecord, PlacedRequest, ScheduleTape, TapeConfig, TapeWriter,
     TopkTape,
 };
-use vllm_runner::kv_cache::KvLayout;
+use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::rank::{KvBlockCount, RankSetup, RouteFiles};
 use vllm_runner::request::RouteSampling;
 use vllm_runner::route::Route;
@@ -183,7 +183,13 @@ fn drive(
         route.kv_cache_dtype,
     )?;
     let c = &tape.config;
-    let (kv, manager) = kv_cache_config(&layout, c.num_blocks, route.mamba_align)?;
+    let (kv, manager) = kv_cache_config(
+        &layout,
+        KvPlan::Shared {
+            num_blocks: c.num_blocks,
+        },
+        route.mamba_align,
+    )?;
     let settings = scheduler_config(route, c.long_prefill_token_threshold)?;
     // What the reference's scheduler ran with must be the route's.
     let own = TapeConfig {

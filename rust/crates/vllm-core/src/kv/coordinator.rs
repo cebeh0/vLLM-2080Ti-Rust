@@ -12,6 +12,10 @@
 //! groups hit only at a cached block's end, so the length can drop below
 //! the full-attention hit; the request then recomputes up to it and pins
 //! the junction (`shared_prefix_boundary`) so its state gets cached there.
+//!
+//! The groups share one block pool, or without prefix caching each has its
+//! own (`num_blocks_per_group`): then a request also has to fit every
+//! group's pool.
 
 use super::block_pool::BlockPool;
 use super::config::{GroupKind, KvCacheConfig, KvCacheGroup};
@@ -28,7 +32,12 @@ struct SpecGroup {
 
 #[derive(Debug)]
 pub(crate) struct Coordinator {
-    pub(crate) pool: BlockPool,
+    /// One pool for all groups, or one per group.
+    pools: Vec<BlockPool>,
+    /// The index of each group's pool in `pools`.
+    pool_of: Vec<usize>,
+    /// `num_blocks_per_group` is set.
+    per_group: bool,
     pub(crate) managers: Vec<SingleTypeManager>,
     pub(crate) groups: Vec<KvCacheGroup>,
     scheduler_block_size: usize,
@@ -57,12 +66,34 @@ impl Coordinator {
                  block size {hash_block_size} and of every group's block size"
             )));
         }
-        let pool = BlockPool::new(
-            config.num_blocks,
-            enable_caching,
-            hash_block_size,
-            config.gpu_block_limit,
-        );
+        let n = config.groups.len();
+        let per_group = config.num_blocks_per_group.is_some();
+        let pool_of = (0..n).map(|g| if per_group { g } else { 0 }).collect();
+        let pools = match &config.num_blocks_per_group {
+            None => vec![BlockPool::new(
+                config.num_blocks,
+                enable_caching,
+                hash_block_size,
+                config.gpu_block_limit,
+            )],
+            Some(capacities) => {
+                if enable_caching {
+                    return Err(KvError::Unsupported(
+                        "prefix caching with a block pool per group".into(),
+                    ));
+                }
+                if capacities.len() != n {
+                    return Err(KvError::Invalid(format!(
+                        "block counts of {} groups for {n}",
+                        capacities.len()
+                    )));
+                }
+                capacities
+                    .iter()
+                    .map(|&n| BlockPool::new(n, enable_caching, hash_block_size, 0))
+                    .collect()
+            }
+        };
         let managers = config
             .groups
             .iter()
@@ -80,7 +111,9 @@ impl Coordinator {
             })
             .collect();
         let mut coordinator = Self {
-            pool,
+            pools,
+            pool_of,
+            per_group,
             managers,
             groups: config.groups.clone(),
             scheduler_block_size,
@@ -137,6 +170,21 @@ impl Coordinator {
         Ok(())
     }
 
+    /// The pools: the shared one, or one per group.
+    pub(crate) fn pools(&self) -> &[BlockPool] {
+        &self.pools
+    }
+
+    /// Group `g`'s pool.
+    pub(crate) fn pool(&self, g: usize) -> &BlockPool {
+        &self.pools[self.pool_of[g]]
+    }
+
+    /// Whether each group has a pool of its own.
+    pub(crate) fn has_group_pools(&self) -> bool {
+        self.per_group
+    }
+
     pub(crate) fn enable_caching(&self) -> bool {
         !self.attention_groups.is_empty()
     }
@@ -157,6 +205,8 @@ impl Coordinator {
         let mut longest_hit_length = 0;
         let mut hit_blocks: Vec<Option<Vec<usize>>> = vec![None; num_groups];
         let mut hit_length_by_group = vec![0; num_groups];
+        // Hits exist only with the shared pool.
+        let pool = &self.pools[0];
         let is_simple_hybrid = self.attention_groups.len() == 2
             && self.attention_groups[0].kind == GroupKind::FullAttention;
         loop {
@@ -169,7 +219,7 @@ impl Coordinator {
                 }
                 let (blocks, new_hit) = find_longest_cache_hit(
                     sg.kind,
-                    &self.pool,
+                    pool,
                     hashes,
                     curr,
                     &sg.group_ids,
@@ -210,9 +260,20 @@ impl Coordinator {
     }
 
     pub(crate) fn get_num_free_blocks(&self) -> usize {
-        self.pool.get_num_free_blocks()
+        self.pools.iter().map(BlockPool::get_num_free_blocks).sum()
     }
 
+    /// The highest usage of a pool.
+    pub(crate) fn usage(&self) -> f64 {
+        self.pools
+            .iter()
+            .map(BlockPool::get_usage)
+            .fold(0.0, f64::max)
+    }
+
+    /// The blocks the request needs over all groups; `None` if a group with
+    /// its own pool needs more than are free there (`check_group_limits`,
+    /// which both of the manager's calls set).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_num_blocks_to_allocate(
         &mut self,
@@ -223,11 +284,12 @@ impl Coordinator {
         num_local_computed_tokens: usize,
         num_tokens_main_model: usize,
         apply_admission_cap: bool,
-    ) -> Result<i64, KvError> {
+    ) -> Result<Option<i64>, KvError> {
         let mut total = 0;
         for (i, m) in self.managers.iter_mut().enumerate() {
-            total += m.get_num_blocks_to_allocate(
-                &self.pool,
+            let pool = &self.pools[self.pool_of[i]];
+            let needed = m.get_num_blocks_to_allocate(
+                pool,
                 id,
                 num_tokens,
                 &new_computed[i],
@@ -236,8 +298,12 @@ impl Coordinator {
                 num_tokens_main_model,
                 apply_admission_cap,
             )?;
+            if self.per_group && needed > pool.get_num_free_blocks() as i64 {
+                return Ok(None);
+            }
+            total += needed;
         }
-        Ok(total)
+        Ok(Some(total))
     }
 
     pub(crate) fn allocate_new_computed_blocks(
@@ -259,7 +325,7 @@ impl Coordinator {
         }
         for (i, m) in self.managers.iter_mut().enumerate() {
             m.add_local_computed_blocks(
-                &mut self.pool,
+                &mut self.pools[self.pool_of[i]],
                 id,
                 &new_computed[i],
                 num_local_computed_tokens,
@@ -276,7 +342,10 @@ impl Coordinator {
     ) -> Result<Vec<Vec<usize>>, KvError> {
         self.managers
             .iter_mut()
-            .map(|m| m.allocate_new_blocks(&mut self.pool, id, num_tokens, num_tokens_main_model))
+            .zip(&self.pool_of)
+            .map(|(m, &p)| {
+                m.allocate_new_blocks(&mut self.pools[p], id, num_tokens, num_tokens_main_model)
+            })
             .collect()
     }
 
@@ -294,23 +363,23 @@ impl Coordinator {
         // capped at its last token.
         let boundaries = [req.num_prompt_tokens().saturating_sub(1)];
         let n = self.get_num_cacheable_tokens(num_computed_tokens);
-        for m in &mut self.managers {
+        for (m, &p) in self.managers.iter_mut().zip(&self.pool_of) {
             if !m.enable_caching {
                 continue;
             }
-            m.cache_blocks(&mut self.pool, req, n, &boundaries);
+            m.cache_blocks(&mut self.pools[p], req, n, &boundaries);
         }
     }
 
     pub(crate) fn free(&mut self, id: &str) {
-        for m in &mut self.managers {
-            m.free(&mut self.pool, id);
+        for (m, &p) in self.managers.iter_mut().zip(&self.pool_of) {
+            m.free(&mut self.pools[p], id);
         }
     }
 
     pub(crate) fn remove_skipped_blocks(&mut self, id: &str, processed: usize) {
-        for m in &mut self.managers {
-            m.remove_skipped_blocks(&mut self.pool, id, processed);
+        for (m, &p) in self.managers.iter_mut().zip(&self.pool_of) {
+            m.remove_skipped_blocks(&mut self.pools[p], id, processed);
         }
     }
 

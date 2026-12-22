@@ -50,6 +50,7 @@ use vllm_sys::triton::TritonArg;
 use vllm_sys::{DType, Error, Result, Tensor};
 
 use crate::blocks::{BlockPools, GroupKind};
+use crate::runner::ZeroBlocks;
 
 /// `CacheConfig.block_size` before the hybrid alignment (`DEFAULT_BLOCK_SIZE`).
 const DEFAULT_BLOCK_SIZE: i64 = 64;
@@ -662,6 +663,30 @@ impl KvLayout {
         }
     }
 
+    /// The bytes of the buffer that holds `pools`.
+    pub fn pool_bytes(pools: &[GroupPool]) -> Result<i64> {
+        let mut total = 0;
+        for p in pools {
+            let blocks =
+                i64::try_from(p.blocks).map_err(|_| Error::new(format!("{} blocks", p.blocks)))?;
+            total = total.max(p.base + blocks * p.page_bytes);
+        }
+        Ok(total)
+    }
+
+    /// Fails if the compact plan needs more than the `budget` bytes the KV
+    /// cache may take (`_get_compact_qsa_configs`).
+    pub fn check_compact_budget(&self, budget: i64) -> Result<()> {
+        let required = Self::pool_bytes(&self.pools(KvPlan::Compact)?)?;
+        if required > budget {
+            return Err(Error::new(format!(
+                "compact QSA KV requires {required} bytes for {MAX_NUM_SEQS} full sequences, \
+                 budget {budget} bytes"
+            )));
+        }
+        Ok(())
+    }
+
     /// The blocks a request of `max_model_len` tokens holds, over all
     /// groups: a shared pool needs one more for the null block.
     pub fn blocks_per_request(&self, max_model_len: i64) -> usize {
@@ -854,10 +879,7 @@ impl KvCache {
         let blocks_of = |p: &GroupPool| {
             i64::try_from(p.blocks).map_err(|_| Error::new(format!("{} blocks", p.blocks)))
         };
-        let mut total = 0;
-        for p in &pools {
-            total = total.max(p.base + blocks_of(p)? * p.page_bytes);
-        }
+        let total = KvLayout::pool_bytes(&pools)?;
         let buffer = Tensor::empty(&[total], DType::U8, rt.device())?;
         ops::zero_(&buffer)?;
         let pages = pools
@@ -995,24 +1017,29 @@ impl KvCache {
     }
 
     /// `zero_block_ids` of the scheduler's `new_block_ids_to_zero`: clears
-    /// the attention pages of the listed blocks of the shared pool.
-    pub fn zero_listed_blocks(&self, rt: &Runtime, blocks: &[i32]) -> Result<()> {
-        if let KvPlan::Shared { num_blocks } = self.plan {
-            if let Some(bad) = blocks
-                .iter()
-                .find(|&&id| id < 0 || id as usize >= num_blocks)
-            {
-                return Err(Error::new(format!(
-                    "block {bad} to zero is outside the pool of {num_blocks}"
-                )));
+    /// the attention pages of the listed blocks of the shared pool or of
+    /// each group's.
+    pub fn zero_listed_blocks(&self, rt: &Runtime, blocks: &ZeroBlocks) -> Result<()> {
+        match (blocks, &self.zeroers) {
+            (ZeroBlocks::Shared(ids), Zeroers::Shared(zeroer)) => {
+                if let Some(pool) = self.pools.first() {
+                    check_zero_ids(ids, pool)?;
+                }
+                match zeroer {
+                    Some(z) => z.zero(rt, ids),
+                    None => Ok(()),
+                }
             }
-        }
-        match &self.zeroers {
-            Zeroers::Shared(Some(z)) => z.zero(rt, blocks),
-            Zeroers::Shared(None) => Ok(()),
-            Zeroers::PerGroup(_) => Err(Error::new(
-                "a list of blocks to zero for a cache with a pool per group",
-            )),
+            (ZeroBlocks::PerGroup(groups), Zeroers::PerGroup(_)) => {
+                for (ids, pool) in groups.iter().zip(&self.pools) {
+                    check_zero_ids(ids, pool)?;
+                }
+                self.zero_blocks(rt, groups)
+            }
+            (blocks, _) => Err(Error::new(format!(
+                "blocks to zero {blocks:?} for the plan {:?}",
+                self.plan
+            ))),
         }
     }
 
@@ -1040,6 +1067,21 @@ impl KvCache {
                 Ok(())
             }
         }
+    }
+}
+
+/// Fails unless every id names a block of `pool`: the ids address the
+/// buffer.
+fn check_zero_ids(ids: &[i32], pool: &GroupPool) -> Result<()> {
+    match ids
+        .iter()
+        .find(|&&id| usize::try_from(id).map_or(true, |id| id >= pool.blocks))
+    {
+        Some(bad) => Err(Error::new(format!(
+            "block {bad} to zero is outside the pool of {}",
+            pool.blocks
+        ))),
+        None => Ok(()),
     }
 }
 

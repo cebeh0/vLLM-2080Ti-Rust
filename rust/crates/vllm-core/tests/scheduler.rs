@@ -23,9 +23,9 @@ use std::path::{Path, PathBuf};
 
 use common::sched::{
     context, finished_status, outputs_json, plan_json, scheduler_config, state_json, Spec, Tally,
-    ROUTES, RUN,
+    GROUP_POOL_ROUTES, GROUP_POOL_RUN, ROUTES, RUN,
 };
-use common::{configs, golden_dir, read_json, usize_of};
+use common::{configs, golden_dir, group_counts, read_json, usize_of};
 use serde_json::{json, Value as Json};
 use vllm_core::{ModelRunnerOutput, RequestStatus, Scheduler, SchedulerOutput};
 
@@ -34,7 +34,8 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
     let golden = read_json(path);
     let threshold = usize_of(&golden["threshold"]);
     let num_blocks = usize_of(&golden["num_blocks"]);
-    let (kv, settings) = configs(cfg, num_blocks);
+    let (mut kv, settings) = configs(cfg, num_blocks);
+    kv.num_blocks_per_group = group_counts(&golden).or(kv.num_blocks_per_group);
     let mut sched = Scheduler::new(scheduler_config(cfg, threshold), kv, &settings)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let s = &cfg["scheduler"];
@@ -231,9 +232,21 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
 
 #[test]
 fn scheduler_matches_reference_step_sequences() {
-    let dir = golden_dir(RUN);
+    replay_routes(RUN, &ROUTES);
+}
+
+/// NVFP4 KV: every group has its own pool, which limits admission and
+/// decoding on its own.
+#[test]
+fn scheduler_matches_reference_with_a_pool_per_group() {
+    let total = replay_routes(GROUP_POOL_RUN, &GROUP_POOL_ROUTES);
+    assert!(total.preemptions > 0, "no load reached a group's limit");
+}
+
+fn replay_routes(run: &str, routes: &[&str]) -> Tally {
+    let dir = golden_dir(run);
     let mut total = Tally::default();
-    for route in ROUTES {
+    for route in routes {
         let rdir = dir.join(route);
         let cfg = read_json(&rdir.join("config.json"));
         let mut files: Vec<PathBuf> = std::fs::read_dir(&rdir)
@@ -257,4 +270,5 @@ fn scheduler_matches_reference_step_sequences() {
         total.scenarios, total.steps, total.events, total.preemptions, total.finishes
     );
     assert!(total.scenarios > 0);
+    total
 }

@@ -33,10 +33,34 @@ pub struct KvCacheGroup {
     pub spec: String,
 }
 
+/// Attention blocks handed out in a step, to be zeroed before use
+/// (`take_new_block_ids`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NewBlockIds {
+    /// Blocks of the shared pool.
+    Shared(Vec<usize>),
+    /// Per group with new blocks: the group and the blocks of its pool.
+    PerGroup(Vec<(usize, Vec<usize>)>),
+}
+
+impl NewBlockIds {
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Shared(ids) => ids.is_empty(),
+            Self::PerGroup(groups) => groups.iter().all(|(_, ids)| ids.is_empty()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KvCacheConfig {
-    /// Blocks of the shared pool, the null block included.
+    /// Blocks of the shared pool, the null block included; with a pool per
+    /// group the reference's aggregate, which only the watermark reads.
     pub num_blocks: usize,
+    /// `num_blocks_per_group`: a pool per group of these sizes (the compact
+    /// QSA plan of NVFP4 KV) instead of the shared one, each with its null
+    /// block. Without prefix caching only, as the launcher runs it.
+    pub num_blocks_per_group: Option<Vec<usize>>,
     pub groups: Vec<KvCacheGroup>,
     /// Whether newly allocated attention blocks are reported for zeroing
     /// (`needs_kv_cache_zeroing`; the full-attention groups only).

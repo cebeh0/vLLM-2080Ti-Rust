@@ -16,7 +16,7 @@ use serde_json::Value as Json;
 use vllm_model::sampler::SamplingParams;
 use vllm_sys::{Error, Result};
 
-use crate::runner::{CachedRequest, NewRequest, StepPlan};
+use crate::runner::{CachedRequest, NewRequest, StepPlan, ZeroBlocks};
 
 /// A message of rank 0 to the other ranks.
 #[derive(Debug, Clone, PartialEq)]
@@ -242,9 +242,15 @@ pub fn encode_step(plan: &StepPlan) -> Result<Vec<u8>> {
     w.strs(&plan.preempted);
     match &plan.zero_block_ids {
         None => w.bool(false),
-        Some(ids) => {
+        Some(ZeroBlocks::Shared(ids)) => {
             w.bool(true);
+            w.bool(false);
             w.ids(ids.iter().map(|&b| i64::from(b)))?;
+        }
+        Some(ZeroBlocks::PerGroup(groups)) => {
+            w.bool(true);
+            w.bool(true);
+            w.blocks(groups)?;
         }
     }
     Ok(w.0)
@@ -284,7 +290,13 @@ impl RankMessage {
                     .collect::<Result<_>>()?;
                 let finished = r.strs()?;
                 let preempted = r.strs()?;
-                let zero_block_ids = if r.bool()? { Some(r.ids()?) } else { None };
+                let zero_block_ids = if !r.bool()? {
+                    None
+                } else if r.bool()? {
+                    Some(ZeroBlocks::PerGroup(r.blocks()?))
+                } else {
+                    Some(ZeroBlocks::Shared(r.ids()?))
+                };
                 Self::Step(StepPlan {
                     new,
                     cached,
@@ -357,7 +369,14 @@ mod tests {
             num_scheduled_tokens: vec![("b".to_owned(), 1), ("a".to_owned(), 4096)],
             finished: vec!["x".to_owned(), String::new()],
             preempted: vec!["y".to_owned()],
-            zero_block_ids: Some(vec![5, 3]),
+            zero_block_ids: Some(ZeroBlocks::Shared(vec![5, 3])),
+        }
+    }
+
+    fn plan_with_group_pools() -> StepPlan {
+        StepPlan {
+            zero_block_ids: Some(ZeroBlocks::PerGroup(vec![vec![], vec![5, 3], vec![1]])),
+            ..plan()
         }
     }
 
@@ -365,6 +384,7 @@ mod tests {
     fn plans_survive_the_trip_to_the_ranks() {
         for message in [
             RankMessage::Step(plan()),
+            RankMessage::Step(plan_with_group_pools()),
             RankMessage::Step(StepPlan::default()),
             RankMessage::Shutdown,
         ] {

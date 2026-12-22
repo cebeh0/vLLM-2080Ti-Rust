@@ -95,28 +95,35 @@ fn serve(
     socket: TcpSocket,
 ) -> Result<()> {
     let route = &args.route;
-    let KvPlan::Shared { num_blocks } = sizing.plan else {
-        return Err(Error::new(format!("no scheduler for {:?}", sizing.plan)));
+    let blocks = match sizing.plan {
+        KvPlan::Shared { num_blocks } => {
+            // `_check_enough_kv_cache_memory`; one block stands for none.
+            let needed = layout.blocks_per_request(route.max_model_len) + 1;
+            if num_blocks < needed {
+                return Err(Error::new(format!(
+                    "a request of {} tokens needs {needed} blocks of {} bytes, the KV cache has \
+                     {num_blocks}: give it more memory (--gpu-memory-utilization or \
+                     --kv-cache-memory-bytes)",
+                    route.max_model_len, layout.page_bytes
+                )));
+            }
+            format!("{num_blocks} blocks of {} bytes", layout.page_bytes)
+        }
+        // Sized for full sequences, and checked against the memory.
+        KvPlan::Compact => {
+            let pools = layout.pools(sizing.plan)?;
+            let counts: Vec<usize> = pools.iter().map(|p| p.blocks).collect();
+            let bytes = KvLayout::pool_bytes(&pools)?;
+            format!("{counts:?} blocks per KV-cache group in {bytes} bytes")
+        }
     };
-    // `_check_enough_kv_cache_memory`; one block stands for none.
-    let needed = layout.blocks_per_request(route.max_model_len) + 1;
-    if num_blocks < needed {
-        return Err(Error::new(format!(
-            "a request of {} tokens needs {needed} blocks of {} bytes, the KV cache has \
-             {num_blocks}: give it more memory (--gpu-memory-utilization or \
-             --kv-cache-memory-bytes)",
-            route.max_model_len, layout.page_bytes
-        )));
-    }
-    let (kv, manager) = kv_cache_config(layout, num_blocks, route.mamba_align)?;
+    let (kv, manager) = kv_cache_config(layout, sizing.plan, route.mamba_align)?;
     let settings = scheduler_config(route, args.long_prefill_token_threshold)?;
     println!(
-        "route {}: {} requests of up to {} tokens, {num_blocks} blocks of {} bytes per rank, \
-         prefix caching {}",
+        "route {}: {} requests of up to {} tokens, {blocks} per rank, prefix caching {}",
         route.name,
         route.max_num_seqs,
         route.max_model_len,
-        layout.page_bytes,
         if route.mamba_align { "on" } else { "off" },
     );
     let max_model_len = manager.max_model_len;
@@ -171,15 +178,19 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
         args.route.max_model_len,
         args.route.kv_cache_dtype,
     )?;
-    let blocks = match args.kv_memory {
-        KvMemory::Utilization(gpu_memory_utilization) => KvBlockCount::Measured {
+    let blocks = match (args.kv_memory, args.route.kv_plan) {
+        (KvMemory::Utilization(gpu_memory_utilization), _) => KvBlockCount::Measured {
             gpu_memory_utilization,
         },
-        KvMemory::Bytes(bytes) => {
+        (KvMemory::Bytes(bytes), KvPlan::Shared { .. }) => {
             let blocks = bytes / layout.page_bytes.unsigned_abs();
             let blocks = usize::try_from(blocks)
                 .map_err(|_| Error::new(format!("a KV cache of {bytes} bytes")))?;
             KvBlockCount::Fixed(aot_block_count(blocks))
+        }
+        (KvMemory::Bytes(bytes), KvPlan::Compact) => {
+            layout.check_compact_budget(i64::try_from(bytes).unwrap_or(i64::MAX))?;
+            KvBlockCount::Route
         }
     };
     setup.with_sized_runner(blocks, |runner, sizing| match socket {

@@ -182,7 +182,25 @@ pub struct StepPlan {
     /// cleared before the step. `None` when no scheduler planned the step:
     /// the runner then clears the attention blocks the plan adds, short of
     /// a new request's prefix-cache hit.
-    pub zero_block_ids: Option<Vec<i32>>,
+    pub zero_block_ids: Option<ZeroBlocks>,
+}
+
+/// The blocks a scheduler lists for zeroing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZeroBlocks {
+    /// Blocks of the pool all groups share.
+    Shared(Vec<i32>),
+    /// One list per group, of its own pool's blocks.
+    PerGroup(Vec<Vec<i32>>),
+}
+
+impl ZeroBlocks {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Shared(ids) => ids.is_empty(),
+            Self::PerGroup(groups) => groups.iter().all(Vec::is_empty),
+        }
+    }
 }
 
 /// A request's prompt logprobs (`LogprobsTensors` of the prompt): per

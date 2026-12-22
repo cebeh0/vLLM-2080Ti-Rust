@@ -11,6 +11,9 @@
 # Usage: kv_manager.sh <run-name> <gpu> <model-dir> <quantization> <route-spec>...
 #   route-spec: name:max_model_len:max_num_seqs:num_blocks:prefix_caching[:only]
 #   e.g. 4x262K:262144:4:667:1
+#   GOLDEN_KV_DTYPE=nvfp4 plans the cache of the NVFP4-KV route (a pool per
+#   group; num_blocks is not used), with the environment docker_runtime.sh
+#   sets for it and its chunks of 2,048 tokens.
 #   GOLDEN_SCRIPT=scheduler.py runs the scheduler goldens instead (scheduler.sh).
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
 #   env.txt, <route>.log, out/<route>/{config.json,<scenario>.json}
@@ -23,10 +26,17 @@ BASE=${RUSTPORT_BASE:-$HOME/rustport}
 IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
 OUT=$BASE/golden/$RUN
 [[ -d "$MODEL" ]] || { echo "no model $MODEL" >&2; exit 64; }
+KV_DTYPE=${GOLDEN_KV_DTYPE:-fp8}
+KV_ENV=() KV_ARGS=(--kv-cache-dtype "$KV_DTYPE")
+if [[ $KV_DTYPE == nvfp4 ]]; then
+  KV_ENV=(-e VLLM_QWEN4_NVFP4_KV=1 -e VLLM_QWEN_AUDIT_COMPACT_KV=1
+    -e VLLM_USE_V2_MODEL_RUNNER=1 -e VLLM_USE_FLASHINFER_SAMPLER=0)
+  KV_ARGS+=(--max-num-batched-tokens 2048)
+fi
 mkdir -p "$OUT/out"
 {
   date -Is
-  echo "run=$RUN gpu=$GPU model=$MODEL quantization=$QUANT routes=$*"
+  echo "run=$RUN gpu=$GPU model=$MODEL quantization=$QUANT kv=$KV_DTYPE routes=$*"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
   nvidia-smi --id="$GPU" --query-gpu=index,name,driver_version --format=csv
 } >>"$OUT/env.txt" 2>&1
@@ -39,13 +49,14 @@ for SPEC in "$@"; do
   (( used < 300 )) || { echo "GPU $GPU busy (${used} MiB)" >&2; exit 3; }
   docker run --rm --gpus "\"device=$GPU\"" --ipc=host --network host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e VLLM_SM75_PREFER_HUMMING=1 -e VLLM_KV_CACHE_LAYOUT=BLNHC \
+    ${KV_ENV[@]+"${KV_ENV[@]}"} \
     --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
     --mount "type=bind,source=$OUT,target=$OUT" \
     --entrypoint python3 "$IMAGE" "/rp-golden/${GOLDEN_SCRIPT:-kv_manager.py}" \
     --out "$OUT/out/$ROUTE" --model "$MODEL" --quantization "$QUANT" --route "$ROUTE" \
     --max-model-len "$MAX_LEN" --max-num-seqs "$SEQS" --num-blocks "$BLOCKS" \
-    --prefix-caching "$CACHING" --only "${ONLY:-}" --port $((29530 + GPU)) \
+    --prefix-caching "$CACHING" "${KV_ARGS[@]}" --only "${ONLY:-}" --port $((29530 + GPU)) \
     >"$OUT/$ROUTE.log" 2>&1 || { echo "route $ROUTE failed, see $OUT/$ROUTE.log" >&2; exit 1; }
   grep -E "^$ROUTE" "$OUT/$ROUTE.log" || true
 done

@@ -124,7 +124,7 @@ impl Server {
                 FP8_KV_4X.kv_cache_dtype,
             )
             .unwrap();
-            let (kv, manager) = kv_cache_config(&layout, 667, true).unwrap();
+            let (kv, manager) = kv_cache_config(&layout, FP8_KV_4X.kv_plan, true).unwrap();
             let settings = scheduler_config(&FP8_KV_4X, 0).unwrap();
             let scheduler = Scheduler::new(settings, kv, &manager).unwrap();
             let runner = StandIn {

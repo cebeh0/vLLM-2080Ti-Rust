@@ -391,6 +391,9 @@ def engine_args_parser(doc):
     ap.add_argument("--max-num-seqs", type=int, required=True)
     ap.add_argument("--num-blocks", type=int, required=True)
     ap.add_argument("--prefix-caching", type=int, choices=(0, 1), default=1)
+    ap.add_argument("--kv-cache-dtype", choices=("fp8", "nvfp4"), default="fp8",
+                    help="nvfp4: the compact plan, a pool per group; --num-blocks is not used")
+    ap.add_argument("--max-num-batched-tokens", type=int, default=4096)
     ap.add_argument("--available-memory", type=int, default=16 << 30)
     ap.add_argument("--only", default="", help="comma-separated scenario names")
     ap.add_argument("--port", type=int, default=29537)
@@ -443,15 +446,18 @@ def reference_engine(args):
         distributed_executor_backend="mp",
         gpu_memory_utilization=0.95,
         enable_extensible_kv_cache=False,
+        # The server's value for NVFP4 KV as well: the reference switches the
+        # payload by VLLM_QWEN4_NVFP4_KV alone (kv_manager.sh sets it).
         kv_cache_dtype="fp8",
         enable_prefix_caching=caching,
         **cache_mode,
         limit_mm_per_prompt={"image": 64, "video": 0, "audio": 0},
         mm_processor_kwargs={"size": {"shortest_edge": 65536, "longest_edge": 1048576}},
-        max_num_batched_tokens=4096,
+        max_num_batched_tokens=args.max_num_batched_tokens,
         max_num_seqs=args.max_num_seqs,
         enable_chunked_prefill=True,
-        num_gpu_blocks_override=args.num_blocks,
+        # The compact plan derives its counts and takes no override.
+        num_gpu_blocks_override=args.num_blocks if args.kv_cache_dtype == "fp8" else None,
         load_format="dummy",
         engram_config={"disk_offload": True},
         kernel_config={"enable_jit_warmup": False},
@@ -512,8 +518,15 @@ def reference_engine(args):
         sched_cls = vllm_config.scheduler_config.get_scheduler_cls()
 
         def make_scheduler(num_blocks):
+            """`num_blocks`: other counts than the route's, one per group for
+            a pool per group."""
             cfg = copy.deepcopy(sched_config)
-            if num_blocks is not None:
+            if isinstance(num_blocks, (list, tuple)):
+                assert len(num_blocks) == len(cfg.num_blocks_per_group)
+                cfg.num_blocks_per_group = tuple(num_blocks)
+                cfg.num_blocks = sum(num_blocks) - len(num_blocks) + 1
+            elif num_blocks is not None:
+                assert cfg.num_blocks_per_group is None
                 cfg.num_blocks = num_blocks
             return sched_cls(
                 vllm_config=vllm_config, kv_cache_config=cfg,

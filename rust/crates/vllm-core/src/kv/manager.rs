@@ -7,9 +7,10 @@
 
 use std::collections::BTreeMap;
 
-use super::config::{GroupKind, KvCacheConfig, ManagerConfig};
+use super::config::{GroupKind, KvCacheConfig, ManagerConfig, NewBlockIds};
 use super::coordinator::Coordinator;
 use super::hash::BlockHasher;
+use super::single_type::SingleTypeManager;
 use super::KvError;
 use crate::request::{Request, RequestStatus};
 
@@ -84,11 +85,17 @@ pub struct GroupSnapshot {
 /// The pool and the managers' bookkeeping, for tests and diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagerSnapshot {
+    /// The shared pool, or each group's.
+    pub pools: Vec<PoolSnapshot>,
+    pub groups: Vec<GroupSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PoolSnapshot {
     /// The free queue from head to tail.
     pub free_order: Vec<usize>,
     /// Referenced or cached blocks: id, references, tokens of the hash.
     pub blocks: Vec<(usize, u32, Option<usize>)>,
-    pub groups: Vec<GroupSnapshot>,
 }
 
 /// One request's boundary states cached in this step:
@@ -144,7 +151,7 @@ impl KvCacheManager {
     }
 
     pub fn usage(&self) -> f64 {
-        self.coordinator.pool.get_usage()
+        self.coordinator.usage()
     }
 
     pub fn get_num_free_blocks(&self) -> usize {
@@ -236,7 +243,7 @@ impl KvCacheManager {
         };
         if args.full_sequence_must_fit {
             let full = req.num_tokens().min(self.max_model_len);
-            let needed = self.coordinator.get_num_blocks_to_allocate(
+            let Some(needed) = self.coordinator.get_num_blocks_to_allocate(
                 id,
                 full,
                 new_computed,
@@ -244,7 +251,10 @@ impl KvCacheManager {
                 num_local_computed_tokens,
                 full,
                 true,
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
             if needed + watermark_blocks > self.coordinator.get_num_free_blocks() as i64 {
                 return Ok(None);
             }
@@ -256,7 +266,7 @@ impl KvCacheManager {
             id,
             total_computed_tokens.saturating_sub(req.num_in_flight_tokens),
         );
-        let needed = self.coordinator.get_num_blocks_to_allocate(
+        let Some(needed) = self.coordinator.get_num_blocks_to_allocate(
             id,
             num_tokens_need_slot,
             new_computed,
@@ -264,7 +274,10 @@ impl KvCacheManager {
             num_local_computed_tokens,
             num_tokens_main_model,
             false,
-        )?;
+        )?
+        else {
+            return Ok(None);
+        };
         let available = self.coordinator.get_num_free_blocks() as i64 - args.reserved_blocks as i64;
         if needed + watermark_blocks > available {
             return Ok(None);
@@ -305,12 +318,18 @@ impl KvCacheManager {
     /// The tokens the request's own blocks cache: per cacheable group the
     /// last cached block's tokens, the least over the groups.
     pub fn estimate_cached_tokens(&self, request_id: &str) -> usize {
-        let pool = &self.coordinator.pool;
         let mut cached: Option<usize> = None;
-        for (group, blocks) in self.config.groups.iter().zip(self.get_blocks(request_id)) {
+        for (g, (group, blocks)) in self
+            .config
+            .groups
+            .iter()
+            .zip(self.get_blocks(request_id))
+            .enumerate()
+        {
             if !group.prefix_cacheable {
                 continue;
             }
+            let pool = self.coordinator.pool(g);
             let group_cached = blocks
                 .iter()
                 .rev()
@@ -329,12 +348,23 @@ impl KvCacheManager {
     }
 
     /// Attention blocks handed out since the last call, to be zeroed.
-    pub fn take_new_block_ids(&mut self) -> Vec<usize> {
-        self.coordinator
+    pub fn take_new_block_ids(&mut self) -> NewBlockIds {
+        let per_group = self.coordinator.has_group_pools();
+        let taken = self
+            .coordinator
             .managers
             .iter_mut()
-            .flat_map(|m| m.take_new_block_ids())
-            .collect()
+            .map(SingleTypeManager::take_new_block_ids);
+        if per_group {
+            NewBlockIds::PerGroup(
+                taken
+                    .enumerate()
+                    .filter(|(_, ids)| !ids.is_empty())
+                    .collect(),
+            )
+        } else {
+            NewBlockIds::Shared(taken.flatten().collect())
+        }
     }
 
     /// Boundary states cached since the last call, per request in order
@@ -357,12 +387,19 @@ impl KvCacheManager {
     }
 
     pub fn snapshot(&self) -> ManagerSnapshot {
-        let pool = &self.coordinator.pool;
-        let blocks = pool
-            .blocks()
+        let pools = self
+            .coordinator
+            .pools()
             .iter()
-            .filter(|b| !b.is_null && (b.ref_cnt > 0 || b.block_hash.is_some()))
-            .map(|b| (b.block_id, b.ref_cnt, b.block_hash_num_tokens))
+            .map(|pool| PoolSnapshot {
+                free_order: pool.free_order(),
+                blocks: pool
+                    .blocks()
+                    .iter()
+                    .filter(|b| !b.is_null && (b.ref_cnt > 0 || b.block_hash.is_some()))
+                    .map(|b| (b.block_id, b.ref_cnt, b.block_hash_num_tokens))
+                    .collect(),
+            })
             .collect();
         let groups = self
             .coordinator
@@ -393,11 +430,7 @@ impl KvCacheManager {
                 }
             })
             .collect();
-        ManagerSnapshot {
-            free_order: pool.free_order(),
-            blocks,
-            groups,
-        }
+        ManagerSnapshot { pools, groups }
     }
 }
 
@@ -418,6 +451,7 @@ mod tests {
         };
         let config = KvCacheConfig {
             num_blocks: 32,
+            num_blocks_per_group: None,
             groups: vec![
                 group(GroupKind::Mamba { align: true }, "gdn"),
                 group(GroupKind::FullAttention, "fa"),
@@ -454,7 +488,7 @@ mod tests {
         let block = mgr.get_blocks(&req.request_id)[0][2];
         (
             block,
-            mgr.coordinator.pool.block(block).block_hash_num_tokens,
+            mgr.coordinator.pool(0).block(block).block_hash_num_tokens,
         )
     }
 
@@ -511,11 +545,109 @@ mod tests {
         let fa = &mgr.get_blocks(&req.request_id)[1];
         let cached: Vec<_> = fa
             .iter()
-            .map(|&b| mgr.coordinator.pool.block(b).block_hash_num_tokens)
+            .map(|&b| mgr.coordinator.pool(0).block(b).block_hash_num_tokens)
             .collect();
         assert_eq!(
             cached,
             [Some(4), Some(8), Some(12), Some(16), Some(20), None]
         );
+    }
+
+    /// A pool per group, as the compact plan of NVFP4 KV has them: one state
+    /// block of the whole length and main blocks of 4 tokens; `states` and
+    /// `main` count the blocks besides the null blocks.
+    fn group_pools(states: usize, main: usize, caching: bool) -> Result<KvCacheManager, KvError> {
+        let config = KvCacheConfig {
+            num_blocks: states + main + 1,
+            num_blocks_per_group: Some(vec![1 + states, 1 + main]),
+            groups: vec![
+                KvCacheGroup {
+                    kind: GroupKind::Mamba { align: false },
+                    block_size: 64,
+                    prefix_cacheable: true,
+                    spec: "gdn".into(),
+                },
+                KvCacheGroup {
+                    kind: GroupKind::FullAttention,
+                    block_size: 4,
+                    prefix_cacheable: true,
+                    spec: "fa".into(),
+                },
+            ],
+            needs_kv_cache_zeroing: true,
+            gpu_block_limit: 0,
+        };
+        let settings = ManagerConfig {
+            max_model_len: 64,
+            scheduler_block_size: 64,
+            hash_block_size: 64,
+            enable_caching: caching,
+            watermark: 0.0,
+        };
+        KvCacheManager::new(config, &settings)
+    }
+
+    fn plain_request(id: &str, tokens: u32) -> Request {
+        let prompt = (100..100 + tokens).collect();
+        Request::new(id, prompt, StopParams::max_tokens(8), None, None, None)
+    }
+
+    #[test]
+    fn group_pools_number_and_report_their_own_blocks() {
+        let mut mgr = group_pools(2, 8, false).unwrap();
+        let mut req = plain_request("a", 10);
+        assert_eq!(step(&mut mgr, &mut req, 10), [vec![1], vec![1, 2, 3]]);
+        // Only attention blocks are zeroed.
+        assert_eq!(
+            mgr.take_new_block_ids(),
+            NewBlockIds::PerGroup(vec![(1, vec![1, 2, 3])])
+        );
+        assert!(mgr.take_new_block_ids().is_empty());
+        // The fuller pool counts: one of two states, three of eight blocks.
+        assert_eq!(mgr.usage(), 0.5);
+        assert_eq!(mgr.get_num_free_blocks(), 1 + 5);
+        mgr.free("a");
+        assert_eq!((mgr.usage(), mgr.get_num_free_blocks()), (0.0, 10));
+    }
+
+    #[test]
+    fn each_group_pool_limits_a_request() {
+        // One state, room for many main blocks: the second request waits.
+        let mut mgr = group_pools(1, 8, false).unwrap();
+        let mut first = plain_request("a", 10);
+        step(&mut mgr, &mut first, 10);
+        let second = plain_request("b", 4);
+        let refused = mgr.allocate_slots(&second, 4, AllocateArgs::default());
+        assert_eq!(refused.unwrap(), None);
+        // Four main blocks: the running request gets no fifth, though the
+        // pools together have three free.
+        let mut mgr = group_pools(4, 4, false).unwrap();
+        let mut req = plain_request("a", 16);
+        step(&mut mgr, &mut req, 16);
+        assert_eq!(mgr.get_num_free_blocks(), 3);
+        req.append_output_token_ids(&[7]);
+        let refused = mgr.allocate_slots(&req, 1, AllocateArgs::default());
+        assert_eq!(refused.unwrap(), None);
+    }
+
+    #[test]
+    fn group_pools_refuse_what_they_do_not_carry() {
+        assert!(matches!(
+            group_pools(2, 8, true),
+            Err(KvError::Unsupported(_))
+        ));
+        let mut config = group_pools(2, 8, false).unwrap().config;
+        config.num_blocks_per_group = Some(vec![3]);
+        let settings = ManagerConfig {
+            max_model_len: 64,
+            scheduler_block_size: 64,
+            hash_block_size: 64,
+            enable_caching: false,
+            watermark: 0.0,
+        };
+        assert!(matches!(
+            KvCacheManager::new(config, &settings),
+            Err(KvError::Invalid(_))
+        ));
     }
 }

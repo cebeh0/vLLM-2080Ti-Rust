@@ -46,7 +46,8 @@ use std::time::Instant;
 
 use golden::sched::{
     context, finished_status, out_token, outputs_json, plan_json,
-    scheduler_config as golden_scheduler_config, state_json, Spec, Tally, ROUTES, RUN,
+    scheduler_config as golden_scheduler_config, state_json, Spec, Tally, GROUP_POOL_ROUTES,
+    GROUP_POOL_RUN, ROUTES, RUN,
 };
 use golden::{configs, golden_dir, read_json, seg_token, usize_of};
 use serde_json::{json, Value as Json};
@@ -66,7 +67,7 @@ use vllm_runner::engine_parity::{
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::plan::RankMessage;
 use vllm_runner::rank::{KvBlockCount, KvSizing, RankSetup};
-use vllm_runner::route::{Route, FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X};
+use vllm_runner::route::{Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV};
 use vllm_runner::runner::{
     profile_request_lens, profile_run_blocks, PromptLogprobs, RunnerConfig, SampledRow, StepPlan,
 };
@@ -98,7 +99,8 @@ fn route_of(name: &str) -> (Route, bool) {
         "4x262K-nocache" => (FP8_KV_4X, false),
         "3x300K" => (FP8_KV_3X, true),
         "2x524K" => (FP8_KV_2X, true),
-        "1x1M" => (FP8_KV, true),
+        "1x1M" => (FP8_KV_1X, true),
+        "1x208K-nvfp4kv" => (NVFP4_KV, false),
         other => panic!("no runner route for {other}"),
     }
 }
@@ -109,13 +111,9 @@ fn route_of(name: &str) -> (Route, bool) {
 #[test]
 fn profile_requests_spread_the_step_budget() {
     let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
-    let align_1x = Route {
-        mamba_align: true,
-        ..FP8_KV
-    };
     let expected: [(Route, &[i64]); 5] = [
         (FP8_KV, &[4096]),
-        (align_1x, &[2112]),
+        (FP8_KV_1X, &[2112]),
         (FP8_KV_2X, &[2048, 2048]),
         (FP8_KV_3X, &[1365, 1365, 1366]),
         (FP8_KV_4X, &[1024, 1024, 1024, 1024]),
@@ -162,16 +160,13 @@ fn profile_requests_spread_the_step_budget() {
 #[test]
 fn scheduler_settings_follow_the_runner_layout() {
     let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
-    let dir = golden_dir(RUN);
-    for name in ROUTES {
-        let cfg = read_json(&dir.join(name).join("config.json"));
+    let runs = ROUTES.iter().map(|&name| (RUN, name));
+    // The route's own counts: the second golden plans two sequences.
+    for (run, name) in runs.chain([(GROUP_POOL_RUN, GROUP_POOL_ROUTES[0])]) {
+        let cfg = read_json(&golden_dir(run).join(name).join("config.json"));
         let (route, caching) = route_of(name);
         assert_eq!(cfg["prefix_caching"], caching, "{name}: prefix caching");
         let num_blocks = usize_of(&cfg["num_blocks"]);
-        let KvPlan::Shared { num_blocks: ours } = route.kv_plan else {
-            panic!("{name}: the route has no shared pool");
-        };
-        assert_eq!(ours, num_blocks, "{name}: blocks of the route");
         let layout = KvLayout::new(
             &config,
             TpRank::new(0, 2).unwrap(),
@@ -180,10 +175,14 @@ fn scheduler_settings_follow_the_runner_layout() {
             route.kv_cache_dtype,
         )
         .unwrap();
-        let (kv, settings) = kv_cache_config(&layout, num_blocks, caching).unwrap();
+        let (kv, settings) = kv_cache_config(&layout, route.kv_plan, caching).unwrap();
         let (ref_kv, ref_settings) = configs(&cfg, num_blocks);
         assert_eq!(settings, ref_settings, "{name}: manager settings");
-        assert_eq!(kv.num_blocks, ref_kv.num_blocks);
+        assert_eq!(
+            (kv.num_blocks, &kv.num_blocks_per_group),
+            (ref_kv.num_blocks, &ref_kv.num_blocks_per_group),
+            "{name}: blocks of the route"
+        );
         assert_eq!(kv.needs_kv_cache_zeroing, ref_kv.needs_kv_cache_zeroing);
         assert_eq!(kv.gpu_block_limit, ref_kv.gpu_block_limit);
         assert_eq!(kv.groups.len(), ref_kv.groups.len(), "{name}: groups");
@@ -1095,8 +1094,10 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
             for scenario in scenarios {
                 let path = rdir.join(format!("{scenario}.json"));
                 let golden = read_json(&path);
-                let (kv, settings) =
-                    kv_cache_config(&layout, usize_of(&golden["num_blocks"]), caching)?;
+                let plan = KvPlan::Shared {
+                    num_blocks: usize_of(&golden["num_blocks"]),
+                };
+                let (kv, settings) = kv_cache_config(&layout, plan, caching)?;
                 let scheduler = Scheduler::new(
                     scheduler_config(&route, usize_of(&golden["threshold"]))?,
                     kv,

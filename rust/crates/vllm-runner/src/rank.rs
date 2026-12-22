@@ -30,7 +30,7 @@ use crate::request::RouteSampling;
 use crate::route::Route;
 use crate::runner::{profile_run_blocks, Runner, RunnerConfig};
 
-/// The blocks of a rank's shared KV pool.
+/// The blocks of a rank's KV pool.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum KvBlockCount {
     /// The route's plan (the reference's counts of the parity runs).
@@ -38,7 +38,9 @@ pub enum KvBlockCount {
     /// The same count on every rank, as `--kv-cache-memory-bytes` fixes
     /// it in the reference.
     Fixed(usize),
-    /// Measured from each rank's memory with `gpu_memory_utilization`.
+    /// Measured from each rank's memory with `gpu_memory_utilization`. The
+    /// compact plan's counts are fixed: the measure only checks that they
+    /// fit.
     Measured { gpu_memory_utilization: f64 },
 }
 
@@ -58,9 +60,10 @@ pub struct MemoryProfile {
     pub peak_headroom: i64,
     /// `available_kv_cache_memory_bytes`.
     pub available: i64,
-    /// Bytes of a block of the shared pool.
+    /// Bytes of a block of a shared pool.
     pub page_bytes: i64,
-    /// This rank's count; the pool gets the smallest of all ranks.
+    /// The blocks of a shared pool that `available` holds; the pool gets
+    /// the smallest count of all ranks.
     pub num_blocks: usize,
 }
 
@@ -237,7 +240,7 @@ impl RankSetup<'_> {
                 (KvPlan::Shared { num_blocks }, None)
             }
             (
-                KvPlan::Shared { .. },
+                plan,
                 KvBlockCount::Measured {
                     gpu_memory_utilization,
                 },
@@ -250,16 +253,28 @@ impl RankSetup<'_> {
                         comm: &comm,
                         dcp: dcp.as_ref(),
                         layout: &layout,
+                        plan,
                         config: &config,
                         device: device_index,
                     },
                     init,
                     gpu_memory_utilization,
                 )?;
-                let counts = self.group.all_gather_u64(profile.num_blocks as u64)?;
-                let least = counts.into_iter().min().unwrap_or(0) as usize;
-                let num_blocks = aot_block_count(least);
-                (KvPlan::Shared { num_blocks }, Some(profile))
+                let least = |own: u64| -> Result<u64> {
+                    let all = self.group.all_gather_u64(own)?;
+                    Ok(all.into_iter().min().unwrap_or(0))
+                };
+                let plan = match plan {
+                    KvPlan::Shared { .. } => KvPlan::Shared {
+                        num_blocks: aot_block_count(least(profile.num_blocks as u64)? as usize),
+                    },
+                    KvPlan::Compact => {
+                        let budget = least(profile.available.max(0).unsigned_abs())?;
+                        layout.check_compact_budget(i64::try_from(budget).unwrap_or(i64::MAX))?;
+                        plan
+                    }
+                };
+                (plan, Some(profile))
             }
             (plan, blocks, _) => {
                 return Err(Error::new(format!(
@@ -296,12 +311,14 @@ struct MeasureInputs<'a, 'm, 'w, 'c> {
     comm: &'m TpCommunicator,
     dcp: Option<&'m GroupCommunicator>,
     layout: &'a KvLayout,
+    plan: KvPlan,
     config: &'a RunnerConfig,
     device: i32,
 }
 
 /// `determine_available_memory` of one rank: a runner on a pool just large
-/// enough for [`Runner::profile_run`] runs it, and the blocks are what
+/// enough for [`Runner::profile_run`] (with the compact plan on its own
+/// pools, whose sizes are fixed) runs it, and the blocks are what
 /// the requested memory leaves after the memory taken since `init` and the
 /// run's peak above what stayed allocated (`memory_profiling`). The
 /// profile pool's own bytes come off the peak: the pool the rank then gets
@@ -322,11 +339,14 @@ fn measure_kv_blocks(
     cuda::synchronize(device)?;
     cuda::empty_cache()?;
     cuda::reset_peak_memory_stats(device)?;
-    let kv = KvCache::for_profile_run(
-        inputs.rt,
-        inputs.layout.clone(),
-        profile_run_blocks(inputs.config, inputs.layout)?,
-    )?;
+    let layout = inputs.layout.clone();
+    let kv = match inputs.plan {
+        KvPlan::Shared { .. } => {
+            let blocks = profile_run_blocks(inputs.config, inputs.layout)?;
+            KvCache::for_profile_run(inputs.rt, layout, blocks)?
+        }
+        KvPlan::Compact => KvCache::new(inputs.rt, layout, inputs.plan)?,
+    };
     let profile_kv = kv.bytes();
     {
         let mut runner = Runner::new(

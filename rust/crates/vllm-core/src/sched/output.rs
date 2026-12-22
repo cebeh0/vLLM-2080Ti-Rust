@@ -8,7 +8,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::kv::KvBlocks;
+use crate::kv::{KvBlocks, NewBlockIds};
 use crate::request::{FinishReason, PrefillStats, StopReason};
 
 /// A request scheduled for the first time, or again after a preemption
@@ -51,7 +51,7 @@ pub struct SchedulerOutput {
     pub finished_req_ids: BTreeSet<String>,
     /// Attention blocks allocated in this step, to be zeroed before use;
     /// `None` when there are none or the cache needs no zeroing.
-    pub new_block_ids_to_zero: Option<Vec<usize>>,
+    pub new_block_ids_to_zero: Option<NewBlockIds>,
 }
 
 /// The worker's answer to a plan: per row, the tokens sampled (none for a
