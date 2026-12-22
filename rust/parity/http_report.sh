@@ -7,7 +7,9 @@
 #   pass-1, pass-2   compare.py against the first reference run (token ids and
 #                    top logprobs, bitwise), and with several reference runs
 #                    spread.py: bitwise up to the QSA indexer budget, above it
-#                    against the references' spread among each other
+#                    against the references' spread among each other. The INT4
+#                    reference repeats itself at no length (BEFUND-PHASE3.md,
+#                    block 10), so there the spread counts at every length
 #   answers          http_compare.py against the reference runs of its route
 #   metrics          the counters of /metrics after every step, likewise
 #   launcher checks  the lines of both runs that are not "ok"
@@ -47,6 +49,8 @@ same_route() {
   done
 }
 
+BUDGET=()
+[[ $(route_of "$RUN") != int4* ]] || BUDGET=(--budget 0)
 for pass in pass-1 pass-2; do
   [[ -e $RUN/$pass.jsonl && -e $REF/$pass.jsonl ]] || continue
   others=()
@@ -57,7 +61,7 @@ for pass in pass-1 pass-2; do
     echo "== $pass: equal to ${REF##*/}, for information"
     python3 -I "$HERE/compare.py" "$RUN/$pass.jsonl" "$REF/$pass.jsonl" | tail -n 3
     step "$pass: against ${#others[@]} reference runs" \
-      python3 -I "$HERE/spread.py" "$RUN/$pass.jsonl" "${others[@]}"
+      python3 -I "$HERE/spread.py" "${BUDGET[@]}" "$RUN/$pass.jsonl" "${others[@]}"
   else
     step "$pass" python3 -I "$HERE/compare.py" "$RUN/$pass.jsonl" "$REF/$pass.jsonl"
   fi

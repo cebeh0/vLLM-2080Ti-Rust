@@ -105,16 +105,23 @@ def compare(a: dict, b: dict) -> tuple[str, str]:
 
 def shape(value):
     """The fields of a JSON value with the types of their values; a list
-    counts as the kinds of its elements."""
+    counts as the kinds of its elements, and so does an object with tokens as
+    its keys (`top_logprobs` of a completion, `prompt_logprobs`)."""
     if isinstance(value, dict):
+        if value and (all(isinstance(v, float) for v in value.values()) or all(k.isdigit() for k in value)):
+            return {"<token>": kinds(value.values())}
         return {k: shape(v) for k, v in value.items()}
     if isinstance(value, list):
-        kinds = []
-        for kind in map(shape, value):
-            if kind not in kinds:
-                kinds.append(kind)
-        return sorted(kinds, key=repr)
+        return kinds(value)
     return type(value).__name__
+
+
+def kinds(values) -> list:
+    found = []
+    for kind in map(shape, values):
+        if kind not in found:
+            found.append(kind)
+    return sorted(found, key=repr)
 
 
 def same_shape(a: dict, b: dict) -> bool:
