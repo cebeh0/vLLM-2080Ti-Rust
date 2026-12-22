@@ -4,7 +4,7 @@
 
 [package]
 name = "vllm-media"
-description = "Images of a request (vLLM's multimodal/media and the image processor of the checkpoint): PNG, JPEG, WebP, GIF and BMP decoders, EXIF orientation, resizing and patches"
+description = "Images of a request (vLLM's multimodal/media and the image processor of the checkpoint): loading by URL, PNG, JPEG, WebP, GIF and BMP decoders, EXIF orientation, resizing and patches"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,8 +12,12 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64 = "0.22"
+# TLS for images behind https, with ring as the only provider.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 vllm-sys = { path = "../vllm-sys" }
+vllm-text = { path = "../vllm-text" }
 
 [dev-dependencies]
 sha2 = "0.10"

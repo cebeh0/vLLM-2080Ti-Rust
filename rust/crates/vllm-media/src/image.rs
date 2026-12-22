@@ -25,6 +25,7 @@ mod webp;
 
 use exif::Notes;
 use file::Raised;
+pub(crate) use inflate::{crc32, Inflate, Status};
 use raster::{Raster, Transparency};
 
 /// Pillow's `2 * MAX_IMAGE_PIXELS`: more pixels are a decompression bomb.
@@ -101,9 +102,20 @@ trait Reader {
     fn info(&self) -> &Info;
 }
 
-/// What `ImageMediaIO.load_bytes` makes of a file.
+/// What `ImageMediaIO.load_bytes` makes of a file without limits.
 pub fn decode(data: &[u8]) -> Result<Image, ImageError> {
+    decode_within(data, |_, _| Ok(()))
+}
+
+/// The same with a look at the width and the height before the pixels are
+/// read. The text of an error of `check` becomes that of the image.
+pub(crate) fn decode_within(
+    data: &[u8],
+    check: impl FnOnce(u32, u32) -> Result<(), String>,
+) -> Result<Image, ImageError> {
     let mut reader = open(data)?;
+    let (width, height) = reader.size();
+    check(width, height).map_err(Raised::Value)?;
     // `exif_transpose`, whose errors are ignored
     let turn = match reader.load() {
         Ok(()) => reader.info().notes.turn(),
@@ -133,6 +145,10 @@ fn open(data: &[u8]) -> Result<Box<dyn Reader + '_>, ImageError> {
         png::Png::open(data).map(|reader| Box::new(reader) as _)
     } else if webp::accepts(data) {
         webp::WebP::open(data).map(|reader| Box::new(reader) as _)
+    } else if let Some(format) = other_format(data) {
+        Err(Raised::Value(format!(
+            "Unsupported image format {format}. This server reads PNG, JPEG, WebP, GIF and BMP."
+        )))
     } else {
         Err(Raised::syntax("no format of ours"))
     };
@@ -144,6 +160,35 @@ fn open(data: &[u8]) -> Result<Box<dyn Reader + '_>, ImageError> {
         Err(raised) if raised.declines() => Err(Raised::os("cannot identify image file").into()),
         Err(raised) => Err(raised.into()),
     }
+}
+
+/// Formats that Pillow reads and this server does not, as far as their start
+/// tells them.
+fn other_format(data: &[u8]) -> Option<&'static str> {
+    const STARTS: [(&[u8], &str); 14] = [
+        (b"II*\0", "TIFF"),
+        (b"MM\0*", "TIFF"),
+        (b"II+\0", "TIFF"),
+        (b"MM\0+", "TIFF"),
+        (b"\xff\x4f\xff\x51", "JPEG 2000"),
+        (b"\0\0\0\x0cjP  \r\n\x87\n", "JPEG 2000"),
+        (b"\0\0\x01\0", "ICO"),
+        (b"\0\0\x02\0", "CUR"),
+        (b"8BPS", "PSD"),
+        (b"DDS ", "DDS"),
+        (b"icns", "ICNS"),
+        (b"qoif", "QOI"),
+        (b"%!PS", "EPS"),
+        (b"\x59\xa6\x6a\x95", "Sun raster"),
+    ];
+    if let Some((_, name)) = STARTS.iter().find(|(start, _)| data.starts_with(start)) {
+        return Some(name);
+    }
+    if data.get(4..8) == Some(b"ftyp") {
+        return matches!(data.get(8..12)?, b"avif" | b"avis" | b"mif1" | b"msf1").then_some("AVIF");
+    }
+    let is_pnm = matches!(data, [b'P', b'1'..=b'7', space, ..] if space.is_ascii_whitespace());
+    is_pnm.then_some("PNM")
 }
 
 /// `_decompression_bomb_check`

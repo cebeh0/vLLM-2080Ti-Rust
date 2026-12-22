@@ -199,6 +199,7 @@ pub(crate) struct Inflate {
     window: Vec<u8>,
     written: u64,
     adler: (u32, u32),
+    raw: bool,
 }
 
 impl Inflate {
@@ -222,7 +223,26 @@ impl Inflate {
             window: vec![0; WINDOW],
             written: 0,
             adler: (1, 0),
+            raw: false,
         }
+    }
+
+    /// `inflateInit2(-15)`: neither the header nor the checksum of zlib.
+    pub(crate) fn raw() -> Self {
+        Self {
+            state: State::Type,
+            raw: true,
+            ..Self::new()
+        }
+    }
+
+    pub(crate) fn is_done(&self) -> bool {
+        self.state == State::Done
+    }
+
+    /// `Z_NEED_DICT`
+    pub(crate) fn needs_dictionary(&self) -> bool {
+        self.state == State::Dictionary && self.bits >= 32
     }
 
     /// `inflate(Z_NO_FLUSH)`: reads from `input` and writes to `out` until one
@@ -340,7 +360,7 @@ impl Inflate {
                 State::Type => {
                     if self.last {
                         self.drop_bits(self.bits & 7);
-                        self.state = State::Check;
+                        self.state = if self.raw { State::Done } else { State::Check };
                         continue;
                     }
                     if !self.fill(input, 3) {
@@ -637,6 +657,31 @@ fn distance(symbol: u16) -> Option<(u16, u8)> {
 }
 
 /// `zlib.decompressobj().decompress(data, limit)`
+/// zlib's `crc32`: goes on from the sum of what came before, first 0.
+pub(crate) fn crc32(crc: u32, data: &[u8]) -> u32 {
+    const TABLE: [u32; 256] = {
+        let mut table = [0; 256];
+        let mut i = 0;
+        while i < 256 {
+            let mut value = i as u32;
+            let mut bit = 0;
+            while bit < 8 {
+                value = if value & 1 == 1 {
+                    value >> 1 ^ 0xedb8_8320
+                } else {
+                    value >> 1
+                };
+                bit += 1;
+            }
+            table[i] = value;
+            i += 1;
+        }
+        table
+    };
+    let step = |crc: u32, &byte: &u8| crc >> 8 ^ TABLE[usize::from(crc as u8 ^ byte)];
+    !data.iter().fold(!crc, step)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Unpacked {
     Data(Vec<u8>),
@@ -656,9 +701,7 @@ pub(crate) fn unpack(data: &[u8], limit: usize) -> Unpacked {
         out.truncate(start + written);
         match status {
             Status::Error => return Unpacked::Error,
-            Status::More if inflate.state == State::Dictionary && inflate.bits >= 32 => {
-                return Unpacked::Error
-            }
+            Status::More if inflate.needs_dictionary() => return Unpacked::Error,
             Status::End => return Unpacked::Data(out),
             Status::More if !full => return Unpacked::Data(out),
             Status::More if out.len() == limit => {

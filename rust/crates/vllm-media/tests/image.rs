@@ -230,7 +230,7 @@ fn pattern(width: usize, height: usize) -> Image {
                 let noise = (x * 7919 + y * 104_729 + c * 1_299_709) * 2_654_435_761;
                 let noise = (noise & 0xffff_ffff) >> 27;
                 let edges = (x / 9 + y / 7) % 2 * 90;
-                rgb.push(((x * (3 + c) >> 1) + (y * 5 >> 2) + edges + noise) as u8);
+                rgb.push((((x * (3 + c)) >> 1) + ((y * 5) >> 2) + edges + noise) as u8);
             }
         }
     }

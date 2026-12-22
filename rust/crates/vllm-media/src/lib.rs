@@ -7,7 +7,12 @@
 //!
 //! The reference reads images with Pillow. Its pixels are the ones the model
 //! sees, so [`image`] follows Pillow's readers and the libraries they use
-//! step by step, also where a file is damaged.
+//! step by step, also where a file is damaged. [`load`] gets the files, from
+//! the request itself or over HTTP.
 
+mod http;
 pub mod image;
+pub mod load;
 pub mod processor;
+mod unpack;
+mod url;

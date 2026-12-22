@@ -7,7 +7,7 @@
 
 use super::exif::Xmp;
 use super::file::{repr, u16be, u32be, File, Raised};
-use super::inflate::{unpack, Inflate, Status, Unpacked};
+use super::inflate::{crc32, unpack, Inflate, Status, Unpacked};
 use super::raster::{Colors, Mode, Raster, Transparency};
 use super::{truncated, Info, Reader, BLOCK};
 
@@ -392,7 +392,7 @@ impl<'a> Png<'a> {
     fn check(&mut self, name: Name, content: &[u8]) -> Result<(), Raised> {
         let want = u32be(self.file.read(4), 0)
             .map_err(|_| Raised::syntax("broken PNG file (incomplete checksum)"))?;
-        if crc32(&name, content) != want {
+        if crc32(crc32(0, &name), content) != want {
             return Err(Raised::syntax("broken PNG file (bad header checksum)"));
         }
         Ok(())
@@ -786,37 +786,13 @@ fn palette_transparency(s: &[u8]) -> Transparency {
     Transparency::Alphas(s.to_vec())
 }
 
-fn crc32(name: &[u8], content: &[u8]) -> u32 {
-    const TABLE: [u32; 256] = {
-        let mut table = [0; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut value = i as u32;
-            let mut bit = 0;
-            while bit < 8 {
-                value = if value & 1 == 1 {
-                    value >> 1 ^ 0xedb8_8320
-                } else {
-                    value >> 1
-                };
-                bit += 1;
-            }
-            table[i] = value;
-            i += 1;
-        }
-        table
-    };
-    let step = |crc: u32, &byte: &u8| crc >> 8 ^ TABLE[usize::from(crc as u8 ^ byte)];
-    !name.iter().chain(content).fold(!0, step)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn checksums() {
-        assert_eq!(crc32(b"IEND", b""), 0xae42_6082);
+        assert_eq!(crc32(0, b"IEND"), 0xae42_6082);
     }
 
     #[test]
