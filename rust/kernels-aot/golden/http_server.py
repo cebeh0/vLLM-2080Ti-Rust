@@ -1465,6 +1465,31 @@ def image_bodies(rng, site, count):
             for path in ("/v1/chat/completions", "/tokenize"):
                 yield path, {"messages": [{"role": "user", "content": content}], **ids, **more}
                 yield path, {"messages": [{"role": "user", "content": content}, {"role": "assistant", "content": "h"}], **ids, **more}
+    # Parts with nothing in them, with a type that does not fit their key, and
+    # forms of reasoning and of calls that only the reading of a chat refuses.
+    keys = {"text": "text", "input_text": "text", "output_text": "text", "refusal": "refusal", "thinking": "thinking", "tool_reference": "name",
+            "prompt_embeds": "data", "image_embeds": "image_embeds", "audio_embeds": "audio_embeds", "video_embeds": "video_embeds", "input_audio": "input_audio"}
+    empty = [{"type": kind, **more} for kind, key in keys.items() for more in ({}, {key: None}, {key: ""}, {key: "AA"}, {key: 5}, {key: "AA", "uuid": "u"}, {key: None, "uuid": "u"})]
+    empty += [{**kind, "audio_embeds": "AA", **more} for kind in ({}, {"type": None}, {"type": "video_embeds"}, {"type": "audio_embeds"}, {"type": "x"}, {"type": "text"})
+              for more in ({}, {"uuid": "u"}, {"video_embeds": "AA"}, {"video_embeds": "AA", "uuid": "u"}, {"tool_reference": 1, "name": "f", "uuid": "u"}, {"image_url": None, "uuid": "u"})]
+    # Of a URL that is null, the check of the request reads nothing else.
+    empty += [{"type": kind, kind: {"url": None, **more}} for kind in ("image_url", "video_url", "audio_url")
+              for more in ({}, {"detail": "auto"}, {"detail": "original"}, {"detail": "x"}, {"detail": None}, {"detail": 5}, {"extra": 1})]
+    for part in empty:
+        for role in ("user", "assistant"):
+            yield "/tokenize", {"messages": [{"role": role, "content": [part]}]}
+    for field in ("reasoning", "reasoning_content"):
+        for value in ({"type": "prompt_embeds"}, {"type": "prompt_embeds", "data": None}, {"type": "prompt_embeds", "data": ""}, {"type": "prompt_embeds", "data": "AA"},
+                      {"type": "text", "text": "x"}, {"type": "text"}, {"data": "AA"}, {}, [{"type": "text", "text": "x"}], "x", "", None, 5):
+            yield "/tokenize", {"messages": [{"role": "assistant", "content": "a", field: value}, {"role": "user", "content": "b"}]}
+    function = {"name": "f", "arguments": "{\"a\": 1}"}
+    for calls in ([{"id": "1", "function": function}], [{"id": "1", "type": "function", "function": function}], [{"id": "1", "type": None, "function": function}],
+                  [{"id": "1", "type": "custom", "function": function}], [{"id": "1", "type": "function"}], [{"id": "1", "type": "function", "function": None}],
+                  [{"id": "1", "type": "custom", "custom": {"name": "f", "input": "x"}}], [{"type": "function", "function": function}], [{}], ["x"], [None], [], None, "x", "", 5, {},
+                  {"function": function}, [{"id": "1", "type": "function", "function": function}, {"id": "2", "function": {"name": "g"}}]):
+        for role in ("assistant", "user", "tool"):
+            for more in ({}, {"tool_call_id": "1"}):
+                yield "/tokenize", {"messages": [{"role": "user", "content": "a"}, {"role": role, "content": "b", "tool_calls": calls, **more}, {"role": "tool", "tool_call_id": "1", "content": "c"}]}
     # Truncated from the left, a prompt can lose its placeholders and keep a
     # text that looks like one.
     look = "<|image_pad|>"

@@ -208,6 +208,14 @@ fn compare(
 ) -> Result<String, String> {
     let status = exchange.status;
     let got = exchange.text();
+    // With a `uuid`, audio that is no object gets past the check of the request
+    // and breaks the reference. The port takes no audio in any form.
+    let crash = json!(
+        r#"{"error":{"message":"'str' object has no attribute 'get'","type":"InternalServerError","param":null,"code":500}}"#
+    );
+    if status == 400 && case["chunks"][0] == crash && got.contains("At most 0 audio(s)") {
+        return Ok("400 for 500".into());
+    }
     if Some(u64::from(status)) != case["status"].as_u64() {
         return Err(format!("status {status}: {got}"));
     }
@@ -236,7 +244,7 @@ fn images_must_fit_into_the_encoder_cache() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _context = runtime.enter();
-    let cases = lines(NAME, 1195);
+    let cases = lines(NAME, 1603);
     let mut config = config_of("launcher", &cases[0]);
     config.media.encoder_cache_size = 63;
     let (service, inbox) = start(config, &route());
@@ -263,7 +271,7 @@ fn videos_are_refused() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _context = runtime.enter();
-    let cases = lines(NAME, 1195);
+    let cases = lines(NAME, 1603);
     let mut config = config_of("launcher", &cases[0]);
     config.media.limits.video = 1;
     let (service, inbox) = start(config, &route());
@@ -285,7 +293,7 @@ fn the_usage_counts_the_tokens_of_images() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _context = runtime.enter();
-    let cases = lines(NAME, 1195);
+    let cases = lines(NAME, 1603);
     let (service, inbox) = start(config_of("launcher", &cases[0]), &route());
     let site = Site::start(&cases[0]["answers"]);
     let server = Server { service, inbox };
@@ -328,7 +336,7 @@ fn chats_with_images() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     // The images load on its threads.
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let cases = lines(NAME, 1195);
+    let cases = lines(NAME, 1603);
     let site = Site::start(&cases[0]["answers"]);
     let route = route();
     let seen = Mutex::new(BTreeMap::<String, usize>::new());

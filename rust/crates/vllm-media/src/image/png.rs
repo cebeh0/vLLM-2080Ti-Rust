@@ -300,8 +300,6 @@ enum Chunk<'a> {
 
 pub(super) struct Png<'a> {
     file: File<'a>,
-    /// A chunk that was read ahead: its name, place and length.
-    queue: Option<(Name, usize, usize)>,
     size: (u32, u32),
     layout: Option<(Mode, Samples)>,
     palette: Option<&'a [u8]>,
@@ -327,7 +325,6 @@ impl<'a> Png<'a> {
     pub(super) fn open(data: &'a [u8]) -> Result<Self, Raised> {
         let mut png = Self {
             file: File::new(data),
-            queue: None,
             size: (0, 0),
             layout: None,
             palette: None,
@@ -368,24 +365,14 @@ impl<'a> Png<'a> {
 
     /// `ChunkStream.read`
     fn next_chunk(&mut self) -> Result<(Name, usize, usize), Raised> {
-        let (name, pos, length) = match self.queue.take() {
-            Some(chunk) => {
-                self.file.pos = chunk.1;
-                chunk
+        let head = self.file.read(8);
+        let length = u32be(head, 0)? as usize;
+        match Name::try_from(&head[4..]) {
+            Ok(name) if name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') => {
+                Ok((name, self.file.pos, length))
             }
-            None => {
-                let head = self.file.read(8);
-                let length = u32be(head, 0)? as usize;
-                match head[4..].try_into() {
-                    Ok(name) => (name, self.file.pos, length),
-                    Err(_) => return Err(broken_name(&head[4..])),
-                }
-            }
-        };
-        if !name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') {
-            return Err(broken_name(&name));
+            _ => Err(broken_name(&head[4..])),
         }
-        Ok((name, pos, length))
     }
 
     /// `ChunkStream.crc`
@@ -628,10 +615,9 @@ impl<'a> Png<'a> {
                     self.chunk(name, pos, length)?;
                     self.left = length - 4;
                 }
-                _ => {
-                    self.queue = Some((name, pos, length));
-                    return Ok(&[]);
-                }
+                // Pillow keeps this chunk for later, but without all of the
+                // image data there is no later.
+                _ => return Ok(&[]),
             }
         }
         let size = self.left.min(BLOCK);
