@@ -760,7 +760,7 @@ Die Kriterien „mit vier GPUs“ (A6 wie in den Phasen 2 und 3) sind nicht erre
 3. **Nicht gegen die Referenz geprüft:**
    - die Abschnitte von `KVBlockZeroer` mit DCP (§6.4);
    - Wirkungen des Warm-ups über die Variante der DCP-Korrektur hinaus (§8.3).
-4. **Aus Phase 3 weiter unentschieden:** `GPU_UTIL=0.95` und das Streuungskriterium unter 2 048 Token für INT4 ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8, Punkte 1 und 2).
+4. **Aus Phase 3 weiter unentschieden:** `GPU_UTIL=0.95` und das Streuungskriterium unter 2 048 Token für INT4 ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8, Punkte 1 und 2). Entschieden am 2026-12-23: bestätigt ([PLAN-PHASE6](PLAN-PHASE6.md) §9, Frage 6).
 
 ### Übertrag in spätere Phasen
 

@@ -577,7 +577,7 @@ Der Nutzer hat Phase 3 am 2026-12-21 abgeschlossen. Grundlage ist der Stand von 
 | Stoppkriterien wie in der Referenz | erfüllt für die Kriterien der Engine (`check_stop`). Stopp-Strings kommen laut Entscheidung 2 in Phase 5 | `vllm-runner/src/stop.rs`, Baustein 7 |
 | FP8-KV (diese Route) | erfüllt: Phase 2 und der Paritätssatz von Baustein 8 laufen auf dieser Route | Baustein 8 |
 | NVFP4-KV (2 × T10) | Parität gemessen in `safe` ohne Spec-Decode, auf 2 × 2080 Ti: bis 2 048 Token 32/32 bitgleich, darüber 17/17 in der Streuung. Die Einstellung lässt der Launcher der Referenz nicht zu (Sperre nur in der Paritätskopie umgangen). Auf 2 × T10 nicht validiert | Baustein 9 |
-| INT4 W4A16 (2 × T10) | Parität auf 2 × 2080 Ti: Der Port liegt bei jeder Kontextlänge in der Streuung der Referenz (`spread.py --budget 0`: PASS). Bitgleich geht nicht, weil die Referenz selbst nicht deterministisch ist. Gemessen mit `GPU_UTIL=0.95`; dieser Wert und das Kriterium sind noch nicht bestätigt (Punkte 1 und 2 unten). Auf 2 × T10 nicht validiert | Baustein 10 |
+| INT4 W4A16 (2 × T10) | Parität auf 2 × 2080 Ti: Der Port liegt bei jeder Kontextlänge in der Streuung der Referenz (`spread.py --budget 0`: PASS). Bitgleich geht nicht, weil die Referenz selbst nicht deterministisch ist. Gemessen mit `GPU_UTIL=0.95`; dieser Wert und das Kriterium sind seit dem 2026-12-23 bestätigt (Punkte 1 und 2 unten). Auf 2 × T10 nicht validiert | Baustein 10 |
 | FP8-Gewichte (4 × T10) | nicht validiert. Umformung und Kernelweg der Experten sind gegen Golden-Daten der Referenz geprüft: Umformung bitgleich, Ausgänge so weit wie Referenz gegen Referenz | Baustein 11 |
 | Routen ohne Zielhardware behalten „nicht validiert“ | erfüllt: NVFP4-KV, INT4 und FP8 tragen den Status | Bausteine 9 bis 11 |
 | `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` | grün über den ganzen Workspace: 135 Tests, auf ki-rig im Referenz-Container (2026-12-21) | `~/rustport/logs/p3-fp8-ws.log` |
@@ -586,7 +586,7 @@ Der Nutzer hat Phase 3 am 2026-12-21 abgeschlossen. Grundlage ist der Stand von 
 
 ### Beim Abschluss offen
 
-Diese Punkte warten weiter auf die Entscheidung des Nutzers. Bis dahin gilt die Parität von INT4 nur unter diesem Vorbehalt, und die Tensornamen des FP8-Checkpoints bleiben angenommen.
+Diese Punkte waren beim Abschluss offen. Nachtrag vom 2026-12-23: Der Nutzer hat die Punkte 1 und 2 mit dem Plan für Phase 6 bestätigt ([PLAN-PHASE6](PLAN-PHASE6.md) §9, Frage 6). Der Vorbehalt für INT4 entfällt damit.
 
 1. **`GPU_UTIL=0.95` statt 0,9685 für die INT4-Paritätsroute** (Baustein 10). Mit dem Profilwert brach der Mitschnitt mit OOM ab. Der Wert ändert nur die Größe des KV-Caches.
 2. **Kriterium für INT4.** „Innerhalb der Streuung der Referenz“ soll hier auch unter 2 048 Token gelten; A6 sieht das nur darüber vor. Grund: Die INT4-Referenz reproduziert sich bei keiner Länge, A1 und A2 teilen nur 2 975 von 11 417 Tokens.

@@ -19,11 +19,11 @@ nicht zulässt, ist die Abweichung begründet und als Freigabefrage markiert.
 | A3 | Host-Zielwerte nach `nsys` | `nsys`/`ncu` fehlen im Image und auf dem Host. Gemessen wurde mit dem Torch-Profiler (CUPTI) und `/proc` | Zielwerte unten aus dieser Messung. Eine `nsys`-Nachmessung ist optional und braucht eine Installation auf `ki-rig` |
 | A4 | Triton-Kernel je Kernel vorkompilieren oder nachbauen | Zwei Fork-Kernel haben Kontextlänge als `constexpr` (bis 4096 Varianten) | Vorkompilieren mit Aufzählung; Nachbau nur nach eigener Freigabe je Kernel |
 | A5 | Keine Python-Laufzeitabhängigkeit | Der Vorab-Build der Triton- und Humming-Kernel braucht Python, Triton 3.8.0 und NVRTC 13.0 | Python nur als **Build**-Abhängigkeit (Container-Build), nicht zur Laufzeit |
-| A6 | Phase 2: Token-IDs exakt über 50 Prompts | Die Paritätsreferenz ist gegen sich selbst nur bis 2 048 Token Kontext bitgleich. Darüber wählt `torch.ops._C.persistent_topk` die QSA-Blöcke auf SM75 nicht deterministisch. Mit fester Auswahl ist sie über alle 50 Prompts bitgleich ([BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 1) | **Gewählt am 2026-12-19 (Option A):** Bis 2 048 Token Kontext bleibt das Kriterium unverändert. Darüber prüft ein Wiedergabetest je Modul mit der aufgezeichneten Blockauswahl der Referenz, dazu ein Ende-zu-Ende-Vergleich gegen die gemessene Streuung Referenz gegen Referenz. Referenz und Port behalten `persistent_topk` |
+| A6 | Phase 2: Token-IDs exakt über 50 Prompts | Die Paritätsreferenz ist gegen sich selbst nur bis 2 048 Token Kontext bitgleich. Darüber wählt `torch.ops._C.persistent_topk` die QSA-Blöcke auf SM75 nicht deterministisch. Mit fester Auswahl ist sie über alle 50 Prompts bitgleich ([BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 1) | **Gewählt am 2026-12-19 (Option A):** Bis 2 048 Token Kontext bleibt das Kriterium unverändert. Darüber prüft ein Wiedergabetest je Modul mit der aufgezeichneten Blockauswahl der Referenz, dazu ein Ende-zu-Ende-Vergleich gegen die gemessene Streuung Referenz gegen Referenz. Referenz und Port behalten `persistent_topk`. **INT4 (entschieden am 2026-12-23):** Die Streuung gilt bei jeder Länge, weil die Referenz sich dort auch unter 2 048 Token nicht wiederholt |
 
 ## Host-Zielwerte (Vorschlag)
 
-Grundlage ist die Referenz `fast` auf `ki-rig` bei 260 W (Lauf `r1-baseline-fast`). Die Ziele gelten je Route und Modus.
+Grundlage ist die Referenz `fast` auf `ki-rig` bei 260 W (Lauf `r1-baseline-fast`). Die Ziele gelten je Route und Modus. Für den Durchsatz ist der Maßstab seit dem 2026-12-23 die Referenz vom selben Tag, abwechselnd gemessen, mit höchstens 1 % Abstand im Median ([PLAN-PHASE6.md](PLAN-PHASE6.md) §9, Frage 5).
 
 `ki-rig` bleibt bei 16 GB RAM (15 GiB nutzbar, Entscheidung vom 2026-12-19). Die Zahlen unten gelten deshalb für diese Hardware. Offen ist noch der kalte Start ohne Trace. Er wird nachgemessen, sobald GPU-Zeit frei ist.
 
@@ -108,7 +108,7 @@ Plan freigegeben am 2026-12-21: [PLAN-PHASE4.md](PLAN-PHASE4.md). Ohne vier GPUs
 
 ### Phase 5 – Scheduler und HTTP-Server
 
-Abgeschlossen am 2026-12-23, INT4 unter Vorbehalt. Ergebnis und offene Punkte: [BEFUND-PHASE5.md](BEFUND-PHASE5.md), Abschnitt 24; Kriterien und Übertrag in spätere Phasen: Abschnitt 22.
+Abgeschlossen am 2026-12-23; der Vorbehalt für INT4 ist seit dem 2026-12-23 aufgehoben ([PLAN-PHASE6.md](PLAN-PHASE6.md) §9, Frage 6). Ergebnis und offene Punkte: [BEFUND-PHASE5.md](BEFUND-PHASE5.md), Abschnitt 24; Kriterien und Übertrag in spätere Phasen: Abschnitt 22.
 
 Plan freigegeben am 2026-12-21, mit allen Vorschlägen: [PLAN-PHASE5.md](PLAN-PHASE5.md). Teil A (Engine), Teil B (Text-Frontend), Teil C (Bilder und Vision-Turm). Befund: [BEFUND-PHASE5.md](BEFUND-PHASE5.md).
 
@@ -118,7 +118,7 @@ Plan freigegeben am 2026-12-21, mit allen Vorschlägen: [PLAN-PHASE5.md](PLAN-PH
 
 ### Phase 6 – Spec-Decode, CUDA-Graphen, Startmodi
 
-Planentwurf vom 2026-12-23, zur Freigabe: [PLAN-PHASE6.md](PLAN-PHASE6.md). Gebaut ist noch nichts.
+Plan freigegeben am 2026-12-23, mit allen Vorschlägen: [PLAN-PHASE6.md](PLAN-PHASE6.md). Teil A (DFlash2 in `safe`), Teil B (`fast`), Teil C (`normal`, `aggressive`), Teil D (Abschluss für zwei Karten), Teil E (TP4 mit DCP2, nur auf eigenen Wunsch).
 
 - DFlash2 (n=7), Graphen über `at::cuda::CUDAGraph`:
   - `fast`: FULL_DECODE_ONLY

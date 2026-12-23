@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-23. **Phase 5 ist abgeschlossen** (§24), INT4 weiter unter Vorbehalt. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19, Baustein 14 (Parität mit Bildern über HTTP) in §20, Baustein 15 (Benchmarks) in §21, Baustein 16 (Status und Abnahme) in §22, der Nachtrag zum Speicherrand des Servers in §23, der Abschluss in §24. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-23. **Phase 5 ist abgeschlossen** (§24). Der Vorbehalt für INT4 ist seit dem 2026-12-23 aufgehoben ([PLAN-PHASE6](PLAN-PHASE6.md) §9, Frage 6). Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19, Baustein 14 (Parität mit Bildern über HTTP) in §20, Baustein 15 (Benchmarks) in §21, Baustein 16 (Status und Abnahme) in §22, der Nachtrag zum Speicherrand des Servers in §23, der Abschluss in §24. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -1749,14 +1749,14 @@ Workspace auf ki-rig, Stand der Crates e6f189f7b5 (letzte Änderung an den Crate
 | Bilder: Pixel und Bild-Embeddings bitgleich, Bild-Prompts bis 2 048 Token tokengleich | erfüllt auf allen Routen mit NVFP4-Gewichten: 37/37 und 40/40 Chats, in Gruppen 32/32. Bei INT4 gilt die Streuung der Referenz | §18, §19.4, §20 |
 | Status je Profil nachgeführt | erfüllt | [STATUS.md](STATUS.md) |
 
-Unter Vorbehalt steht INT4: Das Kriterium „bis 2 048 Token gleich“ ist dort nicht erreichbar, weil die Referenz sich selbst nicht wiederholt. Der Port liegt in ihrer Streuung. Ob das als Kriterium genügt, ist seit Phase 3 nicht entschieden.
+Unter Vorbehalt steht INT4: Das Kriterium „bis 2 048 Token gleich“ ist dort nicht erreichbar, weil die Referenz sich selbst nicht wiederholt. Der Port liegt in ihrer Streuung. Ob das als Kriterium genügt, war beim Abschluss nicht entschieden. Entschieden am 2026-12-23: bestätigt ([PLAN-PHASE6](PLAN-PHASE6.md) §9, Frage 6).
 
 ### 22.2 Was offen bleibt
 
 **Entscheidungen des Nutzers:**
 
 1. **Speicherrand des Servers:** entschieden am 23.12.2026, der Server schaltet erweiterbare Segmente von sich aus ein (§23.7). Ein fester Abzug oder ein kleineres `GPU_UTIL` ist nicht nötig.
-2. **INT4:** `GPU_UTIL` 0,95 statt 0,9685 in den Paritätsläufen und das Streuungskriterium unter 2 048 Token ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8).
+2. **INT4:** `GPU_UTIL` 0,95 statt 0,9685 in den Paritätsläufen und das Streuungskriterium unter 2 048 Token ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8). Entschieden am 2026-12-23: bestätigt ([PLAN-PHASE6](PLAN-PHASE6.md) §9, Frage 6).
 
 **Übertrag in spätere Phasen:**
 
@@ -1991,7 +1991,7 @@ Der Nutzer hat Phase 5 am 2026-12-23 abgeschlossen.
 
 ### Beim Abschluss offen
 
-1. **INT4** ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8): `GPU_UTIL` 0,95 statt 0,9685 in den Paritätsläufen und die Streuung der Referenz als Kriterium auch unter 2 048 Token. Beides hat der Nutzer nicht entschieden; bis dahin gilt die Parität von INT4 unter diesem Vorbehalt.
+1. **INT4** ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8): `GPU_UTIL` 0,95 statt 0,9685 in den Paritätsläufen und die Streuung der Referenz als Kriterium auch unter 2 048 Token. Beides war beim Abschluss nicht entschieden. Entschieden am 2026-12-23: bestätigt ([PLAN-PHASE6](PLAN-PHASE6.md) §9, Frage 6).
 2. **Prefill auf INT4** mit erweiterbaren Segmenten: Die Ursache des kleinen Nachteils ist nicht untersucht (§23.9).
 3. **Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich und ein kalter Start (§21).
 4. **Hardware:** Auf 2 × T10 und 4 × T10 ist nichts validiert.

@@ -3,7 +3,7 @@
 
 # Phase 6 – DFlash2, CUDA-Graphen, Startmodi: Plan
 
-Stand: 2026-12-23. **Entwurf, zur Freigabe.** Es ist noch nichts gebaut, und für den Entwurf lief nichts auf den GPUs. Grundlage sind:
+Stand: 2026-12-23. Der Nutzer hat den Plan am 2026-12-23 mit allen Vorschlägen freigegeben (Abschnitt 9). Der Plan entstand ohne GPU-Läufe. Grundlage sind:
 - der Code der Referenz v0.3.5-post8 (Python-Quellen aus dem Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Pfade unten relativ zum Paket `vllm/`);
 - `launcher.sh`, `tools/docker_runtime.sh` und `profiles/` am Tag `v0.3.5-post8`;
 - Konfiguration und Tensorliste des Draft-Checkpoints `Qwen4-35B-A3B-Dflash2`, auf ki-rig gelesen;
@@ -147,7 +147,7 @@ Sonderfälle: Nach dem letzten Prefill-Chunk wird sofort gedraftet. Bleibt einer
 - **Gesampelt:** exakt nur mit Seed, wie in Phase 3 entschieden. Mit Seed liefert auch die Referenz andere Token als ohne Draft.
 - **Blockzahl:** fest auf beiden Seiten, wie in Phase 5. Der Wert für 2 304er-Blöcke kommt aus Baustein 1.
 
-Vorschlag für die Tiefe je Route und Modus (Freigabefrage 3):
+Tiefe je Route und Modus (Entscheidung zu Frage 3):
 
 | Route | `safe` | `fast` | `normal` | `aggressive` |
 |---|---|---|---|---|
@@ -164,7 +164,7 @@ Vorschlag für die Tiefe je Route und Modus (Freigabefrage 3):
 
 - Alles für zwei Karten. Beide GPUs müssen frei sein, llama-swap bleibt dafür aus.
 - Mitschnitte, Goldens und Paritätsläufe brauchen kein 260-W-Fenster. Die Benchmarks in Baustein 18 brauchen es und starten nur nach Freigabe.
-- Echtes TP4 geht nicht. Es bleibt bei Goldens und der Simulation aus Phase 4 (Freigabefrage 4).
+- Echtes TP4 geht nicht. Es bleibt bei Goldens und der Simulation aus Phase 4 (Entscheidung zu Frage 4).
 
 ## 6. Bausteine
 
@@ -199,7 +199,7 @@ Vorschlag für die Tiefe je Route und Modus (Freigabefrage 3):
 18. **Leistungstest und Host-Zielwerte** bei 260 W, nur nach Freigabe. Dazu die bisher nicht gemessenen Größen: kalter Start, Ladezeit von libtorch, Durchsatz mit mehreren Anfragen zugleich.
 19. **Doku, Status und Abnahme** je Profil und Modus.
 
-**Teil E – TP4 mit DCP2** (Freigabefrage 4)
+**Teil E – TP4 mit DCP2** (nach der Abnahme für zwei Karten, nur auf eigenen Wunsch; Entscheidung zu Frage 4)
 
 20. Draft auf vier Rängen, Decode-Teilung des Indexers über das DCP-Paar, die DCP-Zweige der Prefill-Wege, die GDN-Einstellung aus §2.6, Speicheraufteilung der Profile. Belege wie in Phase 4: Goldens und ein simulierter Lauf.
 
@@ -207,10 +207,10 @@ Vorschlag für die Tiefe je Route und Modus (Freigabefrage 3):
 
 - `cargo clippy -- -D warnings`, `cargo fmt --check` und `cargo test` sind grün. Kein `todo!`, `unimplemented!` oder Stub.
 - **Block-Manager und Scheduler:** Schrittfolgen gleich den Goldens der Referenz, mit Annahmen, Ablehnungen, Verdrängung und Präfix-Treffern.
-- **Parität je Modus** nach §4: bis 2 048 Token gleiche Token, bitgleiche Logprobs und gleiche Annahmen je Schritt; darüber Wiedergabe und Streuung nach A6. INT4 nach Freigabefrage 6.
+- **Parität je Modus** nach §4: bis 2 048 Token gleiche Token, bitgleiche Logprobs und gleiche Annahmen je Schritt; darüber Wiedergabe und Streuung nach A6. Für INT4 gilt bei jeder Länge die Streuung der Referenz (Entscheidung zu Frage 6).
 - **Graph gegen eager im Port:** bei gleichen Formen bitgleich.
 - **HTTP:** Antworten gleich bis auf IDs, Zeitstempel und Messwerte; `profile_request.py` besteht unverändert.
-- **Host-Zielwerte** aus [PHASENPLAN.md](PHASENPLAN.md) nach Freigabefrage 5. Was nicht erreicht wird, dokumentiere ich mit Messwerten und frage nach.
+- **Host-Zielwerte** aus [PHASENPLAN.md](PHASENPLAN.md), der Durchsatz nach der Entscheidung zu Frage 5. Was nicht erreicht wird, dokumentiere ich mit Messwerten und frage nach.
 - **Kombinationen ohne Rezept** weist der Server beim Start mit einer klaren Meldung ab.
 
 ## 8. Risiken
@@ -224,7 +224,19 @@ Vorschlag für die Tiefe je Route und Modus (Freigabefrage 3):
 7. **Durchsatzziele:** Mit denselben Kerneln ist höchstens das 1,09-Fache im Decode und das 1,1-Fache im Prefill drin. Der Port muss fast jeden Verlust am Host vermeiden, um „≥ Referenz“ zu erreichen.
 8. **Umfang der Mitschnitte:** Fehlt eine Kernel-Variante, etwa bei gemischten Schritten mit vier Anfragen, fällt das erst im Lauf auf. Der Server meldet sie dann, statt falsch zu rechnen.
 
-## 9. Freigabefragen
+## 9. Freigabefragen und Entscheidungen
+
+Der Nutzer hat am 2026-12-23 alle sieben Fragen wie vorgeschlagen entschieden:
+
+- **Zu 1:** Teil A, dann B, C und D. DFlash2 wird zuerst in `safe` bitgleich.
+- **Zu 2:** Referenz ist dieselbe Route im selben Modus mit DFlash2. Bis 2 048 Token exakt, darüber A6. Wiederholt sich die Referenz in einem Modus nicht, halte ich nach Baustein 1 an und lege die Messwerte vor.
+- **Zu 3:** Tiefe nach der Tabelle in §4, mit allen 17 Mitschnitten.
+- **Zu 4:** TP4 mit DCP2 ist Teil E nach der Abnahme für zwei Karten. Ob er gebaut wird, entscheidet der Nutzer dann.
+- **Zu 5:** Port und Referenz werden am selben Tag abwechselnd gemessen, je mindestens drei Läufe. Das Durchsatzziel ist erreicht, wenn der Median des Ports höchstens 1 % unter dem der Referenz liegt, je Route in `fast`.
+- **Zu 6:** Für INT4 sind `GPU_UTIL` 0,95 in den Paritätsläufen und die Streuung der Referenz als Kriterium bei jeder Länge bestätigt. Damit entfällt der Vorbehalt aus Phase 3 und 5.
+- **Zu 7:** Branch `rust-port/phase6-spec-decode`, ab `1b3e5a207e`, dem Abschluss von Phase 5 (`1cbbbc9f99`) plus diesem Planentwurf. Jeder Baustein startet auf ausdrücklichen Wunsch.
+
+Die Fragen im Wortlaut:
 
 1. **Reihenfolge.** Vorschlag: A, B, C, D wie oben, also zuerst DFlash2 bitgleich in `safe`, dann `fast`, dann die beiden übrigen Modi. Alternative: Graphen zuerst, ohne Draft. Das brächte früher mehr Tempo, aber in einer Einstellung, die kein Profil ausliefert.
 2. **Paritätskriterium.** Vorschlag: wie in §4, also Referenz im selben Modus mit DFlash2, bis 2 048 Token exakt, darüber A6. Wiederholt sich die Referenz in einem Modus nicht, halte ich nach Baustein 1 an und lege die Messwerte vor.

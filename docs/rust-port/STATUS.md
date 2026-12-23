@@ -9,7 +9,7 @@ Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der R
 
 ## Begriffe
 
-- **Parität gemessen:** Der Port lief auf der genannten Hardware gegen die Referenz, mit dem Paritätssatz nach Abweichung A6 aus [PHASENPLAN.md](PHASENPLAN.md): bis 2 048 Token Kontext gleiche Token unter Greedy und Logits in Dtype-Toleranz; darüber Wiedergabe je Modul und Ende zu Ende nicht weiter abweichend als die Referenz gegen sich selbst. Gemessen ist immer im Modus `safe` ohne Spec-Decode (Abweichung A2).
+- **Parität gemessen:** Der Port lief auf der genannten Hardware gegen die Referenz, mit dem Paritätssatz nach Abweichung A6 aus [PHASENPLAN.md](PHASENPLAN.md): bis 2 048 Token Kontext gleiche Token unter Greedy und Logits in Dtype-Toleranz; darüber Wiedergabe je Modul und Ende zu Ende nicht weiter abweichend als die Referenz gegen sich selbst. Für INT4 gilt bei jeder Länge die Streuung der Referenz (entschieden am 2026-12-23, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). Gemessen ist immer im Modus `safe` ohne Spec-Decode (Abweichung A2).
 - **gebaut, nicht validiert:** Der Port hat die Teile, die das Profil über die Paritätsroute hinaus braucht. Sie sind gegen die Referenz geprüft, mit Golden-Tests oder einem simulierten Lauf. Ein Lauf auf der Zielhardware fehlt.
 - **noch nicht gebaut:** Dem Port fehlen Teile für das Profil. Die Tabelle nennt die Phase, die sie bringt.
 
@@ -62,7 +62,7 @@ Die drei Profile mit mehreren Anfragen rechnen mit denselben Gewichten und demse
 | Profil | Gewichte / KV | Anfragen × Kontext | Stand | Profilbezogen offen | Belege |
 |---|---|---|---|---|---|
 | `nvfp4/dflash2-nvfp4kv-1x208K-text-image` | NVFP4 / NVFP4 | 1 × 208 896 | **Parität gemessen in `safe` ohne Spec-Decode auf 2 × 2080 Ti**; diese Einstellung lässt der Launcher der Referenz nicht zu. 49 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 17/17 in der Streuung; über HTTP dasselbe Ergebnis, 56 Einzelanfragen gleich. Mit Bildern: 52 Chats, bis 2 048 Token 40/40 bitgleich, darüber in der Streuung; 27 Einzelanfragen gleich. **Auf 2 × T10 nicht validiert** | Lauf auf 2 × T10; der Kurz-Prefill und der WMMA-Weg für NVFP4-KV, die es nur in `fast` gibt (Phase 6) | [BEFUND-PHASE3](BEFUND-PHASE3.md) Baustein 9, §8, [BEFUND-PHASE5](BEFUND-PHASE5.md) §17, §20 |
-| `int4/dflash2-fp8kv-1x420K-text-image` | INT4 W4A16 / FP8 | 1 × 420 000 | **Parität auf 2 × 2080 Ti gemessen**, unter Vorbehalt: Der Port liegt bei jeder Kontextlänge in der Streuung der Referenz, die sich selbst nicht reproduziert; über HTTP mit Präfix-Caching dasselbe Ergebnis, ebenso mit 57 Bild-Chats. **Auf 2 × T10 nicht validiert** | Lauf auf 2 × T10; offene Bestätigungen: `GPU_UTIL` 0,95 statt 0,9685 im Paritätslauf und das Streuungskriterium unter 2 048 Token | [BEFUND-PHASE3](BEFUND-PHASE3.md) Baustein 10, §8, [BEFUND-PHASE5](BEFUND-PHASE5.md) §17, §20 |
+| `int4/dflash2-fp8kv-1x420K-text-image` | INT4 W4A16 / FP8 | 1 × 420 000 | **Parität auf 2 × 2080 Ti gemessen**, nach dem Kriterium für INT4: Der Port liegt bei jeder Kontextlänge in der Streuung der Referenz, die sich selbst nicht reproduziert (gemessen mit `GPU_UTIL` 0,95 statt 0,9685); über HTTP mit Präfix-Caching dasselbe Ergebnis, ebenso mit 57 Bild-Chats. **Auf 2 × T10 nicht validiert** | Lauf auf 2 × T10 | [BEFUND-PHASE3](BEFUND-PHASE3.md) Baustein 10, §8, [BEFUND-PHASE5](BEFUND-PHASE5.md) §17, §20 |
 
 ## 4 × T10 (TP4, DCP2)
 
