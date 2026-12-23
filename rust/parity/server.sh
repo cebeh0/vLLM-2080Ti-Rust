@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
-# Shared by run_reference.sh and run_tape.sh (sourced, not run).
+# Shared by the run_*.sh scripts here (sourced, not run).
 #
 # The parity reference for Phases 2-5 (PHASENPLAN.md, deviation A2): a route
 # of routes.sh (RUSTPORT_ROUTE, default the Phase-2 route
@@ -69,7 +69,7 @@ stop_server() {
 }
 
 # start_server <out-dir>: starts the parity reference and waits for /health.
-# Only the benchmarks (run_bench.sh) set these two:
+# The benchmarks (run_bench.sh) and the runs of Phase 6 set these two:
 #   RUSTPORT_REF_MODE   the launcher's mode (default safe)
 #   RUSTPORT_REF_DRAFT  1 leaves the profile's speculative decoding on, with the
 #                       DFlash2 draft of measure.sh

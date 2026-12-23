@@ -20,7 +20,7 @@ Output, one line per request in the load's order:
 
 Usage: engine_load.py --model-dir DIR --served-name NAME --trace-dir DIR --out FILE
          (--load main|tight|preempt|long|plp --in-flight N --max-model-len N | --repeat DIR)
-         [--topk] [--port 8000]
+         [--topk] [--speculative] [--port 8000]
 """
 import argparse
 import concurrent.futures
@@ -138,6 +138,8 @@ def main() -> int:
     ap.add_argument("--load", default="main")
     ap.add_argument("--in-flight", type=int, default=4)
     ap.add_argument("--max-model-len", type=int, default=0)
+    ap.add_argument("--speculative", action="store_true",
+                    help="the server decodes speculatively (engine_set.py, probes/rp_spec.py)")
     ap.add_argument("--repeat", default="")
     ap.add_argument("--topk", action="store_true", help="record the QSA block selections")
     ap.add_argument("--port", type=int, default=8000)
@@ -162,12 +164,15 @@ def main() -> int:
 
         tok = AutoTokenizer.from_pretrained(a.model_dir, trust_remote_code=True)
         phases, skipped = engine_set.build(
-            a.load, tok, lambda p: reference.tokenize(base, a.served_name, p), a.max_model_len)
+            a.load, tok, lambda p: reference.tokenize(base, a.served_name, p), a.max_model_len,
+            a.speculative)
         in_flight, spacing = a.in_flight, engine_set.SPACING.get(a.load, 0.0)
         for name, n in skipped:
             print(f"{name:>36}: {n:>7} tokens, skipped (max_model_len {a.max_model_len})", flush=True)
     if a.topk:
         open(os.path.join(a.trace_dir, "TOPK"), "w").close()
+    if a.speculative:
+        open(os.path.join(a.trace_dir, "SPEC"), "w").close()
     run = Run(base, a.served_name)
     for name, reqs in phases:
         print(f"== {name}: {len(reqs)} requests, {in_flight} in flight", flush=True)

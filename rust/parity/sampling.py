@@ -16,7 +16,8 @@ format of reference.py plus
 
 Usage: sampling.py --model-dir DIR --served-name NAME --out FILE
                    [--port 8000] [--only-check forced,distribution,exact]
-                   [--only ID,...]
+                   [--only ID,...] [--skip-config NAME,...]
+                   [--max-model-len N]
 """
 import argparse
 import json
@@ -54,10 +55,17 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--only-check", default="")
     ap.add_argument("--only", default="")
+    ap.add_argument("--skip-config", default="",
+                    help="leave out the requests with these configurations")
+    ap.add_argument("--max-model-len", type=int, default=0,
+                    help="skip prompts whose tokens plus max_tokens exceed it (0: none)")
     a = ap.parse_args()
     base = f"http://127.0.0.1:{a.port}"
     tok = AutoTokenizer.from_pretrained(a.model_dir, trust_remote_code=True)
     todo = sampling_set.build(tok)
+    if a.skip_config:
+        skipped = set(a.skip_config.split(","))
+        todo = [p for p in todo if p["config"] not in skipped]
     if a.only_check:
         wanted = set(a.only_check.split(","))
         todo = [p for p in todo if p["check"] in wanted]
@@ -74,6 +82,8 @@ def main() -> int:
             if key not in tokenized:
                 tokenized[key] = reference.tokenize(base, a.served_name, p)
             ids = tokenized[key]
+            if a.max_model_len and len(ids) + p["max_tokens"] > a.max_model_len:
+                continue
             sampling = {"max_tokens": p["max_tokens"], "ignore_eos": p["ignore_eos"],
                         "logprobs": reference.TOP_LOGPROBS, **p["sampling"]}
             res = generate(base, a.served_name, p, ids, sampling)

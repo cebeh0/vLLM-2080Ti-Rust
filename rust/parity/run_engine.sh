@@ -11,6 +11,12 @@
 #   trace/schedule/<pid>.jsonl  the schedule tape (probes/rp_schedule.py)
 #   trace/topk/rank<r>.bin      with RUSTPORT_TOPK=1 the QSA block selections
 #                               (probes/rp_topk.py)
+#   trace/spec/rank<r>.jsonl    with speculative decoding the drafts and the
+#                               accepted tokens of every step (probes/rp_spec.py)
+#
+# RUSTPORT_REF_DRAFT=1 leaves the profile's speculative decoding on (Phase 6),
+# RUSTPORT_REF_MODE picks the launcher's mode (server.sh); a repeated run needs
+# the same two settings as its source.
 #
 # Usage: run_engine.sh <run-name> <main|tight|preempt|long|plp>
 #                                                           natural arrivals
@@ -21,8 +27,9 @@
 #
 # RUSTPORT_KV_BLOCKS  the KV cache's block count, fixed with
 #                     --kv-cache-memory-bytes as decision 5 of PLAN-PHASE5.md
-#                     asks for parity runs (default 550; "profile" leaves the
-#                     size to the profile's GPU_UTIL). A repeated run takes the
+#                     asks for parity runs (default 550, with speculative
+#                     decoding "profile": the size the profile's GPU_UTIL
+#                     gives). A repeated run takes the
 #                     earlier run's count. The launcher refuses a count that
 #                     cannot hold every sequence at full length; the loads
 #                     "tight" and "preempt" need one and the opt-in of
@@ -37,13 +44,26 @@ source "$HERE/server.sh"
 (( MAX_NUM_SEQS > 1 )) || { echo "route $ROUTE serves one request at a time" >&2; exit 64; }
 OUT=$BASE/parity/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
-BLOCKS=${RUSTPORT_KV_BLOCKS:-550}
-# Bytes of a block of the FP8-KV routes on TP2 (the port's KvLayout::page_bytes).
+DRAFT=${RUSTPORT_REF_DRAFT:-0}
+MODE=${RUSTPORT_REF_MODE:-safe}
+if [[ $DRAFT == 1 ]]; then
+  BLOCKS=${RUSTPORT_KV_BLOCKS:-profile}
+else
+  BLOCKS=${RUSTPORT_KV_BLOCKS:-550}
+fi
+# Bytes of a block of the FP8-KV routes on TP2: 2,112 tokens (the port's
+# KvLayout::page_bytes), with DFlash2 2,304 tokens (kv_bytes / num_blocks of
+# the schedule tape's config event).
 BLOCK_BYTES=12165120
+[[ $DRAFT != 1 ]] || BLOCK_BYTES=13271040
 if [[ $LOAD == repeat ]]; then
   SRC=$BASE/parity/$SOURCE
   [[ -f "$SRC/requests.jsonl" ]] || { echo "no run $SRC" >&2; exit 1; }
   grep -qx "engine route=$ROUTE" "$SRC/env.txt" || { echo "$SOURCE ran another route" >&2; exit 1; }
+  # Runs before Phase 6 have no such line: safe, without drafts.
+  LAUNCH=$(sed -n 's/^engine launch=//p' "$SRC/env.txt")
+  [[ ${LAUNCH:-safe draft=0} == "$MODE draft=$DRAFT" ]] ||
+    { echo "$SOURCE ran as ${LAUNCH:-safe draft=0}" >&2; exit 1; }
   BLOCKS=$(sed -n 's/^engine kv_blocks=//p' "$SRC/env.txt")
 fi
 if [[ $BLOCKS != profile ]]; then
@@ -59,10 +79,12 @@ fi
 require_free_gpus
 mkdir -p "$OUT/trace/site"
 cp "$HERE/engine/sitecustomize.py" "$HERE"/probes/rp_{schedule,arrivals,topk}.py "$OUT/trace/site/"
+[[ $DRAFT != 1 ]] || cp "$HERE/probes/rp_spec.py" "$OUT/trace/site/"
 write_env "$OUT" "run=$RUN engine load=$LOAD source=${SOURCE:-<none>} topk=${RUSTPORT_TOPK:-0}"
 {
   echo "engine route=$ROUTE"
   echo "engine kv_blocks=$BLOCKS"
+  echo "engine launch=$MODE draft=$DRAFT"
 } >>"$OUT/env.txt"
 if [[ $LOAD == repeat ]]; then
   mkdir -p "$OUT/source/schedule"
@@ -74,6 +96,7 @@ else
         --max-model-len "$MAX_MODEL_LEN")
 fi
 [[ ${RUSTPORT_TOPK:-0} != 1 ]] || ARGS+=(--topk)
+[[ $DRAFT != 1 ]] || ARGS+=(--speculative)
 trap 'stop_server "$OUT"' EXIT
 export RUSTPORT_TRACE_DIR=$OUT/trace
 start_server "$OUT"

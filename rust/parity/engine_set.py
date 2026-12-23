@@ -43,6 +43,10 @@ is not deterministic (deviation A6), so a request whose prompt and max_tokens
 pass it ignores eos. Its length, and with it the schedule, then does not
 depend on what it samples. A prompt just below the budget gets fewer output
 tokens instead of crossing it.
+
+With speculative decoding (Phase 6) a KV block holds 2,304 tokens instead of
+2,112, the reference refuses min_p, and a step looks at up to seven drafts
+past the last token, so the budget ends that much earlier.
 """
 from __future__ import annotations
 
@@ -51,7 +55,7 @@ import random
 import prompts
 
 BUDGET = 2048
-BLOCK = 2112
+DRAFTS = 7
 
 QUESTIONS = [
     "Summarize the code above in three sentences.",
@@ -81,27 +85,29 @@ def greedy(max_tokens: int, ignore_eos: bool, **extra) -> dict:
             "logprobs": 20, **extra}
 
 
-def bounded(ids: list[int], max_tokens: int, ignore_eos: bool, **extra) -> dict:
-    """A greedy body that stays on one side of the indexer budget."""
-    n = len(ids)
-    if n + max_tokens > BUDGET:
-        if n + 32 <= BUDGET:
-            max_tokens = BUDGET - n
-        else:
-            ignore_eos = True
-    return greedy(max_tokens, ignore_eos, **extra)
-
-
 class Builder:
     """Numbers the requests of a load."""
 
-    def __init__(self, tokenizer, tokenize, max_model_len: int):
+    def __init__(self, tokenizer, tokenize, max_model_len: int, speculative: bool):
         self.tok = tokenizer
         self.tokenize = tokenize  # request dict of prompts.py -> token ids
         self.max_model_len = max_model_len
+        self.speculative = speculative
+        self.budget = BUDGET - DRAFTS if speculative else BUDGET
+        self.block = 2304 if speculative else 2112
         self.src = prompts.Sources(tokenizer)
         self.out = []
         self.skipped = []
+
+    def bounded(self, ids: list[int], max_tokens: int, ignore_eos: bool, **extra) -> dict:
+        """A greedy body that stays on one side of the indexer budget."""
+        n = len(ids)
+        if n + max_tokens > self.budget:
+            if n + 32 <= self.budget:
+                max_tokens = self.budget - n
+            else:
+                ignore_eos = True
+        return greedy(max_tokens, ignore_eos, **extra)
 
     def phase(self, name: str) -> list[dict]:
         self.name, self.requests = name, []
@@ -128,12 +134,17 @@ class Builder:
         return self.tok.encode(text, add_special_tokens=False)
 
 
+def min_p(b: Builder) -> dict:
+    """min_p of the sampled requests, which speculative decoding refuses."""
+    return {} if b.speculative else {"min_p": 0.05}
+
+
 def main_load(b: Builder) -> None:
     b.phase("plain")
     items = []
     for p in prompts.build(b.tok):
         ids = b.tokenize(p)
-        items.append((p["id"], p["kind"], ids, bounded(ids, p["max_tokens"], p["ignore_eos"])))
+        items.append((p["id"], p["kind"], ids, b.bounded(ids, p["max_tokens"], p["ignore_eos"])))
     short = {p["id"]: p for p in prompts.short_prompts()}
 
     def sampled(name, pid, **body):
@@ -145,17 +156,17 @@ def main_load(b: Builder) -> None:
     sampled("seed-topp", "short-sky-blue", max_tokens=128, ignore_eos=False,
             temperature=1.0, top_k=0, top_p=0.9, seed=12)
     sampled("seed-minp-penalties", "short-e-auto", max_tokens=128, ignore_eos=False,
-            temperature=1.0, min_p=0.05, seed=99, presence_penalty=0.5, frequency_penalty=0.5)
+            temperature=1.0, seed=99, presence_penalty=0.5, frequency_penalty=0.5, **min_p(b))
     sampled("greedy-repetition", "short-haiku", max_tokens=128, ignore_eos=False,
             temperature=0.0, repetition_penalty=1.1)
     sampled("free-a", "short-lovelace", max_tokens=96, ignore_eos=True, temperature=1.0)
     sampled("free-b", "short-palindrome", max_tokens=96, ignore_eos=True, temperature=0.8, top_k=40)
     doc, _ = b.src.document(200, 1500)
     ids = b.chat(doc + QUESTIONS[0])
-    items.append(("prompt-logprobs-1k", "sampled", ids, bounded(ids, 8, False, prompt_logprobs=20)))
+    items.append(("prompt-logprobs-1k", "sampled", ids, b.bounded(ids, 8, False, prompt_logprobs=20)))
     doc, _ = b.src.document(230, 3600)
     ids = b.chat(doc + QUESTIONS[1])
-    items.append(("prompt-logprobs-3k", "sampled", ids, bounded(ids, 8, False, prompt_logprobs=20)))
+    items.append(("prompt-logprobs-3k", "sampled", ids, b.bounded(ids, 8, False, prompt_logprobs=20)))
     random.Random(20261222).shuffle(items)
     for name, kind, ids, body in items:
         b.add(name, kind, ids, body)
@@ -170,11 +181,11 @@ def main_load(b: Builder) -> None:
     def ask(doc: str, q: int, max_tokens: int = 64, **extra) -> str:
         salt = extra.pop("salt", None)
         ids = b.chat(docs[doc] + QUESTIONS[q])
-        return b.add(f"{doc}-q{q}", "shared", ids, bounded(ids, max_tokens, False, **extra), salt=salt)
+        return b.add(f"{doc}-q{q}", "shared", ids, b.bounded(ids, max_tokens, False, **extra), salt=salt)
 
     def chat(q: int) -> str:
         ids = b.chat(CHATS[q], SYSTEM)
-        return b.add(f"chat-{q}", "short", ids, bounded(ids, 160, False))
+        return b.add(f"chat-{q}", "short", ids, b.bounded(ids, 160, False))
 
     ask("d4k", 0, 96)
     chat(0)
@@ -187,7 +198,7 @@ def main_load(b: Builder) -> None:
     ask("d13k", 0)
     # The first 6,000 tokens of the 9k document, then other text.
     ids = b.chat(docs["d9k"] + QUESTIONS[0])[:6000] + b.raw(docs["d20k"])[:500]
-    b.add("d9k-part", "shared", ids, bounded(ids, 64, False))
+    b.add("d9k-part", "shared", ids, b.bounded(ids, 64, False))
     ask("d13k", 1)
     ask("d4k", 0, salt="a")
     b.add("d9k-more", "shared", None, greedy(64, True),
@@ -200,9 +211,9 @@ def main_load(b: Builder) -> None:
     ask("d20k", 2)
     chat(4)
     exact = b.raw(docs["d13k"])
-    b.add("two-blocks", "raw", exact[:2 * BLOCK], greedy(32, True))
-    b.add("two-blocks-again", "raw", exact[:2 * BLOCK], greedy(32, True))
-    b.add("two-blocks-one-more", "raw", exact[:2 * BLOCK + 1], greedy(32, True))
+    b.add("two-blocks", "raw", exact[:2 * b.block], greedy(32, True))
+    b.add("two-blocks-again", "raw", exact[:2 * b.block], greedy(32, True))
+    b.add("two-blocks-one-more", "raw", exact[:2 * b.block + 1], greedy(32, True))
     ask("d9k", 0)
     chat(5)
     ask("d20k", 3)
@@ -214,15 +225,15 @@ def tight_load(b: Builder) -> None:
     b.phase("tight")
     text, start = "", 420
     for name, blocks in (("a", 31), ("b", 31), ("c", 31), ("d", 24)):
-        doc, start = b.src.document(start, (blocks + 1) * BLOCK)
-        ids = b.raw(doc)[:blocks * BLOCK - 60]
+        doc, start = b.src.document(start, (blocks + 1) * b.block)
+        ids = b.raw(doc)[:blocks * b.block - 60]
         b.add(f"long-{name}", "very-long", ids, greedy(160, True))
         start += 3
         text = doc
     for q in range(4):
         ids = b.chat(CHATS[q], SYSTEM)
-        b.add(f"chat-{q}", "short", ids, bounded(ids, 160, False))
-    ids = b.raw(text)[:3 * BLOCK - 40]
+        b.add(f"chat-{q}", "short", ids, b.bounded(ids, 160, False))
+    ids = b.raw(text)[:3 * b.block - 40]
     b.add("late", "long", ids, greedy(160, True))
 
 
@@ -232,10 +243,10 @@ def preempt_load(b: Builder) -> None:
     during their output, and the pool has no three more."""
     longs, start = [], 560
     for _ in range(6):
-        doc, start = b.src.document(start, 40 * BLOCK)
-        longs.append(b.raw(doc)[:39 * BLOCK - 60 - 40 * (len(longs) % 3)])
+        doc, start = b.src.document(start, 40 * b.block)
+        longs.append(b.raw(doc)[:39 * b.block - 60 - 40 * (len(longs) % 3)])
         start += 3
-    if any(len(ids) < 38 * BLOCK for ids in longs):
+    if any(len(ids) < 38 * b.block for ids in longs):
         raise RuntimeError("a long prompt of the preemption load is too short")
 
     def short(q: int, name: str, **body) -> None:
@@ -245,8 +256,8 @@ def preempt_load(b: Builder) -> None:
     b.phase("preempt")
     for i in range(3):
         b.add(f"long-{i}", "very-long", longs[i], greedy(300, True))
-    short(0, "seed-penalties", temperature=1.0, min_p=0.05, seed=99,
-          presence_penalty=0.5, frequency_penalty=0.5)
+    short(0, "seed-penalties", temperature=1.0, seed=99,
+          presence_penalty=0.5, frequency_penalty=0.5, **min_p(b))
     short(1, "greedy-repetition", temperature=0.0, repetition_penalty=1.1)
     short(2, "seed-topk-topp", temperature=0.7, top_k=20, top_p=0.9, seed=1234)
     short(3, "greedy", temperature=0.0)
@@ -267,14 +278,14 @@ def long_load(b: Builder) -> None:
     ids = b.chat(doc + QUESTIONS[0])
     b.add("full-q0", "very-long", ids, greedy(256, True))
     chat = b.chat(CHATS[0], SYSTEM)
-    b.add("chat-0", "short", chat, bounded(chat, 160, False))
+    b.add("chat-0", "short", chat, b.bounded(chat, 160, False))
     b.add("other", "long", b.chat(other + QUESTIONS[1]), greedy(256, True))
     chat = b.chat(CHATS[1], SYSTEM)
-    b.add("chat-1", "short", chat, bounded(chat, 160, False))
+    b.add("chat-1", "short", chat, b.bounded(chat, 160, False))
     b.phase("long-again")
     b.add("full-q1", "very-long", b.chat(doc + QUESTIONS[1]), greedy(64, True))
     chat = b.chat(CHATS[2], SYSTEM)
-    b.add("chat-2", "short", chat, bounded(chat, 160, False))
+    b.add("chat-2", "short", chat, b.bounded(chat, 160, False))
 
 
 def plp_load(b: Builder) -> None:
@@ -296,9 +307,9 @@ LOADS = {"main": main_load, "tight": tight_load, "preempt": preempt_load,
 SPACING = {"preempt": 0.3}
 
 
-def build(load: str, tokenizer, tokenize, max_model_len: int):
+def build(load: str, tokenizer, tokenize, max_model_len: int, speculative: bool = False):
     """(phases, skipped prompts) of a load."""
-    b = Builder(tokenizer, tokenize, max_model_len)
+    b = Builder(tokenizer, tokenize, max_model_len, speculative)
     LOADS[load](b)
     ids = [r["id"] for _, reqs in b.out for r in reqs]
     if len(set(ids)) != len(ids):

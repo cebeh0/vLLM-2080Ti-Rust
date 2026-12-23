@@ -59,7 +59,9 @@ def name(req: str) -> str:
 
 def normalized(e: dict) -> dict:
     """An event without time, process, random ids and sampled tokens."""
-    out = {k: v for k, v in e.items() if k not in ("time", "pid", "phase")}
+    # kv_bytes and kv_groups: the reference's tapes have them since Phase 6.
+    out = {k: v for k, v in e.items()
+           if k not in ("time", "pid", "phase", "kv_bytes", "kv_groups")}
     if "req" in out:
         out["req"] = name(out["req"])
     for key in ("new", "cached", "outs"):
