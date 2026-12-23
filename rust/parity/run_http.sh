@@ -35,6 +35,8 @@ SIDE=$1 RUN=$2 STEPS=${3:-1234}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=server.sh
 source "$HERE/server.sh"
+# shellcheck source=port.sh
+source "$HERE/port.sh"
 # shellcheck source=launcher_checks.sh
 source "$HERE/launcher_checks.sh"
 OUT=$BASE/parity/$RUN
@@ -45,62 +47,7 @@ BLOCKS=${RUSTPORT_KV_BLOCKS:-550}
 # Bytes of a block of the FP8-KV routes on TP2 (the port's KvLayout::page_bytes),
 # and half a block more: the count is the size divided by a block, rounded down.
 KV_ARGS=(--kv-cache-memory-bytes $((BLOCKS * 12165120 + 12165120 / 2)))
-# What the launcher gives the reference for images (profiles with text and
-# images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
-IMAGE_LIMIT=64
-IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":1048576}}')
-if [[ $ROUTE == nvfp4kv ]]; then
-  KV_ARGS=()
-  IMAGE_LIMIT=4
-  IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":50176,"longest_edge":50176}}' --skip-mm-profiling)
-fi
-IMAGE_ARGS+=(--limit-mm-per-prompt "{\"image\":$IMAGE_LIMIT,\"video\":0,\"audio\":0}")
-
-aot_dir() {
-  local target=$HERE/../target
-  case $ROUTE in
-    fp8kv1x) echo "$target/aot-route" ;;
-    fp8kv2x) echo "$BASE/aot/route-2x524K" ;;
-    fp8kv3x) echo "$BASE/aot/route-3x300K" ;;
-    fp8kv4x) echo "$BASE/aot/route-4x262K" ;;
-    int4align) echo "$target/aot-int4" ;;
-    nvfp4kv) echo "$target/aot-nvfp4kv" ;;
-    *) echo "rustport-server has no route $ROUTE" >&2; return 1 ;;
-  esac
-}
-
-PORT_PID=""
-stop_port() {
-  [[ -n $PORT_PID ]] || return 0
-  kill -TERM "$PORT_PID" 2>/dev/null || true
-  wait "$PORT_PID" || echo "the port's server ended with status $?"
-  PORT_PID=""
-}
-
-start_port() {
-  local aot
-  aot=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}")
-  echo "port kernels=$aot" >>"$OUT/env.txt"
-  # A process substitution keeps the PID that of cargo-in-reference.sh, which
-  # becomes docker run and hands SIGTERM on to the server.
-  RUSTPORT_TRITON_AOT=$aot/triton RUSTPORT_HUMMING_AOT=$aot/humming \
-    RUSTPORT_NETWORK=host RUSTPORT_MODEL_DIR=$MODEL \
-    "$HERE/../scripts/cargo-in-reference.sh" run --release -p vllm-server --bin rustport-server -- \
-    --route "$ROUTE" --model "$MODEL" --served-model-name "$SERVED" \
-    --host 127.0.0.1 --port 8000 --reasoning-parser qwen4 \
-    --tool-call-parser qwen4 --enable-auto-tool-choice --enable-prompt-tokens-details \
-    "${KV_ARGS[@]}" "${IMAGE_ARGS[@]}" >"$OUT/port.log" 2>&1 </dev/null &
-  PORT_PID=$!
-  local _
-  for _ in $(seq 1 900); do
-    curl -fsS -o /dev/null http://127.0.0.1:8000/health 2>/dev/null && return 0
-    kill -0 "$PORT_PID" 2>/dev/null || break
-    sleep 1
-  done
-  echo "the port's server did not start" >&2
-  tail -n 20 "$OUT/port.log" >&2
-  return 4
-}
+[[ $ROUTE != nvfp4kv ]] || KV_ARGS=()
 
 metrics() {
   curl -fsS http://127.0.0.1:8000/metrics >"$OUT/metrics-$1.txt"
@@ -126,17 +73,12 @@ print(",".join(r["id"] for r in map(json.loads, open(sys.argv[1])) if len(r["pro
 if [[ $SIDE == reference ]] && (( ${#KV_ARGS[@]} )); then
   export RUSTPORT_VLLM_EXTRA="${KV_ARGS[*]}"
 fi
-# A server that just stopped may take a moment to hand its memory back.
-for try in $(seq 1 30); do
-  ! require_free_gpus 2>/dev/null || break
-  sleep 1
-done
-require_free_gpus
+wait_free_gpus
 mkdir -p "$OUT"
 write_env "$OUT" "run=$RUN http side=$SIDE steps=$STEPS"
 echo "http route=$ROUTE kv args=${KV_ARGS[*]:-<none>}" >>"$OUT/env.txt"
 trap 'stop_port; stop_server "$OUT"' EXIT
-if [[ $SIDE == reference ]]; then start_server "$OUT"; else start_port; fi
+if [[ $SIDE == reference ]]; then start_server "$OUT"; else start_port "$OUT" "${KV_ARGS[@]}"; fi
 echo "server up after $SECONDS s"
 RC=0
 if [[ $STEPS == *1* ]]; then

@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# Starts and stops the port's rustport-server on a route of routes.sh, sourced
+# by run_http.sh and run_bench.sh after server.sh. Needs HERE, BASE, ROUTE,
+# MODEL and SERVED. RUSTPORT_SERVER_AOT names other kernels than aot_dir's.
+
+# What the launcher gives the reference for images (profiles with text and
+# images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
+IMAGE_LIMIT=64
+IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":1048576}}')
+if [[ $ROUTE == nvfp4kv ]]; then
+  IMAGE_LIMIT=4
+  IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":50176,"longest_edge":50176}}' --skip-mm-profiling)
+fi
+IMAGE_ARGS+=(--limit-mm-per-prompt "{\"image\":$IMAGE_LIMIT,\"video\":0,\"audio\":0}")
+
+aot_dir() {
+  local target=$HERE/../target
+  case $ROUTE in
+    fp8kv1x) echo "$target/aot-route" ;;
+    fp8kv2x) echo "$BASE/aot/route-2x524K" ;;
+    fp8kv3x) echo "$BASE/aot/route-3x300K" ;;
+    fp8kv4x) echo "$BASE/aot/route-4x262K" ;;
+    int4align) echo "$target/aot-int4" ;;
+    nvfp4kv) echo "$target/aot-nvfp4kv" ;;
+    *) echo "rustport-server has no route $ROUTE" >&2; return 1 ;;
+  esac
+}
+
+# port_cargo <cargo args...>: cargo in the reference image with the route's
+# kernels and checkpoint.
+port_cargo() {
+  local aot
+  aot=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}")
+  RUSTPORT_TRITON_AOT=$aot/triton RUSTPORT_HUMMING_AOT=$aot/humming \
+    RUSTPORT_NETWORK=host RUSTPORT_MODEL_DIR=$MODEL \
+    exec "$HERE/../scripts/cargo-in-reference.sh" "$@"
+}
+
+PORT_PID=""
+stop_port() {
+  [[ -n $PORT_PID ]] || return 0
+  kill -TERM "$PORT_PID" 2>/dev/null || true
+  wait "$PORT_PID" || echo "the port's server ended with status $?"
+  PORT_PID=""
+}
+
+# start_port <out-dir> [server args...]: starts the server and waits for
+# /health.
+start_port() {
+  local out=$1
+  shift
+  echo "port kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}")" >>"$out/env.txt"
+  # exec in port_cargo keeps the PID that of cargo-in-reference.sh, which
+  # becomes docker run and hands SIGTERM on to the server.
+  port_cargo run --release -p vllm-server --bin rustport-server -- \
+    --route "$ROUTE" --model "$MODEL" --served-model-name "$SERVED" \
+    --host 127.0.0.1 --port 8000 --reasoning-parser qwen4 \
+    --tool-call-parser qwen4 --enable-auto-tool-choice --enable-prompt-tokens-details \
+    "$@" "${IMAGE_ARGS[@]}" >"$out/port.log" 2>&1 </dev/null &
+  PORT_PID=$!
+  local _
+  for _ in $(seq 1 900); do
+    curl -fsS -o /dev/null http://127.0.0.1:8000/health 2>/dev/null && return 0
+    kill -0 "$PORT_PID" 2>/dev/null || break
+    sleep 1
+  done
+  echo "the port's server did not start" >&2
+  tail -n 20 "$out/port.log" >&2
+  return 4
+}

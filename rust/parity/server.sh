@@ -31,6 +31,16 @@ require_free_gpus() {
   done < <(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader,nounits)
 }
 
+# A server that just stopped may take a moment to hand its memory back.
+wait_free_gpus() {
+  local _
+  for _ in $(seq 1 30); do
+    ! require_free_gpus 2>/dev/null || break
+    sleep 1
+  done
+  require_free_gpus
+}
+
 # write_env <out-dir> <description>
 write_env() {
   {
@@ -59,13 +69,21 @@ stop_server() {
 }
 
 # start_server <out-dir>: starts the parity reference and waits for /health.
+# Only the benchmarks (run_bench.sh) set these two:
+#   RUSTPORT_REF_MODE   the launcher's mode (default safe)
+#   RUSTPORT_REF_DRAFT  1 leaves the profile's speculative decoding on, with the
+#                       DFlash2 draft of measure.sh
 start_server() {
-  local out=$1
+  local out=$1 mode=${RUSTPORT_REF_MODE:-safe}
+  local -a spec=(--set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=)
+  if [[ ${RUSTPORT_REF_DRAFT:-0} == 1 ]]; then
+    spec=(--speculative-model /opt/ki-server/models/Qwen4-35B-A3B-Dflash2)
+  fi
   export SKIP_STARTUP_SMOKE=1
   if ! (cd "$FORK" && ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
-      --mode safe --gpu-devices 0,1 --tp-size "$PARITY_TP" --pp-size 1 \
+      --mode "$mode" --gpu-devices 0,1 --tp-size "$PARITY_TP" --pp-size 1 \
       --service-scope local --port 8000 --start-timeout 2400 \
-      --set ENABLE_AUTO_TOOL_CHOICE=1 --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS= \
+      --set ENABLE_AUTO_TOOL_CHOICE=1 "${spec[@]}" \
       "${PARITY_PREFIX_SETS[@]}" "${PARITY_SETS[@]}" --ple-placement ssd \
       </dev/null >"$out/launcher.log" 2>&1); then
     echo "launcher failed" >&2; tail -n 40 "$out/launcher.log" >&2
