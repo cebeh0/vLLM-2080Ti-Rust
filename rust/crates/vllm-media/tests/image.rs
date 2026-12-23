@@ -182,6 +182,19 @@ fn webp_streams_that_no_encoder_makes() {
     Part::new("webp", 17300).check("", same_pixels);
 }
 
+#[test]
+fn files_at_the_limits() {
+    Part::new("edges", 2326).check("", same_pixels);
+}
+
+/// Pillow writes the tags back before it turns a photo, and moves the offsets
+/// of the strips by the size of the rest. For every file one offset is the
+/// largest that still fits, so the size must be right to the byte.
+#[test]
+fn a_photo_only_turns_if_its_strips_can_move() {
+    Part::new("strips", 20069).check("strips-", same_pixels);
+}
+
 fn processor(limits: &Json) -> Processor {
     let config = json!({
         "image_processor_type": "Qwen2VLImageProcessorFast",

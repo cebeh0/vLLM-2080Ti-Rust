@@ -1427,13 +1427,15 @@ def part_exif(args):
     out.close()
 
 
-def tag_files(pixels):
+def tag_files(pixels, neighbors=False):
     from PIL.ExifTags import GPS, Interop
     from PIL.TiffTags import TAGS_V2, TAGS_V2_GROUPS
 
     names = {"root": sorted({*TAGS_V2, 60000}), "exif": sorted({*TAGS_V2_GROUPS[34665], *Tiff.exif}), "gps": sorted({*map(int, GPS), 32}), "interop": sorted({*map(int, Interop), 5})}
     forms = {"bytes": (1, b"\1\2\3\4\5\6"), "text": (2, b"abcdefghijkl\0"), "short": (3, b"\0\1\0\2\0\3\0\4\0\5\0\6\0\7"), "long": (4, b"\0\1\0\0\0\2\0\0" * 4),
              "ratio": (5, b"\0\0\0\3\0\0\0\2" * 7), "undefined": (7, b"abcdefg"), "double": (12, struct.pack(">7d", *(1.5 * i for i in range(7))))}
+    if neighbors:
+        names = {group: sorted({near for tag in tags for near in (tag - 1, tag, tag + 1) if 0 <= near < 65536}) for group, tags in names.items()}
     for group, tags in names.items():
         for tag in tags:
             if group == "root" and tag in (274, 34665, 34853):
@@ -1754,8 +1756,256 @@ def part_positions(args):
             print(json.dumps(case), file=out)
 
 
+# -------------------------------------------------------------------- edges
+
+
+def edge_pngs():
+    """Lengths of chunks, the order of chunks, and what makes a file animated."""
+    gray, color = random_pixels(3, 2, 1, 90), random_pixels(3, 2, 3, 90)
+    kinds = {"gray": lambda **more: png(gray, 8, 0, **more), "gray16": lambda **more: png(gray.astype(int) * 257, 16, 0, **more),
+             "bit": lambda **more: png(gray & 1, 1, 0, **more), "rgb": lambda **more: png(color, 8, 2, **more),
+             "palette": lambda **more: png(gray & 3, 8, 3, **{**more, "before": [(b"PLTE", bytes(range(100, 112))), *more.get("before", ())]})}
+    lengths = {b"gAMA": (0, 3, 4, 5), b"cHRM": (0, 31, 32, 33), b"sRGB": (0, 1, 2), b"pHYs": (0, 8, 9, 10), b"tRNS": (0, 1, 2, 3, 5, 6, 7),
+               b"acTL": (0, 7, 8, 9), b"zTXt": (0, 1, 2, 3), b"iTXt": (0, 1, 2, 3), b"eXIf": (0, 1), b"abCd": (0, 1), b"fdAT": (0, 3, 4, 5)}
+    for name, make in kinds.items():
+        for kind, sizes in lengths.items():
+            for size in sizes:
+                for place in ("before", "after"):
+                    yield f"png-{name}-{kind.decode()}-{size}-{place}", make(**{place: [(kind, bytes(size))]})
+    make = kinds["gray"]
+    control = lambda number: (b"fcTL", struct.pack(">IIIIIHHBB", number, 3, 2, 0, 0, 1, 10, 0, 0))
+    # An error behind the image data only keeps Pillow from reading on, so a
+    # color that becomes transparent there shows how far it came.
+    clear = (b"tRNS", bytes([0, gray[0, 0, 0]]))
+    for lead in (0, 1):  # with a frame in front of the image data, that image is part of the animation
+        number = struct.pack(">I", lead)
+        ends = {"clear": [clear], "control": [control(lead), clear], "control-wrong": [control(7), clear], "data": [(b"fdAT", number + b"ab"), clear],
+                "data-empty": [(b"fdAT", number), clear], "data-short": [(b"fdAT", number[:3]), clear], "strange": [(b"abCd", b"xyz"), clear],
+                "gamma": [(b"gAMA", bytes(4)), clear], "gamma-short": [(b"gAMA", bytes(3)), clear]}
+        for frames in (None, 0, 1, 2, 256, 0x80000000, 0x80000001):
+            for text in (None, b"", b"x", b"xy"):
+                before = [] if frames is None else [(b"acTL", struct.pack(">II", frames, 0))]
+                before += [control(0)] * lead + ([] if text is None else [(b"tEXt", b"default_image\0" + text)])
+                for name, after in ends.items():
+                    yield f"png-frames-{lead}-{frames}-{'no' if text is None else len(text)}-{name}", make(before=before, after=after)
+    # All rows are there, but the stream goes on or has no end.
+    rows = b"".join(b"\0" + row.tobytes() for row in gray)
+    for flush in ("sync", "end", "more"):
+        packer = zlib.compressobj(6)
+        data = packer.compress(rows + b"\0abc" * (flush == "more")) + packer.flush(zlib.Z_SYNC_FLUSH if flush == "sync" else zlib.Z_FINISH)
+        for cut in range(12):
+            for name, after in (("clear", [clear]), ("gamma-short", [(b"gAMA", bytes(3)), clear]), ("strange", [(b"abCd", b"xyz"), clear])):
+                yield (f"png-stream-{flush}-{cut}-{name}", b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 3, 2, 8, 0, 0, 0, 0)) + chunk(b"IDAT", data[: len(data) - cut])
+                       + b"".join(chunk(*piece) for piece in after) + chunk(b"IEND", b""))
+    whole = random_pixels(40, 30, 1, 91)
+    for name, between in {"text": (b"tEXt", b"a\0b"), "strange": (b"abCd", b"xyz"), "gamma": (b"gAMA", bytes(4)), "gamma-short": (b"gAMA", bytes(3)), "end": (b"IEND", b""),
+                          "clear": (b"tRNS", bytes([0, whole[0, 0, 0]]))}.items():
+        for after in (0, 1, 2, 3):
+            parts = png(whole, 8, 0, split=300).split(b"IDAT")
+            cut = b"IDAT".join(parts[: after + 1])
+            yield f"png-between-{name}-{after}", cut[:-4] + chunk(*between) + cut[-4:] + b"IDAT" + b"IDAT".join(parts[after + 1:])
+    digits = exif(6, prefix=b"").hex()
+    for blank in (*range(8, 16), *range(28, 34), 0x85, 0xA0):
+        for at in (0, 1, 2, len(digits)):
+            text = digits[:at] + chr(blank) + digits[at:]
+            yield f"png-digits-{blank}-{at}", make(before=[(b"tEXt", b"Raw profile type exif\0\nexif\n  34\n" + text.encode("latin-1"))])
+    for prefix in (b"", b"Exif\0\0", b"Exif\0\0Exif\0\0", b"Exif"):
+        for size in range(12):
+            yield f"png-exif-{len(prefix)}-{size}", make(before=[(b"eXIf", prefix + exif(6, prefix=b"")[:size])])
+    head = lambda w, h: b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 1, 0, 0, 0, 0))
+    for w, h in ((178956970, 1), (178956971, 1), (1, 178956970), (1, 178956971), (13377, 13378)):
+        yield f"png-large-{w}-{h}", head(w, h) + chunk(b"IDAT", b"") + chunk(b"IEND", b"")
+
+
+class Bits:
+    """A stream of deflate, written bit by bit."""
+
+    def __init__(self):
+        self.value = self.count = 0
+
+    def put(self, value, count):
+        self.value |= value << self.count
+        self.count += count
+
+    def code(self, lengths, symbol):
+        code, codes = 0, {}
+        for length in range(1, 16):
+            for s, l in enumerate(lengths):
+                if l == length:
+                    codes[s] = code
+                    code += 1
+            code <<= 1
+        self.put(int(f"{codes[symbol]:0{lengths[symbol]}b}"[::-1], 2), lengths[symbol])
+
+    def block(self, literals, distances, symbols):
+        """The last block, with its own codes; every length in four bits."""
+        self.put(1, 1)
+        self.put(2, 2)
+        for value, count in ((len(literals) - 257, 5), (len(distances) - 1, 5), (15, 4)):
+            self.put(value, count)
+        for symbol in (16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15):
+            self.put(4 if symbol < 16 else 0, 3)
+        for length in (*literals, *distances):
+            self.code([4] * 16, length)
+        for symbol in symbols:
+            if literals[symbol]:
+                self.code(literals, symbol)
+
+
+def edge_streams():
+    raw = bytes([0, 200])
+    for end in (0, 1, 2, 3):
+        for others in (1, 2, 3):
+            for distance in (0, 1, 2):
+                literals = [0] * 257
+                literals[0] = literals[200] = others
+                literals[256] = end
+                bits = Bits()
+                bits.block(literals, [distance], [*raw, 256])
+                data = b"\x78\x01" + bits.value.to_bytes((bits.count + 7) // 8, "little") + struct.pack(">I", zlib.adler32(raw))
+                yield (f"png-block-{end}-{others}-{distance}",
+                       b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 0, 0, 0, 0)) + chunk(b"IDAT", data) + chunk(b"IEND", b""))
+
+
+def edge_gifs():
+    index = np.random.default_rng(92).integers(0, 4, (5, 7), np.uint8)
+    colors = bytes(range(40, 52))
+    make = lambda **more: gif(index, 2, **{"palette": colors, **more})
+    start = 13 + len(colors)
+    for name, before in {"comment-empty": b"!\xfe\0", "comment-single": b"!\xfe\1,\3,,,\0", "text-single": b"!\1\1,\3,,,\0", "text-empty": b"!\1\0",
+                         "loop": b"!\xff\x0bNETSCAPE2.0\3\1\0\0\0", "loop-empty": b"!\xff\x0bNETSCAPE2.0\0", "loop-single": b"!\xff\x0bNETSCAPE2.0\1,\3,,,\0",
+                         "other": b"!\xff\x0bXMP DataXMP\3,,,\0", "unknown": b"!\x07\2,,\0", "controls": b"!\xf9\4\x09\0\0\2\0!\xf9\4\0\0\0\1\0"}.items():
+        yield f"gif-block-{name}", make(before=before)
+        yield f"gif-block-{name}-transparent", make(before=before, transparent=1, dispose=2)
+    for flags in range(128):
+        data = bytearray(make())
+        data[start + 9] = flags
+        yield f"gif-flags-{flags}", bytes(data)
+    for w, h in ((0, 5), (7, 0), (0, 0)):
+        data = bytearray(make())
+        data[start + 5: start + 9] = struct.pack("<HH", w, h)
+        yield f"gif-frame-{w}-{h}", bytes(data)
+        data[6:10] = struct.pack("<HH", w, h)
+        yield f"gif-both-{w}-{h}", bytes(data)
+    for size in range(16):
+        yield f"gif-head-{size}", make()[:size]
+    ramp = bytes(i for i in range(4) for _ in range(3))
+    for name, tables in {"global": {}, "local": {"local": colors[::-1]}, "ramp": {"local": ramp}, "both-ramps": {"palette": ramp, "local": ramp}, "only-ramp": {"palette": None, "local": ramp}}.items():
+        for transparent in (None, 1):
+            data = make(transparent=transparent, **tables)
+            yield f"gif-table-{name}-{transparent}", data
+            yield f"gif-table-{name}-{transparent}-broken", data[:-8] + b"\xff" * 6 + b"\0;"
+    # Only the frame counts for the limit, not where it is.
+    for at, shape in (((65000, 0), (1500, 1)), ((0, 65000), (1, 1500)), ((30000, 0), (1500, 30000))):
+        for dispose in (0, 1, 2, 3):
+            data = gif(np.zeros((1, 1), np.uint8), 2, palette=colors, at=at, dispose=dispose, transparent=0)
+            place = data.index(b"," + struct.pack("<HH", *at))
+            yield f"gif-far-{at[0]}-{shape[1]}-{dispose}", data[: place + 5] + struct.pack("<HH", *shape[::-1]) + data[place + 9: place + 11]
+
+
+def edge_bmps():
+    rng = np.random.default_rng(93)
+    for bits in (1, 4, 8):
+        for colors in (1, 2, 3, 4, 16, 256):
+            if colors > 1 << bits:
+                continue
+            for name, step in {"gray": 1, "ends": 255, "thirds": 85}.items():
+                palette = b"".join(bytes([i * step % 256] * 3) + b"\0" for i in range(colors))
+                rows = bmp_rows(rng.integers(0, min(colors, 1 << bits), (4, 9, 1), np.uint8), bits)
+                yield f"bmp-colors-{bits}-{colors}-{name}", bmp(9, 4, bits, rows, palette=palette, colors=colors)
+    colors = b"".join(bytes([i, 255 - i, i // 2, 0]) for i in range(256))
+    for bits, kind in ((8, 1), (4, 2)):
+        for ahead in range(0, 36, 5):
+            for count in (3, 4, 9, 40, 255):
+                size = count if bits == 8 else (count + 1) // 2
+                run = bytes([0, count]) + bytes(range(1, size + 1)) + b"\0" * (size % 2)
+                data = b"".join(bytes([min(5, ahead - at), 7]) for at in range(0, ahead, 5)) + run + b"\0\1"
+                yield f"bmp-run-{bits}-{ahead}-{count}", bmp(9, 4, bits, data, palette=colors[: 4 << bits], compression=kind)
+
+
+def edge_jpegs():
+    base = saved(pil(random_pixels(9, 5, 3, 94)), "JPEG", quality=90)
+    gray = saved(pil(random_pixels(9, 5, 1, 94)), "JPEG", quality=90)
+    for name, data in (("color", base), ("gray", gray)):
+        for size in ((0, 5), (9, 0), (0, 0)):
+            yield f"jpeg-size-{name}-{size[0]}-{size[1]}", patched(data, size=size)
+    for size in range(17):
+        yield f"jpeg-profile-{size}", with_segment(base, 0xE2, (b"ICC_PROFILE\0\1\1" + b"abc")[:size])
+        yield f"jpeg-profile-{size}-2", with_segment(with_segment(base, 0xE2, b"ICC_PROFILE\0\2\2xyz"), 0xE2, (b"ICC_PROFILE\0\1\2" + b"abc")[:size])
+    bare, rng = without(base, [0xE0]), random.Random(95)
+    for number in range(60):
+        data = with_segment(bare, 0xE1, b"Exif\0\0" + Tiff(rng).make(number, resolution=True))
+        for unit in (0, 1, 2, 3):
+            for size in (11, 12, 14):
+                yield f"jpeg-density-{number}-{unit}-{size}", with_segment(data, 0xE0, (b"JFIF\0\1\1" + bytes([unit, 0, 72, 0, 72, 0, 0]))[:size])
+    for length in range(6):
+        name = b"8BIM8BIM"[:length]
+        first = b"8BIM\x03\xe9" + bytes([length]) + name + b"\0" * (~length & 1) + struct.pack(">I", 3) + b"xyz\0"
+        for second in (b"", b"8BIM", b"8BIM\x03", b"8BIM\x03\xed", b"8BIM\x03\xed\0", b"8BIM\x03\xed\0\0\0\0\0"):
+            yield f"jpeg-resources-{length}-{len(second)}", with_segment(base, 0xED, b"Photoshop 3.0\0" + first + second)
+
+
+def edge_strips(pixels):
+    """The offsets of the strips move by what Pillow writes in front of them:
+    a file with the largest that still fits, and one with the next."""
+    # If Pillow cannot write the tags back, the image stays as it is.
+    as_it_is = hashlib.sha256(pixels.tobytes()).hexdigest()
+
+    def accepted(tiff):
+        return outcome(png(pixels, 8, 2, before=[(b"eXIf", tiff)]), io.BytesIO())["sha256"] != as_it_is
+
+    def around(name, make):
+        most = 0xFFFFFFFF
+        low, high = most - 4000, most
+        if accepted(make(low)):
+            assert not accepted(make(high)), name
+            while high - low > 1:
+                middle = (low + high) // 2
+                low, high = (middle, high) if accepted(make(middle)) else (low, middle)
+            yield f"strips-{name}-most", png(pixels, 8, 2, before=[(b"eXIf", make(low))])
+        yield f"strips-{name}-more", png(pixels, 8, 2, before=[(b"eXIf", make(high))])
+
+    for data, name in tag_files(pixels, neighbors=True):
+        tiff = data[data.index(b"eXIf") + 4:]
+        tiff = tiff[: struct.unpack(">I", data[data.index(b"eXIf") - 4: data.index(b"eXIf")])[0]]
+        if name.startswith(("root-273-", "root-274-", "root-34665-", "root-34853-")):
+            continue
+        yield from around(name, lambda strip: with_strip(tiff, strip))
+    rng = random.Random(96)
+    for number in range(800):
+        tiff = Tiff(rng)
+        tiff.end = ">"
+        yield from around(f"random-{number}", lambda strip, tiff=tiff.make(1 + 5 * number): with_strip(tiff, strip))
+
+
+def with_strip(tiff, strip):
+    """A new first directory behind the block: the old one with tag 273."""
+    at = struct.unpack(">I", tiff[4:8])[0]
+    count = struct.unpack(">H", tiff[at: at + 2])[0]
+    entries = [tiff[at + 2 + 12 * i: at + 14 + 12 * i] for i in range(count)]
+    entries = [e for e in entries if e[:2] != b"\x01\x11"] + [struct.pack(">HHII", 273, 4, 1, strip)]
+    tiff += b"\0" * (len(tiff) % 2)
+    return tiff[:4] + struct.pack(">I", len(tiff)) + tiff[8:] + struct.pack(">H", len(entries)) + b"".join(entries) + bytes(4)
+
+
+def part_edges(args):
+    """Files at the limits that the other parts miss."""
+    out = Out(args, "edges")
+    for make in (edge_pngs, edge_streams, edge_gifs, edge_bmps, edge_jpegs):
+        for name, data in make():
+            out.put(name, data, outcome(data, out.pixels))
+    out.close()
+
+
+def part_strips(args):
+    out, pixels = Out(args, "strips"), random_pixels(3, 2, 3, 80)
+    for name, data in edge_strips(pixels):
+        out.put(name, data, outcome(data, out.pixels))
+    out.close()
+
+
 PARTS = {"positions": part_positions, "files": part_files, "broken": part_broken, "jpeg": part_jpeg, "webp": part_webp, "exif": part_exif, "sizes": part_sizes, "resize": part_resize,
-         "urls": part_urls, "fetch": part_fetch}
+         "urls": part_urls, "fetch": part_fetch, "edges": part_edges, "strips": part_strips}
 
 
 def main():

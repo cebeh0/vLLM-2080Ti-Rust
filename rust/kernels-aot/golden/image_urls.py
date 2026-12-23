@@ -159,7 +159,7 @@ def fetch_cases():
     yield "chunked-extension", [[chunked(image, extra=";a=b")]], {}
     for name, extra in {"quoted": ';a="b c"', "escape": ';a="b\\"c"', "control": ';a="b\x01c"', "tab": ';a="b\tc"', "delete": ';a="b\x7f"', "open": ';a="b', "after": ';a="b"c', "next": ';a="b";c', "nothing": ";", "no-value": ";a=",
                         "no-name": ";=b", "space": "; a=b", "space-name": ";a =b", "high": ';a="\xe4"', "high-name": ";\xe4", "twice": ";;", "twice-name": ";;a", "end": ";a;", "end-value": ";a=;", "value-next": ";a=;b=c", "token-quoted": ';a=b"c"', "token-quoted-more": ';a=b"c"d',
-                        "quoted-twice": ';a="b""c"', "escaped-control": ';a="\\\x01"', "escaped-tab": ';a="\\\t"', "escaped-high": ';a="\\\xe4"', "equals": ";a=b=c", "slash": ";a=/", "empty-quoted": ';a=""', "newline": ";a\n", "space-end": ";a "}.items():
+                        "quoted-twice": ';a="b""c"', "escaped-control": ';a="\\\x01"', "escaped-tab": ';a="\\\t"', "escaped-high": ';a="\\\xe4"', "equals": ";a=b=c", "slash": ";a=/", "empty-quoted": ';a=""', "newline": ";a\n", "newlines": ";a\n\n", "quoted-newlines": ';a="b"\n\n', "space-end": ";a "}.items():
         yield f"chunked-extension-{name}", [[chunked(image, extra=extra)]], {}
     yield "chunked-trailer", [[chunked(image, trailer="X-A: b\r\n")]], {}
     yield "chunked-pieces", [[piece for part in (chunked(image)[i:i + 7] for i in range(0, 300, 7)) for piece in (part, 0.001)]], {}
@@ -450,7 +450,8 @@ def url_cases(rng):
     yield from ("http://127.0.0.1:100000/a", "http://127.0.0.1:655360/a", "http://127.0.0.1:65536/a", "http://127.0.0.1:65535/a", "http://127.0.0.1:0000080/a", "http://127.0.0.1:000000/a", "http://a.invalid:80/a", "http://a.invalid:81/a",
                 "http://a.invalid:443/a", "http://a.invalid:444/a", "https://a.invalid:443/a", "https://a.invalid:444/a", "https://a.invalid:80/a", "http://[::1]:80/a", "https://[::1]:443/a", "http://a.invalid.:80/a",
                 "http://[::1%25a%41]/a", "http://[::1%25%41%zz]/a", "http://[::1%25a!]/a", "http://[::1%25!a]/a", "http://[::1%25a!b]/a", "http://[::1%25ab!]/a", "http://[::1%a%41b]/a", "http://[::1%]/a", "http://[::1%25]/a", "http://[::1%2]/a",
-                "http://0x1g/a", "http://0xg1/a", "http://0x/a", "http://1.0x1g/a", "http://1.a/a", "http://a.1/a", "http://1.2.3.4.5/a", "http://1.2.3/a", "http://0x1.2.3.a/a", "http://1..2/a", "http://1.2.3.4./a", "http://999.1.1.1/a")
+                "http://0x1g/a", "http://0xg1/a", "http://0x/a", "http://1.0x1g/a", "http://1.a/a", "http://a.1/a", "http://1.2.3.4.5/a", "http://1.2.3/a", "http://0x1.2.3.a/a", "http://1..2/a", "http://1.2.3.4./a", "http://999.1.1.1/a",
+                "http://0x1G/a", "http://0xG1/a", "http://0xAb/a", "http://0XaB.1/a", "http://1.A/a", "http://A.1/a", "http://1.2.3.4.0xAB/a", "http://1.2.3.0xAB/a", "http://1.0xAG/a")
     pieces = ["a", "B", "7", "/", "/", "?", "#", "%", "%2", "%41", "%2F", "%2f", "%7e", "%c3%a4", "%C3", "%25", "%2B", "%26", "%3d", "%3B", "%23", "%3F", "%20", "%00", "%5B", "+", "&", "=", ";", ":", "@", "!", "$", "'", "(", ")", "*", ",", "~", "-", "_", ".",
               "..", "/../", "/./", "[", "]", "{", "}", "|", "\\", "^", "`", "\"", "<", ">", " ", "\t", "\x01", "\x7f", "\xe4", "\u20ac", "\U0001f600", "\ud7ff"]
     for _ in range(3000):

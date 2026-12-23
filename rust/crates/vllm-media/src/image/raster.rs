@@ -205,7 +205,9 @@ impl Raster {
                         }
                     }
                     Transparency::Impossible => {
-                        return Err(Raised::value("conversion not supported"))
+                        return Err(Raised::value(
+                            "conversion from P to RGBA not supported in convert_transparent",
+                        ))
                     }
                     _ => {
                         return Err(Raised::value(

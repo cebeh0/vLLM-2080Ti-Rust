@@ -25,7 +25,7 @@ case $SCRIPT in
   chat_parser.py) ALL=(full stream lag args request) ;;
   http_server.py) ALL=(schema numbers check-chat check-chat2 check-completion check-tokenize check-detokenize
                        serve-launcher serve-tools serve-plain long misc images) ;;
-  image.py) ALL=(files broken jpeg webp exif sizes resize urls fetch positions) ;;
+  image.py) ALL=(files broken jpeg webp exif sizes resize urls fetch positions edges strips) ;;
   *) echo "unknown script $SCRIPT" >&2; exit 64 ;;
 esac
 (( ${#PARTS[@]} > 0 )) || PARTS=("${ALL[@]}")

@@ -369,6 +369,8 @@ fn truncate(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use vllm_text::params::{TokenizeRequest, TruncationSide};
 
     use super::*;
@@ -383,6 +385,23 @@ mod tests {
         assert_ne!(uuid("a"), uuid(""));
         // A name is not the file that reads like it.
         assert_ne!(uuid("a"), file(b"a"));
+    }
+
+    #[test]
+    fn work_keeps_its_slot_to_its_end() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let slots = Arc::new(Semaphore::new(1));
+            let (go, wait) = std::sync::mpsc::channel();
+            let work = in_background(&slots, move || wait.recv().is_ok());
+            // Nobody waits for it any longer.
+            let given_up = tokio::time::timeout(Duration::from_millis(20), work).await;
+            assert!(given_up.is_err());
+            assert_eq!(slots.available_permits(), 0);
+            go.send(()).unwrap();
+            assert!(in_background(&slots, || true).await.unwrap());
+            assert_eq!(slots.available_permits(), 1);
+        });
     }
 
     /// What is left of ten tokens, of which the image has those from 3 to 7,

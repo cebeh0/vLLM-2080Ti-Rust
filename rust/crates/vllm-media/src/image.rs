@@ -210,3 +210,27 @@ fn truncated(left: usize) -> Raised {
         "image file is truncated ({left} bytes not processed)"
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_format_that_is_not_read_is_named() {
+        let named = |start: &[u8]| {
+            let error = decode(&[start, &[0; 20]].concat()).unwrap_err();
+            assert!(!error.unexpected);
+            let format = error.message.strip_prefix("Unsupported image format ");
+            let format = format.and_then(|text| text.split_once(". This server reads "));
+            format.map(|(name, _)| name.to_owned())
+        };
+        let name = |start: &[u8]| named(start).unwrap_or_default();
+        assert_eq!(name(b"II*\0"), "TIFF");
+        assert_eq!(name(b"8BPS"), "PSD");
+        assert_eq!(name(b"\0\0\0\x18ftypavif"), "AVIF");
+        assert_eq!(name(b"P6 1 1 255 "), "PNM");
+        assert_eq!(named(b"\0\0\0\x18ftypisom"), None);
+        assert_eq!(named(b"P8 "), None);
+        assert_eq!(named(b"hello"), None);
+    }
+}
