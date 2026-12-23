@@ -4,8 +4,8 @@
 """Compares runs of run_repeat.sh (Phase 6, building block 1): does the
 reference with DFlash2 repeat itself?
 
-Every later run is compared with the first one, and each run's pass-2 with its
-own pass-1. What is compared:
+Every later run is compared with the first one, in the steps both have, and
+each run's pass-2 with its own pass-1. What is compared:
 
   pass-1, pass-2, sampling   tokens, finish reason and the top-20 logprobs
       (bitwise), split at the QSA indexer budget: with the prompt, the output
@@ -16,7 +16,8 @@ own pass-1. What is compared:
   counters   vllm:spec_decode_*_total of the steps that stay within the
       budget, as the difference between the metrics pages before and after
   tape       with probes/rp_spec.py in both runs: the steps of the requests
-      within the budget, request by request, drafts and accepted tokens
+      within the budget, request by request, drafts and accepted tokens; of
+      a run with more steps of run_repeat.sh the last requests count
 
 Usage: repeat_report.py RUN RUN [RUN ...] [--budget 2048]
   RUN is a directory of run_repeat.sh.
@@ -130,8 +131,8 @@ def tapes(a: list, b: list, budget: int) -> bool:
         return max(s["computed"] + s["tokens"] for s in steps)
 
     if len(a) != len(b):
-        print(f"  tape: {len(a)} and {len(b)} requests")
-        return False
+        print(f"  tape: {len(a)} and {len(b)} requests, the last {min(len(a), len(b))} of both")
+        a, b = a[-min(len(a), len(b)):], b[-min(len(a), len(b)):]
     below = [i for i in range(len(a)) if max(reach(a[i]), reach(b[i])) <= budget]
     bad = [i for i in below if a[i] != b[i]]
     verified = [s for i in below for s in a[i] if s["drafts"]]
@@ -154,7 +155,7 @@ def main() -> int:
     args = ap.parse_args()
     first, ok = args.runs[0], True
     for run in args.runs:
-        if (run / "pass-2.jsonl").exists():
+        if (run / "pass-1.jsonl").exists() and (run / "pass-2.jsonl").exists():
             print(f"{run.name}, second pass against its first")
             ok &= results("pass-2", load(run / "pass-2.jsonl"), load(run / "pass-1.jsonl"), args.budget)
     for run in args.runs[1:]:
@@ -166,9 +167,10 @@ def main() -> int:
         files = [r / "answers.jsonl" for r in (first, run)]
         if all(f.exists() for f in files):
             ok &= answers(load(files[0]), load(files[1]))
+        # The launcher turns the statistics off in every mode but safe.
         x, y = spec_counters(first), spec_counters(run)
         for step in x:
-            if step not in y:
+            if not x[step] or step not in y:
                 continue
             same = x[step] == y[step]
             ok &= same
