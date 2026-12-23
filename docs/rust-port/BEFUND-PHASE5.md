@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-23. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19, Baustein 14 (Parität mit Bildern über HTTP) in §20, Baustein 15 (Benchmarks) in §21, Baustein 16 (Status und Abnahme) in §22, der Nachtrag zum Speicherrand des Servers in §23. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-23. **Phase 5 ist abgeschlossen** (§24), INT4 weiter unter Vorbehalt. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19, Baustein 14 (Parität mit Bildern über HTTP) in §20, Baustein 15 (Benchmarks) in §21, Baustein 16 (Status und Abnahme) in §22, der Nachtrag zum Speicherrand des Servers in §23, der Abschluss in §24. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -1740,7 +1740,7 @@ Workspace auf ki-rig, Stand der Crates e6f189f7b5 (letzte Änderung an den Crate
 
 | Kriterium | Ergebnis | Beleg |
 |---|---|---|
-| `cargo clippy -- -D warnings`, `cargo fmt --check`, `cargo test` | grün: 358 Tests auf ki-rig, keiner fehlgeschlagen | §21.7 |
+| `cargo clippy -- -D warnings`, `cargo fmt --check`, `cargo test` | grün: 358 Tests auf ki-rig, keiner fehlgeschlagen; nach dem Nachtrag 363 | §21.7, §23.8 |
 | Kein `todo!`, `unimplemented!` oder Stub | erfüllt: keine Treffer in `rust/crates` | Suche am 2026-12-23 |
 | Scheduler und Block-Manager: Schrittfolgen gleich den Goldens, mit Verdrängung, Präfix-Treffern und `align` | erfüllt: 180 Szenarien der fünf Routen ereignisgleich, ebenso 170 mit Bildern; Block-Manager Aufruf für Aufruf gleich | §9.4, §10, §11, §19.4 |
 | Mehrere Anfragen auf 2 × 2080 Ti: Schedule gleich; bis 2 048 Token gleiche Token und Logprobs bitgleich, darüber Wiedergabe und Streuung nach A6 | erfüllt für 2×524K, 3×300K und 4×262K: 43/43 bitgleich, darüber 39/39 mit der Blockauswahl der Referenz | §12 |
@@ -1978,3 +1978,22 @@ Einzelne Lasten auf 1×1M, Zeit bis zum ersten Token im Median (kleinster bis gr
 - **INT4, Prefill über 4 096 Token: rund 1,5 % langsamer.** Die drei Läufe mit erweiterbaren Segmenten haben im Median 3 388, 3 374 und 3 377 Token/s, die drei ohne 3 453, 3 404 und 3 429, der Aufwärmlauf 3 397. Kein Lauf mit erreicht einen Lauf ohne. Das spricht für einen kleinen echten Nachteil. Bei 32 768 Token ist er nicht zu sehen, und der Decode ist dort 1 % schneller. Die Ursache ist nicht untersucht.
 - **Kurze Prompts und Bilder:** Die Zeit bis zum ersten Token springt von Lauf zu Lauf zwischen zwei Stufen (38 und 44 ms, 115 und 120 ms). Ein Lauf mit erweiterbaren Segmenten lag auf der oberen, der andere auf der unteren. In §21 lagen zwei Läufe ohne sie genauso auseinander.
 - **KV-Cache je Karte:** 7,69 statt 7,55 GiB auf 1×1M (Referenz `safe` 7,58, §21.5) und 9,31 statt 9,18 GiB auf INT4 (Referenz `safe` 9,28).
+
+## 24. Abschluss der Phase 5
+
+Der Nutzer hat Phase 5 am 2026-12-23 abgeschlossen.
+
+- Grundlage für den Code ist Commit 78626e9b27; danach kamen nur Dokumente.
+- Der Code-Baum auf ki-rig, an dem die Tests liefen, stimmt mit diesem Stand überein: 1 361 Dateien unter `rust/`, per Git-Hash verglichen.
+- **Tests:** 194 auf den GPUs (§23.8) und 169 ohne GPU, zusammen 363, keiner fehlgeschlagen oder übersprungen. Die Tests ohne GPU, `clippy -D warnings` und `fmt --check` liefen beim Abschluss erneut sauber.
+- **Kriterien aus PLAN-PHASE5 §6:** erfüllt, INT4 unter Vorbehalt. Ergebnis und Beleg je Kriterium stehen in §22.1.
+- **Erweiterbare Segmente:** bleiben auf allen Routen die Voreinstellung. Der Nutzer hat dabei den rund 1,5 % langsameren Prefill auf INT4 bei 4 096 Token gekannt (§23.9).
+
+### Beim Abschluss offen
+
+1. **INT4** ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8): `GPU_UTIL` 0,95 statt 0,9685 in den Paritätsläufen und die Streuung der Referenz als Kriterium auch unter 2 048 Token. Beides hat der Nutzer nicht entschieden; bis dahin gilt die Parität von INT4 unter diesem Vorbehalt.
+2. **Prefill auf INT4** mit erweiterbaren Segmenten: Die Ursache des kleinen Nachteils ist nicht untersucht (§23.9).
+3. **Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich und ein kalter Start (§21).
+4. **Hardware:** Auf 2 × T10 und 4 × T10 ist nichts validiert.
+
+Was in die Phasen 6 und 7 und zum Lauf auf 4 × T10 übergeht, steht in §22.2. Der Branch `rust-port/phase5-server` ist nicht gepusht.

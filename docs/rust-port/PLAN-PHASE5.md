@@ -3,7 +3,7 @@
 
 # Phase 5 – Scheduler und HTTP-Server: Plan
 
-Stand: 2026-12-21. Der Nutzer hat den Plan am 2026-12-21 mit allen Vorschlägen freigegeben (Abschnitt 8). Er entstand ohne GPU-Läufe. Grundlage sind:
+Stand: 2026-12-21. Der Nutzer hat den Plan am 2026-12-21 mit allen Vorschlägen freigegeben (Abschnitt 8). Phase 5 ist am 2026-12-23 abgeschlossen worden ([BEFUND-PHASE5.md](BEFUND-PHASE5.md), Abschnitt 24). Der Plan entstand ohne GPU-Läufe. Grundlage sind:
 - der Code der Referenz v0.3.5-post8 (Python-Quellen aus dem Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Pfade unten relativ zum Paket `vllm/`);
 - `launcher.sh` und `tools/` am Tag `v0.3.5-post8`;
 - die Dateien des NVFP4-Checkpoints außer den Gewichten, auf ki-rig gelesen;
