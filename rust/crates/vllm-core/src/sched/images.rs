@@ -94,3 +94,34 @@ pub(super) fn allocate(cache: &mut EncoderCacheManager, req: &Request, plan: &Im
         cache.check_and_update(req, input);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::request::StopParams;
+
+    #[test]
+    fn an_image_is_planned_with_its_first_token() {
+        let image = PromptSpan {
+            identifier: "x".into(),
+            offset: 3,
+            length: 4,
+        };
+        let stop = StopParams::max_tokens(1);
+        let req = Request::new("a", vec![0; 9], stop, None, None, None).with_images(vec![image]);
+        let inputs = |computed, new| {
+            let mut cache = EncoderCacheManager::new(10);
+            let plan = plan(&mut cache, &req, computed, new, 10);
+            assert_eq!(plan.num_new_tokens, new);
+            plan.inputs
+        };
+        assert!(inputs(0, 3).is_empty());
+        assert_eq!(inputs(0, 4), [0]);
+        assert_eq!(inputs(3, 1), [0]);
+        // A prefix hit ends inside of the image.
+        assert_eq!(inputs(6, 1), [0]);
+        assert!(inputs(7, 2).is_empty());
+        // Without tokens there is no image either.
+        assert!(inputs(5, 0).is_empty());
+    }
+}

@@ -288,6 +288,7 @@ mod tests {
         assert_eq!(cache.space(), (80, 90), "x is still needed");
         cache.free_before(&a, 33);
         assert_eq!(cache.space(), (80, 100));
+        assert!(cache.requests.is_empty(), "nothing stays of a request");
         cache.free(&a);
         assert_eq!(cache.space(), (80, 100));
     }

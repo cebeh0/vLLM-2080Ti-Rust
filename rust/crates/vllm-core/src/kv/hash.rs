@@ -120,6 +120,8 @@ mod tests {
         assert_eq!(first, all[..1]);
         let rest = hasher.hash_new_blocks(&tokens, &first, &[], None);
         assert_eq!(rest, all[1..]);
+        // The last block counts as soon as it is full.
+        assert_eq!(hasher.hash_new_blocks(&tokens[..8], &[], &[], None), all);
         // A different first block changes every later hash.
         let mut other = tokens.clone();
         other[0] = 99;
@@ -129,6 +131,8 @@ mod tests {
         let salted = hasher.hash_new_blocks(&tokens, &[], &[], Some("s"));
         assert_ne!(salted[0], all[0]);
         assert_ne!(salted[1], all[1]);
+        let other = hasher.hash_new_blocks(&tokens, &[], &[], Some("t"));
+        assert_ne!(salted[0], other[0]);
         assert_eq!(hasher.hash_new_blocks(&tokens, &[], &[], Some("")), all);
     }
 
