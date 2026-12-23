@@ -1,6 +1,10 @@
 {
  "modes": [
-  "parity"
+  "parity",
+  "fast",
+  "normal",
+  "aggressive",
+  "safe"
  ],
  "source": [
   "multi-short/rank0/step1.jsonl",
@@ -36,9 +40,17 @@
   "multi-short/rank1/step6.jsonl",
   "multi-short/rank1/step7.jsonl",
   "multi-short/rank1/step8.jsonl",
-  "multi-short/rank1/step9.jsonl"
+  "multi-short/rank1/step9.jsonl",
+  "c13-4x-fast/trace/humming-tape/133.jsonl",
+  "c13-4x-fast/trace/humming-tape/134.jsonl",
+  "c18-4x-normal/trace/humming-tape/134.jsonl",
+  "c18-4x-normal/trace/humming-tape/135.jsonl",
+  "c23-4x-aggressive/trace/humming-tape/133.jsonl",
+  "c23-4x-aggressive/trace/humming-tape/134.jsonl",
+  "c28-4x-safe/trace/humming-tape/133.jsonl",
+  "c28-4x-safe/trace/humming-tape/134.jsonl"
  ],
- "launches": 4080,
+ "launches": 8880,
  "w13": [
   {
    "lo": 0,

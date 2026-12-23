@@ -14,7 +14,11 @@
   },
   "kernel_expr": "weight_repack_nk<\n    4,\n    16,\n    1,\n    0,\n    0,\n    0,\n    0,\n    0,\n    0>",
   "modes": [
-   "parity"
+   "aggressive",
+   "fast",
+   "normal",
+   "parity",
+   "safe"
   ],
   "name": "weight_repack_nk",
   "phases": [
