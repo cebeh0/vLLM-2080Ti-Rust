@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-23. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-23. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19, Baustein 14 (Parität mit Bildern über HTTP) in §20, Baustein 15 (Benchmarks) in §21. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -691,7 +691,7 @@ Die Punkte für Baustein 4 aus §7, §8.6 und §9.6 sind erledigt: Schwellen-Gol
 `vllm-runner/src/engine.rs` und `plan.rs` (581862415f):
 
 - `EngineCore::step` entspricht `step_with_batch_queue` (`v1/engine/core.py:758-870`) mit der Queue von zwei Schritten. Frühe Abbrüche greifen vor `update_from_output`.
-- Der Port rechnet einen Schritt zu Ende, bevor er den nächsten plant. Die Queue ändert daher, wann die Engine wartet, nicht was sie plant. Anfragen, die in dieser Zeit eintreffen, behandelt sie seit Baustein 11 wie die Referenz (§17.5).
+- Der Port rechnet einen Schritt in der Schleife selbst, nicht neben ihr. Die Queue ändert daher, wann die Engine wartet, nicht was sie plant. Anfragen, die in dieser Zeit eintreffen, behandelt sie seit Baustein 11 wie die Referenz (§17.5).
 - `kv_cache_config` und `scheduler_config` leiten die Einstellungen des Schedulers aus dem KV-Layout des Runners und der Route ab.
 - `RankExecutor` schickt jeden Plan an die übrigen Ränge, die ihn in `serve_plans` ausführen. Die Pläne sind binär kodiert (`plan.rs`).
 - `run_engine` ist die Schleife von `run_busy_loop` über Kanäle: Ohne Arbeit wartet sie auf Anfragen, vor jedem Schritt nimmt sie die neuen auf, nach jedem Schritt schickt sie die Ausgaben weiter.
@@ -1337,10 +1337,10 @@ Gleich heißt: Status, Kopfzeilen und Körper stimmen bis auf die Werte aus §17
 
 ### 17.5 Befunde und Abweichungen
 
-- **Späte Anfragen (behoben, 9c7976505e):** Die Referenz startet einen Schritt und plant sofort den nächsten, mit den Anfragen, die sie dann hat. Danach wartet sie auf eine Ausgabe. Der Port rechnet einen Schritt in der Schleife selbst und nahm danach auch auf, was in dieser Zeit eintraf. Auf 2×524K startete so von zwei Folgen hinter einem Prefill nur eine sofort, weil die beendete Anfrage ihren Platz noch belegte; in der Referenz starten beide im Schritt nach deren Ausgabe. Der Text war richtig gerechnet, aber mit anderer Batch-Zusammensetzung und dadurch ein anderer. Jetzt übergeht die Schleife neue Anfragen an dieser Stelle (`StepResult::plans_on`), abgesichert durch einen Test.
+- **Späte Anfragen (behoben, 9c7976505e):** Die Referenz startet einen Schritt und plant sofort den nächsten, mit den Anfragen, die sie dann hat. Danach wartet sie auf eine Ausgabe. Der Port rechnet einen Schritt in der Schleife selbst und nahm danach auch auf, was in dieser Zeit eintraf. Auf 2×524K startete so von zwei Folgen hinter einem Prefill nur eine sofort, weil die beendete Anfrage ihren Platz noch belegte; in der Referenz starten beide im Schritt nach deren Ausgabe. Der Text war richtig gerechnet, aber mit anderer Batch-Zusammensetzung und dadurch ein anderer. Baustein 11 überging neue Anfragen an dieser Stelle. Seit Baustein 15 (e6f189f7b5) plant die Engine einen Schritt, bevor sie ihn rechnet, und braucht den Sonderfall nicht mehr; der Test dazu ist geblieben.
 - **Zwei Folgen aus dem Leerlauf** (`n` = 2 oder zwei Prompts): Auf Routen mit mehreren Anfragen liefert die Referenz von Lauf zu Lauf verschiedene Texte. Die zweite Folge startet ein oder zwei Schritte nach der ersten, je nachdem, wann sie eintrifft, und die Logits hängen vom Batch ab. Der Vergleich schickt deshalb eine Anfrage voraus, hinter deren Prefill beide warten.
 - **Zusammengefasste Stücke im Strom:** Kommen die Token zweier Schritte an, bevor das erste Stück unterwegs ist, fassen beide Server sie zusammen. Im Port trifft das am ehesten die letzten beiden Token einer Antwort, denn dann holt er zwei fertige Schritte direkt nacheinander ab. Der Text ist derselbe.
-- **Ausgabe einen Schritt später:** Weil der Port den nächsten Schritt erst rechnet und dann die Ausgabe des vorigen meldet, verlässt jedes Token die Engine einen Schritt später als nötig, auch das erste. Am Inhalt ändert das nichts. Ob es bei der Latenz zählt, zeigen die Benchmarks (Baustein 15).
+- **Ausgabe einen Schritt später (behoben, e6f189f7b5):** Der Port rechnete den nächsten Schritt und meldete erst dann die Ausgabe des vorigen. Jedes Token verließ die Engine so einen Schritt später als nötig, auch das erste. Am Inhalt änderte das nichts, an der Latenz schon (§21.3).
 - **Zu große `max_tokens`** kürzt die Referenz auf den Rest des Kontexts, ohne Fehler. Der Port tut dasselbe.
 - **`--kv-cache-dtype` bei NVFP4-KV** bleibt in der Referenz `fp8`; allein `VLLM_QWEN4_NVFP4_KV=1` stellt den Inhalt um.
 - **Kopfzeile `server`:** fehlt im Port; die Referenz nennt `uvicorn`.
@@ -1349,7 +1349,6 @@ Gleich heißt: Status, Kopfzeilen und Körper stimmen bis auf die Werte aus §17
 
 - **Speicherreserve des Servers:** unverändert offen (§11.6), Entscheidung vor dem Launcher. Alle Läufe hier hatten eine feste Blockzahl.
 - **Aus Phase 3 unverändert offen:** `GPU_UTIL` 0,95 statt 0,9685 bei INT4 und das Streuungskriterium für INT4 unter 2 048 Token.
-- **Ausgabe einen Schritt später** (§17.5): nach Baustein 15 entscheiden.
 - **Spec-Decode, Modi `fast`, `normal`, `aggressive`:** Phase 6. Die Startprüfungen liefen in `safe`.
 - **Bilder:** Bausteine 12 bis 14.
 
@@ -1538,7 +1537,7 @@ Der letzte Vergleich fährt die ganze Kette: Bilddatei, Patches, Scheduler, Turm
 
 ### 19.7 Offene Punkte aus Baustein 13
 
-- **Baustein 14:** Parität mit Bildern über HTTP auf allen Routen für zwei Karten. Geprüft ist bisher die Route 1×1M mit NVFP4-Gewichten, eine Anfrage nach der anderen. Es fehlen Bilder in mehreren Anfragen zugleich auf den GPUs, INT4, NVFP4-KV mit 49 Token je Bild, und der Encoder-Cache über mehrere Anfragen hinweg. Auf vier Rängen sind vom Turm nur die Gewichte verglichen.
+- **Vier Ränge:** Vom Turm sind dort nur die Gewichte verglichen. Die übrigen Lücken dieses Bausteins (alle Routen für zwei Karten, mehrere Anfragen zugleich, INT4, NVFP4-KV, Encoder-Cache über mehrere Anfragen) schließt Baustein 14 (§20).
 - **Entscheidung vor dem Launcher:** der Speicherrand des Servers (§11.6), jetzt mit den Zahlen aus §19.5.
 
 ### 19.8 Regression
@@ -1548,3 +1547,187 @@ Workspace auf ki-rig, Stand der Crates 587c6d7297:
 - `cargo test --release`: alle 355 Tests grün. Ohne GPU liefen `vllm-core`, `vllm-loader`, `vllm-text`, `vllm-media` und `vllm-server` (169 Tests), auf den GPUs `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` (186 Tests).
 - Der Lauf auf den GPUs gilt für 0512b1cb14. Bis 587c6d7297 kamen Tests dazu, und der PNG-Dekoder verlor ungenutzten Code; ihn prüfen die Goldens ohne GPU. Die zwei neuen Unit-Tests in `vllm-model` und `vllm-runner` liefen für sich und sind grün.
 - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+
+## 20. Parität mit Bildern über HTTP (Baustein 14)
+
+Baustein 13 prüfte Bilder auf einer Route und eine Anfrage nach der anderen. Baustein 14 fährt Chats mit Bildern über HTTP an Referenz und Port, auf allen sechs Routen für zwei Karten und wie in §17 mit denselben Anfragen in derselben Reihenfolge.
+
+### 20.1 Werkzeuge
+
+| Datei in `rust/parity/` | Aufgabe |
+|---|---|
+| `image_set.py` | 57 Chats mit 176 Bildern, Greedy: 37 mit höchstens 2 048 Token, 20 längere bis 100 470 Token. Alle fünf Formate, 40 × 40 bis 3 000 × 2 000 Pixel, bis zu 64 Bilder je Chat, Bilder vor, nach und in langen Texten und über eine Chunk-Grenze, mehrere Runden, Werkzeuge, Denken, gemeinsame Anfänge mit gleichen und mit anderen Bildern |
+| `image_groups.py` | 37 Chats in fünf Gruppen, die der Scheduler zugleich bedient: Formate, dasselbe Bild mehrfach, große Bilder, Text und Bilder gemischt, lange Prompts |
+| `http_image_answers.py` | 27 Einzelanfragen, deren ganze Antwort zählt: Strom, `usage`, Denken, Logprobs, Prompt-Logprobs, Seed, Stopp-Strings, `n` = 2, Werkzeuge, `/tokenize`, Bilder über `http` mit Umleitung und 404, `uuid`, unlesbare und abgelehnte Bilder |
+| `run_http.sh`, `http_report.sh` | Schritte 5 bis 8: Bild-Chats, die langen noch einmal aus dem Präfix-Cache, Gruppen, Einzelanfragen. Bildgrenzen wie im Launcher |
+| `compare.py`, `spread.py` | vergleichen jetzt auch die Bilder eines Prompts und was `usage` über ihn sagt: Token aus dem Präfix-Cache und Token von Bildern |
+
+- **Gleicher Anfang für Gruppen:** Ein langes Prefill bekommt je Schritt nur einen KV-Block (2 112 Token). Chats, die währenddessen eintreffen, steigen mittendrin ein, und wann, hängt von Millisekunden ab. `image_groups.py` belegt deshalb zuerst alle Plätze und schickt die Gruppe dahinter in die Warteschlange. Wird ein Platz zu früh frei, bricht das Skript ab.
+- **Feste Länge:** Die langen Chats laufen mit `ignore_eos`, damit die Zähler beider Seiten vergleichbar bleiben.
+- **NVFP4-KV** nimmt höchstens vier Bilder je Prompt (Grenze des Launchers). Dort sind es 52 Chats, davon 40 bis 2 048 Token.
+
+### 20.2 Ergebnisse
+
+Gemessen am 2026-12-23 auf 2 × 2080 Ti, Modus `safe` ohne Spec-Decode, Greedy, 550 Blöcke auf beiden Seiten. Das sind Vergleiche der Ausgaben, keine Messungen der Geschwindigkeit.
+
+| Route | Chats bis 2 048 Token bitgleich | in Gruppen bis 2 048 Token bitgleich | darüber: am weitesten außen (erwartet) | aus dem Präfix-Cache: am weitesten außen (erwartet) | Einzelanfragen gleich |
+|---|---|---|---|---|---|
+| 1×1M | 37/37 | eine Anfrage zugleich | 11 von 20 (8,0) | 7 von 19 (7,6) | 27/27, eine davon in anders geteilten Stücken |
+| 2×524K | 37/37 | 32/32 | 10 von 20 (8,0) | 9 von 19 (7,6) | 27/27 |
+| 3×300K | 37/37 | 32/32 | 10 von 20 (8,0) | 10 von 19 (7,6) | 27/27 |
+| 4×262K | 37/37 | 32/32 | 15 von 20 (8,0) | 6 von 19 (7,6) | 27/27 |
+| NVFP4-KV 1×208K | 40/40 | eine Anfrage zugleich | 8 von 12 (8,0) | kein Präfix-Caching | 27/27 |
+
+Bei jeder Länge gleich sind die Token-IDs der Prompts, die Token aus dem Präfix-Cache und die Token der Bilder. Ebenso gleich sind auf diesen Routen alle zehn verglichenen Zähler in `/metrics` nach jedem Schritt. „Am weitesten außen“ ist wie in §17.4 gezählt; bei FP8-KV gelten die Referenzläufe aller vier Routen als Wiederholungen, bei NVFP4-KV zwei Läufe derselben Route.
+
+**INT4 1×420K:** Diese Referenz wiederholt sich bei keiner Länge (BEFUND-PHASE3, Baustein 10; Kriterium noch nicht bestätigt, §17.6). Der Port wird deshalb überall an der Streuung von drei Referenzläufen gemessen:
+
+| Vergleich | gleiches erstes Token in allen vier Läufen | am weitesten außen (erwartet) | P |
+|---|---|---|---|
+| 57 Chats | 52/57 | 32 von 57 (28,5) | 0,21 |
+| 19 lange Chats aus dem Präfix-Cache | 15/19 | 10 von 19 (9,5) | 0,50 |
+
+Von den 27 Einzelanfragen sind 21 gleich, bei fünf sind sich auch die drei Aufnahmen der Referenz nicht einig. Bei einer (`after-errors`) antworten alle drei „die Stadt **Köln**“ und der Port „die Stadt Köln“ ohne Hervorhebung. An solchen Texten hängen die Zähler für Ausgabe-Token und für Abschlüsse nach Grund; die übrigen sind gleich.
+
+### 20.3 Lange Chats und Streuung
+
+- **4×262K:** 15 von 20 kommt bei einem weiteren Lauf derselben Verteilung nur mit P = 0,002 vor, bei acht solchen Vergleichen auf den FP8-Routen also mit knapp 2 %.
+- **Abstand zwischen Port und Referenz:** Über alle 39 langen Vergleiche (20 Chats und 19 aus dem Präfix-Cache) und je vier Läufe beider Seiten beträgt der mittlere Abstand Port gegen Referenz 1,001 des Mittels über alle Paare. Ein Permutationstest trennt die Gruppen nicht (Rang 18 von 35). Gemessen ist wie in §17.4 der quadratische Mittelwert der Logprob-Abstände an der ersten Stelle.
+- **Breite der Streuung:** Bei den Bild-Chats liegen die Läufe des Ports untereinander weiter auseinander (1,039) als die der Referenz (0,958). Das ist der größte Unterschied unter den 35 Aufteilungen. Bei den Texten aus §17 geht es im ersten Durchgang in die andere Richtung (0,956 gegen 1,044), und über alle 75 Vergleiche zusammen ist es Rang 4 von 35. Mit der aufgezeichneten Blockauswahl der Referenz rechnet der Port auch lange Bild-Chats bitgleich (§19.4); die Streuung kommt also aus der Auswahl selbst (A6).
+- **Wiederholung:** Als vorab festgelegten Einzelvergleich lief 4×262K nach der Engine-Änderung aus Baustein 15 noch einmal. Jetzt liegt der Port bei 9 von 20 Chats am weitesten außen (erwartet 8,0; P = 0,40), aus dem Präfix-Cache bei 6 von 19. Die 15 von 20 wiederholen sich also nicht. Alles andere ist wie zuvor gleich: 37/37 Chats, 32/32 in Gruppen, 27/27 und 56/56 Einzelanfragen, die Zuwächse der zehn Zähler je Schritt.
+- **Lange Chats in Gruppen:** Von den fünf langen Chats einer Gruppe gibt es je Route nur eine Aufnahme der Referenz. Verglichen sind dort Prompts, Präfix-Treffer und Zähler, nicht die Streuung der Texte.
+
+### 20.4 Befunde und Abweichungen
+
+- **Unlesbare Bilder (behoben, 6e348ce9ef):** Die Referenz meldet `cannot identify image file <_io.BytesIO object>`. Der Port ließ den Zusatz weg und übernimmt ihn jetzt.
+- **Encoder-Cache über Anfragen hinweg:** Dasselbe Bild in einer späteren Anfrage rechnet der Turm nicht noch einmal. Die Gruppe `same` und die Chats mit gemeinsamen Bildern prüfen das über die Ausgaben; die Pläne selbst sind in §19.4 verglichen.
+- **Geteilte Stücke im Strom:** Auf 1×1M kam die Antwort `stream` einmal in 49 statt 50 Stücken, mit gleichem Inhalt (§17.5).
+
+### 20.5 Offene Punkte aus Baustein 14
+
+- **INT4:** das Streuungskriterium unter 2 048 Token (§17.6).
+- **Vier Ränge:** Vom Turm sind dort weiter nur die Gewichte verglichen (§19.7).
+
+## 21. Benchmarks über HTTP (Baustein 15)
+
+Der Plan verlangt den Leistungstest des Launchers für Port und Referenz bei 260 W. Die Host-Zielwerte weist Phase 6 nach; dieser Abschnitt berichtet nur die Messung.
+
+### 21.1 Messaufbau
+
+- **Hardware:** 2 × RTX 2080 Ti 22 GB, 260 W je Karte (vor jedem Lauf geprüft), 64 GB RAM, sonst keine Last auf dem Rechner. Unter Last 1 860 bis 1 995 MHz und höchstens 73 °C.
+- **Leistungstest des Launchers:** Aufwärmen, 3 × 4 096/128 und 1 × 32 768/512 mit den unveränderten Funktionen des Launchers und `profile_request.py` (§17.4), auf allen sechs Routen.
+- **Einzelne Lasten:** der Client aus Phase 0 ([BASELINE.md](BASELINE.md)) auf 1×1M, INT4 und NVFP4-KV: 3 × 4 096/128, 3 × 32 768/512, 5 × 128/16, 1 × 128/2 048 und 6 Bildanfragen (448 × 224), jede mit einem etwas anderen Bild. Der Encoder-Cache trifft deshalb nicht.
+- **Gleiche Einstellungen:** Kontext und `GPU_UTIL` wie im Profil, bei INT4 0,95 statt 0,9685 (§17.6). Beide Seiten bestimmen ihre Blockzahl selbst. Es läuft immer eine Anfrage zugleich.
+- **Drei Vergleiche mit der Referenz:**
+  - `safe` ohne Draft ist die Einstellung, die der Port nachbildet. Sie rechnet eager aus Python.
+  - `fast` ohne Draft spielt den Decode-Schritt als CUDA-Graph ab. An ihr zeigt sich, was der Port noch liegen lässt.
+  - `fast` mit DFlash2 ist das ausgelieferte Profil, einmal auf 1×1M. Nur hier greift die SM75-Abstimmung des Launchers, denn sie verlangt `fast` und DFlash2.
+- **Läufe:** auf 1×1M zwei je Seite, abwechselnd, das ausgelieferte Profil einmal; sonst einer je Seite. Beim Decode liegen die Mediane der beiden Läufe im Port höchstens 1,1 % auseinander, in `fast` 0,2 % und in `safe` 4,6 %.
+
+`rust/parity/run_bench.sh` startet und misst einen Lauf, `bench_report.py` macht daraus die Tabellen.
+
+### 21.2 Leistungstest des Launchers
+
+Median in Token/s, Prefill / Decode. KV ist FP8, wo nichts anderes steht; kein Spec-Decode außer in der letzten Zeile.
+
+| Route | Seite | 4 096/128 | 32 768/512 |
+|---|---|---|---|
+| 1×1M | Port | 3 428 / 50,9 | 3 379 / 50,8 |
+| | Referenz `safe` | 3 433 / 13,3 | 3 374 / 13,3 |
+| | Referenz `fast` | 3 409 / 87,4 | 3 381 / 86,5 |
+| 2×524K | Port | 3 418 / 50,7 | 3 385 / 51,0 |
+| | Referenz `safe` | 3 417 / 13,2 | 3 395 / 13,2 |
+| | Referenz `fast` | 3 382 / 88,1 | 3 385 / 87,1 |
+| 3×300K | Port | 3 442 / 50,2 | 3 375 / 50,2 |
+| | Referenz `safe` | 3 389 / 13,4 | 3 395 / 13,5 |
+| | Referenz `fast` | 3 433 / 88,2 | 3 400 / 87,2 |
+| 4×262K | Port | 3 446 / 51,0 | 3 384 / 51,0 |
+| | Referenz `safe` | 3 405 / 13,4 | 3 390 / 13,4 |
+| | Referenz `fast` | 3 404 / 88,3 | 3 393 / 87,3 |
+| INT4 1×420K | Port | 3 385 / 49,7 | 3 334 / 50,0 |
+| | Referenz `safe` | 3 422 / 12,6 | 3 349 / 12,4 |
+| | Referenz `fast` | 3 376 / 100,4 | 3 353 / 99,1 |
+| NVFP4-KV 1×208K | Port | 835 / 50,4 | 665 / 50,6 |
+| | Referenz `safe` | 832 / 13,5 | 665 / 13,7 |
+| | Referenz `fast` | 833 / 86,9 | 666 / 85,8 |
+| 1×1M wie ausgeliefert | Referenz `fast` mit DFlash2 | 6 144 / 412,7 | 5 625 / 397,9 |
+
+Das ausgelieferte Profil liegt damit nahe an der Baseline aus Phase 0 (Decode 416,5 und 408,8 Token/s mit dem Client).
+
+### 21.3 Zeit bis zum ersten Token
+
+Median in ms, gemessen vom Client:
+
+| Last | Route | Port | Referenz `safe` | Referenz `fast` | wie ausgeliefert |
+|---|---|---:|---:|---:|---:|
+| 128 Token | 1×1M | 44 | 87 | 88 | 108 |
+| | INT4 | 38 | 94 | 98 | – |
+| | NVFP4-KV | 47 | 87 | 87 | – |
+| 4 096 Token | 1×1M | 1 142 | 1 192 | 1 148 | 631 |
+| | INT4 | 1 150 | 1 203 | 1 157 | – |
+| | NVFP4-KV | 4 888 | 4 879 | 4 882 | – |
+| 32 768 Token | 1×1M | 9 677 | 9 683 | 9 677 | 5 763 |
+| | INT4 | 9 821 | 9 796 | 9 768 | – |
+| | NVFP4-KV | 49 437 | 49 316 | 49 435 | – |
+| Bild 448 × 224 | 1×1M | 119 | 197 | 126 | 129 |
+| | INT4 | 114 | 208 | 133 | – |
+| | NVFP4-KV | 165 | 259 | 174 | – |
+
+**Ausgabe einen Schritt früher (e6f189f7b5):** Vor dieser Änderung kam jedes Token einen Schritt zu spät aus der Engine (§17.5). Auf 1×1M bringt sie rund einen Decode-Schritt:
+
+| Last | vorher | nachher |
+|---|---:|---:|
+| 128 Token | 67 ms | 44 ms |
+| 4 096 Token | 1 167 ms | 1 142 ms |
+| 32 768 Token | 9 690 ms | 9 677 ms |
+| Bild | 128 ms | 119 ms |
+
+Vorher ist ein Lauf, nachher sind es zwei. Der Lauf vorher hatte den Speicheranteil 0,92 statt 0,95; das ändert die Blockzahl, nicht den Schritt. Der Decode bleibt bei 51 Token/s.
+
+### 21.4 Decode
+
+| 1×1M, 128/2 048 | Port | Referenz `safe` | Referenz `fast` | wie ausgeliefert |
+|---|---:|---:|---:|---:|
+| Decode (Token/s) | 50,8 | 13,3 | 88,3 | 440,6 |
+| Zeit je Token (ms) | 19,7 | 75,3 | 11,3 | 2,3 |
+| GPU beschäftigt (%) | 60 und 70 | eine rund 90, die andere rund 18 | 98 und 98 | nicht ausgewertet |
+| Server-CPU je Token (ms) | 39,4 | 227,9 | 34,8 | 7,1 |
+
+- **Der Port hängt am Host.** Die GPUs sind nur zu 60 bis 70 % beschäftigt. Den Rest warten sie darauf, dass der Host den nächsten Kernel startet. In `fast` spielt ein CUDA-Graph den ganzen Schritt ab, und die GPUs sind durchgehend beschäftigt. Die Auslastung stammt aus `nvidia-smi` und zählt auch das Warten in Kollektiven mit; der wahre Abstand ist eher größer.
+- **Ein Kern je Rang:** Die beiden Prozesse des Ports belegen je einen Kern dauernd, auch beim Warten auf die GPU. Die CPU-Zeit je Token folgt deshalb der Schrittzeit.
+- **Einordnung:** Gegen `safe` ist der Decode 3,8-mal so schnell, gegen `fast` ohne Draft kommt er auf 58 %, bei INT4 auf die Hälfte. CUDA-Graphen und DFlash2 sind Phase 6. Bis dahin ist der Port kein Ersatz für das ausgelieferte Profil.
+- **Prefill:** gleichauf mit der Referenz ohne Draft. Dort bestimmen die Kernel die Zeit, und die sind dieselben. Auf NVFP4-KV gilt das ebenso.
+
+### 21.5 Start und Speicher
+
+| Route | Seite | Start bis `/health` (s) | KV-Cache je Karte (GiB) | VRAM-Spitze (MiB) | RSS aller Prozesse (MiB) |
+|---|---|---:|---:|---:|---:|
+| 1×1M | Port | 23 | 6,96 | 20 472 | 2 788 |
+| | Referenz `safe` | 77 | 7,58 | 21 554 | 8 575 |
+| | Referenz `fast` | 83 | 7,50 | 21 522 | 8 577 |
+| | wie ausgeliefert | 82 | 6,66 | 21 376 | 9 440 |
+| INT4 | Port | 35 | 8,59 | 20 518 | 2 790 |
+| | Referenz `safe` | 78 | 9,28 | 21 556 | 8 576 |
+| | Referenz `fast` | 106 | 9,23 | 21 526 | 8 599 |
+| NVFP4-KV | Port | 19 | 0,75 | 15 210 | 2 726 |
+| | Referenz `safe` | 72 | – | 14 452 | 7 832 |
+| | Referenz `fast` | 76 | – | 14 492 | 7 964 |
+
+- **Start:** Auf den drei übrigen Routen sind es 19 bis 34 s gegen 75 bis 80 s. Die Dateien lagen meist schon im Seiten-Cache; ein kalter Start ist nicht gemessen.
+- **KV-Cache:** Der Port behält auf 1×1M 614 Blöcke, die Referenz 668, also 8 % weniger. Das ist der offene Punkt zum Speicherrand (§11.6, §19.5): Der Port lässt gut 1 GiB frei, das die Referenz nutzt.
+- **NVFP4-KV:** Beide Seiten legen nur an, was die Route braucht. Die Referenz schreibt den freien Speicher ins Log, nicht den belegten, daher die Striche. Die Spitze des Ports liegt gut 700 MiB höher.
+- **RSS** zählt auch eingeblendete Dateien und hängt damit vom Seiten-Cache ab.
+
+### 21.6 Offene Punkte aus Baustein 15
+
+- **Decode:** CUDA-Graphen und DFlash2 (Phase 6).
+- **Speicherrand des Servers:** Entscheidung vor dem Launcher (§11.6, §19.5).
+- **Durchsatz mit mehreren Anfragen zugleich** ist nicht gemessen. Der Leistungstest des Launchers schickt eine nach der anderen.
+
+### 21.7 Regression für Baustein 14 und 15
+
+Workspace auf ki-rig, Stand der Crates e6f189f7b5 (letzte Änderung an den Crates; die Quellen sind per Git-Hash gegen den Commit verglichen):
+
+- `cargo test --release`: alle 358 Tests grün. Ohne GPU liefen `vllm-core`, `vllm-loader`, `vllm-text`, `vllm-media` und `vllm-server` (169 Tests), auf den GPUs `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` (189 Tests).
+- `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+- Die Läufe aus Baustein 14 liefen vor der Engine-Änderung e6f189f7b5. Danach ist 4×262K wiederholt (§20.3), mit gleichem Ergebnis bis 2 048 Token, in Gruppen und bei den Einzelanfragen mit Text und Bildern.
