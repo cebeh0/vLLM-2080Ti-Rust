@@ -19,11 +19,9 @@ import sys
 from pathlib import Path
 
 LAUNCHER = re.compile(r"(Sample \d/3\.\.\.|32K/512:) prefill ([\d.]+) tok/s, decode ([\d.]+) tok/s")
-# The reference names its block count in /metrics, the port when it starts.
-BLOCKS = {
-    "reference": ("metrics.txt", re.compile(r'vllm:cache_config_info\{.*?num_gpu_blocks="(\d+)"')),
-    "port": ("port.log", re.compile(r"(\d+) blocks of \d+ bytes per rank")),
-}
+# What a rank keeps for the KV cache; the port names blocks and their size.
+KV_REFERENCE = re.compile(r"Available KV cache memory: ([\d.]+) GiB")
+KV_PORT = re.compile(r"(\d+) blocks of (\d+) bytes per rank")
 LANES = (
     ("4k", "4 096 / 128"),
     ("32k", "32 768 / 512"),
@@ -53,9 +51,13 @@ def read_run(path: Path) -> dict:
     if [s[0][:3] for s in samples] != ["Sam", "Sam", "Sam", "32K"]:
         raise SystemExit(f"{path}: not the launcher's four samples: {samples}")
     run["launcher"] = [(float(p), float(d)) for _, p, d in samples]
-    name, pattern = BLOCKS[run["side"]]
-    blocks = pattern.search((path / name).read_text())
-    run["blocks"] = [int(blocks[1])] if blocks else []
+    if run["side"] == "port":
+        kv = [int(n) * int(size) / 2**30 for n, size in KV_PORT.findall((path / "port.log").read_text())]
+    else:
+        kv = [float(gib) for gib in KV_REFERENCE.findall((path / "server-full.log").read_text())]
+    if not kv:
+        raise SystemExit(f"{path}: no size of the KV cache in the log")
+    run["kv_gib"] = [min(kv)]
     run["requests"] = []
     if (path / "requests.jsonl").exists():
         for line in (path / "requests.jsonl").read_text(encoding="utf-8").splitlines():
@@ -120,14 +122,14 @@ def main() -> None:
     )
     print("Start und Speicher:\n")
     table(
-        ["Route", "Seite", "Start bis /health (s)", "KV-Blöcke", "VRAM-Spitze (MiB)", "RSS (MiB)",
+        ["Route", "Seite", "Start bis /health (s)", "KV-Cache je Karte (GiB)", "VRAM-Spitze (MiB)", "RSS (MiB)",
          "Leistung unter Last (W)", "Takt unter Last (MHz)", "Höchste Temperatur (°C)"],
         [
             [
                 key[0],
                 name_of(key),
                 cell([run["health_s"] for run in runs], 1),
-                cell([b for run in runs for b in run["blocks"]], 0),
+                cell([g for run in runs for g in run["kv_gib"]], 2),
                 cell([run["memory"] for run in runs], 0),
                 cell(
                     [

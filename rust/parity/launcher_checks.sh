@@ -84,7 +84,11 @@ launcher_checks() (
   check $? "3 x 4K/128 and 32K/512${LAST_PERF_NOTE:+: $LAST_PERF_NOTE}"
   [[ $LAST_PERF_STATUS == completed ]]
   check $? "performance status: $LAST_PERF_STATUS"
-  usage=$(kv_cache_usage_ratio_from_metrics http://127.0.0.1:8000)
-  check $? "KV usage from /metrics: $usage"
+  if grep -qsE 'Mode: +(normal|fast|aggressive)$' "$out/launch-args.txt"; then
+    echo "none    KV usage from /metrics: the launcher turns the statistics off in this mode"
+  else
+    usage=$(kv_cache_usage_ratio_from_metrics http://127.0.0.1:8000)
+    check $? "KV usage from /metrics: $usage"
+  fi
   return $failed
 )
