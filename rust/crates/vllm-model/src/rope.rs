@@ -211,4 +211,21 @@ mod tests {
         assert!(RequestPositions::new(&[image(2, 2, 3), image(7, 1, 1)]).is_err());
         assert!(RequestPositions::new(&[image(0, 0, 3)]).is_err());
     }
+
+    #[test]
+    fn a_step_has_positions_for_as_many_tokens_as_the_buffer() {
+        let tensor = |tokens| {
+            let mut step = StepPositions::default();
+            RequestPositions::text().extend(3, tokens, &mut step);
+            step.to_tensor(4, Device::Cpu)
+        };
+        for tokens in [1, 4] {
+            let tensor = tensor(tokens).unwrap();
+            assert_eq!(tensor.sizes().unwrap(), [3, tokens]);
+            assert_eq!(tensor.strides().unwrap(), [5, 1]);
+        }
+        for tokens in [0, 5, 6] {
+            assert!(tensor(tokens).is_err(), "{tokens}");
+        }
+    }
 }

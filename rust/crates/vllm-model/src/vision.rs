@@ -919,6 +919,10 @@ mod tests {
         assert_eq!(config.merge_unit(), 4);
         assert_eq!(config.grid_side(), 48);
         assert_eq!(config.rescale_factor, 1.0 / 255.0);
+        let mut small = vision_config();
+        small["depth"] = json!(1);
+        let small = VisionConfig::from_json(&small, &processor, 1e-6).unwrap();
+        assert_eq!(small.depth, 1);
         assert_eq!(
             VisionConfig::from_json(
                 &vision_config(),
@@ -935,6 +939,7 @@ mod tests {
         let processor = json!({"image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5]});
         for (key, value) in [
             ("deepstack_visual_indexes", json!([5, 11, 17])),
+            ("deepstack_visual_indexes", json!(5)),
             ("hidden_act", json!("gelu")),
             ("num_position_embeddings", json!(2300)),
             ("num_heads", json!(7)),
