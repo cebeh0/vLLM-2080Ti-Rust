@@ -1177,7 +1177,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
         let (problems, sizing) = setup.with_sized_runner(blocks, |runner, sizing| {
             if group.rank() != 0 {
                 serve_plans(group, runner)?;
-                return Ok((Vec::new(), sizing_line(sizing)));
+                return Ok((Vec::new(), rank_line(sizing)));
             }
             let rdir = golden_dir(RUN).join(golden_route);
             let cfg = read_json(&rdir.join("config.json"));
@@ -1257,7 +1257,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
                 "{golden_route}: {} scenarios, {} steps, {} events, {} preemptions, finishes {:?}",
                 tally.scenarios, tally.steps, tally.events, tally.preemptions, tally.finishes
             );
-            Ok((problems, sizing_line(sizing)))
+            Ok((problems, rank_line(sizing)))
         })?;
         for line in group.all_gather_strings(&[sizing])?.concat() {
             if group.rank() == 0 {
@@ -1272,6 +1272,15 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
 }
 
 const GIB: f64 = (1u64 << 30) as f64;
+
+/// A rank's pool, and how often its driver needed memory the allocator held.
+fn rank_line(sizing: &KvSizing) -> String {
+    format!(
+        "{}; launches repeated for the driver's memory: {}",
+        sizing_line(sizing),
+        cuda::driver_memory_retries()
+    )
+}
 
 /// The device's free memory and the caching allocator's counters (GiB).
 fn memory_line(device: i32) -> Result<String> {

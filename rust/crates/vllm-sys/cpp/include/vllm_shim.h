@@ -92,6 +92,9 @@ int32_t vs_cuda_mem_get_info(int32_t device, int64_t* free_bytes, int64_t* total
 // torch.cuda.empty_cache(): returns the caching allocator's unused blocks
 // to CUDA.
 int32_t vs_cuda_empty_cache(void);
+// How often a kernel launch or module load of this shim found no device memory
+// for the driver, emptied the cache and tried again.
+uint64_t vs_driver_memory_retries(void);
 // at::cuda::sleep: launches a kernel that spins for the given number of GPU
 // clock cycles on the current stream (torch.cuda._sleep).
 int32_t vs_cuda_sleep(int64_t cycles);

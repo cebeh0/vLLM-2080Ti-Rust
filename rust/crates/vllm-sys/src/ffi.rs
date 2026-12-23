@@ -171,6 +171,7 @@ extern "C" {
     pub(crate) fn vs_cuda_reset_peak_memory_stats(device: i32) -> i32;
     pub(crate) fn vs_cuda_mem_get_info(device: i32, free: *mut i64, total: *mut i64) -> i32;
     pub(crate) fn vs_cuda_empty_cache() -> i32;
+    pub(crate) fn vs_driver_memory_retries() -> u64;
     pub(crate) fn vs_cuda_sleep(cycles: i64) -> i32;
     pub(crate) fn vs_cuda_can_access_peer(device: i32, peer: i32, out: *mut i32) -> i32;
     pub(crate) fn vs_nvml_nvlink_p2p(physical_a: i32, physical_b: i32, out: *mut i32) -> i32;

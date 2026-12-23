@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <exception>
@@ -256,6 +257,24 @@ const DriverApi& driver() {
     return a;
   }();
   return api;
+}
+
+std::atomic<uint64_t> g_driver_memory_retries{0};
+
+// Runs a driver call that may need device memory of its own: a kernel's local
+// memory at its first launch, a module's code. The caching allocator gives its
+// unused blocks back to CUDA only for its own requests (as malloc does in
+// CUDACachingAllocator.cpp), so without memory for the driver this gives them
+// back and tries once more. A launch that failed this way has enqueued nothing.
+template <class Call>
+CUresult with_driver_memory(Call call) {
+  CUresult result = call();
+  if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+    g_driver_memory_retries.fetch_add(1, std::memory_order_relaxed);
+    c10::cuda::CUDACachingAllocator::emptyCache();
+    result = call();
+  }
+  return result;
 }
 
 void cu_check(CUresult result, const char* what) {
@@ -578,6 +597,10 @@ int32_t vs_cuda_mem_get_info(int32_t device, int64_t* free_bytes, int64_t* total
 
 int32_t vs_cuda_empty_cache(void) {
   return guarded([&] { c10::cuda::CUDACachingAllocator::emptyCache(); });
+}
+
+uint64_t vs_driver_memory_retries(void) {
+  return g_driver_memory_retries.load(std::memory_order_relaxed);
 }
 
 int32_t vs_cuda_sleep(int64_t cycles) {
@@ -954,7 +977,8 @@ int32_t vs_module_load(int32_t device, const void* image, size_t len, vs_module*
     const c10::cuda::CUDAGuard guard(index);
     ensure_context(index);
     CUmodule m = nullptr;
-    cu_check(driver().module_load_data(&m, image), "cuModuleLoadData");
+    cu_check(with_driver_memory([&] { return driver().module_load_data(&m, image); }),
+             "cuModuleLoadData");
     *out = new vs_module{m, index};
   });
 }
@@ -1134,7 +1158,10 @@ int32_t vs_launch(const vs_function* f, const vs_launch_config* config, const vs
 
     const c10::cuda::CUDAGuard guard(f->device);
     ensure_context(f->device);
-    cu_check(driver().launch_kernel_ex(&launch, f->f, params.data(), nullptr), "cuLaunchKernelEx");
+    cu_check(with_driver_memory([&] {
+               return driver().launch_kernel_ex(&launch, f->f, params.data(), nullptr);
+             }),
+             "cuLaunchKernelEx");
   });
 }
 

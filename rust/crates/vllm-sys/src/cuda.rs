@@ -121,6 +121,15 @@ pub fn empty_cache() -> Result<()> {
     check(unsafe { ffi::vs_cuda_empty_cache() })
 }
 
+/// How often, in this process, the driver found no device memory for a kernel
+/// launch or module load and the shim ran [`empty_cache`] and tried again. The
+/// driver takes a kernel's local memory at its first launch and keeps it; the
+/// caching allocator would hold on to unused blocks meanwhile.
+pub fn driver_memory_retries() -> u64 {
+    // SAFETY: no arguments; the shim reads a counter.
+    unsafe { ffi::vs_driver_memory_retries() }
+}
+
 /// `torch.cuda._sleep(cycles)`: launches a kernel on the current stream that
 /// spins for `cycles` GPU clock cycles. Used to hold a stream busy, e.g. to
 /// test ordering between streams.
