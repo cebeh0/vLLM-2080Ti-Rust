@@ -65,6 +65,7 @@
   },
   "kernel_expr": "humming<\n    MmaOpClass,\n    Shape<0, 512, 2048>,\n    Shape<8, 128, 64>,\n    Shape<8, 64, 32>,\n    Shape<0, 0, 0>,\n    FloatingPointType<16, 5, 10>,\n    FloatingPointType<4, 2, 1>,\n    FloatingPointType<16, 5, 10>,\n    FloatingPointType<8, 4, 3>,\n    LayerConfig,\n    ComputeConfig,\n    TuningConfig>",
   "modes": [
+   "fast",
    "parity"
   ],
   "name": "humming",

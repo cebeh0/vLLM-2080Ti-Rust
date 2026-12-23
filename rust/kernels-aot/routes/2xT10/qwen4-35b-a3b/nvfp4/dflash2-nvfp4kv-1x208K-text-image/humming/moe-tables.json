@@ -1,6 +1,7 @@
 {
  "modes": [
-  "parity"
+  "parity",
+  "fast"
  ],
  "source": [
   "medium-04/rank0/step1.jsonl",
@@ -42,9 +43,11 @@
   "very-long-64k/rank1/step31.jsonl",
   "very-long-64k/rank1/step32.jsonl",
   "very-long-64k/rank1/step33.jsonl",
-  "very-long-64k/rank1/step34.jsonl"
+  "very-long-64k/rank1/step34.jsonl",
+  "c12-nvfp4kv-fast/trace/humming-tape/133.jsonl",
+  "c12-nvfp4kv-fast/trace/humming-tape/134.jsonl"
  ],
- "launches": 4800,
+ "launches": 6000,
  "w13": [
   {
    "lo": 0,

@@ -22,6 +22,7 @@ diese Werte.
 process_input) mit den Kerneln als Hash. `kernels-aot/humming/moe_tables.py`
 hat sie aus den Op-Tapes des Tape-Laufs `p3-tape-nvfp4kv` gelesen: Modus
 `parity`, alle 40 MoE-Schichten, Prefill und Decode, vier Prompts (4800
+Aufrufe), und mit `--add` für den Modus `fast` aus dem Mitschnitt c12 (1200
 Aufrufe). Die Tabellen sind dieselben wie in der FP8-KV-Route; nur die Liste
 der Quell-Tapes und die Zahl der Aufrufe unterscheiden sich. `build.py`
 kopiert die Datei in die Ausgabe.
