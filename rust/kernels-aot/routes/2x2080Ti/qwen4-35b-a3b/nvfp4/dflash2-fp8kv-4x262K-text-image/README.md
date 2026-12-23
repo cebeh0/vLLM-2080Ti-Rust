@@ -110,3 +110,7 @@ Minuten):
 
 Der Test `triton_cache` (vllm-sys) prüft den Bau: `TritonCache` wählt jede
 erreichbare Variante über ihre eigenen Argumente.
+
+Nicht enthalten sind die Varianten der QSA-Kernel für eine KV-Blockzahl, die
+ein Vielfaches von 16 ist: Kein Mitschnitt hatte eine. Der Port weicht einer
+solchen Zahl aus (`aot_block_count` in `vllm-runner/src/rank.rs`).
