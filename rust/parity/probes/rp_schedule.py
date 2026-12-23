@@ -24,7 +24,10 @@
 #             tokens and new block ids; num_scheduled_tokens in dict order;
 #             finished and preempted ids; the blocks to zero and the block
 #             copies; the lengths of the running and waiting queues after the
-#             step.
+#             step. With speculative decoding also "spec": the number of draft
+#             tokens in each request's num_scheduled_tokens (their ids are on
+#             the device only, see rp_spec.py), and "spec_next": how many the
+#             step proposes for the next one.
 #   output    Scheduler.update_from_output: the step of the scheduler output it
 #             consumes, and per request the new token ids, finish reason and
 #             stop reason the engine reports.
@@ -99,6 +102,13 @@ def _install(module) -> None:
     def steps(self) -> int:
         return getattr(self, "_rp_steps", 0)
 
+    def spec(out) -> dict:
+        """Only with speculative decoding: a tape without it stays as it was."""
+        if not (out.scheduled_spec_decode_tokens or out.num_spec_tokens_to_schedule):
+            return {}
+        return {"spec": [[req, len(ids)] for req, ids in out.scheduled_spec_decode_tokens.items()],
+                "spec_next": out.num_spec_tokens_to_schedule}
+
     def record_config(self):
         if getattr(self, "_rp_configured", False):
             return
@@ -109,6 +119,12 @@ def _install(module) -> None:
             "kind": "config",
             "num_blocks": manager.block_pool.num_gpu_blocks,
             "prefix_caching": bool(manager.enable_caching),
+            # The size of the whole KV allocation: divided by num_blocks, the
+            # bytes a block takes. Per group its block size, layers and spec.
+            "kv_bytes": max(t.size for t in self.kv_cache_config.kv_cache_tensors),
+            "kv_groups": [[g.kv_cache_spec.block_size, len(g.layer_names),
+                           type(g.kv_cache_spec).__name__]
+                          for g in self.kv_cache_config.kv_cache_groups],
             "max_model_len": self.vllm_config.model_config.max_model_len,
             "max_num_seqs": cfg.max_num_seqs,
             "max_num_batched_tokens": cfg.max_num_batched_tokens,
@@ -160,6 +176,7 @@ def _install(module) -> None:
             "copies": [[c.src_block_id, c.dst_block_id] for c in out.kv_cache_block_copies or []],
             "running": len(self.running),
             "waiting": len(self.waiting),
+            **spec(out),
         })
         return out
 
