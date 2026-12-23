@@ -157,7 +157,10 @@ fn open(data: &[u8]) -> Result<Box<dyn Reader + '_>, ImageError> {
             check_pixels(reader.size())?;
             Ok(reader)
         }
-        Err(raised) if raised.declines() => Err(Raised::os("cannot identify image file").into()),
+        // The text of Pillow, as the reference cleans it.
+        Err(raised) if raised.declines() => {
+            Err(Raised::os("cannot identify image file <_io.BytesIO object>").into())
+        }
         Err(raised) => Err(raised.into()),
     }
 }

@@ -115,10 +115,6 @@ fn is_own_text(want: &str, got: &str) -> bool {
             "Failed to apply Qwen3VLProcessor on data=",
             "absolute aspect ratio must be smaller than 200, got ",
         ),
-        (
-            "cannot identify image file <_io.BytesIO object>",
-            "cannot identify image file\"",
-        ),
         // A URL that is none, next to a `uuid`.
         (
             "'int' object is not subscriptable",

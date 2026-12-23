@@ -123,9 +123,7 @@ fn same_pixels(part: &Part, case: &Json) -> Result<(), String> {
 }
 
 fn same_error(got: &ImageError, case: &Json) -> Result<(), String> {
-    // Python prints where the file is in memory.
     let text = case["text"].as_str().unwrap();
-    let text = text.replace(" <_io.BytesIO object>", "");
     let unexpected = case["error"] != "ValueError";
     if got.message == text && got.unexpected == unexpected {
         return Ok(());
