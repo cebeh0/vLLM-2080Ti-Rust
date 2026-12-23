@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-22, Phase 5 nach Baustein 11 (Parität über HTTP). Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-23, Phase 5 nach Baustein 13 (Vision-Turm). Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 
@@ -15,9 +15,9 @@ Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der R
 
 ## Was allen Profilen noch fehlt
 
-Kein Profil läuft heute als Ganzes im Port. Der Stand in den Tabellen gilt für Text. Auf den Profilen für zwei Karten ist er über den HTTP-Server `rustport-server` gemessen, mit denselben Anfragen wie an die Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §17). Es fehlen noch:
+Kein Profil läuft heute als Ganzes im Port. Der Stand in den Tabellen gilt für Text; für Bilder steht er im nächsten Punkt. Auf den Profilen für zwei Karten ist er über den HTTP-Server `rustport-server` gemessen, mit denselben Anfragen wie an die Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §17). Es fehlen noch:
 
-- **Phase 5:** Bilder und die Benchmarks. Scheduler mit mehreren Anfragen je Schritt und Präfix-Caching sind gebaut und gegen die Referenz geprüft. Der Server bedient Text über `/v1/completions` und `/v1/chat/completions`, ganz und als Strom, mit Denk- und Werkzeug-Parser ([BEFUND-PHASE5](BEFUND-PHASE5.md) §13 bis §16). Bilder, Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 400 ab (§16.5);
+- **Phase 5:** die Parität mit Bildern über HTTP auf allen Routen und die Benchmarks. Chats mit Bildern beantwortet der Server. Geprüft ist das auf der Route 1×1M mit 17 Chats, eine Anfrage nach der anderen: Pixel, Bild-Einbettungen und Modul-Ausgänge sind bitgleich zur Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §18 und §19). Scheduler mit mehreren Anfragen je Schritt und Präfix-Caching sind gebaut und gegen die Referenz geprüft. Der Server bedient Text über `/v1/completions` und `/v1/chat/completions`, ganz und als Strom, mit Denk- und Werkzeug-Parser ([BEFUND-PHASE5](BEFUND-PHASE5.md) §13 bis §16). Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 400 ab (§16.5), ebenso Videos und Bildformate außer PNG, JPEG, WebP, GIF und BMP (§18.5);
 - **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen;
 - **Phase 7:** der Launcher, der `profiles/` liest.
 

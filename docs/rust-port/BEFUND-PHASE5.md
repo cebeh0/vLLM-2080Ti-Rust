@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-22. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-23. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -211,7 +211,7 @@ In keinem Lauf wurde eine Anfrage verdrängt. Blöcke zum Nullen und leere Schri
 | Asynchrones Scheduling: Platzhalter und bis zu zwei leere Schritte je beendeter Anfrage (§4) nachbilden (Entscheidung 3). | Bausteine 3 und 4, erledigt (§10.2) |
 | Scheduler-Goldens mit und ohne Schwelle für lange Prefills (§1, Punkt 2). | Baustein 4, erledigt (§10.1) |
 | In 7 Schritten von c7 meldet die Referenz nur einen Teil der neuen Blöcke zum Nullen (§4). | Baustein 4, erledigt (§10.4) |
-| Ob torchvision bei gleicher Größe die Eingabe unverändert zurückgibt (§3). | Baustein 12 |
+| Ob torchvision bei gleicher Größe die Eingabe unverändert zurückgibt (§3). | Baustein 12, erledigt: ja (§18.2) |
 | `STATUS.md` führt die Profile mit mehreren Anfragen weiter als „noch nicht gebaut“. Die Rezepte allein ändern daran nichts; nachgeführt wird zum Abschluss der Phase. | Abschluss Phase 5 |
 
 ## 8. Mehrere Anfragen je Schritt (Baustein 2)
@@ -982,7 +982,7 @@ Abweichungen des Ports:
 ### 13.6 Offene Punkte aus Baustein 7
 
 - **Baustein 10:** Prüfung der Anfragen wie Pydantic samt Umbenennung von `reasoning_content`, Werkzeuge in der Form von `model_dump()`, Übergabe der Fehler als HTTP 400.
-- **Teil C:** Laden der Bilder und Auffüllen der Platzhalter. Das Golden hält für 64 Anfragen mit Bildern die Länge nach dem Auffüllen fest; geprüft sind bisher nur die IDs davor. Die Grenzen je Prompt (`--limit-mm-per-prompt`) sind gebaut und nur mit Unit-Tests geprüft.
+- **Teil C:** Laden der Bilder und Auffüllen der Platzhalter. Das Golden hält für 64 Anfragen mit Bildern die Länge nach dem Auffüllen fest; geprüft sind bisher nur die IDs davor. Die Grenzen je Prompt (`--limit-mm-per-prompt`) sind gebaut und nur mit Unit-Tests geprüft. Erledigt in Baustein 12 (§18).
 - Detokenizer, Stopp-Strings und Parser folgen in den Bausteinen 8 und 9.
 
 ### 13.7 Regression
@@ -1182,7 +1182,7 @@ Neues Crate `vllm-server` auf axum und tokio (Entscheidung 1). Der Workspace wä
   - Sie ändern Vorgaben und Zweige für Werte, die nach der Prüfung der Anfrage nicht mehr vorkommen.
   - Sie treffen Regeln von Pydantic, auf die es in den Schemata der vier Anfragearten nicht ankommt: den Vorrang genauer vor umgewandelten Werten, wo keine Alternative einen hat, und die Länge von `cache_salt`, das eine eigene Prüfung vorher ablehnt.
   - Sie entfernen eine von mehreren Prüfungen auf eine gestorbene Engine; die übrigen melden denselben Fehler.
-  - Eine wird erst mit Bildern sichtbar (Teil C): Prompt-IDs in `kv_transfer_params` gelten bei `/tokenize` nicht, wenn eine Nachricht mehr als Text enthält.
+  - Eine wird erst mit Bildern sichtbar (Teil C): Prompt-IDs in `kv_transfer_params` gelten bei `/tokenize` nicht, wenn eine Nachricht mehr als Text enthält. Seit Baustein 12 vergleicht das der Teil `images` (§18.1).
   - Eine wäre sichtbar, ist aber nicht verglichen: `echo` mit einem gekürzten Text von mehr als 33 Millionen Zeichen.
 
 ### 16.4 Lauf auf den GPUs
@@ -1222,7 +1222,7 @@ Bewusste Abweichungen:
 | Punkt | Referenz | Port |
 |---|---|---|
 | Beam Search, Grammatiken (`response_format` mit Schema, `structured_outputs`, erzwungene Aufrufe) | führt sie aus | HTTP 400 mit dem Namen des Feldes (Entscheidung 7) |
-| Bilder in Nachrichten | führt sie aus | HTTP 400, bis Teil C sie bringt |
+| Bilder in Nachrichten | führt sie aus | HTTP 400, bis Teil C sie bringt. Erledigt: `/tokenize` zählt sie seit Baustein 12 (§18), Chats beantwortet der Server seit Baustein 13 (§19) |
 | Übrige Routen (`/v1/responses`, `/v1/messages`, `/docs` und andere) | vorhanden | 404 |
 | Einzelne Surrogate in JSON (`"\ud800"`) | behält sie und zitiert sie in Fehlern | liest sie als U+FFFD |
 | CORS-Kopfzeilen bei HTTP 500 | fehlen, der Fehler entsteht außerhalb der Schicht | vorhanden |
@@ -1358,4 +1358,193 @@ Gleich heißt: Status, Kopfzeilen und Körper stimmen bis auf die Werte aus §17
 Workspace auf ki-rig, Stand der Crates 9c7976505e:
 
 - `cargo test --release`: alle 259 Tests grün. Ohne GPU liefen `vllm-core`, `vllm-loader`, `vllm-text` und `vllm-server` (81 Tests), auf den GPUs `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` (178 Tests).
+- `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
+
+## 18. Bilder laden und vorverarbeiten (Baustein 12)
+
+Baustein 12 bringt ein Bild von der Anfrage bis vor die Engine: laden, dekodieren, auf Größe bringen, in Patches teilen, Platzhalter im Prompt auffüllen. Zwei Entscheidungen des Auftraggebers vom 2026-12-22 legen den Umfang fest: Der Port liest PNG, JPEG, WebP, GIF und BMP mit eigenen Dekodern, alles andere bekommt HTTP 400. Bilder kommen als `data:`-URL oder über `http` und `https` wie in der Referenz, dafür ist `rustls` mit seinen Paketen freigegeben.
+
+**Stand für den Betrieb:** Mit diesem Baustein zählte `/tokenize` Bilder mit, ein Chat mit Bildern bekam nach allen anderen Prüfungen HTTP 400. Beantwortet werden solche Chats seit Baustein 13 (§19).
+
+### 18.1 Goldens der Referenz
+
+`kernels-aot/golden/image.sh` (Lauf `p5-image`) lässt auf der CPU den Code der Referenz laufen, der ein Bild lädt: `MediaConnector`, `ImageMediaIO` und den Bildprozessor des Checkpoints. Den Teil `images` nimmt `http_server.sh` auf (Lauf `p5-http`, §16.1).
+
+| Datei | Fälle | Inhalt |
+|---|---:|---|
+| `files.jsonl` | 1 300 | ganze Dateien in den fünf Formaten: aus Pillow, aus libwebp mit Einstellungen, die Pillow nicht anbietet, und aus eigenen Schreibern für Seltenes (verschränkte und 16-Bit-PNG, ungewöhnliche Abtastung in JPEG, Rahmen neben dem Ursprung, Lauflängen in BMP) |
+| `broken.jsonl` | 14 561 | die kleinen davon, zufällig beschädigt oder abgeschnitten; 19 fehlen, weil ihr beschädigter Kopf ein großes Bild verlangt |
+| `jpeg.jsonl` | 9 332 | JPEG mit fehlenden Durchgängen oder Daten, große, solche mit arithmetischer Kodierung |
+| `webp.jsonl` | 17 300 | zufällige WebP-Datenströme, die kein Encoder schreibt, ganz und mit abgeschnittenem Ende |
+| `exif.jsonl` | 14 388 | ein kleines Bild mit EXIF-Angaben um die Drehung herum: zufällige und jedes benannte Feld mit Werten jeder Art |
+| `edges.jsonl` | 2 351 | Grenzfälle, die der Mutationslauf als Lücken zeigte (§18.3): Längen und Reihenfolge von Chunks und Blöcken, Tabellen, abgebrochene Datenströme |
+| `strips.jsonl` | 20 069 | EXIF mit dem größten Streifen-Offset, den Pillow gerade noch zurückschreiben kann, und dem nächsten; das legt die Größe des geschriebenen Blocks auf das Byte fest |
+| `sizes.jsonl` | 42 | Patches des Bildprozessors, mit den Grenzen des Launchers und denen des Checkpoints |
+| `resize.jsonl` | 20 000 | Zielgrößen für zufällige Größen und Grenzen, 2 066 davon mit Pixeln |
+| `fetch.jsonl` | 569 | Antworten eines Webservers: Köpfe, Längen, Chunks, Packung, Umleitungen, Fehler, Zeitlimits, TLS; dazu, was die Referenz ihn fragt |
+| `urls.jsonl` | 4 716 | Schreibweisen von URLs: wen die Referenz wonach fragt, oder der Fehler |
+| `images.jsonl` | 1 601 | Anfragen mit Bildern und ungewöhnlichen Nachrichtenteilen an den ganzen Server: Prompt-IDs, `max_tokens`, Platz, Raster und SHA-256 der Patches je Bild, die Zählung von `/tokenize`, die Fehler |
+
+### 18.2 Port
+
+Neues Crate `vllm-media`, rund 13 600 Zeilen mit Tests. Mit `rustls` und `ring` wächst der Workspace um 19 fremde Pakete im Lockfile, zehn davon nur für Windows.
+
+- **`image`:** die fünf Dekoder, Entpacken von Deflate, Farbtabellen, Transparenz auf Weiß und die Drehung nach EXIF. Sie folgen Pillow 13.0.0, libjpeg-turbo 3.2.0, libwebp 1.6.0 und zlib Schritt für Schritt, auch bei kaputten Dateien.
+- **`processor`:** Zielgröße, Skalierung und Patches des `Qwen2VLImageProcessor`, mit `--mm-processor-kwargs`. Die Skalierung rechnet derselbe Kernel in libtorch (`_upsample_bicubic2d_aa`). Damit ist die offene Frage aus §3 beantwortet: Bei gleicher Größe bleibt das Bild unverändert.
+- **`url`, `http`, `unpack`, `load`:** URLs, wie erst urllib3 und dann yarl sie lesen; ein `GET` mit Umleitungen, Wiederholungen und Zeitlimits; gzip und deflate; die Grenzen je Download, je Anfrage und für die Zahl der Pixel aus den `VLLM_*`-Variablen der Referenz.
+- **`vllm-server::media`:** lädt die Bilder einer Anfrage nebeneinander, bis zu 100 Downloads zugleich. Dekodieren und Skalieren laufen auf so vielen Threads, wie `VLLM_MEDIA_LOADING_THREAD_COUNT` erlaubt (Vorgabe 8). Danach wird jeder Platzhalter so oft wiederholt, wie das Bild Token hat, und der Prompt ein zweites Mal gekürzt, falls die Anfrage das verlangt.
+- **`vllm-text`:** prüft Nachrichtenteile mit einer URL wie Pydantic in der Referenz, mit denselben Texten.
+- **Schalter von `rustport-server`:** `--limit-mm-per-prompt`, `--mm-processor-kwargs` und `--allowed-media-domains`. Die ersten beiden setzt der Launcher.
+
+Die Lizenztexte der Projekte, denen der Code folgt, stehen in `licenses/vllm-media-THIRD-PARTY-LICENSES`.
+
+### 18.3 Tests
+
+| Vergleich | Ergebnis |
+|---|---|
+| Dateien: Pixel oder Art und Text des Fehlers | 1 300/1 300 |
+| Beschädigte Dateien | 14 561/14 561 |
+| JPEG mit Lücken | 9 332/9 332, davon zwei verlustfreie JPEG wie vereinbart abgelehnt (§18.5) |
+| Zufällige WebP-Ströme | 17 300/17 300 |
+| EXIF | 14 388/14 388 |
+| Grenzfälle der Dateien | 2 351/2 351 |
+| EXIF an der Grenze der Offsets | 20 069/20 069 |
+| Patches des Bildprozessors | 42/42 |
+| Zielgrößen und skalierte Pixel | 20 000/20 000 |
+| Antworten eines Webservers und was er gefragt wird | 568/568, sieben davon mit eigenem Text; ein Fall ist ausgelassen (Daten hinter einer Umleitung, §18.4) |
+| URLs | 4 716/4 716, davon 38 Hostnamen jenseits von ASCII mit eigenem Text |
+| Anfragen an den ganzen Server | 1 599/1 601, 96 davon mit eigenem Text; bei den übrigen zwei antwortet der Port mit 400 statt 500 (§18.5) |
+
+Pixel und Patches sind bitgleich. „Mit eigenem Text“ heißt: gleicher Status, andere Meldung; §18.5 nennt die Gruppen.
+
+- **Eingebaute Fehler:** 975 absichtliche Änderungen in `vllm-media`, `vllm-server::media` und der Prüfung der Nachrichtenteile, je eine auf einmal; 206 davon ließen sich nicht übersetzen. Von den übrigen 769 fielen 595 beim ersten Durchgang auf. Für den Rest bekamen die Goldens die Teile `edges` und `strips` und weitere URLs, Antworten und Nachrichtenteile. Danach blieben rund 75. Einzeln durchgesehen, ändern sie nichts, was ein Client sieht: Startwerte, die gleich überschrieben werden, Grenzen außerhalb des erreichbaren Bereichs, früher freigegebener Speicher, Prüfungen hinter einer anderen, die dieselbe Eingabe schon ablehnt. Zwei sind echte Unterschiede ohne Test: 101 statt 100 Downloads zugleich und die Grenze von 64 MiB für einen Text in PNG.
+- **Zeitlimits im Test der Downloads:** Der Test schlug anfangs manchmal an den vier Fällen mit einer Sekunde Zeitlimit fehl. 568 Verbindungen zugleich füllen die Warteschlange des Testservers; der Kernel verwarf 118 davon und wiederholte sie nach einer Sekunde. Diese Fälle laufen jetzt vor den anderen.
+
+**Probe auf 2 × 2080 Ti** mit dem echten `rustport-server` und Route `fp8kv1x`: Ein Bild mit 640 × 480 Pixeln zählt über `http` und als `data:`-URL gleich viele Token (302), eine fehlende Datei gibt HTTP 422, und ein Text-Chat davor und danach antwortet normal.
+
+### 18.4 Befunde
+
+- **Zweiter Versuch bei kaputten Dateien:** Die Referenz lädt ein Bild in `exif_transpose`, übergeht dort jeden Fehler und lädt es dann noch einmal. Pillow gilt ein Bild aber schon als geladen, bevor es den Fehler meldet. Viele beschädigte Dateien nimmt die Referenz deshalb an: mit dem Teil des Bildes, der lesbar war, und ohne Drehung. Der Port tut dasselbe.
+- **Fehler im Port, die erst die Goldens zeigten, alle behoben:** Bilder ohne Breite oder Höhe in PNG und GIF, Erweiterungen hinter der Länge eines Chunks, Umleitungen auf einen Host mit Steuerzeichen, der Wortlaut einer Meldung bei Transparenz in GIF.
+- **EXIF:** Lässt sich beim Drehen irgendein anderes EXIF-Feld nicht zurückschreiben, bleibt das Foto ungedreht. Auch das übernimmt der Port.
+- **Kürzung mit Bildern:** Schneidet `truncate_prompt_tokens` einen Platzhalter ab, sucht die Referenz im Text des Prompts weiter. Schreibt eine Nachricht dort selbst `<|image_pad|>`, landet das Bild an dieser Stelle. Sonst gibt es HTTP 500. Der Port übernimmt beides.
+- **Gepackte Antworten in mehreren Stücken:** Bricht ein `deflate`-Körper vorzeitig ab, wartet die Referenz bis zu ihrem Zeitlimit und versucht es dann neu. Der Port meldet den Fehler sofort.
+- **Umleitungen auf denselben Server** schickt die Referenz über dieselbe Verbindung. Daten, die der Server zu viel geschickt hat, können dort als Antwort auf die nächste Anfrage zählen. Der Port öffnet je Anfrage eine Verbindung.
+
+### 18.5 Abweichungen
+
+| Punkt | Referenz | Port |
+|---|---|---|
+| Andere Bildformate (TIFF, JPEG 2000, AVIF, ICO, PSD, PNM und andere) | liest sie mit Pillow | HTTP 400, die Meldung nennt das Format |
+| Verlustfreies JPEG (SOF3) | liest es | HTTP 400 |
+| Videos | liest sie | HTTP 400; der Launcher erlaubt mit `video: 0` ohnehin keine |
+| Bild nur mit `uuid`, ohne Daten | sucht es im Cache der verarbeiteten Bilder | kein Cache; antwortet wie die Referenz bei einem unbekannten `uuid` (HTTP 400) |
+| Proxys, `.netrc`, Cookies, Mediencache auf der Platte | vorhanden | fehlen |
+| Hostnamen jenseits von ASCII | wandelt sie um | HTTP 400; die `xn--`-Form geht |
+| Zertifikate | `SSL_CERT_FILE` und `SSL_CERT_DIR` | nur `SSL_CERT_FILE`, sonst die Liste des Systems |
+| TLS | OpenSSL | rustls: TLS 1.2 mit ECDHE und TLS 1.3 |
+| Falsche Zahl in einer `VLLM_*`-Variable | Fehler bei der Anfrage | Fehler beim Start |
+| Text bei Verbindungsfehlern, zu länglichen Bildern (über 200 : 1) und URLs, die keine Texte sind | Einzelheiten aus Python | eigene Worte, gleicher Status |
+| Audio-Teil mit `uuid`, dessen `input_audio` ein Text statt eines Objekts ist | HTTP 500 | HTTP 400 wie bei jedem Audio |
+| Client geht während eines Downloads | bricht ihn ab | der Download läuft bis zu seinem Ende oder Zeitlimit weiter |
+
+### 18.6 Offene Punkte aus Baustein 12
+
+- Der Vision-Turm nimmt `PromptImage` (Platz, Raster, Patches) entgegen und normiert die Patches auf der GPU (Plan §2.8). Dazu gehören die Prüfung, ob ein Bild in den Encoder-Cache passt, die Bilder in den Blockschlüsseln des Präfix-Cachings und `multimodal_tokens` in `prompt_tokens_details`: Baustein 13, erledigt (§19).
+
+### 18.7 Regression
+
+Die Läufe für Baustein 12 und 13 sind dieselben und stehen in §19.8.
+
+## 19. Vision-Turm (Baustein 13)
+
+Baustein 13 bringt ein Bild von der Engine bis in den Prompt: den Vision-Turm, die Positionen in drei Richtungen, die Einbettungen an der Stelle der Platzhalter, und die Bilder im Scheduler. Seitdem beantwortet `rustport-server` Chats mit Bildern.
+
+### 19.1 Was die Checkpoints verlangen
+
+- **Kein Deepstack.** Der Plan nennt Deepstack-Einspeisung. `deepstack_visual_indexes` ist in den Checkpoints der Routen leer, und der Turm hat keine Gewichte dafür. Der Port lehnt eine Konfiguration mit solchen Schichten ab, denn es gäbe nichts, woran sie zu prüfen wäre.
+- **Turm:** 27 Schichten, 333 Tensoren im Checkpoint, 336 Parameter zur Laufzeit, auf die Ränge verteilt. Aus je vier Patches wird ein Token.
+- **Kernel:** Normierung der Pixel, Positionseinbettung und Dreh-Einbettung sind Triton-Kernel. Alle drei lagen schon in den Rezepten der sechs Routen; vorzukompilieren war nichts. Die Attention läuft über `scaled_dot_product_attention` aus libtorch, wie es vLLM auf SM75 wählt.
+- **DFlash2** bekommt in der Referenz keine Bilder zu sehen. Für Phase 6 folgt daraus nichts weiter.
+
+### 19.2 Mitschnitt und Goldens
+
+| Quelle | Inhalt |
+|---|---|
+| Tape-Lauf `p5-tape-image` (`parity/tape_image.py`, 1×1M) | 17 Chats mit Bildern: ein Bild mit allen Modul-Ausgängen, zwei Bilder in einem Lauf des Turms, dasselbe Bild zweimal, fünf Bilder und damit mehr als ein Schritt rechnet, ein Bild über eine Chunk-Grenze, zwölf Formate von 40 × 40 bis 6 000 × 40 Pixeln. Prompts von 93 bis 8 944 Token |
+| `positions.jsonl` (`image.sh`, Teil `positions`) | 2 882 Prompts mit 7 335 Bildern: Positionen des ganzen Prompts und der Token danach |
+| Lauf `p5-scheduler-images` (`GOLDEN_IMAGES=1 scheduler.sh`) | 170 Lastszenarien mit 1 643 Bildern auf fünf Routen, 20 314 Schritte, 43 050 Ereignisse |
+
+### 19.3 Port
+
+- **`vllm-model::vision`:** der Turm auf einem Rang, von den 8-Bit-Patches bis zu den Einbettungen.
+- **`vllm-model::rope`:** die Positionen in Zeit, Höhe und Breite. Die Referenz rechnet sie für den ganzen Prompt aus und kopiert je Schritt einen Ausschnitt mit einem Kernel. Der Port merkt sich nur, wo Text und Bilder beginnen, und füllt den Puffer vom Host.
+- **`vllm-core`:** Budget und Cache des Encoders, Bilder in den Hashes der KV-Blöcke, Aufschub, Verdrängung und Freigabe. Ein Schritt rechnet höchstens so viele Bild-Token wie `max_num_batched_tokens`, mindestens aber ein Bild der größten Art.
+- **`vllm-runner::images`:** Der Plan eines Schritts nennt jetzt auch die Bilder neuer Anfragen, die zu rechnenden Bilder mit ihren Patches und die Einträge, die der Cache verliert. Jeder Rang rechnet die Bilder eines Schritts in einem Lauf des Turms und hält die Einbettungen, bis der Scheduler sie freigibt.
+- **`vllm-server`:** Chats mit Bildern gehen an die Engine. Ein Bild, das nicht in den Encoder-Cache passt, bekommt HTTP 400. `usage` nennt mit `--enable-prompt-tokens-details` die Zahl der Bild-Token. Neu ist der Schalter `--skip-mm-profiling`, den der Launcher bei NVFP4-KV setzt.
+
+### 19.4 Tests
+
+| Vergleich | Ergebnis |
+|---|---|
+| Gewichte des Turms auf jedem Rang | 336 Tensoren bitgleich, für TP2 und TP4 |
+| Turm für sich, von der Bilddatei bis zu den Einbettungen | alle 305 Modul-Ausgänge des ersten Chats und die Stufen der übrigen 16 bitgleich, auf beiden Rängen |
+| Positionen | 2 882/2 882 Prompts |
+| Scheduler mit Bildern | 170/170 Szenarien ereignisgleich; ohne Bilder unverändert (180 und 55 Szenarien) |
+| Engine und Runner auf beiden Rängen, alle 17 Chats | 32 Schritte je Rang: Pläne, Modul-Ausgänge, Token und Top-Logprobs gleich |
+
+Der letzte Vergleich fährt die ganze Kette: Bilddatei, Patches, Scheduler, Turm, Textmodell, Sampler. Im ersten Chat vergleicht er jeden Modul-Ausgang des Turms und des Textmodells (1 053 im ersten Schritt, je 718 in den drei folgenden), in den übrigen die Stufen des Turms, die Ausgabe des Textmodells und die Logits. Die Blockauswahl der QSA kommt aus dem Mitschnitt, denn die Referenz wählt oberhalb des Indexer-Budgets nichtdeterministisch (A6).
+
+- **Eingebaute Fehler:** 204 absichtliche Änderungen am Code für Scheduler, Positionen, Runner und Turm, je eine auf einmal; 43 davon ließen sich nicht übersetzen. Von den übrigen 161 fielen 118 beim ersten Durchgang auf. Sechs weitere bemerkt der Vergleich mit dem Mitschnitt auf den GPUs, den der erste Durchgang bei den Positionen ausließ. Für die Lücken kamen Tests dazu: Bilder in den Hashes der KV-Blöcke, Einträge beendeter Anfragen im Encoder-Cache, Pläne mit null und einem Token, Server ohne Bilder, Grenzen der Positionen, abgelehnte Konfigurationen.
+- Es bleiben rund 25. Einzeln durchgesehen, ändern sie auf den Checkpoints der Routen kein Ergebnis. Ohne Test ist dabei die Prüfung, ob ein Tensor des Turms im Checkpoint die erwartete Form hat.
+
+**Probe auf 2 × 2080 Ti** mit dem echten `rustport-server`, Route `fp8kv1x` und den Bildgrenzen des Launchers (614 Blöcke). Dieselben 17 Chats gehen über HTTP an den Port und werden mit den Antworten im Mitschnitt verglichen:
+
+| Chats | Ergebnis |
+|---|---|
+| 15 mit Prompts bis 2 048 Token | Prompt-IDs, Token, Top-Logprobs und `multimodal_tokens` gleich |
+| `image-budget`, 5 160 Token | Prompt-IDs und Token gleich, Logprobs nicht |
+| `image-cut`, 8 944 Token | Prompt-IDs gleich, Token nicht |
+
+- Oberhalb von 2 048 Token wählt die Referenz die QSA-Blöcke nichtdeterministisch (A6). Mit ihrer aufgezeichneten Auswahl sind auch diese beiden Chats gleich (Zeile darüber); den Vergleich mit ihrer Streuung bringt Baustein 14.
+- `created_cache_tokens` weicht bei den beiden langen Chats ab, weil der Mitschnitt ohne Präfix-Caching lief und der Server mit.
+
+### 19.5 Befunde
+
+- **Speicher:** Mit dem Turm und dem Probelauf der Bilder misst der Port weniger Blöcke als in §11.3:
+
+  | Route | Referenz, mit Turm | Port ohne Turm (§11.3) | Port mit Turm |
+  |---|---:|---:|---:|
+  | fp8kv (1×1M) | 668 | 659 | 613 |
+  | fp8kv2x (2×524K) | 668 | 660 | 614 |
+  | fp8kv3x (3×300K) | 668 | 660 | 614 |
+  | fp8kv4x (4×262K) | 667 | 660 | 614 |
+
+  - Der Turm belegt 0,50 GiB je Rang. Die Spitze des Probelaufs bleibt bei 1,23 GiB; sie kommt aus den Prompt-Logprobs, nicht aus den Bildern.
+  - Die Zahlen der Referenz enthalten den Turm schon immer, denn die Profile laufen mit Bildern. Der Abstand beträgt also 53 bis 55 Blöcke und nicht 7 bis 9, wie §11.3 nahelegt.
+  - Jede Route hält weiter so viele Anfragen voller Länge, wie ihr Profil verspricht (nötig sind 536 Blöcke auf 4×262K, 456 auf 3×300K und 516 auf 2×524K).
+  - Das Host-Ziel „mindestens die Kapazität der Referenz“ verfehlt der Port damit deutlicher. Der Grund ist derselbe wie in §11.5: Der Port rechnet die Prompt-Logprobs in den Probelauf ein. Die Referenz tut das nicht und bricht dafür bei langen Prompt-Logprobs ab (§12.3). Ohne sie käme der Port rechnerisch auf rund 680 Blöcke (726 aus §11.5, abzüglich der 46 für den Turm); gemessen ist das nicht. Das gehört zur offenen Entscheidung über den Speicherrand des Servers.
+- **Gleiche `uuid`, andere Größe:** Schickt eine Anfrage unter einer bekannten `uuid` ein Bild mit anderer Tokenzahl, beendet der Scheduler der Referenz sie mit einem Fehler, und der Client bekommt HTTP 500. Der Port tut dasselbe; der Server läuft weiter.
+- **Encoder-Cache und Bildgröße:** Die Prüfung, ob ein Bild in den Cache passt, kann mit den Grenzen des Servers nicht anschlagen, denn der Cache ist nie kleiner als das größte Bild. Sie greift nur, wenn eine Anfrage eigene Grenzen mitbringt, und die lehnt der Port ab. Geprüft ist sie mit einem künstlich kleinen Cache.
+- **Launcher bei NVFP4-KV:** Er setzt für Text und Bild feste 224 × 224 Pixel, also 49 Token je Bild, und lässt den Probelauf des Turms aus (`launcher.sh:6829`).
+
+### 19.6 Abweichungen
+
+| Punkt | Referenz | Port |
+|---|---|---|
+| Kennung eines Bildes | blake3 über Modell, Datei oder `uuid` und Optionen | SHA-256 über Datei oder `uuid`. Gleich sind zwei Bilder in beiden unter denselben Bedingungen; die Kennung selbst sieht der Client nicht |
+| Reihenfolge, in der die Bilder einer beendeten Anfrage frei werden | die eines Python-Sets | die im Prompt. Sie entscheidet nur, welche Einbettung der volle Cache zuerst verdrängt, und fiel in keinem der 170 Szenarien auf |
+| Deepstack | vorhanden | lehnt solche Konfigurationen beim Start ab |
+
+### 19.7 Offene Punkte aus Baustein 13
+
+- **Baustein 14:** Parität mit Bildern über HTTP auf allen Routen für zwei Karten. Geprüft ist bisher die Route 1×1M mit NVFP4-Gewichten, eine Anfrage nach der anderen. Es fehlen Bilder in mehreren Anfragen zugleich auf den GPUs, INT4, NVFP4-KV mit 49 Token je Bild, und der Encoder-Cache über mehrere Anfragen hinweg. Auf vier Rängen sind vom Turm nur die Gewichte verglichen.
+- **Entscheidung vor dem Launcher:** der Speicherrand des Servers (§11.6), jetzt mit den Zahlen aus §19.5.
+
+### 19.8 Regression
+
+Workspace auf ki-rig, Stand der Crates 587c6d7297:
+
+- `cargo test --release`: alle 355 Tests grün. Ohne GPU liefen `vllm-core`, `vllm-loader`, `vllm-text`, `vllm-media` und `vllm-server` (169 Tests), auf den GPUs `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` (186 Tests).
+- Der Lauf auf den GPUs gilt für 0512b1cb14. Bis 587c6d7297 kamen Tests dazu, und der PNG-Dekoder verlor ungenutzten Code; ihn prüfen die Goldens ohne GPU. Die zwei neuen Unit-Tests in `vllm-model` und `vllm-runner` liefen für sich und sind grün.
 - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
