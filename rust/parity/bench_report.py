@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+"""Markdown tables of the runs of run_bench.sh (Phase 5, building block 15).
+
+Runs of the same route, side, mode and draft setting count as repeats: their
+samples are pooled. A cell shows the median and, with several samples, the
+range. A failed request, a text that does not continue the prompt's pattern or
+a run without the launcher's four samples ends the report with an error. An
+answer that does not name the shapes of the test card is only noted: that is up
+to the model and the size its route gives pictures.
+
+Usage: bench_report.py <run-dir>...
+"""
+import json
+import re
+import statistics
+import sys
+from pathlib import Path
+
+LAUNCHER = re.compile(r"(Sample \d/3\.\.\.|32K/512:) prefill ([\d.]+) tok/s, decode ([\d.]+) tok/s")
+# The reference names its block count in /metrics, the port when it starts.
+BLOCKS = {
+    "reference": ("metrics.txt", re.compile(r'vllm:cache_config_info\{.*?num_gpu_blocks="(\d+)"')),
+    "port": ("port.log", re.compile(r"(\d+) blocks of \d+ bytes per rank")),
+}
+LANES = (
+    ("4k", "4 096 / 128"),
+    ("32k", "32 768 / 512"),
+    ("short", "128 / 16"),
+    ("cpu-2048", "128 / 2 048"),
+    ("image", "Bild"),
+)
+
+
+def cell(values: list[float], digits: int) -> str:
+    if not values:
+        return "–"
+    text = f"{statistics.median(values):.{digits}f}"
+    if len(values) > 1:
+        text += f" ({min(values):.{digits}f}–{max(values):.{digits}f})"
+    return text
+
+
+def lane_of(label: str) -> str:
+    return label if label == "cpu-2048" else label.split("-")[0]
+
+
+def read_run(path: Path) -> dict:
+    run = json.loads((path / "bench.json").read_text())
+    log = (path / "launcher-checks.log").read_text()
+    samples = LAUNCHER.findall(log)
+    if [s[0][:3] for s in samples] != ["Sam", "Sam", "Sam", "32K"]:
+        raise SystemExit(f"{path}: not the launcher's four samples: {samples}")
+    run["launcher"] = [(float(p), float(d)) for _, p, d in samples]
+    name, pattern = BLOCKS[run["side"]]
+    blocks = pattern.search((path / name).read_text())
+    run["blocks"] = [int(blocks[1])] if blocks else []
+    run["requests"] = []
+    if (path / "requests.jsonl").exists():
+        for line in (path / "requests.jsonl").read_text(encoding="utf-8").splitlines():
+            rec = json.loads(line)
+            if rec["error"] or not rec["stream_done"] or not rec.get("repeat_text_matches", True):
+                raise SystemExit(f"{path}: {rec['label']} failed: {rec['error']} {rec['content_sample']!r}")
+            if not rec.get("image_card_correct", True):
+                print(f"{path}: {rec['label']}: {rec['content_sample']!r}", file=sys.stderr)
+            run["requests"].append(rec)
+    memory, power, clock, heat = {}, [], [], []
+    for line in (path / "gpu.csv").read_text().splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) != 7:
+            continue
+        _, gpu, used, busy, watts, mhz, celsius = parts
+        memory[gpu] = max(memory.get(gpu, 0), int(used))
+        heat.append(int(celsius))
+        if int(busy) >= 90:
+            power.append(float(watts))
+            clock.append(float(mhz))
+    run["memory"], run["heat"] = max(memory.values()), max(heat)
+    run["power"] = statistics.median(power) if power else float("nan")
+    run["clock"] = statistics.median(clock) if clock else float("nan")
+    return run
+
+
+def name_of(key: tuple) -> str:
+    _, side, mode, draft = key
+    if side == "port":
+        return "Port"
+    return f"Referenz `{mode}`" + (" mit DFlash2" if draft else "")
+
+
+def table(head: list[str], rows: list[list[str]]) -> None:
+    print("| " + " | ".join(head) + " |")
+    print("|---|---|" + "---:|" * (len(head) - 2))
+    for row in rows:
+        print("| " + " | ".join(row) + " |")
+    print()
+
+
+def main() -> None:
+    groups: dict[tuple, list[dict]] = {}
+    for arg in sys.argv[1:]:
+        run = read_run(Path(arg))
+        groups.setdefault((run["route"], run["side"], run["mode"], run["draft"]), []).append(run)
+    if not groups:
+        raise SystemExit(__doc__)
+
+    print("Leistungstest des Launchers (tok/s):\n")
+    table(
+        ["Route", "Seite", "Läufe", "4K Prefill", "4K Decode", "32K Prefill", "32K Decode"],
+        [
+            [key[0], name_of(key), str(len(runs))]
+            + [
+                cell([s[i] for run in runs for s in run["launcher"][part]], digits)
+                for part in (slice(0, 3), slice(3, 4))
+                for i, digits in ((0, 0), (1, 1))
+            ]
+            for key, runs in groups.items()
+        ],
+    )
+    print("Start und Speicher:\n")
+    table(
+        ["Route", "Seite", "Start bis /health (s)", "KV-Blöcke", "VRAM-Spitze (MiB)", "RSS (MiB)",
+         "Leistung unter Last (W)", "Takt unter Last (MHz)", "Höchste Temperatur (°C)"],
+        [
+            [
+                key[0],
+                name_of(key),
+                cell([run["health_s"] for run in runs], 1),
+                cell([b for run in runs for b in run["blocks"]], 0),
+                cell([run["memory"] for run in runs], 0),
+                cell(
+                    [
+                        sum(p["VmRSS"] for p in run["requests"][-1]["server_mem_mib"].values())
+                        for run in runs
+                        if run["requests"]
+                    ],
+                    0,
+                ),
+                cell([run["power"] for run in runs], 0),
+                cell([run["clock"] for run in runs], 0),
+                cell([run["heat"] for run in runs], 0),
+            ]
+            for key, runs in groups.items()
+        ],
+    )
+    rows = []
+    for lane, title in LANES:
+        for key, runs in groups.items():
+            recs = [r for run in runs for r in run["requests"] if lane_of(r["label"]) == lane]
+            if not recs:
+                continue
+            cpu = [1000 * sum(r["server_cpu_s"].values()) / r["completion_tokens"] for r in recs]
+            rows.append(
+                [
+                    key[0],
+                    title,
+                    name_of(key),
+                    str(len(recs)),
+                    cell([1000 * r["ttft_s"] for r in recs], 0),
+                    cell([r["prefill_tok_s"] for r in recs], 0),
+                    cell([r["decode_tok_s"] for r in recs], 1),
+                    cell(cpu, 1),
+                ]
+            )
+    if rows:
+        print("Einzelne Lasten:\n")
+        table(
+            ["Route", "Prompt / Ausgabe", "Seite", "n", "TTFT (ms)", "Prefill (tok/s)", "Decode (tok/s)",
+             "Server-CPU je Token (ms)"],
+            rows,
+        )
+
+
+if __name__ == "__main__":
+    main()

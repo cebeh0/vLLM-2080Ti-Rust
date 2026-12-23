@@ -72,10 +72,14 @@ def repeat_prompt(tok, prompt_tokens: int, gen_tokens: int, variant: str):
     return prefix + repeated[:filler], repeated[filler:]
 
 
-def card_png() -> bytes:
+def card_png(variant: int = 0) -> bytes:
+    """The test card. Its corner pixel tells variants apart, so that no request
+    finds the picture of another one in the server's encoder cache."""
     from PIL import Image, ImageDraw, ImageFont
 
     img = Image.new("RGB", (448, 224), "white")
+    if variant:
+        img.putpixel((0, 0), (255, 255, 255 - variant))
     d = ImageDraw.Draw(img)
     d.rectangle((24, 40, 164, 180), fill=(30, 80, 220))
     d.ellipse((284, 40, 424, 180), fill=(245, 140, 20))
@@ -124,9 +128,9 @@ class Client:
         }
         return self._run(label, "completions", payload, len(prompt), gen_tokens, expected)
 
-    def image(self, label: str) -> dict:
+    def image(self, label: str, variant: int = 0) -> dict:
         prompt, n = pr.build_exact_prompt(self.tok, 256, image=True, pure_filler=False)
-        enc = base64.b64encode(card_png()).decode("ascii")
+        enc = base64.b64encode(card_png(variant)).decode("ascii")
         payload = {
             "model": self.args.served_name,
             "messages": [{"role": "user", "content": [
@@ -211,6 +215,9 @@ def main() -> None:
     ap.add_argument("--out", required=True)
     ap.add_argument("--trace-dir", default="")
     ap.add_argument("--read-timeout", type=float, default=1800.0)
+    # One in the baseline runs of Phase 0; the time to the first token of a
+    # single image request varies by a third (BASELINE.md, section 1).
+    ap.add_argument("--images", type=int, default=1, help="number of image requests")
     args = ap.parse_args()
     c = Client(args)
 
@@ -224,7 +231,11 @@ def main() -> None:
     for i in range(1, 6):
         c.completion(f"short-{i}", 128, 16)
     c.completion("cpu-2048", 128, 2048)
-    c.image("image")
+    if args.images == 1:
+        c.image("image")
+    else:
+        for i in range(1, args.images + 1):
+            c.image(f"image-{i}", i)
 
     if args.trace_dir:
         eager = args.mode == "safe"
