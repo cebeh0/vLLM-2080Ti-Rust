@@ -3,9 +3,9 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
-# Parity over HTTP (Phase 5, building block 11): starts the parity reference
-# (server.sh) or the port's rustport-server on the same route and puts the
-# same requests to it, in the same order:
+# Parity over HTTP (Phase 5, building blocks 11 and 14): starts the parity
+# reference (server.sh) or the port's rustport-server on the same route and puts
+# the same requests to it, in the same order:
 #   1. reference.py with the whole parity set         pass-1.jsonl
 #   2. on a route with prefix caching, reference.py again with the prompts that
 #      fill at least one KV block (2,112 tokens): they come from the cache now
@@ -13,6 +13,13 @@
 #   3. http_answers.py                                answers.jsonl
 #   4. the launcher's start-up checks (launcher_checks.sh)
 #                                                     launcher-checks.txt
+# and with images (building block 14), only if the steps are given:
+#   5. image_set.py with the whole set                images-1.jsonl
+#   6. on a route with prefix caching, image_set.py again with the chats that
+#      fill at least one KV block                     images-2.jsonl
+#   7. on a route for several requests at a time, image_groups.py
+#                                                     image-groups.jsonl
+#   8. http_image_answers.py                          image-answers.jsonl
 # After each step it keeps the /metrics page (metrics-<step>.txt). Writes
 # $RUSTPORT_BASE/parity/<run>/. Compare two runs with http_report.sh.
 #
@@ -38,7 +45,16 @@ BLOCKS=${RUSTPORT_KV_BLOCKS:-550}
 # Bytes of a block of the FP8-KV routes on TP2 (the port's KvLayout::page_bytes),
 # and half a block more: the count is the size divided by a block, rounded down.
 KV_ARGS=(--kv-cache-memory-bytes $((BLOCKS * 12165120 + 12165120 / 2)))
-[[ $ROUTE != nvfp4kv ]] || KV_ARGS=()
+# What the launcher gives the reference for images (profiles with text and
+# images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
+IMAGE_LIMIT=64
+IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":1048576}}')
+if [[ $ROUTE == nvfp4kv ]]; then
+  KV_ARGS=()
+  IMAGE_LIMIT=4
+  IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":50176,"longest_edge":50176}}' --skip-mm-profiling)
+fi
+IMAGE_ARGS+=(--limit-mm-per-prompt "{\"image\":$IMAGE_LIMIT,\"video\":0,\"audio\":0}")
 
 aot_dir() {
   local target=$HERE/../target
@@ -73,7 +89,7 @@ start_port() {
     --route "$ROUTE" --model "$MODEL" --served-model-name "$SERVED" \
     --host 127.0.0.1 --port 8000 --reasoning-parser qwen4 \
     --tool-call-parser qwen4 --enable-auto-tool-choice --enable-prompt-tokens-details \
-    "${KV_ARGS[@]}" >"$OUT/port.log" 2>&1 </dev/null &
+    "${KV_ARGS[@]}" "${IMAGE_ARGS[@]}" >"$OUT/port.log" 2>&1 </dev/null &
   PORT_PID=$!
   local _
   for _ in $(seq 1 900); do
@@ -88,6 +104,15 @@ start_port() {
 
 metrics() {
   curl -fsS http://127.0.0.1:8000/metrics >"$OUT/metrics-$1.txt"
+}
+
+# image_client <script> <recording> <log> [args...]
+image_client() {
+  local script=$1 recording=$2 log=$3
+  shift 3
+  client "$OUT" "$script" --out "$OUT/$recording.jsonl" --image-limit "$IMAGE_LIMIT" "$@" 2>&1 |
+    tee "$OUT/$log.log"
+  metrics "$recording"
 }
 
 # The ids of the prompts whose cached blocks a second pass can read.
@@ -132,6 +157,18 @@ fi
 if [[ $STEPS == *4* ]]; then
   launcher_checks "$OUT" 2>&1 | tee "$OUT/launcher-checks.txt" || RC=$?
   metrics launcher
+fi
+if [[ $STEPS == *5* ]]; then
+  image_client image_set.py images-1 client-5 --max-model-len "$MAX_MODEL_LEN"
+fi
+if [[ $STEPS == *6* ]] && (( ${#PARITY_PREFIX_SETS[@]} == 0 )); then
+  image_client image_set.py images-2 client-6 --known "$OUT/images-1.jsonl" --longer-than 2112
+fi
+if [[ $STEPS == *7* ]] && (( MAX_NUM_SEQS > 1 )); then
+  image_client image_groups.py image-groups client-7 --slots "$MAX_NUM_SEQS"
+fi
+if [[ $STEPS == *8* ]]; then
+  image_client http_image_answers.py image-answers client-8
 fi
 echo "done: $OUT (status $RC, $SECONDS s)"
 exit "$RC"

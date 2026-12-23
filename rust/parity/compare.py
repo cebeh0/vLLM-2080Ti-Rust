@@ -3,12 +3,13 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """Compares two result files of the parity set (reference.py format).
 
-Per prompt it reports whether the prompt token IDs and the output token IDs
-are identical, the first differing output position, and over the common
-positions the largest absolute difference of the log-probabilities of the
-tokens both sides list in their top 20. Exit status 0 only when every prompt
-of the first file is in the second, with identical prompt and output token
-IDs and logprob differences within --tolerance (default 0: bitwise).
+Per prompt it reports whether the prompt (its token IDs and, for the chats of
+image_set.py, its pictures and usage) and the output token IDs are identical,
+the first differing output position, and over the common positions the largest
+absolute difference of the log-probabilities of the tokens both sides list in
+their top 20. Exit status 0 only when every prompt of the first file is in the
+second, with identical prompt and output token IDs and logprob differences
+within --tolerance (default 0: bitwise).
 
 Usage: compare.py A.jsonl B.jsonl [--tolerance X]
 """
@@ -20,6 +21,17 @@ import sys
 def load(path: str) -> dict[str, dict]:
     with open(path, encoding="utf-8") as f:
         return {r["id"]: r for r in map(json.loads, f)}
+
+
+def same_prompt(a: dict, b: dict) -> bool:
+    """The prompt's token ids and, where both records have a usage, what it says
+    of the prompt: tokens from the prefix cache and of images."""
+    def of_prompt(record):
+        return {k: v for k, v in record["usage"].items() if k.startswith("prompt_")}
+
+    if a["prompt_token_ids"] != b["prompt_token_ids"] or a.get("images") != b.get("images"):
+        return False
+    return not (a.get("usage") and b.get("usage")) or of_prompt(a) == of_prompt(b)
 
 
 def logprob_diff(a: list, b: list, upto: int) -> tuple[float, int]:
@@ -52,7 +64,7 @@ def main() -> int:
             print(f"{pid:>22} missing in {args.b}")
             ok = False
             continue
-        same_prompt = ra["prompt_token_ids"] == rb["prompt_token_ids"]
+        prompt_equal = same_prompt(ra, rb)
         oa, ob = ra["output_token_ids"], rb["output_token_ids"]
         first = next((i for i, (x, y) in enumerate(zip(oa, ob)) if x != y), None)
         if first is None and len(oa) != len(ob):
@@ -62,9 +74,9 @@ def main() -> int:
         worst_all = max(worst_all, worst)
         n_tok += len(oa)
         n_same += len(oa) if first is None else first
-        good = same_prompt and first is None and worst <= args.tolerance
+        good = prompt_equal and first is None and worst <= args.tolerance
         ok &= good
-        print(f"{pid:>22} {'same' if same_prompt else 'DIFF':>7} {len(oa):>4}/{len(ob):<4} "
+        print(f"{pid:>22} {'same' if prompt_equal else 'DIFF':>7} {len(oa):>4}/{len(ob):<4} "
               f"{'-' if first is None else first:>10} {worst:>11.3g} {set_diffs:>9}"
               f"{'' if good else '  <-'}")
     print(f"prompts={len(a)} identical_tokens={n_same}/{n_tok} max|dlogp|={worst_all:.3g} "

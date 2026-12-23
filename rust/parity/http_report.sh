@@ -4,18 +4,21 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
 # Compares a run of run_http.sh with one or more reference runs, step by step:
-#   pass-1, pass-2   compare.py against the first reference run (token ids and
+#   pass-1, pass-2, images-1, images-2, image-groups
+#                    compare.py against the first reference run (token ids and
 #                    top logprobs, bitwise), and with several reference runs
 #                    spread.py: bitwise up to the QSA indexer budget, above it
 #                    against the references' spread among each other. The INT4
 #                    reference repeats itself at no length (BEFUND-PHASE3.md,
 #                    block 10), so there the spread counts at every length
-#   answers          http_compare.py against the reference runs of its route
+#   answers, image-answers
+#                    http_compare.py against the reference runs of its route
 #   metrics          the counters of /metrics after every step, likewise
 #   launcher checks  the lines of both runs that are not "ok"
 #
-# Reference runs of different routes serve pass-1 and pass-2 only as long as
-# they ran the same prompts.
+# Reference runs of different routes serve the passes only as long as they ran
+# the same prompts. image-groups has several requests in a step: there only runs
+# of the same route count.
 #
 # Usage: http_report.sh <run> <reference-run> [reference-run ...]
 #   Names below $RUSTPORT_BASE/parity (default base ~/rustport).
@@ -51,26 +54,33 @@ same_route() {
 
 BUDGET=()
 [[ $(route_of "$RUN") != int4* ]] || BUDGET=(--budget 0)
-for pass in pass-1 pass-2; do
-  [[ -e $RUN/$pass.jsonl && -e $REF/$pass.jsonl ]] || continue
-  others=()
-  for dir in "${REFS[@]}"; do
-    [[ ! -e $dir/$pass.jsonl ]] || others+=("$dir/$pass.jsonl")
-  done
+for pass in pass-1 pass-2 images-1 images-2 image-groups; do
+  [[ -e $RUN/$pass.jsonl ]] || continue
+  if [[ $pass == image-groups ]]; then
+    same_route "$pass.jsonl"
+    others=("${same[@]}")
+  else
+    others=()
+    for dir in "${REFS[@]}"; do
+      [[ ! -e $dir/$pass.jsonl ]] || others+=("$dir/$pass.jsonl")
+    done
+  fi
   if (( ${#others[@]} > 1 )); then
-    echo "== $pass: equal to ${REF##*/}, for information"
-    python3 -I "$HERE/compare.py" "$RUN/$pass.jsonl" "$REF/$pass.jsonl" | tail -n 3
+    first=${others[0]%/*}
+    echo "== $pass: equal to ${first##*/}, for information"
+    python3 -I "$HERE/compare.py" "$RUN/$pass.jsonl" "${others[0]}" | tail -n 3
     step "$pass: against ${#others[@]} reference runs" \
       python3 -I "$HERE/spread.py" "${BUDGET[@]}" "$RUN/$pass.jsonl" "${others[@]}"
-  else
-    step "$pass" python3 -I "$HERE/compare.py" "$RUN/$pass.jsonl" "$REF/$pass.jsonl"
+  elif (( ${#others[@]} )); then
+    step "$pass" python3 -I "$HERE/compare.py" "$RUN/$pass.jsonl" "${others[0]}"
   fi
 done
 # Answers and counters only against runs of the same route.
-if [[ -e $RUN/answers.jsonl ]]; then
-  same_route "answers.jsonl"
-  (( ! ${#same[@]} )) || step "answers" python3 -I "$HERE/http_compare.py" "$RUN/answers.jsonl" "${same[@]}"
-fi
+for answers in answers image-answers; do
+  [[ -e $RUN/$answers.jsonl ]] || continue
+  same_route "$answers.jsonl"
+  (( ! ${#same[@]} )) || step "$answers" python3 -I "$HERE/http_compare.py" "$RUN/$answers.jsonl" "${same[@]}"
+done
 for file in "$RUN"/metrics-*.txt; do
   name=${file##*/}
   [[ -e $file ]] || continue

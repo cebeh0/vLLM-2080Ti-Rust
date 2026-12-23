@@ -7,7 +7,8 @@ docs/rust-port/BEFUND-PHASE2.md section 1).
 
 Up to the budget (prompt plus reference output at most --budget tokens) the
 reference runs agree bitwise, and so must the candidate: identical prompt and
-output token IDs and identical top logprobs.
+output token IDs and identical top logprobs. Above it the prompt still has to
+be the same, with as many tokens from the prefix cache and of images.
 
 Above the budget `persistent_topk` makes the reference scatter against
 itself. There the candidate counts as one more sample of the reference: per
@@ -42,6 +43,17 @@ import sys
 def load(path: str) -> dict[str, dict]:
     with open(path, encoding="utf-8") as f:
         return {r["id"]: r for r in map(json.loads, f)}
+
+
+def same_prompt(a: dict, b: dict) -> bool:
+    """The prompt's token ids and, where both records have a usage, what it says
+    of the prompt: tokens from the prefix cache and of images."""
+    def of_prompt(record):
+        return {k: v for k, v in record["usage"].items() if k.startswith("prompt_")}
+
+    if a["prompt_token_ids"] != b["prompt_token_ids"] or a.get("images") != b.get("images"):
+        return False
+    return not (a.get("usage") and b.get("usage")) or of_prompt(a) == of_prompt(b)
 
 
 def unseeded(r: dict) -> bool:
@@ -97,7 +109,7 @@ def main() -> int:
     for pid, context in below:
         c = cand[pid]
         same = all(
-            c["prompt_token_ids"] == r[pid]["prompt_token_ids"]
+            same_prompt(c, r[pid])
             and c["output_token_ids"] == r[pid]["output_token_ids"]
             and c["top_logprobs"] == r[pid]["top_logprobs"]
             for r in refs
@@ -119,9 +131,9 @@ def main() -> int:
     for pid, context in above:
         c = cand[pid]
         rs = [r[pid] for r in refs]
-        if any(c["prompt_token_ids"] != r["prompt_token_ids"] for r in rs):
+        if any(not same_prompt(c, r) for r in rs):
             ok = False
-            print(f"  {pid:>24} prompt token IDs differ")
+            print(f"  {pid:>24} prompt token IDs, pictures or usage differ")
             continue
         ref_lp = [logprob_dist0(rs[i], rs[j]) for i, j in pairs]
         cand_lp = [logprob_dist0(c, r) for r in rs]
