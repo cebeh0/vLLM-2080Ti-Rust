@@ -62,6 +62,8 @@ rust/scripts/cargo-in-reference.sh run --release -p vllm-server --bin rustport-s
 
 Nachrichten dürfen Bilder enthalten (PNG, JPEG, WebP, GIF, BMP), als `data:`-URL oder über `http` und `https`. `--limit-mm-per-prompt` begrenzt ihre Zahl, `--mm-processor-kwargs` ihre Größe, `--allowed-media-domains` die Server, von denen er lädt. `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'` schaltet sie ab und spart den Speicher des Vision-Turms; `--skip-mm-profiling` lässt nur dessen Probelauf beim Start aus. **Ohne `--allowed-media-domains` lädt er wie die Referenz von jeder Adresse, die eine Anfrage nennt, auch aus dem eigenen Netz.** Zeitlimit, Wiederholungen und Größengrenzen stehen in denselben Variablen wie dort (`VLLM_IMAGE_FETCH_TIMEOUT`, `VLLM_MEDIA_FETCH_MAX_RETRIES`, `VLLM_MEDIA_URL_ALLOW_REDIRECTS`, `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB`, `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB`, `VLLM_MAX_IMAGE_PIXELS`, `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`, `VLLM_MEDIA_LOADING_THREAD_COUNT`).
 
+Der Server schaltet die erweiterbaren Segmente des Speicher-Allokators von sich aus ein und meldet das beim Start (`expandable segments on`). Eine eigene Einstellung in `PYTORCH_ALLOC_CONF` oder `PYTORCH_CUDA_ALLOC_CONF` hat Vorrang; `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` schaltet sie ab ([`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §23.7).
+
 `--help` nennt alle Schalter. SIGTERM oder Strg-C beendet den Server.
 
 ## Parität und Benchmarks über HTTP

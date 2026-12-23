@@ -72,10 +72,12 @@
 #                       /reference-cache and passed as VLLM_REFERENCE_CACHE;
 #                       tests that compare against it fail without it
 #                       (default: the reference installation on the ki-rig host)
-#   PYTORCH_CUDA_ALLOC_CONF
+#   PYTORCH_ALLOC_CONF, PYTORCH_CUDA_ALLOC_CONF
 #                       passed to the container when set (libtorch's caching
-#                       allocator); unset, as in the reference runs of the
-#                       2 x 2080 Ti routes
+#                       allocator). Without them rustport-server and the
+#                       engine tests use expandable segments, everything else
+#                       the allocator's defaults, as the reference does on
+#                       2 x 2080 Ti
 set -euo pipefail
 
 image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
@@ -154,9 +156,11 @@ parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
 if [[ -d $parity_dir ]]; then
     cache_args+=(-v "$parity_dir:$parity_dir:ro" -e RUSTPORT_PARITY_DIR="$parity_dir")
 fi
-if [[ -n ${PYTORCH_CUDA_ALLOC_CONF:-} ]]; then
-    cache_args+=(-e PYTORCH_CUDA_ALLOC_CONF="$PYTORCH_CUDA_ALLOC_CONF")
-fi
+for name in PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF; do
+    if [[ -n ${!name:-} ]]; then
+        cache_args+=(-e "$name=${!name}")
+    fi
+done
 
 if [[ -n ${RUSTPORT_NETWORK:-} ]]; then
     cache_args+=(--network "$RUSTPORT_NETWORK")

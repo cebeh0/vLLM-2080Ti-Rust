@@ -3,17 +3,23 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! A kernel whose local memory no longer fits beside the caching allocator's
-//! unused blocks: the shim gives them back and launches again. A test binary
-//! of its own with a single test, because it fills the device.
+//! unused blocks: the shim gives them back and launches again, with expandable
+//! segments and without. A test binary of its own with a single test, because
+//! it fills the device; the driver keeps the memory, so each case has its own
+//! process.
 //!
 //! The runner met this with `_qsa_sparse_paged_gqa_splitk_kernel`, whose first
 //! launch takes 0.26 GiB (`docs/rust-port/BEFUND-PHASE5.md`, section 23).
 
+#[path = "common/again.rs"]
+mod again;
 mod common;
 
 use std::fs;
 use std::process::Command;
+use std::time::Duration;
 
+use again::{case, run_case};
 use vllm_sys::cubin::{CubinModule, KernelArg, LaunchConfig};
 use vllm_sys::{cuda, DType, Device, Stream, Tensor};
 
@@ -28,9 +34,29 @@ extern "C" __global__ void through_local_memory(int *out) {
 "#;
 const THREADS: i64 = 256;
 
+const NAME: &str = "a_launch_gets_the_memory_the_allocator_does_not_use";
+
 #[test]
 fn a_launch_gets_the_memory_the_allocator_does_not_use() {
+    if let Some(expandable) = case() {
+        return check(&expandable);
+    }
+    for expandable in ["True", "False"] {
+        let ended = run_case(NAME, expandable, Duration::from_secs(60));
+        assert!(
+            ended.status.is_some_and(|status| status.success()),
+            "expandable segments {expandable}: {:?} after {:?}\n{}",
+            ended.status,
+            ended.took,
+            ended.stderr
+        );
+    }
+}
+
+fn check(expandable: &str) {
     let device = 0;
+    cuda::set_allocator_settings(&format!("expandable_segments:{expandable}")).unwrap();
+    assert_eq!(cuda::expandable_segments().unwrap(), expandable == "True");
     let dir = common::scratch_dir("launch-memory");
     let (source, cubin) = (dir.join("kernel.cu"), dir.join("kernel.cubin"));
     fs::write(&source, SOURCE).unwrap();

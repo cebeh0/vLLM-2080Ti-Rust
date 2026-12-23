@@ -92,6 +92,11 @@ int32_t vs_cuda_mem_get_info(int32_t device, int64_t* free_bytes, int64_t* total
 // torch.cuda.empty_cache(): returns the caching allocator's unused blocks
 // to CUDA.
 int32_t vs_cuda_empty_cache(void);
+// The caching allocator's settings of this process, in the form of
+// PYTORCH_CUDA_ALLOC_CONF; they apply to the memory it reserves from then on.
+int32_t vs_cuda_set_allocator_settings(const char* settings);
+// Whether the caching allocator reserves expandable segments (0 or 1).
+int32_t vs_cuda_expandable_segments(int32_t* out);
 // How often a kernel launch or module load of this shim found no device memory
 // for the driver, emptied the cache and tried again.
 uint64_t vs_driver_memory_retries(void);

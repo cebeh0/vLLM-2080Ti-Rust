@@ -32,7 +32,7 @@ use vllm_server::args::{KvMemory, ServerArgs, USAGE};
 use vllm_server::{image_processor, run, Frontend, MediaConfig, ServerConfig, Service, VERSION};
 use vllm_sys::dist::{run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
-use vllm_sys::{Error, Result};
+use vllm_sys::{cuda, Error, Result};
 
 /// `system_fingerprint`: the reference's form, with a hash of what the port
 /// is configured with. Not the reference's hash, which covers settings the
@@ -208,6 +208,13 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
         None
     };
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+    // More blocks and more room than the reference has without them on
+    // 2 x 2080 Ti (docs/rust-port/BEFUND-PHASE5.md, section 23).
+    let expandable = cuda::default_to_expandable_segments()?;
+    if group.rank() == 0 {
+        let state = if expandable { "on" } else { "off" };
+        println!("expandable segments {state}");
+    }
     let ckpt = Checkpoint::open(&args.files.model_dir)?;
     let config = TextConfig::from_checkpoint(&args.files.model_dir)?;
     let setup = RankSetup {

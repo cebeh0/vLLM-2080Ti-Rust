@@ -28,7 +28,8 @@ ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT,
 the key to VLLM_API_KEY. The limits for loading images are the reference's variables
-(VLLM_IMAGE_FETCH_TIMEOUT, VLLM_MAX_IMAGE_PIXELS and so on).";
+(VLLM_IMAGE_FETCH_TIMEOUT, VLLM_MAX_IMAGE_PIXELS and so on). Unless PYTORCH_ALLOC_CONF or
+PYTORCH_CUDA_ALLOC_CONF says otherwise, the GPU memory is in expandable segments.";
 
 /// The parser of the route's model, for reasoning and for tools.
 const PARSER: &str = "qwen4";

@@ -1158,6 +1158,8 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
     let _gpus = support::gpus();
     let problems = run_ranks(WORLD, &test_args(name), |group| {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        // The pool is the server's, and so is the memory around it.
+        cuda::default_to_expandable_segments()?;
         let files = route_files(&route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
         let config = TextConfig::from_checkpoint(&files.model_dir)?;
@@ -1333,6 +1335,8 @@ fn ranks_measure_their_kv_blocks() {
         &test_args("ranks_measure_their_kv_blocks"),
         |group| {
             load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+            // As the server does.
+            cuda::default_to_expandable_segments()?;
             let mut lines = Vec::new();
             for route in [FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X] {
                 let files = route_files(&route);

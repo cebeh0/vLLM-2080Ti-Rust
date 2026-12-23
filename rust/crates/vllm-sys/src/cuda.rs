@@ -4,7 +4,10 @@
 
 //! CUDA devices and the caching allocator of libtorch.
 
-use crate::error::{check, Result};
+use std::env;
+use std::ffi::CString;
+
+use crate::error::{check, Error, Result};
 use crate::ffi;
 
 /// Number of visible CUDA devices.
@@ -119,6 +122,39 @@ pub fn mem_get_info(device: i32) -> Result<MemInfo> {
 pub fn empty_cache() -> Result<()> {
     // SAFETY: no arguments.
     check(unsafe { ffi::vs_cuda_empty_cache() })
+}
+
+/// `torch.cuda.memory._set_allocator_settings`: settings of this process's
+/// caching allocator in the form of `PYTORCH_CUDA_ALLOC_CONF`, for the memory
+/// it reserves from then on.
+pub fn set_allocator_settings(settings: &str) -> Result<()> {
+    let settings =
+        CString::new(settings).map_err(|_| Error::new("allocator settings contain NUL"))?;
+    // SAFETY: settings is NUL-terminated and outlives the call.
+    check(unsafe { ffi::vs_cuda_set_allocator_settings(settings.as_ptr()) })
+}
+
+/// Whether this process's caching allocator reserves expandable segments.
+pub fn expandable_segments() -> Result<bool> {
+    let mut out = 0;
+    // SAFETY: out is a valid out-pointer.
+    check(unsafe { ffi::vs_cuda_expandable_segments(&mut out) })?;
+    Ok(out != 0)
+}
+
+/// Turns expandable segments on, unless `PYTORCH_ALLOC_CONF` or
+/// `PYTORCH_CUDA_ALLOC_CONF` has settings: those stay as they are, and an
+/// empty variable is none. This is the rule by which the reference's launcher
+/// turns them on for 4 x T10. Every rank's process calls it before it
+/// allocates on its device. Returns whether they are on.
+pub fn default_to_expandable_segments() -> Result<bool> {
+    let given = ["PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"]
+        .iter()
+        .any(|name| env::var_os(name).is_some_and(|value| !value.is_empty()));
+    if !given {
+        set_allocator_settings("expandable_segments:True")?;
+    }
+    expandable_segments()
 }
 
 /// How often, in this process, the driver found no device memory for a kernel

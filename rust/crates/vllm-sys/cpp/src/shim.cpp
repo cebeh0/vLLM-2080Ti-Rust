@@ -13,6 +13,7 @@
 #include <c10/core/DeviceType.h>
 #include <c10/core/InferenceMode.h>
 #include <c10/core/ScalarType.h>
+#include <c10/core/AllocatorConfig.h>
 #include <c10/cuda/CUDACachingAllocator.h>
 #include <c10/cuda/CUDAFunctions.h>
 #include <c10/cuda/CUDAEvent.h>
@@ -597,6 +598,20 @@ int32_t vs_cuda_mem_get_info(int32_t device, int64_t* free_bytes, int64_t* total
 
 int32_t vs_cuda_empty_cache(void) {
   return guarded([&] { c10::cuda::CUDACachingAllocator::emptyCache(); });
+}
+
+int32_t vs_cuda_set_allocator_settings(const char* settings) {
+  return guarded([&] {
+    require(settings != nullptr, "settings is null");
+    c10::CachingAllocator::setAllocatorSettings(settings);
+  });
+}
+
+int32_t vs_cuda_expandable_segments(int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = c10::CachingAllocator::AcceleratorAllocatorConfig::use_expandable_segments() ? 1 : 0;
+  });
 }
 
 uint64_t vs_driver_memory_retries(void) {
