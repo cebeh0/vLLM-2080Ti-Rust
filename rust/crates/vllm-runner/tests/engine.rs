@@ -329,6 +329,8 @@ impl StepExecutor for StandIn {
 #[derive(Debug, Default)]
 struct Recorder {
     events: Vec<Json>,
+    /// The tokens of the steps that ran since the driver last looked.
+    sampled: Vec<(u64, Json)>,
     outputs: Vec<EngineCoreOutput>,
     preempted: HashMap<String, usize>,
     preemptions: usize,
@@ -340,13 +342,18 @@ impl StepHooks for Recorder {
         std::mem::take(&mut self.early)
     }
 
-    fn scheduled(
-        &mut self,
-        step: u64,
-        plan: &SchedulerOutput,
-        output: &ModelRunnerOutput,
-        scheduler: &Scheduler,
-    ) {
+    fn scheduled(&mut self, step: u64, plan: &SchedulerOutput, scheduler: &Scheduler) {
+        self.events.push(json!({
+            "ev": "schedule", "step": step, "out": plan_json(plan, false),
+            "state": state_json(scheduler),
+        }));
+        self.preemptions += plan.preempted_req_ids.len();
+        for id in &plan.preempted_req_ids {
+            *self.preempted.entry(id.clone()).or_default() += 1;
+        }
+    }
+
+    fn executed(&mut self, step: u64, plan: &SchedulerOutput, output: &ModelRunnerOutput) {
         // The driver lists the sampled tokens in plan order.
         let sampled: Vec<Json> = plan
             .num_scheduled_tokens
@@ -361,14 +368,7 @@ impl StepHooks for Recorder {
                 json!([id, tokens])
             })
             .collect();
-        self.events.push(json!({
-            "ev": "schedule", "step": step, "out": plan_json(plan, false), "sampled": sampled,
-            "state": state_json(scheduler),
-        }));
-        self.preemptions += plan.preempted_req_ids.len();
-        for id in &plan.preempted_req_ids {
-            *self.preempted.entry(id.clone()).or_default() += 1;
-        }
+        self.sampled.push((step, json!(sampled)));
     }
 
     fn updated(&mut self, step: u64, outputs: &[EngineCoreOutput], scheduler: &Scheduler) {
@@ -478,6 +478,12 @@ fn replay<E: StepExecutor>(
         next += 1;
     };
 
+    // The driver notes a step's tokens with its plan; the engine runs the step
+    // later.
+    let plans = events.iter().filter(|ev| ev["ev"] == "schedule");
+    let mut to_sample: VecDeque<(&Json, &Json)> =
+        plans.map(|ev| (&ev["step"], &ev["sampled"])).collect();
+
     let mut rec = Recorder::default();
     let mut emitted: HashMap<String, usize> = HashMap::new();
     let mut added: Vec<String> = Vec::new();
@@ -534,6 +540,15 @@ fn replay<E: StepExecutor>(
         for ev in std::mem::take(&mut rec.events) {
             check(ev);
         }
+        for (step, sampled) in std::mem::take(&mut rec.sampled) {
+            let expected = to_sample.pop_front();
+            assert_eq!(
+                Some((&json!(step), &sampled)),
+                expected,
+                "{}: tokens of step {step}",
+                path.display()
+            );
+        }
         let outputs = std::mem::take(&mut rec.outputs);
         if result.outputs.is_empty() && outputs.is_empty() {
             continue;
@@ -584,6 +599,11 @@ fn replay<E: StepExecutor>(
         "{}: the reference has {} events more",
         path.display(),
         events.len() - next
+    );
+    assert!(
+        to_sample.is_empty(),
+        "{}: steps that never ran",
+        path.display()
     );
     assert!(pending.is_empty() && finished.len() == specs.len());
     tally.scenarios += 1;
@@ -837,6 +857,41 @@ fn requests_that_come_in_during_a_step_wait_for_its_output() {
         let want: Vec<i64> = (0..len).map(|k| i64::from(out_token(seed, k))).collect();
         assert_eq!(tokens[id], want, "{id}");
     }
+}
+
+/// Counts the steps that ran.
+#[derive(Debug, Default)]
+struct Counting {
+    inner: StandIn,
+    ran: usize,
+}
+
+impl StepExecutor for Counting {
+    fn execute(&mut self, plan: &StepPlan) -> Result<Vec<SampledRow>> {
+        self.ran += 1;
+        self.inner.execute(plan)
+    }
+}
+
+/// A token leaves the engine when its step has run, not one step later.
+#[test]
+fn a_steps_output_leaves_before_the_next_step_runs() {
+    let (scheduler, max_model_len) = route_scheduler(667);
+    let mut engine = EngineCore::new(scheduler, Counting::default(), max_model_len);
+    // The prompt takes two steps.
+    engine.add_request(plain_request("a", 1, 3000, 5)).unwrap();
+    let mut rec = Recorder::default();
+    let mut ran = Vec::new();
+    while engine.has_work() {
+        let outputs = engine.step(&mut rec).unwrap().outputs;
+        let ended = engine.scheduler().request("a").is_none();
+        for output in outputs {
+            assert_eq!(output.new_token_ids.len(), 1);
+            assert_eq!(output.finish_reason.is_some(), ended);
+            ran.push(engine.executor_mut().ran);
+        }
+    }
+    assert_eq!(ran, [2, 3, 4, 5, 6]);
 }
 
 /// The engine's outputs through the text side: the stop string is only

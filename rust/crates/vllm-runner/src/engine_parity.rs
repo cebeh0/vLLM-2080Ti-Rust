@@ -23,9 +23,7 @@ use std::time::Instant;
 
 use serde_json::{json, Value as Json};
 use vllm_core::kv::NewBlockIds;
-use vllm_core::{
-    EngineCoreOutput, FinishReason, ModelRunnerOutput, Scheduler, SchedulerOutput, StopReason,
-};
+use vllm_core::{EngineCoreOutput, FinishReason, Scheduler, SchedulerOutput, StopReason};
 use vllm_model::ops;
 use vllm_sys::{DType, Error, Result, Tensor};
 
@@ -486,13 +484,7 @@ impl<W: Write> TapeWriter<W> {
 }
 
 impl<W: Write> StepHooks for TapeWriter<W> {
-    fn scheduled(
-        &mut self,
-        step: u64,
-        plan: &SchedulerOutput,
-        _output: &ModelRunnerOutput,
-        scheduler: &Scheduler,
-    ) {
+    fn scheduled(&mut self, step: u64, plan: &SchedulerOutput, scheduler: &Scheduler) {
         self.schedules += 1;
         let new: Vec<Json> = plan
             .scheduled_new_reqs

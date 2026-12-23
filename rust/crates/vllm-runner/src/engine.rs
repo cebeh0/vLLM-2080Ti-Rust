@@ -9,11 +9,11 @@
 //! [`EngineCore::step`] is `step_with_batch_queue` with the reference's queue
 //! of two steps (asynchronous scheduling): a step is planned while the one
 //! before it has not reported back, and the engine only waits for the oldest
-//! step when the queue is full or nothing else can be planned. The port runs
-//! a step to its end before it plans the next one, so the queue changes when
-//! the engine waits, not what it plans. What came in during that time stays
-//! out of the next plan where the reference had made it by then
-//! ([`StepResult::plans_on`]).
+//! step when the queue is full or nothing else can be planned. In the
+//! reference a planned step starts at once on the workers. Here rank 0 runs
+//! it itself, so it starts with the next call of [`EngineCore::step`]: until
+//! then the outputs of the step before it, which has ended, are on their way.
+//! Plans, outputs and new requests follow each other as in the reference.
 //!
 //! Rank 0 hands each plan to the other ranks ([`RankExecutor`]), which run it
 //! in [`serve_plans`]; the plans go down the process group's sockets, where an
@@ -371,15 +371,11 @@ pub trait StepHooks {
         Vec::new()
     }
 
-    /// A step was planned and run.
-    fn scheduled(
-        &mut self,
-        _step: u64,
-        _plan: &SchedulerOutput,
-        _output: &ModelRunnerOutput,
-        _scheduler: &Scheduler,
-    ) {
-    }
+    /// A step was planned.
+    fn scheduled(&mut self, _step: u64, _plan: &SchedulerOutput, _scheduler: &Scheduler) {}
+
+    /// Step `step`, planned before, ran on every rank.
+    fn executed(&mut self, _step: u64, _plan: &SchedulerOutput, _output: &ModelRunnerOutput) {}
 
     /// The scheduler took the output of step `step`.
     fn updated(&mut self, _step: u64, _outputs: &[EngineCoreOutput], _scheduler: &Scheduler) {}
@@ -395,13 +391,8 @@ impl StepHooks for NoHooks {}
 #[derive(Debug, Default)]
 pub struct StepResult {
     pub outputs: Vec<RequestOutput>,
-    /// Whether a step with tokens was planned and run.
+    /// Whether a step with tokens was planned.
     pub model_executed: bool,
-    /// The step ran and the queue has room for another. The reference plans
-    /// that one as soon as this one has started, with the requests it had
-    /// then: a request that came in while this step ran joins only after an
-    /// output was taken back, when the slots of finished requests are free.
-    pub plans_on: bool,
 }
 
 /// What the engine keeps of an admitted request for the runner: a
@@ -420,8 +411,25 @@ struct Admitted {
 struct InFlight {
     step: u64,
     plan: SchedulerOutput,
+    /// The runner's plan, until the step runs.
+    to_run: Option<StepPlan>,
     output: ModelRunnerOutput,
     rows: Vec<SampledRow>,
+}
+
+/// What the scheduler takes back of a step's rows.
+fn runner_output(rows: &[SampledRow]) -> Result<ModelRunnerOutput> {
+    let token = |t: i64| {
+        let id = u32::try_from(t).map_err(|_| Error::new(format!("sampled token id {t}")))?;
+        Ok(vec![id])
+    };
+    Ok(ModelRunnerOutput {
+        req_ids: rows.iter().map(|r| r.id.clone()).collect(),
+        sampled_token_ids: rows
+            .iter()
+            .map(|r| r.token.map_or(Ok(Vec::new()), token))
+            .collect::<Result<_>>()?,
+    })
 }
 
 fn block_list(ids: &[usize]) -> Result<Vec<i32>> {
@@ -632,49 +640,50 @@ impl<E: StepExecutor> EngineCore<E> {
         })
     }
 
-    /// Plans a step, runs it on every rank and queues it; returns whether
-    /// it had tokens (`model_executed`).
-    fn schedule_and_run(&mut self, hooks: &mut dyn StepHooks) -> Result<bool> {
-        let out = self.scheduler.schedule().map_err(core_error)?;
-        let plan = self.step_plan(&out)?;
-        let rows = self.executor.execute(&plan)?;
-        let executed = out.total_num_scheduled_tokens > 0;
-        let output = if executed {
-            ModelRunnerOutput {
-                req_ids: rows.iter().map(|r| r.id.clone()).collect(),
-                sampled_token_ids: rows
-                    .iter()
-                    .map(|r| {
-                        r.token
-                            .map(|t| {
-                                u32::try_from(t)
-                                    .map_err(|_| Error::new(format!("sampled token id {t}")))
-                            })
-                            .into_iter()
-                            .collect::<Result<Vec<_>>>()
-                    })
-                    .collect::<Result<_>>()?,
-            }
-        } else {
-            if !rows.is_empty() {
-                return Err(Error::new("a step without tokens sampled rows"));
-            }
-            ModelRunnerOutput::default()
-        };
+    /// Plans a step and queues it; returns whether it has tokens
+    /// (`model_executed`).
+    fn schedule(&mut self, hooks: &mut dyn StepHooks) -> Result<bool> {
+        let plan = self.scheduler.schedule().map_err(core_error)?;
+        // Made now: the output of the step before may end requests of the plan.
+        let to_run = Some(self.step_plan(&plan)?);
         let step = self.next_step;
         self.next_step += 1;
-        hooks.scheduled(step, &out, &output, &self.scheduler);
+        hooks.scheduled(step, &plan, &self.scheduler);
+        let has_tokens = plan.total_num_scheduled_tokens > 0;
         self.queue.push_front(InFlight {
             step,
-            plan: out,
-            output,
-            rows,
+            plan,
+            to_run,
+            output: ModelRunnerOutput::default(),
+            rows: Vec::new(),
         });
-        Ok(executed)
+        Ok(has_tokens)
+    }
+
+    /// Runs the queued steps that have not run on every rank, the oldest
+    /// first.
+    fn run_planned(&mut self, hooks: &mut dyn StepHooks) -> Result<()> {
+        for queued in self.queue.iter_mut().rev() {
+            let Some(plan) = queued.to_run.take() else {
+                continue;
+            };
+            let rows = self.executor.execute(&plan)?;
+            if queued.plan.total_num_scheduled_tokens > 0 {
+                queued.output = runner_output(&rows)?;
+            } else if !rows.is_empty() {
+                return Err(Error::new("a step without tokens sampled rows"));
+            }
+            queued.rows = rows;
+            hooks.executed(queued.step, &queued.plan, &queued.output);
+        }
+        Ok(())
     }
 
     /// The scheduler takes the oldest step's output.
     fn finish_oldest(&mut self, hooks: &mut dyn StepHooks) -> Result<Vec<RequestOutput>> {
+        if self.queue.back().is_some_and(|q| q.to_run.is_some()) {
+            self.run_planned(hooks)?;
+        }
         let Some(mut done) = self.queue.pop_back() else {
             return Ok(Vec::new());
         };
@@ -740,20 +749,20 @@ impl<E: StepExecutor> EngineCore<E> {
         Ok(outputs)
     }
 
-    /// `step_with_batch_queue`: plans and runs a step while the queue has
-    /// room; waits for the oldest step when the queue is full or nothing
-    /// more can be planned, and returns its outputs.
+    /// `step_with_batch_queue`: runs the step the last call planned, then
+    /// plans one while the queue has room; takes the oldest step's output when
+    /// the queue is full or nothing more can be planned, and returns it.
     pub fn step(&mut self, hooks: &mut dyn StepHooks) -> Result<StepResult> {
+        self.run_planned(hooks)?;
         let mut model_executed = false;
         if self.scheduler.has_requests() {
-            model_executed = self.schedule_and_run(hooks)?;
+            model_executed = self.schedule(hooks)?;
             if self.queue.len() < BATCH_QUEUE_SIZE
                 && (model_executed || self.scheduler.has_requests())
             {
                 return Ok(StepResult {
                     outputs: Vec::new(),
                     model_executed,
-                    plans_on: model_executed,
                 });
             }
         } else if self.queue.is_empty() {
@@ -762,7 +771,6 @@ impl<E: StepExecutor> EngineCore<E> {
         Ok(StepResult {
             outputs: self.finish_oldest(hooks)?,
             model_executed,
-            plans_on: false,
         })
     }
 
@@ -886,13 +894,12 @@ impl StepHooks for AbortQueue<'_> {
 }
 
 /// `run_busy_loop` of rank 0: blocks while there is no work, takes every
-/// queued command before a step (but see [`StepResult::plans_on`]), runs the
-/// step and sends its outputs.
+/// queued command before each call of [`EngineCore::step`] and sends the
+/// outputs it returns.
 /// Returns when every client is gone (or no one receives the events) and
 /// the engine has no work left; a failing step ends it with the error.
 pub fn run_engine<E: StepExecutor>(engine: &mut EngineCore<E>, inbox: &EngineInbox) -> Result<()> {
     let mut connected = true;
-    let mut plans_on = false;
     loop {
         if !engine.has_work() {
             if !connected {
@@ -907,7 +914,7 @@ pub fn run_engine<E: StepExecutor>(engine: &mut EngineCore<E>, inbox: &EngineInb
                 Err(_) => return Ok(()),
             }
         }
-        while connected && !plans_on {
+        while connected {
             match inbox.commands.try_recv() {
                 Ok(command) => handle(engine, command, &inbox.events)?,
                 Err(TryRecvError::Empty) => break,
@@ -918,7 +925,6 @@ pub fn run_engine<E: StepExecutor>(engine: &mut EngineCore<E>, inbox: &EngineInb
             continue;
         }
         let result = engine.step(&mut AbortQueue(&inbox.aborts))?;
-        plans_on = result.plans_on;
         if !result.outputs.is_empty()
             && inbox
                 .events
