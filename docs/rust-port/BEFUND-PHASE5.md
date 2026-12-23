@@ -1764,7 +1764,7 @@ Unter Vorbehalt steht INT4: Das Kriterium „bis 2 048 Token gleich“ ist dort 
 - **Phase 7:** der Launcher, der auch die Schalter übersetzt, die der Port nicht braucht (§16.6).
 - **Lauf auf 4 × T10:** mehrere Anfragen je Schritt mit TP4 und DCP2, Präfix-Caching mit DCP (die Engine weist es ab), die Blockzahl über den erweiterbaren KV-Cache, der Vision-Turm auf vier Rängen und eine Route dafür in `rustport-server`.
 
-**Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich, ein kalter Start (§21) und die Geschwindigkeit mit erweiterbaren Segmenten (§23.7). Die Werte in §21 stammen aus Läufen ohne sie.
+**Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich und ein kalter Start (§21). Die Werte in §21 stammen aus Läufen ohne erweiterbare Segmente; der Vergleich mit ihnen steht in §23.9.
 
 Der Branch `rust-port/phase5-server` ist nicht gepusht.
 
@@ -1888,7 +1888,7 @@ Ohne weiteres Zutun lag der Port ein bis drei Blöcke unter der Referenz. Zur Wa
 | Kapazität auf den FP8-Routen | 665 bis 667 Blöcke | mehr als die Referenz (§23.3) |
 | knappster freier Speicher der Engine-Tests | 87 MiB, dazu die Reserve des Allokators (§23.5) | 427 MiB |
 | Bits | gleich | gleich |
-| Geschwindigkeit | gemessen (§21) | nicht gemessen |
+| Geschwindigkeit | gemessen (§21) | bei der Entscheidung nicht gemessen, inzwischen in §23.9 |
 
 **Entscheidung des Nutzers vom 23.12.2026: einschalten.** Damit ist das Host-Ziel „mindestens die Kapazität der Referenz“ auf den FP8-Routen erreicht. Für die Stabilität ist es seit §23.5 nicht nötig.
 
@@ -1929,7 +1929,7 @@ Keine Anfrage schlug fehl. Auf der NVFP4-KV-Route enthielt die Last höchstens v
 | 3 | ein | 7,4 s | 15,5 s | 1,8 s |
 | 4 | aus | 7,5 s | 15,6 s | 1,8 s |
 
-Vermutlich kommen beim ersten Mal die Zeilen der N-Gramm-Tabellen von der Platte (`ngram.rs`) und danach aus dem Seiten-Cache (erschlossen). Das ist eine Funktionslast und kein Benchmark. Den Leistungstest aus §21 gibt es mit erweiterbaren Segmenten noch nicht.
+Vermutlich kommen beim ersten Mal die Zeilen der N-Gramm-Tabellen von der Platte (`ngram.rs`) und danach aus dem Seiten-Cache (erschlossen). Das ist eine Funktionslast und kein Benchmark; den Leistungstest enthält §23.9.
 
 ### 23.8 Regression
 
@@ -1949,3 +1949,32 @@ Die GPU-Tests sind `vllm-sys`, `vllm-model` und `vllm-runner`. `cargo clippy -- 
 - `expandable_segments_are_the_default_not_a_must`
 
 Die Paritätsläufe aus §23.2 und die Serverläufe aus §23.4 liefen vor den Änderungen aus §23.5 und §23.6. Diese greifen nur, wenn ein Start oder ein Rang scheitert.
+
+### 23.9 Leistungstest mit erweiterbaren Segmenten
+
+Aufbau wie in §21.1: `run_bench.sh` für den Port, 2 × RTX 2080 Ti bei 260 W, `safe` ohne Spec-Decode, eine Anfrage zugleich, `GPU_UTIL` wie im Profil (0,95, auf NVFP4-KV 0,975), bei INT4 0,95. „Ohne“ heißt `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`, „mit“ ist die Voreinstellung des Servers. Die Läufe wechselten sich ab. Vor 1×1M und INT4 lief je ein Aufwärmlauf für den Seiten-Cache, der nicht mitzählt. Seit §21 hat der Rechner einen neuen CPU-Kühler; verglichen sind deshalb nur diese Läufe untereinander.
+
+Leistungstest des Launchers, Median in Token/s, Prefill / Decode:
+
+| Route | Läufe je Seite | 4 096/128 ohne | 4 096/128 mit | 32 768/512 ohne | 32 768/512 mit |
+|---|---:|---|---|---|---|
+| 1×1M | 2 | 3 446 / 50,4 | 3 452 / 50,5 | 3 371 / 50,7 | 3 372 / 50,5 |
+| 2×524K | 3 | 3 429 / 50,5 | 3 413 / 50,5 | 3 372 / 50,6 | 3 368 / 50,7 |
+| 3×300K | 1 | 3 430 / 50,5 | 3 421 / 50,9 | 3 377 / 50,8 | 3 366 / 51,0 |
+| 4×262K | 1 | 3 429 / 50,4 | 3 465 / 50,1 | 3 372 / 50,4 | 3 373 / 50,2 |
+| INT4 1×420K | 3 | 3 429 / 49,0 | 3 377 / 49,5 | 3 336 / 49,1 | 3 335 / 49,3 |
+| NVFP4-KV 1×208K | 1 | 834 / 50,4 | 834 / 50,1 | 664 / 50,4 | 666 / 50,0 |
+
+Einzelne Lasten auf 1×1M, Zeit bis zum ersten Token im Median (kleinster bis größter Wert), je zwei Läufe:
+
+| Last | ohne | mit |
+|---|---:|---:|
+| 128 Token | 39 ms (38–45) | 44 ms (38–46) |
+| 4 096 Token | 1 143 ms (1 142–1 148) | 1 149 ms (1 146–1 152) |
+| 32 768 Token | 9 701 ms (9 682–9 741) | 9 684 ms (9 673–9 742) |
+| Bild 448 × 224 | 115 ms (114–123) | 120 ms (115–163) |
+
+- **FP8-Routen und NVFP4-KV:** kein Unterschied über die Streuung hinaus. Der Decode weicht höchstens 0,8 % ab, in beide Richtungen. 2×524K lag im ersten Paar beim Prefill 2,4 % zurück; zwei weitere Läufe je Seite haben das nicht bestätigt (jetzt 0,5 %).
+- **INT4, Prefill über 4 096 Token: rund 1,5 % langsamer.** Die drei Läufe mit erweiterbaren Segmenten haben im Median 3 388, 3 374 und 3 377 Token/s, die drei ohne 3 453, 3 404 und 3 429, der Aufwärmlauf 3 397. Kein Lauf mit erreicht einen Lauf ohne. Das spricht für einen kleinen echten Nachteil. Bei 32 768 Token ist er nicht zu sehen, und der Decode ist dort 1 % schneller. Die Ursache ist nicht untersucht.
+- **Kurze Prompts und Bilder:** Die Zeit bis zum ersten Token springt von Lauf zu Lauf zwischen zwei Stufen (38 und 44 ms, 115 und 120 ms). Ein Lauf mit erweiterbaren Segmenten lag auf der oberen, der andere auf der unteren. In §21 lagen zwei Läufe ohne sie genauso auseinander.
+- **KV-Cache je Karte:** 7,69 statt 7,55 GiB auf 1×1M (Referenz `safe` 7,58, §21.5) und 9,31 statt 9,18 GiB auf INT4 (Referenz `safe` 9,28).

@@ -33,7 +33,7 @@ Es fehlen noch:
 
 ## Geschwindigkeit
 
-Leistungstest des Launchers auf 2 × 2080 Ti bei 260 W, eine Anfrage zugleich, Median in Token/s als Prefill / Decode bei 4 096/128 ([BEFUND-PHASE5](BEFUND-PHASE5.md) §21, dort auch 32 768/512, Latenz, Start und Speicher). Port und `safe` rechnen dieselbe Einstellung; `fast` ohne Draft zeigt, was die CUDA-Graphen bringen. Die Werte des Ports stammen aus Läufen ohne erweiterbare Segmente; mit ihnen, der heutigen Voreinstellung des Servers, ist die Geschwindigkeit nicht gemessen.
+Leistungstest des Launchers auf 2 × 2080 Ti bei 260 W, eine Anfrage zugleich, Median in Token/s als Prefill / Decode bei 4 096/128 ([BEFUND-PHASE5](BEFUND-PHASE5.md) §21, dort auch 32 768/512, Latenz, Start und Speicher). Port und `safe` rechnen dieselbe Einstellung; `fast` ohne Draft zeigt, was die CUDA-Graphen bringen. Die Werte des Ports stammen aus Läufen ohne erweiterbare Segmente. Mit ihnen, der heutigen Voreinstellung des Servers, ist die Geschwindigkeit im direkten Vergleich gleich, nur der Prefill auf INT4 bei 4 096 Token rund 1,5 % niedriger (§23.9).
 
 | Route | Port | Referenz `safe` ohne Draft | Referenz `fast` ohne Draft |
 |---|---|---|---|
