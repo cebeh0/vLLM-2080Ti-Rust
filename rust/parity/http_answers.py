@@ -23,8 +23,8 @@ starts one or two steps after the first, as its arrival falls: on a route
 that serves several requests at a time every step computes another batch
 then, and the reference itself gives different answers.
 
-Left out is what the port rejects (BEFUND-PHASE5.md section 16.5): images,
-beam search and whatever needs a grammar.
+Left out is what the port rejects (BEFUND-PHASE5.md section 16.5): beam search
+and whatever needs a grammar. http_image_answers.py asks about images.
 
 Usage: http_answers.py --model-dir DIR --served-name NAME --out FILE
                        --max-model-len N [--port 8000]
