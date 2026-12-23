@@ -184,7 +184,7 @@ fn webp_streams_that_no_encoder_makes() {
 
 #[test]
 fn files_at_the_limits() {
-    Part::new("edges", 2326).check("", same_pixels);
+    Part::new("edges", 2351).check("", same_pixels);
 }
 
 /// Pillow writes the tags back before it turns a photo, and moves the offsets

@@ -248,32 +248,42 @@ fn answers_of_a_server() {
     cases.retain(|case| case["name"] != "redirect-more-later");
     let site = Site::start(&cases);
     let failures = Mutex::new(Vec::new());
-    thread::scope(|scope| {
-        for case in &cases {
-            let (site, failures) = (&site, &failures);
-            scope.spawn(move || {
-                let url = case["url"].as_str().unwrap();
-                let got = outcome(&loader(case, site), &site.real(url));
-                let got = got.map_err(|error| LoadError {
-                    message: site.named(&error.message),
-                    ..error
+    // So many connections at once overflow the queue of the listener, and one
+    // that was dropped is tried again after a second. That is all the time some
+    // cases have, so these go first.
+    let (short, others): (Vec<&Json>, Vec<&Json>) =
+        (cases.iter()).partition(|case| !case["env"]["VLLM_IMAGE_FETCH_TIMEOUT"].is_null());
+    assert!((1..100).contains(&short.len()), "{}", short.len());
+    let run = |cases: &[&Json]| {
+        thread::scope(|scope| {
+            for &case in cases {
+                let (site, failures) = (&site, &failures);
+                scope.spawn(move || {
+                    let url = case["url"].as_str().unwrap();
+                    let got = outcome(&loader(case, site), &site.real(url));
+                    let got = got.map_err(|error| LoadError {
+                        message: site.named(&error.message),
+                        ..error
+                    });
+                    let asked = site.asked.lock().unwrap();
+                    let asked = asked.get(case["case"].as_str().unwrap());
+                    let asked = serde_json::json!(asked.cloned().unwrap_or_default()).to_string();
+                    let mut wrong = compare(case, &got, url);
+                    // This loader keeps no cookies.
+                    let want = case["asked"].to_string().replace("Cookie: a=b\\r\\n", "");
+                    if wrong.is_ok() && asked != want {
+                        wrong = Err(format!("asked {asked} instead of {want}"));
+                    }
+                    if let Err(wrong) = wrong {
+                        let name = case["name"].as_str().unwrap();
+                        failures.lock().unwrap().push(format!("{name}: {wrong}"));
+                    }
                 });
-                let asked = site.asked.lock().unwrap();
-                let asked = asked.get(case["case"].as_str().unwrap());
-                let asked = serde_json::json!(asked.cloned().unwrap_or_default()).to_string();
-                let mut wrong = compare(case, &got, url);
-                // This loader keeps no cookies.
-                let want = case["asked"].to_string().replace("Cookie: a=b\\r\\n", "");
-                if wrong.is_ok() && asked != want {
-                    wrong = Err(format!("asked {asked} instead of {want}"));
-                }
-                if let Err(wrong) = wrong {
-                    let name = case["name"].as_str().unwrap();
-                    failures.lock().unwrap().push(format!("{name}: {wrong}"));
-                }
-            });
-        }
-    });
+            }
+        });
+    };
+    run(&short);
+    run(&others);
     check(failures.into_inner().unwrap(), cases.len());
 }
 

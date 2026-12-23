@@ -1798,7 +1798,7 @@ def edge_pngs():
                 yield (f"png-stream-{flush}-{cut}-{name}", b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 3, 2, 8, 0, 0, 0, 0)) + chunk(b"IDAT", data[: len(data) - cut])
                        + b"".join(chunk(*piece) for piece in after) + chunk(b"IEND", b""))
     whole = random_pixels(40, 30, 1, 91)
-    for name, between in {"text": (b"tEXt", b"a\0b"), "strange": (b"abCd", b"xyz"), "gamma": (b"gAMA", bytes(4)), "gamma-short": (b"gAMA", bytes(3)), "end": (b"IEND", b""),
+    for name, between in {"text": (b"tEXt", b"a\0b"), "strange": (b"abCd", b"xyz"), "empty": (b"abCd", b""), "gamma": (b"gAMA", bytes(4)), "gamma-short": (b"gAMA", bytes(3)), "end": (b"IEND", b""),
                           "clear": (b"tRNS", bytes([0, whole[0, 0, 0]]))}.items():
         for after in (0, 1, 2, 3):
             parts = png(whole, 8, 0, split=300).split(b"IDAT")
@@ -1812,6 +1812,14 @@ def edge_pngs():
     for prefix in (b"", b"Exif\0\0", b"Exif\0\0Exif\0\0", b"Exif"):
         for size in range(12):
             yield f"png-exif-{len(prefix)}-{size}", make(before=[(b"eXIf", prefix + exif(6, prefix=b"")[:size])])
+    # Without a tag, the orientation comes from the XMP data.
+    text = b"<x tiff:Orientation='6' tiff:Orientation=\"6\"/>"
+    for size in (0, 1, 5, 6, 7, 14, 20):
+        block = exif(3, prefix=b"")[:size]
+        yield f"png-xmp-{size}", make(before=[(b"eXIf", block), (b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0" + text)])
+        yield f"png-xmp-prefix-{size}", make(before=[(b"eXIf", b"Exif\0\0" + block), (b"iTXt", b"XML:com.adobe.xmp\0\0\0\0\0" + text)])
+        photo = with_segment(saved(pil(color), "JPEG"), 0xE1, b"http://ns.adobe.com/xap/1.0/\0" + text)
+        yield f"jpeg-xmp-{size}", with_segment(photo, 0xE1, b"Exif\0\0" + block)
     head = lambda w, h: b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 1, 0, 0, 0, 0))
     for w, h in ((178956970, 1), (178956971, 1), (1, 178956970), (1, 178956971), (13377, 13378)):
         yield f"png-large-{w}-{h}", head(w, h) + chunk(b"IDAT", b"") + chunk(b"IEND", b"")

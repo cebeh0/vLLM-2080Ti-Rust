@@ -257,6 +257,28 @@ fn images_must_fit_into_the_encoder_cache() {
     );
 }
 
+/// The port reads no videos, whatever `--limit-mm-per-prompt` allows.
+#[test]
+fn videos_are_refused() {
+    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _context = runtime.enter();
+    let cases = lines(NAME, 1195);
+    let mut config = config_of("launcher", &cases[0]);
+    config.media.limits.video = 1;
+    let (service, inbox) = start(config, &route());
+    let site = Site::start(&cases[0]["answers"]);
+    let server = Server { service, inbox };
+    let video = json!({"type": "video_url", "video_url": {"url": "http://{base}/ok"}});
+    let body = json!({"messages": [{"role": "user", "content": [video]}]});
+    let case = json!({"path": "/v1/chat/completions", "body": body.to_string()});
+    let (exchange, request) = server.send(&site, &case).unwrap();
+    assert!(request.is_none());
+    assert_eq!(exchange.status, 400);
+    let text = exchange.text();
+    assert!(text.contains("does not support videos"), "{text}");
+}
+
 /// `multimodal_tokens` of the usage: those of all images of the chat.
 #[test]
 fn the_usage_counts_the_tokens_of_images() {

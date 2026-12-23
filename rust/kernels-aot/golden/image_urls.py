@@ -161,6 +161,7 @@ def fetch_cases():
                         "no-name": ";=b", "space": "; a=b", "space-name": ";a =b", "high": ';a="\xe4"', "high-name": ";\xe4", "twice": ";;", "twice-name": ";;a", "end": ";a;", "end-value": ";a=;", "value-next": ";a=;b=c", "token-quoted": ';a=b"c"', "token-quoted-more": ';a=b"c"d',
                         "quoted-twice": ';a="b""c"', "escaped-control": ';a="\\\x01"', "escaped-tab": ';a="\\\t"', "escaped-high": ';a="\\\xe4"', "equals": ";a=b=c", "slash": ";a=/", "empty-quoted": ';a=""', "newline": ";a\n", "newlines": ";a\n\n", "quoted-newlines": ';a="b"\n\n', "space-end": ";a "}.items():
         yield f"chunked-extension-{name}", [[chunked(image, extra=extra)]], {}
+    yield "chunked-extension-no-return", [[chunked(image, extra=";a").replace(";a\r\n", ";a\n\n", 1)]], {}
     yield "chunked-trailer", [[chunked(image, trailer="X-A: b\r\n")]], {}
     yield "chunked-pieces", [[piece for part in (chunked(image)[i:i + 7] for i in range(0, 300, 7)) for piece in (part, 0.001)]], {}
     yield "chunked-and-length", [[chunked(image).replace("Transfer", "Content-Length: 5\r\nTransfer")]], {}
