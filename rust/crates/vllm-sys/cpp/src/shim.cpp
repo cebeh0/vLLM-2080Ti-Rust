@@ -32,6 +32,7 @@
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
 #include <nccl.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <bit>
@@ -469,6 +470,7 @@ void require_nccl_tensor(const vs_nccl_comm* c, const vs_tensor* t, const char* 
 }
 
 c10::cuda::CUDAStream require_nccl_stream(const vs_nccl_comm* c, vs_stream s) {
+  require(c->comm != nullptr, "communicator was aborted");
   const auto stream = to_cuda(s);
   require(stream.device_index() == c->device, "stream is not on the communicator's device");
   return stream;
@@ -1449,13 +1451,25 @@ int32_t vs_nccl_comm_init_rank(int32_t device, int32_t nranks, const uint8_t* id
   });
 }
 
+void vs_nccl_comm_abort(vs_nccl_comm* c) {
+  if (c != nullptr && c->comm != nullptr) {
+    c10::cuda::CUDAGuard guard(c->device);
+    (void)ncclCommAbort(c->comm);
+    c->comm = nullptr;
+  }
+}
+
 void vs_nccl_comm_free(vs_nccl_comm* c) {
   if (c != nullptr) {
-    c10::cuda::CUDAGuard guard(c->device);
-    (void)ncclCommDestroy(c->comm);
+    if (c->comm != nullptr) {
+      c10::cuda::CUDAGuard guard(c->device);
+      (void)ncclCommDestroy(c->comm);
+    }
     delete c;
   }
 }
+
+void vs_exit_now(int32_t status) { _exit(status); }
 
 int32_t vs_nccl_all_reduce(const vs_nccl_comm* c, const vs_tensor* in, const vs_tensor* out,
                            int32_t op, vs_stream s) {

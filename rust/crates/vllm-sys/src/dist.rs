@@ -31,6 +31,7 @@ pub use crate::group::{run_ranks, test_args, ProcessGroup};
 use std::fmt;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
+use std::thread;
 
 use crate::error::{check, Error, Result};
 use crate::ffi;
@@ -217,6 +218,18 @@ impl NcclComm {
         self.world_size
     }
 
+    /// `ncclCommAbort`: ends this rank's operations that still run on its
+    /// device and releases the communicator without waiting for the other
+    /// ranks. For a rank that failed: dropping the communicator waits for
+    /// them, while they may wait for this rank in a collective. Later
+    /// collectives on it are errors.
+    pub fn abort(&self) {
+        // SAFETY: ptr was returned by vs_nccl_comm_init_rank and is live until
+        // drop. NcclComm is not Sync, so no other call uses it now. The shim
+        // ignores a second abort.
+        unsafe { ffi::vs_nccl_comm_abort(self.ptr.as_ptr()) }
+    }
+
     /// `ncclAllReduce` of `input` into `output` on `stream`.
     pub fn all_reduce(
         &self,
@@ -282,7 +295,12 @@ impl NcclComm {
 unsafe impl Send for NcclComm {}
 
 impl Drop for NcclComm {
+    /// `ncclCommDestroy`, which waits for the other ranks; a rank that
+    /// unwinds from a panic aborts instead (see [`NcclComm::abort`]).
     fn drop(&mut self) {
+        if thread::panicking() {
+            self.abort();
+        }
         // SAFETY: ptr was returned by vs_nccl_comm_init_rank, is owned by this
         // value and is released exactly once, here.
         unsafe { ffi::vs_nccl_comm_free(self.ptr.as_ptr()) }
@@ -834,6 +852,14 @@ impl TpCommunicator {
         })
     }
 
+    /// Gives the communicator up after this rank failed; see
+    /// [`NcclComm::abort`].
+    pub fn abort(&self) {
+        if let Some(pynccl) = &self.pynccl {
+            pynccl.comm.abort();
+        }
+    }
+
     pub fn rank(&self) -> usize {
         self.rank
     }
@@ -1099,6 +1125,14 @@ impl GroupCommunicator {
             device,
             pynccl,
         })
+    }
+
+    /// Gives the communicator up after this rank failed; see
+    /// [`NcclComm::abort`].
+    pub fn abort(&self) {
+        if let Some(pynccl) = &self.pynccl {
+            pynccl.comm.abort();
+        }
     }
 
     pub fn name(&self) -> &str {

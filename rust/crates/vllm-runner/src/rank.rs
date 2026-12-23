@@ -13,6 +13,7 @@
 //! run took, and that run's peak above what it left allocated; the
 //! smallest count of all ranks.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
 
 use vllm_loader::Checkpoint;
@@ -194,6 +195,33 @@ impl RankSetup<'_> {
         Ok(value)
     }
 
+    /// Runs `work` while `comm` and `dcp` are open. If it fails or panics,
+    /// this rank says so and gives the communicators up at once
+    /// ([`ProcessGroup::report_failure`]): another rank may wait for this one
+    /// in a collective, and neither dropping the communicators nor the end of
+    /// the rank's CUDA modules may wait for that rank in turn.
+    fn in_group<R>(
+        &self,
+        comm: &TpCommunicator,
+        dcp: Option<&GroupCommunicator>,
+        work: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let failure = match panic::catch_unwind(AssertUnwindSafe(work)) {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(e)) => Ok(e),
+            Err(payload) => Err(payload),
+        };
+        self.group.report_failure(failure.as_ref().ok());
+        comm.abort();
+        if let Some(dcp) = dcp {
+            dcp.abort();
+        }
+        match failure {
+            Ok(e) => Err(e),
+            Err(payload) => panic::resume_unwind(payload),
+        }
+    }
+
     /// [`RankSetup::with_sized_runner`] on the current device.
     fn run_sized<R>(
         &self,
@@ -201,19 +229,35 @@ impl RankSetup<'_> {
         blocks: KvBlockCount,
         f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
     ) -> Result<R> {
-        let rank = self.group.rank();
         let comm = tp_communicator(self.group, self.devices)?;
         // initialize_model_parallel builds the DCP groups after the TP
         // group; a group of one rank has no communicator.
         let dcp = match self.route.dcp_size {
             1 => None,
-            size => Some(GroupCommunicator::new(
-                self.group,
-                self.devices,
-                &dcp_group_ranks(self.devices.len(), size)?,
-                "dcp",
-            )?),
+            size => Some(self.in_group(&comm, None, || {
+                GroupCommunicator::new(
+                    self.group,
+                    self.devices,
+                    &dcp_group_ranks(self.devices.len(), size)?,
+                    "dcp",
+                )
+            })?),
         };
+        self.in_group(&comm, dcp.as_ref(), || {
+            self.run_with(&comm, dcp.as_ref(), device_index, blocks, f)
+        })
+    }
+
+    /// [`RankSetup::run_sized`] with the rank's communicators.
+    fn run_with<R>(
+        &self,
+        comm: &TpCommunicator,
+        dcp: Option<&GroupCommunicator>,
+        device_index: i32,
+        blocks: KvBlockCount,
+        f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
+    ) -> Result<R> {
+        let rank = self.group.rank();
         // init_snapshot: after the communicators, with the cache emptied.
         let init = match blocks {
             KvBlockCount::Measured { .. } => {
@@ -263,25 +307,24 @@ impl RankSetup<'_> {
                 },
                 Some(init),
             ) => {
-                let profile = measure_kv_blocks(
-                    MeasureInputs {
-                        model: &model,
-                        vision: vision.as_ref(),
-                        rt: &rt,
-                        comm: &comm,
-                        dcp: dcp.as_ref(),
-                        layout: &layout,
-                        plan,
-                        config: &config,
-                        images: &match &self.images {
-                            None => Vec::new(),
-                            Some(images) => images.profile(&self.route)?,
-                        },
-                        device: device_index,
+                let inputs = MeasureInputs {
+                    model: &model,
+                    vision: vision.as_ref(),
+                    rt: &rt,
+                    comm,
+                    dcp,
+                    layout: &layout,
+                    plan,
+                    config: &config,
+                    images: &match &self.images {
+                        None => Vec::new(),
+                        Some(images) => images.profile(&self.route)?,
                     },
-                    init,
-                    gpu_memory_utilization,
-                )?;
+                    device: device_index,
+                };
+                let profile = self.in_group(comm, dcp, || {
+                    measure_kv_blocks(inputs, init, gpu_memory_utilization)
+                })?;
                 let least = |own: u64| -> Result<u64> {
                     let all = self.group.all_gather_u64(own)?;
                     Ok(all.into_iter().min().unwrap_or(0))
@@ -306,16 +349,8 @@ impl RankSetup<'_> {
         };
         let kv = KvCache::new(&rt, layout, plan)?;
         let sizing = KvSizing { plan, profile };
-        let mut runner = Runner::new(
-            &model,
-            vision.as_ref(),
-            &rt,
-            &comm,
-            dcp.as_ref(),
-            kv,
-            config,
-        )?;
-        f(&mut runner, &sizing)
+        let mut runner = Runner::new(&model, vision.as_ref(), &rt, comm, dcp, kv, config)?;
+        self.in_group(comm, dcp, || f(&mut runner, &sizing))
     }
 }
 

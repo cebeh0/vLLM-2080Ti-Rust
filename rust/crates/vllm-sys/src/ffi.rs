@@ -258,7 +258,9 @@ extern "C" {
         rank: i32,
         out: *mut *mut VsNcclComm,
     ) -> i32;
+    pub(crate) fn vs_nccl_comm_abort(c: *mut VsNcclComm);
     pub(crate) fn vs_nccl_comm_free(c: *mut VsNcclComm);
+    pub(crate) fn vs_exit_now(status: i32) -> !;
     pub(crate) fn vs_nccl_all_reduce(
         c: *const VsNcclComm,
         input: *const VsTensor,

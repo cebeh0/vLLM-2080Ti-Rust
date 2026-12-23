@@ -35,6 +35,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::error::{Error, Result};
+use crate::ffi;
 
 /// Set in a rank process: its rank, the group size and the socket of rank 0.
 const ENV_RANK: &str = "RUSTPORT_TP_RANK";
@@ -64,6 +65,8 @@ pub struct ProcessGroup {
     /// Rank 0: the link to rank `r` at index `r - 1`. Other ranks: the link
     /// to rank 0.
     links: Vec<UnixStream>,
+    /// Set by the first [`ProcessGroup::report_failure`].
+    failed: AtomicBool,
 }
 
 impl ProcessGroup {
@@ -72,6 +75,7 @@ impl ProcessGroup {
             rank: 0,
             world_size: 1,
             links: Vec::new(),
+            failed: AtomicBool::new(false),
         }
     }
 
@@ -90,6 +94,7 @@ impl ProcessGroup {
             rank: self.rank,
             world_size: self.world_size,
             links,
+            failed: AtomicBool::new(false),
         })
     }
 
@@ -99,6 +104,27 @@ impl ProcessGroup {
 
     pub fn world_size(&self) -> usize {
         self.world_size
+    }
+
+    /// Reports that this rank's work failed, with its error unless a panic
+    /// has printed its message. A rank other than 0 ends its process here,
+    /// with the status [`run_ranks`] documents.
+    ///
+    /// Call it before anything the failed work used is released. The other
+    /// ranks may wait for this one in a collective; releasing a communicator
+    /// waits for them in turn, so the error would never be seen and the group
+    /// would stand still. Rank 0 returns from here: it ends the other ranks
+    /// when its work returns. Only the first failure is reported.
+    pub fn report_failure(&self, error: Option<&Error>) {
+        if self.world_size == 1 || self.failed.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        if let Some(e) = error {
+            eprintln!("rank {}: {e}", self.rank);
+        }
+        if self.rank != 0 {
+            end_process(if error.is_some() { 1 } else { 101 });
+        }
     }
 
     /// `dist.all_gather_object`: every rank passes its bytes and receives the
@@ -209,6 +235,14 @@ impl fmt::Debug for ProcessGroup {
     }
 }
 
+/// Ends this process without its exit handlers: they may wait for the GPU, and
+/// the GPU for another rank.
+fn end_process(status: i32) -> ! {
+    let _ = io::stdout().flush();
+    // SAFETY: a plain value argument; the call does not return.
+    unsafe { ffi::vs_exit_now(status) }
+}
+
 fn link_error(peer: usize, e: &io::Error) -> Error {
     let detail = if e.kind() == io::ErrorKind::UnexpectedEof {
         "the process has ended".to_owned()
@@ -294,26 +328,26 @@ fn run_as_rank<T>(
     rank: &OsStr,
     work: impl FnOnce(&ProcessGroup) -> Result<T>,
 ) -> ! {
-    let code = match join_rank_0(world_size, rank) {
+    let group = match join_rank_0(world_size, rank) {
         Err(e) => {
             eprintln!("TP rank process: {e}");
-            1
+            process::exit(1)
         }
-        Ok(group) => {
-            stop_with_rank_0(group.rank);
-            match panic::catch_unwind(AssertUnwindSafe(|| work(&group))) {
-                Ok(Ok(_)) => 0,
-                Ok(Err(e)) => {
-                    eprintln!("rank {}: {e}", group.rank);
-                    1
-                }
-                // The panic hook has printed the message.
-                Err(_) => 101,
-            }
-        }
+        Ok(group) => group,
     };
-    let _ = io::stdout().flush();
-    process::exit(code)
+    stop_with_rank_0(group.rank);
+    match panic::catch_unwind(AssertUnwindSafe(|| work(&group))) {
+        Ok(Ok(_)) => {
+            let _ = io::stdout().flush();
+            process::exit(0)
+        }
+        Ok(Err(e)) => {
+            eprintln!("rank {}: {e}", group.rank);
+            end_process(1)
+        }
+        // The panic hook has printed the message.
+        Err(_) => end_process(101),
+    }
 }
 
 fn join_rank_0(world_size: usize, rank: &OsStr) -> Result<ProcessGroup> {
@@ -342,6 +376,7 @@ fn join_rank_0(world_size: usize, rank: &OsStr) -> Result<ProcessGroup> {
         rank,
         world_size,
         links: vec![link],
+        failed: AtomicBool::new(false),
     })
 }
 
@@ -387,6 +422,7 @@ fn run_as_rank_0<T>(
         rank: 0,
         world_size,
         links,
+        failed: AtomicBool::new(false),
     };
     let watcher = Watcher::start(Arc::clone(&ranks.children));
     let outcome = panic::catch_unwind(AssertUnwindSafe(|| work(&group)));

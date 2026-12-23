@@ -286,8 +286,15 @@ int32_t vs_nccl_get_unique_id(uint8_t* out, size_t len);
 // called it with the same id, so the ranks must call it concurrently.
 int32_t vs_nccl_comm_init_rank(int32_t device, int32_t nranks, const uint8_t* id, size_t id_len,
                                int32_t rank, vs_nccl_comm** out);
-// ncclCommDestroy.
+// ncclCommAbort: ends the operations that still run on the device and releases
+// the communicator without waiting for the other ranks. Later calls on it fail;
+// the handle still needs vs_nccl_comm_free.
+void vs_nccl_comm_abort(vs_nccl_comm* c);
+// ncclCommDestroy, which waits for the ranks on this host to call it as well;
+// after vs_nccl_comm_abort only the handle's memory.
 void vs_nccl_comm_free(vs_nccl_comm* c);
+// _exit: ends the process without exit handlers. Does not return.
+void vs_exit_now(int32_t status);
 // ncclAllReduce of in into out (both contiguous, same dtype and numel, on the
 // communicator's device) on stream s. op: ncclRedOp_t (0 sum, 1 prod, 2 max,
 // 3 min, 4 avg). Dtypes as pynccl: int8, uint8, int32, int64, float16,
