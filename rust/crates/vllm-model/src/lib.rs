@@ -22,6 +22,7 @@ pub mod pages;
 pub mod ple;
 pub mod qsa;
 pub mod quant;
+pub mod rope;
 pub mod runtime;
 pub mod sampler;
 pub mod vision;

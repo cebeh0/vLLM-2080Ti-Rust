@@ -23,6 +23,8 @@ them side by side:
   urls, fetch  images by URL, see image_urls.py
   resize   many sizes and limits, for pictures both sides can draw; only
            OUT/resize.jsonl
+  positions  the M-RoPE positions of prompts with images (Baustein 13); only
+           OUT/positions.jsonl
 
 Each part writes OUT/<part>.bin, the files one after the other, OUT/<part>.rgb,
 the pixels one after the other, and OUT/<part>.jsonl with a line per file:
@@ -45,6 +47,7 @@ import zlib
 from pathlib import Path
 
 import numpy as np
+import torch
 from image_urls import part_fetch, part_urls
 
 # ---------------------------------------------------------------- pictures
@@ -1718,7 +1721,40 @@ def part_resize(args):
             print(json.dumps(case), file=out)
 
 
-PARTS = {"files": part_files, "broken": part_broken, "jpeg": part_jpeg, "webp": part_webp, "exif": part_exif, "sizes": part_sizes, "resize": part_resize,
+def part_positions(args):
+    """Prompts of text and images in many orders and sizes: the positions of
+    their tokens and how far those after the prompt are behind."""
+    from types import SimpleNamespace
+
+    from vllm.model_executor.models.qwen3_vl import Qwen3VLForConditionalGeneration
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+    from vllm.transformers_utils.config import get_config
+
+    config = get_config(args.model, trust_remote_code=True)
+    merge = config.vision_config.spatial_merge_size
+    rng = random.Random(130)
+    with open(args.out / "positions.jsonl", "w") as out:
+        for number in range(3000):
+            images, tokens = [], []
+            for _ in range(rng.choice((0, 1, 1, 2, 3, 8))):
+                tokens += [1] * rng.choice((0, 1, 2, rng.randrange(3000)))
+                h, w = (rng.choice((1, 2, 8, 32, rng.randint(1, 64))) for _ in range(2))
+                images.append([len(tokens), h * merge, w * merge])
+                tokens += [config.image_token_id] * (h * w)
+            tokens += [1] * rng.choice((0, 1, 5, rng.randrange(3000)))
+            if not tokens:
+                continue
+            features = [MultiModalFeatureSpec(
+                data={"image_grid_thw": SimpleNamespace(data=torch.tensor([1, h, w]))}, modality="image", identifier=str(i),
+                mm_position=PlaceholderRange(at, h * w // merge**2)) for i, (at, h, w) in enumerate(images)]
+            made, delta = Qwen3VLForConditionalGeneration._get_mrope_input_positions(tokens, features, config)
+            assert made.shape == (3, len(tokens)) and str(made.dtype) == "torch.int64", (made.shape, made.dtype)
+            case = {"tokens": len(tokens), "merge": merge, "images": images, "delta": delta,
+                    "sha256": hashlib.sha256(made.numpy().tobytes()).hexdigest()}
+            print(json.dumps(case), file=out)
+
+
+PARTS = {"positions": part_positions, "files": part_files, "broken": part_broken, "jpeg": part_jpeg, "webp": part_webp, "exif": part_exif, "sizes": part_sizes, "resize": part_resize,
          "urls": part_urls, "fetch": part_fetch}
 
 
