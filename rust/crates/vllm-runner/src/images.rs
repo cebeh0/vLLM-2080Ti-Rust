@@ -304,4 +304,24 @@ mod tests {
         };
         assert_eq!(count(skipped, &FP8_KV), 0);
     }
+
+    #[test]
+    fn a_server_may_take_no_images() {
+        let config = serde_json::json!({
+            "image_processor_type": "Qwen2VLImageProcessorFast",
+            "patch_size": 16, "temporal_patch_size": 2, "merge_size": 2,
+            "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5],
+            "size": {"shortest_edge": 50_176, "longest_edge": 1_048_576},
+        });
+        let processor = Processor::from_config(&config).unwrap();
+        let images = |per_prompt| ImageSettings::new(per_prompt, &processor, true).unwrap();
+        assert_eq!(images(0), None);
+        let want = ImageSettings {
+            per_prompt: 1,
+            largest: [1, 64, 64],
+            largest_tokens: 1024,
+            profiled: true,
+        };
+        assert_eq!(images(1), Some(want));
+    }
 }
