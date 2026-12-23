@@ -240,6 +240,7 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
                 id: id.clone(),
                 prefill_token_ids: prompt(len, k),
                 prompt_len: len as i64,
+                images: Vec::new(),
                 params,
                 block_ids,
                 num_computed_tokens: 0,
@@ -366,6 +367,7 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
                     id: r.id.clone(),
                     prefill_token_ids: r.prompt.clone(),
                     prompt_len: r.prompt.len() as i64,
+                    images: Vec::new(),
                     params: self.sampling.params(&r.params, r.prompt.len())?,
                     block_ids: r.blocks.clone(),
                     num_computed_tokens: r.computed,
@@ -502,6 +504,7 @@ fn sweep(name: &str, route: Route, long: bool) {
             group,
             devices: &DEVICES,
             route,
+            images: None,
         };
         let sampling = setup.route_sampling()?;
         let summary = setup.with_runner(|runner| {

@@ -23,7 +23,7 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE
     [--long-prefill-token-threshold 0] [--reasoning-parser qwen4]
     [--tool-call-parser qwen4 --enable-auto-tool-choice] [--enable-prompt-tokens-details]
     [--default-chat-template-kwargs JSON] [--limit-mm-per-prompt JSON]
-    [--mm-processor-kwargs JSON] [--allowed-media-domains DOMAIN...]
+    [--mm-processor-kwargs JSON] [--skip-mm-profiling] [--allowed-media-domains DOMAIN...]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT,
@@ -62,6 +62,8 @@ pub struct ServerArgs {
     pub default_chat_template_kwargs: Dict,
     pub limit_mm_per_prompt: MediaLimits,
     pub mm_processor_kwargs: serde_json::Value,
+    /// The memory profile leaves the vision tower out.
+    pub skip_mm_profiling: bool,
     pub allowed_media_domains: Vec<String>,
     /// From the environment.
     pub media_loading: Settings,
@@ -130,6 +132,7 @@ struct Given {
     tool_parser: bool,
     auto_tool_choice: bool,
     prompt_tokens_details: bool,
+    skip_mm_profiling: bool,
     template_kwargs: Dict,
     media_limits: MediaLimits,
     processor_kwargs: Option<serde_json::Value>,
@@ -142,6 +145,7 @@ impl Given {
         match flag {
             "--enable-auto-tool-choice" => self.auto_tool_choice = true,
             "--enable-prompt-tokens-details" => self.prompt_tokens_details = true,
+            "--skip-mm-profiling" => self.skip_mm_profiling = true,
             _ => return false,
         }
         true
@@ -263,6 +267,7 @@ impl Given {
                 strict_tools,
             },
             enable_prompt_tokens_details: self.prompt_tokens_details,
+            skip_mm_profiling: self.skip_mm_profiling,
             default_chat_template_kwargs: self.template_kwargs,
             limit_mm_per_prompt: self.media_limits,
             mm_processor_kwargs: self
@@ -374,6 +379,7 @@ mod tests {
         assert!(!args.parsers.reasoning && !args.parsers.tools);
         assert!(args.parsers.strict_tools);
         assert!(!args.enable_prompt_tokens_details);
+        assert!(!args.skip_mm_profiling);
         assert!(args.default_chat_template_kwargs.is_empty());
         let limits = args.limit_mm_per_prompt;
         assert_eq!((limits.image, limits.video), (999, 999));
@@ -392,7 +398,7 @@ mod tests {
              --default-chat-template-kwargs={{\"enable_thinking\":false}} --api-key k1 k2 \
              --limit-mm-per-prompt {{\"image\":4,\"video\":0,\"audio\":0}} \
              --mm-processor-kwargs {{\"size\":{{\"longest_edge\":1048576}}}} \
-             --allowed-media-domains a.test b.test"
+             --skip-mm-profiling --allowed-media-domains a.test b.test"
         );
         let args = parse(&line, &[("VLLM_API_KEY", "other")]).unwrap();
         assert_eq!(args.devices, [1, 0]);
@@ -403,6 +409,7 @@ mod tests {
         assert_eq!(args.long_prefill_token_threshold, 2048);
         assert_eq!(args.api_keys, ["k1", "k2"]);
         assert!(args.enable_prompt_tokens_details);
+        assert!(args.skip_mm_profiling);
         assert!(args.parsers.reasoning && args.parsers.tools);
         let kwargs = &args.default_chat_template_kwargs;
         assert_eq!(kwargs.get("enable_thinking"), Some(&Value::Bool(false)));

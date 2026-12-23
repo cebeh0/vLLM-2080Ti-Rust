@@ -19,8 +19,9 @@ use std::time::Duration;
 use common::{config_of, in_parallel, lines, route, start, texts, Exchange};
 use serde_json::{json, Value as Json};
 use sha2::{Digest, Sha256};
+use vllm_core::FinishReason;
 use vllm_media::processor::PromptImage;
-use vllm_runner::engine::{EngineCommand, EngineInbox};
+use vllm_runner::engine::{EngineCommand, EngineEvent, EngineInbox, EngineRequest, RequestOutput};
 use vllm_server::Service;
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 
@@ -53,6 +54,10 @@ impl Site {
             }
         });
         Self { address }
+    }
+
+    fn real(&self, text: &str) -> String {
+        text.replace("{base}", &self.address)
     }
 
     fn answer(mut stream: TcpStream, answers: &HashMap<String, Vec<u8>>) {
@@ -138,34 +143,42 @@ struct Server {
 }
 
 impl Server {
-    /// The kind of the answer, or how it differs.
-    fn check(&self, site: &Site, case: &Json) -> Result<String, String> {
-        let real = |text: &str| text.replace("{base}", &site.address);
-        let sent = real(case["body"].as_str().unwrap());
+    /// Sends the request of a case: what the engine gets of it, if anything.
+    fn send(
+        &self,
+        site: &Site,
+        case: &Json,
+    ) -> Result<(Exchange, Option<Box<EngineRequest>>), String> {
+        let sent = site.real(case["body"].as_str().unwrap());
         let request = json!({
             "path": case["path"],
             "sent_headers": [["content-type", "application/json"]],
             "body": sent.bytes().map(char::from).collect::<String>(),
         });
         let mut exchange = Exchange::new(&self.service, "POST", &request);
-        let request = loop {
+        loop {
             if let Some(command) = self.inbox.try_command() {
                 let EngineCommand::Add(request) = command else {
                     return Err("aborted".into());
                 };
-                break Some(request);
+                return Ok((exchange, Some(request)));
             }
             if exchange.is_over() {
-                break None;
+                return Ok((exchange, None));
             }
             std::thread::sleep(Duration::from_micros(200));
             exchange.poll(0);
-        };
+        }
+    }
+
+    /// The kind of the answer, or how it differs.
+    fn check(&self, site: &Site, case: &Json) -> Result<String, String> {
+        let (mut exchange, request) = self.send(site, case)?;
         let Some(request) = request else {
             if case.get("accepted").is_some() {
                 return Err(format!("refused: {}", exchange.text()));
             }
-            return compare(&exchange, case, real);
+            return compare(&exchange, case, |text| site.real(text));
         };
         exchange.leave();
         let Some(EngineCommand::Abort(_)) = self.inbox.try_command() else {
@@ -216,16 +229,16 @@ fn compare(
     }
 }
 
-/// Without a vision tower the server says so, after it has looked at
-/// everything else.
+/// The reference sizes the cache for the largest image its processor makes,
+/// and so does the server; only a cache that is too small shows the check.
 #[test]
-fn an_engine_without_a_vision_tower_gets_no_images() {
+fn images_must_fit_into_the_encoder_cache() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _context = runtime.enter();
     let cases = lines(NAME, 1195);
     let mut config = config_of("launcher", &cases[0]);
-    config.media.in_engine = false;
+    config.media.encoder_cache_size = 63;
     let (service, inbox) = start(config, &route());
     let site = Site::start(&cases[0]["answers"]);
     let server = Server { service, inbox };
@@ -238,9 +251,54 @@ fn an_engine_without_a_vision_tower_gets_no_images() {
     let mut images = cases.iter().filter(|case| has_images(case) == Some(true));
     let refused = server.check(&site, images.next().unwrap()).unwrap_err();
     assert!(
-        refused.contains("does not answer to images yet"),
+        refused
+            .contains("embedding tokens, which exceeds the pre-allocated encoder cache size 63."),
         "{refused}"
     );
+}
+
+/// `multimodal_tokens` of the usage: those of all images of the chat.
+#[test]
+fn the_usage_counts_the_tokens_of_images() {
+    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _context = runtime.enter();
+    let cases = lines(NAME, 1195);
+    let (service, inbox) = start(config_of("launcher", &cases[0]), &route());
+    let site = Site::start(&cases[0]["answers"]);
+    let server = Server { service, inbox };
+    for images in 0..3 {
+        let has_images = |case: &&Json| {
+            let features = case["accepted"]["features"].as_array();
+            features.is_some_and(|features| features.len() == images)
+        };
+        let case = cases.iter().find(has_images).unwrap();
+        let (mut exchange, request) = server.send(&site, case).unwrap();
+        let request = request.unwrap();
+        let output = RequestOutput {
+            request_id: request.id.clone(),
+            new_token_ids: vec![1919],
+            finish_reason: Some(FinishReason::Length),
+            stop_reason: None,
+            prefill_stats: None,
+            logprobs: Vec::new(),
+            prompt_logprobs: None,
+            records: Vec::new(),
+        };
+        let frontend = server.service.frontend();
+        frontend.handle(EngineEvent::Outputs(vec![output]));
+        exchange.poll(1);
+        let answer: Json = serde_json::from_str(&exchange.text()).unwrap();
+        let usage = &answer["usage"];
+        assert_eq!(usage["prompt_tokens"], request.prompt_token_ids.len());
+        let counted = &usage["prompt_tokens_details"]["multimodal_tokens"];
+        let tokens: usize = request.images.iter().map(|image| image.tokens).sum();
+        let want = match tokens {
+            0 => Json::Null,
+            _ => json!({ "image": tokens }),
+        };
+        assert_eq!(*counted, want, "{usage}");
+    }
 }
 
 #[test]

@@ -20,11 +20,13 @@ use vllm_model::humming::{HummingDispatch, HummingKernels, WeightRepack};
 use vllm_model::model::TextModel;
 use vllm_model::ngram::ngram_eos_token_id;
 use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
+use vllm_model::vision::{VisionConfig, VisionTower, VisionWeights};
 use vllm_model::{ModelWeights, Runtime, TextConfig, TpRank};
 use vllm_sys::cuda::MemInfo;
 use vllm_sys::dist::{dcp_group_ranks, GroupCommunicator, ProcessGroup, TpCommunicator};
 use vllm_sys::{cuda, Device, Error, Result};
 
+use crate::images::ImageSettings;
 use crate::kv_cache::{KvCache, KvLayout, KvPlan};
 use crate::request::RouteSampling;
 use crate::route::Route;
@@ -94,6 +96,9 @@ pub struct RankSetup<'a> {
     /// The CUDA device of each rank.
     pub devices: &'a [i32],
     pub route: Route,
+    /// The images the rank takes; without them it does not load the vision
+    /// tower, as in the reference with a limit of 0.
+    pub images: Option<ImageSettings>,
 }
 
 /// The TP communicator of this rank: NCCL, as in the reference. Ranks that
@@ -226,6 +231,18 @@ impl RankSetup<'_> {
         let rt = Runtime::new(device_index, &self.files.triton_aot)?;
         let dispatch = HummingDispatch::open(&kernels, &self.files.humming_aot)?;
         let model = TextModel::new(self.config, tp, &weights, self.ckpt, &dispatch, &rt)?;
+        let vision = match self.images {
+            None => None,
+            Some(_) => {
+                let config =
+                    VisionConfig::from_checkpoint(&self.files.model_dir, self.config.rms_norm_eps)?;
+                let weights = VisionWeights::load(self.ckpt, &config, tp, device)?;
+                Some((config, weights))
+            }
+        };
+        let vision = (vision.as_ref())
+            .map(|(config, weights)| VisionTower::new(config, tp, weights))
+            .transpose()?;
         let layout = KvLayout::new(
             self.config,
             tp,
@@ -249,12 +266,17 @@ impl RankSetup<'_> {
                 let profile = measure_kv_blocks(
                     MeasureInputs {
                         model: &model,
+                        vision: vision.as_ref(),
                         rt: &rt,
                         comm: &comm,
                         dcp: dcp.as_ref(),
                         layout: &layout,
                         plan,
                         config: &config,
+                        images: &match &self.images {
+                            None => Vec::new(),
+                            Some(images) => images.profile(&self.route)?,
+                        },
                         device: device_index,
                     },
                     init,
@@ -284,7 +306,15 @@ impl RankSetup<'_> {
         };
         let kv = KvCache::new(&rt, layout, plan)?;
         let sizing = KvSizing { plan, profile };
-        let mut runner = Runner::new(&model, &rt, &comm, dcp.as_ref(), kv, config)?;
+        let mut runner = Runner::new(
+            &model,
+            vision.as_ref(),
+            &rt,
+            &comm,
+            dcp.as_ref(),
+            kv,
+            config,
+        )?;
         f(&mut runner, &sizing)
     }
 }
@@ -307,12 +337,15 @@ pub fn aot_block_count(measured: usize) -> usize {
 /// What the memory profile runs on.
 struct MeasureInputs<'a, 'm, 'w, 'c> {
     model: &'m TextModel<'w, 'c>,
+    vision: Option<&'m VisionTower<'w>>,
     rt: &'m Runtime,
     comm: &'m TpCommunicator,
     dcp: Option<&'m GroupCommunicator>,
     layout: &'a KvLayout,
     plan: KvPlan,
     config: &'a RunnerConfig,
+    /// The patches of the images of the profile run.
+    images: &'a [[usize; 3]],
     device: i32,
 }
 
@@ -351,13 +384,14 @@ fn measure_kv_blocks(
     {
         let mut runner = Runner::new(
             inputs.model,
+            inputs.vision,
             inputs.rt,
             inputs.comm,
             inputs.dcp,
             kv,
             inputs.config.clone(),
         )?;
-        runner.profile_run()?;
+        runner.profile_run(inputs.images)?;
     }
     cuda::synchronize(device)?;
     cuda::empty_cache()?;

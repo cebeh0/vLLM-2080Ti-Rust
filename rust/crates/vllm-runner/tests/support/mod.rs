@@ -10,11 +10,12 @@
 #![allow(dead_code)]
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use vllm_loader::SafetensorsFile;
+use vllm_model::model::{LOGITS_PROCESSOR, TEXT_MODEL};
 use vllm_model::ops;
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::{Route, FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, NVFP4_KV};
@@ -195,4 +196,166 @@ pub fn replay_next(
     }
     ops::copy_(block_indices, &recorded_indices, false)?;
     Ok(true)
+}
+
+/// The root module's dump, which no module output is compared with: it is the
+/// text model's.
+const ROOT: &str = "";
+
+/// The recorded block selections of a step on a rank, in call order.
+pub fn step_selections(tape: &str, scenario: &str, rank: usize, step: usize) -> VecDeque<PathBuf> {
+    let dir = common::tape_run_trace_dir(tape)
+        .join("tape")
+        .join(scenario)
+        .join(format!("rank{rank}"))
+        .join(format!("step{step}"));
+    if !dir.exists() {
+        return VecDeque::new();
+    }
+    common::StepDumps::open_in(tape, scenario, rank, &format!("step{step}"))
+        .files
+        .into_iter()
+        .filter(|(_, module, _)| module == TOPK_DUMP)
+        .map(|(_, _, path)| path)
+        .collect()
+}
+
+/// The module comparison of the step the runner is in.
+#[derive(Debug, Default)]
+pub struct Position {
+    rank: usize,
+    tape: &'static str,
+    /// The scenario whose steps the run dumped every module of.
+    full_dumps: Option<&'static str>,
+    scenario: String,
+    step: usize,
+    /// How often each module ran so far in the step.
+    seen: BTreeMap<String, usize>,
+    /// The step's dumps and those of its sampling, once a module ran.
+    dumps: Option<(common::StepDumps, common::StepDumps)>,
+    compared: Vec<String>,
+    problems: Vec<String>,
+}
+
+impl Position {
+    pub fn new(rank: usize, tape: &'static str, full_dumps: Option<&'static str>) -> Self {
+        Self {
+            rank,
+            tape,
+            full_dumps,
+            ..Self::default()
+        }
+    }
+
+    pub fn begin(&mut self, scenario: &str, step: usize) {
+        self.scenario = scenario.to_owned();
+        self.step = step;
+        self.seen.clear();
+        self.dumps = None;
+        self.compared.clear();
+    }
+
+    fn step_dir(&self) -> String {
+        format!("step{}", self.step)
+    }
+
+    fn what(&self) -> String {
+        format!("rank {} {} {}", self.rank, self.scenario, self.step_dir())
+    }
+
+    /// Compares a module's outputs with their dump, right as the module
+    /// returns them.
+    pub fn observe(&mut self, module: &str, outputs: &[&Tensor]) {
+        let count = self.seen.entry(module.to_owned()).or_default();
+        let occurrence = *count;
+        *count += 1;
+        if self.dumps.is_none() {
+            let step = self.step_dir();
+            self.dumps = Some((
+                common::StepDumps::open_in(self.tape, &self.scenario, self.rank, &step),
+                common::StepDumps::open_in(
+                    self.tape,
+                    &self.scenario,
+                    self.rank,
+                    &format!("{step}.sample"),
+                ),
+            ));
+        }
+        let (dumps, sample) = self.dumps.as_ref().expect("opened above");
+        let mut files = if module == LOGITS_PROCESSOR {
+            sample.of(module)
+        } else {
+            dumps.of(module)
+        };
+        if occurrence >= files.len() {
+            if self.full_dumps == Some(self.scenario.as_str()) {
+                self.problems.push(format!(
+                    "{} {module}: run {} of the module, the tape dumped {}",
+                    self.what(),
+                    occurrence + 1,
+                    files.len()
+                ));
+            }
+            return;
+        }
+        let file = files.remove(occurrence);
+        for (i, t) in outputs.iter().enumerate() {
+            let what = format!("{} {module} out.{i}", self.what());
+            if let Some(mismatch) = common::compare_with_dump(&what, t, &file, &format!("out.{i}"))
+            {
+                self.problems.push(mismatch);
+            }
+        }
+        self.compared.push(module.to_owned());
+    }
+
+    /// The step's problems, after checking that every dump was compared.
+    pub fn end(&mut self) -> Vec<String> {
+        match &self.dumps {
+            None => {
+                let dir = common::tape_run_trace_dir(self.tape)
+                    .join("tape")
+                    .join(&self.scenario)
+                    .join(format!("rank{}", self.rank))
+                    .join(self.step_dir());
+                if dir.exists() {
+                    self.problems.push(format!(
+                        "{}: the tape dumped modules, the runner ran none",
+                        self.what()
+                    ));
+                }
+            }
+            Some((dumps, sample)) => {
+                let mut expected: Vec<&str> = dumps
+                    .files
+                    .iter()
+                    .chain(&sample.files)
+                    .map(|(_, module, _)| module.as_str())
+                    .filter(|m| *m != TOPK_DUMP && *m != ROOT)
+                    .collect();
+                expected.sort_unstable();
+                let mut compared: Vec<&str> = self.compared.iter().map(String::as_str).collect();
+                compared.sort_unstable();
+                if compared != expected {
+                    let missing: Vec<&&str> = expected
+                        .iter()
+                        .filter(|m| !compared.contains(m))
+                        .take(5)
+                        .collect();
+                    self.problems.push(format!(
+                        "{}: compared {} modules, the tape dumped {} (not compared: {missing:?})",
+                        self.what(),
+                        compared.len(),
+                        expected.len()
+                    ));
+                }
+                if !compared.contains(&TEXT_MODEL) {
+                    self.problems
+                        .push(format!("{}: no {TEXT_MODEL} output", self.what()));
+                }
+                eprintln!("{}: compared {} modules", self.what(), compared.len());
+            }
+        }
+        std::mem::take(&mut self.problems)
+    }
 }

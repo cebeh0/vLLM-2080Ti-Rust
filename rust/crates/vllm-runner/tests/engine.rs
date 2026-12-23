@@ -64,6 +64,7 @@ use vllm_runner::engine::{
 use vllm_runner::engine_parity::{
     run_arrivals, ArrivalRun, PlacedRequest, ScheduleTape, TapeConfig, TapeWriter,
 };
+use vllm_runner::images::ImageSettings;
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::plan::RankMessage;
 use vllm_runner::rank::{KvBlockCount, KvSizing, RankSetup};
@@ -205,7 +206,7 @@ fn scheduler_settings_follow_the_runner_layout() {
                 );
             }
         }
-        let ours = scheduler_config(&route, 0).unwrap();
+        let ours = scheduler_config(&route, 0, None).unwrap();
         let theirs = golden_scheduler_config(&cfg, 0);
         assert_eq!(
             (
@@ -1120,6 +1121,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
             group,
             devices: &DEVICES,
             route,
+            images: None,
         };
         let sampling = setup.route_sampling()?;
         let blocks = KvBlockCount::Fixed(ENGINE_TEST_BLOCKS);
@@ -1161,7 +1163,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
                 };
                 let (kv, settings) = kv_cache_config(&layout, plan, caching)?;
                 let scheduler = Scheduler::new(
-                    scheduler_config(&route, usize_of(&golden["threshold"]))?,
+                    scheduler_config(&route, usize_of(&golden["threshold"]), None)?,
                     kv,
                     &settings,
                 )
@@ -1257,6 +1259,14 @@ fn sizing_line(sizing: &KvSizing) -> String {
     }
 }
 
+/// The launcher's images: up to 64 per request, of up to 1,048,576 pixels.
+const IMAGES: ImageSettings = ImageSettings {
+    per_prompt: 64,
+    largest: [1, 64, 64],
+    largest_tokens: 1024,
+    profiled: true,
+};
+
 #[test]
 fn ranks_measure_their_kv_blocks() {
     let _gpus = support::gpus();
@@ -1277,6 +1287,7 @@ fn ranks_measure_their_kv_blocks() {
                     group,
                     devices: &DEVICES,
                     route,
+                    images: Some(IMAGES),
                 };
                 let measured = KvBlockCount::Measured {
                     gpu_memory_utilization: GPU_UTIL,
@@ -1291,7 +1302,8 @@ fn ranks_measure_their_kv_blocks() {
                     };
                     assert_eq!(runner.kv_cache().plan(), sizing.plan);
                     // The profile's step fits beside the pool it left.
-                    runner.profile_run()?;
+                    runner.profile_run(&IMAGES.profile(&route)?)?;
+                    assert_eq!(runner.num_embedded_images(), 0);
                     Ok(format!(
                         "{} rank {}: {num_blocks} blocks (reference {theirs}); {}",
                         route.name,

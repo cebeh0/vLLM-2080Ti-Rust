@@ -19,10 +19,12 @@ use tokio::runtime::Builder;
 use tokio::signal::unix::{signal, SignalKind};
 use vllm_core::Scheduler;
 use vllm_loader::Checkpoint;
+use vllm_media::processor::Processor;
 use vllm_model::{TextConfig, TpRank};
 use vllm_runner::engine::{
     engine_channels, kv_cache_config, scheduler_config, serve_plans, EngineCore, RankExecutor,
 };
+use vllm_runner::images::ImageSettings;
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::rank::{aot_block_count, KvBlockCount, KvSizing, RankSetup};
 use vllm_runner::runner::Runner;
@@ -93,16 +95,16 @@ struct Front {
 }
 
 impl Front {
-    fn new(args: &ServerArgs) -> Result<Self> {
-        let processor = image_processor(&args.files.model_dir, &args.mm_processor_kwargs);
+    fn new(args: &ServerArgs, processor: Processor) -> Result<Self> {
         let socket = run::bind(&args.host, args.port);
         Ok(Self {
             media: MediaConfig {
                 limits: args.limit_mm_per_prompt,
-                processor: processor.map_err(Error::new)?,
+                processor,
                 loading: args.media_loading.clone(),
                 allowed_domains: args.allowed_media_domains.clone(),
-                in_engine: false,
+                // Known with the scheduler's settings.
+                encoder_cache_size: 0,
             },
             socket: socket.map_err(|e| Error::new(format!("port {}: {e}", args.port)))?,
         })
@@ -116,7 +118,7 @@ fn serve(
     runner: &mut Runner<'_, '_, '_>,
     layout: &KvLayout,
     sizing: &KvSizing,
-    front: Front,
+    mut front: Front,
 ) -> Result<()> {
     let route = &args.route;
     let blocks = match sizing.plan {
@@ -142,9 +144,22 @@ fn serve(
         }
     };
     let (kv, manager) = kv_cache_config(layout, sizing.plan, route.mamba_align)?;
-    let settings = scheduler_config(route, args.long_prefill_token_threshold)?;
+    let settings = scheduler_config(
+        route,
+        args.long_prefill_token_threshold,
+        setup.images.as_ref(),
+    )?;
+    let images = match &setup.images {
+        None => "no images".to_owned(),
+        Some(images) => format!(
+            "up to {} images of up to {} tokens per request",
+            images.per_prompt, images.largest_tokens
+        ),
+    };
+    front.media.encoder_cache_size = settings.encoder_cache_size;
     println!(
-        "route {}: {} requests of up to {} tokens, {blocks} per rank, prefix caching {}",
+        "route {}: {} requests of up to {} tokens, {blocks} per rank, prefix caching {}, \
+         {images}",
         route.name,
         route.max_num_seqs,
         route.max_model_len,
@@ -179,8 +194,15 @@ fn serve(
 
 /// One rank's part.
 fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
+    let processor = image_processor(&args.files.model_dir, &args.mm_processor_kwargs);
+    let processor = processor.map_err(Error::new)?;
+    let images = ImageSettings::new(
+        args.limit_mm_per_prompt.image,
+        &processor,
+        !args.skip_mm_profiling,
+    )?;
     let front = if group.rank() == 0 {
-        Some(Front::new(args)?)
+        Some(Front::new(args, processor)?)
     } else {
         leave_signals_to_rank_0().map_err(|e| Error::new(format!("signals: {e}")))?;
         None
@@ -195,6 +217,7 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
         group,
         devices: &args.devices,
         route: args.route,
+        images,
     };
     let layout = KvLayout::new(
         &config,

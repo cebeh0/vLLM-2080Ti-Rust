@@ -241,6 +241,7 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
         group,
         devices: &args.devices,
         route: args.route,
+        images: None,
     };
     run_rank(&setup, &requests, &args.out, args.record)
 }

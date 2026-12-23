@@ -110,15 +110,7 @@ pub(crate) async fn create(
     let mut sampling = Sampling::new(&request, asked, &service.route)?;
 
     let submit = || {
-        sampling.params = process_inputs(service, &request, &prompt, sampling.params)?;
-        if !images.is_empty() && !service.config.media.in_engine {
-            return Err(ClientError::of(
-                "messages",
-                "This server does not answer to images yet, it only counts their tokens \
-                 (/tokenize).",
-            )
-            .into());
-        }
+        sampling.params = process_inputs(service, &request, (&prompt, &images), sampling.params)?;
         service.frontend.submit(vec![Job {
             id: answer.id.clone(),
             prompt,
@@ -310,6 +302,8 @@ struct Answer {
     style: LogprobStyle,
     return_token_ids: bool,
     prompt: Vec<u32>,
+    /// How many of its tokens stand for images.
+    image_tokens: usize,
     /// With `return_prompt_text`.
     prompt_text: Option<String>,
     include_reasoning: bool,
@@ -355,6 +349,7 @@ impl Answer {
                 request.flag("return_tokens_as_token_ids"),
             ),
             return_token_ids,
+            image_tokens: rendered.images.iter().map(|image| image.tokens).sum(),
             // An id outside of the vocabulary goes no further.
             prompt: prompt
                 .iter()
@@ -392,7 +387,10 @@ impl Answer {
         shown.then(|| PromptTokenUsageInfo {
             cached_tokens: Some(output.num_cached_tokens),
             created_cache_tokens: Some(output.num_cache_creation_tokens),
-            multimodal_tokens: Vec::new(),
+            multimodal_tokens: match self.image_tokens {
+                0 => Vec::new(),
+                tokens => vec![("image".to_owned(), tokens)],
+            },
         })
     }
 

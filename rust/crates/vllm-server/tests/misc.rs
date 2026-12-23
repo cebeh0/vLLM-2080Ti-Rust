@@ -235,6 +235,44 @@ fn an_engine_that_returns_nonsense() {
     assert_eq!(ask("GET", "/health", "").status, 503);
 }
 
+/// The scheduler ends a request with an error, before it has a token (a
+/// `uuid` that stands for images of different sizes). The next one is fine.
+#[test]
+fn a_request_that_the_engine_gives_up() {
+    let (service, inbox) = service(&["*".into()], None);
+    for (reason, status) in [(FinishReason::Error, 500), (FinishReason::Length, 200)] {
+        let case = json!({
+            "path": "/v1/chat/completions",
+            "body": r#"{"messages": [{"role": "user", "content": "a"}]}"#,
+            "sent_headers": json_type(),
+        });
+        let mut running = Exchange::new(&service, "POST", &case);
+        let Some(EngineCommand::Add(request)) = inbox.try_command() else {
+            panic!("no request for the engine");
+        };
+        let output = RequestOutput {
+            request_id: request.id.clone(),
+            new_token_ids: Vec::new(),
+            finish_reason: Some(reason),
+            stop_reason: None,
+            prefill_stats: None,
+            logprobs: Vec::new(),
+            prompt_logprobs: None,
+            records: Vec::new(),
+        };
+        service
+            .frontend()
+            .handle(EngineEvent::Outputs(vec![output]));
+        running.poll(0);
+        assert!(running.is_over());
+        assert_eq!(running.status, status, "{}", running.text());
+        if status == 500 {
+            let error = &serde_json::from_str::<Json>(&running.text()).unwrap()["error"];
+            assert_eq!(error["message"], "Internal server error");
+        }
+    }
+}
+
 /// What the metrics count, and the line the launcher looks for.
 #[test]
 fn metrics_follow_the_engine() {

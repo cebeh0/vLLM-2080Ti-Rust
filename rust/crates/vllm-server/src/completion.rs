@@ -92,7 +92,8 @@ pub(crate) async fn create(
             .zip(samplings)
             .enumerate()
             .map(|(i, (prompt, mut sampling))| {
-                sampling.params = process_inputs(service, request, &prompt.ids, sampling.params)?;
+                sampling.params =
+                    process_inputs(service, request, (&prompt.ids, &[]), sampling.params)?;
                 Ok(Job {
                     id: format!("{}-{i}", answer.id),
                     prompt: prompt.ids,

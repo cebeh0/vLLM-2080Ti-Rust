@@ -806,48 +806,6 @@ impl QsaMetadata {
     }
 }
 
-/// The positions of a text step as the model sees them: the int64
-/// `[3, n]` view of `RopeState.positions` (`[3, max_num_tokens + 1]`),
-/// all three rows `first, first + 1, ...`. The view's row stride is part
-/// of the kernels' specialization.
-pub fn text_rope_positions(
-    first: i64,
-    num_tokens: i64,
-    max_num_tokens: i64,
-    device: Device,
-) -> Result<Tensor> {
-    text_rope_positions_of(&[(first, num_tokens)], max_num_tokens, device)
-}
-
-/// [`text_rope_positions`] of several requests: for each `(first, len)` in
-/// batch order the positions `first..first + len`, one after the other.
-pub fn text_rope_positions_of(
-    spans: &[(i64, i64)],
-    max_num_tokens: i64,
-    device: Device,
-) -> Result<Tensor> {
-    let num_tokens: i64 = spans.iter().map(|&(_, len)| len).sum();
-    if num_tokens <= 0
-        || num_tokens > max_num_tokens
-        || spans.iter().any(|&(first, len)| first < 0 || len <= 0)
-    {
-        return Err(Error::new(format!(
-            "positions {spans:?} in a buffer of {max_num_tokens}"
-        )));
-    }
-    let columns = max_num_tokens + 1;
-    let positions: Vec<i64> = spans
-        .iter()
-        .flat_map(|&(first, len)| first..first + len)
-        .collect();
-    let mut buffer = vec![0i64; 3 * columns as usize];
-    for row in buffer.chunks_mut(columns as usize) {
-        row[..positions.len()].copy_from_slice(&positions);
-    }
-    let buffer = Tensor::from_slice(&buffer, &[3, columns], device)?;
-    ops::slice(&buffer, 1, Some(0), Some(num_tokens))
-}
-
 /// `_select_config(num_rows, num_kv_heads, use_prefill_config, num_columns,
 /// is_fp8)` on SM75: (BLOCK_N, num_warps, num_tiles, num_splits).
 pub fn sparse_attention_config(

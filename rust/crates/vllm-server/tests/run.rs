@@ -125,7 +125,7 @@ impl Server {
             )
             .unwrap();
             let (kv, manager) = kv_cache_config(&layout, FP8_KV_4X.kv_plan, true).unwrap();
-            let settings = scheduler_config(&FP8_KV_4X, 0).unwrap();
+            let settings = scheduler_config(&FP8_KV_4X, 0, None).unwrap();
             let scheduler = Scheduler::new(settings, kv, &manager).unwrap();
             let runner = StandIn {
                 pace,

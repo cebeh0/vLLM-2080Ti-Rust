@@ -190,7 +190,7 @@ fn drive(
         },
         route.mamba_align,
     )?;
-    let settings = scheduler_config(route, c.long_prefill_token_threshold)?;
+    let settings = scheduler_config(route, c.long_prefill_token_threshold, None)?;
     // What the reference's scheduler ran with must be the route's.
     let own = TapeConfig {
         num_blocks: kv.num_blocks,
@@ -280,6 +280,7 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
         group,
         devices: &args.devices,
         route: args.route,
+        images: None,
     };
     let blocks = KvBlockCount::Fixed(tape.config.num_blocks);
     setup.with_sized_runner(blocks, |runner, _| {

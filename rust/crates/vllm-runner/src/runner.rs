@@ -15,6 +15,10 @@
 //! port, because a batch's rows decide the sampler's path and its logprob
 //! columns.
 //!
+//! A step that starts an image first embeds it with the vision tower
+//! ([`crate::images`]); the embeddings take the places of its placeholders,
+//! and its tokens get the positions of [`vllm_model::rope`].
+//!
 //! [`Runner::step`] runs the scheduler's plan of one step ([`StepPlan`]).
 //! [`Runner::generate`] runs one request alone, as the reference's
 //! scheduler runs it with chunked prefill and without prefix caching: each
@@ -38,6 +42,7 @@
 //! their first block.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
@@ -48,17 +53,20 @@ use vllm_model::model::{ModelStep, TextModel};
 use vllm_model::ngram::ngram_context;
 use vllm_model::ops;
 use vllm_model::ple::{PleMetadata, PleRequest};
-use vllm_model::qsa::{text_rope_positions_of, QsaMetadata, QsaRequest};
+use vllm_model::qsa::{QsaMetadata, QsaRequest};
+use vllm_model::rope::StepPositions;
 use vllm_model::sampler::logprob::compute_prompt_logprobs_with_chunking;
 use vllm_model::sampler::{
     compute_topk_scores, Logprobs, Sampler, SamplerConfig, SamplingParams, StepRows,
 };
+use vllm_model::vision::VisionTower;
 use vllm_model::Runtime;
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{DType, Error, Result, Tensor};
 
 use crate::align::AlignStates;
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
+use crate::images::{EncodeImage, Images, RequestImage, RequestImages};
 use crate::kv_cache::{GroupRole, KvCache, KvLayout};
 use crate::parity::FinishReason;
 use crate::sample::served_entries;
@@ -141,6 +149,8 @@ pub struct NewRequest {
     pub prefill_token_ids: Vec<i64>,
     /// The prompt's tokens at the start of `prefill_token_ids`.
     pub prompt_len: i64,
+    /// The images of the prompt, in their order (`mm_features`).
+    pub images: Vec<RequestImage>,
     /// Finalized sampling parameters.
     pub params: SamplingParams,
     /// Each KV-cache group's blocks, in table order.
@@ -183,6 +193,12 @@ pub struct StepPlan {
     /// the runner then clears the attention blocks the plan adds, short of
     /// a new request's prefix-cache hit.
     pub zero_block_ids: Option<ZeroBlocks>,
+    /// `scheduled_encoder_inputs`: the images the step embeds before the
+    /// forward, in the scheduler's order.
+    pub encode: Vec<EncodeImage>,
+    /// `free_encoder_mm_hashes`: the images whose embeddings are dropped
+    /// before the step.
+    pub free_images: Vec<Arc<str>>,
 }
 
 /// The blocks a scheduler lists for zeroing.
@@ -260,6 +276,7 @@ struct RequestState {
     num_computed_tokens: i64,
     /// Each group's blocks, in table order.
     blocks: Vec<Vec<i32>>,
+    images: RequestImages,
     num_logprobs: Option<i64>,
     /// `prompt_logprobs` of the sampling parameters.
     num_prompt_logprobs: Option<i64>,
@@ -360,12 +377,11 @@ pub struct Runner<'m, 'w, 'c> {
     config: RunnerConfig,
     requests: HashMap<String, RequestState>,
     slots: Slots,
+    images: Images<'m, 'w>,
     /// The per-slot state of mode `align`.
     align: Option<AlignStates>,
 }
 
-/// The tokens a step schedules: the rest of the prompt up to the budget,
-/// then one.
 /// The prompt logprobs of the memory profile's requests: the server's
 /// `max_logprobs` (`ModelConfig.max_logprobs`, 20).
 pub const PROFILE_PROMPT_LOGPROBS: i64 = 20;
@@ -411,6 +427,8 @@ pub fn profile_run_blocks(config: &RunnerConfig, layout: &KvLayout) -> Result<us
         + 1)
 }
 
+/// The tokens a step schedules: the rest of the prompt up to the budget,
+/// then one.
 fn schedule(prompt_len: i64, num_computed_tokens: i64, budget: i64) -> i64 {
     if num_computed_tokens < prompt_len {
         (prompt_len - num_computed_tokens).min(budget)
@@ -477,8 +495,10 @@ impl ServedRows {
 }
 
 impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
+    /// A runner on `kv`; without `vision` it takes no images.
     pub fn new(
         model: &'m TextModel<'w, 'c>,
+        vision: Option<&'m VisionTower<'w>>,
         rt: &'m Runtime,
         comm: &'m TpCommunicator,
         dcp: Option<&'m GroupCommunicator>,
@@ -537,6 +557,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             sampler: Sampler::new(&config.sampler, rt.device())?,
             slots: Slots::new(config.sampler.max_num_reqs),
             requests: HashMap::new(),
+            images: Images::new(vision),
             model,
             rt,
             comm,
@@ -566,6 +587,11 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         self.requests.get(id).map(|r| r.slot)
     }
 
+    /// How many images the runner keeps the embeddings of.
+    pub fn num_embedded_images(&self) -> usize {
+        self.images.len()
+    }
+
     fn state(&self, id: &str) -> Result<&RequestState> {
         self.requests
             .get(id)
@@ -588,6 +614,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         for id in finished {
             self.finish_request(id);
         }
+        self.images.free(&plan.free_images);
         let kinds = self.kv.group_kinds();
         let mut to_zero = vec![Vec::new(); kinds.len()];
         for new in &plan.new {
@@ -611,6 +638,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             }
             None => {}
         }
+        self.images.encode(self.rt, self.comm, &plan.encode)?;
         let hidden = self.forward(&batch)?;
         self.sample(&batch, &hidden)
     }
@@ -651,6 +679,10 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 "request {id}: forced tokens with logprob_token_ids"
             )));
         }
+        let images = self
+            .images
+            .of_request(&new.images, prompt_len)
+            .map_err(|e| Error::new(format!("request {id}: {e}")))?;
         let block_size = self.kv.layout().block_size;
         let hit = new.num_computed_tokens;
         let whole_blocks = hit % block_size == 0;
@@ -714,6 +746,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 tokens: new.prefill_token_ids.clone(),
                 num_computed_tokens: hit,
                 blocks: new.block_ids.clone(),
+                images,
                 num_logprobs: new.params.num_logprobs(),
                 num_prompt_logprobs: new.params.prompt_logprobs,
                 prompt_logprobs: PromptLogprobs::default(),
@@ -772,25 +805,37 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         Ok(())
     }
 
-    /// Generates until the engine's stop checks end the request; its slot
-    /// and blocks are free again afterwards.
-    /// `profile_run` of the memory profile: one step of the requests of
+    /// `profile_run` of the memory profile: the vision tower embeds `images`
+    /// (a grid of patches each, `profile_encoder_cache`), and while their
+    /// embeddings are there, one step runs the requests of
     /// [`profile_request_lens`] (token 0, nothing computed before, the
     /// sampler's default parameters), each sampling a token
-    /// (`_dummy_sampler_run`), then the step that finishes them.
+    /// (`_dummy_sampler_run`); then comes the step that finishes them.
     ///
     /// Unlike the reference's run, the requests also ask for prompt
     /// logprobs ([`PROFILE_PROMPT_LOGPROBS`]): they take logits of every
     /// token of the step in chunks of 1 024 rows (`PromptLogprobsWorker`),
     /// more than the forward's own peak, and a step with them must fit the
-    /// pool the profile leaves. The reference's profiles of text and
-    /// images also profile the vision encoder, which the port does not
-    /// have yet (Part C).
-    pub fn profile_run(&mut self) -> Result<()> {
+    /// pool the profile leaves.
+    pub fn profile_run(&mut self, images: &[[usize; 3]]) -> Result<()> {
         let lens = profile_request_lens(&self.config, self.kv.layout())?;
         let kinds = self.kv.group_kinds();
         let mut held = Vec::with_capacity(lens.len());
-        let mut plan = StepPlan::default();
+        let encode: Vec<EncodeImage> = images
+            .iter()
+            .enumerate()
+            .map(|(i, &grid)| {
+                Ok(EncodeImage {
+                    identifier: format!("profile-run-{i}").into(),
+                    patches: Arc::new(self.images.blank(grid)?),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let free_images = encode.iter().map(|e| e.identifier.clone()).collect();
+        let mut plan = StepPlan {
+            encode,
+            ..StepPlan::default()
+        };
         let mut taken = Ok(());
         for (i, &len) in lens.iter().enumerate() {
             let id = format!("profile-run-{i}");
@@ -808,6 +853,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 id: id.clone(),
                 prefill_token_ids: vec![0; len as usize],
                 prompt_len: len,
+                images: Vec::new(),
                 params,
                 block_ids,
                 num_computed_tokens: 0,
@@ -820,6 +866,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let finished = plan.new.iter().map(|r| r.id.clone()).collect();
         let done = self.step(&StepPlan {
             finished,
+            free_images,
             ..StepPlan::default()
         });
         for mut blocks in held {
@@ -829,6 +876,8 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         done.map(drop)
     }
 
+    /// Generates until the engine's stop checks end the request; its slot
+    /// and blocks are free again afterwards.
     pub fn generate(&mut self, request: &GenerateRequest<'_>) -> Result<Generation> {
         let start = Instant::now();
         if self.requests.contains_key(GENERATE_ID) {
@@ -886,6 +935,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     id: GENERATE_ID.to_string(),
                     prefill_token_ids: request.prompt_token_ids.to_vec(),
                     prompt_len,
+                    images: Vec::new(),
                     params: params.clone(),
                     block_ids: added,
                     num_computed_tokens: 0,
@@ -976,11 +1026,24 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let mut ids = Vec::new();
         let mut query_start_loc = vec![0i32];
         let mut context = Vec::with_capacity(max_reqs * context_len);
-        let mut spans = Vec::with_capacity(requests.len());
+        let mut positions = StepPositions::default();
+        let mut images = Vec::new();
         for &(state, query_len) in &requests {
             let first = usize::try_from(state.num_computed_tokens)
                 .map_err(|_| Error::new("negative position"))?;
             let len = usize::try_from(query_len).map_err(|_| Error::new("negative query"))?;
+            let computed = state.num_computed_tokens;
+            let of_request = &state.images;
+            of_request
+                .positions
+                .extend(computed, query_len, &mut positions);
+            self.images.gather(
+                of_request,
+                computed,
+                query_len,
+                ids.len() as i64,
+                &mut images,
+            )?;
             for &t in &state.tokens[first..first + len] {
                 ids.push(i32::try_from(t).map_err(|_| Error::new(format!("token id {t}")))?);
             }
@@ -988,7 +1051,6 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 .map_err(|_| Error::new("step of more than 2^31 tokens"))?;
             query_start_loc.push(end);
             context.extend(ngram_context(&state.tokens, first, context_len, eos)?);
-            spans.push((state.num_computed_tokens, query_len));
         }
         let num_tokens = ids.len() as i64;
         let max_reqs_i64 = max_reqs as i64;
@@ -998,7 +1060,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let input_ids = Tensor::from_slice(&ids, &[num_tokens], device)?;
         let query_start_loc = Tensor::from_slice(&query_start_loc, &[max_reqs_i64 + 1], device)?;
         let ngram = Tensor::from_slice(&context, &[max_reqs_i64, context_len as i64], device)?;
-        let positions = text_rope_positions_of(&spans, self.config.max_num_batched_tokens, device)?;
+        let positions = positions.to_tensor(self.config.max_num_batched_tokens, device)?;
 
         let roles = self.kv.group_roles();
         // align: one row of state indices per GDN and PLE group, in group
@@ -1110,6 +1172,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             query_start_loc: &query_start_loc,
             ngram_context: &ngram,
             positions: &positions,
+            images: &images,
             gdn: &gdn,
             ple: ple.as_ref(),
             qsa: qsa.as_ref(),

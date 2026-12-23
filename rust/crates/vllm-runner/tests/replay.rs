@@ -93,6 +93,7 @@ fn replay(name: &str, tape: TapeRoute) {
             group,
             devices: &DEVICES,
             route: tape.route,
+            images: None,
         };
         let rank = group.rank();
         let route = setup.route_sampling()?;

@@ -137,6 +137,16 @@ pub struct ModelStep<'a> {
     pub qsa: Option<&'a QsaMetadata>,
     /// This rank's DCP group, with decode context parallelism.
     pub dcp: Option<&'a GroupCommunicator>,
+    /// The embeddings of images among the step's tokens.
+    pub images: &'a [ImageEmbeds],
+}
+
+/// Embeddings `[n, hidden]` of an image, from the vision tower, for the `n`
+/// tokens of the step from `start` on that stand for them.
+#[derive(Debug)]
+pub struct ImageEmbeds {
+    pub start: i64,
+    pub embeds: Tensor,
 }
 
 /// `Qwen4ExpModel` and the LM head on one rank. The hyper-connections hold
@@ -293,6 +303,14 @@ impl<'w, 'c> TextModel<'w, 'c> {
             vocab_parallel_embedding(comm, step.input_ids, self.embed_tokens, &self.vocab)?;
         if rt.observing() {
             rt.observe(EMBED_TOKENS, &[&embeds])?;
+        }
+        // `_merge_multimodal_embeddings`: in place of the embeddings of the
+        // tokens that stand for them. The n-gram embedding still sees these
+        // tokens.
+        for image in step.images {
+            let len = image.embeds.sizes()?.first().copied().unwrap_or(0);
+            let rows = ops::narrow(&embeds, 0, image.start, len)?;
+            ops::copy_(&rows, &image.embeds, false)?;
         }
         // Qwen4ExpPLELayer.start_prefetch, which the reference starts one
         // layer ahead: the staged rows depend only on the step's inputs.

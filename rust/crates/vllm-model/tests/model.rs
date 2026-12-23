@@ -27,9 +27,8 @@ use vllm_model::model::{
 use vllm_model::ngram::{ngram_context, ngram_eos_token_id};
 use vllm_model::pages::Pages;
 use vllm_model::ple::{PleDims, PleMetadata, PleRequest, PleState};
-use vllm_model::qsa::{
-    text_rope_positions, KvCacheDtype, QsaCache, QsaCacheLayout, QsaDims, QsaMetadata, QsaRequest,
-};
+use vllm_model::qsa::{KvCacheDtype, QsaCache, QsaCacheLayout, QsaDims, QsaMetadata, QsaRequest};
+use vllm_model::rope::text_rope_positions;
 use vllm_model::sampler::gumbel_sample;
 use vllm_model::{ops, LayerType, ModelWeights, Runtime, TextConfig, TpRank};
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
@@ -261,6 +260,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
             ple: Some(&ple_meta),
             qsa: Some(&qsa_meta),
             dcp: None,
+            images: &[],
         };
         let hidden = model.forward(&rt, &comm, &caches, &inputs).unwrap();
         result.problems.extend(common::compare_with_dump(

@@ -72,6 +72,9 @@ pub struct Patches {
 /// An image and the tokens of the prompt that stand for it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptImage {
+    /// Equal for images that are the same file, or that the client names by
+    /// the same `uuid` (`MultiModalFeatureSpec.identifier`).
+    pub identifier: Arc<str>,
     /// The place of the first of them.
     pub offset: usize,
     pub tokens: usize,
@@ -161,7 +164,37 @@ impl Processor {
 
     /// How many tokens stand for an image in the prompt.
     pub fn tokens(&self, patches: &Patches) -> usize {
-        patches.grid.iter().product::<usize>() / (self.merge * self.merge)
+        self.grid_tokens(patches.grid)
+    }
+
+    fn grid_tokens(&self, grid: [usize; 3]) -> usize {
+        grid.iter().product::<usize>() / (self.merge * self.merge)
+    }
+
+    /// `get_image_size_with_most_features`: the patches of an image that
+    /// takes the most tokens, and how many (`get_max_image_tokens`).
+    pub fn largest(&self) -> Result<([usize; 3], usize), ProcessorError> {
+        let unit = self.patch * self.merge;
+        let most = self.pixels.max / (unit * unit) as u64;
+        let most = usize::try_from(most).unwrap_or(usize::MAX);
+        // The pair of factors that are the closest to each other, for the
+        // largest number that has them close enough
+        let factors = |tokens: usize| {
+            let sides = (1..).take_while(|side| side * side <= tokens);
+            let down = sides.filter(|side| tokens % side == 0).last();
+            down.map(|down| (down, tokens / down))
+        };
+        let (down, across) = (1..=most)
+            .rev()
+            .filter_map(factors)
+            .find(|&(down, across)| across as f64 / down as f64 <= MAX_RATIO)
+            .ok_or_else(|| {
+                let max = self.pixels.max;
+                ProcessorError::Image(format!("no image of up to {max} pixels has a token"))
+            })?;
+        let (height, width) = self.size(unit * down, unit * across)?;
+        let grid = [1, height / self.patch, width / self.patch];
+        Ok((grid, self.grid_tokens(grid)))
     }
 
     /// `smart_resize`: height and width as multiples of what a token covers,

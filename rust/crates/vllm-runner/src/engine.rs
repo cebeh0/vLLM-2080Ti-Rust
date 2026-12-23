@@ -33,8 +33,8 @@ use vllm_core::kv::{
 };
 use vllm_core::{
     prefix_cache_hit_limit, EngineCoreOutput, FinishReason, ModelRunnerOutput, PrefillStats,
-    Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, SchedulerTotals,
-    StopParams, StopReason,
+    PromptSpan, Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput,
+    SchedulerTotals, StopParams, StopReason,
 };
 use vllm_media::processor::PromptImage;
 use vllm_model::sampler::SamplingParams;
@@ -43,6 +43,7 @@ use vllm_sys::{Error, Result};
 use vllm_text::logprobs::PromptLogprobRows;
 use vllm_text::EngineOutput;
 
+use crate::images::{patch_grid, EncodeImage, ImageSettings, RequestImage};
 use crate::kv_cache::{GroupRole, KvLayout, KvPlan};
 use crate::plan::{encode_shutdown, encode_step, RankMessage};
 use crate::route::Route;
@@ -177,22 +178,27 @@ pub fn kv_cache_config(
 }
 
 /// The scheduler settings of a route: its sequences and token budget,
-/// chunked prefill, the reference's `scheduler_reserve_full_isl` (on) and
-/// the launcher's `long_prefill_token_threshold` (0: off).
+/// chunked prefill, the reference's `scheduler_reserve_full_isl` (on), the
+/// launcher's `long_prefill_token_threshold` (0: off) and the budget for the
+/// images of a server that takes some.
 pub fn scheduler_config(
     route: &Route,
     long_prefill_token_threshold: usize,
+    images: Option<&ImageSettings>,
 ) -> Result<SchedulerConfig> {
+    let max_num_batched_tokens = size("max_num_batched_tokens", route.max_num_batched_tokens)?;
+    // `compute_mm_encoder_budget` returns the same number for both.
+    let encoder = images.map_or(0, |images| images.encoder_budget(max_num_batched_tokens));
     Ok(SchedulerConfig {
         max_num_seqs: route.max_num_seqs,
         max_num_active_seqs: None,
-        max_num_batched_tokens: size("max_num_batched_tokens", route.max_num_batched_tokens)?,
+        max_num_batched_tokens,
         max_num_scheduled_tokens: None,
         long_prefill_token_threshold,
         enable_chunked_prefill: true,
         scheduler_reserve_full_isl: true,
-        max_num_encoder_input_tokens: 0,
-        encoder_cache_size: 0,
+        max_num_encoder_input_tokens: encoder,
+        encoder_cache_size: encoder,
     })
 }
 
@@ -403,6 +409,7 @@ pub struct StepResult {
 #[derive(Debug)]
 struct Admitted {
     prompt_len: i64,
+    images: Vec<PromptImage>,
     params: SamplingParams,
     forced_output: Option<Vec<i64>>,
     record: bool,
@@ -482,11 +489,6 @@ impl<E: StepExecutor> EngineCore<E> {
         if self.requests.contains_key(id) {
             return Err(Error::new(format!("request {id} is already running")));
         }
-        if !request.images.is_empty() {
-            return Err(Error::new(format!(
-                "request {id} has images, and the engine has no vision tower"
-            )));
-        }
         let prompt = request
             .prompt_token_ids
             .iter()
@@ -497,6 +499,12 @@ impl<E: StepExecutor> EngineCore<E> {
                     .ok_or_else(|| Error::new(format!("request {id}: token id {t}")))
             })
             .collect::<Result<Vec<_>>>()?;
+        let images = request.images.iter().map(|image| PromptSpan {
+            identifier: image.identifier.clone(),
+            offset: image.offset,
+            length: image.tokens,
+        });
+        let images = images.collect();
         let core = Request::new(
             id.clone(),
             prompt,
@@ -504,12 +512,14 @@ impl<E: StepExecutor> EngineCore<E> {
             request.cache_salt,
             request.prefix_cache_hit_limit,
             self.scheduler.kv_cache_manager().block_hasher(),
-        );
+        )
+        .with_images(images);
         self.scheduler.add_request(core).map_err(core_error)?;
         self.requests.insert(
             request.id,
             Admitted {
                 prompt_len: count(prompt_len)?,
+                images: request.images,
                 params: request.params,
                 forced_output: request.forced_output,
                 record: request.record,
@@ -530,22 +540,35 @@ impl<E: StepExecutor> EngineCore<E> {
         Ok(aborted)
     }
 
+    fn admitted(&self, id: &str) -> Result<&Admitted> {
+        self.requests
+            .get(id)
+            .ok_or_else(|| Error::new(format!("the scheduler planned unknown request {id}")))
+    }
+
     /// The runner's plan of a scheduler step.
     fn step_plan(&self, out: &SchedulerOutput) -> Result<StepPlan> {
         let new = out
             .scheduled_new_reqs
             .iter()
             .map(|n| {
-                let a = self.requests.get(&n.req_id).ok_or_else(|| {
-                    Error::new(format!(
-                        "the scheduler admitted unknown request {}",
-                        n.req_id
-                    ))
-                })?;
+                let a = self.admitted(&n.req_id)?;
+                let images = a
+                    .images
+                    .iter()
+                    .map(|image| {
+                        Ok(RequestImage {
+                            identifier: image.identifier.clone(),
+                            offset: count(image.offset)?,
+                            grid: patch_grid(image.patches.grid)?,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
                 Ok(NewRequest {
                     id: n.req_id.clone(),
                     prefill_token_ids: n.prefill_token_ids.iter().map(|&t| i64::from(t)).collect(),
                     prompt_len: a.prompt_len,
+                    images,
                     params: a.params.clone(),
                     block_ids: block_lists(&n.block_ids)?,
                     num_computed_tokens: count(n.num_computed_tokens)?,
@@ -584,6 +607,19 @@ impl<E: StepExecutor> EngineCore<E> {
                 ZeroBlocks::PerGroup(lists)
             }
         };
+        let mut encode = Vec::new();
+        for (id, inputs) in &out.scheduled_encoder_inputs {
+            let images = &self.admitted(id)?.images;
+            for &input in inputs {
+                let image = images
+                    .get(input)
+                    .ok_or_else(|| Error::new(format!("request {id} has no image {input}")))?;
+                encode.push(EncodeImage {
+                    identifier: image.identifier.clone(),
+                    patches: image.patches.clone(),
+                });
+            }
+        }
         Ok(StepPlan {
             new,
             cached,
@@ -591,6 +627,8 @@ impl<E: StepExecutor> EngineCore<E> {
             finished: out.finished_req_ids.iter().cloned().collect(),
             preempted: out.preempted_req_ids.iter().cloned().collect(),
             zero_block_ids: Some(zero_block_ids),
+            encode,
+            free_images: out.free_encoder_mm_hashes.clone(),
         })
     }
 

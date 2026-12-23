@@ -10,12 +10,17 @@
 //!
 //! The encoding is the port's own: little-endian integers, strings and lists
 //! with a length in front, token ids as 32-bit integers and a request's
-//! sampling parameters as JSON ([`SamplingParams::to_json`]).
+//! sampling parameters as JSON ([`SamplingParams::to_json`]). The patches of
+//! an image go with the step that embeds it, not with the request.
+
+use std::sync::Arc;
 
 use serde_json::Value as Json;
+use vllm_media::processor::Patches;
 use vllm_model::sampler::SamplingParams;
 use vllm_sys::{Error, Result};
 
+use crate::images::{EncodeImage, RequestImage};
 use crate::runner::{CachedRequest, NewRequest, StepPlan, ZeroBlocks};
 
 /// A message of rank 0 to the other ranks.
@@ -54,8 +59,7 @@ impl Writer {
     }
 
     fn str(&mut self, s: &str) {
-        self.len(s.len());
-        self.0.extend_from_slice(s.as_bytes());
+        self.bytes(s.as_bytes());
     }
 
     fn strs(&mut self, items: &[String]) {
@@ -74,6 +78,11 @@ impl Writer {
             self.0.extend_from_slice(&id.to_le_bytes());
         }
         Ok(())
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.len(bytes.len());
+        self.0.extend_from_slice(bytes);
     }
 
     fn tokens(&mut self, tokens: &[i64]) -> Result<()> {
@@ -138,8 +147,7 @@ impl<'a> Reader<'a> {
     }
 
     fn str(&mut self) -> Result<String> {
-        let n = self.len(1)?;
-        String::from_utf8(self.take(n)?.to_vec())
+        String::from_utf8(self.bytes()?)
             .map_err(|_| Error::new("a plan with a string that is not UTF-8"))
     }
 
@@ -157,6 +165,11 @@ impl<'a> Reader<'a> {
             .collect())
     }
 
+    fn bytes(&mut self) -> Result<Vec<u8>> {
+        let n = self.len(1)?;
+        Ok(self.take(n)?.to_vec())
+    }
+
     fn tokens(&mut self) -> Result<Vec<i64>> {
         Ok(self.ids()?.into_iter().map(i64::from).collect())
     }
@@ -171,6 +184,14 @@ fn write_new(w: &mut Writer, r: &NewRequest) -> Result<()> {
     w.str(&r.id);
     w.tokens(&r.prefill_token_ids)?;
     w.i64(r.prompt_len);
+    w.len(r.images.len());
+    for image in &r.images {
+        w.str(&image.identifier);
+        w.i64(image.offset);
+        for patches in image.grid {
+            w.i64(patches);
+        }
+    }
     w.str(&serde_json::to_string(&r.params.to_json()?).map_err(|e| Error::new(e.to_string()))?);
     w.blocks(&r.block_ids)?;
     w.i64(r.num_computed_tokens);
@@ -189,6 +210,16 @@ fn read_new(r: &mut Reader<'_>) -> Result<NewRequest> {
     let id = r.str()?;
     let prefill_token_ids = r.tokens()?;
     let prompt_len = r.i64()?;
+    let n = r.len(40)?;
+    let images = (0..n)
+        .map(|_| {
+            Ok(RequestImage {
+                identifier: r.str()?.into(),
+                offset: r.i64()?,
+                grid: [r.i64()?, r.i64()?, r.i64()?],
+            })
+        })
+        .collect::<Result<_>>()?;
     let params: Json = serde_json::from_str(&r.str()?)
         .map_err(|e| Error::new(format!("sampling parameters of {id} in a plan: {e}")))?;
     let params = SamplingParams::from_json(&params)?;
@@ -200,11 +231,34 @@ fn read_new(r: &mut Reader<'_>) -> Result<NewRequest> {
         id,
         prefill_token_ids,
         prompt_len,
+        images,
         params,
         block_ids,
         num_computed_tokens,
         forced_output,
         record,
+    })
+}
+
+fn write_encode(w: &mut Writer, image: &EncodeImage) {
+    w.str(&image.identifier);
+    for patches in image.patches.grid {
+        w.len(patches);
+    }
+    w.bytes(&image.patches.pixels);
+}
+
+fn read_encode(r: &mut Reader<'_>) -> Result<EncodeImage> {
+    let identifier = r.str()?.into();
+    let mut grid = [0; 3];
+    for patches in &mut grid {
+        // Each patch has its pixels in the message.
+        *patches = r.len(1)?;
+    }
+    let pixels = r.bytes()?;
+    Ok(EncodeImage {
+        identifier,
+        patches: Arc::new(Patches { grid, pixels }),
     })
 }
 
@@ -253,6 +307,14 @@ pub fn encode_step(plan: &StepPlan) -> Result<Vec<u8>> {
             w.blocks(groups)?;
         }
     }
+    w.len(plan.encode.len());
+    for image in &plan.encode {
+        write_encode(&mut w, image);
+    }
+    w.len(plan.free_images.len());
+    for identifier in &plan.free_images {
+        w.str(identifier);
+    }
     Ok(w.0)
 }
 
@@ -297,6 +359,9 @@ impl RankMessage {
                 } else {
                     Some(ZeroBlocks::Shared(r.ids()?))
                 };
+                let n = r.len(40)?;
+                let encode = (0..n).map(|_| read_encode(&mut r)).collect::<Result<_>>()?;
+                let free_images = r.strs()?.into_iter().map(Arc::from).collect();
                 Self::Step(StepPlan {
                     new,
                     cached,
@@ -304,6 +369,8 @@ impl RankMessage {
                     finished,
                     preempted,
                     zero_block_ids,
+                    encode,
+                    free_images,
                 })
             }
             tag => return Err(Error::new(format!("a message of kind {tag} for a rank"))),
@@ -337,6 +404,18 @@ mod tests {
                     id: "a".to_owned(),
                     prefill_token_ids: vec![248_045, 1, 2, 3],
                     prompt_len: 3,
+                    images: vec![
+                        RequestImage {
+                            identifier: "one".into(),
+                            offset: 1,
+                            grid: [1, 2, 4],
+                        },
+                        RequestImage {
+                            identifier: "ä".into(),
+                            offset: 1 << 40,
+                            grid: [1, 64, 62],
+                        },
+                    ],
                     params: params.clone(),
                     block_ids: vec![vec![0, 0, 5], vec![9], vec![]],
                     num_computed_tokens: 2112,
@@ -347,6 +426,7 @@ mod tests {
                     id: "ü".to_owned(),
                     prefill_token_ids: vec![4],
                     prompt_len: 1,
+                    images: Vec::new(),
                     params: SamplingParams::default(),
                     block_ids: vec![vec![1]],
                     num_computed_tokens: 0,
@@ -370,6 +450,14 @@ mod tests {
             finished: vec!["x".to_owned(), String::new()],
             preempted: vec!["y".to_owned()],
             zero_block_ids: Some(ZeroBlocks::Shared(vec![5, 3])),
+            encode: vec![EncodeImage {
+                identifier: "one".into(),
+                patches: Arc::new(Patches {
+                    grid: [1, 2, 4],
+                    pixels: (0..=255).collect(),
+                }),
+            }],
+            free_images: vec!["old".into(), "ä".into()],
         }
     }
 

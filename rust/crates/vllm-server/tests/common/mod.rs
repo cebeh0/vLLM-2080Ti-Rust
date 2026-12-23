@@ -139,7 +139,7 @@ pub fn media() -> MediaConfig {
         processor: image_processor(&env("RUSTPORT_MODEL_DIR"), &options).unwrap(),
         loading: Settings::from_env(only_once).unwrap(),
         allowed_domains: Vec::new(),
-        in_engine: true,
+        encoder_cache_size: 4096,
     }
 }
 

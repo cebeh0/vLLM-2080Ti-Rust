@@ -7,6 +7,7 @@
 //! `InputProcessor.process_inputs`, whose errors arrive in the stream when
 //! there is one.
 
+use vllm_media::processor::PromptImage;
 use vllm_model::sampler::{params::RepetitionDetection, RequestedSampling, SamplingParams};
 use vllm_runner::request::RouteSampling;
 use vllm_text::pyjson::{Dict, Value};
@@ -234,11 +235,12 @@ fn refuse_grammars(request: &ValidRequest) -> Result<(), ClientError> {
     ))
 }
 
-/// `InputProcessor.process_inputs` for one prompt: what the engine gets.
+/// `InputProcessor.process_inputs` for one prompt with its images: what the
+/// engine gets.
 pub(crate) fn process_inputs(
     service: &Service,
     request: &ValidRequest,
-    prompt: &[i64],
+    (prompt, images): (&[i64], &[PromptImage]),
     params: SamplingParams,
 ) -> Result<SamplingParams, Failure> {
     service.frontend.check_alive()?;
@@ -252,6 +254,16 @@ pub(crate) fn process_inputs(
         .into());
     }
     verify_prompt_len(prompt.len(), route.max_model_len())?;
+    let size = service.config.media.encoder_cache_size;
+    if let Some(image) = images.iter().find(|image| image.tokens > size) {
+        return Err(ClientError::new(format!(
+            "The decoder prompt contains a(n) image item with {} embedding tokens, which exceeds \
+             the pre-allocated encoder cache size {size}. Please reduce the input size or \
+             increase the encoder cache size by setting --limit-mm-per-prompt at startup.",
+            image.tokens
+        ))
+        .into());
+    }
     verify_token_ids(prompt, route.tokenizer(), route.vocab_size(), None)?;
     let start = request.int("routed_experts_prompt_start").unwrap_or(0);
     let len = i64::try_from(prompt.len()).unwrap_or(i64::MAX);

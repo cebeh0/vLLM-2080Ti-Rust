@@ -17,6 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use futures_util::future::join_all;
+use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use vllm_media::load::{Budget, Kind, LoadError, Loader, Settings};
@@ -42,9 +43,9 @@ pub struct MediaConfig {
     pub loading: Settings,
     /// `--allowed-media-domains`; none means all.
     pub allowed_domains: Vec<String>,
-    /// Whether the engine can take images. If not, a chat with images is
-    /// refused where it would go to the engine; `/tokenize` takes it.
-    pub in_engine: bool,
+    /// `mm_encoder_cache_size`: the tokens of images that the engine keeps
+    /// the embeddings of.
+    pub encoder_cache_size: usize,
 }
 
 /// Reads the image processor of a checkpoint and applies
@@ -58,11 +59,43 @@ pub fn image_processor(model: &Path, options: &serde_json::Value) -> Result<Proc
     processor.with_options(options)
 }
 
-/// An item of a request: `None` if the client names it only by its `uuid` or
-/// with an empty URL.
+/// What an image is known by in the engine (`get_mm_hashes`): the `uuid` the
+/// client gives it, else its file.
+///
+/// The reference hashes the name of the model and the options of the image
+/// processor as well. Here these are the same for all images, and nobody sees
+/// the value: all that counts is which images have the same one.
+#[derive(Debug, Clone, Copy)]
+enum Named<'a> {
+    Uuid(&'a str),
+    File(&'a [u8]),
+}
+
+impl Named<'_> {
+    fn identifier(self) -> Arc<str> {
+        let (kind, name) = match self {
+            Self::Uuid(uuid) => ("uuid", uuid.as_bytes()),
+            Self::File(data) => ("file", data),
+        };
+        let hash = Sha256::new().chain_update(kind).chain_update(name);
+        let hash = hash.finalize();
+        let hash: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        hash.into()
+    }
+}
+
+/// An image that was loaded.
+#[derive(Debug)]
+struct Image {
+    identifier: Arc<str>,
+    patches: Result<Patches, ProcessorError>,
+}
+
+/// An item of a request: without an image if the client names it only by its
+/// `uuid` or with an empty URL.
 #[derive(Debug)]
 pub(crate) struct Loaded {
-    patches: Option<Result<Patches, ProcessorError>>,
+    image: Option<Image>,
     has_uuid: bool,
 }
 
@@ -105,21 +138,20 @@ impl Media {
     }
 
     async fn load_item(&self, item: MediaItem, budget: &Arc<Budget>) -> Result<Loaded, Failure> {
-        let patches = match item.url.filter(|url| !url.is_empty()) {
-            Some(url) => Some(self.load_image(url, budget).await?),
+        let has_uuid = item.uuid.is_some();
+        let image = match item.url.filter(|url| !url.is_empty()) {
+            Some(url) => Some(self.load_image(url, item.uuid, budget).await?),
             None => None,
         };
-        Ok(Loaded {
-            patches,
-            has_uuid: item.uuid.is_some(),
-        })
+        Ok(Loaded { image, has_uuid })
     }
 
     async fn load_image(
         &self,
         url: String,
+        uuid: Option<String>,
         budget: &Arc<Budget>,
-    ) -> Result<Result<Patches, ProcessorError>, Failure> {
+    ) -> Result<Image, Failure> {
         let url: Arc<str> = url.into();
         let failure = |error| failure(&url, error);
         // A file that is in the URL needs no connection.
@@ -135,8 +167,14 @@ impl Media {
         let work = in_background(&self.workers, move || {
             let data = data.map_or_else(|| loader.read(&own, &budget), Ok)?;
             let image = loader.decode(&data, &budget)?;
+            let named = uuid.as_deref().map_or(Named::File(&data), Named::Uuid);
+            let identifier = named.identifier();
             drop(data);
-            Ok(processor.run(&image))
+            let patches = processor.run(&image);
+            Ok(Image {
+                identifier,
+                patches,
+            })
         });
         work.await?.map_err(failure)
     }
@@ -153,7 +191,7 @@ impl Media {
         if items.is_empty() {
             return Ok((ids, Vec::new()));
         }
-        let is_nothing = |item: &Loaded| item.patches.is_none() && !item.has_uuid;
+        let is_nothing = |item: &Loaded| item.image.is_none() && !item.has_uuid;
         if let Some(place) = items.iter().position(is_nothing) {
             return Err(ClientError::of(
                 "multi_modal_uuids",
@@ -165,28 +203,29 @@ impl Media {
             .into());
         }
         // The reference finds these in its cache, or not.
-        if let Some(place) = items.iter().position(|item| item.patches.is_none()) {
+        if let Some(place) = items.iter().position(|item| item.image.is_none()) {
             return Err(ClientError::new(format!(
                 "Cache miss for image at index {place} but data is not provided."
             ))
             .into());
         }
-        let images = items.into_iter().filter_map(|item| item.patches);
-        let images: Vec<Patches> = images
-            .map(|patches| {
-                patches.map_err(|error| match error {
-                    ProcessorError::Image(message) => ClientError::new(message).into(),
-                    ProcessorError::Internal(message) => Failure::Internal(message),
-                })
+        let images = items.into_iter().filter_map(|item| item.image);
+        let images: Vec<(Arc<str>, Patches)> = images
+            .map(|image| match image.patches {
+                Ok(patches) => Ok((image.identifier, patches)),
+                Err(ProcessorError::Image(message)) => Err(ClientError::new(message).into()),
+                Err(ProcessorError::Internal(message)) => Err(Failure::Internal(message)),
             })
             .collect::<Result<_, _>>()?;
-        let counts: Vec<usize> = images.iter().map(|p| self.processor.tokens(p)).collect();
+        let counts = images.iter().map(|(_, p)| self.processor.tokens(p));
+        let counts: Vec<usize> = counts.collect();
         let (mut ids, offsets) = expand(tokenizer, ids, &counts)?;
         let mut images: Vec<PromptImage> = images
             .into_iter()
             .zip(offsets)
             .zip(counts)
-            .map(|((patches, offset), tokens)| PromptImage {
+            .map(|(((identifier, patches), offset), tokens)| PromptImage {
+                identifier,
                 offset,
                 tokens,
                 patches: Arc::new(patches),
@@ -326,4 +365,64 @@ fn truncate(
     ids.truncate(kept.end);
     ids.drain(..kept.start);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use vllm_text::params::{TokenizeRequest, TruncationSide};
+
+    use super::*;
+
+    #[test]
+    fn a_uuid_stands_for_the_file() {
+        let file = |data: &[u8]| Named::File(data).identifier();
+        let uuid = |uuid: &str| Named::Uuid(uuid).identifier();
+        assert_eq!(file(b"a"), file(b"a"));
+        assert_ne!(file(b"a"), file(b"b"));
+        assert_eq!(uuid("a"), uuid("a"));
+        assert_ne!(uuid("a"), uuid(""));
+        // A name is not the file that reads like it.
+        assert_ne!(uuid("a"), file(b"a"));
+    }
+
+    /// What is left of ten tokens, of which the image has those from 3 to 7,
+    /// and where the image is then.
+    fn truncated(keep: i64, side: TruncationSide) -> Result<(Vec<u32>, usize), String> {
+        let params = TokenizeParams::new(TokenizeRequest {
+            max_total_tokens: None,
+            max_output_tokens: None,
+            max_output_tokens_param: None,
+            truncate_prompt_tokens: Some(keep),
+            truncation_side: Some(side),
+        });
+        let mut ids: Vec<u32> = (0..10).collect();
+        let mut images = [PromptImage {
+            identifier: "".into(),
+            offset: 3,
+            tokens: 4,
+            patches: Arc::new(Patches {
+                grid: [1, 4, 4],
+                pixels: Vec::new(),
+            }),
+        }];
+        truncate(&mut ids, &mut images, &params.unwrap()).map_err(|e| e.to_string())?;
+        Ok((ids, images[0].offset))
+    }
+
+    #[test]
+    fn a_truncated_prompt_keeps_whole_images() {
+        use TruncationSide::{Left, Right};
+        assert_eq!(truncated(10, Left), Ok(((0..10).collect(), 3)));
+        assert_eq!(truncated(8, Left), Ok(((2..10).collect(), 1)));
+        // The image is the first of what is left, or the last.
+        assert_eq!(truncated(7, Left), Ok(((3..10).collect(), 0)));
+        assert_eq!(truncated(7, Right), Ok(((0..7).collect(), 3)));
+        for side in [Left, Right] {
+            let refused = truncated(6, side).unwrap_err();
+            assert!(
+                refused.contains("spans tokens 3 to 7 of the 10-token"),
+                "{refused}"
+            );
+        }
+    }
 }

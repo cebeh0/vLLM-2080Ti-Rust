@@ -164,6 +164,7 @@ fn modules_match(name: &str, tape: TapeRoute, inputs: Inputs) {
             group,
             devices: &DEVICES,
             route: tape.route,
+            images: None,
         };
         let rank = group.rank();
         let route = setup.route_sampling()?;
