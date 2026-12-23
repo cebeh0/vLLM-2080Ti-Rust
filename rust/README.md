@@ -64,6 +64,26 @@ Nachrichten dürfen Bilder enthalten (PNG, JPEG, WebP, GIF, BMP), als `data:`-UR
 
 `--help` nennt alle Schalter. SIGTERM oder Strg-C beendet den Server.
 
+## Parität und Benchmarks über HTTP
+
+Die Skripte in `parity/` schicken dieselben Anfragen an die Referenz im Container und an `rustport-server`. Sie laufen auf dem GPU-Host und brauchen beide Karten für sich. `RUSTPORT_ROUTE` wählt die Route.
+
+```bash
+cd rust/parity
+RUSTPORT_ROUTE=fp8kv4x bash run_http.sh reference ref-4x     # Ausgaben der Referenz aufnehmen
+RUSTPORT_ROUTE=fp8kv4x bash run_http.sh port port-4x         # dieselben Anfragen an den Port
+bash http_report.sh port-4x ref-4x                           # vergleichen; weitere Referenzläufe zeigen ihre Streuung
+
+RUSTPORT_ROUTE=fp8kv1x bash run_bench.sh port bench-port --lanes
+RUSTPORT_ROUTE=fp8kv1x RUSTPORT_REF_MODE=fast bash run_bench.sh reference bench-fast --lanes
+python3 -I bench_report.py ~/rustport/bench/bench-*
+```
+
+- `run_http.sh` fährt ohne weitere Angabe vier Schritte: Prompts mit Text, noch einmal aus dem Präfix-Cache, Einzelanfragen und die Startprüfungen des Launchers. Ein drittes Argument wählt die Schritte; `5678` sind die mit Bildern.
+- `run_bench.sh` fährt den Leistungstest des Launchers, mit `--lanes` auch die Lasten aus Phase 0. Es verlangt 260 W je Karte (`RP_POWER_LIMIT_W`). `RUSTPORT_REF_MODE` setzt den Modus der Referenz (Standard `safe`), `RUSTPORT_REF_DRAFT=1` lässt DFlash2 an.
+
+Ergebnisse stehen in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §17, §20 und §21.
+
 ## Daten der Tests
 
 Die Tests von `vllm-loader` lesen den Checkpoint der Route. `cargo-in-reference.sh` hängt ihn schreibgeschützt ein, Standard ist der Qwen4-35B-A3B-NVFP4-Checkpoint unter `/opt/ki-server/models`, ein anderer über `RUSTPORT_MODEL_DIR`. Die Paritätsergebnisse aus `rust/parity` (Standard `~/rustport/parity`, sonst `RUSTPORT_PARITY_DIR`) werden ebenso schreibgeschützt eingehängt, dazu die Triton-Ausgabe von `kernels-aot` (Standard `rust/target/aot-route/triton`, die Ausgabe von `kernels-aot/build.sh`, sonst `RUSTPORT_TRITON_AOT`), an der `tests/triton_cache.rs` die Variantenauswahl prüft.

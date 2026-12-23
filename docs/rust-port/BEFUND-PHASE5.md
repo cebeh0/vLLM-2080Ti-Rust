@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-23. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19, Baustein 14 (Parität mit Bildern über HTTP) in §20, Baustein 15 (Benchmarks) in §21. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-23. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19, Baustein 14 (Parität mit Bildern über HTTP) in §20, Baustein 15 (Benchmarks) in §21, Baustein 16 (Status und Abnahme) in §22. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -1731,3 +1731,39 @@ Workspace auf ki-rig, Stand der Crates e6f189f7b5 (letzte Änderung an den Crate
 - `cargo test --release`: alle 358 Tests grün. Ohne GPU liefen `vllm-core`, `vllm-loader`, `vllm-text`, `vllm-media` und `vllm-server` (169 Tests), auf den GPUs `vllm-sys`, `vllm-model` und `vllm-runner` mit `--test-threads=1` (189 Tests).
 - `cargo clippy --workspace --all-targets -- -D warnings` und `cargo fmt --all -- --check` sind sauber.
 - Die Läufe aus Baustein 14 liefen vor der Engine-Änderung e6f189f7b5. Danach ist 4×262K wiederholt (§20.3), mit gleichem Ergebnis bis 2 048 Token, in Gruppen und bei den Einzelanfragen mit Text und Bildern.
+
+## 22. Doku, Status und Abnahme (Baustein 16)
+
+[STATUS.md](STATUS.md) nennt je Profil, was über HTTP mit Text und Bildern geprüft ist, dazu die Geschwindigkeit der sechs Routen und was der Server kann. `rust/README.md` beschreibt die Werkzeuge für Parität und Messung.
+
+### 22.1 Kriterien aus PLAN-PHASE5 §6
+
+| Kriterium | Ergebnis | Beleg |
+|---|---|---|
+| `cargo clippy -- -D warnings`, `cargo fmt --check`, `cargo test` | grün: 358 Tests auf ki-rig, keiner fehlgeschlagen | §21.7 |
+| Kein `todo!`, `unimplemented!` oder Stub | erfüllt: keine Treffer in `rust/crates` | Suche am 2026-12-23 |
+| Scheduler und Block-Manager: Schrittfolgen gleich den Goldens, mit Verdrängung, Präfix-Treffern und `align` | erfüllt: 180 Szenarien der fünf Routen ereignisgleich, ebenso 170 mit Bildern; Block-Manager Aufruf für Aufruf gleich | §9.4, §10, §11, §19.4 |
+| Mehrere Anfragen auf 2 × 2080 Ti: Schedule gleich; bis 2 048 Token gleiche Token und Logprobs bitgleich, darüber Wiedergabe und Streuung nach A6 | erfüllt für 2×524K, 3×300K und 4×262K: 43/43 bitgleich, darüber 39/39 mit der Blockauswahl der Referenz | §12 |
+| Präfix-Caching: gleiche Trefferlängen und Blocklisten, Ausgaben wie in der Referenz | erfüllt; über HTTP sind auch die Zähler in `/metrics` gleich | §9.4, §12, §17, §20 |
+| Frontend: Prompt-IDs, Text und Parser-Ausgaben gleich den Goldens; Antworten über HTTP gleich bis auf IDs und Zeitstempel; `profile_request.py` besteht unverändert | erfüllt. Über HTTP sind 56 Einzelanfragen mit Text und 27 mit Bildern gleich; bei INT4 weichen einzelne Texte ab, dort wiederholt sich die Referenz nicht | §13 bis §17, §20 |
+| Bilder: Pixel und Bild-Embeddings bitgleich, Bild-Prompts bis 2 048 Token tokengleich | erfüllt auf allen Routen mit NVFP4-Gewichten: 37/37 und 40/40 Chats, in Gruppen 32/32. Bei INT4 gilt die Streuung der Referenz | §18, §19.4, §20 |
+| Status je Profil nachgeführt | erfüllt | [STATUS.md](STATUS.md) |
+
+Unter Vorbehalt steht INT4: Das Kriterium „bis 2 048 Token gleich“ ist dort nicht erreichbar, weil die Referenz sich selbst nicht wiederholt. Der Port liegt in ihrer Streuung. Ob das als Kriterium genügt, ist seit Phase 3 nicht entschieden.
+
+### 22.2 Was offen bleibt
+
+**Entscheidungen des Nutzers:**
+
+1. **Speicherrand des Servers** (§11.6, §19.5, §21.5), vor dem Launcher. Der Port behält auf 1×1M 614 KV-Blöcke, die Referenz 668. Zur Wahl stehen erweiterbare Segmente, ein fester Abzug oder ein kleineres `GPU_UTIL`.
+2. **INT4:** `GPU_UTIL` 0,95 statt 0,9685 in den Paritätsläufen und das Streuungskriterium unter 2 048 Token ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8).
+
+**Übertrag in spätere Phasen:**
+
+- **Phase 6:** DFlash2, CUDA-Graphen und die Modi `fast`, `normal` und `aggressive`; im KV-Cache dazu `_fill_num_accepted_kernel` und `postprocess_mamba_fused_kernel` mit Spec-Decode (§9.6); der Nachweis der Host-Zielwerte.
+- **Phase 7:** der Launcher, der auch die Schalter übersetzt, die der Port nicht braucht (§16.6).
+- **Lauf auf 4 × T10:** mehrere Anfragen je Schritt mit TP4 und DCP2, Präfix-Caching mit DCP (die Engine weist es ab), die Blockzahl über den erweiterbaren KV-Cache, der Vision-Turm auf vier Rängen und eine Route dafür in `rustport-server`.
+
+**Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich und ein kalter Start (§21).
+
+Der Branch `rust-port/phase5-server` ist nicht gepusht.
