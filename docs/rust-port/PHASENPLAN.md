@@ -118,6 +118,8 @@ Plan freigegeben am 2026-12-21, mit allen Vorschlägen: [PLAN-PHASE5.md](PLAN-PH
 
 ### Phase 6 – Spec-Decode, CUDA-Graphen, Startmodi
 
+Planentwurf vom 2026-12-23, zur Freigabe: [PLAN-PHASE6.md](PLAN-PHASE6.md). Gebaut ist noch nichts.
+
 - DFlash2 (n=7), Graphen über `at::cuda::CUDAGraph`:
   - `fast`: FULL_DECODE_ONLY
   - `normal`: PIECEWISE

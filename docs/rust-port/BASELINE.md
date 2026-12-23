@@ -66,7 +66,7 @@ Die eigenen Werte (1 × 1M, 260 W) liegen im selben Bereich.
 | VRAM-Spitze während der Last | 21 380 MiB (GPU 0) / 21 382 MiB (GPU 1) | `nvidia-smi`, 1-s-Abtastung |
 | Gewichte je GPU | 12,85 GiB | Server-Log „Model loading took“ |
 | KV-Cache je GPU | 6,66 GiB → 1 130 528 Token (1,08 × max. Kontext) | Server-Log |
-| CUDA-Graph-Pool | 0,12 GiB (Ziel) + 0,09 GiB (DFlash2-Draft) | Server-Log |
+| CUDA-Graph-Pool | 0,09 GiB für Ziel und DFlash2-Draft zusammen; die Schätzung vor dem Anlegen des KV-Caches waren 0,12 GiB (berichtigt am 2026-12-23: Beide Zahlen standen hier als Ziel und Draft) | Server-Log, „CUDA graph pool memory“ |
 | Host-RAM (RSS), Summe der Serverprozesse | 5 932 MiB im Betrieb nach allen Lasten; Spitzen (`VmHWM`) siehe unten | Lauf `r6-baseline-fast-rss`, `/proc/<pid>/status` je Anfrage |
 
 RSS je Serverprozess (Lauf `r6-baseline-fast-rss`, `fast`, Prozesse im Container):
