@@ -18,7 +18,10 @@
 # RUSTPORT_REF_MODE picks the launcher's mode (server.sh); a repeated run needs
 # the same two settings as its source.
 #
-# Usage: run_engine.sh <run-name> <main|tight|preempt|long|plp>
+# RUSTPORT_TOPK=replay hands a repeated run the block selections its source
+# recorded with RUSTPORT_TOPK=1 (Phase 6).
+#
+# Usage: run_engine.sh <run-name> <main|tight|preempt|long|plp|short>
 #                                                           natural arrivals
 #        run_engine.sh <run-name> repeat <run>              the requests of an
 #                                                           earlier run at its
@@ -91,6 +94,11 @@ if [[ $LOAD == repeat ]]; then
   cp "$SRC/requests.jsonl" "$OUT/source/"
   cp "$SRC"/trace/schedule/*.jsonl "$OUT/source/schedule/"
   ARGS=(--repeat "$OUT/source")
+  if [[ ${RUSTPORT_TOPK:-0} == replay ]]; then
+    mkdir "$OUT/trace/replay"
+    ln "$SRC"/trace/topk/rank*.bin "$OUT/trace/replay/"  # hard links, 20 KB per token
+    ARGS+=(--topk)
+  fi
 else
   ARGS=(--load "$LOAD" --in-flight "${RUSTPORT_IN_FLIGHT:-$((MAX_NUM_SEQS + 2))}"
         --max-model-len "$MAX_MODEL_LEN")

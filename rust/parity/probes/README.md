@@ -6,7 +6,9 @@
 Python-Module, die in den Prozessen der Referenz mitlaufen. `rp_schedule`,
 `rp_image`, `rp_topk` und `rp_spec` zeichnen nur auf; sie ändern weder das
 Scheduling noch die Bildverarbeitung noch die Blockauswahl noch die Drafts.
-`rp_arrivals` bestimmt allein, wann eine Anfrage in den Scheduler kommt. Ein
+Eingreifen können zwei: `rp_arrivals` bestimmt, wann eine Anfrage in den
+Scheduler kommt, und `rp_topk` gibt der Referenz auf Wunsch die Blockauswahl
+eines früheren Laufs statt ihrer eigenen (siehe unten). Ein
 Fehler beim Aufzeichnen von Schedule oder Bildern wird als Fehlerzeile
 geschrieben und erreicht die Referenz nicht; `rp_topk` und `rp_spec` brechen
 dagegen ab, weil ein Tape mit Lücke keine Referenz ist.
@@ -16,7 +18,7 @@ dagegen ab, weil ein Tape mit Lücke keine Referenz ist.
 | `rp_schedule.py` | `Scheduler.add_request`, `schedule`, `update_from_output`, `finish_requests` aus `vllm.v1.core.sched.scheduler` | `schedule/<pid>.jsonl`: das Schedule-Tape, eine Zeile je Ereignis |
 | `rp_image.py` | `TorchvisionBackend.resize` und `PilBackend.resize` aus `transformers.image_processing_backends` | `image/<pid>.jsonl`: jede Skalierung mit Backend, Prozessorklasse, Eingabe, Zielgröße, Filter und Ausgabe |
 | `rp_arrivals.py` | `EngineCore.add_request`, `EngineCoreProc._process_input_queue` aus `vllm.v1.engine.core` | nichts; liest `ARRIVALS.json` und hält jede Anfrage zurück, bis der Lauf so viele Pläne und Ausgaben hinter sich hat wie der frühere Lauf bei ihrer Ankunft. Eine Ankunft, die vorher erzwungen werden musste, steht in `arrivals-forced.jsonl` |
-| `rp_topk.py` | `_topk` aus `vllm.models.qwen4_exp.nvidia.ops.qsa_indexer`, in jedem Worker | `topk/rank<r>.bin`: jede Blockauswahl des QSA-Indexers, ab dem Moment, in dem `TOPK` im Verzeichnis liegt (nach dem Warmlauf des Servers); seit Phase 6 auch die Auswahl in CUDA-Graphen |
+| `rp_topk.py` | `_topk` aus `vllm.models.qwen4_exp.nvidia.ops.qsa_indexer`, in jedem Worker | `topk/rank<r>.bin`: jede Blockauswahl des QSA-Indexers, ab dem Moment, in dem `TOPK` im Verzeichnis liegt (nach dem Warmlauf des Servers); seit Phase 6 auch die Auswahl in CUDA-Graphen. Liegt dort `replay/rank<r>.bin`, liest es dieses Tape und schreibt nichts |
 | `rp_spec.py` | `GPUModelRunner.sample` und `sample_tokens` aus `vllm.v1.worker.gpu.model_runner`, in jedem Worker | `spec/rank<r>.jsonl`: das Tape des spekulativen Dekodierens, eine Zeile je Schritt mit Sampling, ab dem Moment, in dem `SPEC` im Verzeichnis liegt |
 
 Jede Zeile der JSONL-Dateien trägt Zeit, PID und die Phase aus `$RUSTPORT_TRACE_DIR/PHASE`.
@@ -92,4 +94,17 @@ des Ports; mit `--topk` gibt es dabei die Blockauswahl aus `rp_topk` wieder.
 Ausgaben Ereignis für Ereignis, danach jede Anfrage.
 
 Mit `RUSTPORT_REF_DRAFT=1` und `RUSTPORT_REF_MODE=<modus>` läuft die Referenz
-mit DFlash2 im gewählten Modus des Launchers.
+mit DFlash2 im gewählten Modus des Launchers. `engine_compare.py` vergleicht
+dann auch das Tape des spekulativen Dekodierens Schritt für Schritt.
+
+`RUSTPORT_TOPK=replay run_engine.sh <lauf2> repeat <lauf>` gibt der Referenz
+die Blockauswahl zurück, die `<lauf>` mit `RUSTPORT_TOPK=1` aufgezeichnet hat.
+Damit lässt sich die Streuung der Auswahl (Abweichung A6) von jeder anderen
+trennen. In einem CUDA-Graphen läuft dafür hinter jeder Auswahl eine Kopie aus
+Host-Speicher mit, die ein Schalter erst beim Wiedergeben wirksam macht.
+Passen die sichtbaren Blöcke eines Aufrufs nicht zum Tape, bricht der Lauf ab:
+Ab dort ist er nicht mehr der aufgezeichnete.
+
+Der Lastsatz `short` enthält nur die Anfragen aus `main`, die im
+Indexer-Budget von 2 048 Token bleiben und deren Stichproben nicht am globalen
+Zufallsgenerator hängen.

@@ -4,7 +4,10 @@
 #
 # Records every block selection of the Qwen4 QSA indexer (Phase 5, building
 # block 6), for the replay of deviation A6 over a whole engine run; since
-# Phase 6 also inside CUDA graphs.
+# Phase 6 also inside CUDA graphs. With a tape of an earlier run in
+# $RUSTPORT_TRACE_DIR/replay/ it hands the reference that run's selections
+# instead (Phase 6, building block 1): the way to tell the scatter of the
+# selection from any other.
 #
 # Above the indexer budget the reference selects blocks nondeterministically
 # (torch.ops._C.persistent_topk on SM75, docs/rust-port/BEFUND-PHASE2.md). The
@@ -27,7 +30,16 @@
 #
 # The selection itself is unchanged; reading it back only waits for the
 # device. A failed write raises: a tape with a gap cannot be replayed.
+#
+# Replay: replay/rank<r>.bin is read in the order it was written. A call
+# outside a graph gets its record over the selection it just made. A graph
+# captured in such a process holds, behind each selection, copies from pinned
+# host memory of a record and of a flag, and takes the record where the flag is
+# set; the wrapper of replay() fills them. A call whose visible blocks are not
+# the record's raises: from there on the run is not the recorded one. Nothing
+# is written.
 # Test-time only; the Rust runtime does not use Python.
+import ctypes
 import importlib.abc
 import importlib.machinery
 import os
@@ -36,12 +48,17 @@ import sys
 _DIR = os.environ.get("RUSTPORT_TRACE_DIR")
 _MODULE = "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer"
 _MAGIC = 0x544F504B
+_REPLAY = _DIR is not None and os.path.isdir(os.path.join(_DIR, "replay"))
+_PINNED_BYTES = 64 << 20
 
 
 class _Tape:
     file = None
-    written = 0    # bytes in the tape so far
+    written = 0    # bytes in the tape so far; in a replay, bytes read
     graph = None   # the CUDAGraph being captured
+    source = None  # in a replay, the tape being read
+    pinned = None  # in a replay, host memory the graphs copy from: flag, records
+    used = 0       # int32 of it in use
 
 
 def position() -> int:
@@ -49,11 +66,43 @@ def position() -> int:
     return _Tape.written
 
 
+def _rank() -> int:
+    import torch
+
+    return torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+
+
+def _source():
+    if _Tape.source is None and os.path.exists(os.path.join(_DIR, "TOPK")):
+        _Tape.source = open(os.path.join(_DIR, "replay", f"rank{_rank()}.bin"), "rb")
+    return _Tape.source
+
+
+def _read(f, rows: int, width: int):
+    """The next record: visible blocks and selection, as int32 arrays."""
+    import numpy as np
+
+    size = 4 * (3 + rows + rows * width)
+    data = f.read(size)
+    if len(data) != size:
+        raise RuntimeError(f"rp_topk: the recorded run ends at byte {_Tape.written}")
+    flat = np.frombuffer(data, dtype="<i4")
+    if flat[:3].tolist() != [_MAGIC, rows, width]:
+        raise RuntimeError(f"rp_topk: at byte {_Tape.written} the recorded run has "
+                           f"{flat[1:3].tolist()}, this one {[rows, width]}")
+    _Tape.written += size
+    return flat[3:3 + rows], flat[3 + rows:].reshape(rows, width)
+
+
+def _same_visible(visible_blocks, recorded) -> None:
+    if visible_blocks.cpu().numpy().tolist() != recorded.tolist():
+        raise RuntimeError(f"rp_topk: up to byte {_Tape.written} the visible blocks are not "
+                           "the recorded run's")
+
+
 def _open():
     if _Tape.file is None and os.path.exists(os.path.join(_DIR, "TOPK")):
-        import torch
-
-        rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+        rank = _rank()
         out_dir = os.path.join(_DIR, "topk")
         os.makedirs(out_dir, exist_ok=True)
         # Unbuffered: the server ends by a signal.
@@ -82,6 +131,44 @@ def _record(f, visible_blocks, block_indices) -> None:
     _write(f, flat.numpy().astype("<i4", copy=False).tobytes())
 
 
+def _host_copy(dst, offset: int) -> None:
+    """Copies pinned host memory (offset in int32) to `dst` on the current
+    stream. Not Tensor.copy_: that would note a CUDA event for the host
+    allocator, and an event recorded in a capture cannot be asked later."""
+    import torch
+
+    code = _cudart().cudaMemcpyAsync(
+        ctypes.c_void_p(dst.data_ptr()), ctypes.c_void_p(_Tape.pinned.data_ptr() + 4 * offset),
+        ctypes.c_size_t(4 * dst.numel()), ctypes.c_int(1),
+        ctypes.c_void_p(torch.cuda.current_stream().cuda_stream))
+    if code != 0:
+        raise RuntimeError(f"rp_topk: cudaMemcpyAsync returned {code}")
+
+
+def _cudart():
+    import torch
+
+    return ctypes.CDLL(f"libcudart.so.{torch.version.cuda.split('.')[0]}")
+
+
+def _captured_replay(block_indices) -> int:
+    """Adds the override of one selection to the graph being captured; returns
+    the place of its record in the pinned memory."""
+    import torch
+
+    rows, width = block_indices.shape
+    offset = _Tape.used
+    if 4 * (offset + rows * width) > _PINNED_BYTES:
+        raise RuntimeError("rp_topk: no pinned memory left for the graphs' records")
+    _Tape.used += rows * width
+    flag = torch.empty((1,), dtype=torch.int32, device=block_indices.device)
+    record = torch.empty((rows, width), dtype=torch.int32, device=block_indices.device)
+    _host_copy(flag, 0)
+    _host_copy(record, offset)
+    block_indices.copy_(torch.where(flag != 0, record, block_indices))
+    return offset
+
+
 def _install_graphs() -> None:
     import torch
 
@@ -91,6 +178,9 @@ def _install_graphs() -> None:
     def recording_begin(self, *args, **kwargs):
         self._rp_topk = []
         _Tape.graph = self
+        if _REPLAY and _Tape.pinned is None:
+            _Tape.pinned = torch.zeros(_PINNED_BYTES // 4, dtype=torch.int32, pin_memory=True)
+            _Tape.used = 1
         return capture_begin(self, *args, **kwargs)
 
     def recording_end(self):
@@ -98,12 +188,25 @@ def _install_graphs() -> None:
         return capture_end(self)
 
     def recording_replay(self):
-        out = replay(self)
         copies = getattr(self, "_rp_topk", None)
-        if copies:
+        if copies and _REPLAY and (f := _source()) is not None:
+            # The graph's last run is over: the check below waited for it.
+            records = _Tape.pinned.numpy()
+            records[0] = 1
+            seen = []
+            for visible_blocks, block_indices, offset in copies:
+                visible, indices = _read(f, *block_indices.shape)
+                records[offset:offset + indices.size] = indices.reshape(-1)
+                seen.append(visible)
+            out = replay(self)
+            for (visible_blocks, _, _), visible in zip(copies, seen):
+                _same_visible(visible_blocks, visible)
+            return out
+        out = replay(self)
+        if copies and not _REPLAY:
             f = _open()
             if f is not None:
-                for visible_blocks, block_indices in copies:
+                for visible_blocks, block_indices, _ in copies:
                     _record(f, visible_blocks, block_indices)
         return out
 
@@ -124,8 +227,16 @@ def _install(module) -> None:
         if torch.cuda.is_current_stream_capturing():
             if _Tape.graph is None:
                 raise RuntimeError("rp_topk: a capture outside torch.cuda.CUDAGraph")
+            offset = _captured_replay(block_indices) if _REPLAY else None
             _Tape.graph._rp_topk.append((visible_blocks.detach().clone(),
-                                         block_indices.detach().clone()))
+                                         block_indices.detach().clone(), offset))
+            return out
+        if _REPLAY:
+            f = _source()
+            if f is not None:
+                visible, indices = _read(f, *block_indices.shape)
+                _same_visible(visible_blocks, visible)
+                block_indices.copy_(torch.from_numpy(indices.copy()))
             return out
         f = _open()
         if f is not None:

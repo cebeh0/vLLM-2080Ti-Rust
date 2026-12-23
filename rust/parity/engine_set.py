@@ -37,6 +37,10 @@ Loads:
             and long ones, then its document again with another question
   plp       one long prompt with prompt logprobs, alone and next to decodes,
             for a server with the profile's own KV cache size
+  short     the requests of main that stay within the QSA indexer budget and
+            whose samples do not depend on the global generator (Phase 6):
+            with speculative decoding a long request that scatters accepts
+            other drafts, which changes the steps the short ones run in
 
 Lengths: above the QSA indexer budget (2048 tokens of context) the reference
 is not deterministic (deviation A6), so a request whose prompt and max_tokens
@@ -300,8 +304,17 @@ def plp_load(b: Builder) -> None:
     b.add("prompt-logprobs-4k", "sampled", ids[1:], greedy(4, True, prompt_logprobs=20))
 
 
+def short_load(b: Builder) -> None:
+    main_load(b)
+    b.out = [(name, [r for r in reqs
+                     if r["prompt"] is not None
+                     and len(r["prompt"]) + r["body"]["max_tokens"] <= b.budget
+                     and (r["body"]["temperature"] == 0 or "seed" in r["body"])])
+             for name, reqs in b.out]
+
+
 LOADS = {"main": main_load, "tight": tight_load, "preempt": preempt_load,
-         "long": long_load, "plp": plp_load}
+         "long": long_load, "plp": plp_load, "short": short_load}
 # Seconds between the requests of a phase, for a load whose order of arrival
 # matters: sent at once, a short prompt overtakes a long one on its way in.
 SPACING = {"preempt": 0.3}

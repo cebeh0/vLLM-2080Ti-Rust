@@ -25,6 +25,11 @@ only with a seed). With --unseeded such a request may draw other tokens; up to
 and including the position where the tokens part, both runs saw the same
 context, so there the tokens both lists hold must have the same logprobs.
 
+Drafts: when both runs have a tape of the speculative decoding
+(probes/rp_spec.py), its steps must agree too: requests, input, drafts,
+accepted tokens and the next drafts. Without --exact a load with requests
+above the budget cannot pass: what they accept moves the steps of the others.
+
 Usage: engine_compare.py CANDIDATE_DIR REFERENCE_DIR [--exact] [--unseeded]
          [--budget 2048]
 Exit status 0 when everything that must be equal is.
@@ -67,8 +72,9 @@ def normalized(e: dict) -> dict:
     for key in ("new", "cached", "outs"):
         if key in out:
             out[key] = [{**r, "req": name(r["req"])} for r in out[key]]
-    if "tokens" in out:
-        out["tokens"] = [[name(r), n] for r, n in out["tokens"]]
+    for key in ("tokens", "spec"):
+        if key in out:
+            out[key] = [[name(r), n] for r, n in out[key]]
     for key in ("finished", "preempted", "reqs"):
         if key in out:
             out[key] = [name(r) for r in out[key]]
@@ -121,6 +127,39 @@ def compare_tapes(cand: list, ref: list) -> int:
         print(f"schedule: DIFFERENT length, candidate {len(a)}, reference {len(b)} events")
         return 1
     print("schedule: equal")
+    return 0
+
+
+def load_spec(run: str) -> list[dict] | None:
+    path = os.path.join(run, "trace", "spec", "rank0.jsonl")
+    if not os.path.exists(path):
+        return None
+    with open(path, encoding="utf-8") as f:
+        steps = [json.loads(line) for line in f]
+    # Graphs and the place in the selection tape are the run's own.
+    return [{**{k: v for k, v in s.items() if k not in ("graphs", "topk")},
+             "reqs": [name(r) for r in s["reqs"]]} for s in steps]
+
+
+def compare_spec(cand: list | None, ref: list | None) -> int:
+    if cand is None or ref is None:
+        return 0
+    drafted = sum(d for s in ref for d in s["drafts"])
+    refused = sum(n for s in ref for n in s["rejected"])
+    print(f"drafts: {len(ref)} steps, {drafted - refused} of {drafted} accepted")
+    for x, y in zip(cand, ref):
+        if x != y:
+            print(f"drafts: DIFFERENT from step {y['step']} on")
+            for i, req in enumerate(y["reqs"]):
+                keys = [k for k in y if k != "step" and (
+                    x["reqs"] != y["reqs"] or x[k][i] != y[k][i])]
+                if keys:
+                    print(f"  {req} at {y['computed'][i]} + {y['tokens'][i]} tokens: {', '.join(keys)}")
+            return 1
+    if len(cand) != len(ref):
+        print(f"drafts: DIFFERENT length, candidate {len(cand)}, reference {len(ref)} steps")
+        return 1
+    print("drafts: equal in every step")
     return 0
 
 
@@ -210,6 +249,7 @@ def main() -> int:
     ap.add_argument("--budget", type=int, default=2048)
     a = ap.parse_args()
     bad = compare_tapes(load_tape(a.candidate), load_tape(a.reference))
+    bad += compare_spec(load_spec(a.candidate), load_spec(a.reference))
     bad += compare_requests(load_requests(a.candidate), load_requests(a.reference), a)
     print("equal" if not bad else f"{bad} DIFFERENCES")
     return 1 if bad else 0
