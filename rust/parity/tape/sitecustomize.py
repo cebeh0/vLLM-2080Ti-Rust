@@ -34,7 +34,8 @@
 #     plan        first line of an execute_model step: the scheduler output
 #                 (new requests with prompt, sampling parameters and blocks
 #                 per KV-cache group, cached requests with new blocks, tokens
-#                 per request, finished requests, blocks to zero, copies)
+#                 per request, finished requests, blocks to zero, copies;
+#                 images of new requests, images to embed and to drop)
 #     slots       last line of it: the runner's slot of each request of the
 #                 step (req_states.req_id_to_index)
 #   tape/<label>/rank<r>/step<k>.trace.json   torch profiler trace (CPU ops
@@ -406,6 +407,28 @@ def _groups(block_ids) -> list | None:
     return None if block_ids is None else [list(g) for g in block_ids]
 
 
+def _features(features) -> list:
+    """A request's images: where their placeholders are, the key of their
+    embeddings in the encoder cache and their patch grid."""
+    out = []
+    for f in features:
+        grid = f.data["image_grid_thw"].data.tolist() if f.data is not None else None
+        out.append({"offset": f.mm_position.offset, "length": f.mm_position.length,
+                    "modality": f.modality, "identifier": f.identifier, "grid": grid})
+    return out
+
+
+def _encoder_plan(sched) -> dict:
+    """The images to embed in the step per request, and the embeddings to
+    drop from the encoder cache; nothing for a step without either."""
+    out = {}
+    if sched.scheduled_encoder_inputs:
+        out["encoder"] = [[req, list(ids)] for req, ids in sched.scheduled_encoder_inputs.items()]
+    if sched.free_encoder_mm_hashes:
+        out["free_encoder"] = list(sched.free_encoder_mm_hashes)
+    return out
+
+
 def _plan_event(rec, sched) -> None:
     """The step's plan as the scheduler handed it to the runner: new and
     cached requests with their blocks per KV-cache group, the tokens per
@@ -417,7 +440,8 @@ def _plan_event(rec, sched) -> None:
                   new=[{"req": r.req_id, "prompt": list(r.prompt_token_ids or []),
                         "prefill": len(r.prefill_token_ids or []),
                         "computed": r.num_computed_tokens, "blocks": _groups(r.block_ids),
-                        "params": _params(r.sampling_params)}
+                        "params": _params(r.sampling_params),
+                        **({"mm": _features(r.mm_features)} if r.mm_features else {})}
                        for r in sched.scheduled_new_reqs],
                   cached=[{"req": req, "computed": cached.num_computed_tokens[i],
                            "output": cached.num_output_tokens[i],
@@ -429,7 +453,8 @@ def _plan_event(rec, sched) -> None:
                   finished=sorted(sched.finished_req_ids or []),
                   zero=getattr(sched, "new_block_ids_to_zero", None),
                   copies=[[c.src_block_id, c.dst_block_id]
-                          for c in getattr(sched, "kv_cache_block_copies", None) or []])
+                          for c in getattr(sched, "kv_cache_block_copies", None) or []],
+                  **_encoder_plan(sched))
     except Exception as e:  # recording must not reach the reference
         rec.event("plan_error", repr(e))
 
