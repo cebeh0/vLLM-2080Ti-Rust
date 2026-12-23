@@ -17,15 +17,20 @@
 //! request's id reaches the worker with the plan after the one that
 //! reported its end.
 //!
+//! The embeddings of a prompt's images are computed in the step that gets to
+//! the image's first token, as far as the encoder's budget and cache
+//! ([`EncoderCacheManager`]) allow.
+//!
 //! [`SchedulerConfig`] has no way to express what the routes do not use:
 //! speculative decoding and its lookahead, KV and encoder connectors, LoRA,
-//! encoder inputs (images, Part C), structured output, streaming input,
-//! pause states, data-parallel prefill throttling, a prefill interval,
+//! images that are never split between steps, structured output, streaming
+//! input, pause states, data-parallel prefill throttling, a prefill interval,
 //! cache-aware admission, the adaptive threshold, the priority policy and
 //! synchronous scheduling. Requests never hold blocks while waiting, so
 //! the waiting queues of the reference that need connectors or streaming
 //! input are not carried either.
 
+mod images;
 mod output;
 mod stop;
 
@@ -37,6 +42,7 @@ pub use stop::{check_sequence_repetition, check_stop};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
+use crate::encoder_cache::EncoderCacheManager;
 use crate::kv::{
     AllocateArgs, GroupKind, KvBlocks, KvCacheConfig, KvCacheManager, KvError, ManagerConfig,
 };
@@ -92,6 +98,11 @@ pub struct SchedulerConfig {
     /// `scheduler_reserve_full_isl`: admit a waiting request only if its
     /// whole sequence fits in the cache.
     pub scheduler_reserve_full_isl: bool,
+    /// The most image embeddings a step computes
+    /// (`max_num_encoder_input_tokens`), and
+    pub max_num_encoder_input_tokens: usize,
+    /// the space for them, in embeddings. Both 0 without images.
+    pub encoder_cache_size: usize,
 }
 
 /// `math.lcm` of two block sizes.
@@ -117,6 +128,9 @@ pub struct Scheduler {
     mamba_align_block: Option<usize>,
     needs_kv_cache_zeroing: bool,
     kv: KvCacheManager,
+    encoder_cache: EncoderCacheManager,
+    /// Requests with an image whose identifier stands for another size.
+    encoder_mismatches: BTreeSet<String>,
     requests: HashMap<String, Request>,
     waiting: VecDeque<String>,
     running: Vec<String>,
@@ -200,6 +214,7 @@ impl Scheduler {
             align.then(|| mamba.iter().fold(1, |acc, &(_, size)| lcm(acc, size)));
         let needs_kv_cache_zeroing = kv_config.needs_kv_cache_zeroing;
         let kv = KvCacheManager::new(kv_config, settings)?;
+        let encoder_cache = EncoderCacheManager::new(config.encoder_cache_size);
         Ok(Self {
             config,
             max_model_len,
@@ -208,6 +223,8 @@ impl Scheduler {
             mamba_align_block,
             needs_kv_cache_zeroing,
             kv,
+            encoder_cache,
+            encoder_mismatches: BTreeSet::new(),
             requests: HashMap::new(),
             waiting: VecDeque::new(),
             running: Vec::new(),
@@ -242,6 +259,10 @@ impl Scheduler {
 
     pub fn kv_cache_manager(&self) -> &KvCacheManager {
         &self.kv
+    }
+
+    pub fn encoder_cache(&self) -> &EncoderCacheManager {
+        &self.encoder_cache
     }
 
     /// An unfinished request.
@@ -283,6 +304,15 @@ impl Scheduler {
             return Err(invalid(format!(
                 "request {} is not waiting",
                 req.request_id
+            )));
+        }
+        // The engine's check of a new request (`_validate_model_input`): such
+        // an image would never get its turn.
+        let most = (self.config.encoder_cache_size).min(self.config.max_num_encoder_input_tokens);
+        if let Some(image) = req.images().iter().find(|image| image.length > most) {
+            return Err(invalid(format!(
+                "request {}: an image of {} embeddings exceeds the encoder cache of {most}",
+                req.request_id, image.length
             )));
         }
         self.waiting.push_back(req.request_id.clone());
@@ -341,7 +371,9 @@ impl Scheduler {
     fn free_request(&mut self, request_id: &str) {
         self.finished_req_ids.insert(request_id.to_owned());
         self.kv.free(request_id);
-        self.requests.remove(request_id);
+        if let Some(req) = self.requests.remove(request_id) {
+            self.encoder_cache.free(&req);
+        }
     }
 
     /// `_preempt_request`: the request gives up its blocks and waits at the
@@ -359,6 +391,7 @@ impl Scheduler {
             )));
         }
         self.kv.free(request_id);
+        self.encoder_cache.free(req);
         req.status = RequestStatus::Preempted;
         req.num_computed_tokens = 0;
         req.num_stale_output_tokens = req.num_in_flight_tokens;
@@ -439,6 +472,8 @@ impl Scheduler {
         self.current_step += 1;
         let mut token_budget = self.max_num_scheduled_tokens;
         let mut input_budget = self.config.max_num_batched_tokens;
+        let mut encoder_budget = self.config.max_num_encoder_input_tokens;
+        let mut scheduled_encoder_inputs: Vec<(String, Vec<usize>)> = Vec::new();
         let mut scheduled_new: Vec<String> = Vec::new();
         let mut scheduled_running: Vec<String> = Vec::new();
         let mut num_preempted = 0usize;
@@ -493,6 +528,17 @@ impl Scheduler {
             if let Some(block_size) = self.mamba_align_block {
                 n = self.mamba_block_aligned_split(req, n, 0, block_size);
             }
+            let images = images::plan(
+                &mut self.encoder_cache,
+                req,
+                req.num_computed_tokens,
+                n,
+                encoder_budget,
+            );
+            if images.mismatch {
+                self.encoder_mismatches.insert(id.clone());
+            }
+            n = images.num_new_tokens;
             if n == 0 {
                 req_index += 1;
                 continue;
@@ -518,6 +564,11 @@ impl Scheduler {
             let Some(blocks) = new_blocks else {
                 break;
             };
+            if !images.inputs.is_empty() {
+                images::allocate(&mut self.encoder_cache, &self.requests[&id], &images);
+                encoder_budget = images.budget;
+                scheduled_encoder_inputs.push((id.clone(), images.inputs));
+            }
             scheduled_running.push(id.clone());
             new_blocks_of.insert(id.clone(), blocks);
             num_scheduled.push((id, n));
@@ -593,6 +644,33 @@ impl Scheduler {
                         break;
                     }
                 }
+                let images = images::plan(
+                    &mut self.encoder_cache,
+                    req,
+                    num_computed_tokens,
+                    n,
+                    encoder_budget,
+                );
+                if images.mismatch {
+                    self.encoder_mismatches.insert(id.clone());
+                }
+                n = images.num_new_tokens;
+                // Without chunks an image that has to wait holds back the
+                // whole prompt.
+                if !self.config.enable_chunked_prefill
+                    && !req.images().is_empty()
+                    && 0 < n
+                    && n < req.num_tokens() - num_computed_tokens
+                {
+                    self.encoder_cache.free(req);
+                    n = 0;
+                }
+                if n == 0 {
+                    // Its images have no space: the requests behind it go on.
+                    self.waiting.pop_front();
+                    skipped.push(id);
+                    continue;
+                }
                 let args = AllocateArgs {
                     num_new_computed_tokens: num_new_local_computed_tokens,
                     new_computed_blocks: hit_blocks.as_deref(),
@@ -603,7 +681,13 @@ impl Scheduler {
                     has_scheduled_reqs: !self.running.is_empty(),
                 };
                 if self.kv.allocate_slots(req, n, args)?.is_none() {
+                    self.encoder_cache.free(req);
                     break;
+                }
+                if !images.inputs.is_empty() {
+                    images::allocate(&mut self.encoder_cache, req, &images);
+                    encoder_budget = images.budget;
+                    scheduled_encoder_inputs.push((id.clone(), images.inputs));
                 }
                 // Counted at admission, and only for the first one.
                 if hit_blocks.is_some()
@@ -687,6 +771,8 @@ impl Scheduler {
             total_num_scheduled_tokens,
             preempted_req_ids: std::mem::take(&mut self.reset_preempted_req_ids),
             finished_req_ids: std::mem::take(&mut self.finished_req_ids),
+            scheduled_encoder_inputs,
+            free_encoder_mm_hashes: self.encoder_cache.take_freed(),
             new_block_ids_to_zero,
         };
 
@@ -713,7 +799,7 @@ impl Scheduler {
     /// Takes a step's output back (`update_from_output`): appends the
     /// sampled tokens, checks them for a stop, publishes the states the
     /// step completed and frees finished requests. Returns the outputs in
-    /// plan order.
+    /// plan order, then those of requests that cannot go on.
     pub fn update_from_output(
         &mut self,
         scheduler_output: &SchedulerOutput,
@@ -760,6 +846,10 @@ impl Scheduler {
                     .cloned()
                     .ok_or_else(|| invalid(format!("{id}: no sampled row {row}")))?
             };
+            // The step is done: images whose tokens are all in the KV cache
+            // are no longer needed.
+            let done = (req.num_computed_tokens).saturating_sub(req.num_output_placeholders);
+            self.encoder_cache.free_before(req, done);
             let status_before_stop = req.status;
             let mut stopped = false;
             if !new_token_ids.is_empty() {
@@ -808,7 +898,7 @@ impl Scheduler {
                     finish_reason,
                     stop_reason,
                     prefill_stats,
-                    row,
+                    row: Some(row),
                 });
             }
         }
@@ -817,6 +907,19 @@ impl Scheduler {
         }
         if !stopped_preempted.is_empty() {
             self.waiting.retain(|id| !stopped_preempted.contains(id));
+        }
+        let mismatches = std::mem::take(&mut self.encoder_mismatches);
+        let ids: Vec<&str> = mismatches.iter().map(String::as_str).collect();
+        let status = RequestStatus::FinishedError;
+        for request_id in self.finish_requests(&ids, status)? {
+            outputs.push(EngineCoreOutput {
+                request_id,
+                new_token_ids: Vec::new(),
+                finish_reason: status.finish_reason(),
+                stop_reason: None,
+                prefill_stats: None,
+                row: None,
+            });
         }
         Ok(outputs)
     }

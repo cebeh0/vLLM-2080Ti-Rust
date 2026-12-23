@@ -6,6 +6,8 @@
 //! (`vllm/v1/request.py`): its tokens, its progress, its block hashes and
 //! what the engine's stop check reads of its sampling parameters.
 
+use std::sync::Arc;
+
 use crate::kv::hash::{BlockHash, BlockHasher};
 
 /// `RequestStatus` of the reference, without the statuses of structured
@@ -137,11 +139,40 @@ pub enum StopReason {
     RepetitionDetected,
 }
 
+/// The tokens of the prompt that stand for an image (`MultiModalFeatureSpec`
+/// with its `PlaceholderRange`): one for each of its embeddings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptSpan {
+    /// What tells the image from others. Images with the same one share their
+    /// embeddings and the prefix cache.
+    pub identifier: Arc<str>,
+    /// The place of the first token.
+    pub offset: usize,
+    pub length: usize,
+}
+
+impl PromptSpan {
+    /// The place after the last token.
+    pub fn end(&self) -> usize {
+        self.offset + self.length
+    }
+
+    /// The first and the end of the spans, sorted by place, that have tokens
+    /// in `start..end` (`get_mm_features_in_window`).
+    pub fn in_window(spans: &[Self], start: usize, end: usize) -> std::ops::Range<usize> {
+        let low = spans.partition_point(|span| span.end() <= start);
+        let high = spans.partition_point(|span| span.offset < end);
+        low..high.max(low)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Request {
     pub request_id: String,
     all_token_ids: Vec<u32>,
     num_prompt_tokens: usize,
+    /// The images of the prompt, sorted by place.
+    images: Vec<PromptSpan>,
     /// Tokens whose KV is computed or scheduled (advanced at scheduling).
     pub num_computed_tokens: usize,
     /// Scheduled tokens whose step has not reported back yet (asynchronous
@@ -192,6 +223,7 @@ impl Request {
             request_id: request_id.into(),
             all_token_ids: prompt_token_ids,
             num_prompt_tokens,
+            images: Vec::new(),
             num_computed_tokens: 0,
             num_in_flight_tokens: 0,
             num_output_placeholders: 0,
@@ -213,6 +245,14 @@ impl Request {
         req
     }
 
+    /// The request with the images of its prompt, sorted by place.
+    pub fn with_images(mut self, images: Vec<PromptSpan>) -> Self {
+        self.images = images;
+        self.block_hashes.clear();
+        self.update_block_hashes();
+        self
+    }
+
     /// Appends sampled tokens and hashes the blocks they complete.
     pub fn append_output_token_ids(&mut self, token_ids: &[u32]) {
         self.all_token_ids.extend_from_slice(token_ids);
@@ -224,6 +264,7 @@ impl Request {
             let new = hasher.hash_new_blocks(
                 &self.all_token_ids,
                 &self.block_hashes,
+                &self.images,
                 self.cache_salt.as_deref(),
             );
             self.block_hashes.extend(new);
@@ -240,6 +281,10 @@ impl Request {
 
     pub fn num_output_tokens(&self) -> usize {
         self.all_token_ids.len() - self.num_prompt_tokens
+    }
+
+    pub fn images(&self) -> &[PromptSpan] {
+        &self.images
     }
 
     pub fn all_token_ids(&self) -> &[u32] {

@@ -5,19 +5,22 @@
 //! The scheduler side of the engine, after the reference's `vllm/v1/core`
 //! and `vllm/v1/request.py`: requests and their block hashes, the KV-cache
 //! manager (block pool with free queue and LRU, the hybrid coordinator,
-//! prefix caching and Mamba `align`), Phase 5, Baustein 3, and the
-//! scheduler with its stop checks, Baustein 4.
+//! prefix caching and Mamba `align`), Phase 5, Baustein 3, the scheduler with
+//! its stop checks, Baustein 4, and the image embeddings the worker holds,
+//! Baustein 13.
 //!
 //! Pure CPU bookkeeping: nothing here touches the GPU. The runner gets the
 //! block ids this crate hands out and moves the states between them.
 
+pub mod encoder_cache;
 pub mod kv;
 pub mod request;
 pub mod sched;
 
+pub use encoder_cache::EncoderCacheManager;
 pub use kv::{AllocateArgs, ComputedBlocks, KvCacheManager, KvError};
 pub use request::{
-    prefix_cache_hit_limit, FinishReason, PrefillStats, RepetitionDetection, Request,
+    prefix_cache_hit_limit, FinishReason, PrefillStats, PromptSpan, RepetitionDetection, Request,
     RequestStatus, StopParams, StopReason,
 };
 pub use sched::{

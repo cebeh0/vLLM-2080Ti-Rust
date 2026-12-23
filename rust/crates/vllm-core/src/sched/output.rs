@@ -7,6 +7,7 @@
 //! sampled tokens) and what the engine core returns (`EngineCoreOutput`).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use crate::kv::{KvBlocks, NewBlockIds};
 use crate::request::{FinishReason, PrefillStats, StopReason};
@@ -49,6 +50,11 @@ pub struct SchedulerOutput {
     pub preempted_req_ids: BTreeSet<String>,
     /// Requests finished since the last plan; the worker drops their state.
     pub finished_req_ids: BTreeSet<String>,
+    /// The images whose embeddings this step computes: requests in plan
+    /// order, each with the places of the images among its own.
+    pub scheduled_encoder_inputs: Vec<(String, Vec<usize>)>,
+    /// The embeddings the worker drops (`free_encoder_mm_hashes`).
+    pub free_encoder_mm_hashes: Vec<Arc<str>>,
     /// Attention blocks allocated in this step, to be zeroed before use;
     /// `None` when there are none or the cache needs no zeroing.
     pub new_block_ids_to_zero: Option<NewBlockIds>,
@@ -78,6 +84,6 @@ pub struct EngineCoreOutput {
     /// `new_token_ids.len()` sample logprobs of the row
     /// (`logprobs.slice_request`). Prompt logprobs come only with the
     /// row's first sampled token (the worker returns no partial prefill
-    /// output).
-    pub row: usize,
+    /// output). `None` for a request that ends without a step of its own.
+    pub row: Option<usize>,
 }

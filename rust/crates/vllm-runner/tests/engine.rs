@@ -361,7 +361,7 @@ impl StepHooks for Recorder {
             })
             .collect();
         self.events.push(json!({
-            "ev": "schedule", "step": step, "out": plan_json(plan), "sampled": sampled,
+            "ev": "schedule", "step": step, "out": plan_json(plan, false), "sampled": sampled,
             "state": state_json(scheduler),
         }));
         self.preemptions += plan.preempted_req_ids.len();

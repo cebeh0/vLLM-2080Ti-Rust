@@ -14,8 +14,9 @@ use std::path::Path;
 use serde_json::{json, Value as Json};
 use vllm_core::kv::NewBlockIds;
 use vllm_core::{
-    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, KvCacheManager, RepetitionDetection,
-    Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput, StopParams, StopReason,
+    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, KvCacheManager, PromptSpan,
+    RepetitionDetection, Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput,
+    StopParams, StopReason,
 };
 
 use super::{ids_of, seg_token, splitmix64, usize_of};
@@ -26,6 +27,19 @@ pub const ROUTES: [&str; 5] = ["4x262K", "3x300K", "2x524K", "1x1M", "4x262K-noc
 /// NVFP4 KV, a pool per group: the route, and with two sequences.
 pub const GROUP_POOL_RUN: &str = "p5-scheduler-pools";
 pub const GROUP_POOL_ROUTES: [&str; 2] = ["1x208K-nvfp4kv", "2x208K-nvfp4kv"];
+
+/// Requests with images, on every route.
+pub const IMAGES_RUN: &str = "p5-scheduler-images";
+pub const IMAGES_ROUTES: [&str; 5] = [
+    "4x262K",
+    "2x524K",
+    "1x1M",
+    "4x262K-nocache",
+    "2x208K-nvfp4kv",
+];
+
+/// The driver's `IMAGE_TOKEN`.
+const IMAGE_TOKEN: u32 = 9;
 
 /// `out_token` of the driver: the fake worker's `k`-th sampled token.
 pub fn out_token(seed: u64, k: u64) -> u32 {
@@ -53,6 +67,8 @@ pub struct Spec {
     /// The conversation so far: another request's prompt and its first
     /// sampled tokens precede the segments.
     pub prefix_of: Option<(String, usize)>,
+    /// The images among the segments, their places from the first of these.
+    pub images: Vec<PromptSpan>,
 }
 
 pub fn opt_count(v: &Json) -> Option<usize> {
@@ -102,6 +118,14 @@ impl Spec {
                 let p = r["prefix_of"].as_array().unwrap();
                 (p[0].as_str().unwrap().to_owned(), usize_of(&p[1]))
             }),
+            images: (r.get("images").and_then(Json::as_array).into_iter())
+                .flatten()
+                .map(|image| PromptSpan {
+                    identifier: image[0].as_str().unwrap().into(),
+                    offset: usize_of(&image[1]),
+                    length: usize_of(&image[2]),
+                })
+                .collect(),
         }
     }
 
@@ -128,12 +152,32 @@ impl Spec {
             tokens = prev.prompt(specs, stop_token, eos_token);
             tokens.extend((0..*num_outputs).map(|k| prev.token(k, stop_token, eos_token)));
         }
+        let start = tokens.len();
         tokens.extend(
             self.segments
                 .iter()
                 .flat_map(|&(seed, len)| (0..len as u64).map(move |i| seg_token(seed, i))),
         );
+        for image in &self.images {
+            tokens[start + image.offset..start + image.end()].fill(IMAGE_TOKEN);
+        }
         tokens
+    }
+
+    /// The driver's `full_images`.
+    pub fn all_images(&self, specs: &[Spec], stop_token: u32, eos_token: u32) -> Vec<PromptSpan> {
+        let mut images = Vec::new();
+        let mut start = 0;
+        if let Some((rid, num_outputs)) = &self.prefix_of {
+            let prev = specs.iter().find(|s| &s.id == rid).unwrap();
+            images = prev.all_images(specs, stop_token, eos_token);
+            start = prev.prompt(specs, stop_token, eos_token).len() + num_outputs;
+        }
+        images.extend(self.images.iter().map(|image| PromptSpan {
+            offset: start + image.offset,
+            ..image.clone()
+        }));
+        images
     }
 
     /// What the driver's request checks for a stop.
@@ -169,6 +213,7 @@ impl Spec {
             self.hit_limit(),
             sched.kv_cache_manager().block_hasher(),
         )
+        .with_images(self.all_images(specs, stop_token, eos_token))
     }
 }
 
@@ -179,6 +224,7 @@ pub fn finished_status(reason: Option<FinishReason>) -> &'static str {
         Some(FinishReason::Length) => "FINISHED_LENGTH_CAPPED",
         Some(FinishReason::Repetition) => "FINISHED_REPETITION",
         Some(FinishReason::Abort) => "FINISHED_ABORTED",
+        Some(FinishReason::Error) => "FINISHED_ERROR",
         other => panic!("unexpected finish {other:?}"),
     }
 }
@@ -217,9 +263,10 @@ pub fn status_name(s: RequestStatus) -> &'static str {
     }
 }
 
-/// The driver's `summarize` of a plan.
-pub fn plan_json(out: &SchedulerOutput) -> Json {
-    json!({
+/// The driver's `summarize` of a plan, with what it says of images if the
+/// load has any.
+pub fn plan_json(out: &SchedulerOutput, images: bool) -> Json {
+    let mut plan = json!({
         "tokens": out.num_scheduled_tokens.iter().map(|(id, n)| json!([id, n])).collect::<Vec<_>>(),
         "total": out.total_num_scheduled_tokens,
         "new": out.scheduled_new_reqs.iter().map(|r| {
@@ -231,7 +278,12 @@ pub fn plan_json(out: &SchedulerOutput) -> Json {
         "finished": out.finished_req_ids,
         "preempted": out.preempted_req_ids,
         "zero": out.new_block_ids_to_zero.as_ref().map(zero_json),
-    })
+    });
+    if images {
+        plan["encoder"] = json!(out.scheduled_encoder_inputs);
+        plan["free_encoder"] = (out.free_encoder_mm_hashes.iter().map(|hash| &**hash)).collect();
+    }
+    plan
 }
 
 /// The blocks to zero: a list, or with a pool per group one per group that
@@ -258,7 +310,8 @@ fn free_json(mgr: &KvCacheManager) -> Json {
     json!(free)
 }
 
-/// The driver's `state` of the scheduler.
+/// The driver's `state` of the scheduler, with the encoder cache if there is
+/// one.
 pub fn state_json(sched: &Scheduler) -> Json {
     let reqs: serde_json::Map<String, Json> = sched
         .requests()
@@ -278,12 +331,18 @@ pub fn state_json(sched: &Scheduler) -> Json {
             )
         })
         .collect();
-    json!({
+    let mut state = json!({
         "running": sched.running(),
         "waiting": sched.waiting().collect::<Vec<_>>(),
         "reqs": reqs,
         "free": free_json(sched.kv_cache_manager()),
-    })
+    });
+    let cache = sched.encoder_cache();
+    if cache.size() > 0 {
+        let (free, reclaimable) = cache.space();
+        state["encoder"] = json!([free, reclaimable, cache.freeable().collect::<Vec<_>>()]);
+    }
+    state
 }
 
 pub fn stop_reason_json(r: Option<StopReason>) -> Json {
@@ -323,6 +382,7 @@ pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
     }
     assert_eq!(cfg["scheduler_cls"], "AsyncScheduler");
     assert_eq!(cfg["async_scheduling"], true);
+    let images = |key: &str| s.get(key).map_or(0, usize_of);
     let max_num_seqs = usize_of(&s["max_num_running_reqs"]);
     let active = usize_of(&s["max_num_active_reqs"]);
     SchedulerConfig {
@@ -333,6 +393,8 @@ pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
         long_prefill_token_threshold: threshold,
         enable_chunked_prefill: s["enable_chunked_prefill"].as_bool().unwrap(),
         scheduler_reserve_full_isl: s["scheduler_reserve_full_isl"].as_bool().unwrap(),
+        max_num_encoder_input_tokens: images("max_num_encoder_input_tokens"),
+        encoder_cache_size: images("encoder_cache_size"),
     }
 }
 
@@ -342,6 +404,8 @@ pub struct Tally {
     pub steps: usize,
     pub events: usize,
     pub preemptions: usize,
+    /// Images computed.
+    pub images: usize,
     pub finishes: BTreeMap<String, usize>,
 }
 
@@ -351,6 +415,7 @@ impl Tally {
         self.steps += other.steps;
         self.events += other.events;
         self.preemptions += other.preemptions;
+        self.images += other.images;
         for (k, v) in other.finishes {
             *self.finishes.entry(k).or_default() += v;
         }

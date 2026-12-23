@@ -31,11 +31,19 @@ launcher sets with DFlash (2560, from TP4 512). With a pool per group
 small group pools (`group_pool_scenarios`), and the states hold every pool's
 free blocks.
 
+GOLDEN_IMAGES=1 runs loads of requests with images instead
+(`image_scenarios`, Baustein 13): only where an image is, its size and its
+identifier matter here. The plans then also hold the images to encode and the
+embeddings to drop, and the states the space in the encoder cache and what
+nobody refers to there.
+
 Writes OUT/config.json and OUT/<scenario>.json.
 
 Test-time only; the Rust runtime does not use Python.
 """
 import json
+import os
+import random
 import sys
 from collections import Counter, deque
 from pathlib import Path
@@ -64,6 +72,10 @@ THRESHOLD_SCENARIOS = ("chunks_and_decode", "twins_same_step", "junction", "conc
 DEFAULTS = {"eos_at": None, "repeat": None, "min_tokens": 0, "repetition": None,
             "ignore_eos": False, "prompt_logprobs": None, "prompt_logprob_start": None,
             "abort_at": None, "prefix_of": None}
+IMAGES = os.environ.get("GOLDEN_IMAGES") == "1"
+# The token that stands for an image, as often as it has embeddings: prompts
+# with different images of one size have the same tokens.
+IMAGE_TOKEN = 9
 
 
 def sreq(rid, segments, max_tokens, *, seed, at=None, after=None, salt=None, stop_at=None,
@@ -152,6 +164,133 @@ def scheduler_scenarios(max_num_seqs, max_model_len):
     return out
 
 
+def ireq(rid, parts, max_tokens, **extra):
+    """A request whose prompt is made of `parts`: (seed, length) of text, or
+    (identifier, tokens) of an image."""
+    segments, images, at = [], [], 0
+    for what, length in parts:
+        if isinstance(what, str):
+            images.append([what, at, length])
+        segments.append((0 if isinstance(what, str) else what, length))
+        at += length
+    return {**sreq(rid, segments, max_tokens, **extra), "images": images}
+
+
+def image_scenarios(max_num_seqs, budget):
+    """Loads of requests with images. A step computes at most `budget`
+    embeddings, and the cache holds as many."""
+    big = min(1024, budget // 2)
+    out = []
+
+    def add(name, requests, num_blocks=None, threshold=0):
+        out.append({"name": name, "num_blocks": num_blocks, "threshold": threshold,
+                    "requests": requests})
+
+    # More images than a step computes, one of them twice, then the same
+    # prompt again, with another image in the third place, and salted.
+    many = [(400, 30)] + [(f"m{i}", big) for i in range(5)] + [(401, 7), ("m1", big), (402, 900)]
+    other = [("n2", big) if part[0] == "m2" else part for part in many]
+    add("many", [
+        ireq("a0", many, 6, at=0, seed=300),
+        ireq("a1", many, 6, after="a0", seed=301),
+        ireq("a2", other, 6, after="a1", seed=302),
+        ireq("a3", many, 6, after="a2", seed=303, salt="s"),
+        sreq("a4", [(403, 700)], 40, at=1, seed=304),
+    ])
+    # The same images in requests at the same time, and none in between.
+    add("shared", [
+        ireq("b0", [(410, 100), ("x", 300), (411, 50), ("y", 200)], 12, at=0, seed=310),
+        ireq("b1", [(412, 90), ("y", 200), ("x", 300), (413, 40)], 12, at=0, seed=311),
+        ireq("b2", [("x", 300), ("x", 300), ("x", 300)], 5, at=1, seed=312),
+        sreq("b3", [(414, 2500)], 9, at=1, seed=313),
+        ireq("b4", [("x", 300), (415, 3 * B), ("y", 200)], 5, at=2, seed=314),
+    ])
+    # A prefix hit that ends inside an image whose embedding is gone, and one
+    # that ends inside an image there is no budget for.
+    long = [(420, B - 500), ("p", big), (421, 100)]
+    add("hit_inside", [
+        ireq("c0", long, 4, at=0, seed=320),
+        ireq("c1", [("q0", big), ("q1", big), ("q2", budget - big)], 4, after="c0", seed=321),
+        ireq("c2", long, 4, after="c1", seed=322),
+        ireq("c3", [("q3", big), ("q4", budget - big)], 4, after="c2", seed=323),
+        ireq("c4", long, 4, after="c2", seed=324),
+        ireq("c5", [(422, 40), ("q5", big)], 4, after="c2", seed=325),
+    ])
+    # The cache is full of what running requests still need: requests wait,
+    # and those behind them go on.
+    full = [(430, B - 60)] + [(f"r{i}", big) for i in range(budget // big)]
+    add("full_cache", [
+        ireq("d0", full, 8, at=0, seed=330),
+        ireq("d1", [("s0", budget), (431, 60)], 8, at=0, seed=331),
+        ireq("d2", [(432, 20), ("s1", 64), (433, 60)], 8, at=1, seed=332),
+        sreq("d3", [(434, 900)], 30, at=1, seed=333),
+        ireq("d4", [(435, 3 * B), ("s2", budget), (436, 5)], 8, at=2, seed=334),
+        ireq("d5", [("s0", budget), (437, 10)], 8, at=3, seed=335),
+    ])
+    # Conversations: every turn repeats the images of the ones before.
+    add("turns", [
+        ireq("e0", [(440, 60), ("t0", big), (441, 30)], 40, at=0, seed=340),
+        ireq("e1", [(442, 200), ("t1", 500), (443, 20)], 50, after="e0", seed=341,
+             prefix_of=["e0", 40]),
+        ireq("e2", [(444, 10), ("t0", big), (445, 20)], 30, after="e1", seed=342,
+             prefix_of=["e1", 50]),
+        ireq("e3", [(446, 900)], 10, after="e2", seed=343, prefix_of=["e2", 30]),
+    ])
+    # An identifier that comes back with another size: the request ends with
+    # an error, while others run.
+    add("mismatch", [
+        sreq("f0", [(450, 600)], 60, at=0, seed=350),
+        ireq("f1", [("u", 256), (451, 300)], 6, at=1, seed=351),
+        ireq("f2", [(452, 40), ("u", 128), (453, 30)], 6, after="f1", seed=352),
+        ireq("f3", [("w", 100), (454, 10), ("w", 64)], 6, at=2, seed=353),
+        ireq("f4", [(455, 40), ("u", 256), (456, 30)], 6, after="f2", seed=354),
+        ireq("f5", [(457, budget + 100), ("v", 64), ("v", 65)], 6, after="f2", seed=355),
+    ])
+    # Aborts while images wait, are computed and are done.
+    add("aborts", [
+        ireq("g0", full, 20, at=0, seed=360, abort_at=2),
+        ireq("g1", [("r0", big), ("z", big), (460, 80)], 20, at=0, seed=361, abort_at=1),
+        ireq("g2", [("r0", big), (461, 80)], 20, at=1, seed=362, abort_at=9),
+        ireq("g3", [("z", big), (462, 800)], 5, at=2, seed=363),
+    ])
+    # Preemption: the images are computed again, or are still there.
+    tight = [ireq(f"h{n}", [(470 + n, 6 * B), (f"k{n}", big), (480 + n, 2 * B - big - 5),
+                            ("k", 200), (485 + n, 60)], 90, at=n, seed=370 + n)
+             for n in range(4)]
+    add("preempt", tight, num_blocks=46)
+    for thr in THRESHOLDS:
+        add(f"many@{thr}", out[0]["requests"], threshold=thr)
+        add(f"preempt@{thr}", tight, num_blocks=46, threshold=thr)
+    # Drawn at random: images from a small set that comes back often, up to
+    # nine in a prompt, with prefixes in common.
+    for n in range(24):
+        rng = random.Random(9000 + n)
+        sizes = {f"i{k}": rng.choice([64, 100, 256, 300, 777, 1024, rng.randint(64, 1024)])
+                 for k in range(rng.choice([4, 10, 40]))}
+        names = sorted(sizes)
+        heads = [[(500 + k, rng.randint(1, 3 * B))]
+                 + [(im, sizes[im]) for im in rng.choices(names, k=rng.randint(0, 2))]
+                 for k in range(3)]
+        requests = []
+        for k in range(rng.randint(3, 12)):
+            parts = list(rng.choice(heads)) if rng.random() < 0.6 else []
+            for i in range(rng.choice([0, 1, 2, 3, 7])):
+                if rng.random() < 0.7:
+                    parts.append((1000 * n + 10 * k + i + 600, rng.randint(1, 600)))
+                image = rng.choice(names)
+                parts.append((image, sizes[image]))
+            parts.append((1000 * n + 10 * k + 609, rng.randint(1, 2 * B)))
+            when = {"at": rng.randint(0, 25)}
+            if requests and rng.random() < 0.2:
+                when = {"after": rng.choice(requests)["id"]}
+            elif rng.random() < 0.15:
+                when["abort_at"] = when["at"] + rng.randint(0, 12)
+            requests.append(ireq(f"r{k}", parts, rng.randint(1, 60), seed=1000 * n + k, **when))
+        add(f"random{n:02}", requests, num_blocks=rng.choice([None, None, 40, 60]),
+            threshold=rng.choice([0, 0, 512, 1024, 2560]))
+    return [sc for sc in out if max_num_seqs > 1 or not sc["name"].startswith("preempt")]
+
+
 def group_pool_scenarios(scenarios, config):
     """The loads for a pool per group: those that keep the route's counts,
     and with more than one sequence some whose pools hold less than the
@@ -207,7 +346,22 @@ def full_prompt(spec, specs):
         rid, num_outputs = spec["prefix_of"]
         prev = specs[rid]
         tokens = full_prompt(prev, specs) + [fake_token(prev, k) for k in range(num_outputs)]
-    return tokens + prompt_tokens(spec["segments"])
+    prompt = prompt_tokens(spec["segments"])
+    for _, offset, length in spec.get("images", ()):
+        prompt[offset:offset + length] = [IMAGE_TOKEN] * length
+    return tokens + prompt
+
+
+def full_images(spec, specs):
+    """The images of the prompt, those of the conversation so far first
+    (Rust: same)."""
+    images, start = [], 0
+    if spec["prefix_of"] is not None:
+        prev = specs[spec["prefix_of"][0]]
+        images = full_images(prev, specs)
+        start = len(full_prompt(spec, specs)) - sum(n for _, n in spec["segments"])
+    return images + [[name, start + offset, length]
+                     for name, offset, length in spec.get("images", ())]
 
 
 def blocks(groups):
@@ -215,8 +369,10 @@ def blocks(groups):
 
 
 def summarize(out):
-    assert not out.scheduled_spec_decode_tokens and not out.scheduled_encoder_inputs
-    assert not out.kv_cache_block_copies
+    assert not out.scheduled_spec_decode_tokens and not out.kv_cache_block_copies
+    assert IMAGES or not out.scheduled_encoder_inputs and not out.free_encoder_mm_hashes
+    encoder = {"encoder": [[rid, list(ids)] for rid, ids in out.scheduled_encoder_inputs.items()],
+               "free_encoder": list(out.free_encoder_mm_hashes)} if IMAGES else {}
     cached = out.scheduled_cached_reqs
     return {
         "tokens": [[rid, n] for rid, n in out.num_scheduled_tokens.items()],
@@ -230,6 +386,7 @@ def summarize(out):
         "finished": sorted(out.finished_req_ids),
         "preempted": sorted(out.preempted_req_ids or ()),
         "zero": out.new_block_ids_to_zero,
+        **encoder,
     }
 
 
@@ -250,7 +407,10 @@ def state(sched):
                   r.num_output_placeholders, r.num_stale_output_tokens, r.num_preemptions,
                   r.is_prefill_chunk]
             for rid, r in sched.requests.items()}
-    return {"running": [r.request_id for r in sched.running],
+    cache = sched.encoder_cache_manager
+    encoder = {"encoder": [cache.num_free_slots, cache.num_freeable_slots, list(cache.freeable)]} \
+        if IMAGES else {}
+    return {**encoder, "running": [r.request_id for r in sched.running],
             "waiting": [r.request_id for r in sched.waiting], "reqs": reqs,
             "free": free_blocks(sched.kv_cache_manager)}
 
@@ -328,6 +488,8 @@ def run_scenario(sc, eng, make_request, route):
                 stats["preemptions"] += len(summary["preempted"])
                 stats["max_batch"] = max(stats["max_batch"], len(req_ids))
                 stats["empty_steps"] += out.total_num_scheduled_tokens == 0
+                stats["images"] += sum(map(len, out.scheduled_encoder_inputs.values()))
+                stats["dropped"] += len(out.free_encoder_mm_hashes)
                 chunk_sizes.update(n for _, n in summary["tokens"] if n > 1)
                 executed = out.total_num_scheduled_tokens > 0
                 output = ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled) \
@@ -399,6 +561,9 @@ def scheduler_record(probe):
         "hash_block_size": probe.hash_block_size,
         "num_hash_lookahead_tokens": probe.num_hash_lookahead_tokens,
         "needs_kv_cache_zeroing": probe.needs_kv_cache_zeroing,
+        **({"max_num_encoder_input_tokens": probe.max_num_encoder_input_tokens,
+            "encoder_cache_size": probe.encoder_cache_manager.cache_size,
+            "image_token": IMAGE_TOKEN} if IMAGES else {}),
         "eos_token": EOS_TOKEN,
         "stop_token": STOP_TOKEN,
     }
@@ -408,6 +573,7 @@ def main() -> int:
     args = engine_args_parser(__doc__).parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
     from vllm.sampling_params import RepetitionDetectionParams, SamplingParams
     from vllm.v1.request import Request
 
@@ -428,7 +594,11 @@ def main() -> int:
                                     ignore_eos=spec["ignore_eos"], **extra)
             # The input processor sets the tokenizer's eos.
             params.update_from_generation_config({}, EOS_TOKEN)
+            images = [MultiModalFeatureSpec(data=None, modality="image", identifier=name,
+                                            mm_position=PlaceholderRange(offset, length))
+                      for name, offset, length in full_images(spec, specs)]
             return Request(request_id=spec["id"], prompt_token_ids=full_prompt(spec, specs),
+                           mm_features=images or None,
                            sampling_params=params, pooling_params=None, arrival_time=0.0,
                            cache_salt=spec["salt"], block_hasher=eng.hasher)
 
@@ -439,7 +609,11 @@ def main() -> int:
 
         only = {s for s in args.only.split(",") if s}
         scenarios = scheduler_scenarios(args.max_num_seqs, args.max_model_len)
-        if config["num_blocks_per_group"] is not None:
+        if IMAGES:
+            scenarios = image_scenarios(args.max_num_seqs, eng.probe.max_num_encoder_input_tokens)
+            if config["num_blocks_per_group"] is not None:
+                scenarios = [sc for sc in scenarios if sc["num_blocks"] is None]
+        elif config["num_blocks_per_group"] is not None:
             scenarios = group_pool_scenarios(scenarios, config)
         for sc in scenarios:
             if only and sc["name"] not in only:

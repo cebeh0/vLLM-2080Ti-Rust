@@ -191,6 +191,8 @@ pub fn scheduler_config(
         long_prefill_token_threshold,
         enable_chunked_prefill: true,
         scheduler_reserve_full_isl: true,
+        max_num_encoder_input_tokens: 0,
+        encoder_cache_size: 0,
     })
 }
 
@@ -650,11 +652,23 @@ impl<E: StepExecutor> EngineCore<E> {
         hooks.updated(done.step, &core_outputs, &self.scheduler);
         let mut outputs = Vec::with_capacity(core_outputs.len());
         for o in core_outputs {
-            let row = done.rows.get_mut(o.row).ok_or_else(|| {
-                Error::new(format!(
-                    "output of {} from missing row {}",
-                    o.request_id, o.row
-                ))
+            let Some(row) = o.row else {
+                // It ended without a step: an error of the request.
+                self.requests.remove(&o.request_id);
+                outputs.push(RequestOutput {
+                    request_id: o.request_id,
+                    new_token_ids: Vec::new(),
+                    finish_reason: o.finish_reason,
+                    stop_reason: o.stop_reason,
+                    prefill_stats: o.prefill_stats,
+                    logprobs: Vec::new(),
+                    prompt_logprobs: None,
+                    records: Vec::new(),
+                });
+                continue;
+            };
+            let row = done.rows.get_mut(row).ok_or_else(|| {
+                Error::new(format!("output of {} from missing row {row}", o.request_id))
             })?;
             if row.id != o.request_id {
                 return Err(Error::new(format!(

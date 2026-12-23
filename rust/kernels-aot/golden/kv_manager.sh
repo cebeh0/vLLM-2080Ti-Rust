@@ -14,7 +14,8 @@
 #   GOLDEN_KV_DTYPE=nvfp4 plans the cache of the NVFP4-KV route (a pool per
 #   group; num_blocks is not used), with the environment docker_runtime.sh
 #   sets for it and its chunks of 2,048 tokens.
-#   GOLDEN_SCRIPT=scheduler.py runs the scheduler goldens instead (scheduler.sh).
+#   GOLDEN_SCRIPT=scheduler.py runs the scheduler goldens instead (scheduler.sh),
+#   with GOLDEN_IMAGES=1 its loads of requests with images.
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
 #   env.txt, <route>.log, out/<route>/{config.json,<scenario>.json}
 set -euo pipefail
@@ -48,7 +49,7 @@ for SPEC in "$@"; do
   used=$(nvidia-smi --id="$GPU" --query-gpu=memory.used --format=csv,noheader,nounits)
   (( used < 300 )) || { echo "GPU $GPU busy (${used} MiB)" >&2; exit 3; }
   docker run --rm --gpus "\"device=$GPU\"" --ipc=host --network host --user "$(id -u):$(id -g)" \
-    -e HOME=/tmp -e VLLM_SM75_PREFER_HUMMING=1 -e VLLM_KV_CACHE_LAYOUT=BLNHC \
+    -e HOME=/tmp -e GOLDEN_IMAGES="${GOLDEN_IMAGES:-0}" -e VLLM_SM75_PREFER_HUMMING=1 -e VLLM_KV_CACHE_LAYOUT=BLNHC \
     ${KV_ENV[@]+"${KV_ENV[@]}"} \
     --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \

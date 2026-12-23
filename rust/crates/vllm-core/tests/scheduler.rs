@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use common::sched::{
     context, finished_status, outputs_json, plan_json, scheduler_config, state_json, Spec, Tally,
-    GROUP_POOL_ROUTES, GROUP_POOL_RUN, ROUTES, RUN,
+    GROUP_POOL_ROUTES, GROUP_POOL_RUN, IMAGES_ROUTES, IMAGES_RUN, ROUTES, RUN,
 };
 use common::{configs, golden_dir, group_counts, read_json, usize_of};
 use serde_json::{json, Value as Json};
@@ -58,6 +58,7 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
         usize_of(&s["eos_token"]) as u32,
     );
 
+    let images = sched.encoder_cache().size() > 0;
     let specs: Vec<Spec> = golden["requests"]
         .as_array()
         .unwrap()
@@ -156,11 +157,14 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
                 sampled.push(vec![spec_of(id).token(k, stop_token, eos_token)]);
             }
             check(json!({
-                "ev": "schedule", "step": step, "out": plan_json(&out),
+                "ev": "schedule", "step": step, "out": plan_json(&out, images),
                 "sampled": req_ids.iter().zip(&sampled).map(|(id, t)| json!([id, t])).collect::<Vec<_>>(),
                 "state": state_json(&sched),
             }));
             tally.preemptions += out.preempted_req_ids.len();
+            tally.images += (out.scheduled_encoder_inputs.iter())
+                .map(|(_, inputs)| inputs.len())
+                .sum::<usize>();
             for id in &out.preempted_req_ids {
                 *preempted.entry(id.clone()).or_default() += 1;
             }
@@ -243,6 +247,15 @@ fn scheduler_matches_reference_with_a_pool_per_group() {
     assert!(total.preemptions > 0, "no load reached a group's limit");
 }
 
+/// Requests with images: which embeddings a step computes and which the
+/// worker drops, what has to wait for them, and images in the prefix cache.
+#[test]
+fn scheduler_matches_reference_with_images() {
+    let total = replay_routes(IMAGES_RUN, &IMAGES_ROUTES);
+    assert!(total.images > 0 && total.preemptions > 0);
+    assert!(total.finishes.contains_key("FINISHED_ERROR"));
+}
+
 fn replay_routes(run: &str, routes: &[&str]) -> Tally {
     let dir = golden_dir(run);
     let mut total = Tally::default();
@@ -260,14 +273,19 @@ fn replay_routes(run: &str, routes: &[&str]) -> Tally {
             replay(&cfg, path, &mut tally);
         }
         println!(
-            "{route}: {} scenarios, {} steps, {} events, {} preemptions, finishes {:?}",
-            tally.scenarios, tally.steps, tally.events, tally.preemptions, tally.finishes
+            "{route}: {} scenarios, {} steps, {} events, {} preemptions, {} images, finishes {:?}",
+            tally.scenarios,
+            tally.steps,
+            tally.events,
+            tally.preemptions,
+            tally.images,
+            tally.finishes
         );
         total.add(tally);
     }
     println!(
-        "total: {} scenarios, {} steps, {} events, {} preemptions, finishes {:?}",
-        total.scenarios, total.steps, total.events, total.preemptions, total.finishes
+        "total: {} scenarios, {} steps, {} events, {} preemptions, {} images, finishes {:?}",
+        total.scenarios, total.steps, total.events, total.preemptions, total.images, total.finishes
     );
     assert!(total.scenarios > 0);
     total
