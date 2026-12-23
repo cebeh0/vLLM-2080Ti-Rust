@@ -24,11 +24,12 @@
 //! of the scenarios, with and without prefix caching: the same events,
 //! with the runner admitting, preempting, resuming and finishing requests
 //! from the plans, its forced tokens, and prompt logprobs with a request's
-//! first tokens (their values are Baustein 6's). The runners' pools are a
-//! fixed [`ENGINE_TEST_BLOCKS`]; after each scenario rank 0 reports its
-//! device memory. A further test measures the block count of the four FP8
-//! routes from the ranks' own memory with the profiles' `GPU_UTIL` 0.95
-//! and runs the profile's step beside the pool it leaves.
+//! first tokens (their values are Baustein 6's). The runners' pools are
+//! measured like the server's, so the scenarios also show that the memory
+//! beside the pool suffices; after each one rank 0 reports its device
+//! memory. A further test measures the block count of the four FP8 routes
+//! from the ranks' own memory with the profiles' `GPU_UTIL` 0.95 and runs
+//! the profile's step beside the pool it leaves.
 //!
 //! Needs `RUSTPORT_GOLDEN_DIR` and the checkpoint's `config.json`
 //! (`scripts/cargo-in-reference.sh` provides both); the tests named
@@ -81,15 +82,6 @@ use vllm_text::{OutputParams, OutputProcessor, Tokenizer};
 /// `GPU_UTIL` of the FP8 profiles for 2 × 2080 Ti
 /// (`profiles/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-*.env`).
 const GPU_UTIL: f64 = 0.95;
-
-/// The runners' pool in the engine tests on the GPUs: the scenarios there
-/// use blocks below 62 and a pool must hold a request of `max_model_len`
-/// (130 blocks and the null block on fp8kv4x). The measured count (about
-/// 660) leaves too little memory for these scenarios' prompt logprobs and
-/// allocator fragmentation (BEFUND-PHASE5 §11). Not a multiple of 16, for
-/// which the route's kernels have no variant
-/// ([`vllm_runner::rank::aot_block_count`]).
-const ENGINE_TEST_BLOCKS: usize = 300;
 
 use support::{route_files, DEVICES, WORLD};
 
@@ -1179,7 +1171,9 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
             images: None,
         };
         let sampling = setup.route_sampling()?;
-        let blocks = KvBlockCount::Fixed(ENGINE_TEST_BLOCKS);
+        let blocks = KvBlockCount::Measured {
+            gpu_memory_utilization: GPU_UTIL,
+        };
         let (problems, sizing) = setup.with_sized_runner(blocks, |runner, sizing| {
             if group.rank() != 0 {
                 serve_plans(group, runner)?;

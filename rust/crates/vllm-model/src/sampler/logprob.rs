@@ -27,9 +27,14 @@ const LOGPROB_BLOCK: i64 = 1024;
 const MAX_TOPK_BLOCK: i64 = 1024;
 /// `_ranks_kernel`'s vocabulary block.
 const RANKS_BLOCK: i64 = 8192;
-/// `prompt_logprob.CHUNK_SIZE` and `TOPK_MAX_ELEMENTS`.
+/// `prompt_logprob.CHUNK_SIZE`.
 const PROMPT_CHUNK: i64 = 1024;
-const TOPK_MAX_ELEMENTS: i64 = 64 << 20;
+/// The rows of a chunk whose full logits exist at a time. The reference
+/// gathers a chunk's 1024 rows at once, which takes 1.19 GiB on two ranks; the
+/// port's rows are the same bits in pieces. The whole vocabulary of so few
+/// rows also stays below the reference's limit for one top-k
+/// (`TOPK_MAX_ELEMENTS`, 64 Mi).
+const PROMPT_GATHER_ROWS: i64 = 128;
 /// `get_prompt_logprobs_token_ids`' block.
 const PROMPT_TOKEN_IDS_BLOCK: i64 = 1024;
 
@@ -265,13 +270,18 @@ pub fn prompt_logprobs_token_ids(
 
 /// `compute_prompt_logprobs_with_chunking` in the raw-logprobs mode: the
 /// token ids (int32), logprobs and ranks of `num_prompt_logprobs` (-1: the
-/// whole vocabulary) for each row of `hidden_states`, whose logits
-/// `logits_fn` computes 1024 rows at a time.
+/// whole vocabulary) for each row of `hidden_states`. `local_fn` computes
+/// this rank's part of the logits 1024 rows at a time, like the reference:
+/// the matrix product's bits may depend on the rows it is given. `gather_fn`
+/// completes the logits of up to [`PROMPT_GATHER_ROWS`] of these rows; what
+/// follows treats each row on its own, `torch.topk` also in the order of
+/// equal logits.
 pub fn compute_prompt_logprobs_with_chunking(
     rt: &Runtime,
     prompt_token_ids: &Tensor,
     hidden_states: &Tensor,
-    logits_fn: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
+    local_fn: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
+    gather_fn: &mut dyn FnMut(&Tensor) -> Result<Tensor>,
     num_prompt_logprobs: i64,
 ) -> Result<(Tensor, Tensor, Tensor)> {
     let num_tokens = prompt_token_ids.sizes()?[0];
@@ -280,20 +290,19 @@ pub fn compute_prompt_logprobs_with_chunking(
     let mut start = 0;
     while start < num_tokens {
         let end = (start + PROMPT_CHUNK).min(num_tokens);
-        let prompt_logits = logits_fn(&ops::slice(hidden_states, 0, Some(start), Some(end))?)?;
-        let (chunk_rows, vocab_size) = rows_and_vocab(&prompt_logits)?;
-        let requested = if num_prompt_logprobs == -1 {
-            vocab_size
-        } else {
-            num_prompt_logprobs
-        };
-        let rows_per_topk = (TOPK_MAX_ELEMENTS / (requested + 1)).max(1);
-        let mut block_start = 0;
-        while block_start < chunk_rows {
-            let block_end = (block_start + rows_per_topk).min(chunk_rows);
-            let logits = ops::slice(&prompt_logits, 0, Some(block_start), Some(block_end))?;
-            let num_logits = block_end - block_start;
-            let row_lo = start + block_start;
+        let local = local_fn(&ops::slice(hidden_states, 0, Some(start), Some(end))?)?;
+        let chunk_rows = end - start;
+        let mut piece_start = 0;
+        while piece_start < chunk_rows {
+            let piece_end = (piece_start + PROMPT_GATHER_ROWS).min(chunk_rows);
+            let logits = gather_fn(&ops::slice(&local, 0, Some(piece_start), Some(piece_end))?)?;
+            let (num_logits, vocab_size) = rows_and_vocab(&logits)?;
+            let requested = if num_prompt_logprobs == -1 {
+                vocab_size
+            } else {
+                num_prompt_logprobs
+            };
+            let row_lo = start + piece_start;
             let sampled = ops::slice(
                 &prompt_token_ids,
                 0,
@@ -320,7 +329,7 @@ pub fn compute_prompt_logprobs_with_chunking(
             ops::copy_(&rows(token_ids)?, &result.token_ids, false)?;
             ops::copy_(&rows(scores)?, &result.logprobs, false)?;
             ops::copy_(&rows(ranks)?, &result.ranks, false)?;
-            block_start = block_end;
+            piece_start = piece_end;
         }
         start = end;
     }

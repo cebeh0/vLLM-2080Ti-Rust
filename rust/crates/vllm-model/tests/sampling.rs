@@ -11,7 +11,8 @@
 //! takes the reference's seed, and FlashInfer steps start from the
 //! reference's generator state (`docs/rust-port/BEFUND-PHASE3.md`,
 //! decision 1). Also the chunked prompt logprobs and the next prompt
-//! tokens of a prefill.
+//! tokens of a prefill. A second test holds the prompt logprobs gathered in
+//! pieces against whole chunks of logits with many ties.
 
 mod common;
 
@@ -24,7 +25,7 @@ use vllm_loader::SafetensorsFile;
 use vllm_model::ops;
 use vllm_model::sampler::flashinfer::PhiloxGenerator;
 use vllm_model::sampler::logprob::{
-    compute_prompt_logprobs_with_chunking, prompt_logprobs_token_ids,
+    compute_prompt_logprobs_with_chunking, compute_topk_scores, prompt_logprobs_token_ids,
 };
 use vllm_model::sampler::requests::RequestTokens;
 use vllm_model::sampler::{ReasoningMarkers, Sampler, SamplerConfig, SamplingParams, StepRows};
@@ -250,10 +251,18 @@ fn prompt_logprobs(
     let hidden = common::dump_tensor(file, "prompt.hidden", device);
     let base = common::dump_tensor(file, "prompt.base", device);
     let targets = common::dump_tensor(file, "prompt.targets", device);
-    let mut logits_fn =
+    let mut local_fn =
         |h: &Tensor| ops::call_tensor("aten::mul", "Tensor", &[Arg::Tensor(h), Arg::Tensor(&base)]);
-    let (token_ids, logprobs, ranks) =
-        compute_prompt_logprobs_with_chunking(rt, &targets, &hidden, &mut logits_fn, 20).unwrap();
+    let mut gather_fn = |rows: &Tensor| rows.shallow_clone();
+    let (token_ids, logprobs, ranks) = compute_prompt_logprobs_with_chunking(
+        rt,
+        &targets,
+        &hidden,
+        &mut local_fn,
+        &mut gather_fn,
+        20,
+    )
+    .unwrap();
     compare(
         problems,
         "prompt logprob token ids",
@@ -304,6 +313,64 @@ fn prompt_logprobs(
         file,
         "prompt.next_ids",
     );
+}
+
+/// Prompt logprobs gathered in pieces equal those of the reference's whole
+/// blocks of up to 1024 rows, also where `torch.topk` has to order equal
+/// logits and the last piece has only a few rows.
+#[test]
+fn prompt_logprobs_in_pieces_keep_the_order_of_ties() {
+    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
+    let file = SafetensorsFile::open(&golden_dir().join("golden.safetensors")).unwrap();
+    cuda::set_device(0).unwrap();
+    let device = Device::Cuda(0);
+    let rt = Runtime::new(0, &common::triton_aot_dir()).unwrap();
+    let hidden = common::dump_tensor(&file, "prompt.hidden", device);
+    let targets = common::dump_tensor(&file, "prompt.targets", device);
+    // Whole numbers: a row's logits take a few dozen values.
+    let base = common::dump_tensor(&file, "prompt.base", device);
+    let base = ops::call_tensor("aten::round", "", &[Arg::Tensor(&base)]).unwrap();
+    let logits_of =
+        |h: &Tensor| ops::call_tensor("aten::mul", "Tensor", &[Arg::Tensor(h), Arg::Tensor(&base)]);
+    let mut problems = Vec::new();
+    for rows in [1, 10, 11, 128, 129, 135, 138, 139, 260, 1024, 1029, 1100] {
+        let hidden = ops::slice(&hidden, 0, Some(0), Some(rows)).unwrap();
+        let targets = ops::slice(&targets, 0, Some(0), Some(rows)).unwrap();
+        let (token_ids, logprobs, ranks) = compute_prompt_logprobs_with_chunking(
+            &rt,
+            &targets,
+            &hidden,
+            &mut |h| logits_of(h),
+            &mut |rows| rows.shallow_clone(),
+            20,
+        )
+        .unwrap();
+        let mut whole = (Vec::new(), Vec::new(), Vec::new());
+        for start in (0..rows).step_by(1024) {
+            let end = (start + 1024).min(rows);
+            let part = |t: &Tensor| ops::slice(t, 0, Some(start), Some(end)).unwrap();
+            let logits = logits_of(&part(&hidden)).unwrap();
+            let scores = compute_topk_scores(&rt, &logits, 20, &part(&targets), None).unwrap();
+            whole.0.extend(scores.token_ids.to_vec::<i64>().unwrap());
+            whole.1.extend(scores.logprobs.to_vec::<f32>().unwrap());
+            whole.2.extend(scores.ranks.to_vec::<i64>().unwrap());
+        }
+        let ids = token_ids.to_vec::<i32>().unwrap();
+        let differ = (ids.iter().zip(&whole.0))
+            .filter(|(&port, &whole)| i64::from(port) != whole)
+            .count();
+        if ids.len() != whole.0.len() || differ > 0 {
+            problems.push(format!("{rows} rows: {differ} of {} token ids", ids.len()));
+        }
+        let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        if bits(&logprobs.to_vec::<f32>().unwrap()) != bits(&whole.1) {
+            problems.push(format!("{rows} rows: logprobs"));
+        }
+        if ranks.to_vec::<i64>().unwrap() != whole.2 {
+            problems.push(format!("{rows} rows: ranks"));
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 #[test]

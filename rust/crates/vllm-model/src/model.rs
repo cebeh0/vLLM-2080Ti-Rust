@@ -72,15 +72,35 @@ pub fn compute_logits(
     logits_indices: &Tensor,
     vocab_size: i64,
 ) -> Result<Tensor> {
+    let local = local_logits(lm_head, hidden_states, logits_indices)?;
+    let logits = gather_logits(comm, &local, vocab_size)?;
+    if rt.observing() {
+        rt.observe(LOGITS_PROCESSOR, &[&logits])?;
+    }
+    Ok(logits)
+}
+
+/// The first half of [`compute_logits`]: this rank's `lm_head` rows applied
+/// to the `logits_indices` rows.
+fn local_logits(
+    lm_head: &Tensor,
+    hidden_states: &Tensor,
+    logits_indices: &Tensor,
+) -> Result<Tensor> {
     if logits_indices.dtype()? != DType::I64 {
         return Err(Error::new("logits indices must be int64"));
     }
     let rows = ops::index(hidden_states, &[Some(logits_indices)])?;
-    let local = ops::linear(&rows, lm_head)?;
+    ops::linear(&rows, lm_head)
+}
+
+/// The second half of [`compute_logits`]: the ranks' parts side by side, cut
+/// to `vocab_size`.
+fn gather_logits(comm: &TpCommunicator, local: &Tensor, vocab_size: i64) -> Result<Tensor> {
     let gathered = if comm.world_size() > 1 {
-        comm.all_gather(&local, -1)?
+        comm.all_gather(local, -1)?
     } else {
-        local
+        local.shallow_clone()?
     };
     let width = *gathered
         .sizes()?
@@ -91,11 +111,7 @@ pub fn compute_logits(
             "{width} gathered logits for a vocabulary of {vocab_size}"
         )));
     }
-    let logits = ops::slice(&gathered, -1, None, Some(vocab_size))?;
-    if rt.observing() {
-        rt.observe(LOGITS_PROCESSOR, &[&logits])?;
-    }
-    Ok(logits)
+    ops::slice(&gathered, -1, None, Some(vocab_size))
 }
 
 /// A layer's mixer state in the KV-cache pages.
@@ -389,5 +405,19 @@ impl<'w, 'c> TextModel<'w, 'c> {
             logits_indices,
             self.vocab_size,
         )
+    }
+
+    /// This rank's part of the logits of every row of `hidden_states`, for
+    /// [`TextModel::gather_logits`]. Prompt logprobs gather a chunk's rows in
+    /// pieces: the whole chunk's logits need several times their own size.
+    pub fn local_logits(&self, rt: &Runtime, hidden_states: &Tensor) -> Result<Tensor> {
+        let rows = hidden_states.sizes()?[0];
+        let indices = ops::arange(rows, DType::I64, rt.device())?;
+        local_logits(self.lm_head, hidden_states, &indices)
+    }
+
+    /// The logits `[rows, vocab_size]` of rows of [`TextModel::local_logits`].
+    pub fn gather_logits(&self, comm: &TpCommunicator, local: &Tensor) -> Result<Tensor> {
+        gather_logits(comm, local, self.vocab_size)
     }
 }

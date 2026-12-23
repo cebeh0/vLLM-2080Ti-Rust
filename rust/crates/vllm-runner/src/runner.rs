@@ -62,7 +62,7 @@ use vllm_model::sampler::{
 use vllm_model::vision::VisionTower;
 use vllm_model::Runtime;
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
-use vllm_sys::{DType, Error, Result, Tensor};
+use vllm_sys::{Error, Result, Tensor};
 
 use crate::align::AlignStates;
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
@@ -1367,12 +1367,14 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let targets = Tensor::from_slice(&targets, &[num_tokens], device)?;
         let hidden = ops::slice(hidden, 0, Some(0), Some(num_tokens))?;
         let (model, rt, comm) = (self.model, self.rt, self.comm);
-        let mut logits_fn = |rows: &Tensor| -> Result<Tensor> {
-            let indices = ops::arange(rows.sizes()?[0], DType::I64, device)?;
-            model.compute_logits(rt, comm, rows, &indices)
-        };
-        let (token_ids, logprobs, ranks) =
-            compute_prompt_logprobs_with_chunking(rt, &targets, &hidden, &mut logits_fn, max)?;
+        let (token_ids, logprobs, ranks) = compute_prompt_logprobs_with_chunking(
+            rt,
+            &targets,
+            &hidden,
+            &mut |rows| model.local_logits(rt, rows),
+            &mut |local| model.gather_logits(comm, local),
+            max,
+        )?;
         let columns = usize::try_from(token_ids.sizes()?[1])
             .map_err(|_| Error::new("negative prompt logprob columns"))?;
         let token_ids = token_ids.to_vec::<i32>()?;
