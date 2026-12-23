@@ -27,7 +27,7 @@ Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 4
 
 Es fehlen noch:
 
-- **Eine Entscheidung zum Speicher:** Der Port behält beim selben `GPU_UTIL` weniger KV-Blöcke als die Referenz, auf 1×1M 614 statt 668 ([BEFUND-PHASE5](BEFUND-PHASE5.md) §11.6, §21.5);
+- **Eine Entscheidung zum Speicher:** Der Port behält jetzt fast so viele KV-Blöcke wie die Referenz, auf 1×1M 666 statt 668. Offen ist, ob der Server erweiterbare Segmente selbst einschaltet; damit wären es dort 681 ([BEFUND-PHASE5](BEFUND-PHASE5.md) §23);
 - **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen;
 - **Phase 7:** der Launcher, der `profiles/` liest.
 

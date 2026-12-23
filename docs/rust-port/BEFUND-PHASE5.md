@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-23. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19, Baustein 14 (Parität mit Bildern über HTTP) in §20, Baustein 15 (Benchmarks) in §21, Baustein 16 (Status und Abnahme) in §22. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
+Stand: 2026-12-23. Baustein 1 (Inventur) ist erledigt: §1 bis §7. Baustein 2 (mehrere Anfragen je Schritt) steht in §8, Baustein 3 (KV-Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Engine-Schleife und Ränge) in §11, Baustein 6 (Parität der Engine) in §12, Baustein 7 (Tokenizer und Chat-Kodierung) in §13, Baustein 8 (Detokenizer und Ausgabe) in §14, Baustein 9 in §15, Baustein 10 (HTTP-Server) in §16, Baustein 11 (Parität über HTTP) in §17, Baustein 12 (Bilder laden und vorverarbeiten) in §18, Baustein 13 (Vision-Turm) in §19, Baustein 14 (Parität mit Bildern über HTTP) in §20, Baustein 15 (Benchmarks) in §21, Baustein 16 (Status und Abnahme) in §22, der Nachtrag zum Speicherrand des Servers in §23. Plan und Entscheidungen stehen in [PLAN-PHASE5.md](PLAN-PHASE5.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -777,7 +777,7 @@ Die Speicherwerte nach jedem Szenario mit festen 300 Blöcken erklären den drit
 
 - Belegt bleiben 15,01 GiB, davon 3,40 GiB KV-Cache. Die belegte Spitze liegt 1,21 GiB darüber, genau die Spitze des Probelaufs.
 - Reserviert sind bis zu 17,04 GiB, also 0,82 GiB über der belegten Spitze. Das ist Fragmentierung des Caching-Allokators.
-- Außerhalb von libtorch wächst der Speicher in `preempt_queue@1024` um 0,26 GiB: frei sinkt, reserviert bleibt gleich. Das ist der Treiber beim ersten Start eines Kernels, vermutlich lokaler Speicher oder ein Modul (erschlossen).
+- Außerhalb von libtorch wächst der Speicher in `preempt_queue@1024` um 0,26 GiB: frei sinkt, reserviert bleibt gleich. Das ist der Treiber beim ersten Start eines Kernels, vermutlich lokaler Speicher oder ein Modul (erschlossen; geklärt in §23.5: lokaler Speicher).
 - Die Rechnung der Referenz lässt über `requested` nur 21,48 − 20,41 GiB, abzüglich des Kontexts vor dem Startpunkt (0,35 bis 0,45 GiB), also rund 0,65 GiB. Fragmentierung und Treiber brauchten zusammen 1,08 GiB.
 - Mit erweiterbaren Segmenten sinkt die Fragmentierung auf 0,21 bis 0,38 GiB, und die Läufe passen knapp.
 
@@ -785,7 +785,7 @@ Weitere Befunde:
 
 - Ob die Referenz bei 0,95 Prompt-Logprobs über 1 024 Zeilen und mehr ausliefert, war hier noch nicht gemessen. Baustein 6 hat es geprüft: Sie tut es nicht (§12.3).
 - Läuft auf einer GPU noch ein Prozess aus, misst ein Rang zu hoch: Im letzten Lauf hatte Rang 1 am Startpunkt 0,3 GiB weniger frei und kam auf 665 Blöcke. Das Minimum über die Ränge fing das ab. Die Referenz rechnet gleich.
-- Rang 0 der Tests ist der Testprozess selbst. In der ersten Workspace-Regression hielt sein Caching-Allokator nach dem Messtest dessen Speicher. Der folgende Engine-Test hing mit 21,6 GiB auf GPU 0 ohne Last, während GPU 1 voll lief; Rang 1 wartete vermutlich in einem Kollektiv (erschlossen). Seit c758395210 leert `with_sized_runner` den Cache nach dem Lauf. Damit läuft `tests/engine.rs` in einem Prozess durch: Messung, dann beide Engine-Tests mit 300 Blöcken.
+- Rang 0 der Tests ist der Testprozess selbst. In der ersten Workspace-Regression hielt sein Caching-Allokator nach dem Messtest dessen Speicher. Der folgende Engine-Test hing mit 21,6 GiB auf GPU 0 ohne Last, während GPU 1 voll lief; Rang 1 wartete vermutlich in einem Kollektiv (erschlossen; warum so ein Fehler zum Stillstand führte, steht in §23.6). Seit c758395210 leert `with_sized_runner` den Cache nach dem Lauf. Damit läuft `tests/engine.rs` in einem Prozess durch: Messung, dann beide Engine-Tests mit 300 Blöcken.
 
 ### 11.6 Offene Punkte aus Baustein 5
 
@@ -793,7 +793,7 @@ Die Punkte für Baustein 5 aus §8.6, §9.6 und §10.5 sind erledigt: Blockzahl 
 
 | Punkt | Wohin |
 |---|---|
-| Speicherrand des Servers: Mit der Rechnung der Referenz reicht der Rand nicht für Fragmentierung und Treiberspeicher (§11.5). Möglich sind erweiterbare Segmente (0,2 bis 0,4 GiB Rand gemessen), ein fester Abzug oder ein kleineres `GPU_UTIL`. Das berührt das Host-Ziel „mindestens die Kapazität der Referenz“ | Entscheidung, vor dem Launcher |
+| Speicherrand des Servers: Mit der Rechnung der Referenz reicht der Rand nicht für Fragmentierung und Treiberspeicher (§11.5). Möglich sind erweiterbare Segmente (0,2 bis 0,4 GiB Rand gemessen), ein fester Abzug oder ein kleineres `GPU_UTIL`. Das berührt das Host-Ziel „mindestens die Kapazität der Referenz“ | untersucht in §23; offen ist nur noch, ob der Server erweiterbare Segmente selbst einschaltet |
 | Paritätsläufe mit fester Blockzahl auf beiden Seiten, in der Referenz über `--kv-cache-memory-bytes` | Baustein 6 |
 | Ob die Referenz bei 0,95 Prompt-Logprobs über 1 024 Zeilen ausliefert | Baustein 6 |
 | NVFP4-KV-Route (Pool je Gruppe, ohne Präfix-Caching) in der Engine | vor Baustein 10 |
@@ -1522,7 +1522,7 @@ Der letzte Vergleich fährt die ganze Kette: Bilddatei, Patches, Scheduler, Turm
   - Der Turm belegt 0,50 GiB je Rang. Die Spitze des Probelaufs bleibt bei 1,23 GiB; sie kommt aus den Prompt-Logprobs, nicht aus den Bildern.
   - Die Zahlen der Referenz enthalten den Turm schon immer, denn die Profile laufen mit Bildern. Der Abstand beträgt also 53 bis 55 Blöcke und nicht 7 bis 9, wie §11.3 nahelegt.
   - Jede Route hält weiter so viele Anfragen voller Länge, wie ihr Profil verspricht (nötig sind 536 Blöcke auf 4×262K, 456 auf 3×300K und 516 auf 2×524K).
-  - Das Host-Ziel „mindestens die Kapazität der Referenz“ verfehlt der Port damit deutlicher. Der Grund ist derselbe wie in §11.5: Der Port rechnet die Prompt-Logprobs in den Probelauf ein. Die Referenz tut das nicht und bricht dafür bei langen Prompt-Logprobs ab (§12.3). Ohne sie käme der Port rechnerisch auf rund 680 Blöcke (726 aus §11.5, abzüglich der 46 für den Turm); gemessen ist das nicht. Das gehört zur offenen Entscheidung über den Speicherrand des Servers.
+  - Das Host-Ziel „mindestens die Kapazität der Referenz“ verfehlt der Port damit deutlicher. Der Grund ist derselbe wie in §11.5: Der Port rechnet die Prompt-Logprobs in den Probelauf ein. Die Referenz tut das nicht und bricht dafür bei langen Prompt-Logprobs ab (§12.3). Ohne sie käme der Port rechnerisch auf rund 680 Blöcke (726 aus §11.5, abzüglich der 46 für den Turm); gemessen ist das nicht. Das gehört zur offenen Entscheidung über den Speicherrand des Servers. Nachtrag: Seit §23 rechnet der Port die Prompt-Logprobs sparsamer und kommt mit Turm auf 665 bis 667 Blöcke.
 - **Gleiche `uuid`, andere Größe:** Schickt eine Anfrage unter einer bekannten `uuid` ein Bild mit anderer Tokenzahl, beendet der Scheduler der Referenz sie mit einem Fehler, und der Client bekommt HTTP 500. Der Port tut dasselbe; der Server läuft weiter.
 - **Encoder-Cache und Bildgröße:** Die Prüfung, ob ein Bild in den Cache passt, kann mit den Grenzen des Servers nicht anschlagen, denn der Cache ist nie kleiner als das größte Bild. Sie greift nur, wenn eine Anfrage eigene Grenzen mitbringt, und die lehnt der Port ab. Geprüft ist sie mit einem künstlich kleinen Cache.
 - **Launcher bei NVFP4-KV:** Er setzt für Text und Bild feste 224 × 224 Pixel, also 49 Token je Bild, und lässt den Probelauf des Turms aus (`launcher.sh:6829`).
@@ -1714,7 +1714,7 @@ Vorher ist ein Lauf, nachher sind es zwei. Der Lauf vorher hatte den Speicherant
 | | Referenz `fast` | 76 | – | 14 492 | 7 964 |
 
 - **Start:** Auf den drei übrigen Routen sind es 19 bis 34 s gegen 75 bis 80 s. Die Dateien lagen meist schon im Seiten-Cache; ein kalter Start ist nicht gemessen.
-- **KV-Cache:** Der Port behält auf 1×1M 614 Blöcke, die Referenz 668, also 8 % weniger. Das ist der offene Punkt zum Speicherrand (§11.6, §19.5): Der Port lässt gut 1 GiB frei, das die Referenz nutzt.
+- **KV-Cache:** Der Port behält auf 1×1M 614 Blöcke, die Referenz 668, also 8 % weniger. Das ist der offene Punkt zum Speicherrand (§11.6, §19.5): Der Port lässt gut 1 GiB frei, das die Referenz nutzt. Nachtrag: Mit der Änderung aus §23 sind es auf 1×1M 666 Blöcke; die Tabellen hier zeigen den Stand davor.
 - **NVFP4-KV:** Beide Seiten legen nur an, was die Route braucht. Die Referenz schreibt den freien Speicher ins Log, nicht den belegten, daher die Striche. Die Spitze des Ports liegt gut 700 MiB höher.
 - **RSS** zählt auch eingeblendete Dateien und hängt damit vom Seiten-Cache ab.
 
@@ -1755,7 +1755,7 @@ Unter Vorbehalt steht INT4: Das Kriterium „bis 2 048 Token gleich“ ist dort 
 
 **Entscheidungen des Nutzers:**
 
-1. **Speicherrand des Servers** (§11.6, §19.5, §21.5), vor dem Launcher. Der Port behält auf 1×1M 614 KV-Blöcke, die Referenz 668. Zur Wahl stehen erweiterbare Segmente, ein fester Abzug oder ein kleineres `GPU_UTIL`.
+1. **Speicherrand des Servers** (§23): ob der Server erweiterbare Segmente von sich aus einschaltet. Ein fester Abzug oder ein kleineres `GPU_UTIL` ist nicht mehr nötig.
 2. **INT4:** `GPU_UTIL` 0,95 statt 0,9685 in den Paritätsläufen und das Streuungskriterium unter 2 048 Token ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8).
 
 **Übertrag in spätere Phasen:**
@@ -1767,3 +1767,136 @@ Unter Vorbehalt steht INT4: Das Kriterium „bis 2 048 Token gleich“ ist dort 
 **Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich und ein kalter Start (§21).
 
 Der Branch `rust-port/phase5-server` ist nicht gepusht.
+
+## 23. Nachtrag: Speicherrand des Servers
+
+Der Port behielt beim selben `GPU_UTIL` 53 bis 55 KV-Blöcke weniger als die Referenz (§19.5) und brach mit größerem Pool ab (§11.5). Dieser Nachtrag klärt die Ursache, behebt sie und misst, wie viel Rand danach bleibt. Dabei zeigte sich ein zweiter Fehler: Scheiterte ein Rang, blieb der Server ohne Meldung stehen (§23.6).
+
+### 23.1 Ursache
+
+- Prompt-Logprobs rechnen beide Seiten in Stücken von 1 024 Zeilen. Für ein Stück liegen auf jedem Rang gleichzeitig der eigene Teil der Logits (243 MiB), der gesammelte Tensor beider Ränge (486 MiB) und dessen Umordnung nach dem All-Gather (486 MiB): zusammen 1,19 GiB.
+- Der Port zählt diese Spitze im Probelauf mit und zieht sie vom KV-Cache ab. Die Referenz lässt sie aus und bricht bei der Cache-Größe des Profils ab, sobald eine Anfrage sie braucht (§12.3).
+
+### 23.2 Änderung
+
+Die Matrixmultiplikation mit `lm_head` läuft weiter über 1 024 Zeilen wie in der Referenz, denn ihre Bits können von der Zeilenzahl abhängen. Das All-Gather und alles danach (Top-k, Log-Softmax, Ränge) läuft in Stücken von 128 Zeilen (`PROMPT_GATHER_ROWS`, `sampler/logprob.rs`). Diese Schritte behandeln jede Zeile für sich.
+
+**Abweichung von der Referenz:** nur die Stückelung, nicht das Ergebnis. Nachweise:
+
+| Vergleich | Ergebnis |
+|---|---|
+| Golden des Samplers, 1 100 Zeilen mit 20 Prompt-Logprobs | bitgleich |
+| Stücke gegen ganze Blöcke bei Logits mit sehr vielen gleichen Werten, 1 bis 1 100 Zeilen (neuer Test `prompt_logprobs_in_pieces_keep_the_order_of_ties`) | bitgleich, auch in der Reihenfolge gleicher Werte |
+| `torch.topk` im Referenz-Image, 269 Zeilen gegen Stücke von 1 bis 128 Zeilen, k von 1 bis zum ganzen Vokabular | 80 von 80 Vergleichen gleich |
+| Hauptsatz auf 4×262K gegen den Referenzlauf `p5-b6-4x-a`, Blockauswahl der Referenz, erweiterbare Segmente | 82 von 82 Anfragen bitgleich, dazu 2 ohne Seed gleich bis zur ersten Abweichung der Token |
+| Last mit Verdrängung gegen `p5-b6-preempt-a`, Blockauswahl der Referenz, ohne erweiterbare Segmente | 11 von 11 bitgleich, 12 Verdrängungen, Schedule gleich |
+
+Beide Lasten enthalten Prompt-Logprobs und laufen über das All-Gather zweier echter Ränge.
+
+### 23.3 Blockzahl
+
+`GPU_UTIL` 0,95, mit Vision-Turm und dem Probelauf der Bilder:
+
+| Route | Referenz | Port bisher (§19.5) | Port jetzt | Port jetzt, erweiterbare Segmente |
+|---|---:|---:|---:|---:|
+| fp8kv (1×1M) | 668 | 613 | 666 | 681 |
+| fp8kv2x (2×524K) | 668 | 614 | 667 | 684 |
+| fp8kv3x (3×300K) | 668 | 614 | 666 | 684 |
+| fp8kv4x (4×262K) | 667 | 614 | 667 | 684 |
+
+- Die Spitze des Probelaufs sinkt von 1,22 bis 1,23 auf 0,63 bis 0,64 GiB, ohne Bilder auf 0,46 GiB. Das ist der Wert, den der Port früher ganz ohne Prompt-Logprobs hatte (§11.3).
+- Zwischen zwei Starts schwankt die Zahl um ein bis zwei Blöcke; in der Referenz war es einer (§8.6). Der Server kam ohne erweiterbare Segmente auf 666, 665, 667 und 667 Blöcke, mit ihnen auf 679 (1×1M) und 681 (4×262K).
+- Erweiterbare Segmente bringen weitere Blöcke, weil nach dem Laden der Gewichte weniger Speicher reserviert bleibt (erschlossen).
+
+### 23.4 Rand unter Last
+
+**Engine-Tests auf dem gemessenen Pool.** Die Szenarien aus §11.4 liefen seit §11.5 mit festen 300 Blöcken. Jetzt nehmen sie den gemessenen Pool, ohne Turm 725 Blöcke. In diesen Läufen waren beide Tests grün, auch `preempt_resume`, `logprobs` und `preempt_queue@1024`, an denen §11.5 scheiterte. Ohne erweiterbare Segmente war das Glück: In einem späteren Lauf reichte derselbe Rand nicht (§23.5). Knappster freier Speicher, alle 100 ms abgefragt:
+
+| Test | ohne | mit erweiterbaren Segmenten |
+|---|---:|---:|
+| 4×262K mit Präfix-Caching, 11 Szenarien | 87 MiB | 427 MiB |
+| 4×262K ohne Präfix-Caching, 4 Szenarien | 335 MiB | 659 MiB |
+
+**Server unter gemischter Last.** Ein Client schickt nacheinander Prompt-Logprobs über 2 100 Token, lange Prompts, je Platz 8 Bilder mit 1024 × 1024 Pixeln und zweimal eine Mischung aus Sampling, Strafen, Logprobs, Bildern und Prompt-Logprobs. Keine Anfrage schlug fehl:
+
+| Route | Blöcke, ohne | frei, mindestens | Blöcke, mit | frei, mindestens |
+|---|---:|---:|---:|---:|
+| 1×1M | 666 | 483 MiB | 679 | 633 MiB |
+| 2×524K | 665 | 525 MiB | – | – |
+| 3×300K | 667 | 777 MiB | – | – |
+| 4×262K | 667 | 475 MiB | 681 | 405 MiB |
+| INT4, `GPU_UTIL` 0,9685 | 844 | 69 MiB | 857 | 151 MiB |
+
+- Auf 4×262K lief dieselbe Last vorher schon einmal länger, mit Prompts bis 24 000 Token: 667 Blöcke, mindestens 465 MiB frei.
+- **INT4:** Mit dem `GPU_UTIL` des Profils geht der Referenz auf 2 × 2080 Ti beim ersten längeren Prefill der Speicher aus (`parity/routes.sh`). Der Port übersteht die Last, aber knapp. Das Profil ist für 2 × T10 bemessen; dort ist nichts gemessen.
+- Prompts bis zur vollen Kontextlänge liefen hier nicht mit dem gemessenen Pool. Die Spitze hängt an der Größe eines Prefill-Stücks von 4 096 Token, nicht an der Länge des Prompts (erschlossen).
+
+### 23.5 Speicher des Treibers
+
+Die erste volle Regression auf diesem Stand blieb in `ranks_run_the_engine_on_the_route` (4×262K) stehen. Zwei Wiederholungen, beide ohne erweiterbare Segmente:
+
+| Lauf | Ergebnis |
+|---|---|
+| der Test allein | grün, mindestens 91 MiB frei |
+| wie in der Regression nach `ranks_measure_their_kv_blocks` | Abbruch zu Beginn von `preempt_queue@1024`: `rank 1: kernel _qsa_sparse_paged_gqa_splitk_kernel: cuLaunchKernelEx failed: CUDA_ERROR_OUT_OF_MEMORY` |
+
+Das ist der Fehler aus dem dritten Lauf in §11.5.
+
+**Ursache.** `_qsa_sparse_paged_gqa_splitk_kernel` legt je Thread 5 024 Byte in lokalen Speicher (`EIATTR_MIN_STACK_SIZE` im Cubin; auf 4×262K drei Varianten). Der Treiber hält lokalen Speicher für alle 69 632 Threads der Karte vor und vergrößert ihn beim ersten Start eines Kernels, der mehr braucht. Gemessen sind 266 MiB. Das entspricht 5 024 Byte abzüglich 1 KiB, das der Treiber von Anfang an vorhält (265,6 MiB; das eine KiB ist erschlossen).
+
+- Der Probelauf startet diesen Kernel nicht, also fehlt sein Speicher in der Rechnung. Die Referenz rechnet gleich.
+- Der Caching-Allokator hielt an dieser Stelle rund 0,9 GiB reserviert, die nicht belegt waren. Freie Blöcke gibt er nur für eigene Anforderungen zurück, nicht für den Treiber.
+- Alle übrigen Kernel der geprüften Rezepte brauchen höchstens 2 304 Byte (TP4), die Humming-Kernel keinen lokalen Speicher.
+
+**Änderung.** Meldet der Treiber bei einem Kernelstart oder beim Laden eines Moduls `CUDA_ERROR_OUT_OF_MEMORY`, gibt der Shim die ungenutzten Blöcke des Allokators frei und versucht es genau einmal erneut (`with_driver_memory`, `shim.cpp`). Ein so gescheiterter Start hat nichts eingereiht, die Bits bleiben gleich, und die Blockzahl sinkt nicht. Das gilt für alle Starts aus Rust, also für jeden Triton-Kernel. `tests/launch_memory.rs` füllt dafür die Karte: Ist der Speicher wirklich belegt, bleibt der Start ein Fehler; ist er nur reserviert, gelingt der zweite Versuch.
+
+**Nachweis im Betrieb:** In der Regression (§23.8) lief der Test in derselben Reihenfolge wie beim Stillstand. Auf Rang 1 wurde ein Kernelstart wegen Treiberspeicher einmal wiederholt, danach liefen alle 11 Szenarien durch.
+
+**Abweichung von der Referenz:** Sie bricht in dieser Lage ab (aus dem Code erschlossen, nicht gemessen).
+
+### 23.6 Fehler in einem Rang
+
+Der Abbruch in §23.5 war zuerst nicht zu sehen, weil beide Ränge stehen blieben, 49 Minuten lang bis zum Eingriff. Die Aufrufstapel (`gdb`) zeigen warum:
+
+- Rang 1 hatte `serve_plans` mitten in einem Schritt mit einem Fehler verlassen und baute den Rang ab. `ncclCommDestroy` wartet dabei auf den anderen Rang (`commDestroySync`, `bootstrapIntraNodeBarrier`).
+- Rang 0 stand in `cuLaunchKernelEx`: Seine Karte wartete in einem Kollektiv auf Rang 1, und die Warteschlange war voll.
+- Die Meldung schreibt Rang 1 erst nach dem Abbau. Die Überwachung in `group.rs` reagiert erst, wenn sein Prozess endet. Beides trat nie ein.
+
+Scheiterte Rang 0, war derselbe Stillstand möglich. Der Hänger aus §11.5, dort nur erschlossen, passt zu diesem Bild.
+
+**Änderung.**
+
+- Ein Rang ab 1, dessen Arbeit scheitert, meldet den Fehler und beendet seinen Prozess sofort, ohne etwas freizugeben (`ProcessGroup::report_failure`). Rang 0 sieht das und bricht nach der schon vorhandenen Frist von 30 Sekunden ab, falls er selbst nicht fertig wird.
+- Rang 0 gibt seine Kommunikatoren mit `ncclCommAbort` auf, kehrt mit dem Fehler zurück und beendet die übrigen Ränge.
+- Bei einer Panik gilt dasselbe; ein `NcclComm`, das dabei abgebaut wird, bricht ab, statt zu warten.
+
+| Fall | bisher | jetzt |
+|---|---|---|
+| Fehler oder Panik in Rang 0, nur Kommunikatoren | steht (beendet nach 60 s) | Ende nach 4 s |
+| Fehler oder Panik in Rang 1, nur Kommunikatoren | steht (beendet nach 60 s) | Ende nach 34 s |
+| Fehler in Rang 0 mit geladenem Modell | nicht geprüft | Ende nach 16 s |
+| Fehler in Rang 1 mit geladenem Modell | der Hänger oben | Ende nach 46 s |
+
+In allen Fällen steht die Meldung jetzt auf der Fehlerausgabe. Die Tests sind `vllm-sys/tests/rank_failure.rs` und `vllm-runner/tests/failures.rs`. Für die Spalte „bisher“ lief der erste mit abgeschalteter Änderung.
+
+### 23.7 Entscheidung
+
+Ohne weiteres Zutun liegt der Port ein bis drei Blöcke unter der Referenz. Offen ist, ob der Server erweiterbare Segmente selbst einschaltet, solange `PYTORCH_CUDA_ALLOC_CONF` nichts anderes sagt:
+
+| | ohne, wie die Referenz auf 2 × 2080 Ti | mit |
+|---|---|---|
+| Kapazität auf den FP8-Routen | 665 bis 667 Blöcke | mehr als die Referenz (§23.3) |
+| knappster freier Speicher der Engine-Tests | 87 MiB, dazu die Reserve des Allokators (§23.5) | 427 MiB |
+| Bits | gleich | gleich |
+| Geschwindigkeit | gemessen (§21) | nicht gemessen |
+
+**Empfehlung:** einschalten. Damit ist das Host-Ziel „mindestens die Kapazität der Referenz“ erreicht, und im härtesten Fall bleibt rund fünfmal so viel frei. Nötig für die Stabilität ist es seit §23.5 nicht mehr. Der Launcher der Referenz setzt den Schalter selbst, allerdings nur auf 4 × T10 (`launcher.sh:5340`). Die Geschwindigkeit gehört in die nächste Messung.
+
+### 23.8 Regression
+
+Auf ki-rig nach dem Umbau aus §23.2, §23.5 und §23.6, ohne erweiterbare Segmente:
+
+- **GPU:** `vllm-sys`, `vllm-model` und `vllm-runner`, 193 Tests grün, keiner übersprungen. Neu sind vier: `prompt_logprobs_in_pieces_keep_the_order_of_ties`, `a_failed_rank_ends_the_group`, `a_failed_runner_ends_the_group` und `a_launch_gets_the_memory_the_allocator_does_not_use`.
+- **Ohne GPU:** 169 Tests grün, `cargo clippy -- -D warnings` und `cargo fmt --check` sauber.
+
+Zusammen sind das 362 Tests statt 358 (§22.1). Die Paritätsläufe aus §23.2 und die Serverläufe aus §23.4 liefen vor den Änderungen aus §23.5 und §23.6. Diese greifen nur, wenn ein Start oder ein Rang scheitert.
