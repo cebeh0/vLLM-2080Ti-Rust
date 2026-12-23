@@ -28,7 +28,12 @@ humming::launch_kernel without sorted_ids, one table per layer shape
 dimension) and shape_k (the input's last dimension); without it a tape with
 dense launches is an error.
 
-Usage: moe_tables.py --cubins DIR --mode MODE --out FILE [--dense-out FILE] TAPE.jsonl...
+A tape is one of the op tape (parity/tape) or a capture's humming-tape
+(capture/sitecustomize.py). The tables depend on the layers, not on the mode:
+with --add the script requires the tables OUT already has and adds the mode
+and the tapes to it.
+
+Usage: moe_tables.py --cubins DIR --mode MODE --out FILE [--dense-out FILE] [--add] TAPE.jsonl...
 """
 import argparse
 import json
@@ -129,6 +134,8 @@ def read_tables(tape: Path) -> list[tuple[str, list[int]]]:
             if '"humming::launch_' not in line:
                 continue
             rec = json.loads(line)
+            if rec.get("k") == "late":
+                raise SystemExit(f"{tape}:{rec['i']}: a launch used a table the tape's first launches had not")
             if rec.get("k") != "op":
                 continue
             args = rec["args"]
@@ -150,6 +157,19 @@ def read_tables(tape: Path) -> list[tuple[str, list[int]]]:
     return found
 
 
+def merged(path: Path, new: dict) -> dict:
+    """The tables file at path with the mode, tapes and launches of `new`,
+    whose tables must be the same."""
+    old = json.loads(path.read_text(encoding="utf-8"))
+    provenance = ("modes", "source", "launches")
+    for key in sorted((set(old) | set(new)) - set(provenance)):
+        if old.get(key) != new.get(key):
+            raise SystemExit(f"{path}: {key} of mode {new['modes'][0]} differs from modes {old['modes']}")
+    if new["modes"][0] in old["modes"]:
+        raise SystemExit(f"{path} already has mode {new['modes'][0]}")
+    return {**old, **{key: old[key] + new[key] for key in provenance if key in new}}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("tapes", nargs="+", type=Path)
@@ -157,6 +177,7 @@ def main() -> int:
     ap.add_argument("--mode", required=True)
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--dense-out", type=Path)
+    ap.add_argument("--add", action="store_true", help="add the mode to the existing files")
     args = ap.parse_args()
 
     ids = ids_by_hash(args.cubins)
@@ -166,8 +187,9 @@ def main() -> int:
     for tape in args.tapes:
         found = read_tables(tape)
         if found:
-            # prompt/rank/step of the tape, without the host's directories
-            sources.append("/".join(tape.parts[-3:]))
+            # prompt/rank/step of an op tape, capture/trace/humming-tape/pid of
+            # a capture, without the host's directories
+            sources.append("/".join(tape.parts[-4 if tape.parts[-2] == "humming-tape" else -3:]))
         for kind, values in found:
             launches += 1
             if tables.setdefault(kind, values) != values:
@@ -186,6 +208,8 @@ def main() -> int:
     }
     for kind in ("w13", "w2", "process_input"):
         out[kind] = rows(tables[kind], ids, kind)
+    if args.add:
+        out = merged(args.out, out)
     args.out.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
     print(f"launches={launches} w13={len(out['w13'])} w2={len(out['w2'])} "
           f"process_input={len(out['process_input'])} -> {args.out}")
@@ -194,9 +218,10 @@ def main() -> int:
         for kind in sorted(dense, key=lambda k: tuple(int(x) for x in k[6:].split("x"))):
             n, k = (int(x) for x in kind[6:].split("x"))
             layers.append({"n": n, "k": k, "rows": rows(dense[kind], ids, kind)})
-        args.dense_out.write_text(json.dumps({
-            "modes": [args.mode], "source": sources, "layers": layers,
-        }, indent=1) + "\n", encoding="utf-8")
+        dense_out = {"modes": [args.mode], "source": sources, "layers": layers}
+        if args.add:
+            dense_out = merged(args.dense_out, dense_out)
+        args.dense_out.write_text(json.dumps(dense_out, indent=1) + "\n", encoding="utf-8")
         print("dense " + " ".join(f"{t['n']}x{t['k']}={len(t['rows'])}" for t in layers)
               + f" -> {args.dense_out}")
     return 0

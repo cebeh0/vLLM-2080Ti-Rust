@@ -75,11 +75,19 @@ Zur Prüfung auf dem Zielrechner laden beide Beispiele alles:
 1. `capture/capture.sh <lauf> <modus>` startet die Route auf ki-rig im
    Referenz-Image. Die Basis ist die Trace-Kopie des Forks aus Phase 0, die
    Produktions-Checkout und -Caches unberührt lässt.
-   - `workload.py` deckt die Pfade ab, die Varianten auswählen.
+   - `workload.py` deckt die Pfade ab, die Varianten auswählen. In den Modi
+     mit DFlash2 kommen zwei Phasen dazu und eine fällt weg:
+     - `spec`: Drafts, die ganz, teilweise oder gar nicht angenommen werden,
+       auch über ein Blockende hinweg;
+     - `end`: eine Anfrage bis ans Ende des Kontexts, wo weniger Drafts
+       hineinpassen;
+     - `long` entfällt: In keinem Mitschnitt der Phasen 1 bis 5 stammt eine
+       Variante nur aus dieser Phase.
    - `sitecustomize.py` schreibt je Serverprozess mit:
      - jede Triton-Spezialisierung (`jit_cache_hook`),
      - jedes vorbereitete Humming-Kernelobjekt,
-     - jeden `patch_cubin`-Aufruf.
+     - jeden `patch_cubin`-Aufruf,
+     - die Dispatch-Tabellen der ersten Humming-Aufrufe (`humming-tape/`).
    - Den Humming-Cache des Containers kopiert das Skript vor dem Stoppen.
 
    Die Modi wählen verschiedene Kernel (`fast` schaltet die SM75-Abstimmung
@@ -93,8 +101,8 @@ Zur Prüfung auf dem Zielrechner laden beide Beispiele alles:
 5. `triton/analyze.py` zeigt je Kernel, welche Teile der Spezialisierung
    zwischen Varianten wechseln. Damit lassen sich `rules.json` und die
    Ergänzung prüfen.
-6. `humming/moe_tables.py` liest aus Op-Tapes eines Laufs die
-   MoE-Dispatch-Tabellen, die Humming beim Start je MoE-Schicht baut: für die
+6. `humming/moe_tables.py` liest aus Op-Tapes eines Laufs oder aus dem
+   `humming-tape` eines Mitschnitts die MoE-Dispatch-Tabellen, die Humming beim Start je MoE-Schicht baut: für die
    w13- und die w2-GEMM je Zeile `lo < m <= hi`, Kernel und SM-Zahl, für
    process_input die Kernel je Zeilenzahl.
    - Die Kernel-IDs im Tape sind CRC-64 über Cache-Pfad und Kernelnamen. Das

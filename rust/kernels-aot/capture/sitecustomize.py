@@ -22,10 +22,20 @@
 #                        path). Wraps humming.utils.cubin.patch_cubin and
 #                        patch_cubin_bytes: one line per call with the mode,
 #                        because the cubin in Humming's cache is the patched one.
+#   humming-tape/<pid>.jsonl  Wraps humming.ops.launcher.launch_kernel and the
+#                        preparation of humming.ops.input.process_input: the
+#                        dispatch table (configs) of the first launches, in the
+#                        format of the op tape (parity/tape), so that
+#                        humming/moe_tables.py reads both. In a CUDA graph a
+#                        launch runs Python only while it is captured; its table
+#                        is the one of the layer, whatever the batch. After
+#                        _TAPE_GEMMS MoE GEMMs a launch is written only if its
+#                        table is new, as kind "late", which moe_tables.py
+#                        refuses.
 #
-# With the probes of Phase 5 next to this file (capture.sh copies
-# parity/probes/rp_*.py), each is imported and adds its own records
-# (schedule/, image/).
+# With the probes of Phases 5 and 6 next to this file (capture.sh copies
+# parity/probes/rp_*.py), the schedule, image and speculation probes are
+# imported and add their own records (schedule/, image/, spec/).
 #
 # The Phase-0 trace copy of the fork (docs/rust-port/phase0/
 # prepare_trace_fork.sh) forwards only RUSTPORT_TRACE_DIR into the server
@@ -148,10 +158,76 @@ def _install_humming_cubin(cubin) -> None:
     cubin.patch_cubin_bytes = wrapped_patch_cubin_bytes
 
 
+# An even number: a MoE layer launches its w13 GEMM, then its w2 GEMM.
+_TAPE_GEMMS = 400
+
+
+class _HummingTape:
+    events = 0
+    gemms = 0
+    tables = set()
+
+
+def _tape_tensor(x):
+    import torch
+
+    if not isinstance(x, torch.Tensor):
+        return None
+    out = {"T": list(x.shape), "dt": str(x.dtype).replace("torch.", ""), "dev": x.device.type}
+    if x.device.type == "cpu":
+        out["v"] = x.tolist()
+    return out
+
+
+def _tape_launch(name: str, args: list) -> None:
+    table = (name, *args[0]["v"])
+    full = _HummingTape.gemms >= _TAPE_GEMMS
+    if full and table in _HummingTape.tables:
+        return
+    _HummingTape.tables.add(table)
+    _write("humming-tape", {"i": _HummingTape.events, "k": "late" if full else "op",
+                            "name": name, "args": args})
+    _HummingTape.events += 1
+
+
+def _install_humming_launcher(launcher) -> None:
+    launch = launcher.launch_kernel
+
+    def wrapped_launch_kernel(*, configs, inputs, weight, weight_scale, sorted_ids=None, **kwargs):
+        import torch
+
+        table = configs if isinstance(configs, torch.Tensor) else torch.tensor(configs, dtype=torch.int64)
+        # The argument order of humming::launch_kernel; the tape names what
+        # moe_tables.py reads: configs, inputs, weight, weight_scale, sorted_ids.
+        args = [None] * 17
+        args[0], args[1], args[2], args[3] = map(_tape_tensor, (table, inputs, weight, weight_scale))
+        args[10] = _tape_tensor(sorted_ids)
+        _tape_launch("humming::launch_kernel.default", args)
+        if sorted_ids is not None:
+            _HummingTape.gemms += 1
+        return launch(configs=configs, inputs=inputs, weight=weight, weight_scale=weight_scale,
+                      sorted_ids=sorted_ids, **kwargs)
+
+    launcher.launch_kernel = wrapped_launch_kernel
+
+
+def _install_humming_input(module) -> None:
+    prepare = module._prepare_process_input_op
+
+    def wrapped_prepare(inputs, *args, **kwargs):
+        out = prepare(inputs, *args, **kwargs)
+        _tape_launch("humming::launch_process_input.default", [_tape_tensor(out[0]), _tape_tensor(inputs)])
+        return out
+
+    module._prepare_process_input_op = wrapped_prepare
+
+
 _AFTER_IMPORT = {
     "triton.knobs": _install_triton,
     "humming.jit.runtime": _install_humming_runtime,
     "humming.utils.cubin": _install_humming_cubin,
+    "humming.ops.launcher": _install_humming_launcher,
+    "humming.ops.input": _install_humming_input,
 }
 
 
@@ -180,9 +256,10 @@ class _AfterImportFinder(importlib.abc.MetaPathFinder):
 if _DIR:
     sys.meta_path.insert(0, _AfterImportFinder())
 
-# The probes of Phase 5 (parity/probes/), when capture.sh copied them next to
-# this file: schedule tape and image resize backend.
+# The probes of Phases 5 and 6 (parity/probes/), when capture.sh copied them
+# next to this file: schedule tape, image resize backend and the tape of
+# speculative decoding.
 if _DIR:
-    for _probe in ("rp_schedule", "rp_image"):
+    for _probe in ("rp_schedule", "rp_image", "rp_spec"):
         if os.path.exists(os.path.join(os.path.dirname(os.path.abspath(__file__)), _probe + ".py")):
             importlib.import_module(_probe)

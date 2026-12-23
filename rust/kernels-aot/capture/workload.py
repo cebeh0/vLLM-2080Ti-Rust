@@ -9,7 +9,10 @@ specialization boundaries (value 1, multiples of 16, the 32-row and 4096-token
 limits of the SM75 QSA prefill, the 4096-token chunk), prefix-cache hits,
 long decode, every sampling path of the OpenAI API, images of several sizes,
 several requests at a time (routes with MAX_NUM_SEQS above 1) and long
-contexts up to the route's MAX_MODEL_LEN. Each phase name is written
+contexts up to the route's MAX_MODEL_LEN. The phases spec and end are for the
+modes with speculative decoding (Phase 6): drafts that are all, partly or not
+at all accepted, also across a KV block's end, and a request that runs into the
+end of the context, where fewer drafts fit. Each phase name is written
 to <trace-dir>/PHASE, which capture/sitecustomize.py stores with every
 captured specialization.
 
@@ -19,11 +22,11 @@ no request hits the prefix cache unless the phase means it to.
 Usage: workload.py --model-dir DIR --served-name NAME --trace-dir DIR
                    --out FILE [--port 8000] [--max-model-len N]
                    [--max-num-seqs N]
-                   [--phases lengths,decode,prefix,sampling,chat,image,multi,long]
+                   [--phases lengths,decode,prefix,sampling,chat,image,multi,long,spec,end]
 
---phases runs only the named phases (default: all). A run that adds cases to
-a phase can then skip the long-context phase; collect.py merges it with the
-earlier runs.
+--phases runs only the named phases (default: all but spec and end). A run that
+adds cases to a phase can then skip the long-context phase; collect.py merges
+it with the earlier runs.
 """
 import argparse
 import base64
@@ -62,6 +65,9 @@ LENGTHS = [
     4064, 4095, 4096, 4097, 5000, 8191, 8192, 8193, 12289, 16384, 32768, 65537,
 ]
 
+# In the order they run.
+PHASES = ("lengths", "decode", "prefix", "sampling", "chat", "image", "multi", "long", "spec", "end")
+
 
 class Workload:
     def __init__(self, args):
@@ -71,11 +77,13 @@ class Workload:
         self.vocab = sorted({i for w in WORDS for i in self.tok.encode(" " + w, add_special_tokens=False)})
         self.out = open(args.out, "a", encoding="utf-8")
         self.seed = 0
-        self.phases = set(args.phases.split(",")) if args.phases else None
+        self.phases = set((args.phases or ",".join(PHASES[:-2])).split(","))
+        if unknown := self.phases - set(PHASES):
+            raise SystemExit(f"unknown phases: {sorted(unknown)}")
         self.lock = threading.Lock()
 
     def wants(self, name: str) -> bool:
-        return self.phases is None or name in self.phases
+        return name in self.phases
 
     def phase(self, name: str) -> None:
         Path(self.args.trace_dir, "PHASE").write_text(name + "\n")
@@ -139,7 +147,7 @@ class Workload:
         return self.post(label, "chat/completions", payload)
 
     def run(self) -> None:
-        for name in ("lengths", "decode", "prefix", "sampling", "chat", "image", "multi", "long"):
+        for name in PHASES:
             if self.wants(name):
                 self.phase(name)
                 getattr(self, "run_" + name)()
@@ -360,6 +368,46 @@ class Workload:
             n = self.args.max_model_len - 64
             self.complete(f"max-{n}", self.tokens(n), 32)
 
+    def run_spec(self) -> None:
+        """Speculative decoding (Phase 6). Random words get few drafts
+        accepted; a repeated text gets nearly all of them."""
+        repeat = self.tok.encode(" 1 2 3 4" * 600, add_special_tokens=False)
+        # Over the end of a KV block (2,304 tokens): with many accepted tokens
+        # a step can pass it in the middle of its drafts.
+        self.complete("spec-repeat-2000+700", repeat[:2000], 700)
+        self.complete("spec-random-2200+300", self.tokens(2200), 300)
+        # Output that ends at every position within the drafts.
+        for n in range(1, 18):
+            self.complete(f"spec-stop-{n}", repeat[:64], n)
+        text = "Once upon a time, in a small village by the sea,"
+        story = self.tok.encode(text, add_special_tokens=False)
+        for name, prompt in (("repeat", repeat[:300]), ("story", story)):
+            self.complete(f"spec-{name}-greedy", prompt, 200)
+            self.complete(f"spec-{name}-seed", prompt, 200, temperature=0.7, seed=21)
+            self.complete(f"spec-{name}-unseeded", prompt, 200, temperature=1.0)
+            self.complete(f"spec-{name}-logprobs", prompt, 100, temperature=0.8, seed=22, logprobs=5)
+            self.complete(f"spec-{name}-penalties", prompt, 200, temperature=0.8, seed=23,
+                          repetition_penalty=1.1, presence_penalty=0.3, frequency_penalty=0.2)
+        self.chat("spec-chat-thinking", "Write a Python function that checks whether a string is a "
+                  "palindrome, ignoring case and punctuation.", 500)
+        s = self.args.max_num_seqs
+        # Batches whose requests get different numbers of drafts accepted and
+        # end one after the other.
+        for k in range(2, s + 1):
+            self.together([
+                (lambda i=i: self.complete(f"spec-multi-{k}-{i}", (repeat[:500 + i], self.tokens(300), story)[i % 3],
+                                           120 + 60 * i, **({} if i % 2 else dict(temperature=0.7, seed=30 + i))))
+                for i in range(k)
+            ])
+
+    def run_end(self) -> None:
+        """One request into the end of the context: the last steps have room
+        for fewer drafts."""
+        if not self.args.max_model_len:
+            raise SystemExit("phase end needs --max-model-len")
+        n = self.args.max_model_len - 40
+        self.complete(f"end-{n}+40", self.tokens(n), 40)
+
 
 def picture(w: int, h: int) -> str:
     img = Image.new("RGB", (w, h), (240, 240, 230))
@@ -385,7 +433,7 @@ def main() -> int:
     ap.add_argument("--max-num-seqs", type=int, default=1,
                     help="the route's MAX_NUM_SEQS; the multi phase needs at least 2")
     ap.add_argument("--phases", default="",
-                    help="comma-separated phases to run (default: all)")
+                    help="comma-separated phases to run (default: all but spec and end)")
     args = ap.parse_args()
     Workload(args).run()
     return 0

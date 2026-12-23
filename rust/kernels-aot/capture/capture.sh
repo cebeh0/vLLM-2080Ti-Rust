@@ -12,12 +12,18 @@
 #                             compiled or loaded (capture/sitecustomize.py)
 #   trace/humming/<pid>.jsonl every prepared Humming kernel object and every
 #                             patch_cubin call (capture/sitecustomize.py)
+#   trace/humming-tape/<pid>.jsonl the dispatch tables of the first Humming
+#                             launches (capture/sitecustomize.py), for
+#                             humming/moe_tables.py
 #   humming/                  the Humming NVRTC cache of the run (kernel.cu,
 #                             signature.txt, kernel.cubin per kernel)
 #   trace/schedule/<pid>.jsonl the schedule tape of the engine core
 #                             (parity/probes/rp_schedule.py)
 #   trace/image/<pid>.jsonl   every resize of the image preprocessing
 #                             (parity/probes/rp_image.py)
+#   trace/spec/rank<r>.jsonl  in the modes with DFlash2 the drafts, accepted
+#                             tokens and graph replays of every step
+#                             (parity/probes/rp_spec.py)
 #   requests.jsonl, server-full.log, launcher.log, env.txt
 #
 # Runs on the fork copy prepared by docs/rust-port/phase0/prepare_trace_fork.sh
@@ -33,7 +39,10 @@
 # Usage: capture.sh <run-name> <safe|normal|fast|aggressive|parity> [phases]
 #
 # phases is a comma-separated list of workload phases (workload.py --phases),
-# for a run that only adds cases to some phases. Default: all phases.
+# for a run that only adds cases to some phases. Default: with DFlash2 every
+# phase but long, in mode parity every phase but spec and end. Phase long never
+# reached a kernel variant of its own in the captures of Phases 1 to 5; phase
+# end fills the context once.
 set -euo pipefail
 RUN=$1 MODE=$2 PHASES=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -45,7 +54,9 @@ DRAFT=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
 source "$HERE/../../parity/routes.sh"
 select_route "$FORK"
 case $MODE in
-  safe|normal|fast|aggressive) ROUTE_ARGS=(--mode "$MODE" --speculative-model "$DRAFT") ;;
+  safe|normal|fast|aggressive)
+    ROUTE_ARGS=(--mode "$MODE" --speculative-model "$DRAFT" "${PARITY_SETS[@]}")
+    PHASES=${PHASES:-lengths,decode,prefix,sampling,chat,image,multi,spec,end} ;;
   parity) ROUTE_ARGS=(--mode safe --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=
                       "${PARITY_PREFIX_SETS[@]}" "${PARITY_SETS[@]}") ;;
   *) echo "unknown mode $MODE" >&2; exit 64 ;;
@@ -105,6 +116,8 @@ for _ in $(seq 1 2400); do
   curl -fsS -o /dev/null http://127.0.0.1:8000/health && break
   sleep 1
 done
+# From here on rp_spec.py records.
+[[ $MODE == parity ]] || touch "$TD/SPEC"
 
 RC=0
 docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
