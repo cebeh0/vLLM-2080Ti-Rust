@@ -7,11 +7,10 @@
 //! shape, strides, dtype and the SHA-256 of its bytes.
 //!
 //! Not compared: aliases (the manifest marks a second name for storage it
-//! already listed), the vision tower (`visual.*`, not part of the text
-//! model), the routed experts' input scales, which `ModelOptNvFp4FusedMoE`
-//! retires on the Humming backend, and the `weight_shape` buffers of the
-//! INT4 checkpoint's layers (compressed-tensors' shape record; the forward
-//! reads none of them).
+//! already listed), the routed experts' input scales, which
+//! `ModelOptNvFp4FusedMoE` retires on the Humming backend, and the
+//! `weight_shape` buffers of the INT4 checkpoint's layers
+//! (compressed-tensors' shape record; the forward reads none of them).
 //!
 //! TP2: the NVFP4 checkpoint against the tape run `p2-tape`, the INT4 W4A16
 //! checkpoint against `p3-tape-int4` (the reference served with two
@@ -32,7 +31,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use vllm_loader::Checkpoint;
 use vllm_model::humming::{HummingKernels, WeightRepack};
-use vllm_model::{ModelWeights, TextConfig, TpRank};
+use vllm_model::{ModelWeights, TextConfig, TpRank, VisionConfig, VisionWeights};
 use vllm_sys::{DType, Device, Tensor};
 
 const RETIRED: [&str; 4] = [
@@ -89,20 +88,18 @@ fn check_rank(
     let kernels = HummingKernels::open(humming_aot).unwrap();
     let repack = WeightRepack::for_checkpoint(&kernels, device, ckpt.dir()).unwrap();
     let started = Instant::now();
-    let weights = ModelWeights::load(
-        ckpt,
-        config,
-        TpRank::new(rank, world).unwrap(),
-        Device::Cuda(device),
-        &repack,
-    )
-    .unwrap();
+    let tp = TpRank::new(rank, world).unwrap();
+    let device = Device::Cuda(device);
+    let weights = ModelWeights::load(ckpt, config, tp, device, &repack).unwrap();
+    let vision = VisionConfig::from_checkpoint(ckpt.dir(), config.rms_norm_eps).unwrap();
+    let tower = VisionWeights::load(ckpt, &vision, tp, device).unwrap();
     eprintln!(
         "rank {rank}: loaded in {:.1} s",
         started.elapsed().as_secs_f64()
     );
     let mut problems = Vec::new();
-    let named = weights.named_tensors();
+    let mut named = weights.named_tensors();
+    named.extend(tower.named_tensors());
     let mut held = BTreeSet::new();
     for (name, t) in &named {
         assert!(held.insert(name.as_str()), "{name} named twice");
@@ -134,8 +131,7 @@ fn check_rank(
         }
     }
     for (name, e) in &manifest {
-        let skipped =
-            e.alias || name.starts_with("visual.") || RETIRED.iter().any(|r| name.ends_with(r));
+        let skipped = e.alias || RETIRED.iter().any(|r| name.ends_with(r));
         if !skipped && !held.contains(name.as_str()) {
             problems.push(format!("rank {rank}: {name} ({}) not loaded", e.dtype));
         }

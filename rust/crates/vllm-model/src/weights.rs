@@ -241,11 +241,11 @@ fn zero_rows(like: &HostTensor, rows: usize) -> HostTensor {
 
 /// Reads checkpoint tensors for one rank and places them on its device.
 #[derive(Debug)]
-struct Source<'a> {
-    ckpt: &'a Checkpoint,
-    tp: TpRank,
-    device: Device,
-    quant: WeightQuant,
+pub(crate) struct Source<'a> {
+    pub(crate) ckpt: &'a Checkpoint,
+    pub(crate) tp: TpRank,
+    pub(crate) device: Device,
+    pub(crate) quant: WeightQuant,
 }
 
 impl Source<'_> {
@@ -267,7 +267,7 @@ impl Source<'_> {
 
     /// This rank's shard of `name` along `dim` (0: column-parallel output
     /// rows, 1: row-parallel input columns).
-    fn sharded(&self, name: &str, dim: usize) -> Result<HostTensor> {
+    pub(crate) fn sharded(&self, name: &str, dim: usize) -> Result<HostTensor> {
         let (start, len) = self.tp.shard(self.dim(name, dim)?)?;
         self.ckpt.read_narrow(name, dim, start, len)
     }
@@ -281,7 +281,7 @@ impl Source<'_> {
         Ok(dst)
     }
 
-    fn half(&self, host: &HostTensor) -> Result<Tensor> {
+    pub(crate) fn half(&self, host: &HostTensor) -> Result<Tensor> {
         self.upload(host, PARAM_DTYPE)
     }
 
@@ -473,7 +473,7 @@ impl<'a> WeightLoader<'a> {
 
     /// The QSA layers' shared `rotary_emb.cos_sin_cache`.
     pub fn rotary_cos_sin(&self) -> Result<Tensor> {
-        rotary_cos_sin_cache(self.config, self.src.device)
+        text_rotary_cos_sin(self.config, self.src.device)
     }
 }
 
@@ -1557,19 +1557,28 @@ pub fn fp8_experts(
     })
 }
 
-/// `RotaryEmbedding._compute_cos_sin_cache` on the device, cast to the
-/// model dtype: `inv_freq = 1.0 / (base ** (arange(0, rotary_dim, 2) /
-/// rotary_dim))`, `freqs = einsum("i,j -> ij", arange(max_position),
-/// inv_freq)`, `cat(cos, sin)`. The reference builds the model under the
-/// target device, so these run on the GPU with the same libtorch kernels.
-fn rotary_cos_sin_cache(config: &TextConfig, device: Device) -> Result<Tensor> {
-    let rotary_dim = config.rotary_dim();
+/// [`rotary_cos_sin_cache`] of the QSA layers.
+fn text_rotary_cos_sin(config: &TextConfig, device: Device) -> Result<Tensor> {
     let base = config
         .rope_parameters
         .as_ref()
         .map(|r| r.rope_theta)
         .ok_or_else(|| Error::new("QSA layers without rope_parameters"))?;
     let positions = config.max_position_embeddings * MROPE_POSITIONS_FACTOR;
+    rotary_cos_sin_cache(config.rotary_dim(), base, positions, device)
+}
+
+/// `RotaryEmbedding._compute_cos_sin_cache` on the device, cast to the
+/// model dtype: `inv_freq = 1.0 / (base ** (arange(0, rotary_dim, 2) /
+/// rotary_dim))`, `freqs = einsum("i,j -> ij", arange(max_position),
+/// inv_freq)`, `cat(cos, sin)`. The reference builds the model under the
+/// target device, so these run on the GPU with the same libtorch kernels.
+pub(crate) fn rotary_cos_sin_cache(
+    rotary_dim: i64,
+    base: f64,
+    positions: i64,
+    device: Device,
+) -> Result<Tensor> {
     let idx = ops::arange_start_step(0, rotary_dim, 2, DType::F32, device)?;
     let exponent = ops::div_scalar(&idx, rotary_dim as f64)?;
     let powers = ops::scalar_pow(base, &exponent)?;

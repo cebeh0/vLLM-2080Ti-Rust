@@ -24,8 +24,10 @@ pub mod qsa;
 pub mod quant;
 pub mod runtime;
 pub mod sampler;
+pub mod vision;
 pub mod weights;
 
 pub use config::{LayerType, RopeParameters, TextConfig};
 pub use runtime::Runtime;
+pub use vision::{VisionConfig, VisionTower, VisionWeights};
 pub use weights::{ModelWeights, TpRank, WeightLoader};

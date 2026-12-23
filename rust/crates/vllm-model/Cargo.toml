@@ -19,6 +19,8 @@ vllm-text = { path = "../vllm-text" }
 
 [dev-dependencies]
 sha2 = "0.10"
+# Decodes the pictures of the vision tower's test.
+vllm-media = { path = "../vllm-media" }
 # The simulated TP communicator (test builds only, Phase 4 decision 3).
 vllm-sys = { path = "../vllm-sys", features = ["sim-tp"] }
 

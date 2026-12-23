@@ -79,6 +79,62 @@ pub fn linear(x: &Tensor, weight: &Tensor) -> Result<Tensor> {
     )
 }
 
+/// `F.linear(x, weight, bias)`.
+pub fn linear_bias(x: &Tensor, weight: &Tensor, bias: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::linear",
+        "",
+        &[Arg::Tensor(x), Arg::Tensor(weight), Arg::Tensor(bias)],
+    )
+}
+
+/// `F.layer_norm(x, [n], weight, bias, eps)` over the last dimension `n`,
+/// the length of `weight`.
+pub fn layer_norm(x: &Tensor, weight: &Tensor, bias: &Tensor, eps: f64) -> Result<Tensor> {
+    call_tensor(
+        "aten::layer_norm",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::IntList(&weight.sizes()?),
+            Arg::Tensor(weight),
+            Arg::Tensor(bias),
+            Arg::Double(eps),
+            // cudnn_enable: torch.backends.cudnn.enabled
+            Arg::Bool(true),
+        ],
+    )
+}
+
+/// `F.gelu(x, approximate=approximate)`: `"none"` or `"tanh"`.
+pub fn gelu(x: &Tensor, approximate: &str) -> Result<Tensor> {
+    call_tensor("aten::gelu", "", &[Arg::Tensor(x), Arg::Str(approximate)])
+}
+
+/// `F.scaled_dot_product_attention(q, k, v, scale=scale)`: no mask, no
+/// dropout. libtorch picks the kernel for the device and the shapes.
+pub fn scaled_dot_product_attention(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f64,
+) -> Result<Tensor> {
+    call_tensor(
+        "aten::scaled_dot_product_attention",
+        "",
+        &[
+            Arg::Tensor(q),
+            Arg::Tensor(k),
+            Arg::Tensor(v),
+            Arg::None,
+            Arg::Double(0.0),
+            Arg::Bool(false),
+            Arg::Double(scale),
+            Arg::Bool(false),
+        ],
+    )
+}
+
 /// `x.split(sizes, dim)` (`aten::split_with_sizes`): views.
 pub fn split_with_sizes(x: &Tensor, sizes: &[i64], dim: i64) -> Result<Vec<Tensor>> {
     call_tensors(
@@ -128,6 +184,11 @@ pub fn transpose(x: &Tensor, dim0: i64, dim1: i64) -> Result<Tensor> {
         "int",
         &[Arg::Tensor(x), Arg::Int(dim0), Arg::Int(dim1)],
     )
+}
+
+/// `x.permute(dims)`.
+pub fn permute(x: &Tensor, dims: &[i64]) -> Result<Tensor> {
+    call_tensor("aten::permute", "", &[Arg::Tensor(x), Arg::IntList(dims)])
 }
 
 /// `x.to(dtype)` (`aten::to.dtype`; returns `x` itself when it already has
