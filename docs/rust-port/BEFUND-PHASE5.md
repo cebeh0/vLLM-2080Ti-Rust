@@ -1755,7 +1755,7 @@ Unter Vorbehalt steht INT4: Das Kriterium „bis 2 048 Token gleich“ ist dort 
 
 **Entscheidungen des Nutzers:**
 
-1. **Speicherrand des Servers** (§23): ob der Server erweiterbare Segmente von sich aus einschaltet. Ein fester Abzug oder ein kleineres `GPU_UTIL` ist nicht mehr nötig.
+1. **Speicherrand des Servers:** entschieden am 23.12.2026, der Server schaltet erweiterbare Segmente von sich aus ein (§23.7). Ein fester Abzug oder ein kleineres `GPU_UTIL` ist nicht nötig.
 2. **INT4:** `GPU_UTIL` 0,95 statt 0,9685 in den Paritätsläufen und das Streuungskriterium unter 2 048 Token ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8).
 
 **Übertrag in spätere Phasen:**
@@ -1764,7 +1764,7 @@ Unter Vorbehalt steht INT4: Das Kriterium „bis 2 048 Token gleich“ ist dort 
 - **Phase 7:** der Launcher, der auch die Schalter übersetzt, die der Port nicht braucht (§16.6).
 - **Lauf auf 4 × T10:** mehrere Anfragen je Schritt mit TP4 und DCP2, Präfix-Caching mit DCP (die Engine weist es ab), die Blockzahl über den erweiterbaren KV-Cache, der Vision-Turm auf vier Rängen und eine Route dafür in `rustport-server`.
 
-**Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich und ein kalter Start (§21).
+**Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich, ein kalter Start (§21) und die Geschwindigkeit mit erweiterbaren Segmenten (§23.7). Die Werte in §21 stammen aus Läufen ohne sie.
 
 Der Branch `rust-port/phase5-server` ist nicht gepusht.
 
@@ -1879,9 +1879,9 @@ Scheiterte Rang 0, war derselbe Stillstand möglich. Der Hänger aus §11.5, dor
 
 In allen Fällen steht die Meldung jetzt auf der Fehlerausgabe. Die Tests sind `vllm-sys/tests/rank_failure.rs` und `vllm-runner/tests/failures.rs`. Für die Spalte „bisher“ lief der erste mit abgeschalteter Änderung.
 
-### 23.7 Entscheidung
+### 23.7 Entscheidung: erweiterbare Segmente
 
-Ohne weiteres Zutun liegt der Port ein bis drei Blöcke unter der Referenz. Offen ist, ob der Server erweiterbare Segmente selbst einschaltet, solange `PYTORCH_CUDA_ALLOC_CONF` nichts anderes sagt:
+Ohne weiteres Zutun lag der Port ein bis drei Blöcke unter der Referenz. Zur Wahl stand, ob der Server erweiterbare Segmente selbst einschaltet:
 
 | | ohne, wie die Referenz auf 2 × 2080 Ti | mit |
 |---|---|---|
@@ -1890,13 +1890,62 @@ Ohne weiteres Zutun liegt der Port ein bis drei Blöcke unter der Referenz. Offe
 | Bits | gleich | gleich |
 | Geschwindigkeit | gemessen (§21) | nicht gemessen |
 
-**Empfehlung:** einschalten. Damit ist das Host-Ziel „mindestens die Kapazität der Referenz“ erreicht, und im härtesten Fall bleibt rund fünfmal so viel frei. Nötig für die Stabilität ist es seit §23.5 nicht mehr. Der Launcher der Referenz setzt den Schalter selbst, allerdings nur auf 4 × T10 (`launcher.sh:5340`). Die Geschwindigkeit gehört in die nächste Messung.
+**Entscheidung des Nutzers vom 23.12.2026: einschalten.** Damit ist das Host-Ziel „mindestens die Kapazität der Referenz“ auf den FP8-Routen erreicht. Für die Stabilität ist es seit §23.5 nicht nötig.
+
+**Umsetzung.**
+
+- `rustport-server` ruft in jedem Rang vor der ersten Belegung `cuda::default_to_expandable_segments` auf. Die Funktion setzt `expandable_segments:True` über die Schnittstelle des Allokators (`setAllocatorSettings`), die auch `torch.cuda.memory._set_allocator_settings` nutzt.
+- Eine eigene Einstellung hat Vorrang: Steht etwas in `PYTORCH_ALLOC_CONF` oder `PYTORCH_CUDA_ALLOC_CONF`, ändert der Server nichts, auch wenn es darin um anderes geht. Eine leere Variable zählt nicht. Nach derselben Regel schaltet der Launcher der Referenz sie auf 4 × T10 ein (`launcher.sh:5340`).
+- Ausschalten: `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False`. Beim Start meldet der Server `expandable segments on` oder `off`.
+- Die Engine-Tests mit gemessenem Pool laufen mit derselben Voreinstellung. Die Programme für die Parität (`rustport-parity`, `rustport-engine`) bleiben beim Allokator der Referenzläufe.
+
+**Abweichung von der Referenz:** Auf 2 × 2080 Ti läuft sie ohne erweiterbare Segmente.
+
+**Nachweise.**
+
+- `vllm-sys/tests/expandable_segments.rs` prüft sieben Belegungen der beiden Variablen, jede in einem eigenen Prozess. Der Test sieht auch am Speicher nach: Zwei freigegebene Nachbarn von je 60 MiB reichen mit erweiterbaren Segmenten für 120 MiB, ohne sie reserviert der Allokator neu.
+- `vllm-sys/tests/launch_memory.rs` (§23.5) läuft jetzt mit und ohne erweiterbare Segmente.
+- In der Regression (§23.8) nahm 4×262K 726 Blöcke, und keinen Kernelstart musste der Shim wiederholen. Am Ende der Szenarien waren mindestens 0,36 GiB frei, in derselben Reihenfolge ohne erweiterbare Segmente 0,13 GiB. Die 427 MiB oben stammen aus einem Lauf des Tests allein.
+- Der Server ohne jede Einstellung, unter der Last aus §23.4:
+
+| Route | Blöcke (Referenz) | frei, mindestens |
+|---|---:|---:|
+| 1×1M | 679 (668) | 637 MiB |
+| 1×1M, `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` | 666 (668) | 487 MiB |
+| 2×524K | 681 (668) | 453 MiB |
+| 3×300K | 679 (668) | 741 MiB |
+| 4×262K | 681 (667) | 409 MiB |
+| INT4, `GPU_UTIL` 0,9685 | 857 | 155 MiB |
+| NVFP4-KV 1×208K | feste Größe | 7 845 MiB |
+
+Keine Anfrage schlug fehl. Auf der NVFP4-KV-Route enthielt die Last höchstens vier Bilder je Anfrage, mehr lässt das Profil nicht zu; zu viele Bilder lehnt der Server mit HTTP 400 ab.
+
+**Laufzeiten.** Die erste Last auf einer Route dauert in manchen Abschnitten zwei- bis sechsmal so lang wie ihre Wiederholung. Mit dem Allokator hat das nichts zu tun. Dieselbe Last viermal hintereinander auf 1×1M:
+
+| Lauf | erweiterbare Segmente | gemischt | gemischt, zweites Mal | Prompt-Logprobs, zweites Mal |
+|---|---|---:|---:|---:|
+| 1 | ein | 17,2 s | 32,6 s | 4,7 s |
+| 2 | aus | 7,4 s | 15,4 s | 1,8 s |
+| 3 | ein | 7,4 s | 15,5 s | 1,8 s |
+| 4 | aus | 7,5 s | 15,6 s | 1,8 s |
+
+Vermutlich kommen beim ersten Mal die Zeilen der N-Gramm-Tabellen von der Platte (`ngram.rs`) und danach aus dem Seiten-Cache (erschlossen). Das ist eine Funktionslast und kein Benchmark. Den Leistungstest aus §21 gibt es mit erweiterbaren Segmenten noch nicht.
 
 ### 23.8 Regression
 
-Auf ki-rig nach dem Umbau aus §23.2, §23.5 und §23.6, ohne erweiterbare Segmente:
+Zwei volle Läufe auf ki-rig, beide ohne Fehler und ohne übersprungene Tests:
 
-- **GPU:** `vllm-sys`, `vllm-model` und `vllm-runner`, 193 Tests grün, keiner übersprungen. Neu sind vier: `prompt_logprobs_in_pieces_keep_the_order_of_ties`, `a_failed_rank_ends_the_group`, `a_failed_runner_ends_the_group` und `a_launch_gets_the_memory_the_allocator_does_not_use`.
-- **Ohne GPU:** 169 Tests grün, `cargo clippy -- -D warnings` und `cargo fmt --check` sauber.
+| Stand | Engine-Tests mit | GPU-Tests | Tests ohne GPU |
+|---|---|---:|---:|
+| nach §23.2, §23.5 und §23.6 | dem einfachen Allokator | 193 | 169 |
+| nach §23.7 | erweiterbaren Segmenten | 194 | 169 |
 
-Zusammen sind das 362 Tests statt 358 (§22.1). Die Paritätsläufe aus §23.2 und die Serverläufe aus §23.4 liefen vor den Änderungen aus §23.5 und §23.6. Diese greifen nur, wenn ein Start oder ein Rang scheitert.
+Die GPU-Tests sind `vllm-sys`, `vllm-model` und `vllm-runner`. `cargo clippy -- -D warnings` und `cargo fmt --check` sind auf beiden Ständen sauber. Zusammen sind das jetzt 363 Tests statt 358 (§22.1). Neu sind:
+
+- `prompt_logprobs_in_pieces_keep_the_order_of_ties`
+- `a_failed_rank_ends_the_group`
+- `a_failed_runner_ends_the_group`
+- `a_launch_gets_the_memory_the_allocator_does_not_use`
+- `expandable_segments_are_the_default_not_a_must`
+
+Die Paritätsläufe aus §23.2 und die Serverläufe aus §23.4 liefen vor den Änderungen aus §23.5 und §23.6. Diese greifen nur, wenn ein Start oder ein Rang scheitert.

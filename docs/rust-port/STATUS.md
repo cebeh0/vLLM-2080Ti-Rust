@@ -21,19 +21,19 @@ Was der Server kann:
 
 - `/v1/completions` und `/v1/chat/completions`, ganz und als Strom, mit Denk- und Werkzeug-Parser, dazu `/tokenize` und `/metrics` ([BEFUND-PHASE5](BEFUND-PHASE5.md) §13 bis §16);
 - mehrere Anfragen zugleich und Präfix-Caching, wie das Profil und der Launcher es einstellen (§9 bis §12);
-- Bilder in PNG, JPEG, WebP, GIF und BMP, als `data:`-URL oder über `http` und `https` (§18, §19).
+- Bilder in PNG, JPEG, WebP, GIF und BMP, als `data:`-URL oder über `http` und `https` (§18, §19);
+- mindestens so viele KV-Blöcke wie die Referenz auf den vier FP8-KV-Routen, auf 1×1M 679 statt 668. Dafür schaltet er erweiterbare Segmente im Speicher-Allokator ein, die die Referenz auf zwei Karten nicht nutzt (§23.7).
 
 Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 400 ab (§16.5), ebenso Videos und andere Bildformate (§18.5).
 
 Es fehlen noch:
 
-- **Eine Entscheidung zum Speicher:** Der Port behält jetzt fast so viele KV-Blöcke wie die Referenz, auf 1×1M 666 statt 668. Offen ist, ob der Server erweiterbare Segmente selbst einschaltet; damit wären es dort 681 ([BEFUND-PHASE5](BEFUND-PHASE5.md) §23);
 - **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen;
 - **Phase 7:** der Launcher, der `profiles/` liest.
 
 ## Geschwindigkeit
 
-Leistungstest des Launchers auf 2 × 2080 Ti bei 260 W, eine Anfrage zugleich, Median in Token/s als Prefill / Decode bei 4 096/128 ([BEFUND-PHASE5](BEFUND-PHASE5.md) §21, dort auch 32 768/512, Latenz, Start und Speicher). Port und `safe` rechnen dieselbe Einstellung; `fast` ohne Draft zeigt, was die CUDA-Graphen bringen.
+Leistungstest des Launchers auf 2 × 2080 Ti bei 260 W, eine Anfrage zugleich, Median in Token/s als Prefill / Decode bei 4 096/128 ([BEFUND-PHASE5](BEFUND-PHASE5.md) §21, dort auch 32 768/512, Latenz, Start und Speicher). Port und `safe` rechnen dieselbe Einstellung; `fast` ohne Draft zeigt, was die CUDA-Graphen bringen. Die Werte des Ports stammen aus Läufen ohne erweiterbare Segmente; mit ihnen, der heutigen Voreinstellung des Servers, ist die Geschwindigkeit nicht gemessen.
 
 | Route | Port | Referenz `safe` ohne Draft | Referenz `fast` ohne Draft |
 |---|---|---|---|
