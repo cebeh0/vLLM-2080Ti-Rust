@@ -22,6 +22,7 @@ LAUNCHER = re.compile(r"(Sample \d/3\.\.\.|32K/512:) prefill ([\d.]+) tok/s, dec
 # What a rank keeps for the KV cache; the port names blocks and their size.
 KV_REFERENCE = re.compile(r"Available KV cache memory: ([\d.]+) GiB")
 KV_PORT = re.compile(r"(\d+) blocks of (\d+) bytes per rank")
+KV_PORT_GROUPS = re.compile(r"blocks per KV-cache group in (\d+) bytes per rank")
 LANES = (
     ("4k", "4 096 / 128"),
     ("32k", "32 768 / 512"),
@@ -52,12 +53,15 @@ def read_run(path: Path) -> dict:
         raise SystemExit(f"{path}: not the launcher's four samples: {samples}")
     run["launcher"] = [(float(p), float(d)) for _, p, d in samples]
     if run["side"] == "port":
-        kv = [int(n) * int(size) / 2**30 for n, size in KV_PORT.findall((path / "port.log").read_text())]
+        log = (path / "port.log").read_text()
+        kv = [int(n) * int(size) / 2**30 for n, size in KV_PORT.findall(log)]
+        kv += [int(size) / 2**30 for size in KV_PORT_GROUPS.findall(log)]
     else:
         kv = [float(gib) for gib in KV_REFERENCE.findall((path / "server-full.log").read_text())]
     if not kv:
         raise SystemExit(f"{path}: no size of the KV cache in the log")
-    run["kv_gib"] = [min(kv)]
+    # With NVFP4 KV the reference logs what is free, not the smaller part it takes.
+    run["kv_gib"] = [] if run["side"] == "reference" and run["route"] == "nvfp4kv" else [min(kv)]
     run["requests"] = []
     if (path / "requests.jsonl").exists():
         for line in (path / "requests.jsonl").read_text(encoding="utf-8").splitlines():
