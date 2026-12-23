@@ -738,6 +738,19 @@ mod tests {
     }
 
     #[test]
+    fn a_code_has_to_be_complete() {
+        let mut lengths: Vec<u8> = (1..=15).collect();
+        assert!(Code::new(&lengths, false).is_none(), "one code is free");
+        lengths.push(15);
+        assert!(Code::new(&lengths, false).is_some());
+        lengths.push(15);
+        assert!(Code::new(&lengths, false).is_none(), "one too many");
+        assert!(Code::new(&[0, 1], false).is_some());
+        assert!(Code::new(&[0, 1], true).is_none());
+        assert!(Code::new(&[0, 2], false).is_none());
+    }
+
+    #[test]
     fn a_row_is_lost_when_the_error_follows_it() {
         // The checksum is read as soon as the last byte is out.
         let mut wrong = b"\x78\x01\x01\x03\x00\xfc\xffabc\x02\x4d\x01\x27".to_vec();

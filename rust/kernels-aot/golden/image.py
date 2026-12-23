@@ -260,6 +260,23 @@ def png_files():
         yield f"png-header-{name}", b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + png(base, 8, 2)[33:]
     yield "png-signature-only", b"\x89PNG\r\n\x1a\n"
     yield "png-no-header", b"\x89PNG\r\n\x1a\n" + png(base, 8, 2)[33:]
+    # Image data that goes on in the chunks of an animation
+    whole = png(base, 8, 2)
+    at = whole.index(b"IDAT") + 4
+    size = int.from_bytes(whole[at - 8: at - 4], "big")
+    packed, half = whole[at: at + size], size // 2
+    head, first = whole[: at - 8], chunk(b"IDAT", packed[:half])
+    for name, parts in {
+        "frame": [first, chunk(b"fdAT", b"\0\0\0\0" + packed[half:])], "frame-1": [first, chunk(b"fdAT", b"\0\0\0\1" + packed[half:])],
+        "frames": [first, chunk(b"fdAT", b"\0\0\0\0" + packed[half:-9]), chunk(b"fdAT", b"\0\0\0\1" + packed[-9:])],
+        "frames-0": [first, chunk(b"fdAT", b"\0\0\0\0" + packed[half:-9]), chunk(b"fdAT", b"\0\0\0\0" + packed[-9:])],
+        "frame-short": [first, chunk(b"fdAT", b"\0\0")], "other": [first, chunk(b"tEXt", b"a\0b"), chunk(b"IDAT", packed[half:])],
+        "other-exif": [first, chunk(b"eXIf", exif(6)[6:]), chunk(b"IDAT", packed[half:])], "text-exif": [chunk(b"IDAT", packed), chunk(b"eXIf", exif(6)[6:]), chunk(b"IDAT", b"")],
+        "dummy": [first, chunk(b"DDAT", packed[half:])], "empty": [first, chunk(b"IDAT", b""), chunk(b"IDAT", packed[half:])],
+    }.items():
+        yield f"png-data-{name}", head + b"".join(parts) + chunk(b"IEND", b"")
+    for name, area in {"flat": (0, 33, 0, 0), "thin": (41, 0, 0, 0), "flat-beside": (0, 3, 9, 7), "thin-beside": (3, 0, 9, 7), "one": (1, 1, 40, 32), "wide": (42, 33, 0, 0), "high": (41, 34, 0, 0)}.items():
+        yield f"png-mark-fctl-{name}", png(base, 8, 2, before=[(b"fcTL", struct.pack(">IIIIIHHBB", 0, *area, 1, 10, 0, 0))])
     broken_sum = bytearray(png(base, 8, 2, before=[(b"tEXt", b"a\0b")]))
     broken_sum[33 + 8 + 3] ^= 1
     yield "png-checksum", bytes(broken_sum)
@@ -431,6 +448,18 @@ def jpeg_files():
     other = exif(6).replace(struct.pack(">H", 0x112), struct.pack(">H", 0x111))
     yield "jpeg-xmp-exif-other", with_segment(with_segment(base, 0xE1, xap + b'tiff:Orientation="3"'), 0xE1, other)
     yield "jpeg-photoshop", with_segment(base, 0xED, b"Photoshop 3.0\0" + b"8BIM\x03\xed\0\0\0\0\0\x02ab")
+    resource = lambda name, data, size=None: b"8BIM\x03\xed" + bytes([len(name)]) + name + b"\0" * (~len(name) & 1) + struct.pack(">I", len(data) if size is None else size) + data + b"\0" * (len(data) % 2)
+    for number, resources in enumerate([
+        [(b"a", b"xy")], [(b"ab", b"xy")], [(b"abc", b"xyz")], [(b"8BIM8BIM", b"x")], [(b"", b"xyz"), (b"a", b"")], [(b"ab", b"x"), (b"abc", b"xyz" * 40)],
+        [(b"", b"\0" * 16), (b"", b"")], [(b"", b"ab", 5)], [(b"a", b"ab", 2**31)], [(b"abcd", b"", 1), (b"", b"ab")],
+    ]):
+        block = b"".join(resource(*r) for r in resources)
+        for cut in (0, 1, 3, 6):
+            yield f"jpeg-photoshop-{number}-{cut}", with_segment(base, 0xED, b"Photoshop 3.0\0" + block[: len(block) - cut] + b"8BIM"[: cut])
+    for number, block in enumerate([b"JFIF\0\1\1\1\0\1\0", b"JFIF\0\1\1\0\0\1\0\1\0\0", b"JFIF\0\1\1\3\0\1\0\1\0\0", b"JFIF\0\1\1\2\0\1\0\1", b"JFIF\0\1\1\1\0\0\0\0\0\0", b"JFIF\0\1\1", b"JFIF\0"]):
+        # Without a density, the EXIF block has to have one.
+        for name, more in {"": (), "-resolution": [(0x11A, 5, 1, 38), (0x128, 3, 1, 2)], "-text": [(0x11A, 2, 3, 0x61620000)]}.items():
+            yield f"jpeg-density-{number}{name}", with_segment(with_segment(without(base, {0xE0}), 0xE1, exif(6, more=more)), 0xE0, block)
     yield "jpeg-photoshop-cut", with_segment(base, 0xED, b"Photoshop 3.0\0" + b"8BIM\x03")
     yield "jpeg-jfif-short", with_segment(without(base, {0xE0}), 0xE0, b"JFIF\0")
     yield "jpeg-adobe-short", with_segment(base, 0xEE, b"Adobe")
@@ -1000,6 +1029,14 @@ def gif_files():
     }.items():
         yield f"gif-{name}", gif(index, 8, palette, at=(7, 5), screen=(70, 80), **options)
     yield "gif-beside-gray", gif(index, 8, gray, at=(7, 5), screen=(70, 80))
+    for w, h in ((0, 0), (0, 4), (4, 0)):
+        for at in ((0, 0), (7, 5), (90, 0)):
+            for name, options in {"": {}, "-dispose-2": {"dispose": 2}, "-dispose-3": {"dispose": 3, "transparent": 9}}.items():
+                yield f"gif-empty-{w}x{h}-{at[0]}{name}", gif(index[:h, :w], 8, palette, at=at, screen=(70, 80), **options)
+    for bits in (0, 1, 7):
+        data = bytearray(gif(index, 8, None, local=other))
+        data[10] = bits
+        yield f"gif-no-palette-size-{bits}", bytes(data)
     yield "gif-outside", gif(index, 8, palette, at=(30, 40), screen=(50, 50))
     yield "gif-screen-small", gif(index, 8, palette, screen=(10, 10))
     yield "gif-screen-flat", gif(index, 8, palette, screen=(0, 0))
@@ -1381,7 +1418,52 @@ def part_exif(args):
     for number in range(2000):
         data = with_segment(base, 0xE1, b"Exif\0\0" + Tiff(rng).make(number, resolution=True))
         out.put(f"exif-jpeg-{number}", data, outcome(data, out.pixels))
+    # Every tag with a name, and a stranger, with values of every form
+    for data, name in tag_files(pixels):
+        out.put(f"exif-tag-{name}", data, outcome(data, out.pixels))
     out.close()
+
+
+def tag_files(pixels):
+    from PIL.ExifTags import GPS, Interop
+    from PIL.TiffTags import TAGS_V2, TAGS_V2_GROUPS
+
+    names = {"root": sorted({*TAGS_V2, 60000}), "exif": sorted({*TAGS_V2_GROUPS[34665], *Tiff.exif}), "gps": sorted({*map(int, GPS), 32}), "interop": sorted({*map(int, Interop), 5})}
+    forms = {"bytes": (1, b"\1\2\3\4\5\6"), "text": (2, b"abcdefghijkl\0"), "short": (3, b"\0\1\0\2\0\3\0\4\0\5\0\6\0\7"), "long": (4, b"\0\1\0\0\0\2\0\0" * 4),
+             "ratio": (5, b"\0\0\0\3\0\0\0\2" * 7), "undefined": (7, b"abcdefg"), "double": (12, struct.pack(">7d", *(1.5 * i for i in range(7))))}
+    for group, tags in names.items():
+        for tag in tags:
+            if group == "root" and tag in (274, 34665, 34853):
+                continue
+            for form, (kind, data) in forms.items():
+                for count in (0, 1, 2, 3, 6, 7):
+                    data_ = data if kind == 2 else data[: count * Tiff.sizes[kind]]
+                    if kind == 2 and count != 1 or len(data) < count * Tiff.sizes[kind]:
+                        continue
+                    tiff = Tiff(random.Random(1))
+                    tiff.end = ">"
+                    tiff.out += b"MM\0*" + bytes(4)
+                    entry = (tag, kind, data_, len(data_) // Tiff.sizes[kind])
+                    top = [(274, 3, b"\0\6", 1)]
+                    if group == "root":
+                        top.append(entry)
+                    else:
+                        place = tiff.directory([entry])
+                        if group == "interop":
+                            place = tiff.directory([(40965, 4, struct.pack(">I", place), 1)])
+                        top.append((34853 if group == "gps" else 34665, 4, struct.pack(">I", place), 1))
+                    struct.pack_into(">I", tiff.out, 4, tiff.directory(sorted(top)))
+                    yield png(pixels, 8, 2, before=[(b"eXIf", bytes(tiff.out))]), f"{group}-{tag}-{form}-{len(data_) // Tiff.sizes[kind]}"
+        for tag in tags if group == "root" else ():
+            for text in {*TAGS_V2[tag].enum} if tag in TAGS_V2 else ():
+                tiff = Tiff(random.Random(1))
+                tiff.end = ">"
+                tiff.out += b"MM\0*" + bytes(4)
+                for ending in (b"", b"\0"):
+                    data = text.encode() + ending
+                    top = tiff.directory([(274, 3, b"\0\6", 1), (tag, 2, data, len(data))])
+                    struct.pack_into(">I", tiff.out, 4, top)
+                    yield png(pixels, 8, 2, before=[(b"eXIf", bytes(tiff.out))]), f"name-{tag}-{text}-{len(ending)}"
 
 
 class Libjpeg:
@@ -1394,7 +1476,7 @@ class Libjpeg:
         self.lib = ctypes.CDLL(glob.glob(str(place / "libjpeg-*"))[0])
         self.lib.jpeg_std_error.restype = ctypes.c_void_p
 
-    def __call__(self, pixels, quality=80, progressive=False, arithmetic=True, factors=None, restart=0, lossless=None):
+    def __call__(self, pixels, quality=80, progressive=False, arithmetic=True, factors=None, restart=0, lossless=None, script=None):
         # `struct jpeg_compress_struct` of version 6.2
         info, errors, lib = (ctypes.c_ubyte * 2048)(), (ctypes.c_ubyte * 512)(), self.lib
         put = lambda kind, at, value: kind.from_buffer(info, at).__setattr__("value", value)
@@ -1422,6 +1504,12 @@ class Libjpeg:
         put(ctypes.c_uint, 280, restart)
         if progressive:
             lib.jpeg_simple_progression(ctypes.byref(info))
+        if script:
+            # `jpeg_scan_info`: the components, the coefficients, the bits
+            plan = [(len(parts), *(*parts, 0, 0, 0)[:4], *rest) for parts, *rest in script]
+            plan = (ctypes.c_int * (9 * len(plan)))(*(v for scan in plan for v in scan))
+            put(ctypes.c_int, 240, len(script))
+            put(ctypes.c_void_p, 248, ctypes.addressof(plan))
         lib.jpeg_start_compress(ctypes.byref(info), 1)
         for row in np.ascontiguousarray(pixels):
             line = ctypes.c_void_p(row.ctypes.data)
@@ -1486,6 +1574,21 @@ def more_jpeg_files():
                 data = library(pixels, **options)
                 yield f"arithmetic-{w}x{h}-{channels}-{name}", data
                 yield f"arithmetic-{w}x{h}-{channels}-{name}-cut", data[:rng.randrange(len(data) // 2, len(data))]
+    # Scans of some of the components
+    scripts = {
+        "pair": [((0,), 0, 63, 0, 0), ((1, 2), 0, 63, 0, 0)], "pair-first": [((0, 1), 0, 63, 0, 0), ((2,), 0, 63, 0, 0)],
+        "outer": [((0, 2), 0, 63, 0, 0), ((1,), 0, 63, 0, 0)], "single": [((c,), 0, 63, 0, 0) for c in range(3)],
+        "progressive": [((0, 1), 0, 0, 0, 1), ((2,), 0, 0, 0, 0), ((0, 1), 0, 0, 1, 0), *(((c,), 1, 63, 0, 0) for c in range(3))],
+    }
+    for number, (w, h) in enumerate(pictures):
+        pixels = photo(w, h, 3, 150 + number, noise=3)
+        for name, script in scripts.items():
+            for factors, layout in (([(1, 1)] * 3, "full"), ([(2, 2), (1, 1), (1, 1)], "s2"), ([(2, 1), (1, 2), (1, 1)], "odd")):
+                data = library(pixels, 85, arithmetic=False, factors=factors, script=script)
+                yield f"parts-{w}x{h}-{name}-{layout}", data
+                head, parts = scans(data)
+                for keep in range(1, len(parts)):
+                    yield f"parts-{w}x{h}-{name}-{layout}-{keep}", head + b"".join(parts[:keep]) + end
     image = pil(photo(67, 45, 3, 91))
     for name, options in {"b": {}, "p": {"progressive": True}, "o": {"optimize": True}}.items():
         data = saved(image, "JPEG", quality=85, **options)

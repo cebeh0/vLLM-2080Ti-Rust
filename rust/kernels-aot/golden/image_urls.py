@@ -157,6 +157,10 @@ def fetch_cases():
     yield "more-than-the-length", [[ok + "more"]], {}
     yield "chunked", [[chunked(image)]], {}
     yield "chunked-extension", [[chunked(image, extra=";a=b")]], {}
+    for name, extra in {"quoted": ';a="b c"', "escape": ';a="b\\"c"', "control": ';a="b\x01c"', "tab": ';a="b\tc"', "delete": ';a="b\x7f"', "open": ';a="b', "after": ';a="b"c', "next": ';a="b";c', "nothing": ";", "no-value": ";a=",
+                        "no-name": ";=b", "space": "; a=b", "space-name": ";a =b", "high": ';a="\xe4"', "high-name": ";\xe4", "twice": ";;", "twice-name": ";;a", "end": ";a;", "end-value": ";a=;", "value-next": ";a=;b=c", "token-quoted": ';a=b"c"', "token-quoted-more": ';a=b"c"d',
+                        "quoted-twice": ';a="b""c"', "escaped-control": ';a="\\\x01"', "escaped-tab": ';a="\\\t"', "escaped-high": ';a="\\\xe4"', "equals": ";a=b=c", "slash": ";a=/", "empty-quoted": ';a=""', "newline": ";a\n", "space-end": ";a "}.items():
+        yield f"chunked-extension-{name}", [[chunked(image, extra=extra)]], {}
     yield "chunked-trailer", [[chunked(image, trailer="X-A: b\r\n")]], {}
     yield "chunked-pieces", [[piece for part in (chunked(image)[i:i + 7] for i in range(0, 300, 7)) for piece in (part, 0.001)]], {}
     yield "chunked-and-length", [[chunked(image).replace("Transfer", "Content-Length: 5\r\nTransfer")]], {}
@@ -252,7 +256,7 @@ def fetch_cases():
             ("deflate-cut", "deflate", zlib.compress(image)[:-20]), ("deflate-no-sum", "deflate", zlib.compress(image)[:-4]), ("deflate-raw-cut", "deflate", raw[:-10]),
             ("deflate-twice", "deflate", zlib.compress(image[:30]) + zlib.compress(image[30:])), ("deflate-more", "deflate", zlib.compress(image) + b"more"), ("deflate-raw-more", "deflate", raw + b"\xff\xff"),
             ("deflate-empty", "deflate", b""), ("deflate-dictionary", "deflate", b"\x78\xbb\0\0\0\1" + raw), ("deflate-sum", "deflate", zlib.compress(image)[:-4] + b"\0\0\0\0"),
-            ("gzip-extra", "gzip", member(4, b"\3\0abc")), ("gzip-name", "gzip", member(8, b"a.png\0")), ("gzip-comment", "gzip", member(16, b"hello\0")), ("gzip-all", "gzip", checked(31, b"\3\0abca.png\0hello\0")),
+            ("gzip-extra", "gzip", member(4, b"\3\0abc")), ("gzip-text", "gzip", member(1, b"")), ("gzip-text-name", "gzip", member(9, b"a.png\0")), ("gzip-name", "gzip", member(8, b"a.png\0")), ("gzip-comment", "gzip", member(16, b"hello\0")), ("gzip-all", "gzip", checked(31, b"\3\0abca.png\0hello\0")),
             ("gzip-check", "gzip", checked(2, b"")), ("gzip-bad-check", "gzip", member(2, b"\0\0")), ("gzip-reserved", "gzip", member(32, b"")), ("gzip-reserved-high", "gzip", member(128, b"")),
             ("gzip-method", "gzip", b"\x1f\x8b\x07" + member(0, b"")[3:]), ("gzip-length", "gzip", gzip.compress(image)[:-4] + b"\0\0\0\1"), ("gzip-1024", "gzip", gzip.compress(b"") * 1023 + gzip.compress(image)),
             ("gzip-1025", "gzip", gzip.compress(b"") * 1024 + gzip.compress(image)), ("gzip-zeros", "gzip", gzip.compress(image) + b"\0" * 9), ("gzip-newline", "gzip", gzip.compress(image) + b"\n")):
@@ -325,7 +329,8 @@ def fetch_cases():
     for name, place in {"port-80": "http://127.0.0.1:80/", "dot": ".", "dots": "../../..", "dot-path": "/{case}/a/./b/../c", "slashes": "/{case}//a//b", "scheme-path": "http:/{case}/x", "scheme-relative": "http:x", "https-relative": "https:x",
                         "colon": "x:y", "digit-colon": "1:y", "query-odd": "/{case}/?a=[b]&c d+e%20%zz", "percent-odd": "/{case}/%zz%4", "backslash": "\\x", "backslash-host": "http://{base}\\x/{case}/", "tab": "/{case}/a\tb", "spaces": "  /{case}/x  ",
                         "number-host": "http://2130706433/", "short-host": "http://127.1/", "dot-host": "http://localhost./", "empty-user": "http://@{base}/{case}/x", "bracket": "http://[127.0.0.1]/", "zone": "http://[::1%25lo]:1/", "relative-query": "a?b#c", "question": "?",
-                        "hash": "#a", "upper-relative": "HTTP:x", "nul": "/{case}/a\x01b", "many-dots": "/{case}/a/../../{case}/b"}.items():
+                        "hash": "#a", "upper-relative": "HTTP:x", "nul": "/{case}/a\x01b", "many-dots": "/{case}/a/../../{case}/b", "bracket-more": "http://[::1]]/", "bracket-twice": "http://[[::1]/",
+                        "control-host": "http://a\x01b.invalid/", "control-user": "http://a\x01b@{base}/{case}/x", "known-port": "http://a.invalid:80/x"}.items():
         yield f"redirect-as-{name}", [to(place), [ok]], {"url": "http://{base}/{case}/one/two?three#four"}
     yield "redirect-of-a-percent-path", [to("x"), [ok]], {"url": "http://{base}/{case}/a%20b/c%2Fd/e"}
     yield "redirect-of-a-question", [to("?x"), [ok]], {"url": "http://{base}/{case}/a%20b/c?d"}
@@ -441,6 +446,11 @@ def url_cases(rng):
                 "data:image/png;base64,=", "data:image/png;base64,==", "data:image/png;base64,A", "data:image/png;base64,AA", "data:image/png;base64,AAA", "data:image/png;base64,AAAA", "data:image/png;base64,A===", "data:image/png;base64,AA==",
                 "data:image/png;base64,AA=A", "data:image/png;base64,AB==", "data:image/png;base64,AAB=", "data:image/png;base64,AA==AAAA", "data:image/png;base64,AA=", "data:image/png;base64,AAA=AAA=", "data:image/png;base64,*", "data:image/png;base64,AA*A",
                 "data:\U0001f600'\n;base64", "data:it's", "data:\"x\"", "data:it's \"x\"", "data:" + "x" * 60)
+    # Ports, zones and names that are nearly right
+    yield from ("http://127.0.0.1:100000/a", "http://127.0.0.1:655360/a", "http://127.0.0.1:65536/a", "http://127.0.0.1:65535/a", "http://127.0.0.1:0000080/a", "http://127.0.0.1:000000/a", "http://a.invalid:80/a", "http://a.invalid:81/a",
+                "http://a.invalid:443/a", "http://a.invalid:444/a", "https://a.invalid:443/a", "https://a.invalid:444/a", "https://a.invalid:80/a", "http://[::1]:80/a", "https://[::1]:443/a", "http://a.invalid.:80/a",
+                "http://[::1%25a%41]/a", "http://[::1%25%41%zz]/a", "http://[::1%25a!]/a", "http://[::1%25!a]/a", "http://[::1%25a!b]/a", "http://[::1%25ab!]/a", "http://[::1%a%41b]/a", "http://[::1%]/a", "http://[::1%25]/a", "http://[::1%2]/a",
+                "http://0x1g/a", "http://0xg1/a", "http://0x/a", "http://1.0x1g/a", "http://1.a/a", "http://a.1/a", "http://1.2.3.4.5/a", "http://1.2.3/a", "http://0x1.2.3.a/a", "http://1..2/a", "http://1.2.3.4./a", "http://999.1.1.1/a")
     pieces = ["a", "B", "7", "/", "/", "?", "#", "%", "%2", "%41", "%2F", "%2f", "%7e", "%c3%a4", "%C3", "%25", "%2B", "%26", "%3d", "%3B", "%23", "%3F", "%20", "%00", "%5B", "+", "&", "=", ";", ":", "@", "!", "$", "'", "(", ")", "*", ",", "~", "-", "_", ".",
               "..", "/../", "/./", "[", "]", "{", "}", "|", "\\", "^", "`", "\"", "<", ">", " ", "\t", "\x01", "\x7f", "\xe4", "\u20ac", "\U0001f600", "\ud7ff"]
     for _ in range(3000):

@@ -327,7 +327,9 @@ impl Loader {
     /// URL that is not inline, and what it sends there.
     pub fn first_request(&self, url: &str) -> Result<(String, u16, String), LoadError> {
         let mut url = to_ask(&self.remote(url)?)?;
-        let request = http::request(&mut url, &mut None)?;
+        let mut authorization = None;
+        http::check(&mut url, &mut authorization)?;
+        let request = http::request(&url, authorization.as_deref())?;
         Ok((url.host.clone(), url.port(), request))
     }
 

@@ -223,7 +223,7 @@ fn an_engine_without_a_vision_tower_gets_no_images() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let _context = runtime.enter();
-    let cases = lines(NAME, 991);
+    let cases = lines(NAME, 1195);
     let mut config = config_of("launcher", &cases[0]);
     config.media.in_engine = false;
     let (service, inbox) = start(config, &route());
@@ -248,7 +248,7 @@ fn chats_with_images() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     // The images load on its threads.
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    let cases = lines(NAME, 991);
+    let cases = lines(NAME, 1195);
     let site = Site::start(&cases[0]["answers"]);
     let route = route();
     let seen = Mutex::new(BTreeMap::<String, usize>::new());

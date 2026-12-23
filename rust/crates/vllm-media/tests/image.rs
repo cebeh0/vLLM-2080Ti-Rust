@@ -137,7 +137,7 @@ const FORMATS: [&str; 6] = ["png-", "gif-", "bmp-", "jpeg-", "webp-", "real-"];
 
 #[test]
 fn files_have_the_pixels_of_the_reference() {
-    let part = Part::new("files", 1192);
+    let part = Part::new("files", 1300);
     for format in FORMATS {
         part.check(format, same_pixels);
     }
@@ -146,7 +146,7 @@ fn files_have_the_pixels_of_the_reference() {
 
 #[test]
 fn broken_files_are_read_or_refused_as_in_the_reference() {
-    let part = Part::new("broken", 13264);
+    let part = Part::new("broken", 14561);
     for format in FORMATS {
         part.check(format, same_pixels);
     }
@@ -154,12 +154,12 @@ fn broken_files_are_read_or_refused_as_in_the_reference() {
 
 #[test]
 fn photos_turn_if_the_reference_turns_them() {
-    Part::new("exif", 8000).check("exif-", same_pixels);
+    Part::new("exif", 14388).check("exif-", same_pixels);
 }
 
 #[test]
 fn jpeg_files_with_gaps_have_the_pixels_of_the_reference() {
-    let part = Part::new("jpeg", 7996);
+    let part = Part::new("jpeg", 9332);
     // The one kind the port leaves out.
     const REFUSED: &str = "Failed to load image: lossless JPEG is not supported";
     part.check("lossless-", |part, case| {
@@ -269,7 +269,7 @@ fn every_size_is_resized_as_in_the_reference() {
 
 #[test]
 fn the_golden_files_are_whole() {
-    let part = Part::new("files", 1192);
+    let part = Part::new("files", 1300);
     for case in part.cases.iter().filter(|case| case.get("size").is_some()) {
         let [width, height] = [0, 1].map(|i| case["size"][i].as_u64().unwrap() as usize);
         let at = case["at"].as_u64().unwrap() as usize;

@@ -33,6 +33,7 @@ import asyncio
 import copy
 import dataclasses
 import gc
+import itertools
 import json
 import random
 import re
@@ -1453,6 +1454,17 @@ def image_bodies(rng, site, count):
     video = {"type": "video_url", "video_url": {"url": "x"}}
     for parts in ([good_part, odd[5]], [odd[5], video], [video, odd[5]], [{"type": "image_url", "image_url": {"url": "x"}}, odd[5]], [good_part, video], [good_part] * 64 + [odd[5]], [good_part] * 65 + [odd[5]]):
         yield "/tokenize", {"messages": [{"role": "user", "content": parts}]}
+    # Token ids from another server count only for messages of text.
+    ids = {"kv_transfer_params": {"prompt_token_ids": [5, 6, 7]}}
+    text_part = {"type": "text", "text": "a"}
+    mixed = ([good_part], [text_part], [text_part, good_part], [{"image_url": fine}], [{"type": "image_url", "image_url": None, "uuid": "u"}],
+             [{**text_part, "image_url": None}], [{"type": "input_text", "text": "b"}], [{"type": "refusal", "refusal": "c"}],
+             [{"type": "tool_reference", "name": "d"}], ["e"], "f", [{"text": "g"}], [])
+    for content in mixed:
+        for more in ({}, {"echo": True}, {"add_generation_prompt": False}):
+            for path in ("/v1/chat/completions", "/tokenize"):
+                yield path, {"messages": [{"role": "user", "content": content}], **ids, **more}
+                yield path, {"messages": [{"role": "user", "content": content}, {"role": "assistant", "content": "h"}], **ids, **more}
     # Truncated from the left, a prompt can lose its placeholders and keep a
     # text that looks like one.
     look = "<|image_pad|>"
@@ -1462,6 +1474,14 @@ def image_bodies(rng, site, count):
                 yield "/v1/chat/completions", {"messages": [
                     {"role": "user", "content": [*({"type": "image_url", "image_url": {"url": url}} for url in small[:images]), {"type": "text", "text": text}]}],
                     "truncate_prompt_tokens": limit}
+    # The same with room for the images there.
+    for side, images, looks in itertools.product(("left", "right"), (1, 2, 3), (1, 2, 3, 4)):
+        parts = [{"type": "image_url", "image_url": {"url": url}} for url in small[:images]]
+        text = " y ".join([look] * looks)
+        filler = "x " * 1100
+        parts = [*parts, {"type": "text", "text": filler + text}] if side == "left" else [{"type": "text", "text": text + filler}, *parts]
+        for limit in (700, 1000):
+            yield "/v1/chat/completions", {"messages": [{"role": "user", "content": parts}], "truncate_prompt_tokens": limit, "truncation_side": side}
     many = lambda n: [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": small[i % 5]}} for i in range(n)]}]
     for n in (63, 64, 65):
         for path in ("/tokenize", "/v1/chat/completions"):

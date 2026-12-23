@@ -144,8 +144,9 @@ impl Client {
         let mut may_repeat = true;
         let mut authorization: Option<String> = None;
         loop {
-            let request = request(&mut url, &mut authorization)?;
-            let answer = self.ask(&url, &request, deadline, redirects, sink);
+            check(&mut url, &mut authorization)?;
+            let user = authorization.as_deref();
+            let answer = self.ask(&url, user, deadline, redirects, sink);
             let location = match answer {
                 Ok(None) => return Ok(()),
                 Ok(Some(location)) => location,
@@ -180,7 +181,7 @@ impl Client {
     fn ask(
         &self,
         url: &Url,
-        request: &str,
+        authorization: Option<&str>,
         deadline: Instant,
         redirects: bool,
         sink: &mut Sink,
@@ -200,7 +201,8 @@ impl Client {
         };
         let mut stream = Timed { stream, deadline };
         if !url.is_tls() {
-            return exchange(&mut stream, url, request, redirects, sink);
+            let request = request(url, authorization)?;
+            return exchange(&mut stream, url, &request, redirects, sink);
         }
         let host = url.host.trim_end_matches('.').to_owned();
         let name = ServerName::try_from(host).map_err(|e| lost(&e))?;
@@ -217,20 +219,26 @@ impl Client {
                 });
             }
         }
+        let request = request(url, authorization)?;
         let mut stream = StreamOwned::new(tls, stream);
-        exchange(&mut stream, url, request, redirects, sink)
+        exchange(&mut stream, url, &request, redirects, sink)
     }
 }
 
-/// The request as the client of the reference writes it. Who asks, if the URL
-/// says so, moves to `authorization` and stays there for the next ones.
-pub(crate) fn request(url: &mut Url, authorization: &mut Option<String>) -> Result<String, Error> {
+/// What the client of the reference checks before it connects. Who asks, if
+/// the URL says so, moves to `authorization` and stays there for the next ones.
+pub(crate) fn check(url: &mut Url, authorization: &mut Option<String>) -> Result<(), Error> {
     if let Some(header) = url.take_authorization() {
         *authorization = Some(header?);
     }
     if !url.host_is_usable() {
         return Err(Error::InvalidUrl);
     }
+    Ok(())
+}
+
+/// The request as the client of the reference writes it, on a connection.
+pub(crate) fn request(url: &Url, authorization: Option<&str>) -> Result<String, Error> {
     let (target, host) = (url.target(), url.authority());
     // `_safe_header`: the path of a redirect may have these.
     let is_bad = |c: char| c.is_ascii_control() && c != '\t';
@@ -661,27 +669,21 @@ impl<'a> Source<'a> {
         while matches!(byte, b' ' | b'\t') {
             byte = self.byte()?;
         }
-        // Extensions: `;name`, `;name=value` and `;name="value"`
+        // Extensions: `;name`, `;name=value` and `;name="value"`. The name may
+        // be missing before `;` and `=`, and the value altogether.
         while byte == b';' {
-            byte = self.token()?;
+            byte = self.byte()?;
+            if byte == b'\r' {
+                return Err(Stop::Syntax);
+            }
+            byte = self.token(byte)?;
             if byte == b'=' {
-                byte = if self.peek()? == b'"' {
-                    self.at += 1;
-                    loop {
-                        match self.byte()? {
-                            b'"' => break self.byte()?,
-                            b'\\' => {
-                                self.byte()?;
-                            }
-                            byte if byte < b' ' && byte != b'\t' || byte == 0x7f => {
-                                return Err(Stop::Syntax);
-                            }
-                            _ => {}
-                        }
-                    }
-                } else {
-                    self.token()?
-                };
+                byte = self.byte()?;
+                byte = self.token(byte)?;
+                if byte == b'"' {
+                    self.quoted()?;
+                    byte = self.byte()?;
+                }
             }
         }
         if byte != b'\r' {
@@ -691,16 +693,30 @@ impl<'a> Source<'a> {
         Ok(size)
     }
 
-    /// Skips at least one byte of a token and returns what stands behind it.
-    fn token(&mut self) -> Result<u8, Stop> {
-        let mut byte = self.byte()?;
-        if !is_token(byte) {
-            return Err(Stop::Syntax);
-        }
+    /// Skips the token that starts with `byte`, if one does, and returns what
+    /// stands behind it.
+    fn token(&mut self, mut byte: u8) -> Result<u8, Stop> {
         while is_token(byte) {
             byte = self.byte()?;
         }
         Ok(byte)
+    }
+
+    /// Skips what is left of a text in quotes.
+    fn quoted(&mut self) -> Result<(), Stop> {
+        let is_text = |byte: u8| byte == b'\t' || byte >= b' ' && byte != 0x7f;
+        loop {
+            match self.byte()? {
+                b'"' => return Ok(()),
+                b'\\' => {
+                    if !is_text(self.byte()?) {
+                        return Err(Stop::Syntax);
+                    }
+                }
+                byte if !is_text(byte) => return Err(Stop::Syntax),
+                _ => {}
+            }
+        }
     }
 
     fn body(

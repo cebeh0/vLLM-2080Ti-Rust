@@ -180,7 +180,6 @@ impl Reader for Gif<'_> {
             raster.data.fill(index);
         }
         let area = match self.frame {
-            [0, _, 0, _] => [0, 0, width, height],
             [left, top, right, bottom] if left < right && top < bottom => {
                 [left, top, right - left, bottom - top].map(|v| v as usize)
             }
