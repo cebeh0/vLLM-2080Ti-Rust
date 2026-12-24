@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -169,13 +169,15 @@ Je zugelassener Kombination aus Route und Modus ein Mitschnitt mit DFlash2 (`ker
 
 ¹ NVFP4-KV hat keinen anderen DFlash2-Modus; hier zählen alle Varianten, die `parity` nicht hat.
 
+Baustein 5 ergänzte je 12 Varianten auf 2×524K, 3×300K und 4×262K (jetzt 8 511, 8 561 und 8 500) und 15 auf NVFP4-KV (12 559), siehe §11.3.
+
 - **Alle erfassten Varianten sind byte-gleich zur Referenz nachgebaut**, Triton und Humming.
 - **Jede gebaute Variante wird gefunden:** Der Test `triton_cache` wählt auf jeder Route jede erreichbare Variante mit ihren eigenen Argumenten.
 - **Die Aufzählung greift:** Auf 1×1M kamen sieben Varianten dazu, die `enumerate.py` alle schon ergänzt hatte. Der Vollbau blieb derselbe.
 - **Kein alter Bau verliert etwas:** Alle Varianten aus Phase 1 bis 5 sind in den neuen byte-gleich enthalten.
 - **Fehler in den Mitschnitten** gibt es nur, wo die Referenz selbst ablehnt: `min_p` und `logit_bias` mit HTTP 400.
 - **Dieselben 84 Kernel** decken alle FP8-KV-Routen ab. NVFP4-KV kommt mit 81 aus, zwei davon hat sonst keine Route.
-- **Regeln:** Die fünf übrigen Routen haben jetzt dieselben vier Regeln in `rules.json` wie 1×1M. Für NVFP4-KV kommt eine fünfte dazu (`_unpack_rows`).
+- **Regeln:** Die fünf übrigen Routen haben jetzt dieselben vier Regeln in `rules.json` wie 1×1M. Für NVFP4-KV kommt eine fünfte dazu (`_unpack_rows`), seit Baustein 5 eine sechste nur für die Parität.
 - **Humming:** Kernel und Dispatch-Tabellen sind in allen Modi dieselben.
 
 **`normal` und `aggressive` brauchen kaum eigene Varianten.** Auf den Routen mit mehreren Anfragen sind es gegenüber `safe` höchstens drei, wenn man den Sonderfall der Blockzahl im nächsten Absatz abzieht. Zwei davon löst der volle Graph aus (PLE-Faltung mit dichten Zustandsindizes). Mit einer Anfrage (1×1M, INT4) sind es 16 bis 21, vor allem für andere Zeilenzahlen der QSA-Kernel.
@@ -384,3 +386,67 @@ Im ersten Durchgang überlebten drei weitere. Ein Fehler war so gebaut, dass er 
 Am 2026-12-24 auf ki-rig: 200 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 181 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Neun Tests sind neu. Nach dem GPU-Lauf änderte sich noch eine Schleife in `py_set.rs` (nur Schreibweise, Hinweis von `clippy`); danach liefen alle Tests ohne GPU und der GPU-Test mit Bildern noch einmal.
 
 Die Goldens aus Phase 5 bestehen weiter. Ohne Drafts schreibt der geänderte Generator für 4×262K dieselben Lasten und Ereignisse wie damals (74 Dateien; neu sind nur Zähler und Konfigurationsfelder).
+
+## 11. Zielmodell mit acht Token je Anfrage (Baustein 5)
+
+**Ergebnis:** Das Zielmodell prüft sieben Drafts je Anfrage und Schritt bitgenau wie die Referenz in `safe`, auch über Blockgrenzen. Die Drafts und die angenommenen Token kommen dabei aus Aufnahmen der Referenz. Erzeugen kann der Port sie erst mit Draft-Modell und Sampler (Bausteine 6 und 7); bis Baustein 8 lehnt die Engine einen Plan mit Drafts weiter ab.
+
+### 11.1 Was neu ist
+
+- **Zustände je Token:** GDN und PLE legen für jede decodierende Anfrage den Zustand nach jedem der bis zu acht Token ab. Der nächste Schritt beginnt bei dem Zustand hinter dem letzten angenommenen Token. Die Zahl der angenommenen Token steht je Platz auf der GPU.
+- **Nachkopie:** Endet oder überschreitet eine Anfrage mit den angenommenen Token einen Block, kopiert der Port den Zustand genau an der Grenze in den Block, der dort endet. Die Kopie vor dem Schritt (seit Phase 5) berücksichtigt jetzt ebenfalls die angenommenen Token.
+- **QSA und Indexer:** Bis zu acht Token zählen als Decode. Die Länge der Anfrage kommt vom Scheduler und ist eine Obergrenze, weil er alle Drafts als angenommen plant.
+- **Reihenfolge im Schritt:** Anfragen mit Drafts zuerst, dann die übrigen mit acht Token, dann nach Länge.
+- **Fünf Zwischenzustände:** Das Textmodell gibt die Eingaben der Schichten 20, 24, 28, 32 und 36 für das Draft-Modell mit aus.
+- **`Runner::verify_given`** rechnet einen Schritt mit vorgegebenen Drafts und angenommenen Token. Die Tests nutzen es; im Betrieb ruft es niemand auf.
+
+### 11.2 Goldens
+
+Fünf Aufnahmen vom 2026-12-24, alle in `safe` mit DFlash2: vier auf 4×262K mit 399 Blöcken, eine auf NVFP4-KV 1×208K mit der Kopie der Referenz, die dort `safe` zulässt. Je Schritt und Rang verglichen:
+
+- die Logits aller acht Zeilen, die Ausgabe des Textmodells und die fünf Zwischenzustände; in `spec-short` und `spec-alone` jede Modulausgabe;
+- Platz, berechnete und angenommene Token und Zustandsspalte jeder Anfrage;
+- die GDN- und PLE-Zustände, von denen der nächste Schritt ausgeht, und die an einer Blockgrenze, als SHA-256.
+
+| Szenario | Anfragen | Schritte | angenommene Drafts | Zustände je Rang | Was es abdeckt |
+|---|---:|---:|---:|---:|---|
+| `spec-short` | 5 | 14 | 72 von 210 | 1 054 | kurze Prompts, einer aus einem Token |
+| `spec-medium` | 4 | 12 | 47 von 154 | 806 | Drafts neben Prefills von 1 500 Token |
+| `spec-blocks` | 8 | 23 | 93 von 378 | 2 170 | jede Anfrage passiert ein Blockende, jede aus einem anderen Abstand |
+| `spec-prefix` | 4 | 24 | 31 von 196 | 1 209 | Prefill-Stücke, letztes Stück aus einem Token |
+| `spec-hit` | 3 | 18 | 38 von 91 | 651 | Start von einem Zustand aus dem Präfix-Cache |
+| `spec-slots` | 4 | 50 | 181 von 448 | 2 108 | auf acht Zeilen aufgefüllte Anfragen in einem benutzten Platz |
+| `spec-mixed` | 4 | 21 | 136 von 287 | 1 581 | ein und acht Token lange Prompts neben einem Prefill von 9 000 Token |
+| `spec-alone` | 2 | 9 | 46 von 49 | 279 | NVFP4-KV, kurz |
+| `spec-alone-long` | 1 | 11 | 24 von 63 | 341 | NVFP4-KV, 2 290 Token |
+
+**Alles gleich.** Der Port bekommt dabei die aufgezeichnete Blockauswahl der Referenz, weil sie sich ab 2 048 Token nicht wiederholt (§3). Nur in `spec-medium` wählt er selbst.
+
+**Der gezielte Test zur Blockgrenze** prüft die Kopien allein, ohne Modell und ohne Referenz. Für jede Zahl angenommener Token von 1 bis 8 und jede Lage der Grenze darin vergleicht er den ganzen KV-Puffer mit einer Kopie, die der Host nach der Regel der Referenz ausführt. Das sind 43 Fälle, in denen die angenommenen Token die Grenze erreichen, und 3, in denen sie es nicht tun. Dazu kommt die Kopie vor dem Schritt für jede Zahl angenommener Token.
+
+### 11.3 Was dabei auffiel
+
+1. **Die Referenz liest Positionen hinter dem Prompt aus einem alten Puffer.** Füllt der Scheduler eine Anfrage mit einem offenen Token auf acht Zeilen auf, liegen sieben Zeilen hinter dem Prompt. Ihre Positionen liest die Referenz aus dem Puffer des Platzes, und den löscht niemand: Dort stehen die Positionen eines früheren, längeren Prompts, auf einem frischen Platz Nullen. Der Port zählte zuerst einfach weiter und wich in `spec-short` ab Schritt 2 ab. Er bildet den Puffer jetzt nach (`SlotPositions` in `rope.rs`); `spec-slots` prüft einen benutzten Platz.
+2. **Bei einem Prompt aus einem Token gehen die sieben Platzhalter in den Zustand ein.** Stößt so eine Anfrage zu laufenden, rechnet die Referenz sie als Prefill von acht Token, und GDN und PLE behalten den Zustand nach dem letzten Platzhalter. Zusammen mit Punkt 1 hängt die Antwort damit davon ab, ob die Anfrage allein startet und wer den Platz vorher hatte. Das ist das Verhalten der Referenz; der Port übernimmt es und repariert nichts.
+3. **Ein Zustand an einer Blockgrenze mitten in der Ausgabe kommt nicht in den Präfix-Cache.** Die Referenz kopiert ihn zwar, der Block-Manager merkt sich mit der Einstellung der Routen aber nur Zustände am Ende eines Prompts. In `spec-prefix` beginnt die Fortsetzung einer Antwort deshalb von vorn; in `spec-hit` trifft erst die dritte Anfrage, bei Token 4 608 aus dem Prompt der zweiten.
+4. **Auf den Routen für mehrere Anfragen fehlte ein Kernel.** Trifft ein Prompt aus einem Token ein, während eine Anfrage im Prefill ist, füllt der Scheduler ihn nicht auf. Prüft im selben Schritt noch jemand Drafts, rechnet die Referenz ihn mit einer eigenen Variante der PLE-Faltung. Kein Mitschnitt hatte diese Lage, deshalb fehlte die Variante in den Rezepten. Die Referenz übersetzt sie bei Bedarf, der Port wäre mit einem Fehler stehen geblieben. Eine neue Regel ergänzt sie auf 2×524K, 3×300K und 4×262K (je 12 Varianten mehr, alle bisherigen byte-gleich); `spec-mixed` prüft sie auf 4×262K. Ohne DFlash2 tritt der Fall nicht ein. Ob weitere seltene Lagen einen ungebauten Kernel brauchen, ist damit nicht ausgeschlossen.
+5. **NVFP4-KV brauchte 15 weitere Kernel-Varianten.** Der Launcher lässt die Route nur in `fast` zu, und dort kommen sie nicht vor. In `safe` teilt die QSA einen Schritt ab 25 Zeilen anders auf. Die Varianten dienen nur der Parität; die übrigen 12 544 sind unverändert.
+
+### 11.4 Eingebaute Fehler
+
+30 absichtlich eingebaute Fehler, jeder für sich in einer Kopie des Ports: 27 fallen auf. Drei bleiben ohne Wirkung, weil sie auf den Routen in `safe` kein Ergebnis ändern:
+
+- **Länge der Anfrage nach dem eigenen Stand statt nach dem Plan des Schedulers:** Beide liegen höchstens sieben Token auseinander. In `safe` hängen davon nur die Breite eines Puffers und die Teilung langer Prefills über die Ränge ab, nicht das Ergebnis. In `fast` wählt die Länge auch zwischen kurzem und langem Prefill; dort muss der Wert vom Scheduler kommen (Baustein 12).
+- **Prefill-Einstellung der QSA schon ab zwei Token:** Sie ändert erst etwas, wenn Zeilen mal KV-Köpfe über 2 048 liegen. Hat jede Anfrage höchstens acht Token, sind es höchstens 32 Zeilen.
+- **PLE rechnet einen Prompt aus einem Token als Prefill statt als Decode:** Das Ergebnis ist bitgleich. Die Aufnahme dafür (`spec-mixed`) deckte aber den fehlenden Kernel auf (§11.3, Punkt 4).
+
+Im ersten Durchgang überlebten drei weitere, weil der zuständige Test nicht mitlief. Mit ihm fallen sie auf.
+
+### 11.5 Prüfung
+
+Am 2026-12-24 auf ki-rig: 208 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 181 Tests ohne GPU bestanden, keiner übersprungen. Danach kamen `spec-mixed` mit einem weiteren GPU-Test und die ergänzten Kernel-Sätze dazu. Damit liefen die sieben Tests in `drafts.rs`, der Test `triton_cache` je Route, `clippy -D warnings` und `fmt --check` noch einmal, alle sauber. Neun Tests sind neu.
+
+Noch offen:
+
+- Die Aufnahmen decken 4×262K und NVFP4-KV ab. Die übrigen Routen folgen mit den Paritätsläufen in Baustein 9, ebenso Bilder neben Drafts.
+- Ein selbst gemessener KV-Pool mit Draft-Modell wird abgelehnt, bis der Profil-Lauf das Draft-Modell enthält (Baustein 8). Feste Blockzahlen gehen.
