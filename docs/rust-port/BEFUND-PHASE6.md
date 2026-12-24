@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -283,3 +283,53 @@ Speicher des Pools je Rang, alle Graphgrößen einer Route zusammen:
 ### 8.5 Prüfung
 
 Am 2026-12-24 auf ki-rig: 197 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 169 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Drei Tests sind neu. Das Modell selbst nutzt die Graphen noch nicht; das folgt in Teil B.
+
+## 9. KV-Layout und Block-Manager (Baustein 3)
+
+**Ergebnis:** Der Port legt den KV-Cache mit DFlash2 auf allen Routen für zwei Karten genauso an wie die Referenz. Sein Block-Manager trifft bei denselben Lasten jede Entscheidung gleich. Rechnen kann der Port damit noch nicht: Der Runner lehnt ein Layout mit Draft ab, bis Draft-Modell und Schritt da sind (Bausteine 5 bis 8).
+
+### 9.1 Layout
+
+| | ohne Drafts | mit DFlash2 |
+|---|---:|---:|
+| Token je Block | 2 112 | 2 304 |
+| Zeilen im Ring des Indexers | 4 | 12 |
+| Zeilen im Conv-Zustand, GDN / PLE | 3 / 9 | 10 / 16 |
+| Blöcke je Anfrage und Zustandsgruppe, mit Präfix-Caching | 2 | 9 |
+| ohne Präfix-Caching | 1 | 8 |
+| Draft-Gruppe (5 Schichten, Fenster 2 048 Token) | – | höchstens 6 Blöcke, NVFP4-KV 4 |
+
+Eine Anfrage voller Länge braucht im gemeinsamen Pool ⌈Länge / 2 304⌉ + 43 Blöcke: 157 auf 4×262K, 174 auf 3×300K, 271 auf 2×524K, 499 auf 1×1M und 226 auf INT4 1×420K. NVFP4-KV hat je Gruppe einen eigenen Pool.
+
+`crates/vllm-runner/tests/kv_draft.rs` vergleicht mit dem Plan der Referenz: Gruppen, Seitengrößen, Blockzahlen, den Versatz aller 66 Schicht-Caches und die Einstellungen, die der Scheduler daraus bekommt.
+
+### 9.2 Block-Manager
+
+- **Gleitendes Fenster:** Die Draft-Gruppe gibt Blöcke frei, sobald das Fenster sie verlassen hat. Ein Präfix-Treffer braucht dort nur den letzten Block vor der Trefferstelle. Bei der Aufnahme einer Anfrage zählen für diese Gruppe höchstens die Blöcke aus der Tabelle (Fenster plus Token im Flug), nicht der ganze Prompt.
+- **Zusatzblöcke:** Jede Zustandsgruppe hält hinter ihrem Zustand sieben weitere Blöcke, einen je Draft. Rückt der Zustand einen Block weiter, nimmt er den ersten davon, und hinten kommt ein neuer dazu.
+
+### 9.3 Goldens
+
+Lauf `p6-kv-manager` vom 2026-12-24: Scheduler und Manager der Referenz auf der CPU, mit sieben Drafts je Schritt und vorgegebenen Annahmen. Der Port wiederholt jeden Aufruf und vergleicht Ergebnis, freie Blöcke, Reihenfolge der freien Blöcke und Zustand jeder Gruppe.
+
+| | Phase 5, ohne Drafts | Phase 6, mit DFlash2 |
+|---|---:|---:|
+| Routen / Lasten | 5 / 40 | 10 / 239 |
+| Aufrufe des Managers | 16 768 | 185 524 |
+| Vergleiche des ganzen Zustands | 2 135 | 24 006 |
+| Präfix-Treffer | 63 | 679 |
+| abgelehnte Zuteilungen | 5 | 3 005 |
+| Verdrängungen | 2 | 84 |
+
+**Alles gleich.** Zwei der zehn Routen sind 1×1M mit 9 216 und 23 040 Token je Schritt. Das ist kein Profil der Referenz, sondern dient nur der Prüfung (§9.4).
+
+### 9.4 Was dabei auffiel
+
+1. **Der Port zählte auf den Routen mit Präfix-Caching zu wenig Blöcke je Anfrage**, auch schon in Phase 5: einen statt zwei je Zustandsgruppe, zusammen vier. Betroffen war nur die Prüfung beim Start, ob eine Anfrage voller Länge in den Pool passt. Sie zählt jetzt wie die Referenz.
+2. **Die ersten Goldens übersahen drei von zehn absichtlich eingebauten Fehlern.** Dafür kamen Lasten genau an der Fensterkante und die zwei Routen mit größeren Schritten dazu. Die Gegenprobe mit 13 Fehlern findet jetzt alle, elf davon in den Goldens. Zwei zeigen sich nur in einem Unit-Test: Sie betreffen einen Präfix-Treffer der Draft-Gruppe, hinter dem Blöcke schon verdrängt sind. Das kam in keiner Last vor.
+3. **Zusatzblöcke wandern auf den Routen nie.** Das geschieht nur, wenn ein Schritt zwei Blockgrenzen auf einmal nimmt. Mit 4 096 Token je Schritt kommt das nicht vor, weil die Stücke eines Prompts an Blockgrenzen enden. Eingebaut ist es trotzdem, für größere Werte von `MAX_NUM_BATCHED_TOKENS`.
+4. **Noch nicht gegen die Referenz geprüft** ist, welche Bytes der Port beim Nullen neuer Draft-Blöcke löscht. Das folgt der Referenz nach Code; der Vergleich kommt mit den Paritätsläufen in Baustein 9.
+
+### 9.5 Prüfung
+
+Am 2026-12-24 auf ki-rig: 199 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 173 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Sechs Tests sind neu. Die Goldens aus Phase 5 bestehen unverändert.
