@@ -184,19 +184,26 @@ def scenarios(max_num_seqs):
     return out
 
 
-def draft_scenarios(config):
-    """The loads with drafts. The pools of the shared plan are counted in
-    what one request takes besides its main blocks: the states with their
-    speculative blocks, the ring and the draft window."""
-    max_num_seqs = config["max_num_seqs"]
+def draft_shape(config):
+    """What the loads with drafts are measured in: the main group's block, the
+    blocks a request takes besides its main blocks and the draft's (the
+    states with their speculative blocks and the ring), and the draft's
+    group."""
     groups = config["groups"]
-    counts = config["num_blocks_per_group"]
     main = [i for i, g in enumerate(groups) if g["manager"] == "FullAttentionManager"]
     assert len(main) == 1, groups
-    b = groups[main[0]]["block_size"]
     fixed = sum(1 + (g["spec"]["num_speculative_blocks"] or 0) for g in groups
                 if g["manager"] == "MambaManager") + 1
     draft = groups[[g["manager"] for g in groups].index("SlidingWindowManager")]
+    return groups[main[0]]["block_size"], fixed, draft
+
+
+def draft_scenarios(config):
+    """The loads with drafts."""
+    max_num_seqs = config["max_num_seqs"]
+    groups = config["groups"]
+    counts = config["num_blocks_per_group"]
+    b, fixed, draft = draft_shape(config)
     names = list(ACCEPT)
     out = []
 
@@ -713,6 +720,7 @@ def reference_engine(args):
             "method": "dflash", "num_speculative_tokens": 7, "model": args.draft,
             "attention_backend": "TRITON_ATTN", "kv_cache_dtype": "float16",
             "draft_sample_method": "greedy"}
+        drafting["per_request_spec_decode_metrics"] = "detailed"
     if args.long_prefill_token_threshold:
         drafting["long_prefill_token_threshold"] = args.long_prefill_token_threshold
     engine_args = EngineArgs(
