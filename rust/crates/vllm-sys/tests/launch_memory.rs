@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use again::{case, run_case};
 use vllm_sys::cubin::{CubinModule, KernelArg, LaunchConfig};
-use vllm_sys::{cuda, DType, Device, Stream, Tensor};
+use vllm_sys::{cuda, DType, Device, GraphPool, Stream, Tensor};
 
 /// 16 KiB of local memory per thread, which the compiler cannot drop.
 const SOURCE: &str = r#"
@@ -105,6 +105,14 @@ fn check(expandable: &str) {
     let error = launch().unwrap_err().to_string();
     assert!(error.contains("CUDA_ERROR_OUT_OF_MEMORY"), "{error}");
     assert_eq!(cuda::driver_memory_retries(), 1);
+
+    // Recorded into a graph, the launch takes the memory at the end of the
+    // capture, where nothing can be given back.
+    let pool = GraphPool::new(Stream::from_pool(device, 0).unwrap()).unwrap();
+    let error = pool.capture(&[&out], launch).unwrap_err().to_string();
+    assert!(error.contains("CUDA_ERROR_OUT_OF_MEMORY"), "{error}");
+    assert_eq!(cuda::driver_memory_retries(), 1);
+    drop(pool);
 
     // Unused, it stays reserved, until the launch needs it.
     drop(block);
