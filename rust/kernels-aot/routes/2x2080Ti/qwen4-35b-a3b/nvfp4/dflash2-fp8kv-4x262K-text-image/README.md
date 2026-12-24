@@ -95,7 +95,9 @@ Der längste Prompt hat 262 080 Token, mit DFlash2 262 104.
 
     Dazu kommen Varianten der Conv-, PLE-, QSA- und Top-p-Kernel mit mehreren Anfragen.
 - `triton/rules.json`: Constexpr-Werte für vier Kernel, wie in der Route
-  `dflash2-fp8kv-1x1M-text-image`, mit Quellstelle.
+  `dflash2-fp8kv-1x1M-text-image`, mit Quellstelle. Dazu eine Regel für die
+  PLE-Faltung, die es nur mit mehreren Anfragen und DFlash2 braucht
+  (docs/rust-port/BEFUND-PHASE6.md §11.3).
 - `humming/`: 25 Humming-Kernel (`humming/README.md`). Dazu
   `moe-tables.json`.
 
@@ -103,7 +105,7 @@ Der längste Prompt hat 262 080 Token, mit DFlash2 262 104.
 
 `kernels-aot/build.sh` baute auf ki-rig ohne GPU (2026-12-24, 9 Prozesse, 4
 Minuten):
-- 8 488 Triton-Varianten, 236 MB Cubins: die 309 erfassten und 8 179 von
+- 8 500 Triton-Varianten, 236 MB Cubins: die 309 erfassten und 8 191 von
   `enumerate.py` ergänzte, in 16 Kerneln. 8 034 davon sind Kontextlängen des
   Kurz-Prefills (`_masked_softmax`, `_fill_selection_mask`, nur `fast`);
 - die 25 Humming-Kernel, alle identisch mit dem Mitschnitt.

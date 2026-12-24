@@ -24,7 +24,8 @@ Referenz Byte für Byte geprüft. Python ist dabei nur Build-Abhängigkeit
   Cache-Umgebung, die Spezialisierungsdaten von Triton und unter `expected` der
   Cache-Schlüssel und SHA-256 der Referenz-Cubin.
 - `triton/rules.json`: Constexpr-Werte, die der Referenzcode aus
-  Laufzeitgrößen berechnet. Jeder Eintrag nennt die Quellstelle (siehe
+  Laufzeitgrößen berechnet, und Elementtypen von Zeigern, die er je nach Lage
+  aus verschiedenen Tensoren nimmt. Jeder Eintrag nennt die Quellstelle (siehe
   `triton/enumerate.py`).
 - `humming/`: die von Humming erzeugten Quelltexte, Compiler-Aufrufe, Patches
   und erwarteten Cubin-Hashes (siehe dort `README.md`).
@@ -45,7 +46,7 @@ seine CUDA-Erweiterung lädt:
    erreichbaren, die kein Lauf getroffen hat:
    - Ganzzahlen und Zeiger, die Triton zur Laufzeit spezialisiert, in allen
      Kombinationen;
-   - die Constexpr-Werte aus `rules.json`.
+   - die Werte und Zeigertypen aus `rules.json`.
 2. `triton/build.py` kompiliert jede Spezialisierung so, wie
    `JITFunction.preload()` es täte. Ziel und Cache-Umgebung kommen aus den
    erfassten Daten. Erfasste Varianten müssen Schlüssel und Bytes der Referenz

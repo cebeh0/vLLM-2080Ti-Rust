@@ -53,16 +53,19 @@ Tokens.
     Rejection-Sampler, Kurz-Prefill.
   - Mit DFlash2 hat ein Block 2 304 Token statt 2 112. Kernel mit der
     Seitengröße als Constexpr haben deshalb je Modus eigene Varianten.
-- `triton/rules.json`: Constexpr-Werte für fünf Kernel, mit Quellstelle: die
-  vier Regeln der FP8-KV-Route und `_unpack_rows` mit `ROWS` 33 bis 4 096.
+- `triton/rules.json`: Constexpr-Werte für sechs Kernel, mit Quellstelle: die
+  vier Regeln der FP8-KV-Route, `_unpack_rows` mit `ROWS` 33 bis 4 096 und der
+  sparse QSA-Kernel mit den Blöcken von DFlash2. Die letzte Regel braucht nur
+  der Paritätsvergleich in `safe`; der Launcher lässt die Route nur in `fast`
+  zu (docs/rust-port/BEFUND-PHASE6.md §11.3).
 - `humming/`: dieselben 25 Humming-Kernel wie in der FP8-KV-Route (gleiche
   Hashes und Cubins); `runtime.json` nennt die Modi, die sie laden. Die
   MoE-Tabellen (`humming/moe-tables.json`) gelten für `parity` und `fast`: In
   c12 startet jede Schicht dieselben Kernel mit denselben Parametern wie im
   Tape-Lauf `p3-tape-nvfp4kv`.
 
-`kernels-aot/build.sh` baut daraus 12 544 Triton-Varianten: die 315 erfassten
-und 12 229 ergänzte in 17 Kerneln. Davon sind 12 060 Kontextlängen des
+`kernels-aot/build.sh` baut daraus 12 559 Triton-Varianten: die 315 erfassten
+und 12 244 ergänzte in 17 Kerneln. Davon sind 12 060 Kontextlängen des
 Kurz-Prefills (`_masked_softmax`, `_fill_selection_mask`, `_unpack_rows`). Alle
-ließen sich bauen (2026-12-23, 415 MB Cubins, 8 Minuten mit 8 Prozessen). Die
+ließen sich bauen (2026-12-24, 432 MB Cubins, 8,5 Minuten). Die
 25 Humming-Cubins sind byte-identisch mit `expected.jsonl`.

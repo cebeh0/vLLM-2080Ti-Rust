@@ -19,11 +19,14 @@ variation can leave gaps:
 2. Constexprs computed from runtime values (query lengths, logprob counts).
    rules.json lists, per kernel, the values the reference code can pick, with
    the source reference. Each captured variant is a template: every config
-   overrides the template's values, then (1) applies.
+   overrides the template's values, then (1) applies. A config can also name
+   another element type for a pointer that the kernel gets from different
+   tensors.
 
 rules.json:
   {"<module>.<qualname>": {
-     "configs": [{"<constexpr or launch option>": value, ...}, ...]
+     "configs": [{"<constexpr or launch option>": value,
+                  "<pointer>": "*<element type>", ...}, ...]
        or "configs_expr": "<python expression giving that list>",
      "why": "<source reference and reasoning>"}}
 configs_expr may use range, min, max, next_power_of_2 and cdiv.
@@ -159,8 +162,11 @@ class Kernel:
                 data["options"][name] = value
             elif name in state and state[name][0] == "const" and name not in self.int_params:
                 state[name] = ("const", value)
+            elif name in state and state[name][0] == "ptr" and str(value).startswith("*"):
+                state[name] = ("ptr", value, state[name][2])
             else:
-                raise ValueError(f"{name} is neither a constexpr parameter nor a launch option")
+                raise ValueError(f"{name} is neither a constexpr parameter nor a launch option, "
+                                 f"or {value!r} is no element type of a pointer")
         return encode(data, state)
 
 

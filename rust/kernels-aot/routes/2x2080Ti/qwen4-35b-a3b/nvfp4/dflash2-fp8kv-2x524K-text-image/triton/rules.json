@@ -14,5 +14,9 @@
   "vllm.models.qwen4_exp.nvidia.qsa_sm75_prefill._fill_selection_mask": {
     "configs_expr": "[{'CONTEXT': n} for n in range(33, 4097)]",
     "why": "Same path as _masked_softmax: CONTEXT = context_length, 33..4096. SELECTION_STRIDE, ENTRIES and TILE = next_power_of_2(ENTRIES) come from the indexer budget and are the same for every launch."
+  },
+  "vllm.models.qwen4_exp.common.ops.ple._ple_conv_kernel": {
+    "configs": [{"token_idx_ptr": "*i64"}],
+    "why": "models/qwen4_exp/common/ops/ple.py ple_conv(mode='decode') passes token_indices for token_idx_ptr when the step's tokens are regrouped, else the int32 state indices; v1/attention/backends/short_conv_attn.py regroups them with torch.argsort (int64) as soon as one request verifies and another does not, and takes a whole prompt of one token for a decode. Such a prompt stays at one token only if a running request had prompt tokens left after the step before (v1/core/sched/scheduler.py, prefill_scheduled where waiting requests are padded), so it needs several requests and speculative decoding; no capture reached it (tape scenario spec-mixed, step 6)."
   }
 }
