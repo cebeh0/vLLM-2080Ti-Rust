@@ -40,6 +40,9 @@ pub struct PleDims {
     pub kernel_size: i64,
     /// `ngram_size`: the dilation of the short convolution.
     pub dilation: i64,
+    /// Tokens of a step that may be taken back (`num_speculative_tokens`,
+    /// 0 without speculative decoding): the conv state keeps them too.
+    pub num_spec_tokens: i64,
 }
 
 impl PleDims {
@@ -56,7 +59,16 @@ impl PleDims {
             embed_dim: config.ple_embed_dim,
             kernel_size: config.ple_conv_kernel_size,
             dilation: config.ngram_size,
+            num_spec_tokens: 0,
         })
+    }
+
+    /// The sizes with a conv state for `num_spec_tokens` drafts per step.
+    pub fn with_spec_tokens(self, num_spec_tokens: i64) -> Self {
+        Self {
+            num_spec_tokens,
+            ..self
+        }
     }
 
     /// `hc_hidden_size`: the channels of the multi-stream state.
@@ -64,15 +76,22 @@ impl PleDims {
         self.hidden * self.hc_count
     }
 
-    /// `conv_state_len = (kernel_size - 1) * dilation`; without speculative
-    /// tokens also the window the state keeps.
+    /// Earlier tokens the conv reads: `conv_state_len = (kernel_size - 1) *
+    /// dilation`.
     pub fn state_len(&self) -> i64 {
         (self.kernel_size - 1) * self.dilation
     }
 
-    /// Bytes of one slot's conv state (float16 `[state_len, channels]`).
+    /// Tokens the conv state keeps (`state_capacity = conv_state_len +
+    /// num_spec_tokens`).
+    pub fn state_capacity(&self) -> i64 {
+        self.state_len() + self.num_spec_tokens
+    }
+
+    /// Bytes of one slot's conv state (float16 `[state_capacity,
+    /// channels]`).
     pub fn state_bytes(&self) -> i64 {
-        self.state_len() * self.channels() * 2
+        self.state_capacity() * self.channels() * 2
     }
 }
 
@@ -89,7 +108,7 @@ impl PleState {
     /// its group's pages.
     pub fn in_pages(pages: &Pages<'_>, offset: i64, dims: &PleDims) -> Result<Self> {
         let at = pages.region("PLE state", offset, dims.state_bytes(), 2)?;
-        let (window, channels) = (dims.state_len(), dims.channels());
+        let (window, channels) = (dims.state_capacity(), dims.channels());
         let stored = ops::as_strided(
             &pages.elements(PARAM_DTYPE)?,
             &[pages.blocks(), window, channels],
@@ -97,7 +116,7 @@ impl PleState {
             at / 2,
         )?;
         // conv_state.transpose(-1, -2), then conv_state[..., -state_capacity:]
-        // with state_capacity = conv_state_len (no speculative tokens).
+        // of a state that keeps just state_capacity tokens.
         let conv = ops::slice(&ops::transpose(&stored, -1, -2)?, 2, Some(-window), None)?;
         Ok(Self { conv })
     }
@@ -584,10 +603,15 @@ mod tests {
             embed_dim: 2048,
             kernel_size: 4,
             dilation: 3,
+            num_spec_tokens: 0,
         };
         // The tape's conv state: float16 [668, 9, 8192].
         assert_eq!(dims.state_len(), 9);
         assert_eq!(dims.channels(), 8192);
         assert_eq!(dims.state_bytes(), 9 * 8192 * 2);
+        // With DFlash2 the state keeps the seven drafts of a step too.
+        let spec = dims.with_spec_tokens(7);
+        assert_eq!((spec.state_len(), spec.state_capacity()), (9, 16));
+        assert_eq!(spec.state_bytes(), 262_144);
     }
 }

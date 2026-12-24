@@ -138,6 +138,9 @@ pub struct GdnDims {
     pub head_v_dim: i64,
     /// Width of the causal conv (`linear_conv_kernel_dim`).
     pub conv_kernel: i64,
+    /// Tokens of a step that may be taken back (`num_speculative_tokens`,
+    /// 0 without speculative decoding): the conv state keeps them too.
+    pub num_spec_tokens: i64,
 }
 
 impl GdnDims {
@@ -152,6 +155,7 @@ impl GdnDims {
             head_k_dim: config.linear_key_head_dim,
             head_v_dim: config.linear_value_head_dim,
             conv_kernel: config.linear_conv_kernel_dim,
+            num_spec_tokens: 0,
         };
         if dims.num_k_heads <= 0 || dims.num_v_heads % dims.num_k_heads != 0 {
             return Err(Error::new(format!(
@@ -169,6 +173,14 @@ impl GdnDims {
         Ok(dims)
     }
 
+    /// The sizes with a conv state for `num_spec_tokens` drafts per step.
+    pub fn with_spec_tokens(self, num_spec_tokens: i64) -> Self {
+        Self {
+            num_spec_tokens,
+            ..self
+        }
+    }
+
     /// q (and k) channels of this rank.
     pub fn key_dim(&self) -> i64 {
         self.num_k_heads * self.head_k_dim
@@ -184,12 +196,19 @@ impl GdnDims {
         2 * self.key_dim() + self.value_dim()
     }
 
-    /// Tokens the conv state keeps (`width - 1`).
-    pub fn conv_state_len(&self) -> i64 {
+    /// Earlier tokens the conv reads (`width - 1`).
+    pub fn conv_history_len(&self) -> i64 {
         self.conv_kernel - 1
     }
 
-    /// Bytes of one request's conv state (float16 `[width - 1, conv_dim]`).
+    /// Tokens the conv state keeps (`width - 1 + num_spec`): the history
+    /// of the conv wherever a step with drafts ends.
+    pub fn conv_state_len(&self) -> i64 {
+        self.conv_history_len() + self.num_spec_tokens
+    }
+
+    /// Bytes of one request's conv state (float16
+    /// `[conv_state_len, conv_dim]`).
     pub fn conv_state_bytes(&self) -> i64 {
         self.conv_state_len() * self.conv_dim() * 2
     }
@@ -209,7 +228,8 @@ impl GdnDims {
 #[derive(Debug)]
 pub struct GdnState {
     /// `kv_cache[0].transpose(-1, -2)` (conv state not dim-first): float16
-    /// `[blocks, conv_dim, width - 1]` with unit stride along the channels.
+    /// `[blocks, conv_dim, conv_state_len]` with unit stride along the
+    /// channels.
     pub conv: Tensor,
     /// `kv_cache[1]`: float32 `[blocks, HV, V, K]`, each block's state
     /// contiguous.
@@ -218,7 +238,7 @@ pub struct GdnState {
 
 impl GdnState {
     /// The states of one layer inside its group's KV-cache pages: in every
-    /// block the layer's conv state (float16 `[width - 1, conv_dim]`)
+    /// block the layer's conv state (float16 `[conv_state_len, conv_dim]`)
     /// starts at `offset` bytes and its SSM state follows right after it.
     pub fn in_pages(pages: &Pages<'_>, offset: i64, dims: &GdnDims) -> Result<Self> {
         let len_bytes = dims.conv_state_bytes() + dims.ssm_state_bytes();
@@ -870,7 +890,7 @@ impl<'w> GdnLayer<'w> {
         let out = ops::empty_like(&x)?;
         let [dim, _] = sizes_of::<2>(&x, "conv input")?;
         let [num_cache_lines, state_dim, state_len] = sizes_of::<3>(&state.conv, "conv state")?;
-        if dim != d.conv_dim() || state_dim != dim || state_len < d.conv_state_len() {
+        if dim != d.conv_dim() || state_dim != dim || state_len < d.conv_history_len() {
             return Err(Error::new(format!(
                 "conv of {dim} channels with a state of [{state_dim}, {state_len}]"
             )));
@@ -911,7 +931,7 @@ impl<'w> GdnLayer<'w> {
                 TritonArg::Int(d.conv_kernel),
                 TritonArg::Bool(self.conv_silu),
                 TritonArg::Bool(true),
-                TritonArg::Int(next_power_of_2(d.conv_state_len())),
+                TritonArg::Int(next_power_of_2(d.conv_history_len())),
                 TritonArg::Int(CONV_BLOCK_M),
                 TritonArg::Int(CONV_BLOCK_N),
                 TritonArg::Bool(LAUNCH_PDL),
@@ -1028,13 +1048,13 @@ impl<'w> GdnLayer<'w> {
         let x = ops::unsqueeze(mixed_qkv, -1)?;
         let [batch, dim, seqlen] = sizes_of::<3>(&x, "conv input")?;
         let [num_cache_lines, state_dim, state_cols] = sizes_of::<3>(&state.conv, "conv state")?;
-        if dim != d.conv_dim() || state_dim != dim || state_cols < d.conv_state_len() {
+        if dim != d.conv_dim() || state_dim != dim || state_cols < d.conv_history_len() {
             return Err(Error::new(format!(
                 "conv update of {dim} channels with a state of [{state_dim}, {state_cols}]"
             )));
         }
         // No num_accepted_tokens: state_len = width - 1.
-        let state_len = d.conv_state_len();
+        let state_len = d.conv_history_len();
         rt.triton(
             CAUSAL_CONV1D_UPDATE,
             [grid_dim(batch)?, grid_dim(cdiv(dim, CONV_BLOCK_N))?, 1],
