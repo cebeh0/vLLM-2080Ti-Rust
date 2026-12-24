@@ -367,7 +367,7 @@ Läufe `p6-scheduler` und `p6-scheduler-images` vom 2026-12-24. Der Scheduler de
 
 1. **Bilder kommen mit DFlash2 ein Token früher dran.** Das Draft-Modell liest das Token hinter dem Schritt. Beginnt dort ein Bild, rechnet die Referenz es schon in diesem Schritt. Ist kein Platz dafür, läuft der Schritt unverändert, und der Draft liest an dieser Stelle die gewöhnliche Token-Einbettung (wichtig für Baustein 6).
 2. **Die Referenz lässt das Draft-Modell aus, wenn niemand die Drafts braucht:** bei Prefill-Stücken vor dem Ende und vor dem letzten Token wegen `max_tokens`. Der Plan sagt das mit `skip_drafts`; Baustein 8 muss es auswerten.
-3. **Freigabe von Bildern:** Die Referenz geht die Bilder einer Anfrage in der Reihenfolge eines Python-Sets durch. Ab dem neunten Bild ist das nicht die im Prompt, und davon hängt ab, welche Einbettung ein voller Cache zuerst verdrängt. BEFUND-PHASE5 §19.6 führte das als Abweichung ohne sichtbare Folge; hier wurde sie sichtbar. Der Port bildet die Reihenfolge jetzt nach (`py_set.rs`, geprüft mit 200 000 Schritten gegen das Python 3.12 des Images).
+3. **Freigabe von Bildern:** Die Referenz geht die Bilder einer Anfrage in der Reihenfolge eines Python-Sets durch. Ab neun Bildern in einer Anfrage kann sie von der im Prompt abweichen, und davon hängt ab, welche Einbettung ein voller Cache zuerst verdrängt. BEFUND-PHASE5 §19.6 führte das als Abweichung ohne sichtbare Folge; hier wurde sie sichtbar. Der Port bildet die Reihenfolge jetzt nach (`py_set.rs`, geprüft mit 200 000 Schritten gegen das Python 3.12 des Images).
 4. **Nicht festgelegt** ist die Reihenfolge, wenn im selben Schritt mehrere Anfragen an einem widersprüchlichen Bild scheitern: Die Referenz würfelt sie je Prozess neu aus. Der Test vergleicht diese Meldungen ohne Reihenfolge.
 
 ### 10.4 Eingebaute Fehler
@@ -377,7 +377,7 @@ Läufe `p6-scheduler` und `p6-scheduler-images` vom 2026-12-24. Der Scheduler de
 - **Gekürzte Token einer veralteten Ausgabe zurücknehmen:** Nach der Verdrängung stehen die Zähler der Anfrage schon auf null.
 - **Auffüllung nach einer Kürzung an der Blockgrenze behalten:** Aufgefüllt wird nur ein einzelnes Token am Anfang oder hinter einem Treffer, und Treffer enden an Blockgrenzen. Acht Zeilen von dort erreichen keine Grenze.
 
-Im ersten Durchgang überlebten fünf. Zwei der Fehler waren so gebaut, dass sie nichts ändern konnten, und sind durch schärfere ersetzt. Eine Bedingung im Port war überflüssig und ist entfernt.
+Im ersten Durchgang überlebten drei weitere. Ein Fehler war so gebaut, dass er nichts ändern konnte, und ist durch einen schärferen ersetzt. Für einen zweiten lief der zuständige Test nicht mit. Der dritte zeigte eine überflüssige Bedingung im Port; sie ist entfernt, und ein Fehler an derselben Stelle fällt jetzt auf.
 
 ### 10.5 Prüfung
 
