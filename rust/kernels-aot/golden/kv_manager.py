@@ -31,6 +31,18 @@ and block lists must match.
 Prompts are built from segments (seed, length) with `seg_token`, which the
 Rust test reproduces.
 
+With `--draft` (Phase 6, Baustein 3) the engine runs DFlash2 as the launcher
+starts it: the draft model is built after the target, so its sliding-window
+layers join the plan, the state groups get speculative blocks and the block
+size grows. The fake worker then samples one token more than the drafts it
+accepts of those the step carries; how many it accepts is a pattern of the
+request (`accept`), as the reference's sampler could decide them. A step
+whose request had no draft from the step before (its rows are padded) accepts
+none. The loads are `draft_scenarios`.
+
+config.json also holds the plan itself (`plan`): the tensors of the buffer
+and, per group, the pages and the most blocks one request takes.
+
 Writes OUT/config.json and OUT/<scenario>.json.
 
 Test-time only; the Rust runtime does not use Python.
@@ -39,8 +51,9 @@ import argparse
 import contextlib
 import copy
 import json
+import random
 import sys
-from collections import deque
+from collections import Counter, deque
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -81,9 +94,21 @@ def prompt_tokens(segments):
 B = 2112
 
 
-def req(rid, segments, max_tokens, *, seed, at=None, after=None, salt=None, stop_at=None):
-    return {"id": rid, "segments": [list(s) for s in segments], "max_tokens": max_tokens,
-            "at": at, "after": after, "salt": salt, "stop_at": stop_at, "seed": seed}
+# How many drafts of a request its successive steps accept, repeated.
+ACCEPT = {
+    "all": [7],
+    "none": [0],
+    "mixed": [7, 0, 3, 1, 7, 7, 2, 5, 0, 4, 6],
+    "few": [1, 0, 0, 2, 0, 1, 3, 0],
+    "most": [7, 7, 6, 7, 5, 7, 7, 4],
+}
+
+
+def req(rid, segments, max_tokens, *, seed, at=None, after=None, salt=None, stop_at=None,
+        accept=None):
+    r = {"id": rid, "segments": [list(s) for s in segments], "max_tokens": max_tokens,
+         "at": at, "after": after, "salt": salt, "stop_at": stop_at, "seed": seed}
+    return r if accept is None else {**r, "accept": list(accept)}
 
 
 def scenarios(max_num_seqs):
@@ -159,6 +184,152 @@ def scenarios(max_num_seqs):
     return out
 
 
+def draft_scenarios(config):
+    """The loads with drafts. The pools of the shared plan are counted in
+    what one request takes besides its main blocks: the states with their
+    speculative blocks, the ring and the draft window."""
+    max_num_seqs = config["max_num_seqs"]
+    groups = config["groups"]
+    counts = config["num_blocks_per_group"]
+    main = [i for i, g in enumerate(groups) if g["manager"] == "FullAttentionManager"]
+    assert len(main) == 1, groups
+    b = groups[main[0]]["block_size"]
+    fixed = sum(1 + (g["spec"]["num_speculative_blocks"] or 0) for g in groups
+                if g["manager"] == "MambaManager") + 1
+    names = list(ACCEPT)
+    out = []
+
+    def add(name, requests, num_blocks=None):
+        out.append({"name": name, "num_blocks": num_blocks, "requests": requests})
+
+    add("chunks_and_decode", [
+        req("r0", [(1, 5000)], 60, at=0, seed=11, accept=ACCEPT["mixed"]),
+        req("r1", [(2, b - 12)], 80, at=0, seed=12, accept=ACCEPT["all"]),
+        req("r2", [(3, 2 * b - 30)], 50, at=2, seed=13, accept=ACCEPT["none"]),
+    ])
+    # Decodes over a block boundary from every offset a step can start at,
+    # with every pattern.
+    cross = []
+    for n in range(20):
+        cross.append(req(f"x{n}", [(700 + n, 2 * b - 1 - n)], 45,
+                         after=None if n < max_num_seqs else f"x{n - max_num_seqs}",
+                         at=0 if n < max_num_seqs else None, seed=700 + n,
+                         accept=ACCEPT[names[n % len(names)]]))
+    add("boundaries", cross)
+    add("repeat_and_salt", [
+        req("a", [(3, 5000)], 20, at=0, seed=21, accept=ACCEPT["mixed"]),
+        req("b", [(3, 5000)], 20, after="a", seed=22, accept=ACCEPT["few"]),
+        req("c", [(3, 5000)], 20, after="b", salt="s1", seed=23, accept=ACCEPT["all"]),
+        req("d", [(3, 5000)], 20, after="c", salt="s1", seed=24, accept=ACCEPT["most"]),
+        req("e", [(3, 5000), (4, 3000)], 20, after="d", seed=25, accept=ACCEPT["mixed"]),
+    ])
+    add("twins_same_step", [
+        req(f"t{n}", [(5, 3000)], 16, at=0, seed=31 + n, accept=ACCEPT[names[n]])
+        for n in range(3)])
+    add("junction", [
+        req("j0", [(6, 6000), (7, 1500)], 9, at=0, seed=41, accept=ACCEPT["all"]),
+        req("j1", [(6, 6000), (8, 1500)], 9, after="j0", seed=42, accept=ACCEPT["mixed"]),
+        req("j2", [(6, 6000), (9, 1500)], 9, after="j1", seed=43, accept=ACCEPT["none"]),
+        req("j3", [(6, 6000), (9, 1500), (10, 2500)], 9, after="j2", seed=44,
+            accept=ACCEPT["few"]),
+    ])
+    # Among them prompts one token longer than the hit: the step is padded
+    # to the drafts' rows.
+    edges, prev = [], None
+    for n, length in enumerate([b - 1, b, b + 1, 2 * b, 2 * b + 1, 3 * b, 3 * b + 1]):
+        first, again = f"e{n}", f"e{n}r"
+        edges.append(req(first, [(20 + n, length)], 12, after=prev,
+                         at=0 if prev is None else None, seed=50 + 2 * n,
+                         accept=ACCEPT["mixed"]))
+        edges.append(req(again, [(20 + n, length)], 12, after=first, seed=51 + 2 * n,
+                         accept=ACCEPT["most"]))
+        prev = again
+    add("edges", edges)
+    # Prompts longer than the draft window holds, extended and cut short:
+    # the draft group hits only where its last block is still cached.
+    add("window", [
+        req("w0", [(80, 12 * b + 100)], 30, at=0, seed=801, accept=ACCEPT["mixed"]),
+        req("w1", [(80, 12 * b + 100)], 10, after="w0", seed=802, accept=ACCEPT["all"]),
+        req("w2", [(80, 12 * b + 100), (81, 3 * b)], 10, after="w1", seed=803,
+            accept=ACCEPT["few"]),
+        req("w3", [(80, 7 * b), (82, 2 * b)], 10, after="w2", seed=804, accept=ACCEPT["most"]),
+        req("w4", [(80, 7 * b), (83, 5 * b)], 10, after="w3", seed=805, accept=ACCEPT["all"]),
+    ])
+    conc = []
+    lengths = [9000, 300, 4500, b, 7000, 1200, 3000, 5200]
+    for n, length in enumerate(lengths[: max_num_seqs + 3]):
+        segs = [(60, 2700), (61 + n, length)] if n % 2 else [(61 + n, length)]
+        conc.append(req(f"c{n}", segs, 60 + 17 * n, at=[0, 0, 1, 2, 3, 5, 8, 13][n],
+                        stop_at=9 if n == 2 else None, seed=70 + n,
+                        accept=ACCEPT[names[n % len(names)]]))
+    conc.append(req("c_again", [(60, 2700), (62, lengths[1])], 25, after="c1", seed=90,
+                    accept=ACCEPT["mixed"]))
+    add("concurrent", conc)
+    # Drawn at random: prefixes in common, patterns, pools.
+    for n in range(12):
+        rng = random.Random(6300 + n)
+        heads = [[(900 + 10 * n + k, rng.randint(1, 4 * b))] for k in range(3)]
+        load = []
+        for k in range(rng.randint(3, 9)):
+            segs = list(rng.choice(heads)) if rng.random() < 0.6 else []
+            segs.append((1000 * n + k + 5000, rng.choice([1, rng.randint(1, 60),
+                                                          rng.randint(1, 3 * b)])))
+            when = {"at": rng.randint(0, 25)}
+            if load and rng.random() < 0.3:
+                when = {"after": rng.choice(load)["id"]}
+            pattern = [rng.choice([0, 7, rng.randint(0, 7)]) for _ in range(rng.randint(1, 9))]
+            load.append(req(f"q{k}", segs, rng.randint(1, 120), seed=1000 * n + k + 7000,
+                            accept=pattern, **when))
+        longest = max(sum(length for _, length in r["segments"]) for r in load)
+        pool = None
+        if counts is None and rng.random() < 0.6:
+            # Room for one request of the longest prompt and a little more.
+            pool = 2 * (longest // b) + fixed + len(groups) + 6 + rng.randint(0, 2 * fixed)
+        add(f"random{n:02}", load, pool)
+    if counts is None:
+        # A small pool: eviction from the free queue's head.
+        lru, prev = [], None
+        for n in range(7):
+            lru.append(req(f"l{n}", [(100 + n, 4 * b + 300)], 12, after=prev,
+                           at=0 if prev is None else None, seed=110 + n,
+                           accept=ACCEPT[names[n % len(names)]]))
+            prev = f"l{n}"
+        lru.append(req("l0r", [(100, 4 * b + 300)], 12, after="l6", seed=120,
+                       accept=ACCEPT["mixed"]))
+        lru.append(req("l6r", [(106, 4 * b + 300)], 12, after="l0r", seed=121,
+                       accept=ACCEPT["all"]))
+        add("lru", lru, fixed + 30)
+        if max_num_seqs > 1:
+            # Prompts of eight blocks that reach the ninth while decoding:
+            # the pool admits two of them (the draft group's need is capped
+            # by its window) and not both ninth blocks, so one is preempted,
+            # with its last step's tokens still to come, and resumes with a
+            # prefix hit.
+            window = groups[[g["manager"] for g in groups].index("SlidingWindowManager")]
+            admitted = fixed + 8 + window["max_admission_blocks_per_request"]
+            for extra in range(4):
+                add(f"preempt{extra}", [
+                    req(f"p{n}", [(130 + n, 8 * b - 21)], 60, at=n, seed=140 + n,
+                        accept=ACCEPT[names[(n + extra) % len(names)]]) for n in range(3)],
+                    1 + admitted + fixed + 8 + 1 + 2 * extra)
+    elif max_num_seqs > 1:
+        # A pool per group: the main, the draft or the state pools run out.
+        def limits(**small):
+            role = {"FullAttentionManager": "main", "SlidingWindowManager": "draft",
+                    "MambaManager": "state", "CircularBufferManager": "ring"}
+            return [1 + small.get(role[g["manager"]], n - 1) for g, n in zip(groups, counts)]
+
+        states = 1 + groups[0]["spec"]["num_speculative_blocks"]
+        pair = [req(f"m{n}", [(300 + n, 8 * b - 21)], 60, at=n, seed=230 + n,
+                    accept=ACCEPT[names[n]]) for n in range(3)]
+        add("main_limit", pair, limits(main=16))
+        add("draft_limit", pair, limits(draft=6))
+        add("state_limit", [req(f"o{n}", [(320 + n, 700 + 900 * n)], 30, at=n, seed=250 + n,
+                                accept=ACCEPT[names[n]]) for n in range(4)],
+            limits(state=states))
+    return out
+
+
 def block_ids(blocks):
     return [[b.block_id for b in group] for group in blocks]
 
@@ -174,6 +345,11 @@ class Recorder:
         self.Request = Request
         self.sched = sched
         self.mgr = sched.kv_cache_manager
+        # One pool, or one per group.
+        self.pools = [self.mgr.block_pool]
+        self.per_group = self.mgr.kv_cache_config.num_blocks_per_group is not None
+        if self.per_group:
+            self.pools = list(self.mgr.coordinator.block_pools)
         self.ops = []
         self.depth = 0
         self.step = 0
@@ -233,7 +409,7 @@ class Recorder:
             finally:
                 self.depth -= 1
             op["ret"] = self.encode(ret)
-            op["free"] = self.mgr.block_pool.get_num_free_blocks()
+            op["free"] = sum(pool.get_num_free_blocks() for pool in self.pools)
             self.ops.append(op)
             if name == "get_computed_blocks" and ret[1]:
                 self.stats["hits"] += 1
@@ -243,8 +419,7 @@ class Recorder:
             return ret
         return call
 
-    def pool_state(self):
-        pool = self.mgr.block_pool
+    def blocks_of(self, pool):
         free = []
         node = pool.free_block_queue.fake_free_list_head.next_free_block
         while node is not None and node is not pool.free_block_queue.fake_free_list_tail:
@@ -252,6 +427,9 @@ class Recorder:
             node = node.next_free_block
         blocks = [[b.block_id, b.ref_cnt, b.block_hash_num_tokens] for b in pool.blocks
                   if not b.is_null and (b.ref_cnt or b.block_hash is not None)]
+        return {"free_order": free, "blocks": blocks}
+
+    def pool_state(self):
         managers = []
         for m in self.mgr.coordinator.single_type_managers:
             rec = {"cls": type(m).__name__, "reqs": {}}
@@ -266,13 +444,16 @@ class Recorder:
             if hasattr(m, "cached_blocks_this_step"):
                 rec["cached_this_step"] = len(m.cached_blocks_this_step)
             managers.append(rec)
-        return {"free_order": free, "blocks": blocks, "managers": managers}
+        pools = [self.blocks_of(pool) for pool in self.pools]
+        return {**({"pools": pools} if self.per_group else pools[0]), "managers": managers}
 
 
 def summarize_output(out):
     cached = out.scheduled_cached_reqs
+    drafts = {rid: len(ids) for rid, ids in out.scheduled_spec_decode_tokens.items()}
     return {
         "tokens": dict(out.num_scheduled_tokens),
+        **({"drafts": drafts} if drafts else {}),
         "new": [{"id": r.req_id, "block_ids": [list(g) for g in r.block_ids],
                  "num_computed_tokens": r.num_computed_tokens} for r in out.scheduled_new_reqs],
         "cached": [{"id": rid, "new_block_ids": None if nb is None else [list(g) for g in nb],
@@ -294,6 +475,9 @@ def run_scenario(sc, make_scheduler, make_request, route):
     specs = {r["id"]: r for r in sc["requests"]}
     pending = list(sc["requests"])
     added, finished = {}, set()
+    # The fake worker with drafts: tokens sampled so far, steps that verified
+    # drafts, and the requests its last step made drafts for.
+    produced, verified, drafted = Counter(), Counter(), set()
     queue = deque()
     it = 0
     max_iterations = 200000
@@ -330,16 +514,35 @@ def run_scenario(sc, make_scheduler, make_request, route):
             executed = out.total_num_scheduled_tokens > 0
             req_ids = list(out.num_scheduled_tokens)
             sampled = []
+            accepted = {}
+            drafted -= set(out.preempted_req_ids or ())
             for rid in req_ids:
                 r = sched.requests[rid]
                 if r.is_prefill_chunk:
                     sampled.append([])
+                    continue
+                if sched.num_spec_tokens:
+                    n = 0
+                    drafts = len(out.scheduled_spec_decode_tokens.get(rid, ()))
+                    if drafts and rid in drafted:
+                        pattern = specs[rid]["accept"]
+                        n = min(pattern[verified[rid] % len(pattern)], drafts)
+                        verified[rid] += 1
+                        accepted[rid] = n
+                    drafted.add(rid)
+                    first = produced[rid]
+                    produced[rid] += 1 + n
+                    sampled.append([
+                        STOP_TOKEN if k == specs[rid]["stop_at"] else
+                        out_token(specs[rid]["seed"], k) for k in range(first, produced[rid])])
                     continue
                 k = r.num_output_tokens + r.num_output_placeholders - 1
                 stop_at = specs[rid]["stop_at"]
                 tok = STOP_TOKEN if stop_at is not None and k == stop_at else \
                     out_token(specs[rid]["seed"], k)
                 sampled.append([tok])
+            if accepted:
+                rec.ops[-1]["accepted"] = accepted
             output = ModelRunnerOutput(req_ids=req_ids, sampled_token_ids=sampled) \
                 if executed else ModelRunnerOutput(req_ids=[], sampled_token_ids=[])
             queue.appendleft((output, out))
@@ -362,15 +565,21 @@ def run_scenario(sc, make_scheduler, make_request, route):
         f"{sc['name']}: unfinished {set(specs) - finished}"
     rec.stats["preemptions"] = sum(r.num_preemptions for r in added.values())
     rec.stats["steps"] = rec.step
+    if sched.num_spec_tokens:
+        rec.stats["verified"] = sum(verified.values())
     rec.stats["ops"] = len(rec.ops)
+    counts = sched.kv_cache_manager.kv_cache_config.num_blocks_per_group
     return {"route": route, "scenario": sc["name"], "num_blocks": sched.kv_cache_manager.block_pool.num_gpu_blocks,
+            **({} if counts is None else {"num_blocks_per_group": list(counts)}),
             "requests": sc["requests"], "stats": rec.stats, "ops": rec.ops}
 
 
 def spec_record(spec):
     rec = {"cls": type(spec).__name__, "block_size": spec.block_size}
     for key in ("prefix_cacheable", "dcp_sharded", "mamba_cache_mode", "num_speculative_blocks",
-                "num_prefill_checkpoint_blocks", "prefill_checkpoint_alignment"):
+                "num_prefill_checkpoint_blocks", "prefill_checkpoint_alignment",
+                "sliding_window", "extra_retained_tokens", "num_kv_heads", "head_size",
+                "page_size_bytes", "page_size_padded"):
         try:
             value = getattr(spec, key, None)
         except NotImplementedError:
@@ -378,6 +587,45 @@ def spec_record(spec):
         if isinstance(value, (bool, int, str)) or value is None:
             rec[key] = value
     return rec
+
+
+def plan_record(config, vllm_config):
+    """The planned buffer: its tensors and per group the page and the most
+    blocks one request of `max_model_len` takes of the pool."""
+    from vllm.utils.math_utils import cdiv
+    from vllm.v1.kv_cache_interface import UniformTypeKVCacheSpecs, get_block_table_width
+
+    groups = []
+    max_len = vllm_config.model_config.max_model_len
+    for g in config.kv_cache_groups:
+        spec = g.kv_cache_spec
+        width = spec.max_num_blocks_per_req(vllm_config, max_len)
+        groups.append({
+            "layers": list(g.layer_names),
+            "is_draft": g.is_eagle_group,
+            "page_size_bytes": spec.page_size_bytes,
+            "max_blocks": (spec.max_memory_usage_pages(vllm_config)
+                           if isinstance(spec, UniformTypeKVCacheSpecs)
+                           else cdiv(spec.max_memory_usage_bytes(vllm_config),
+                                     spec.page_size_bytes)),
+            "max_num_blocks_per_req": width,
+            "table_width": get_block_table_width(
+                width, spec.block_size, token_alignment=spec.block_table_token_alignment),
+        })
+    cache = vllm_config.cache_config
+    return {
+        "num_blocks": config.num_blocks,
+        "num_blocks_per_group": config.num_blocks_per_group,
+        "block_size": cache.block_size,
+        "mamba_page_size_padded": getattr(cache, "mamba_page_size_padded", None),
+        "groups": groups,
+        "tensors": [
+            {"size": t.size, "layers": list(t.layers), "layer_stride": t.layer_stride,
+             "block_stride": t.block_stride, "offset": t.offset,
+             "group_num_blocks": t.group_num_blocks}
+            for t in config.kv_cache_tensors
+        ],
+    }
 
 
 def engine_args_parser(doc):
@@ -395,6 +643,8 @@ def engine_args_parser(doc):
                     help="nvfp4: the compact plan, a pool per group; --num-blocks is not used")
     ap.add_argument("--max-num-batched-tokens", type=int, default=4096)
     ap.add_argument("--available-memory", type=int, default=16 << 30)
+    ap.add_argument("--draft", default=None, help="DFlash2 checkpoint: run with drafts")
+    ap.add_argument("--long-prefill-token-threshold", type=int, default=0)
     ap.add_argument("--only", default="", help="comma-separated scenario names")
     ap.add_argument("--port", type=int, default=29537)
     return ap
@@ -435,6 +685,15 @@ def reference_engine(args):
     # The server's arguments (capture c7, launcher route), with dummy weights.
     caching = bool(args.prefix_caching)
     cache_mode = {"mamba_cache_mode": "align"} if caching else {}
+    drafting = {}
+    if args.draft:
+        # The launcher's `dflash2/7` (BEFUND-PHASE6).
+        drafting["speculative_config"] = {
+            "method": "dflash", "num_speculative_tokens": 7, "model": args.draft,
+            "attention_backend": "TRITON_ATTN", "kv_cache_dtype": "float16",
+            "draft_sample_method": "greedy"}
+    if args.long_prefill_token_threshold:
+        drafting["long_prefill_token_threshold"] = args.long_prefill_token_threshold
     engine_args = EngineArgs(
         model=args.model,
         trust_remote_code=True,
@@ -462,6 +721,7 @@ def reference_engine(args):
         engram_config={"disk_offload": True},
         kernel_config={"enable_jit_warmup": False},
         additional_config={"gdn_prefill_backend": "flashqla_legacy"},
+        **drafting,
     )
     vllm_config = engine_args.create_engine_config()
     vllm_config.parallel_config.rank = 0
@@ -481,7 +741,12 @@ def reference_engine(args):
         fake_group(parallel_state.get_tp_group(), range(2), 0, "tp")
         fake_group(parallel_state.get_dcp_group(), range(0, 1), 0, "dcp")
         init_workspace_manager(device)
-        get_model(vllm_config=vllm_config)
+        model = get_model(vllm_config=vllm_config)
+        if args.draft:
+            # The model runner's order: the speculator loads its model after
+            # the target and marks its attention layers as the draft's.
+            from vllm.v1.worker.gpu.spec_decode import init_speculator
+            init_speculator(vllm_config, device, None).load_model(model)
         torch.cuda.synchronize()
 
         # The worker after loading, then its spec collection.
@@ -570,6 +835,11 @@ def reference_engine(args):
                 "cache_hit_alignment_tokens": m.cache_hit_alignment_tokens,
             } for g, m in zip(sched_config.kv_cache_groups, coord.single_type_managers)],
             "none_hash": kv_cache_utils.NONE_HASH.hex(),
+            "num_speculative_tokens": vllm_config.num_speculative_tokens,
+            "num_lookahead_tokens": probe.num_lookahead_tokens,
+            "long_prefill_token_threshold":
+                vllm_config.scheduler_config.long_prefill_token_threshold,
+            "plan": plan_record(configs[0], vllm_config),
         }
         yield SimpleNamespace(vllm_config=vllm_config, hasher=hasher,
                               make_scheduler=make_scheduler, probe=probe, config=config)
@@ -597,7 +867,7 @@ def main() -> int:
               f"{config['hash_block_size']}, {config['scheduler_cls']}", flush=True)
 
         only = {s for s in args.only.split(",") if s}
-        for sc in scenarios(args.max_num_seqs):
+        for sc in draft_scenarios(config) if args.draft else scenarios(args.max_num_seqs):
             if only and sc["name"] not in only:
                 continue
             result = run_scenario(sc, eng.make_scheduler, make_request, args.route)

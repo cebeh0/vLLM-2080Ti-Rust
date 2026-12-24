@@ -14,6 +14,9 @@
 #   GOLDEN_KV_DTYPE=nvfp4 plans the cache of the NVFP4-KV route (a pool per
 #   group; num_blocks is not used), with the environment docker_runtime.sh
 #   sets for it and its chunks of 2,048 tokens.
+#   GOLDEN_DRAFT=<dir> plans and runs with DFlash2 and this draft model;
+#   routes of more than one sequence get the launcher's long-prefill
+#   threshold of 2,560 tokens.
 #   GOLDEN_SCRIPT=scheduler.py runs the scheduler goldens instead (scheduler.sh),
 #   with GOLDEN_IMAGES=1 its loads of requests with images.
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
@@ -34,10 +37,15 @@ if [[ $KV_DTYPE == nvfp4 ]]; then
     -e VLLM_USE_V2_MODEL_RUNNER=1 -e VLLM_USE_FLASHINFER_SAMPLER=0)
   KV_ARGS+=(--max-num-batched-tokens 2048)
 fi
+DRAFT=${GOLDEN_DRAFT:-} DRAFT_MOUNT=()
+if [[ -n $DRAFT ]]; then
+  [[ -d "$DRAFT" ]] || { echo "no draft model $DRAFT" >&2; exit 64; }
+  DRAFT_MOUNT=(--mount "type=bind,source=$DRAFT,target=$DRAFT,readonly")
+fi
 mkdir -p "$OUT/out"
 {
   date -Is
-  echo "run=$RUN gpu=$GPU model=$MODEL quantization=$QUANT kv=$KV_DTYPE routes=$*"
+  echo "run=$RUN gpu=$GPU model=$MODEL quantization=$QUANT kv=$KV_DTYPE draft=${DRAFT:-none} routes=$*"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
   nvidia-smi --id="$GPU" --query-gpu=index,name,driver_version --format=csv
 } >>"$OUT/env.txt" 2>&1
@@ -48,16 +56,22 @@ for SPEC in "$@"; do
   if systemctl is-active --quiet llama-swap; then echo "llama-swap is active" >&2; exit 2; fi
   used=$(nvidia-smi --id="$GPU" --query-gpu=memory.used --format=csv,noheader,nounits)
   (( used < 300 )) || { echo "GPU $GPU busy (${used} MiB)" >&2; exit 3; }
+  DRAFT_ARGS=()
+  if [[ -n $DRAFT ]]; then
+    DRAFT_ARGS=(--draft "$DRAFT")
+    (( SEQS == 1 )) || DRAFT_ARGS+=(--long-prefill-token-threshold 2560)
+  fi
   docker run --rm --gpus "\"device=$GPU\"" --ipc=host --network host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e GOLDEN_IMAGES="${GOLDEN_IMAGES:-0}" -e VLLM_SM75_PREFER_HUMMING=1 -e VLLM_KV_CACHE_LAYOUT=BLNHC \
     ${KV_ENV[@]+"${KV_ENV[@]}"} \
     --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
+    ${DRAFT_MOUNT[@]+"${DRAFT_MOUNT[@]}"} \
     --mount "type=bind,source=$OUT,target=$OUT" \
     --entrypoint python3 "$IMAGE" "/rp-golden/${GOLDEN_SCRIPT:-kv_manager.py}" \
     --out "$OUT/out/$ROUTE" --model "$MODEL" --quantization "$QUANT" --route "$ROUTE" \
     --max-model-len "$MAX_LEN" --max-num-seqs "$SEQS" --num-blocks "$BLOCKS" \
-    --prefix-caching "$CACHING" "${KV_ARGS[@]}" --only "${ONLY:-}" --port $((29530 + GPU)) \
+    --prefix-caching "$CACHING" "${KV_ARGS[@]}" ${DRAFT_ARGS[@]+"${DRAFT_ARGS[@]}"} --only "${ONLY:-}" --port $((29530 + GPU)) \
     >"$OUT/$ROUTE.log" 2>&1 || { echo "route $ROUTE failed, see $OUT/$ROUTE.log" >&2; exit 1; }
   grep -E "^$ROUTE" "$OUT/$ROUTE.log" || true
 done
