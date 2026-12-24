@@ -9,7 +9,7 @@ Stand: 2026-12-23. Der Nutzer hat den Plan am 2026-12-23 mit allen Vorschlägen 
 - Konfiguration und Tensorliste des Draft-Checkpoints `Qwen4-35B-A3B-Dflash2`, auf ki-rig gelesen;
 - die Serverlogs und Kernel-Rezepte der vier Modi aus Phase 0 und 1 (Route 1×1M).
 
-Die Zeilenangaben stammen aus eigener Durchsicht und drei Durchsichten mit Hilfsagenten. Die tragenden Aussagen sind gegengelesen, der Rest wird in Baustein 1 nachgeprüft. Was nur erschlossen ist, steht als „erschlossen“ da.
+Die Zeilenangaben stammen aus eigener Durchsicht und drei Durchsichten mit Hilfsagenten. Die tragenden Aussagen sind gegengelesen, der Rest ist in Baustein 1 nachgeprüft ([BEFUND-PHASE6.md](BEFUND-PHASE6.md), §1). Was nur erschlossen ist, steht als „erschlossen“ da.
 
 ## 1. Umfang
 
@@ -108,7 +108,7 @@ Sonderfälle: Nach dem letzten Prefill-Chunk wird sofort gedraftet. Bleibt einer
 
 - **Volle Graphen:** Aufwärmlauf, dann Aufnahme; ein gemeinsamer Speicherpool für Ziel und Draft. Die Wiedergabe bekommt keine Argumente, alles steht in Puffern mit fester Adresse. **Außerhalb** des Graphen liegen Token-Einbettung, Metadaten, N-Gramm-Zeilen und Zustandskopien vorher, Logits und Sampler danach.
 - **Draft-Graph:** Er enthält auch den Kontextschritt für die ersten 8 Zeilen je Anfrage. Kontextzeilen darüber (nach einem Prefill) rechnet die Referenz vorher eager (`v1/worker/gpu/spec_decode/dflash/speculator.py:187-234`). Dieselbe Matrix läuft damit in anderen Stücken als in `safe`.
-- **PIECEWISE** (`compilation/breakable_cudagraph.py`): Unterbrochen wird an GDN, QSA und PLE-Faltung, zusammen rund 41 Stellen je Graph (erschlossen).
+- **PIECEWISE** (`compilation/breakable_cudagraph.py`): Unterbrochen wird an GDN, QSA und PLE-Faltung, gemessen 42 Teile je Graph (BEFUND-PHASE6 §2).
 - **Kollektive im Graphen:** Der Custom-All-Reduce liest und schreibt die Graph-Puffer direkt; dafür tauschen die Ränge nach der Aufnahme CUDA-IPC-Handles (`distributed/device_communicators/custom_all_reduce.py:470-498, 553-575`). Für Speicher, der sich so nicht teilen lässt, kopiert die Referenz stattdessen in den vorab registrierten Puffer (`register_graph_buffers=False`).
 - **Speicher:** Vor der KV-Größe schätzt die Referenz den Bedarf mit einer Probeaufnahme. In `fast` waren es 0,12 GiB geschätzt und 0,09 GiB belegt, Ziel und Draft zusammen (Serverlog `r2`). Der KV-Cache sinkt mit dem Draft auf 6,66 GiB je Karte.
 
@@ -137,15 +137,16 @@ Sonderfälle: Nach dem letzten Prefill-Chunk wird sofort gedraftet. Bleibt einer
   - Eingaben und Metadaten entstehen je Schritt an neuen Adressen (`Tensor::from_slice`, `runner.rs:1060-1081`).
   - Bei Speichermangel leert der Shim den Allocator-Cache und versucht es erneut (`shim.cpp:271-279`); während einer Aufnahme geht das nicht.
 - **Warten kostet Kerne:** Beide Rang-Prozesse belegen je einen Kern dauernd. Bei 440 Token/s wären das rund 4,5 ms CPU je Token (eigene Rechnung). Das Ziel ist die Hälfte der Referenz, also 3,52 ms.
-- **Kernel-Rezepte:** Nur 1×1M hat Rezepte für die vier Modi mit DFlash2 (297 Spezialisierungen). Die fünf anderen Routen haben nur `parity`, und Humming-Tabellen gibt es für keinen der vier Modi. Zugelassen sind auf zwei Karten 21 Kombinationen aus Route und Modus (fünf FP8-KV-Routen mit je vier Modi, NVFP4-KV mit `fast`); 17 davon brauchen einen neuen Mitschnitt.
+- **Kernel-Rezepte:** Nur 1×1M hat Rezepte für die vier Modi mit DFlash2 (297 Spezialisierungen). Die fünf anderen Routen haben nur `parity`, und Humming-Tabellen gibt es für keinen der vier Modi. Zugelassen sind auf zwei Karten 21 Kombinationen aus Route und Modus (fünf FP8-KV-Routen mit je vier Modi, NVFP4-KV mit `fast`); 17 davon brauchen einen neuen Mitschnitt. (Stand des Plans. Seit Baustein 1 haben alle 21 Kombinationen Rezepte, Kernel und Tabellen, BEFUND-PHASE6 §5.)
 
 ## 4. Paritätsreferenz
 
 - **Referenz ist dieselbe Route im selben Modus mit DFlash2** (Abweichung A2). Bitgleich vergleichbar ist nur Spec-Decode gegen Spec-Decode: Mit 8 statt 1 Zeile ändern sich GEMM-Formen und Kernel.
-- **Bis 2 048 Token Kontext:** gleiche Token und bitgleiche Logprobs unter Greedy, dazu gleiche angenommene Drafts je Schritt. Ob die Referenz sich mit DFlash2 in jedem Modus selbst wiederholt, ist nicht gemessen. Das klärt Baustein 1, bevor etwas gebaut wird.
-- **Darüber:** Wiedergabe mit der Blockauswahl der Referenz und Streuung nach A6. In `safe` geht das wie bisher. In `fast` läuft beim Decode kein Python mehr, das mitschreiben könnte. Der Hook muss die Auswahl dann im Graphen in feste Puffer kopieren. Baustein 1 probiert das; geht es nicht, gilt für den Decode in `fast` die Streuung, und die Wiedergabe deckt den Prefill in `fast` und den Decode in `safe` ab.
+- **Bis 2 048 Token Kontext:** gleiche Token und bitgleiche Logprobs unter Greedy, dazu gleiche angenommene Drafts je Schritt. Mit einer Anfrage zur Zeit wiederholt sich die Referenz in allen vier Modi selbst (BEFUND-PHASE6 §3.1), INT4 ausgenommen.
+- **Darüber:** Wiedergabe mit der Blockauswahl der Referenz und Streuung nach A6. Das geht in allen vier Modi: Die Sonde zeichnet die Auswahl auch in CUDA-Graphen auf (BEFUND-PHASE6 §2).
 - **Gesampelt:** exakt nur mit Seed, wie in Phase 3 entschieden. Mit Seed liefert auch die Referenz andere Token als ohne Draft.
-- **Blockzahl:** fest auf beiden Seiten, wie in Phase 5. Der Wert für 2 304er-Blöcke kommt aus Baustein 1.
+- **Mehrere Anfragen zugleich:** Mit DFlash2 streut dort auch, was kurz ist, sobald eine lange Anfrage mitläuft. Mit nachgespielter Blockauswahl ist die Referenz bitgleich (BEFUND-PHASE6 §3.4). **Vorschlag aus Baustein 1, noch nicht entschieden:** Solche Läufe vergleiche ich im Ganzen mit Wiedergabe exakt. Dazu kommt ein Lauf nur mit kurzen Anfragen ohne Eingriff.
+- **Blockzahl:** fest auf beiden Seiten, wie in Phase 5; Werte in BEFUND-PHASE6 §6.
 
 Tiefe je Route und Modus (Entscheidung zu Frage 3):
 
@@ -170,7 +171,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 
 **Teil A – DFlash2 ohne Graphen (`safe`)**
 
-1. **Inventur:** Zeilenangaben dieses Plans nachprüfen. Wiederholt sich die Referenz mit DFlash2 selbst, je Modus? Hooks für Drafts, angenommene Token und Blockauswahl, auch im Graphen. Mitschnitte der 17 fehlenden Kombinationen, daraus Rezepte, AOT-Kernel und Humming-Tabellen; für 1×1M nur die Tabellen. Feste Blockzahl für die Paritätsläufe.
+1. **Inventur:** Zeilenangaben dieses Plans nachprüfen. Wiederholt sich die Referenz mit DFlash2 selbst, je Modus? Hooks für Drafts, angenommene Token und Blockauswahl, auch im Graphen. Mitschnitte der 17 fehlenden Kombinationen, daraus Rezepte, AOT-Kernel und Humming-Tabellen; für 1×1M nur die Tabellen. Feste Blockzahl für die Paritätsläufe. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md); zwei Entscheidungen daraus sind offen (§7 dort).
 2. **Probe zu den Graphen:** Anbindung von `CUDAGraph` in `vllm-sys` mit Pool und eigenem Stream. Ein kleiner Test auf zwei Rängen nimmt Triton-Kernel, cuBLAS und Custom-All-Reduce auf und spielt sie ab, mit und ohne erweiterbare Segmente. Das kommt früh, weil es entscheidet, wie Teil B aussieht (Risiko 2).
 3. **KV-Layout und Block-Manager:** 2 304er-Blöcke, 12er-Ring, 7 Zusatzblöcke je Zustandsgruppe, Draft-Gruppe mit gleitendem Fenster und Präfix-Caching. Goldens: der Manager der Referenz auf der CPU, wie in Phase 5.
 4. **Scheduler:** Platzhalter für Drafts, Rücknahme, Auffüllen auf 8, Verdrängung mit Ausgabe im Flug, Schwelle 2 560. Goldens: Schrittfolgen des Schedulers der Referenz mit vorgegebenen Annahmen.
@@ -215,7 +216,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 
 ## 8. Risiken
 
-1. **Die Referenz wiederholt sich mit DFlash2 womöglich nicht.** Eine abweichende Annahme verschiebt alle folgenden Schritte. Dann braucht das Kriterium eine neue Entscheidung, deshalb steht die Messung ganz vorn.
+1. **Die Referenz wiederholt sich mit DFlash2 womöglich nicht.** Eine abweichende Annahme verschiebt alle folgenden Schritte. Gemessen in Baustein 1: Mit einer Anfrage zur Zeit tritt das nicht ein, mit mehreren schon (§4).
 2. **Erweiterbare Segmente gegen Graph-Puffer.** Der Server schaltet sie seit Phase 5 ein, um den Speicherrand zu schließen. Direkt teilen lassen sich solche Puffer zwischen den Karten vermutlich nicht. Auswege: Segmente nur für den Graph-Pool abschalten, oder in den registrierten Puffer kopieren wie die Referenz in solchen Fällen. Baustein 2 misst beides. Kostet jeder Ausweg spürbar Durchsatz oder KV-Blöcke, halte ich an und frage.
 3. **Stille Fehler in den Zuständen.** Ein falscher Slot nach einer Teilannahme verdirbt GDN oder PLE, ohne dass etwas abbricht. Blockgrenzen trifft es selten, deshalb der gezielte Test in Baustein 5.
 4. **Obergrenze gegen echte Zählung:** Scheduler und GPU zählen verschieden, bis das Ergebnis zurück ist. Verdrängung in diesem Fenster ist der schwierigste Fall.

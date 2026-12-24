@@ -1,0 +1,217 @@
+# Befund Phase 6 – DFlash2, CUDA-Graphen, Startmodi
+
+Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
+
+Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+
+## 1. Zeilenangaben des Plans (Baustein 1)
+
+Ich habe alle 34 Verweise des Plans (40 Zeilenbereiche) gegen die Quellen geöffnet: die Python-Quellen von vLLM aus dem Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` sowie `launcher.sh` und `tools/docker_runtime.sh` am Tag `v0.3.5-post8`. Alle stimmen.
+
+## 2. Sonden in der Referenz
+
+Zwei Module unter `rust/parity/probes/` zeichnen das spekulative Dekodieren auf ([README](../../rust/parity/probes/README.md)):
+
+- **`rp_spec.py`** schreibt je Schritt mit Sampling eine Zeile: Eingabe, geprüfte Drafts, angenommene Token, neue Drafts und die Zahl der abgespielten CUDA-Graphen.
+- **`rp_topk.py`** zeichnet die Blockauswahl des QSA-Indexers jetzt auch in CUDA-Graphen auf. Ein abgespielter Graph führt kein Python aus; die Sonde nimmt deshalb Kopien der Auswahl mit in den Graphen auf und liest sie nach jedem Abspielen.
+
+**Damit ist die offene Frage aus PLAN-PHASE6 §4 beantwortet:** Die Wiedergabe mit der Blockauswahl der Referenz geht auch für den Decode in `fast`. Die Ausweichregel (dort nur Streuung) wird nicht gebraucht.
+
+`tape_check.py` prüft beide Aufzeichnungen gegeneinander. Eine Abfrage an Position p sieht p // 4 oder p // 4 + 1 komprimierte Blöcke; eine Kopie aus einem falschen Schritt fällt damit auf. Geprüft an je einem vollständigen Lauf pro Modus auf 1×1M, beide Ränge:
+
+| Modus | Schritte mit Drafts | davon im Graphen | übrige Schritte | falsche Schritte |
+|---|---|---|---|---|
+| `safe` | 9 217 | 0 | 439 | 0 |
+| `fast` | 9 285 | 9 285 (ein voller Graph) | 439 eager | 0 |
+| `normal` | 9 239 | 9 239 (42 Teile je Schritt) | 21 in Teilen, 418 eager | 0 |
+| `aggressive` | 9 206 | 9 206 (ein voller Graph) | 21 in Teilen, 418 eager | 0 |
+
+- Mit vier Anfragen zugleich (4×262K, §3.4) ebenso: je Modus 1 328 bis 1 375 Schritte, auf beiden Rängen 0 falsche.
+- Gegenprobe: Ein um einen Schritt verschobenes Tape meldet der Test als falsch.
+- Die Sonden ändern das Ergebnis nicht: Läufe mit und ohne Sonden sind bis 2 048 Token bitgleich (§3).
+- Der Plan nennt rund 41 Bruchstellen je unterbrochenem Graphen (erschlossen). Gemessen sind 42 Teile, das passt.
+
+## 3. Wiederholt sich die Referenz?
+
+### 3.1 Eine Anfrage zur Zeit, 1×1M
+
+Je Modus drei Serverstarts mit DFlash2 (n = 7): einer ohne Sonden, einer mit `rp_schedule` und `rp_spec`, einer zusätzlich mit `rp_topk`. Verglichen wird jeder gegen den ersten, dazu im dritten Lauf der zweite Durchgang gegen den ersten im selben Server. Werkzeuge: `run_repeat.sh` und `repeat_report.py`.
+
+| bis 2 048 Token | `safe` | `fast` | `normal` | `aggressive` |
+|---|---|---|---|---|
+| Prompts, Token und Logprobs bitgleich | 32/32 | 32/32 | 32/32 | 32/32 |
+| Sampling mit Seed, bitgleich | 25/25 | 25/25 | 25/25 | 25/25 |
+| Antworten über HTTP gleich | 56/56 | 56/56 | 56/56 | 56/56 |
+| Anfragen mit gleichen Drafts und Annahmen in jedem Schritt | 102/102 | 102/102 | 102/102 | 102/102 |
+| Schritte mit Drafts darin | 5 647 | 5 685 | 5 659 | 5 654 |
+| angenommene Drafts | 10 735 von 39 529 | 10 771 von 39 795 | 10 719 von 39 613 | 10 722 von 39 578 |
+
+- **Die Referenz wiederholt sich in allen vier Moden, auch über Serverstarts hinweg.** Risiko 1 des Plans tritt mit einer Anfrage zur Zeit nicht ein, das Kriterium aus §4 des Plans gilt unverändert.
+- **Über 2 048 Token streut sie wie ohne Drafts** (A6): In `fast` ist zwischen zwei Serverstarts keiner der 18 langen Prompts bitgleich, 3 haben dieselben Token.
+- Die Annahmequote ist die dieses Prompt-Satzes und kein Leistungswert.
+
+### 3.2 Die Modi untereinander
+
+Dieselben Anfragen in den anderen Modi gegen `safe`, bis 2 048 Token:
+
+| gegen `safe` | `normal` | `aggressive` | `fast` |
+|---|---|---|---|
+| Prompts bitgleich | 31/32 | 31/32 | 1/32 |
+| Sampling mit Seed bitgleich | 25/25 | 21/25 | 1/25 |
+
+- **Das Zielmodell rechnet in `normal` und `aggressive` bitgleich zu `safe`**, ob eager, in Teilen oder als voller Graph.
+- **Die eine Ausnahme ist ein Prompt mit 13 Token.** Prefills bis 16 Token laufen in beiden Modi als unterbrochener Graph und werden dafür auf die nächste Aufnahmegröße aufgefüllt (1, 2, 4, 8, 16), hier auf 16. Die Logprobs weichen ab der ersten Position ab. Ein Prompt mit 1 Token trifft eine Aufnahmegröße genau und ist bitgleich.
+- **Der volle Draft-Graph schlägt teils andere Drafts vor als der eager gerechnete Draft.** Er rechnet den Kontextschritt in anderen Stücken (PLAN-PHASE6 §2.5). Unter Greedy ändert das die Ausgabe nicht. Mit Sampling ändert es sie, weil Annahme und Ersatz-Token am Draft hängen: vier der 25 Läufe in `aggressive`.
+- `fast` nimmt andere Rechenwege im Prefill (PLAN-PHASE6 §2.6) und weicht deshalb fast immer ab.
+
+**Folge für den Port:** Die Parität in `normal` und `aggressive` (Baustein 17) stützt sich beim Zielmodell auf `safe`. Eigene Prüfung brauchen dort das Auffüllen, die Bruchstellen und der volle Draft-Graph.
+
+### 3.3 NVFP4-KV und INT4 in `fast`
+
+Je zwei Serverstarts mit denselben Sonden, sonst wie in §3.1:
+
+| bis 2 048 Token | NVFP4-KV 1×208K | INT4 1×420K |
+|---|---|---|
+| Prompts bitgleich | 32/32 | 0/32 |
+| Sampling mit Seed bitgleich | 25/25 | 0/25 |
+| Antworten über HTTP gleich | 56/56 | 33/56, eine weitere nur anders gestückelt |
+| Anfragen mit gleichen Drafts und Annahmen in jedem Schritt | 102/102 | 7/102 |
+
+- **NVFP4-KV wiederholt sich** wie die FP8-KV-Route.
+- **INT4 wiederholt sich auch mit DFlash2 bei keiner Länge.** Das ist der Befund aus Phase 3 ([BEFUND-PHASE3](BEFUND-PHASE3.md), Baustein 10): Die Experten der INT4-Route sind nicht deterministisch. Als Kriterium gilt dort die Streuung der Referenz bei jeder Länge (PLAN-PHASE6 §9, Frage 6). Der Vergleich der Annahmen je Schritt entfällt damit für INT4.
+
+### 3.4 Vier Anfragen zugleich, 4×262K
+
+Lastsatz `main` aus Phase 5 (84 Anfragen, davon 43 bis 2 048 Token mit Seed oder Greedy, 39 darüber, 2 ohne Seed), feste 400 Blöcke, DFlash2. Der zweite Lauf lässt jede Anfrage an derselben Stelle eintreten wie der erste (`run_engine.sh … repeat`). Wie die Route dafür startet, steht in §4.
+
+**Ohne Eingriff wiederholt sich die Referenz in keinem Modus:**
+
+| bitgleiche Anfragen | `safe` | `fast` | `normal` | `aggressive` |
+|---|---|---|---|---|
+| bis 2 048 Token | 3/43 | 3/43 | 2/43 | 3/43 |
+| darüber | 0/39 | 0/39 | 0/39 | 0/39 |
+
+Ohne Drafts waren es in Phase 5 bis 2 048 Token 43/43. Der Ablauf ist in allen vier Modi derselbe:
+
+1. Eine Anfrage über dem Indexer-Budget wählt andere Blöcke (A6) und bekommt andere Drafts oder nimmt andere an.
+2. Damit rückt sie um eine andere Zahl von Token vor. Ab Schritt 30 bis 44 sind die Pläne verschieden.
+3. Die kurzen Anfragen daneben laufen ab da in anders zusammengesetzten Batches. Das ändert ihre Rechnung, zuerst ab Schritt 50 bis 84.
+
+**Mit der Blockauswahl des ersten Laufs ist der zweite bitgleich.** `RUSTPORT_TOPK=replay` gibt der Referenz die Auswahl zurück, die sie im ersten Lauf getroffen hat, auch in den CUDA-Graphen:
+
+| mit nachgespielter Auswahl | `safe` | `fast` | `normal` | `aggressive` |
+|---|---|---|---|---|
+| Pläne, Ereignis für Ereignis | gleich | gleich | gleich | gleich |
+| Schritte mit gleichen Drafts und Annahmen | 1 375/1 375 | 1 328/1 328 | 1 354/1 354 | 1 343/1 343 |
+| bis 2 048 Token bitgleich | 43/43 | 43/43 | 43/43 | 43/43 |
+| darüber bitgleich | 39/39 | 39/39 | 39/39 | 39/39 |
+| ohne Seed bitgleich | 2/2 | 2/2 | 2/2 | 2/2 |
+
+**Nur kurze Anfragen wiederholen sich von selbst.** Der Lastsatz `short` enthält die 43 Anfragen aus `main` bis 2 048 Token mit Seed oder Greedy, wieder vier zugleich, zwei Serverstarts, ohne nachgespielte Auswahl:
+
+| Lastsatz `short`, ohne Eingriff | `safe` | `fast` | `normal` | `aggressive` |
+|---|---|---|---|---|
+| Pläne, Ereignis für Ereignis | gleich | gleich | gleich | gleich |
+| Schritte mit gleichen Drafts und Annahmen | 938/938 | 896/896 | 896/896 | 913/913 |
+| bitgleiche Anfragen | 43/43 | 43/43 | 43/43 | 43/43 |
+
+**Folge für das Paritätskriterium:** Die Blockauswahl über 2 048 Token (A6) ist die einzige Quelle der Streuung. Der Port kann exakt verglichen werden, wenn er die aufgezeichnete Auswahl der Referenz bekommt, wie schon in Phase 5. Mit mehreren Anfragen zugleich muss die Wiedergabe dann aber für den ganzen Lauf gelten, auch für den Vergleich der kurzen Anfragen.
+
+## 4. Mehrere Anfragen: Die Referenz nimmt nicht jede Route an
+
+Mit mehr als einer Anfrage prüft der Launcher nach dem Start, ob der KV-Cache alle Anfragen in voller Länge fasst (`launcher.sh:178-206`). Reicht er nicht, beendet er den Server mit „configured concurrency cannot be admitted by the allocated GPU KV cache“. Ohne Drafts bestanden in Phase 5 alle Routen. **Mit DFlash2 fallen auf 2×2080 Ti zehn der zwölf Kombinationen durch:**
+
+| Route | nötige Blöcke | `safe` | `fast` | `normal` | `aggressive` |
+|---|---|---|---|---|---|
+| 1×1M | 499 | 538 | 538 | 527 | 520 |
+| 2×524K | 542 | **539** | **537** | **508** | **500** |
+| 3×300K | 522 | 539 | 536 | **505** | **496** |
+| 4×262K | 628 | **538** | **520** | **499** | **492** |
+| INT4 1×420K | 226 | 676 | 676 | 664 | 658 |
+
+Fett: zu wenig, der Launcher lehnt ab. Bei einer Anfrage (1×1M, INT4) prüft er nicht; der Platz reicht. NVFP4-KV hat im Profil feste 9 Blöcke (1,03 GiB) für seine eine Anfrage. Gemessen mit `GPU_UTIL` 0,95 aus dem Profil in den Mitschnitten aus §5 und den Läufen aus §3.1. Ein zweiter Start von 4×262K in `fast` kam auf 519.
+
+**Warum mehr Platz nötig ist als ohne Drafts:**
+
+- Eine Anfrage mit L Token belegt ceil(L / 2 304) + 43 Blöcke: 36 für die vier Zustandsgruppen (je 2 + 7 Plätze für Drafts), einen für den QSA-Ring und 6 für das Fenster des Drafts. Die Formel trifft jede Tokenzahl in den Serverlogs, zum Beispiel 536 / 174 × 300 000 = 924 137.
+- Der feste Anteil zählt je Anfrage. Vier Anfragen zahlen ihn viermal.
+- Zugleich bleiben für den KV-Cache nur noch 6,1 bis 6,7 statt 7,6 GiB je Karte. Der Rest geht an den Draft und an die Schätzung für die Graphen.
+
+**Die Graphen kosten vor allem, was die Referenz zu viel schätzt:**
+
+| 4×262K | `fast` | `normal` | `aggressive` |
+|---|---|---|---|
+| geschätzt | 0,35 GiB | 0,48 GiB | 0,57 GiB |
+| belegt | 0,13 GiB | 0,05 GiB | 0,13 GiB |
+
+**Folge für den Port.** Der Port misst seine Blockzahl selbst. In Phase 5 brauchte er außerhalb des KV-Cache 0,66 GiB weniger als die Referenz, das wären hier rund 53 Blöcke. Reserviert er Platz für Prompt-Logprobs wie heute, ist der Vorsprung aufgebraucht (BEFUND-PHASE5 §11.3). Was mit DFlash2 übrig bleibt, ist nicht gemessen. Hochgerechnet:
+
+- 4×262K passt auch dann nicht: 628 Blöcke sind 7,76 GiB, der größte Cache der Referenz hat 6,66 GiB.
+- 2×524K und die beiden abgelehnten Modi von 3×300K liegen im Bereich des Vorsprungs: Es fehlen 3 bis 42 Blöcke.
+
+Wie der Port solche Starts behandelt, ist eine Entscheidung für den Nutzer (§7).
+
+**Für die Messungen dieses Bausteins** ist die Prüfung in der Paritätskopie abgeschaltet (`RUSTPORT_ALLOW_TIGHT_KV=1`). Die Engine selbst nimmt den kleineren Cache an; passt eine Anfrage nicht, wartet sie oder wird verdrängt.
+
+## 5. Mitschnitte, Rezepte und Kernel
+
+Je zugelassener Kombination aus Route und Modus ein Mitschnitt mit DFlash2 (`kernels-aot/capture/capture.sh`), zusammen 21: 17 neue Kombinationen mit allen Phasen und viermal 1×1M mit einem kürzeren Satz, weil dort nur die Humming-Tabellen fehlten. Aus alten und neuen Mitschnitten zusammen ist je Route ein Rezept entstanden, das alle Modi enthält:
+
+| Route | Mitschnitte | Spezialisierungen vorher → jetzt | davon nur `fast` | Vollbau, Varianten |
+|---|---|---|---|---|
+| 1×1M | c17, c22, c27, c32 | 297 → 304 | 92 | 8 445 |
+| 2×524K | c15, c20, c25, c30 | 136 → 323 | 104 | 8 499 |
+| 3×300K | c14, c19, c24, c29 | 136 → 339 | 98 | 8 549 |
+| 4×262K | c13, c18, c23, c28 | 131 → 309 | 94 | 8 488 |
+| INT4 1×420K | c16, c21, c26, c31 | 123 → 305 | 92 | 8 446 |
+| NVFP4-KV 1×208K | c12 (nur `fast`) | 114 → 315 | 201 ¹ | 12 544 |
+
+¹ NVFP4-KV hat keinen anderen DFlash2-Modus; hier zählen alle Varianten, die `parity` nicht hat.
+
+- **Alle erfassten Varianten sind byte-gleich zur Referenz nachgebaut**, Triton und Humming.
+- **Jede gebaute Variante wird gefunden:** Der Test `triton_cache` wählt auf jeder Route jede erreichbare Variante mit ihren eigenen Argumenten.
+- **Die Aufzählung greift:** Auf 1×1M kamen sieben Varianten dazu, die `enumerate.py` alle schon ergänzt hatte. Der Vollbau blieb derselbe.
+- **Kein alter Bau verliert etwas:** Alle Varianten aus Phase 1 bis 5 sind in den neuen byte-gleich enthalten.
+- **Fehler in den Mitschnitten** gibt es nur, wo die Referenz selbst ablehnt: `min_p` und `logit_bias` mit HTTP 400.
+- **Dieselben 84 Kernel** decken alle FP8-KV-Routen ab. NVFP4-KV kommt mit 81 aus, zwei davon hat sonst keine Route.
+- **Regeln:** Die fünf übrigen Routen haben jetzt dieselben vier Regeln in `rules.json` wie 1×1M. Für NVFP4-KV kommt eine fünfte dazu (`_unpack_rows`).
+- **Humming:** Kernel und Dispatch-Tabellen sind in allen Modi dieselben.
+
+**`normal` und `aggressive` brauchen kaum eigene Varianten.** Auf den Routen mit mehreren Anfragen sind es gegenüber `safe` höchstens drei, wenn man den Sonderfall der Blockzahl im nächsten Absatz abzieht. Zwei davon löst der volle Graph aus (PLE-Faltung mit dichten Zustandsindizes). Mit einer Anfrage (1×1M, INT4) sind es 16 bis 21, vor allem für andere Zeilenzahlen der QSA-Kernel.
+
+**Die Blockzahl wählt mit.** Triton spezialisiert die QSA-Kernel darauf, ob die KV-Blockzahl durch 16 teilbar ist. Auf 3×300K hatte `aggressive` zufällig 496 Blöcke und damit 21 Varianten, die sonst kein Lauf hat. 2×524K, 4×262K und INT4 haben nur die Varianten für nicht teilbare Zahlen. Der Port rundet eine gemessene Zahl deshalb schon seit Phase 5 ab. Für die feste Zahl der Paritätsläufe gilt dasselbe (§6).
+
+**Der Port läuft mit den neuen Bauten wie vorher.** Am 2026-12-24 auf ki-rig: 194 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 169 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Das ist derselbe Umfang wie beim Abschluss der Phase 5. Rust-Code hat Baustein 1 nicht geändert.
+
+## 6. Feste Blockzahl für die Paritätsläufe
+
+Wie in Phase 5 bekommen Port und Referenz dieselbe Blockzahl über `--kv-cache-memory-bytes`. Sonst fallen Präfix-Treffer und Verdrängungen verschieden aus. Ein Block hat mit DFlash2 2 304 Token und auf den FP8-KV-Routen 13 271 040 Byte je Rang.
+
+| Route | nötig für eine Anfrage in voller Länge | kleinste gemessene Zahl der vier Modi | fest |
+|---|---|---|---|
+| 1×1M | 499 | 520 | **510** |
+| 2×524K | 271 | 500 | **399** |
+| 3×300K | 174 | 496 | **399** |
+| 4×262K | 157 | 492 | **399** |
+| INT4 1×420K | 226 | 658 | **399** |
+| NVFP4-KV 1×208K | – (eigene Blockgröße) | 9 | **9**, aus dem Profil |
+
+- **Eine Zahl für alle Modi:** Sie liegt unter der kleinsten gemessenen, sonst müsste jeder Modus eine eigene bekommen.
+- **Kein Vielfaches von 16**, wegen der Kernel-Varianten (§5).
+- **Platz für Prompt-Logprobs:** 4×262K lief mit 400 Blöcken in allen vier Modi mit dem ganzen Lastsatz durch, mit vollen Prompt-Logprobs. 1×1M lässt nur 10 Blöcke Abstand.
+- **Geprüft mit 399:** 3×300K und 2×524K in `fast` mit demselben Lastsatz, je 84 von 84 Anfragen beantwortet, keine Verdrängung (1 721 und 2 546 Schritte).
+- `run_engine.sh` nimmt mit DFlash2 jetzt 399 als Vorgabe. Die Skripte für HTTP und Bilder rechnen noch mit Blöcken zu 2 112 Token; das ändert Baustein 9.
+
+Ob der Port in `fast` neben seinen Graphen auf 510 Blöcke kommt, ist nicht gemessen. Das zeigt sich in Baustein 11.
+
+## 7. Entscheidungen für den Nutzer
+
+1. **Routen, deren Start der Launcher der Referenz mit DFlash2 ablehnt** (§4: 4×262K und 2×524K in allen Modi, 3×300K in `normal` und `aggressive`).
+   - *Vorschlag:* Der Port prüft wie der Launcher, mit seiner eigenen Blockzahl, und lehnt ab, was nicht passt. Damit übernimmt er den Stand der Referenz, und eine Route startet nur dort zusätzlich, wo der Port wirklich genug Blöcke hat. Die Paritätsläufe bleiben wie freigegeben, mit fester Blockzahl und abgeschalteter Prüfung. Sie prüfen die Wege für zwei bis vier Anfragen.
+   - *Alternative:* Die abgelehnten Kombinationen entfallen in Phase 6. Mehrere Anfragen mit DFlash2 prüft dann nur 3×300K in `fast` und `safe`. Das spart Paritätsläufe, lässt aber Schritte mit vier Anfragen ungeprüft.
+2. **Paritätskriterium mit mehreren Anfragen zugleich** (§3.4). Das freigegebene Kriterium verlangt bis 2 048 Token exakte Gleichheit. Neben langen Anfragen hält das die Referenz selbst nicht ein.
+   - *Vorschlag:* Verglichen wird der ganze Lauf mit nachgespielter Blockauswahl, und zwar exakt: Pläne, Drafts, Annahmen, Token und Logprobs, bei jeder Länge. Dazu kommt ein Lauf nur mit kurzen Anfragen, ebenfalls exakt und ohne Eingriff. Das ist strenger als die Streuung nach A6.
+   - *Alternative:* Mit mehreren Anfragen gilt nur die Streuung der Referenz. Das ist einfacher, verdeckt aber Fehler im Scheduler.
+
+Für eine Anfrage zur Zeit gilt das freigegebene Kriterium unverändert (§3.1).

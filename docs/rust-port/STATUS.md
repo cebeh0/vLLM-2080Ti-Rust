@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-23, Abschluss der Phase 5. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-24, Phase 6 nach Baustein 1 (Inventur). Am Port selbst hat sich seit dem Abschluss der Phase 5 nichts geändert. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 
@@ -28,7 +28,7 @@ Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 4
 
 Es fehlen noch:
 
-- **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen;
+- **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen. Die Kernel dafür sind für alle 21 zugelassenen Kombinationen auf zwei Karten erfasst und gebaut ([BEFUND-PHASE6](BEFUND-PHASE6.md) §5), der Port nutzt sie noch nicht;
 - **Phase 7:** der Launcher, der `profiles/` liest.
 
 ## Geschwindigkeit
@@ -56,6 +56,8 @@ Das ausgelieferte 1×1M-Profil (`fast` mit DFlash2) erreicht mit der Referenz am
 | `nvfp4/dflash2-fp8kv-4x262K-text-image` | NVFP4 / FP8 | 4 × 262 144 | **Parität gemessen** auf 2 × 2080 Ti. Über HTTP: 50 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 18/18 in der Streuung; 56 Einzelanfragen gleich. Engine mit mehreren Anfragen zugleich: 84 Anfragen, Schedule gleich; bis 2 048 Token 43/43 bitgleich, darüber 39/39 mit der Blockauswahl der Referenz, sonst in der Streuung. Mit Bildern: 57 Chats, bis 2 048 Token 37/37 bitgleich, darüber in der Streuung; mehrere zugleich 32/32 bitgleich; 27 Einzelanfragen gleich | – | [BEFUND-PHASE5](BEFUND-PHASE5.md) §12, §17, §20 |
 
 Die drei Profile mit mehreren Anfragen rechnen mit denselben Gewichten und demselben KV wie das 1×1M-Profil. Ein Schritt mit mehreren Anfragen braucht aber andere Kernel-Spezialisierungen und den Scheduler. Beides ist seit Phase 5, Baustein 6 geprüft. Alle Paritätsläufe über HTTP haben auf beiden Seiten eine feste Blockzahl (550).
+
+**So wie ausgeliefert, mit DFlash2, startet die Referenz diese drei Profile auf dem Prüfrechner nur zum Teil:** Der KV-Cache fasst dort nicht alle Anfragen in voller Länge, und der Launcher bricht ab. Es starten nur 3×300K in `fast` und `safe`; 2×524K und 4×262K starten in keinem Modus ([BEFUND-PHASE6](BEFUND-PHASE6.md) §4). Wie der Port damit umgeht, ist offen.
 
 ## 2 × T10 (TP2)
 
