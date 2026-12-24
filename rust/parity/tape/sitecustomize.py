@@ -13,7 +13,7 @@
 #
 # Recording is armed by the client through $RUSTPORT_TRACE_DIR/TAPE, a JSON
 # object {"label": str, "skip": int, "steps": int, "dump": bool, "dump_topk": bool,
-# "values": bool, "dump_only": [module name, ...]}.
+# "values": bool, "states": bool, "dump_only": [module name, ...]}.
 # For every new label each worker passes over `skip` calls of execute_model and
 # records the next `steps` calls (with the sample_tokens call that follows
 # each); steps are numbered from 1 including the skipped ones, into
@@ -38,13 +38,21 @@
 #                 images of new requests, images to embed and to drop)
 #     slots       last line of it: the runner's slot of each request of the
 #                 step (req_states.req_id_to_index)
+#     accept      (step<k>.sample) with speculative decoding: per request of
+#                 the batch, in its order, the tokens computed before the step,
+#                 the tokens and drafts of the step, their input ids, the
+#                 token ids sampled and the drafts rejected
+#     states      (step<k>.sample) with "states" in TAPE: per request the
+#                 GDN and PLE states the next step starts from, as SHA-256
+#                 (_states_event)
 #   tape/<label>/rank<r>/step<k>.trace.json   torch profiler trace (CPU ops
 #                 with shapes, CUDA kernels with grid and block)
 #     topk        every block selection of the Qwen4 QSA indexer
 #                 (qsa_indexer._topk, torch.ops._C.persistent_topk on SM75)
 #   tape/<label>/rank<r>/step<k>/<n>-<module>.safetensors  with "dump": the
-#                 tensors a module returned (out.0, out.1, ...), event n; with
-#                 "dump_only", only for the modules it names
+#                 tensors a module returned (out.0, out.1, ...; out.1.0, ... of
+#                 a list among them, as the DFlash states of the text model),
+#                 event n; with "dump_only", only for the modules it names
 #   tape/<label>/rank<r>/step<k>/<n>-qsa_topk.safetensors  with "dump" or
 #                 "dump_topk" (without the module outputs, for long prompts): the
 #                 selection of topk event n (block_indices, visible_blocks).
@@ -77,6 +85,7 @@ class _State:
     step = 0              # index of the step being recorded
     active = None         # _Recorder of the running step, if any
     pair_open = False     # the last execute_model call was recorded
+    sched = None          # its scheduler output
 
 
 def _read_control():
@@ -123,6 +132,7 @@ class _Recorder:
         self.dump = dump
         self.dump_only = frozenset(dump_only)
         self.dump_topk = dump or dump_topk
+        self.states = False
         self.values = values
         self.names = names
         self.n = 0
@@ -227,8 +237,13 @@ def _module_hooks():
             from safetensors.torch import save_file
 
             outputs = output if isinstance(output, (tuple, list)) else (output,)
-            tensors = {f"out.{k}": t.detach().contiguous().cpu()
-                       for k, t in enumerate(outputs) if isinstance(t, torch.Tensor)}
+            tensors = {}
+            for k, t in enumerate(outputs):
+                parts = [(f"out.{k}", t)]
+                if isinstance(t, (tuple, list)):
+                    parts = [(f"out.{k}.{j}", x) for j, x in enumerate(t)]
+                tensors.update((key, x.detach().contiguous().cpu())
+                               for key, x in parts if isinstance(x, torch.Tensor))
             if tensors:
                 d = os.path.join(rec.dir, f"step{rec.step}")
                 os.makedirs(d, exist_ok=True)
@@ -470,12 +485,88 @@ def _slots_event(rec, runner, sched) -> None:
         rec.event("plan_error", repr(e))
 
 
+def _accept_event(rec, input_batch, computed, out) -> None:
+    """What the sampler made of a step's drafts, in batch order."""
+    sampler_output, num_sampled, num_rejected = out
+    n = input_batch.num_reqs
+    starts = input_batch.query_start_loc_np[:n + 1].tolist()
+    per_req = input_batch.num_draft_tokens_per_req
+    counts = num_sampled[:n].tolist()
+    ids = input_batch.input_ids[:starts[-1]].tolist()
+    rec.event("accept", "sample",
+              reqs=list(input_batch.req_ids),
+              computed=computed[input_batch.idx_mapping[:n]].tolist(),
+              tokens=input_batch.num_scheduled_tokens[:n].tolist(),
+              drafts=[0] * n if per_req is None else per_req[:n].tolist(),
+              input=[ids[a:b] for a, b in zip(starts, starts[1:])],
+              sampled=[row[:k] for row, k in
+                       zip(sampler_output.sampled_token_ids[:n].tolist(), counts)],
+              rejected=num_rejected[:n].tolist())
+
+
+def _states_event(rec, runner, sched, before) -> None:
+    """The GDN and PLE states of every request of the step after it, as the
+    next step reads them: the column of the state block (mode `align`; else 0),
+    the accepted tokens A of the slot, and per layer the SHA-256 of the conv
+    history (the tokens A - 1 up to the conv's reach in the column's block) and
+    of the SSM state (the block A - 1 columns on). For a request whose
+    accepted tokens passed the end of a cache block, `boundary` has the states
+    in that block's column, which the prefix cache may hand out."""
+    import hashlib
+
+    import torch
+    from vllm.v1.worker.mamba_utils import get_mamba_group_ids, get_mamba_groups
+
+    def sha(t):
+        flat = t.detach().contiguous().reshape(-1).view(torch.uint8)
+        return hashlib.sha256(flat.cpu().numpy().tobytes()).hexdigest()
+
+    state = runner.model_state
+    accepted = state.num_accepted_tokens_gpu.tolist()
+    columns = state._mamba_state_idx_gpu.tolist() if state._align_mode else None
+    computed = runner.req_states.num_computed_tokens.gpu.tolist()
+    index = runner.req_states.req_id_to_index
+    num_spec = runner.vllm_config.num_speculative_tokens
+    forward = runner.vllm_config.compilation_config.static_forward_context
+    layers = []
+    for g in get_mamba_group_ids(get_mamba_groups(runner.kv_cache_config)):
+        table = runner.block_tables.block_tables[g].gpu
+        layers += [(name, table, forward[name].kv_cache)
+                   for name in runner.kv_cache_config.kv_cache_groups[g].layer_names]
+
+    def states(slot, column, first):
+        out = {}
+        for name, table, caches in layers:
+            row = table[slot].tolist()
+            history = caches[0].shape[1] - num_spec
+            out[name] = [sha(caches[0][row[column], first:first + history])]
+            out[name] += [sha(c[row[column + first]]) for c in caches[1:]]
+        return out
+
+    reqs = []
+    for req in sched.num_scheduled_tokens:
+        slot = index.get(req)
+        if slot is None:
+            continue
+        column, first = columns[slot] if columns else 0, accepted[slot] - 1
+        r = {"req": req, "slot": slot, "computed": computed[slot], "column": column,
+             "accepted": accepted[slot], "live": states(slot, column, first)}
+        if columns:
+            block = runner.vllm_config.cache_config.mamba_block_size
+            if computed[slot] // block > before[slot] // block:
+                r["boundary"] = states(slot, computed[slot] // block - 1, 0)
+        reqs.append(r)
+    rec.event("states", "model_state", reqs=reqs)
+
+
 def _install_runner(mr) -> None:
     import torch
+    from torch.utils._python_dispatch import _disable_current_modes
 
     cls = mr.GPUModelRunner
     execute = cls.execute_model
     sample = cls.sample_tokens
+    draw = cls.sample
     mode_cls = None
     hooks_done = []
     weights_done = []
@@ -521,6 +612,7 @@ def _install_runner(mr) -> None:
         rec = _Recorder(_State.label, rank, f"{_State.step}{suffix}", bool(ctl.get("dump")),
                         bool(ctl.get("values")), names, bool(ctl.get("dump_topk")),
                         ctl.get("dump_only") or ())
+        rec.states = bool(ctl.get("states"))
         return rec
 
     def run(what, orig, runner, args, kwargs):
@@ -533,6 +625,9 @@ def _install_runner(mr) -> None:
         if what == "execute_model":
             sched = args[0] if args else kwargs.get("scheduler_output")
             _plan_event(rec, sched)
+            _State.sched = sched
+        elif rec.states:
+            before = runner.req_states.num_computed_tokens.gpu.tolist()
         _State.active = rec
         rec.event("enter", what)
         try:
@@ -546,7 +641,10 @@ def _install_runner(mr) -> None:
             _State.active = None
             if sched is not None:
                 _slots_event(rec, runner, sched)
-            rec.close()
+        # An error here raises: a tape with a gap is no reference.
+        if sched is None and rec.states:
+            _states_event(rec, runner, _State.sched, before)
+        rec.close()
         prof.export_chrome_trace(os.path.join(rec.dir, f"step{rec.step}.trace.json"))
         return out
 
@@ -556,8 +654,17 @@ def _install_runner(mr) -> None:
     def wrapped_sample(self, *args, **kwargs):
         return run("sample_tokens", sample, self, args, kwargs)
 
+    def wrapped_draw(self, hidden_states, input_batch, grammar_output):
+        out = draw(self, hidden_states, input_batch, grammar_output)
+        rec = _State.active
+        if rec is not None and self.vllm_config.num_speculative_tokens > 0:
+            with _disable_current_modes():
+                _accept_event(rec, input_batch, self.req_states.num_computed_tokens.gpu, out)
+        return out
+
     cls.execute_model = wrapped_execute
     cls.sample_tokens = wrapped_sample
+    cls.sample = wrapped_draw
 
 
 _AFTER_IMPORT = {

@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """Client of run_tape.sh for steps with several requests (Phase 5, blocks 2
-and 3).
+and 3; Phase 6, block 5).
 
 For each scenario it arms the tape hook through <trace-dir>/TAPE with the
 scenario's label and flags (skip 0: the tape starts with the first step of
@@ -48,6 +48,42 @@ Scenarios:
                  at that boundary) and copies that state to its next block;
                  `align` cuts the third into chunks of 2112 and 88 tokens.
 
+With DFlash2 (Phase 6, block 5: RUSTPORT_REF_DRAFT=1, blocks of 2304 tokens)
+every scenario also records the drafts each step verified, how many it
+accepted, and digests of the GDN and PLE states it left:
+  spec-short     flags dv: every module output of every step. Prompts of
+                 28, 5, 1 and 32 tokens together, then a late one: steps of
+                 prefills only, of eight tokens per request, both mixed, and
+                 a prompt of one token beside drafts.
+  spec-medium    flags v plus the logits, the text model's output and its
+                 DFlash states: decodes with drafts beside prefills of 1500
+                 tokens.
+  spec-blocks    the same flags and the QSA block selections: eight prompts
+                 of a repeating text, 2290 to 2304 tokens long, 16 output
+                 tokens each. Every request passes the end of its first cache
+                 block with drafts, each from another offset, so the state
+                 at that boundary comes from another of the eight slots.
+  spec-prefix    the same flags: a prompt of 2295 tokens that passes the
+                 block end while decoding; then its text and output again with
+                 60 more tokens, which starts over: the block manager caches
+                 states only at the ends of prompts; a prompt of 2305 tokens,
+                 whose last token runs as a decode without drafts; and one of
+                 2900 tokens, cut at the block end.
+  spec-hit       the same flags: a prompt of 2295 tokens that passes the
+                 block end while decoding; its text and output with 2400 more
+                 tokens; and that text once more, which starts from the state
+                 the second request's prompt left at token 4608.
+  spec-slots     the same flags: beside a decoding request a prompt of 2308
+                 tokens, then a prompt of one token and one of 2305 tokens
+                 with 2304 of them cached, each after the one before has
+                 ended. Both have one token to compute, which the scheduler
+                 fills up to eight rows; the reference reads the positions of
+                 the seven behind the prompt from the slot's row of prompt
+                 positions, where the first of the three left its own.
+  spec-alone     flags dv, for a route of one request without prefix caching
+                 (mamba mode `none`): two short prompts, one after the other.
+  spec-alone-long  the flags of spec-blocks: a prompt of 2290 tokens alone.
+
 Every request asks for logprobs 5 with token ids. Output: one line per
 request with the scenario, name, prompt token ids, request parameters,
 output token ids, top logprobs, finish reason and times.
@@ -75,8 +111,11 @@ CHUNKED_DUMPS = ["language_model.logits_processor", "language_model.model"]
 
 # name, prompt id (a trailing * takes the next unused prompt of that prefix
 # with at least `cut` tokens; a list of (id, tokens) joins the first tokens of
-# each), prompt length cut (None: whole), max_tokens, sampling, start: None
-# (at once), ("tokens", name, n) or ("end", name); stream
+# each, "@name" for the prompt and output of an earlier request, whole with
+# tokens None), prompt length cut (None: whole), max_tokens, sampling, start:
+# None (at once), ("tokens", name, n) or ("end", name); stream
+GREEDY = {"temperature": 0.0, "ignore_eos": True}
+SPEC_LONG = {"values": True, "dump_only": CHUNKED_DUMPS, "dump_topk": True, "states": True}
 SCENARIOS = {
     "multi-short": {
         "control": {"dump": True, "values": True},
@@ -114,6 +153,82 @@ SCENARIOS = {
             ("b", [("long-6k", 4300), ("medium-05", 200)], None, 4, {"temperature": 0.0},
              ("end", "a"), False),
             ("c", "long-4k", 2200, 4, {"temperature": 0.0}, ("end", "a"), False),
+        ],
+    },
+    "spec-short": {
+        "control": {"dump": True, "values": True, "states": True},
+        "requests": [
+            ("a", "short-sky-blue", None, 24, {"temperature": 0.0}, None, True),
+            ("b", "short-lovelace", 5, 12, GREEDY, None, False),
+            ("c", "raw-single", None, 16, GREEDY, None, False),
+            ("d", "raw-repeat-4k", 32, 24, GREEDY, None, False),
+            ("e", "short-planets", None, 12,
+             {"temperature": 0.7, "top_k": 20, "top_p": 0.9, "seed": 1234}, ("end", "b"), False),
+        ],
+    },
+    "spec-medium": {
+        "control": {"values": True, "dump_only": CHUNKED_DUMPS, "states": True},
+        "requests": [
+            ("a", "short-summary", None, 32, GREEDY, None, True),
+            ("b", "medium-*", 1500, 10, GREEDY, ("tokens", "a", 4), False),
+            ("c", "medium-*", 1500, 10, GREEDY, ("tokens", "a", 4), False),
+            ("d", "medium-*", 1500, 10, GREEDY, ("tokens", "a", 4), False),
+        ],
+    },
+    "spec-blocks": {
+        "control": SPEC_LONG,
+        "requests": [
+            (f"r{n}", [(first, 6), ("raw-repeat-4k", n - 6)], None, 16, GREEDY, start, False)
+            for n, first, start in [
+                (2290, "short-sheep", None), (2294, "short-haiku", None),
+                (2297, "short-palindrome", None), (2299, "short-arithmetic", None),
+                (2300, "short-e-auto", ("end", "r2290")),
+                (2301, "short-great-wall", ("end", "r2294")),
+                (2303, "short-translate-fr", ("end", "r2297")),
+                (2304, "short-fibonacci-rs", ("end", "r2299")),
+            ]
+        ],
+    },
+    "spec-prefix": {
+        "control": SPEC_LONG,
+        "requests": [
+            ("a", [("short-sheep", 6), ("raw-repeat-4k", 2289)], None, 20, GREEDY, None, False),
+            ("b", [("@a", None), ("medium-05", 60)], None, 12, GREEDY, ("end", "a"), False),
+            ("c", [("short-haiku", 6), ("raw-repeat-4k", 2299)], None, 12, GREEDY,
+             ("end", "a"), False),
+            ("d", "long-4k", 2900, 8, GREEDY, ("end", "a"), False),
+        ],
+    },
+    "spec-hit": {
+        "control": SPEC_LONG,
+        "requests": [
+            ("a", [("short-haiku", 6), ("raw-repeat-4k", 2289)], None, 20, GREEDY, None, False),
+            ("b", [("@a", None), ("raw-repeat-4k", 2400)], None, 2, GREEDY, ("end", "a"), False),
+            ("c", [("@b", None), ("medium-05", 20)], None, 8, GREEDY, ("end", "b"), False),
+        ],
+    },
+    "spec-slots": {
+        "control": SPEC_LONG,
+        "requests": [
+            ("a", "short-planets", None, 200, GREEDY, None, True),
+            ("b", [("short-haiku", 6), ("raw-repeat-4k", 2302)], None, 4, GREEDY,
+             ("tokens", "a", 1), False),
+            ("c", "raw-single", None, 10, GREEDY, ("end", "b"), False),
+            ("d", [("short-haiku", 6), ("raw-repeat-4k", 2299)], None, 10, GREEDY,
+             ("end", "c"), False),
+        ],
+    },
+    "spec-alone": {
+        "control": {"dump": True, "values": True, "states": True},
+        "requests": [
+            ("a", "short-sky-blue", None, 24, GREEDY, None, False),
+            ("b", "raw-repeat-4k", 32, 24, GREEDY, ("end", "a"), False),
+        ],
+    },
+    "spec-alone-long": {
+        "control": SPEC_LONG,
+        "requests": [
+            ("a", [("short-sheep", 6), ("raw-repeat-4k", 2284)], None, 32, GREEDY, None, False),
         ],
     },
 }
@@ -206,8 +321,12 @@ def run_scenario(base, served, label, scenario, by_id, out, lock):
     used = set()
     for name, pid, cut, max_tokens, sampling, start, stream in scenario["requests"]:
         if isinstance(pid, list):
+            # The ids, or the name of the request whose ids belong here.
             ids = []
             for part, tokens in pid:
+                if part.startswith("@"):
+                    ids.append(part[1:])
+                    continue
                 part_ids = reference.tokenize(base, served, by_id[part])
                 if len(part_ids) < tokens:
                     raise RuntimeError(f"{part}: {len(part_ids)} tokens, fewer than {tokens}")
@@ -224,10 +343,18 @@ def run_scenario(base, served, label, scenario, by_id, out, lock):
             ids = ids[:cut]
         prepared.append((name, pid, ids, payload(served, ids, max_tokens, sampling, stream), start))
 
+    def resolve(part):
+        """A token id, or the prompt and output ids of a request that ended."""
+        if isinstance(part, int):
+            return [part]
+        return results[part]["prompt_token_ids"] + results[part]["output_token_ids"]
+
     def worker(name, pid, ids, body, start):
         try:
             if start is not None:
                 progress.wait(start)
+            ids = [t for part in ids for t in resolve(part)]
+            body["prompt"] = ids
             sent = time.perf_counter()
             tokens, top, finish = send(base, body, name, progress)
             results[name] = {"scenario": label, "name": name, "prompt_id": pid,
