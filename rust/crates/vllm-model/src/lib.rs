@@ -9,6 +9,7 @@
 pub mod config;
 pub mod dcp;
 pub mod decoder;
+pub mod drafts;
 pub mod embedding;
 pub mod gdn;
 pub mod hc;

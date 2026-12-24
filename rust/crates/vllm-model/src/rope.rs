@@ -16,6 +16,11 @@
 //! them with the request, and a kernel copies those of the step into a buffer
 //! on the GPU; past the prompt it counts on from the last one. The port keeps
 //! only where text and images start, and fills the buffer from the host.
+//!
+//! With drafts a prefill step may run past the prompt: the scheduler fills a
+//! single open token up with placeholders. The reference then reads on in the
+//! buffer of prompt positions, a row per slot that nothing clears, and gets
+//! what an earlier, longer prompt left there ([`SlotPositions`]).
 
 use vllm_sys::{Device, Error, Result, Tensor};
 
@@ -128,6 +133,48 @@ impl RequestPositions {
     }
 }
 
+/// A slot of `RopeState.prefill_positions`: the positions of the prompts
+/// written there, each from its first token on over what was there before.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SlotPositions {
+    /// The prompts that still show, with their lengths: the last written
+    /// first, every other one longer than those before it. Behind the
+    /// longest the row is 0.
+    prompts: Vec<(i64, RequestPositions)>,
+}
+
+impl SlotPositions {
+    /// `init_prefill_positions`: the positions of a request that takes the
+    /// slot, `len` tokens long.
+    pub fn write(&mut self, len: i64, positions: RequestPositions) {
+        self.prompts.retain(|&(other, _)| other > len);
+        self.prompts.insert(0, (len, positions));
+    }
+
+    /// Appends the positions of the tokens `first..first + len` of the
+    /// slot's request to the step's (`_prepare_rope_positions_kernel`): from
+    /// the slot's row while the request has tokens of its prompt to compute,
+    /// also past them, and counted on from the last one after that.
+    pub fn extend(&self, first: i64, len: i64, positions: &mut StepPositions) {
+        let end = first + len;
+        let mut at = first;
+        for (prompt_len, prompt) in &self.prompts {
+            let to = if at == first && first >= *prompt_len {
+                end
+            } else {
+                end.min(*prompt_len)
+            };
+            if at < to {
+                prompt.extend(at, to - at, positions);
+                at = to;
+            }
+        }
+        for row in &mut positions.rows {
+            row.extend((at..end).map(|_| 0));
+        }
+    }
+}
+
 /// The positions of the tokens of a step: a row for each dimension.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepPositions {
@@ -210,6 +257,41 @@ mod tests {
         );
         assert!(RequestPositions::new(&[image(2, 2, 3), image(7, 1, 1)]).is_err());
         assert!(RequestPositions::new(&[image(0, 0, 3)]).is_err());
+    }
+
+    #[test]
+    fn a_slot_keeps_the_positions_behind_a_shorter_prompt() {
+        let read = |slot: &SlotPositions, first, len| {
+            let mut step = StepPositions::default();
+            slot.extend(first, len, &mut step);
+            step.rows
+        };
+        let mut slot = SlotPositions::default();
+        // One token and seven placeholders in a slot nothing wrote to yet.
+        slot.write(1, RequestPositions::text());
+        assert_eq!(read(&slot, 0, 8), [[0; 8], [0; 8], [0; 8]]);
+        // Past the prompt it counts on.
+        assert_eq!(read(&slot, 1, 3), [[1, 2, 3], [1, 2, 3], [1, 2, 3]]);
+        // An image of 2 x 2 behind two tokens, then two tokens of text.
+        let image = ImagePlace {
+            offset: 2,
+            height: 2,
+            width: 2,
+        };
+        slot.write(8, RequestPositions::new(&[image]).unwrap());
+        assert_eq!(read(&slot, 0, 8)[2], [0, 1, 2, 3, 2, 3, 4, 5]);
+        slot.write(3, RequestPositions::text());
+        slot.write(1, RequestPositions::text());
+        // Token 0 is its own, 1 and 2 of the prompt before, then the image.
+        let rows = read(&slot, 0, 10);
+        assert_eq!(rows[0], [0, 1, 2, 2, 2, 2, 4, 5, 0, 0]);
+        assert_eq!(rows[1], [0, 1, 2, 2, 3, 3, 4, 5, 0, 0]);
+        assert_eq!(rows[2], [0, 1, 2, 3, 2, 3, 4, 5, 0, 0]);
+        // The end of a prompt of five tokens hides the shorter ones.
+        slot.write(5, RequestPositions::text());
+        assert_eq!(slot.prompts.len(), 2);
+        assert_eq!(read(&slot, 4, 8)[2], [4, 3, 4, 5, 0, 0, 0, 0]);
+        assert_eq!(read(&slot, 5, 3)[2], [5, 6, 7]);
     }
 
     #[test]

@@ -225,6 +225,7 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
         devices: &args.devices,
         route: args.route,
         images,
+        draft: None,
     };
     let layout = KvLayout::new(
         &config,

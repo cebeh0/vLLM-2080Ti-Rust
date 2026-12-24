@@ -3,8 +3,8 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The model runner of one TP rank, as the reference's model runner v2 runs
-//! a step of the scheduler (`execute_model` and `sample_tokens`, without
-//! speculative decoding): it drops the state of finished requests and frees
+//! a step of the scheduler (`execute_model` and `sample_tokens`): it drops
+//! the state of finished requests and frees
 //! their slots in sorted order, gives each new request the last free slot
 //! (`free_indices.pop()`), orders the step's requests with the decodes
 //! first (`sort_batch_req_ids`), zeroes their new attention pages, prepares
@@ -37,6 +37,19 @@
 //! 1]`) whose rows the GDN layers read: the block of each request's last
 //! token after the step. A new request may then start from a prefix-cache
 //! hit of whole blocks, whose last state block holds the state at the hit.
+//!
+//! With speculative decoding a request that decodes computes its last token
+//! and its drafts in one step ([`StepPlan::num_draft_tokens`]), and the
+//! logits of all of them say which drafts hold. The layers with states keep
+//! one per token ([`vllm_model::drafts`]), and the runner keeps how many
+//! tokens each request accepted ([`crate::align::AcceptedTokens`]), from
+//! which the next step finds its state. The state index buffer has a column
+//! per token then. The scheduler plans a step before it knows what the one
+//! before accepted: its count of computed tokens may be ahead by the drafts
+//! that did not hold, and the runner goes by its own.
+//! [`Runner::verify_given`] runs such a step with drafts and accepted
+//! tokens from outside; no step samples them yet.
+//!
 //! [`Runner::generate`] schedules without prefix caching and gives each
 //! state group one block, so in mode `align` it runs only requests within
 //! their first block.
@@ -48,13 +61,14 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use vllm_core::sched::check_stop;
 use vllm_core::{Request, RequestStatus};
+use vllm_model::drafts::DraftStep;
 use vllm_model::gdn::{GdnMetadata, GdnRequest};
-use vllm_model::model::{ModelStep, TextModel};
+use vllm_model::model::{ModelOutput, ModelStep, TextModel};
 use vllm_model::ngram::ngram_context;
 use vllm_model::ops;
 use vllm_model::ple::{PleMetadata, PleRequest};
-use vllm_model::qsa::{QsaMetadata, QsaRequest};
-use vllm_model::rope::StepPositions;
+use vllm_model::qsa::{QsaDrafts, QsaMetadata, QsaRequest};
+use vllm_model::rope::{SlotPositions, StepPositions};
 use vllm_model::sampler::logprob::compute_prompt_logprobs_with_chunking;
 use vllm_model::sampler::{
     compute_topk_scores, Logprobs, Sampler, SamplerConfig, SamplingParams, StepRows,
@@ -64,7 +78,7 @@ use vllm_model::Runtime;
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{Error, Result, Tensor};
 
-use crate::align::AlignStates;
+use crate::align::{idx_mapping, AcceptedTokens, AlignStates};
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
 use crate::images::{EncodeImage, Images, RequestImage, RequestImages};
 use crate::kv_cache::{GroupRole, KvCache, KvLayout};
@@ -75,11 +89,11 @@ use crate::stop::stop_params;
 /// The request id under which [`Runner::generate`] runs its request.
 const GENERATE_ID: &str = "generate";
 
-/// `decode_query_len` without speculative decoding.
-const DECODE_QUERY_LEN: i64 = 1;
-
 /// `PAD_SLOT_ID`: the aligned state index of a row without a request.
 const PAD_SLOT_ID: i32 = -1;
+
+/// The block id of a block-table column without a block.
+const NULL_BLOCK_ID: i32 = 0;
 
 /// The scheduler and sampler settings of the route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -170,7 +184,8 @@ pub struct NewRequest {
 pub struct CachedRequest {
     pub id: String,
     /// The tokens the scheduler counts as computed; the runner checks them
-    /// against its own count.
+    /// against its own count, which they may pass by the drafts of the step
+    /// before.
     pub num_computed_tokens: i64,
     /// Each group's blocks added in this step, if any.
     pub new_block_ids: Option<Vec<Vec<i32>>>,
@@ -183,6 +198,9 @@ pub struct StepPlan {
     pub cached: Vec<CachedRequest>,
     /// `num_scheduled_tokens` in the scheduler's order.
     pub num_scheduled_tokens: Vec<(String, i64)>,
+    /// `scheduled_spec_decode_tokens`: how many of a request's scheduled
+    /// tokens are drafts, the last ones, for the requests with any.
+    pub num_draft_tokens: Vec<(String, i64)>,
     /// `finished_req_ids`: the requests whose state the runner drops before
     /// the step, in any order.
     pub finished: Vec<String>,
@@ -262,6 +280,34 @@ pub struct SampledRow {
     pub prompt_logprobs: Option<PromptLogprobs>,
 }
 
+/// The drafts a request verifies in a step and what the step sampled for
+/// it, given from outside ([`Runner::verify_given`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GivenDrafts {
+    pub id: String,
+    /// The drafts, as many as the plan schedules.
+    pub drafts: Vec<i64>,
+    /// The accepted drafts and the token after them; empty for a chunk that
+    /// does not end its prompt.
+    pub sampled: Vec<i64>,
+}
+
+/// A scheduled request of a step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BatchRequest {
+    id: String,
+    /// Its tokens in the step, drafts included.
+    query_len: i64,
+    /// The last of them, if they are drafts.
+    drafts: Vec<i64>,
+}
+
+impl BatchRequest {
+    fn num_drafts(&self) -> i64 {
+        self.drafts.len() as i64
+    }
+}
+
 /// The runner's state of a request (`RequestState` and the block tables of
 /// its slot).
 #[derive(Debug)]
@@ -274,6 +320,9 @@ struct RequestState {
     /// The prompt, then the output tokens.
     tokens: Vec<i64>,
     num_computed_tokens: i64,
+    /// The scheduler's count of them (`num_computed_tokens_np`), at least
+    /// as high ([`CachedRequest::num_computed_tokens`]).
+    planned_computed_tokens: i64,
     /// Each group's blocks, in table order.
     blocks: Vec<Vec<i32>>,
     images: RequestImages,
@@ -293,10 +342,13 @@ impl RequestState {
     }
 
     /// The runner's `is_prefilling`, cleared for a last prefill chunk of
-    /// one token after earlier ones (`prefill_runs_as_decode`).
-    fn is_prefilling(&self, query_len: i64) -> bool {
+    /// one token besides drafts after earlier ones
+    /// (`prefill_runs_as_decode`). A whole prompt of one token stays a
+    /// prefill, and its placeholder drafts with it: the reference takes
+    /// them into the request's state.
+    fn is_prefilling(&self, query_len: i64, num_drafts: i64) -> bool {
         self.num_computed_tokens < self.prefill_len
-            && !(query_len == 1 && self.num_computed_tokens > 0)
+            && !(query_len - num_drafts == 1 && self.num_computed_tokens > 0)
     }
 
     /// Whether the step computes prompt logprobs for the request: it asked
@@ -336,6 +388,35 @@ impl RequestState {
                      group {g}"
                 ))
             })
+    }
+
+    /// The `slots` blocks of state group `g` for a step with drafts, from
+    /// the one that holds the request's state on (its columns of the block
+    /// table; the null block past the request's blocks). The first `used`
+    /// must be the request's own.
+    fn step_state_slots(
+        &self,
+        g: usize,
+        seq_len: i64,
+        align: Option<&AlignStates>,
+        slots: usize,
+        used: usize,
+    ) -> Result<Vec<i32>> {
+        let first = align.map_or(0, |align| align.column(seq_len));
+        let first = usize::try_from(first).map_err(|_| Error::new("negative state column"))?;
+        let blocks = self
+            .blocks
+            .get(g)
+            .ok_or_else(|| Error::new(format!("a request without blocks in group {g}")))?;
+        let row: Vec<i32> = (first..first + slots)
+            .map(|column| blocks.get(column).copied().unwrap_or(NULL_BLOCK_ID))
+            .collect();
+        if used > slots || row[..used].contains(&NULL_BLOCK_ID) {
+            return Err(Error::new(format!(
+                "{used} states of a request of {seq_len} tokens in blocks {row:?} of group {g}"
+            )));
+        }
+        Ok(row)
     }
 }
 
@@ -380,6 +461,9 @@ pub struct Runner<'m, 'w, 'c> {
     images: Images<'m, 'w>,
     /// The per-slot state of mode `align`.
     align: Option<AlignStates>,
+    accepted: AcceptedTokens,
+    /// The prompt positions of each slot, also those of requests before.
+    positions: Vec<SlotPositions>,
 }
 
 /// The prompt logprobs of the memory profile's requests: the server's
@@ -437,13 +521,18 @@ fn schedule(prompt_len: i64, num_computed_tokens: i64, budget: i64) -> i64 {
     }
 }
 
-/// `sort_batch_req_ids` without draft tokens: the requests of
-/// `decode_query_len` tokens first, then by their tokens; ties keep the
+/// `sort_batch_req_ids`: the requests with drafts first, then those of
+/// `decode_query_len` tokens, then by their tokens; ties keep the
 /// scheduler's order (Python's sort is stable).
-fn batch_order(scheduled: &[(String, i64)]) -> Vec<(String, i64)> {
-    let mut order = scheduled.to_vec();
-    order.sort_by_key(|&(_, n)| (n != DECODE_QUERY_LEN, n));
-    order
+fn batch_order(mut batch: Vec<BatchRequest>, decode_query_len: i64) -> Vec<BatchRequest> {
+    batch.sort_by_key(|r| {
+        (
+            r.drafts.is_empty(),
+            r.query_len != decode_query_len,
+            r.query_len,
+        )
+    });
+    batch
 }
 
 /// The finish reason the API reports for the status an engine stop sets.
@@ -523,9 +612,6 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 layout.dcp_rank, layout.dcp_size
             )));
         }
-        if layout.spec.is_some() {
-            return Err(Error::new("the runner does not run a draft model"));
-        }
         if layout.mamba_align != config.mamba_align {
             return Err(Error::new(format!(
                 "a KV layout with mode align {} for a runner with {}",
@@ -562,6 +648,8 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             .transpose()?;
         Ok(Self {
             align,
+            accepted: AcceptedTokens::new(config.sampler.max_num_reqs, rt.device())?,
+            positions: vec![SlotPositions::default(); config.sampler.max_num_reqs],
             pools: kv.block_pools()?,
             sampler: Sampler::new(&config.sampler, rt.device())?,
             slots: Slots::new(config.sampler.max_num_reqs),
@@ -586,6 +674,20 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         &self.kv
     }
 
+    /// `num_speculative_tokens`: the most drafts of a request in a step.
+    fn num_spec_tokens(&self) -> i64 {
+        self.kv.layout().spec.map_or(0, |spec| spec.num_tokens)
+    }
+
+    /// Each slot's accepted tokens and, in mode `align`, state column, read
+    /// back (for tests).
+    pub fn state_counters(&self) -> Result<(Vec<i32>, Option<Vec<i32>>)> {
+        let columns = (self.align.as_ref())
+            .map(AlignStates::state_columns)
+            .transpose()?;
+        Ok((self.accepted.to_vec()?, columns))
+    }
+
     /// The sampler, for tests that set its random state.
     pub fn sampler_mut(&mut self) -> &mut Sampler {
         &mut self.sampler
@@ -594,6 +696,17 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
     /// The slot of a running request.
     pub fn slot_of(&self, id: &str) -> Option<usize> {
         self.requests.get(id).map(|r| r.slot)
+    }
+
+    /// A running request's blocks per KV-cache group, in the order of its
+    /// block tables (for tests).
+    pub fn blocks_of(&self, id: &str) -> Option<&[Vec<i32>]> {
+        self.requests.get(id).map(|r| r.blocks.as_slice())
+    }
+
+    /// The tokens a running request has computed.
+    pub fn num_computed_tokens(&self, id: &str) -> Option<i64> {
+        self.requests.get(id).map(|r| r.num_computed_tokens)
     }
 
     /// How many images the runner keeps the embeddings of.
@@ -607,9 +720,81 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             .ok_or_else(|| Error::new(format!("request {id} is not running")))
     }
 
-    /// Runs one step of the scheduler's plan. Returns a row per scheduled
-    /// request in batch order, none when the plan schedules no tokens.
+    /// Runs one step of the scheduler's plan, without drafts. Returns a row
+    /// per scheduled request in batch order, none when the plan schedules no
+    /// tokens.
     pub fn step(&mut self, plan: &StepPlan) -> Result<Vec<SampledRow>> {
+        if !plan.num_draft_tokens.is_empty() {
+            return Err(Error::new(
+                "a step with drafts, which the runner cannot sample",
+            ));
+        }
+        let batch = self.start(plan, &[])?;
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
+        let output = self.forward(&batch)?;
+        self.sample(&batch, &output.hidden_states)
+    }
+
+    /// Runs one step of the scheduler's plan with the drafts and the
+    /// sampled tokens of `given`, one entry per scheduled request in any
+    /// order: the teacher forcing of a recorded run with speculative
+    /// decoding. The logits of every request's last token before its drafts
+    /// and of the drafts are computed as for sampling (an observer sees
+    /// them), and each request goes on with the given tokens. Returns the
+    /// model's output.
+    pub fn verify_given(
+        &mut self,
+        plan: &StepPlan,
+        given: &[GivenDrafts],
+    ) -> Result<Option<ModelOutput>> {
+        let batch = self.start(plan, given)?;
+        if batch.is_empty() {
+            return Ok(None);
+        }
+        let output = self.forward(&batch)?;
+        // With drafts in the step a row per draft and one before them, else
+        // one per request: logits_indices of prepare_inputs.
+        let mut rows = Vec::new();
+        let mut end = 0i64;
+        for r in &batch {
+            end += r.query_len;
+            rows.extend(end - 1 - r.num_drafts()..end);
+        }
+        let rows = Tensor::from_slice(&rows, &[rows.len() as i64], self.rt.device())?;
+        self.model
+            .compute_logits(self.rt, self.comm, &output.hidden_states, &rows)?;
+        let sampled = batch
+            .iter()
+            .map(|r| {
+                let tokens = given
+                    .iter()
+                    .find(|g| g.id == r.id)
+                    .map_or(&[][..], |g| &g.sampled);
+                let state = self.state(&r.id)?;
+                let first = state.num_computed_tokens + r.query_len - r.num_drafts();
+                let complete = first >= state.prefill_len;
+                if tokens.is_empty() == complete || tokens.len() as i64 > r.num_drafts() + 1 {
+                    return Err(Error::new(format!(
+                        "request {}: {} sampled tokens for {} drafts after {first} tokens",
+                        r.id,
+                        tokens.len(),
+                        r.num_drafts()
+                    )));
+                }
+                Ok(tokens.to_vec())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        self.finish_step(&batch, &sampled)?;
+        Ok(Some(output))
+    }
+
+    /// The part of a step before its forward: the finished, new and running
+    /// requests of the plan, their blocks and images. Returns the scheduled
+    /// requests in batch order, with their drafts from `given`.
+    fn start(&mut self, plan: &StepPlan, given: &[GivenDrafts]) -> Result<Vec<BatchRequest>> {
+        let batch = self.batch(plan, given)?;
         // finish_requests: the finished and the preempted requests, sorted
         // so that every rank frees the slots in the same order.
         let mut finished: Vec<&str> = plan
@@ -633,9 +818,8 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             self.update_request(cached, &kinds, &mut to_zero)?;
         }
         self.sampler.apply_staged_writes(self.rt)?;
-        let batch = batch_order(&plan.num_scheduled_tokens);
         if batch.is_empty() {
-            return Ok(Vec::new());
+            return Ok(batch);
         }
         // The new attention pages are zeroed before the forward: those the
         // scheduler lists, else those the runner counted.
@@ -648,8 +832,39 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             None => {}
         }
         self.images.encode(self.rt, self.comm, &plan.encode)?;
-        let hidden = self.forward(&batch)?;
-        self.sample(&batch, &hidden)
+        Ok(batch)
+    }
+
+    /// The plan's scheduled requests in batch order.
+    fn batch(&self, plan: &StepPlan, given: &[GivenDrafts]) -> Result<Vec<BatchRequest>> {
+        let num_spec = self.num_spec_tokens();
+        let mut left = plan.num_draft_tokens.len();
+        let mut batch = Vec::with_capacity(plan.num_scheduled_tokens.len());
+        for (id, query_len) in &plan.num_scheduled_tokens {
+            let planned = plan.num_draft_tokens.iter().find(|(d, _)| d == id);
+            left -= usize::from(planned.is_some());
+            let planned = planned.map_or(0, |&(_, n)| n);
+            let drafts = given
+                .iter()
+                .find(|g| g.id == *id)
+                .map_or_else(Vec::new, |g| g.drafts.clone());
+            if drafts.len() as i64 != planned || planned > num_spec || planned >= *query_len {
+                return Err(Error::new(format!(
+                    "request {id}: {} drafts for {planned} planned among {query_len} tokens, \
+                     at most {num_spec}",
+                    drafts.len()
+                )));
+            }
+            batch.push(BatchRequest {
+                id: id.clone(),
+                query_len: *query_len,
+                drafts,
+            });
+        }
+        if left != 0 {
+            return Err(Error::new("drafts of a request the step does not schedule"));
+        }
+        Ok(batch_order(batch, 1 + num_spec))
     }
 
     /// `_remove_request`: drops the request's state, and its slot goes to
@@ -688,7 +903,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 "request {id}: forced tokens with logprob_token_ids"
             )));
         }
-        let images = self
+        let (images, positions) = self
             .images
             .of_request(&new.images, prompt_len)
             .map_err(|e| Error::new(format!("request {id}: {e}")))?;
@@ -737,15 +952,17 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 zero.extend(ids.iter().skip(cached));
             }
         }
+        let mut seeded = self.accepted.reset(slot);
         if let Some(align) = &self.align {
-            let seeded = align
-                .add_request(slot, hit)
+            seeded = seeded
+                .and_then(|()| align.add_request(slot, hit))
                 .and_then(|()| align.write_tables(slot, &new.block_ids));
-            if let Err(e) = seeded {
-                self.slots.give_back(slot);
-                return Err(e);
-            }
         }
+        if let Err(e) = seeded {
+            self.slots.give_back(slot);
+            return Err(e);
+        }
+        self.positions[slot].write(prefill_len, positions);
         self.requests.insert(
             id.clone(),
             RequestState {
@@ -754,6 +971,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 prefill_len,
                 tokens: new.prefill_token_ids.clone(),
                 num_computed_tokens: hit,
+                planned_computed_tokens: hit,
                 blocks: new.block_ids.clone(),
                 images,
                 num_logprobs: new.params.num_logprobs(),
@@ -775,16 +993,19 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         to_zero: &mut [Vec<i32>],
     ) -> Result<()> {
         let id = &cached.id;
+        let num_spec = self.num_spec_tokens();
         let state = self
             .requests
             .get_mut(id)
             .ok_or_else(|| Error::new(format!("request {id} is not running")))?;
-        if cached.num_computed_tokens != state.num_computed_tokens {
+        let ahead = cached.num_computed_tokens - state.num_computed_tokens;
+        if !(0..=num_spec).contains(&ahead) {
             return Err(Error::new(format!(
                 "request {id}: the scheduler counts {} computed tokens, the runner {}",
                 cached.num_computed_tokens, state.num_computed_tokens
             )));
         }
+        state.planned_computed_tokens = cached.num_computed_tokens;
         if let Some(new_ids) = &cached.new_block_ids {
             if new_ids.len() != kinds.len() {
                 return Err(Error::new(format!(
@@ -994,9 +1215,8 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         }
     }
 
-    /// One step's forward over `batch`: the requests in batch order with
-    /// their scheduled tokens.
-    fn forward(&self, batch: &[(String, i64)]) -> Result<Tensor> {
+    /// One step's forward over `batch`, the requests in batch order.
+    fn forward(&self, batch: &[BatchRequest]) -> Result<ModelOutput> {
         let device = self.rt.device();
         let max_reqs = self.config.sampler.max_num_reqs;
         if batch.len() > max_reqs {
@@ -1007,12 +1227,14 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         }
         let align = self.align.as_ref();
         let mut requests = Vec::with_capacity(batch.len());
-        for (id, query_len) in batch {
+        for r in batch {
+            let (id, query_len) = (&r.id, r.query_len);
             let state = self.state(id)?;
             let seq_len = state.num_computed_tokens + query_len;
-            if *query_len <= 0 || seq_len > state.tokens.len() as i64 {
+            if query_len <= r.num_drafts() || seq_len - r.num_drafts() > state.tokens.len() as i64 {
                 return Err(Error::new(format!(
-                    "request {id}: {query_len} tokens after {} computed of {}",
+                    "request {id}: {query_len} tokens with {} drafts after {} computed of {}",
+                    r.num_drafts(),
                     state.num_computed_tokens,
                     state.tokens.len()
                 )));
@@ -1023,7 +1245,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     self.config.max_model_len
                 )));
             }
-            requests.push((state, *query_len));
+            requests.push((state, query_len, r.drafts.as_slice()));
         }
 
         // The input ids, then the n-gram embedding's query_start_loc and
@@ -1037,15 +1259,13 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let mut context = Vec::with_capacity(max_reqs * context_len);
         let mut positions = StepPositions::default();
         let mut images = Vec::new();
-        for &(state, query_len) in &requests {
+        for &(state, query_len, drafts) in &requests {
             let first = usize::try_from(state.num_computed_tokens)
                 .map_err(|_| Error::new("negative position"))?;
             let len = usize::try_from(query_len).map_err(|_| Error::new("negative query"))?;
             let computed = state.num_computed_tokens;
             let of_request = &state.images;
-            of_request
-                .positions
-                .extend(computed, query_len, &mut positions);
+            self.positions[state.slot].extend(computed, query_len, &mut positions);
             self.images.gather(
                 of_request,
                 computed,
@@ -1053,7 +1273,10 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 ids.len() as i64,
                 &mut images,
             )?;
-            for &t in &state.tokens[first..first + len] {
+            for &t in state.tokens[first..first + len - drafts.len()]
+                .iter()
+                .chain(drafts)
+            {
                 ids.push(i32::try_from(t).map_err(|_| Error::new(format!("token id {t}")))?);
             }
             let end = i32::try_from(ids.len())
@@ -1071,24 +1294,92 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let ngram = Tensor::from_slice(&context, &[max_reqs_i64, context_len as i64], device)?;
         let positions = positions.to_tensor(self.config.max_num_batched_tokens, device)?;
 
+        // preprocess_state: the states that change block move before the
+        // forward, and their accepted tokens become 1.
+        let slots: Vec<usize> = requests.iter().map(|(state, ..)| state.slot).collect();
+        let idx_mapping = idx_mapping(&slots, device)?;
+        if let Some(align) = align {
+            let computed: Vec<i64> = requests
+                .iter()
+                .map(|(state, ..)| state.num_computed_tokens)
+                .collect();
+            align.preprocess(
+                self.rt,
+                &self.accepted,
+                &slots,
+                &computed,
+                &idx_mapping,
+                &query_start_loc,
+            )?;
+        }
+
         let roles = self.kv.group_roles();
-        // align: one row of state indices per GDN and PLE group, in group
-        // order; the GDN layers read views of it.
+        // align: the state indices of every GDN and PLE group in one
+        // buffer, in group order, a row per slot and a column per token a
+        // step may verify; the layers read views of it.
+        let num_spec = self.num_spec_tokens();
+        let state_slots =
+            usize::try_from(1 + num_spec).map_err(|_| Error::new("negative drafts"))?;
         let state_groups: Vec<usize> = (0..roles.len())
             .filter(|&g| matches!(roles[g], GroupRole::Gdn | GroupRole::Ple))
             .collect();
+        // num_decode_draft_tokens >= 0
+        let verifies: Vec<bool> = requests
+            .iter()
+            .map(|&(state, query_len, drafts)| {
+                num_spec > 0
+                    && query_len <= 1 + num_spec
+                    && !state.is_prefilling(query_len, drafts.len() as i64)
+            })
+            .collect();
+        let slots_of = |g: usize| -> Result<Vec<i32>> {
+            let mut rows = Vec::with_capacity(requests.len() * state_slots);
+            for (&(state, query_len, _), &verifies) in requests.iter().zip(&verifies) {
+                let used = if verifies { query_len as usize } else { 1 };
+                rows.extend(state.step_state_slots(
+                    g,
+                    state.num_computed_tokens + query_len,
+                    align,
+                    state_slots,
+                    used,
+                )?);
+            }
+            Ok(rows)
+        };
         let aligned = match align {
             None => None,
             Some(_) => {
-                let mut values = vec![PAD_SLOT_ID; state_groups.len() * max_reqs];
+                let group = max_reqs * state_slots;
+                let mut values = vec![PAD_SLOT_ID; state_groups.len() * group];
                 for (k, &g) in state_groups.iter().enumerate() {
-                    for (r, &(state, query_len)) in requests.iter().enumerate() {
-                        let seq_len = state.num_computed_tokens + query_len;
-                        values[k * max_reqs + r] = state.step_state_block(g, seq_len, align)?;
-                    }
+                    let rows = slots_of(g)?;
+                    values[k * group..k * group + rows.len()].copy_from_slice(&rows);
                 }
-                Some(Tensor::from_slice(&values, &[values.len() as i64], device)?)
+                let sizes = [
+                    state_groups.len() as i64,
+                    max_reqs as i64,
+                    state_slots as i64,
+                ];
+                Some(Tensor::from_slice(&values, &sizes, device)?)
             }
+        };
+        // int32 [requests, 1 + num_spec] of state group g
+        let state_rows = |g: usize| -> Result<Tensor> {
+            let n = requests.len() as i64;
+            match &aligned {
+                None => Tensor::from_slice(&slots_of(g)?, &[n, state_slots as i64], device),
+                Some(buffer) => {
+                    let k = state_groups
+                        .iter()
+                        .position(|&s| s == g)
+                        .ok_or_else(|| Error::new("a state group without state indices"))?;
+                    ops::slice(&ops::select(buffer, 0, k as i64)?, 0, None, Some(n))
+                }
+            }
+        };
+        let num_accepted = match num_spec {
+            0 => None,
+            _ => Some(self.accepted.of_batch(&idx_mapping)?),
         };
         let ring_group = roles.iter().position(|r| *r == GroupRole::QsaRing);
         let mut gdn = Vec::new();
@@ -1099,30 +1390,28 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 GroupRole::Gdn => {
                     let gdn_requests = requests
                         .iter()
-                        .map(|&(state, query_len)| {
+                        .map(|&(state, query_len, drafts)| {
                             let seq_len = state.num_computed_tokens + query_len;
                             Ok(GdnRequest {
                                 query_len,
                                 num_computed_tokens: state.num_computed_tokens,
-                                is_prefilling: state.is_prefilling(query_len),
+                                is_prefilling: state.is_prefilling(query_len, drafts.len() as i64),
                                 state_index: state.step_state_block(g, seq_len, align)?,
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    gdn.push(match &aligned {
-                        None => GdnMetadata::new(&gdn_requests, device)?,
-                        Some(buffer) => {
-                            let k = state_groups
-                                .iter()
-                                .position(|&s| s == g)
-                                .ok_or_else(|| Error::new("a GDN group without a state row"))?;
-                            let start = (k * max_reqs) as i64;
-                            let view = ops::slice(
-                                buffer,
-                                0,
-                                Some(start),
-                                Some(start + requests.len() as i64),
-                            )?;
+                    gdn.push(match (&num_accepted, &aligned) {
+                        (Some(num_accepted), _) => {
+                            let step = DraftStep {
+                                state_slots: &state_rows(g)?,
+                                num_accepted,
+                                verifies: &verifies,
+                            };
+                            GdnMetadata::with_drafts(&gdn_requests, &step, device)?
+                        }
+                        (None, None) => GdnMetadata::new(&gdn_requests, device)?,
+                        (None, Some(_)) => {
+                            let view = ops::select(&state_rows(g)?, 1, 0)?;
                             GdnMetadata::with_state_indices(&gdn_requests, view, device)?
                         }
                     });
@@ -1130,7 +1419,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 GroupRole::Ple => {
                     let ple_requests = requests
                         .iter()
-                        .map(|&(state, query_len)| {
+                        .map(|&(state, query_len, _)| {
                             let seq_len = state.num_computed_tokens + query_len;
                             Ok(PleRequest {
                                 query_len,
@@ -1139,16 +1428,26 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    ple = Some(PleMetadata::new(&ple_requests, device)?);
+                    ple = Some(match &num_accepted {
+                        Some(num_accepted) => {
+                            let step = DraftStep {
+                                state_slots: &state_rows(g)?,
+                                num_accepted,
+                                verifies: &verifies,
+                            };
+                            PleMetadata::with_drafts(&ple_requests, &step, device)?
+                        }
+                        None => PleMetadata::new(&ple_requests, device)?,
+                    });
                 }
-                // No step runs a draft model (`Runner::new`).
+                // The draft model's K/V, which the target does not read.
                 GroupRole::QsaRing | GroupRole::Draft => {}
                 GroupRole::QsaMain => {
                     let ring_group = ring_group
                         .ok_or_else(|| Error::new("QSA layers without a raw-key ring"))?;
                     let qsa_requests = requests
                         .iter()
-                        .map(|&(state, query_len)| {
+                        .map(|&(state, query_len, _)| {
                             Ok(QsaRequest {
                                 query_len,
                                 num_computed_tokens: state.num_computed_tokens,
@@ -1157,25 +1456,34 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    qsa = Some(QsaMetadata::new(
-                        &qsa_requests,
-                        self.kv.qsa_layout()?,
-                        self.kv.qsa_dims(),
-                        &self.kv.qsa_compressed_pages()?,
-                        self.kv.layout().table_width,
-                        device,
-                    )?);
+                    let layout = self.kv.qsa_layout()?;
+                    let dims = self.kv.qsa_dims();
+                    let pages = self.kv.qsa_compressed_pages()?;
+                    let width = self.kv.layout().table_width;
+                    qsa = Some(if num_spec == 0 {
+                        QsaMetadata::new(&qsa_requests, layout, dims, &pages, width, device)?
+                    } else {
+                        let max_seq_len = requests
+                            .iter()
+                            .map(|(state, query_len, _)| state.planned_computed_tokens + query_len)
+                            .max()
+                            .unwrap_or(0);
+                        let drafts = QsaDrafts {
+                            num_spec_tokens: num_spec,
+                            max_seq_len,
+                        };
+                        QsaMetadata::with_drafts(
+                            &qsa_requests,
+                            layout,
+                            dims,
+                            &pages,
+                            width,
+                            drafts,
+                            device,
+                        )?
+                    });
                 }
             }
-        }
-        // preprocess_state: the states that change block move before the
-        // forward.
-        if let Some(align) = align {
-            let slots: Vec<(usize, i64)> = requests
-                .iter()
-                .map(|&(state, _)| (state.slot, state.num_computed_tokens))
-                .collect();
-            align.preprocess(self.rt, &slots, &query_start_loc)?;
         }
         let step = ModelStep {
             input_ids: &input_ids,
@@ -1196,7 +1504,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
     /// one sampled row per request, then `_post_update`: the computed
     /// tokens advance, and a request whose prompt is complete appends its
     /// output token.
-    fn sample(&mut self, batch: &[(String, i64)], hidden: &Tensor) -> Result<Vec<SampledRow>> {
+    fn sample(&mut self, batch: &[BatchRequest], hidden: &Tensor) -> Result<Vec<SampledRow>> {
         let device = self.rt.device();
         let rows = batch.len();
         let mut logits_indices = Vec::with_capacity(rows);
@@ -1204,7 +1512,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let mut positions = Vec::with_capacity(rows);
         let mut last_tokens = Vec::with_capacity(rows);
         let mut end = 0i64;
-        for (id, query_len) in batch {
+        for BatchRequest { id, query_len, .. } in batch {
             let state = self.state(id)?;
             end += query_len;
             logits_indices.push(end - 1);
@@ -1232,7 +1540,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         // one, else the sampled one; none for an unfinished prompt.
         let mut tokens = Vec::with_capacity(rows);
         let mut wants = Vec::with_capacity(rows);
-        for ((id, query_len), &own) in batch.iter().zip(&own_tokens) {
+        for (BatchRequest { id, query_len, .. }, &own) in batch.iter().zip(&own_tokens) {
             let state = self.state(id)?;
             let complete = state.num_computed_tokens + query_len >= state.prefill_len;
             tokens.push(complete.then(|| {
@@ -1281,7 +1589,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         };
 
         let mut sampled_rows = Vec::with_capacity(rows);
-        for (row, (id, _)) in batch.iter().enumerate() {
+        for (row, BatchRequest { id, .. }) in batch.iter().enumerate() {
             let state = self.state(id)?;
             let token = tokens[row];
             let own_token = own_tokens[row];
@@ -1319,18 +1627,57 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 prompt_logprobs: prompt_rows[row].take(),
             });
         }
-        for ((id, query_len), token) in batch.iter().zip(&tokens) {
+        let sampled: Vec<Vec<i64>> = tokens
+            .into_iter()
+            .map(|token| token.into_iter().collect())
+            .collect();
+        self.finish_step(batch, &sampled)?;
+        Ok(sampled_rows)
+    }
+
+    /// `postprocess_sampled`: each request goes on with its sampled tokens,
+    /// its accepted drafts and the token after them (none for a chunk that
+    /// does not end its prompt). Its computed tokens advance by those of
+    /// the step short of the rejected drafts. With speculative decoding the
+    /// accepted tokens are kept for the next step, and a state at a block
+    /// boundary among them for the prefix cache.
+    fn finish_step(&mut self, batch: &[BatchRequest], sampled: &[Vec<i64>]) -> Result<()> {
+        let mut slots = Vec::with_capacity(batch.len());
+        let mut computed = Vec::with_capacity(batch.len());
+        let mut num_sampled = Vec::with_capacity(batch.len());
+        for (r, tokens) in batch.iter().zip(sampled) {
+            let id = &r.id;
             let state = self
                 .requests
                 .get_mut(id)
                 .ok_or_else(|| Error::new(format!("request {id} is not running")))?;
-            state.num_computed_tokens += query_len;
-            if let Some(token) = *token {
+            let num_rejected = match tokens.len() as i64 {
+                0 => 0,
+                n => r.num_drafts() + 1 - n,
+            };
+            state.num_computed_tokens += r.query_len - num_rejected;
+            for &token in tokens {
                 self.sampler.commit(state.slot, token)?;
                 state.tokens.push(token);
             }
+            slots.push(state.slot);
+            computed.push(state.num_computed_tokens);
+            num_sampled
+                .push(i32::try_from(tokens.len()).map_err(|_| Error::new("sampled tokens"))?);
         }
-        Ok(sampled_rows)
+        if self.num_spec_tokens() == 0 {
+            return Ok(());
+        }
+        let device = self.rt.device();
+        let idx_mapping = idx_mapping(&slots, device)?;
+        let num_sampled = Tensor::from_slice(&num_sampled, &[batch.len() as i64], device)?;
+        self.accepted.store(self.rt, &idx_mapping, &num_sampled)?;
+        match &self.align {
+            None => Ok(()),
+            Some(align) => {
+                align.postprocess(self.rt, &self.accepted, &slots, &computed, &idx_mapping)
+            }
+        }
     }
 
     /// `compute_prompt_logprobs` (with `prompt_logprob_start` 0, which the
@@ -1344,12 +1691,12 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
     /// predicts the first output token).
     fn prompt_logprobs(
         &mut self,
-        batch: &[(String, i64)],
+        batch: &[BatchRequest],
         hidden: &Tensor,
     ) -> Result<Vec<Option<PromptLogprobs>>> {
         let mut needs = Vec::with_capacity(batch.len());
         let mut wanted = Vec::new();
-        for (id, _) in batch {
+        for BatchRequest { id, .. } in batch {
             let state = self.state(id)?;
             let needed = state.needs_prompt_logprobs();
             if needed {
@@ -1365,7 +1712,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         // after a request's last one is not known yet; its row is never
         // returned, and a row's rank is the only result its target changes.
         let mut targets = Vec::new();
-        for (id, query_len) in batch {
+        for BatchRequest { id, query_len, .. } in batch {
             let state = self.state(id)?;
             let first = usize::try_from(state.num_computed_tokens + 1)
                 .map_err(|_| Error::new("negative position"))?;
@@ -1392,7 +1739,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let ranks = ranks.to_vec::<i64>()?;
         let mut out = Vec::with_capacity(batch.len());
         let mut row_start = 0usize;
-        for ((id, query_len), needed) in batch.iter().zip(needs) {
+        for (BatchRequest { id, query_len, .. }, needed) in batch.iter().zip(needs) {
             let len = *query_len as usize;
             let rows = row_start..row_start + len;
             row_start += len;
@@ -1448,21 +1795,39 @@ mod tests {
 
     #[test]
     fn decodes_lead_the_batch() {
-        let plan = |ids: &[(&str, i64)]| -> Vec<(String, i64)> {
-            ids.iter().map(|&(id, n)| (id.to_string(), n)).collect()
+        // Requests by name, tokens and drafts, put in batch order.
+        let order = |requests: &[(&'static str, i64, usize)], decode_query_len: i64| {
+            let batch = requests
+                .iter()
+                .map(|&(id, query_len, drafts)| BatchRequest {
+                    id: id.to_string(),
+                    query_len,
+                    drafts: vec![0; drafts],
+                })
+                .collect();
+            batch_order(batch, decode_query_len)
+                .into_iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>()
+                .concat()
         };
         // multi-short step 2: the scheduler's order is already the batch's.
-        let step2 = plan(&[("b", 1), ("a", 28), ("c", 35)]);
-        assert_eq!(batch_order(&step2), step2);
+        assert_eq!(order(&[("b", 1, 0), ("a", 28, 0), ("c", 35, 0)], 1), "bac");
         // A prompt before decodes goes behind them; ties keep their order.
-        assert_eq!(
-            batch_order(&plan(&[("x", 47), ("y", 1), ("z", 1), ("w", 35)])),
-            plan(&[("y", 1), ("z", 1), ("w", 35), ("x", 47)])
-        );
-        assert_eq!(
-            batch_order(&plan(&[("a", 1500), ("b", 1500), ("c", 1)])),
-            plan(&[("c", 1), ("a", 1500), ("b", 1500)])
-        );
+        let mixed = [("x", 47, 0), ("y", 1, 0), ("z", 1, 0), ("w", 35, 0)];
+        assert_eq!(order(&mixed, 1), "yzwx");
+        let ties = [("a", 1500, 0), ("b", 1500, 0), ("c", 1, 0)];
+        assert_eq!(order(&ties, 1), "cab");
+        // With drafts: the requests that have some, then whoever else has
+        // eight tokens, then by length.
+        let drafts = [
+            ("a", 8, 0),
+            ("b", 1, 0),
+            ("c", 8, 7),
+            ("d", 5, 4),
+            ("e", 71, 0),
+        ];
+        assert_eq!(order(&drafts, 8), "cdabe");
     }
 
     #[test]

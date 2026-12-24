@@ -278,6 +278,7 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
         devices: &args.devices,
         route: args.route,
         images: None,
+        draft: None,
     };
     let blocks = KvBlockCount::Fixed(tape.config.num_blocks);
     setup.with_sized_runner(blocks, |runner, _| {

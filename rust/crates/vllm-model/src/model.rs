@@ -41,8 +41,14 @@ pub const LOGITS_PROCESSOR: &str = "language_model.logits_processor";
 
 /// `hyper_connection_mixer.combine_and_mix(hidden_states, block_output,
 /// injection)` after the last layer: the sampled single stream
-/// `[tokens, hidden]` (the text model's output).
-pub fn final_mix(rt: &Runtime, mixer: &GatedResidual, state: HcState) -> Result<Tensor> {
+/// `[tokens, hidden]` (the text model's output). `aux` are the step's
+/// auxiliary states, which only an observer sees here, behind the stream.
+pub fn final_mix(
+    rt: &Runtime,
+    mixer: &GatedResidual,
+    state: HcState,
+    aux: &[Tensor],
+) -> Result<Tensor> {
     let Some(pending) = state.pending else {
         return Err(Error::new(
             "the final mixer needs the last layer's pending output",
@@ -55,7 +61,9 @@ pub fn final_mix(rt: &Runtime, mixer: &GatedResidual, state: HcState) -> Result<
         pending.injection.as_ref(),
     )?;
     if rt.observing() {
-        rt.observe(TEXT_MODEL, &[&mixed.block_input])?;
+        let mut outputs = vec![&mixed.block_input];
+        outputs.extend(aux);
+        rt.observe(TEXT_MODEL, &outputs)?;
     }
     Ok(mixed.block_input)
 }
@@ -165,6 +173,17 @@ pub struct ImageEmbeds {
     pub embeds: Tensor,
 }
 
+/// What the text model returns for a step.
+#[derive(Debug)]
+pub struct ModelOutput {
+    /// The sampled single stream `[tokens, hidden]`.
+    pub hidden_states: Tensor,
+    /// `aux_hidden_states`: per layer of [`TextModel::with_aux_layers`], in
+    /// layer order, the input of its mixer `[tokens, hidden]`. The draft
+    /// model reads them.
+    pub aux_hidden_states: Vec<Tensor>,
+}
+
 /// `Qwen4ExpModel` and the LM head on one rank. The hyper-connections hold
 /// handles on the weights; the other modules borrow them.
 #[derive(Debug)]
@@ -178,6 +197,9 @@ pub struct TextModel<'w, 'c> {
     ngrams: Vec<Option<NgramEmbedding<'w, 'c>>>,
     final_mixer: GatedResidual,
     lm_head: &'w Tensor,
+    /// `aux_hidden_state_layers`: the layers whose mixer input the forward
+    /// returns, sorted.
+    aux_layers: Vec<usize>,
 }
 
 impl<'w, 'c> TextModel<'w, 'c> {
@@ -271,7 +293,24 @@ impl<'w, 'c> TextModel<'w, 'c> {
             ngrams,
             final_mixer: hc(FINAL_MIXER.to_owned(), &weights.final_mixer, false)?,
             lm_head: &weights.lm_head,
+            aux_layers: Vec::new(),
         })
+    }
+
+    /// `set_aux_hidden_state_layers`: the forward also returns the mixer
+    /// inputs of `layers`, for a draft that names the layers before them
+    /// (`target_layer_ids` of a DFlash config, one less each).
+    pub fn with_aux_layers(mut self, layers: &[usize]) -> Result<Self> {
+        if let Some(layer) = layers.iter().find(|&&l| l >= self.layers.len()) {
+            return Err(Error::new(format!(
+                "auxiliary states of layer {layer} of {}",
+                self.layers.len()
+            )));
+        }
+        self.aux_layers = layers.to_vec();
+        self.aux_layers.sort_unstable();
+        self.aux_layers.dedup();
+        Ok(self)
     }
 
     pub fn layers(&self) -> &[DecoderLayer<'w>] {
@@ -298,8 +337,8 @@ impl<'w, 'c> TextModel<'w, 'c> {
         Ok(())
     }
 
-    /// `Qwen4ExpModel.forward` of one step: the sampled single stream
-    /// `[tokens, hidden]`, with the layers' states and caches in `caches`
+    /// `Qwen4ExpModel.forward` of one step: the sampled single stream and
+    /// the auxiliary states, with the layers' states and caches in `caches`
     /// (one per layer) updated.
     pub fn forward(
         &self,
@@ -307,7 +346,7 @@ impl<'w, 'c> TextModel<'w, 'c> {
         comm: &TpCommunicator,
         caches: &[LayerCache],
         step: &ModelStep<'_>,
-    ) -> Result<Tensor> {
+    ) -> Result<ModelOutput> {
         if caches.len() != self.layers.len() {
             return Err(Error::new(format!(
                 "{} layer caches for {} layers",
@@ -341,7 +380,14 @@ impl<'w, 'c> TextModel<'w, 'c> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut hc_state = HcState::new(ops::repeat(&embeds, &[1, self.hc_count])?);
-        for ((layer, cache), embeddings) in self.layers.iter().zip(caches).zip(&ple_embeddings) {
+        let mut aux = Vec::with_capacity(self.aux_layers.len());
+        for (l, ((layer, cache), embeddings)) in self
+            .layers
+            .iter()
+            .zip(caches)
+            .zip(&ple_embeddings)
+            .enumerate()
+        {
             let mixer_step = match &cache.mixer {
                 MixerCache::Gdn { state, group } => MixerStep::Gdn {
                     state,
@@ -383,9 +429,20 @@ impl<'w, 'c> TextModel<'w, 'c> {
                     )))
                 }
             };
-            hc_state = layer.forward(rt, comm, hc_state, mixer_step, ple_step)?;
+            let wanted = self.aux_layers.binary_search(&l).is_ok();
+            hc_state = layer.forward(
+                rt,
+                comm,
+                hc_state,
+                mixer_step,
+                ple_step,
+                wanted.then_some(&mut aux),
+            )?;
         }
-        final_mix(rt, &self.final_mixer, hc_state)
+        Ok(ModelOutput {
+            hidden_states: final_mix(rt, &self.final_mixer, hc_state, &aux)?,
+            aux_hidden_states: aux,
+        })
     }
 
     /// The logits `[rows, vocab_size]` of the int64 `logits_indices` rows

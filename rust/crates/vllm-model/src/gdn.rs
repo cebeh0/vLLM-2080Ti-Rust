@@ -20,10 +20,16 @@
 //! - Core of a decode-only step (`_forward_core_decode_non_spec`, packed
 //!   recurrent decode): `causal_conv1d_update` in place, then
 //!   `fused_recurrent_gated_delta_rule_packed_decode`.
+//! - Core of a step that verifies drafts (`_forward_core` with
+//!   `spec_sequence_masks`): `causal_conv1d_update` over the tokens of each
+//!   such request, then `fused_sigmoid_gating_delta_rule_update`, both from
+//!   the state after the accepted tokens and with a state per token
+//!   (`drafts.rs`). Other requests of the step all run as prefills, one-token
+//!   chunks included; both groups' tokens are gathered from the batch and
+//!   their outputs put back.
 //!
 //! The conv and SSM states live in the KV-cache pages (`GdnState`); a step's
-//! metadata (`GdnMetadata`) follows `GDNAttentionMetadataBuilder.build`
-//! without speculative tokens.
+//! metadata (`GdnMetadata`) follows `GDNAttentionMetadataBuilder.build`.
 
 use std::sync::OnceLock;
 
@@ -32,6 +38,7 @@ use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{library, Arg, DType, Device, Error, Result, Tensor};
 
 use crate::config::TextConfig;
+use crate::drafts::{gather_rows, query_starts, rows_of, tokens_of, DraftStep};
 use crate::humming::DenseDispatch;
 use crate::linear::Linear;
 use crate::ops;
@@ -280,7 +287,9 @@ pub struct GdnRequest {
     /// Whether the request is still in its prompt (`is_prefilling`).
     pub is_prefilling: bool,
     /// The request's state slot in this layer's KV-cache group: the first
-    /// entry of its block table there.
+    /// entry of its block table there. Not read when the caller places the
+    /// state slots ([`GdnMetadata::with_state_indices`],
+    /// [`GdnMetadata::with_drafts`]).
     pub state_index: i32,
 }
 
@@ -337,8 +346,14 @@ fn conv_programs(query_lens: &[i64]) -> Result<(Vec<i32>, Vec<i32>, i64)> {
     Ok((batch_ptr, offsets, programs))
 }
 
+/// The metadata of the requests that verify no drafts, with prefills among
+/// them. "All requests" are these alone.
 #[derive(Debug)]
 struct PrefillMetadata {
+    /// The leading decode requests; each has one token.
+    num_decodes: i64,
+    /// `non_spec_state_indices_tensor` of all requests.
+    state_indices: Tensor,
     /// `non_spec_query_start_loc` of all requests, int32 on the device.
     query_start_loc: Tensor,
     /// `has_initial_state` (`num_computed_tokens > 0`) of all requests, bool
@@ -362,78 +377,52 @@ struct PrefillMetadata {
     prefill_has_initial_state: Tensor,
 }
 
+/// The metadata of the requests that verify drafts.
+#[derive(Debug)]
+struct VerifyMetadata {
+    /// `spec_state_indices_tensor`: int32 `[requests, 1 + num_spec]`, the
+    /// state slots.
+    state_slots: Tensor,
+    /// `spec_query_start_loc`: int32 `[requests + 1]`.
+    query_start_loc: Tensor,
+    /// `num_accepted_tokens`: int32 `[requests]`.
+    num_accepted: Tensor,
+}
+
+/// The other requests of a step that verifies drafts, and which tokens of
+/// the batch belong to which.
+#[derive(Debug)]
+struct VerifyBeside {
+    /// `spec_token_indx` and `non_spec_token_indx`, int64.
+    verify_tokens: Tensor,
+    prefill_tokens: Tensor,
+    prefill: PrefillMetadata,
+}
+
 #[derive(Debug)]
 enum GdnBatch {
     /// Prefill requests, after leading decodes.
     Prefill(PrefillMetadata),
-    /// Decode requests only.
-    Decode,
+    /// Decode requests only, with `non_spec_state_indices_tensor`.
+    Decode { state_indices: Tensor },
+    /// Requests that verify drafts, alone or beside prefills.
+    Verify {
+        verify: VerifyMetadata,
+        beside: Option<VerifyBeside>,
+    },
 }
 
-/// `GDNAttentionMetadata` of one step for one KV-cache group.
-#[derive(Debug)]
-pub struct GdnMetadata {
-    num_tokens: i64,
-    /// The leading decode requests; each has one token.
-    num_decodes: i64,
-    /// `non_spec_state_indices_tensor`, int32 `[requests]` on the device.
-    state_indices: Tensor,
-    batch: GdnBatch,
-}
-
-impl GdnMetadata {
-    /// The metadata of a step, its state indices in a new tensor.
-    pub fn new(requests: &[GdnRequest], device: Device) -> Result<Self> {
-        let indices: Vec<i32> = requests.iter().map(|r| r.state_index).collect();
-        let state_indices = Tensor::from_slice(&indices, &[indices.len() as i64], device)?;
-        Self::with_state_indices(requests, state_indices, device)
-    }
-
-    /// The metadata of a step whose state indices the caller placed:
-    /// `state_indices` is int32 `[requests]` with the requests'
-    /// `state_index` in batch order, in align mode a view of the aligned
-    /// state-index buffer (`mamba_aligned_state_indices`), whose offset is
-    /// part of the kernels' specialization.
-    pub fn with_state_indices(
+impl PrefillMetadata {
+    /// The metadata of `requests`, of which the first `num_decodes` decode,
+    /// with their state slots `state_indices`.
+    fn new(
         requests: &[GdnRequest],
+        num_decodes: usize,
         state_indices: Tensor,
         device: Device,
     ) -> Result<Self> {
-        if requests.is_empty() {
-            return Err(Error::new("GDN step without requests"));
-        }
-        if let Some(request) = requests
-            .iter()
-            .find(|r| r.query_len <= 0 || r.num_computed_tokens < 0)
-        {
-            return Err(Error::new(format!("invalid GDN request {request:?}")));
-        }
         let num_reqs = requests.len() as i64;
-        if state_indices.sizes()? != [num_reqs] || state_indices.dtype()? != DType::I32 {
-            return Err(Error::new(format!(
-                "GDN state indices {:?} {:?} for {num_reqs} requests",
-                state_indices.sizes()?,
-                state_indices.dtype()?
-            )));
-        }
-        let num_tokens: i64 = requests.iter().map(|r| r.query_len).sum();
-        let num_decodes = leading_decodes(requests);
-        if num_decodes == requests.len() {
-            return Ok(Self {
-                num_tokens,
-                num_decodes: num_reqs,
-                state_indices,
-                batch: GdnBatch::Decode,
-            });
-        }
-        let mut qsl = vec![0i32];
-        for r in requests {
-            let next = i64::from(*qsl.last().unwrap_or(&0)) + r.query_len;
-            qsl.push(
-                i32::try_from(next)
-                    .map_err(|_| Error::new(format!("{next} tokens in one step")))?,
-            );
-        }
+        let qsl = query_starts(requests.iter().map(|r| r.query_len))?;
         let query_start_loc = Tensor::from_slice(&qsl, &[num_reqs + 1], device)?;
         let has_initial: Vec<u8> = requests
             .iter()
@@ -461,20 +450,146 @@ impl GdnMetadata {
                 )
             };
         Ok(Self {
-            num_tokens,
             num_decodes: num_decodes as i64,
             state_indices,
-            batch: GdnBatch::Prefill(PrefillMetadata {
-                query_start_loc,
-                has_initial_state,
-                batch_ptr: Tensor::from_slice(&batch_ptr, &[len], device)?,
-                token_chunk_offset_ptr: Tensor::from_slice(&offsets, &[len], device)?,
-                conv_programs: programs,
-                num_prefills: num_reqs - num_decodes as i64,
-                prefill_query_start_loc,
-                prefill_state_indices,
-                prefill_has_initial_state,
-            }),
+            query_start_loc,
+            has_initial_state,
+            batch_ptr: Tensor::from_slice(&batch_ptr, &[len], device)?,
+            token_chunk_offset_ptr: Tensor::from_slice(&offsets, &[len], device)?,
+            conv_programs: programs,
+            num_prefills: num_reqs - num_decodes as i64,
+            prefill_query_start_loc,
+            prefill_state_indices,
+            prefill_has_initial_state,
+        })
+    }
+}
+
+/// `GDNAttentionMetadata` of one step for one KV-cache group.
+#[derive(Debug)]
+pub struct GdnMetadata {
+    num_tokens: i64,
+    batch: GdnBatch,
+}
+
+fn check_requests(requests: &[GdnRequest]) -> Result<()> {
+    if requests.is_empty() {
+        return Err(Error::new("GDN step without requests"));
+    }
+    match requests
+        .iter()
+        .find(|r| r.query_len <= 0 || r.num_computed_tokens < 0)
+    {
+        Some(request) => Err(Error::new(format!("invalid GDN request {request:?}"))),
+        None => Ok(()),
+    }
+}
+
+impl GdnMetadata {
+    /// The metadata of a step without speculative decoding, its state
+    /// indices in a new tensor.
+    pub fn new(requests: &[GdnRequest], device: Device) -> Result<Self> {
+        let indices: Vec<i32> = requests.iter().map(|r| r.state_index).collect();
+        let state_indices = Tensor::from_slice(&indices, &[indices.len() as i64], device)?;
+        Self::with_state_indices(requests, state_indices, device)
+    }
+
+    /// The metadata of a step without drafts whose state indices the caller
+    /// placed: `state_indices` is int32 `[requests]` in batch order, in
+    /// align mode a view of the aligned state-index buffer
+    /// (`mamba_aligned_state_indices`), whose offset is part of the
+    /// kernels' specialization.
+    pub fn with_state_indices(
+        requests: &[GdnRequest],
+        state_indices: Tensor,
+        device: Device,
+    ) -> Result<Self> {
+        check_requests(requests)?;
+        let num_reqs = requests.len() as i64;
+        if state_indices.sizes()? != [num_reqs] || state_indices.dtype()? != DType::I32 {
+            return Err(Error::new(format!(
+                "GDN state indices {:?} {:?} for {num_reqs} requests",
+                state_indices.sizes()?,
+                state_indices.dtype()?
+            )));
+        }
+        let num_decodes = leading_decodes(requests);
+        let batch = if num_decodes == requests.len() {
+            GdnBatch::Decode { state_indices }
+        } else {
+            GdnBatch::Prefill(PrefillMetadata::new(
+                requests,
+                num_decodes,
+                state_indices,
+                device,
+            )?)
+        };
+        Ok(Self {
+            num_tokens: requests.iter().map(|r| r.query_len).sum(),
+            batch,
+        })
+    }
+
+    /// The metadata of a step with speculative decoding.
+    pub fn with_drafts(
+        requests: &[GdnRequest],
+        step: &DraftStep<'_>,
+        device: Device,
+    ) -> Result<Self> {
+        check_requests(requests)?;
+        step.check("GDN", requests.len())?;
+        let verify_rows = rows_of(step.verifies, true);
+        if verify_rows.is_empty() {
+            return Self::with_state_indices(requests, step.first_slots()?, device);
+        }
+        let query_lens: Vec<i64> = requests.iter().map(|r| r.query_len).collect();
+        let slots = step.state_slots.sizes()?[1];
+        if let Some(&r) = verify_rows.iter().find(|&&r| query_lens[r] > slots) {
+            return Err(Error::new(format!(
+                "{} tokens to verify with {slots} state slots",
+                query_lens[r]
+            )));
+        }
+        let starts = query_starts(verify_rows.iter().map(|&r| query_lens[r]))?;
+        let query_start_loc = Tensor::from_slice(&starts, &[starts.len() as i64], device)?;
+        let num_tokens = query_lens.iter().sum();
+        if verify_rows.len() == requests.len() {
+            return Ok(Self {
+                num_tokens,
+                batch: GdnBatch::Verify {
+                    verify: VerifyMetadata {
+                        state_slots: step.state_slots.shallow_clone()?,
+                        query_start_loc,
+                        num_accepted: step.num_accepted.shallow_clone()?,
+                    },
+                    beside: None,
+                },
+            });
+        }
+        let other_rows = rows_of(step.verifies, false);
+        let others: Vec<GdnRequest> = other_rows.iter().map(|&r| requests[r]).collect();
+        // One tensor: the other requests' tokens, then those to verify
+        // (argsort of the mask, stable).
+        let mut order = tokens_of(&other_rows, &query_lens);
+        let split = order.len() as i64;
+        order.extend(tokens_of(&verify_rows, &query_lens));
+        let order = Tensor::from_slice(&order, &[order.len() as i64], device)?;
+        let other_slots = gather_rows(&step.first_slots()?, &other_rows, device)?;
+        Ok(Self {
+            num_tokens,
+            batch: GdnBatch::Verify {
+                verify: VerifyMetadata {
+                    state_slots: gather_rows(step.state_slots, &verify_rows, device)?,
+                    query_start_loc,
+                    num_accepted: gather_rows(step.num_accepted, &verify_rows, device)?,
+                },
+                beside: Some(VerifyBeside {
+                    verify_tokens: ops::slice(&order, 0, Some(split), None)?,
+                    prefill_tokens: ops::slice(&order, 0, None, Some(split))?,
+                    // Decodes beside verifying requests run as prefills.
+                    prefill: PrefillMetadata::new(&others, 0, other_slots, device)?,
+                }),
+            },
         })
     }
 
@@ -484,12 +599,24 @@ impl GdnMetadata {
 
     /// Whether the step has prefill requests (the core's prefill path).
     pub fn is_prefill(&self) -> bool {
-        matches!(self.batch, GdnBatch::Prefill(_))
+        matches!(
+            self.batch,
+            GdnBatch::Prefill(_)
+                | GdnBatch::Verify {
+                    beside: Some(_),
+                    ..
+                }
+        )
     }
 
-    /// The leading decode requests of the batch.
+    /// The leading decode requests of the batch, those that verify drafts
+    /// aside.
     pub fn num_decodes(&self) -> i64 {
-        self.num_decodes
+        match &self.batch {
+            GdnBatch::Prefill(p) => p.num_decodes,
+            GdnBatch::Decode { .. } => self.num_tokens,
+            GdnBatch::Verify { .. } => 0,
+        }
     }
 }
 
@@ -614,9 +741,45 @@ impl<'w> GdnLayer<'w> {
         )?;
         match &meta.batch {
             GdnBatch::Prefill(p) => {
-                self.prefill_core(rt, mixed_qkv, b, a, &core, state, meta, p)?
+                let out = self.prefill_core(rt, mixed_qkv, b, a, state, p)?;
+                ops::copy_(&core, &ops::squeeze_dim(&out, 0)?, false)?;
             }
-            GdnBatch::Decode => self.decode_core(rt, mixed_qkv, b, a, &core, state, meta)?,
+            GdnBatch::Decode { state_indices } => {
+                self.decode_core(rt, mixed_qkv, b, a, &core, state, state_indices)?
+            }
+            GdnBatch::Verify {
+                verify,
+                beside: None,
+            } => {
+                let out = self.verify_core(rt, mixed_qkv, b, a, state, verify)?;
+                ops::copy_(&core, &ops::squeeze_dim(&out, 0)?, false)?;
+            }
+            GdnBatch::Verify {
+                verify,
+                beside: Some(beside),
+            } => {
+                // The two groups' states lie in different slots.
+                let tokens = &beside.verify_tokens;
+                let part = |t: &Tensor| ops::index_select(t, 0, tokens);
+                let verified =
+                    self.verify_core(rt, &part(mixed_qkv)?, &part(b)?, &part(a)?, state, verify)?;
+                let tokens = &beside.prefill_tokens;
+                let part = |t: &Tensor| ops::index_select(t, 0, tokens);
+                let prefilled = self.prefill_core(
+                    rt,
+                    &part(mixed_qkv)?,
+                    &part(b)?,
+                    &part(a)?,
+                    state,
+                    &beside.prefill,
+                )?;
+                for (tokens, out) in [
+                    (&beside.verify_tokens, &verified),
+                    (&beside.prefill_tokens, &prefilled),
+                ] {
+                    ops::index_copy_(&core, 0, tokens, &ops::squeeze_dim(out, 0)?)?;
+                }
+            }
         }
 
         let normed = self.gated_norm(rt, &core, &z)?;
@@ -638,23 +801,20 @@ impl<'w> GdnLayer<'w> {
 
     /// `_forward_core` with prefills: the conv over all tokens, then the
     /// leading decode requests through the fused gating recurrence and the
-    /// prefill requests through FlashQLA, their outputs concatenated.
-    #[allow(clippy::too_many_arguments)]
+    /// prefill requests through FlashQLA, their outputs concatenated:
+    /// `[1, tokens, HV, V]`.
     fn prefill_core(
         &self,
         rt: &Runtime,
         mixed_qkv: &Tensor,
         b: &Tensor,
         a: &Tensor,
-        core: &Tensor,
         state: &GdnState,
-        meta: &GdnMetadata,
         p: &PrefillMetadata,
-    ) -> Result<()> {
-        let n = meta.num_tokens;
+    ) -> Result<Tensor> {
         // Each leading decode has one token.
-        let decode_tokens = meta.num_decodes;
-        let conv_out = self.causal_conv1d_fn(rt, mixed_qkv, state, meta, p)?;
+        let decode_tokens = p.num_decodes;
+        let conv_out = self.causal_conv1d_fn(rt, mixed_qkv, state, p)?;
         let tail = |t: &Tensor| -> Result<Tensor> {
             if decode_tokens > 0 {
                 ops::slice(t, 0, Some(decode_tokens), None)
@@ -677,8 +837,9 @@ impl<'w> GdnLayer<'w> {
                 &head(b)?,
                 [&dq, &dk, &dv],
                 &state.ssm,
-                &ops::slice(&p.query_start_loc, 0, None, Some(meta.num_decodes + 1))?,
-                &meta.state_indices,
+                &ops::slice(&p.query_start_loc, 0, None, Some(p.num_decodes + 1))?,
+                &p.state_indices,
+                None,
             )?)
         } else {
             None
@@ -734,16 +895,37 @@ impl<'w> GdnLayer<'w> {
         self.observe(rt, "chunk_gated_delta_rule", &[output, final_state])?;
 
         scatter_states(rt, &state.ssm, final_state, &p.prefill_state_indices)?;
-        // torch.cat([decode_out, prefill_out], dim=1) with leading decodes;
-        // core_attn_out[:num_actual_tokens] = core_attn_out_non_spec.squeeze(0)
-        let out = match &decode_out {
-            Some(decode_out) => ops::cat(&[decode_out, output], 1)?,
-            None => output.shallow_clone()?,
-        };
-        ops::copy_(
-            &ops::slice(core, 0, None, Some(n))?,
-            &ops::squeeze_dim(&out, 0)?,
-            false,
+        // torch.cat([decode_out, prefill_out], dim=1) with leading decodes
+        match &decode_out {
+            Some(decode_out) => ops::cat(&[decode_out, output], 1),
+            None => output.shallow_clone(),
+        }
+    }
+
+    /// `_forward_core` for the requests that verify drafts: the conv update
+    /// in place on `mixed_qkv` and the fused gating recurrence, both from
+    /// the state after the accepted tokens and with a state per token.
+    /// Returns `[1, tokens, HV, V]`.
+    fn verify_core(
+        &self,
+        rt: &Runtime,
+        mixed_qkv: &Tensor,
+        b: &Tensor,
+        a: &Tensor,
+        state: &GdnState,
+        v: &VerifyMetadata,
+    ) -> Result<Tensor> {
+        self.causal_conv1d_update_tokens(rt, mixed_qkv, state, v)?;
+        let (q, k, value) = self.rearrange_mixed_qkv(mixed_qkv)?;
+        self.sigmoid_gating_decode(
+            rt,
+            a,
+            b,
+            [&q, &k, &value],
+            &state.ssm,
+            &v.query_start_loc,
+            &v.state_slots,
+            Some(&v.num_accepted),
         )
     }
 
@@ -778,7 +960,9 @@ impl<'w> GdnLayer<'w> {
     /// `fused_sigmoid_gating_delta_rule_update(A_log, a, b, dt_bias, q, k,
     /// v, initial_state=ssm, inplace_final_state=True, cu_seqlens=...,
     /// ssm_state_indices=..., use_qk_l2norm_in_kernel=True)` for the leading
-    /// decodes: returns `o.squeeze(0)`, `[1, tokens, HV, V]`.
+    /// decodes, or with `num_accepted_tokens` for the requests that verify
+    /// drafts, `state_indices` then their slots `[requests, 1 + num_spec]`:
+    /// returns `o.squeeze(0)`, `[1, tokens, HV, V]`.
     #[allow(clippy::too_many_arguments)]
     fn sigmoid_gating_decode(
         &self,
@@ -789,6 +973,7 @@ impl<'w> GdnLayer<'w> {
         ssm: &Tensor,
         cu_seqlens: &Tensor,
         state_indices: &Tensor,
+        num_accepted: Option<&Tensor>,
     ) -> Result<Tensor> {
         let [batch, tokens, h, k_dim] = sizes_of::<4>(k, "gating k")?;
         let [_, _, hv, v_dim] = sizes_of::<4>(v, "gating v")?;
@@ -801,7 +986,8 @@ impl<'w> GdnLayer<'w> {
                 k.sizes()?
             )));
         }
-        // The VLLM_QWEN4_SM75_TUNING branch needs num_accepted_tokens.
+        // The VLLM_QWEN4_SM75_TUNING branch applies to the four key heads
+        // of a TP4 rank.
         let nv = cdiv(v_dim, bv);
         let (q, k, v) = (
             ops::contiguous(q)?,
@@ -813,7 +999,10 @@ impl<'w> GdnLayer<'w> {
         let mut o_sizes = vec![1];
         o_sizes.extend(v.sizes()?);
         let o = ops::new_empty(&q, &o_sizes)?;
-        let indices_seq_stride = stride(state_indices, 0)?;
+        let (indices_seq_stride, indices_tok_stride) = match num_accepted {
+            Some(_) => (stride(state_indices, 0)?, stride(state_indices, 1)?),
+            None => (stride(state_indices, 0)?, 1),
+        };
         rt.triton_with(
             FUSED_SIGMOID_GATING,
             [1, grid_dim(nv)?, grid_dim(n * hv)?],
@@ -832,7 +1021,7 @@ impl<'w> GdnLayer<'w> {
                 TritonArg::Tensor(ssm),
                 TritonArg::Tensor(cu_seqlens),
                 TritonArg::Tensor(state_indices),
-                TritonArg::None,
+                num_accepted.map_or(TritonArg::None, TritonArg::Tensor),
                 TritonArg::Float(self.scale),
                 TritonArg::Int(n),
                 TritonArg::Int(tokens),
@@ -851,7 +1040,7 @@ impl<'w> GdnLayer<'w> {
                 TritonArg::Int(stride(ssm, 0)?),
                 TritonArg::Int(stride(ssm, 0)?),
                 TritonArg::Int(indices_seq_stride),
-                TritonArg::Int(1),
+                TritonArg::Int(indices_tok_stride),
                 // USE_INITIAL_STATE, INPLACE_FINAL_STATE,
                 // USE_QK_L2NORM_IN_KERNEL, IS_VARLEN, IS_CONTINUOUS_BATCHING,
                 // IS_SPEC_DECODING, IS_KDA
@@ -860,7 +1049,7 @@ impl<'w> GdnLayer<'w> {
                 TritonArg::Bool(true),
                 TritonArg::Bool(true),
                 TritonArg::Bool(true),
-                TritonArg::Bool(false),
+                TritonArg::Bool(num_accepted.is_some()),
                 TritonArg::Bool(false),
             ],
             TritonOptions {
@@ -878,7 +1067,6 @@ impl<'w> GdnLayer<'w> {
         rt: &Runtime,
         mixed_qkv: &Tensor,
         state: &GdnState,
-        meta: &GdnMetadata,
         p: &PrefillMetadata,
     ) -> Result<Tensor> {
         let d = &self.dims;
@@ -907,7 +1095,7 @@ impl<'w> GdnLayer<'w> {
                 TritonArg::Tensor(&weight),
                 TritonArg::None,
                 TritonArg::Tensor(&state.conv),
-                TritonArg::Tensor(&meta.state_indices),
+                TritonArg::Tensor(&p.state_indices),
                 TritonArg::Tensor(&p.has_initial_state),
                 TritonArg::Tensor(&p.query_start_loc),
                 TritonArg::Tensor(&p.batch_ptr),
@@ -922,7 +1110,7 @@ impl<'w> GdnLayer<'w> {
                 TritonArg::Int(stride(&state.conv, 0)?),
                 TritonArg::Int(stride(&state.conv, 1)?),
                 TritonArg::Int(stride(&state.conv, 2)?),
-                TritonArg::Int(stride(&meta.state_indices, 0)?),
+                TritonArg::Int(stride(&p.state_indices, 0)?),
                 TritonArg::Int(stride(&out, 0)?),
                 TritonArg::Int(stride(&out, 1)?),
                 TritonArg::Int(PAD_SLOT_ID),
@@ -1022,13 +1210,11 @@ impl<'w> GdnLayer<'w> {
         a: &Tensor,
         core: &Tensor,
         state: &GdnState,
-        meta: &GdnMetadata,
+        state_indices: &Tensor,
     ) -> Result<()> {
-        let n = meta.num_tokens;
-        let indices = ops::slice(&meta.state_indices, 0, None, Some(n))?;
-        self.causal_conv1d_update(rt, mixed_qkv, state, &indices)?;
-        let out = ops::unsqueeze(&ops::slice(core, 0, None, Some(n))?, 1)?;
-        self.packed_decode(rt, mixed_qkv, a, b, &state.ssm, &out, &indices)
+        self.causal_conv1d_update(rt, mixed_qkv, state, state_indices)?;
+        let out = ops::unsqueeze(core, 1)?;
+        self.packed_decode(rt, mixed_qkv, a, b, &state.ssm, &out, state_indices)
     }
 
     /// `causal_conv1d_update(x, conv_state, weight, None, activation,
@@ -1040,56 +1226,107 @@ impl<'w> GdnLayer<'w> {
         state: &GdnState,
         indices: &Tensor,
     ) -> Result<()> {
-        let d = &self.dims;
-        let weight = self.conv_weights()?;
-        require_dtype(mixed_qkv, PARAM_DTYPE, "conv input")?;
-        require_dtype(&state.conv, PARAM_DTYPE, "conv state")?;
         // query_start_loc is None and x is 2-D: unsqueeze(-1), out = x.
         let x = ops::unsqueeze(mixed_qkv, -1)?;
-        let [batch, dim, seqlen] = sizes_of::<3>(&x, "conv input")?;
+        let [batch, _, seqlen] = sizes_of::<3>(&x, "conv input")?;
+        let strides = [stride(&x, 0)?, stride(&x, 1)?, stride(&x, 2)?];
+        self.conv_update_kernel(rt, &x, strides, batch, seqlen, state, indices, None)
+    }
+
+    /// `causal_conv1d_update(..., num_accepted_tokens=, query_start_loc=,
+    /// max_query_len=1 + num_spec)`: the tokens of each request, from its
+    /// conv history after the accepted tokens; overwrites `mixed_qkv`.
+    fn causal_conv1d_update_tokens(
+        &self,
+        rt: &Runtime,
+        mixed_qkv: &Tensor,
+        state: &GdnState,
+        v: &VerifyMetadata,
+    ) -> Result<()> {
+        let [batch, max_query_len] = sizes_of::<2>(&v.state_slots, "GDN state slots")?;
+        // x is [tokens, dim]: stride_x_token, stride_x_dim = x.stride().
+        let strides = [0, stride(mixed_qkv, 1)?, stride(mixed_qkv, 0)?];
+        self.conv_update_kernel(
+            rt,
+            mixed_qkv,
+            strides,
+            batch,
+            max_query_len,
+            state,
+            &ops::select(&v.state_slots, 1, 0)?,
+            Some(v),
+        )
+    }
+
+    /// `_causal_conv1d_update_kernel` in place on `x`, whose strides along
+    /// sequences, channels and tokens are `strides`.
+    #[allow(clippy::too_many_arguments)]
+    fn conv_update_kernel(
+        &self,
+        rt: &Runtime,
+        x: &Tensor,
+        [stride_seq, stride_dim, stride_token]: [i64; 3],
+        batch: i64,
+        seqlen: i64,
+        state: &GdnState,
+        indices: &Tensor,
+        verify: Option<&VerifyMetadata>,
+    ) -> Result<()> {
+        let d = &self.dims;
+        let weight = self.conv_weights()?;
+        require_dtype(x, PARAM_DTYPE, "conv input")?;
+        require_dtype(&state.conv, PARAM_DTYPE, "conv state")?;
+        let dim = x.sizes()?.get(1).copied().unwrap_or(0);
         let [num_cache_lines, state_dim, state_cols] = sizes_of::<3>(&state.conv, "conv state")?;
-        if dim != d.conv_dim() || state_dim != dim || state_cols < d.conv_history_len() {
+        // The rows of the state the kernel uses: the history and, with
+        // drafts, one more per token after the first.
+        let state_len = match verify {
+            Some(_) => d.conv_history_len() + (seqlen - 1),
+            None => d.conv_history_len(),
+        };
+        if dim != d.conv_dim() || state_dim != dim || state_cols < state_len {
             return Err(Error::new(format!(
-                "conv update of {dim} channels with a state of [{state_dim}, {state_cols}]"
+                "conv update of {dim} channels and {seqlen} tokens with a state of \
+                 [{state_dim}, {state_cols}]"
             )));
         }
-        // No num_accepted_tokens: state_len = width - 1.
-        let state_len = d.conv_history_len();
         rt.triton(
             CAUSAL_CONV1D_UPDATE,
             [grid_dim(batch)?, grid_dim(cdiv(dim, CONV_BLOCK_N))?, 1],
             &[
-                TritonArg::Tensor(&x),
+                TritonArg::Tensor(x),
                 TritonArg::Tensor(&weight),
                 TritonArg::None,
                 TritonArg::Tensor(&state.conv),
                 TritonArg::Tensor(indices),
-                TritonArg::None,
-                TritonArg::None,
-                TritonArg::Tensor(&x),
+                verify.map_or(TritonArg::None, |v| TritonArg::Tensor(&v.num_accepted)),
+                verify.map_or(TritonArg::None, |v| TritonArg::Tensor(&v.query_start_loc)),
+                TritonArg::Tensor(x),
                 TritonArg::Int(batch),
                 TritonArg::Int(dim),
                 TritonArg::Int(seqlen),
                 TritonArg::Int(state_len),
                 TritonArg::Int(num_cache_lines),
-                TritonArg::Int(stride(&x, 0)?),
-                TritonArg::Int(stride(&x, 1)?),
-                TritonArg::Int(stride(&x, 2)?),
+                TritonArg::Int(stride_seq),
+                TritonArg::Int(stride_dim),
+                TritonArg::Int(stride_token),
                 TritonArg::Int(stride(&weight, 0)?),
                 TritonArg::Int(stride(&weight, 1)?),
                 TritonArg::Int(stride(&state.conv, 0)?),
                 TritonArg::Int(stride(&state.conv, 1)?),
                 TritonArg::Int(stride(&state.conv, 2)?),
                 TritonArg::Int(stride(indices, 0)?),
-                TritonArg::Int(stride(&x, 0)?),
-                TritonArg::Int(stride(&x, 1)?),
-                TritonArg::Int(stride(&x, 2)?),
+                TritonArg::Int(stride_seq),
+                TritonArg::Int(stride_dim),
+                TritonArg::Int(stride_token),
                 TritonArg::Int(NULL_BLOCK_ID),
+                // HAS_BIAS, KERNEL_WIDTH, SILU_ACTIVATION, IS_VARLEN,
+                // IS_SPEC_DECODING, NP2_STATELEN, HAS_NULL_BLOCK
                 TritonArg::Bool(false),
                 TritonArg::Int(d.conv_kernel),
                 TritonArg::Bool(self.conv_silu),
-                TritonArg::Bool(false),
-                TritonArg::Bool(false),
+                TritonArg::Bool(verify.is_some()),
+                TritonArg::Bool(verify.is_some()),
                 TritonArg::Int(next_power_of_2(state_len)),
                 TritonArg::Bool(true),
                 TritonArg::Int(CONV_BLOCK_N),

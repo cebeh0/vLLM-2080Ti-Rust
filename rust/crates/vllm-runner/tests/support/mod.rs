@@ -9,13 +9,15 @@
 // Each test binary uses a subset of these helpers.
 #![allow(dead_code)]
 
+pub mod tape;
+
 use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use vllm_loader::SafetensorsFile;
-use vllm_model::model::{LOGITS_PROCESSOR, TEXT_MODEL};
+use vllm_model::model::{EMBED_TOKENS, LOGITS_PROCESSOR, TEXT_MODEL};
 use vllm_model::ops;
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::{Route, FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, NVFP4_KV};
@@ -299,10 +301,24 @@ impl Position {
             return;
         }
         let file = files.remove(occurrence);
+        if module == TEXT_MODEL && file.tensors().len() != outputs.len() {
+            self.problems.push(format!(
+                "{} {module}: {} outputs, the tape dumped {}",
+                self.what(),
+                outputs.len(),
+                file.tensors().len()
+            ));
+            return;
+        }
         for (i, t) in outputs.iter().enumerate() {
-            let what = format!("{} {module} out.{i}", self.what());
-            if let Some(mismatch) = common::compare_with_dump(&what, t, &file, &format!("out.{i}"))
-            {
+            // The text model returns its hidden states and, with a draft
+            // model, the list of the auxiliary ones.
+            let key = match i {
+                1.. if module == TEXT_MODEL => format!("out.1.{}", i - 1),
+                _ => format!("out.{i}"),
+            };
+            let what = format!("{} {module} {key}", self.what());
+            if let Some(mismatch) = common::compare_with_dump(&what, t, &file, &key) {
                 self.problems.push(mismatch);
             }
         }
@@ -326,10 +342,13 @@ impl Position {
                 }
             }
             Some((dumps, sample)) => {
+                // The draft model runs after the sampling and embeds its
+                // tokens with the target's embedding.
+                let sample = sample.files.iter().filter(|(_, m, _)| m != EMBED_TOKENS);
                 let mut expected: Vec<&str> = dumps
                     .files
                     .iter()
-                    .chain(&sample.files)
+                    .chain(sample)
                     .map(|(_, module, _)| module.as_str())
                     .filter(|m| *m != TOPK_DUMP && *m != ROOT)
                     .collect();

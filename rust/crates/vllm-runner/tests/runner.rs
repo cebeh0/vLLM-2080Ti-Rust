@@ -253,6 +253,7 @@ fn reproduce(name: &str, tape: TapeRoute, reference: Reference) {
             devices: &DEVICES,
             route: tape.route,
             images: None,
+            draft: None,
         };
         let rank = group.rank();
         let route = setup.route_sampling()?;

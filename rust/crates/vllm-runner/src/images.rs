@@ -120,7 +120,6 @@ struct Placed {
 #[derive(Debug)]
 pub(crate) struct RequestImages {
     images: Vec<Placed>,
-    pub positions: RequestPositions,
 }
 
 /// The vision tower and the embeddings it made.
@@ -143,13 +142,18 @@ impl<'m, 'w> Images<'m, 'w> {
             .ok_or_else(|| Error::new("an image for a runner without the vision tower"))
     }
 
-    /// The places of the images of a prompt of `prompt_len` tokens.
-    pub fn of_request(&self, images: &[RequestImage], prompt_len: i64) -> Result<RequestImages> {
+    /// The places of the images of a prompt of `prompt_len` tokens, and the
+    /// positions of the prompt with them.
+    pub fn of_request(
+        &self,
+        images: &[RequestImage],
+        prompt_len: i64,
+    ) -> Result<(RequestImages, RequestPositions)> {
         if images.is_empty() {
-            return Ok(RequestImages {
-                images: Vec::new(),
-                positions: RequestPositions::text(),
-            });
+            return Ok((
+                RequestImages { images: Vec::new() },
+                RequestPositions::text(),
+            ));
         }
         let tower = self.tower()?;
         let merge = tower.config().spatial_merge_size;
@@ -176,10 +180,10 @@ impl<'m, 'w> Images<'m, 'w> {
                 width: width / merge,
             });
         }
-        Ok(RequestImages {
-            images: placed,
-            positions: RequestPositions::new(&places)?,
-        })
+        Ok((
+            RequestImages { images: placed },
+            RequestPositions::new(&places)?,
+        ))
     }
 
     /// An image of `grid` patches with nothing on it (`_get_dummy_images`).

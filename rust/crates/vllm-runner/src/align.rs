@@ -19,20 +19,30 @@
 //!
 //! Both kernels read per-slot buffers on the device: the column of each slot
 //! (`_mamba_state_idx_gpu`), the source column and token bias the
-//! preprocess kernel leaves for the copy, the accepted tokens (always 1
-//! without speculative decoding), the computed tokens of each slot and each
-//! state group's per-slot block table (`BlockTables.block_tables[gid]`, of
-//! width `cdiv(max_model_len, block_size)`). The copy metadata lists every
+//! preprocess kernel leaves for the copy, the accepted tokens
+//! ([`AcceptedTokens`]), the computed tokens of each slot and each state
+//! group's per-slot block table (`BlockTables.block_tables[gid]`, of width
+//! `cdiv(max_model_len, block_size)` and a column more per draft of a
+//! step). The copy metadata lists every
 //! state of every layer of the state groups as `_populate_metadata` does:
 //! groups in order, each group's layers, then the layer's states (the GDN
 //! conv and SSM states, the PLE conv state).
 //!
-//! After sampling the reference launches `_fill_num_accepted_kernel` (or
-//! `_scatter_num_accepted_kernel`) and `postprocess_mamba_fused_kernel`.
-//! Without speculative decoding both leave every buffer as it was: the
-//! accepted tokens stay 1, and the postprocess kernel copies only when the
-//! running state ends before the aligned position, which needs accepted
-//! draft tokens. The port does not launch them.
+//! With speculative decoding a request's step leaves a state per token
+//! ([`vllm_model::drafts`]): the SSM states in the blocks from its column
+//! on, the conv histories as one window with a row more per token. The next
+//! step finds the state after the accepted tokens `accepted - 1` further
+//! on, as does the copy to another column, after which the count is 1
+//! again. When the accepted tokens reach or pass a block boundary,
+//! `postprocess_mamba_fused_kernel` copies the state at that boundary to
+//! the block that ends there, for the prefix cache: no later step would
+//! leave it, since the next one starts behind it.
+//!
+//! Without speculative decoding the reference launches
+//! `_fill_num_accepted_kernel` and the postprocess kernel after sampling as
+//! well. Both then leave every buffer as it was: the accepted tokens stay
+//! 1, and a request that ends a block already has its state there. The
+//! port launches them only with drafts.
 
 use vllm_model::model::MixerCache;
 use vllm_model::{ops, Runtime};
@@ -43,6 +53,9 @@ use crate::kv_cache::{GroupRole, KvCache};
 
 const PREPROCESS: &str = "vllm.v1.worker.mamba_utils.preprocess_mamba_align_fused_kernel";
 const PRECOPY: &str = "vllm.v1.worker.mamba_utils.precopy_mamba_align_fused_kernel";
+const POSTPROCESS: &str = "vllm.v1.worker.mamba_utils.postprocess_mamba_fused_kernel";
+const SCATTER_ACCEPTED: &str =
+    "vllm.v1.worker.gpu.model_states.mamba_hybrid._scatter_num_accepted_kernel";
 /// `block = 256` of `preprocess_state`.
 const PREPROCESS_BLOCK: i64 = 256;
 /// `COPY_BLOCK_SIZE=1024` of `run_fused_precopy`.
@@ -64,6 +77,81 @@ fn to_i64(v: usize, what: &str) -> Result<i64> {
 /// Python's `a // b` for a positive `b`.
 fn floor_div(a: i64, b: i64) -> i64 {
     a.div_euclid(b)
+}
+
+/// The int64 `[batch]` slots of a batch's requests on the device
+/// (`idx_mapping`).
+pub fn idx_mapping(slots: &[usize], device: Device) -> Result<Tensor> {
+    let slots = slots
+        .iter()
+        .map(|&s| to_i64(s, "slot"))
+        .collect::<Result<Vec<_>>>()?;
+    Tensor::from_slice(&slots, &[to_i64(slots.len(), "requests")?], device)
+}
+
+fn write_slot(buffer: &Tensor, slot: usize, value: i32) -> Result<()> {
+    let device = buffer.device()?;
+    let at = to_i64(slot, "slot")?;
+    ops::copy_(
+        &ops::narrow(buffer, 0, at, 1)?,
+        &Tensor::from_slice(&[value], &[1], device)?,
+        false,
+    )
+}
+
+/// `num_accepted_tokens_gpu`: per slot how many tokens the request's last
+/// step kept, 1 before its first and always without speculative decoding.
+/// The state after `n` kept tokens lies `n - 1` behind the first.
+#[derive(Debug)]
+pub struct AcceptedTokens {
+    counts: Tensor,
+}
+
+impl AcceptedTokens {
+    pub fn new(max_reqs: usize, device: Device) -> Result<Self> {
+        Ok(Self {
+            counts: ops::full(&[to_i64(max_reqs, "slots")?], 1.0, DType::I32, device)?,
+        })
+    }
+
+    /// `add_request`: a new request has no accepted drafts.
+    pub fn reset(&self, slot: usize) -> Result<()> {
+        write_slot(&self.counts, slot, 1)
+    }
+
+    /// The counts of a batch, int32 `[batch]` in its order.
+    pub fn of_batch(&self, idx_mapping: &Tensor) -> Result<Tensor> {
+        ops::index(&self.counts, &[Some(idx_mapping)])
+    }
+
+    /// `_scatter_num_accepted_kernel`: keeps the tokens each request of the
+    /// batch sampled (int32 `[batch]`), at least 1: a chunk that does not
+    /// end its prompt samples none.
+    pub fn store(&self, rt: &Runtime, idx_mapping: &Tensor, num_sampled: &Tensor) -> Result<()> {
+        let rows = u32::try_from(idx_mapping.numel()?)
+            .map_err(|_| Error::new("more requests than a kernel grid holds"))?;
+        if num_sampled.dtype()? != DType::I32 || num_sampled.numel()? != i64::from(rows) {
+            return Err(Error::new(format!(
+                "accepted tokens {:?} {:?} of {rows} requests",
+                num_sampled.dtype()?,
+                num_sampled.sizes()?
+            )));
+        }
+        rt.triton(
+            SCATTER_ACCEPTED,
+            [rows, 1, 1],
+            &[
+                TritonArg::Tensor(idx_mapping),
+                TritonArg::Tensor(num_sampled),
+                TritonArg::Tensor(&self.counts),
+            ],
+        )
+    }
+
+    /// Every slot's count, read back (for tests).
+    pub fn to_vec(&self) -> Result<Vec<i32>> {
+        self.counts.to_vec::<i32>()
+    }
 }
 
 /// One state of one layer in the copy metadata.
@@ -175,7 +263,9 @@ impl CopyMetadata {
 pub struct AlignStates {
     block_size: i64,
     max_reqs: usize,
-    /// `cdiv(max_model_len, block_size)`: the columns of a block table.
+    /// The columns of a block table ([`KvLayout::table_width_of`]).
+    ///
+    /// [`KvLayout::table_width_of`]: crate::kv_cache::KvLayout::table_width_of
     width: usize,
     /// The KV-cache groups of the states (GDN and PLE), in group order.
     groups: Vec<usize>,
@@ -186,10 +276,11 @@ pub struct AlignStates {
     /// `_mamba_src_col_gpu` and `_mamba_src_off_gpu`.
     src_col: Tensor,
     src_off: Tensor,
-    /// `num_accepted_tokens_gpu`.
-    num_accepted: Tensor,
-    /// `req_states.num_computed_tokens.gpu`: each slot's computed tokens
-    /// before the step.
+    /// `num_accepted_tokens_snapshot`, which the postprocess kernel reads
+    /// while it resets counts.
+    accepted_snapshot: Tensor,
+    /// `req_states.num_computed_tokens.gpu`: each slot's computed tokens,
+    /// written for the kernel about to run.
     num_computed: Tensor,
     copies: CopyMetadata,
 }
@@ -221,8 +312,13 @@ impl AlignStates {
                  {max_reqs} slots and groups {groups:?}"
             )));
         }
-        let width = usize::try_from((max_model_len + block_size - 1) / block_size)
-            .map_err(|_| Error::new("negative table width"))?;
+        if max_model_len != layout.max_model_len {
+            return Err(Error::new(format!(
+                "align states for max_model_len {max_model_len} on a layout for {}",
+                layout.max_model_len
+            )));
+        }
+        let width = layout.table_width_of(groups[0]);
         let reqs = to_i64(max_reqs, "slots")?;
         let tables = groups
             .iter()
@@ -268,7 +364,7 @@ impl AlignStates {
             state_idx: ops::full(&[reqs], 0.0, DType::I32, device)?,
             src_col: ops::full(&[reqs], f64::from(FRESH), DType::I32, device)?,
             src_off: ops::full(&[reqs], 0.0, DType::I32, device)?,
-            num_accepted: ops::full(&[reqs], 1.0, DType::I32, device)?,
+            accepted_snapshot: ops::full(&[reqs], 1.0, DType::I32, device)?,
             num_computed: ops::full(&[reqs], 0.0, DType::I32, device)?,
             tables,
             copies,
@@ -286,22 +382,65 @@ impl AlignStates {
         floor_div(tokens - 1, self.block_size)
     }
 
-    /// `add_request`: the slot's accepted tokens become 1 and its column
-    /// that of the request's computed tokens (prefix-cache hits).
+    /// `add_request`: the slot's column becomes that of the request's
+    /// computed tokens (prefix-cache hits).
     pub fn add_request(&self, slot: usize, num_computed_tokens: i64) -> Result<()> {
         let column = to_i32(self.column(num_computed_tokens), "state column")?;
-        self.write_slot(&self.num_accepted, slot, 1)?;
-        self.write_slot(&self.state_idx, slot, column)
+        write_slot(&self.state_idx, slot, column)
     }
 
-    fn write_slot(&self, buffer: &Tensor, slot: usize, value: i32) -> Result<()> {
-        let device = buffer.device()?;
-        let at = to_i64(slot, "slot")?;
+    /// Puts each batch request's computed tokens in its slot of
+    /// `num_computed`; no kernel reads the other slots.
+    fn write_computed(&self, slots: &[usize], computed: &[i64], device: Device) -> Result<()> {
+        if slots.len() != computed.len() {
+            return Err(Error::new(format!(
+                "computed tokens of {} requests for {} slots",
+                computed.len(),
+                slots.len()
+            )));
+        }
+        let mut values = vec![0i32; self.max_reqs];
+        for (&slot, &tokens) in slots.iter().zip(computed) {
+            let entry = values
+                .get_mut(slot)
+                .ok_or_else(|| Error::new(format!("slot {slot} of {}", self.max_reqs)))?;
+            *entry = to_i32(tokens, "computed tokens")?;
+        }
         ops::copy_(
-            &ops::narrow(buffer, 0, at, 1)?,
-            &Tensor::from_slice(&[value], &[1], device)?,
+            &self.num_computed,
+            &Tensor::from_slice(&values, &[to_i64(self.max_reqs, "slots")?], device)?,
             false,
         )
+    }
+
+    /// The grid of a state copy: requests, states, tiles.
+    fn copy_grid(&self, num_reqs: i64) -> Result<[u32; 3]> {
+        let grid = |v: i64, what: &str| {
+            u32::try_from(v).map_err(|_| Error::new(format!("state copy grid of {v} {what}")))
+        };
+        Ok([
+            grid(num_reqs, "requests")?,
+            grid(self.copies.num_states, "states")?,
+            grid(TEMPORAL_TILES, "tiles")?,
+        ])
+    }
+
+    /// The copy metadata as the copy kernels take it, from the block table
+    /// pointers to the dim-first rows.
+    fn copy_args(&self) -> Result<[TritonArg<'_>; 10]> {
+        let copies = &self.copies;
+        Ok([
+            TritonArg::Tensor(&copies.block_table_ptrs),
+            TritonArg::Int(to_i64(self.width, "width")?),
+            TritonArg::Tensor(&copies.base_addrs),
+            TritonArg::Tensor(&copies.block_strides),
+            TritonArg::Tensor(&copies.elem_sizes),
+            TritonArg::Tensor(&copies.inner_sizes),
+            TritonArg::Tensor(&copies.conv_widths),
+            TritonArg::Tensor(&copies.group_indices),
+            TritonArg::Tensor(&copies.dim_row_count),
+            TritonArg::Tensor(&copies.dim_row_stride),
+        ])
     }
 
     /// `BlockTables.append_block_ids` for the state groups: writes the
@@ -335,46 +474,35 @@ impl AlignStates {
     }
 
     /// `preprocess_state`: advances the column of each request of the batch
-    /// (`slots` in batch order, `computed` the tokens each slot computed
-    /// before the step) and copies the states that change block.
-    /// `query_start_loc` is the batch's int32 `[>= batch + 1]` offsets.
+    /// (`slots` in batch order, `computed` the tokens each computed before
+    /// the step) and copies the states that change block; their accepted
+    /// tokens become 1. `query_start_loc` is the batch's int32
+    /// `[>= batch + 1]` offsets, `idx_mapping` that of `slots`.
     pub fn preprocess(
         &self,
         rt: &Runtime,
-        slots: &[(usize, i64)],
+        accepted: &AcceptedTokens,
+        slots: &[usize],
+        computed: &[i64],
+        idx_mapping: &Tensor,
         query_start_loc: &Tensor,
     ) -> Result<()> {
         if slots.is_empty() {
             return Ok(());
         }
-        let device = rt.device();
-        let mut computed = vec![0i32; self.max_reqs];
-        let mut idx_mapping = Vec::with_capacity(slots.len());
-        for &(slot, num_computed) in slots {
-            let entry = computed
-                .get_mut(slot)
-                .ok_or_else(|| Error::new(format!("slot {slot} of {}", self.max_reqs)))?;
-            *entry = to_i32(num_computed, "computed tokens")?;
-            idx_mapping.push(to_i64(slot, "slot")?);
-        }
+        self.write_computed(slots, computed, rt.device())?;
         let num_reqs = to_i64(slots.len(), "requests")?;
-        ops::copy_(
-            &self.num_computed,
-            &Tensor::from_slice(&computed, &[to_i64(self.max_reqs, "slots")?], device)?,
-            false,
-        )?;
-        let idx_mapping = Tensor::from_slice(&idx_mapping, &[num_reqs], device)?;
         let blocks = u32::try_from((num_reqs + PREPROCESS_BLOCK - 1) / PREPROCESS_BLOCK)
             .map_err(|_| Error::new("preprocess grid"))?;
         rt.triton(
             PREPROCESS,
             [blocks, 1, 1],
             &[
-                TritonArg::Tensor(&idx_mapping),
+                TritonArg::Tensor(idx_mapping),
                 TritonArg::Tensor(&self.state_idx),
                 TritonArg::Tensor(&self.num_computed),
                 TritonArg::Tensor(query_start_loc),
-                TritonArg::Tensor(&self.num_accepted),
+                TritonArg::Tensor(&accepted.counts),
                 TritonArg::Tensor(&self.src_col),
                 TritonArg::Tensor(&self.src_off),
                 TritonArg::Int(num_reqs),
@@ -384,42 +512,72 @@ impl AlignStates {
             ],
         )?;
         // run_fused_precopy
-        let grid = |v: i64, what: &str| {
-            u32::try_from(v).map_err(|_| Error::new(format!("precopy grid {what} {v}")))
-        };
-        let stride_req = to_i64(self.width, "width")?;
-        rt.triton(
-            PRECOPY,
-            [
-                grid(num_reqs, "requests")?,
-                grid(self.copies.num_states, "states")?,
-                grid(TEMPORAL_TILES, "tiles")?,
-            ],
-            &[
-                TritonArg::Tensor(&self.state_idx),
-                TritonArg::Tensor(&self.src_col),
-                TritonArg::Tensor(&self.src_off),
-                TritonArg::Tensor(&self.copies.block_table_ptrs),
-                TritonArg::Int(stride_req),
-                TritonArg::Tensor(&self.copies.base_addrs),
-                TritonArg::Tensor(&self.copies.block_strides),
-                TritonArg::Tensor(&self.copies.elem_sizes),
-                TritonArg::Tensor(&self.copies.inner_sizes),
-                TritonArg::Tensor(&self.copies.conv_widths),
-                TritonArg::Tensor(&self.copies.group_indices),
-                TritonArg::Tensor(&self.copies.dim_row_count),
-                TritonArg::Tensor(&self.copies.dim_row_stride),
-                TritonArg::Tensor(&idx_mapping),
-                TritonArg::Int(num_reqs),
-                TritonArg::Int(COPY_BLOCK_SIZE),
-                // CONV_STATE_DIM_FIRST: the routes store SD conv states.
-                TritonArg::Bool(false),
-                TritonArg::Bool(true),
-                // ZERO_TEMPORAL_TOKEN_BIAS
-                TritonArg::Bool(false),
-                TritonArg::Int(TEMPORAL_TILES),
-            ],
-        )
+        let mut args = vec![
+            TritonArg::Tensor(&self.state_idx),
+            TritonArg::Tensor(&self.src_col),
+            TritonArg::Tensor(&self.src_off),
+        ];
+        args.extend(self.copy_args()?);
+        args.extend([
+            TritonArg::Tensor(idx_mapping),
+            TritonArg::Int(num_reqs),
+            TritonArg::Int(COPY_BLOCK_SIZE),
+            // CONV_STATE_DIM_FIRST: the routes store SD conv states.
+            TritonArg::Bool(false),
+            // HAS_IDX_MAPPING
+            TritonArg::Bool(true),
+            // ZERO_TEMPORAL_TOKEN_BIAS
+            TritonArg::Bool(false),
+            TritonArg::Int(TEMPORAL_TILES),
+        ]);
+        rt.triton(PRECOPY, self.copy_grid(num_reqs)?, &args)
+    }
+
+    /// `run_fused_postprocess_align`, after a step's accepted tokens are
+    /// stored: a request of the batch whose accepted tokens reached or
+    /// passed a block boundary gets the state at that boundary into the
+    /// block that ends there. `computed` are the tokens each request has
+    /// computed with the step.
+    pub fn postprocess(
+        &self,
+        rt: &Runtime,
+        accepted: &AcceptedTokens,
+        slots: &[usize],
+        computed: &[i64],
+        idx_mapping: &Tensor,
+    ) -> Result<()> {
+        if slots.is_empty() {
+            return Ok(());
+        }
+        self.write_computed(slots, computed, rt.device())?;
+        let num_reqs = to_i64(slots.len(), "requests")?;
+        // The kernel resets counts other programs still read.
+        ops::copy_(&self.accepted_snapshot, &accepted.counts, false)?;
+        let mut args = vec![
+            TritonArg::Tensor(&self.accepted_snapshot),
+            TritonArg::Tensor(&self.state_idx),
+            // num_scheduled_tokens, unused with PRECOMPUTED_NEW_COMPUTED
+            TritonArg::None,
+            TritonArg::Tensor(&self.num_computed),
+            // num_draft_tokens, unused as well
+            TritonArg::None,
+        ];
+        args.extend(self.copy_args()?);
+        args.extend([
+            TritonArg::Tensor(&accepted.counts),
+            TritonArg::Tensor(idx_mapping),
+            TritonArg::Int(num_reqs),
+            TritonArg::Int(self.block_size),
+            TritonArg::Int(COPY_BLOCK_SIZE),
+            // CONV_STATE_DIM_FIRST, HAS_IDX_MAPPING,
+            // PRECOMPUTED_NEW_COMPUTED, SKIP_TEMPORAL_STATE_COPY
+            TritonArg::Bool(false),
+            TritonArg::Bool(true),
+            TritonArg::Bool(true),
+            TritonArg::Bool(false),
+            TritonArg::Int(TEMPORAL_TILES),
+        ]);
+        rt.triton(POSTPROCESS, self.copy_grid(num_reqs)?, &args)
     }
 
     /// The state columns of the slots, read back (for tests).

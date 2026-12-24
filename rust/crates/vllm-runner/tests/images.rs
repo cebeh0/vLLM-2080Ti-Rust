@@ -304,6 +304,7 @@ fn engine_answers_the_chats_with_images_of_the_tape() {
             devices: &DEVICES,
             route,
             images,
+            draft: None,
         };
         let sampling = setup.route_sampling()?;
         let mut steps = VecDeque::new();

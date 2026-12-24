@@ -653,6 +653,8 @@ impl<E: StepExecutor> EngineCore<E> {
             new,
             cached,
             num_scheduled_tokens,
+            // Refused above.
+            num_draft_tokens: Vec::new(),
             finished: out.finished_req_ids.iter().cloned().collect(),
             preempted: out.preempted_req_ids.iter().cloned().collect(),
             zero_block_ids: Some(zero_block_ids),

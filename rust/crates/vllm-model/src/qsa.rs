@@ -72,9 +72,6 @@ const EXPAND_INDICES: &str =
 /// The cache dtype string `reshape_and_cache_flash` gets: the route's
 /// `--kv-cache-dtype fp8`, e4m3 bytes in uint8 storage.
 const FP8_CACHE_DTYPE: &str = "fp8";
-/// `_max_decode_query_len = 1 + num_speculative_tokens`, without
-/// speculative decoding.
-const MAX_DECODE_QUERY_LEN: i64 = 1;
 /// `_TOPK_WORKSPACE_BYTES`.
 const TOPK_WORKSPACE_BYTES: i64 = 1024 * 1024;
 /// `_DECODE_BLOCK_N`.
@@ -588,19 +585,22 @@ pub struct QsaRequest<'a> {
     pub ring_block: i32,
 }
 
-/// `split_decodes_and_prefills(decode_threshold=1, require_uniform=True)`
-/// of the QSA builders over the query lengths in batch order: all requests
-/// when none has more than one token, none when the first has, else the
-/// requests before the first whose length differs from the first's (and is
-/// not 0).
-fn qsa_leading_decodes(query_lens: &[i64]) -> usize {
+/// `split_decodes_and_prefills(decode_threshold, require_uniform=True)` of
+/// the QSA builders over the query lengths in batch order, with the
+/// threshold `1 + num_speculative_tokens`: none when the first request has
+/// more tokens than that, else the requests before the first whose length
+/// differs from the first's (and is not 0). Without speculative decoding
+/// also all requests when none has more than one token. The split goes by
+/// length alone: with drafts a prompt of up to eight tokens counts as a
+/// decode here.
+fn qsa_leading_decodes(query_lens: &[i64], decode_threshold: i64) -> usize {
     let Some(&first) = query_lens.first() else {
         return 0;
     };
-    if query_lens.iter().all(|&l| l <= 1) {
+    if decode_threshold <= 1 && query_lens.iter().all(|&l| l <= decode_threshold) {
         return query_lens.len();
     }
-    if first > 1 {
+    if first > decode_threshold {
         return 0;
     }
     query_lens
@@ -617,6 +617,8 @@ fn qsa_leading_decodes(query_lens: &[i64]) -> usize {
 #[derive(Debug)]
 pub struct QsaMetadata {
     num_tokens: i64,
+    /// `_max_decode_query_len`.
+    max_decode_query_len: i64,
     max_query_len: i64,
     max_seq_len: i64,
     /// The leading decode requests ([`qsa_leading_decodes`]), their tokens
@@ -650,13 +652,66 @@ pub struct QsaMetadata {
     visible_blocks: Tensor,
 }
 
+/// What speculative decoding changes in the QSA metadata of a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QsaDrafts {
+    /// `num_speculative_tokens`: a decode has up to one token more.
+    pub num_spec_tokens: i64,
+    /// The longest request after the step as the scheduler counts it
+    /// (`seq_lens_cpu_upper_bound`), which takes the drafts of the step
+    /// before for accepted. It bounds the columns the prefill scores span.
+    pub max_seq_len: i64,
+}
+
 impl QsaMetadata {
+    /// The metadata of a step without speculative decoding.
     pub fn new(
         requests: &[QsaRequest<'_>],
         layout: &QsaCacheLayout,
         dims: &QsaDims,
         compressed: &CompressedPages,
         block_table_width: i64,
+        device: Device,
+    ) -> Result<Self> {
+        Self::build(
+            requests,
+            layout,
+            dims,
+            compressed,
+            block_table_width,
+            None,
+            device,
+        )
+    }
+
+    /// The metadata of a step with speculative decoding.
+    pub fn with_drafts(
+        requests: &[QsaRequest<'_>],
+        layout: &QsaCacheLayout,
+        dims: &QsaDims,
+        compressed: &CompressedPages,
+        block_table_width: i64,
+        drafts: QsaDrafts,
+        device: Device,
+    ) -> Result<Self> {
+        Self::build(
+            requests,
+            layout,
+            dims,
+            compressed,
+            block_table_width,
+            Some(drafts),
+            device,
+        )
+    }
+
+    fn build(
+        requests: &[QsaRequest<'_>],
+        layout: &QsaCacheLayout,
+        dims: &QsaDims,
+        compressed: &CompressedPages,
+        block_table_width: i64,
+        drafts: Option<QsaDrafts>,
         device: Device,
     ) -> Result<Self> {
         if requests.is_empty() {
@@ -740,11 +795,21 @@ impl QsaMetadata {
         }
         let n = slots.len() as i64;
         let query_lens: Vec<i64> = requests.iter().map(|r| r.query_len).collect();
-        let num_decodes = qsa_leading_decodes(&query_lens);
+        let max_decode_query_len = 1 + drafts.map_or(0, |d| d.num_spec_tokens);
+        if let Some(drafts) = drafts {
+            if drafts.num_spec_tokens <= 0 || drafts.max_seq_len < max_seq_len {
+                return Err(Error::new(format!(
+                    "QSA step of {max_seq_len} tokens with {drafts:?}"
+                )));
+            }
+            max_seq_len = drafts.max_seq_len;
+        }
+        let num_decodes = qsa_leading_decodes(&query_lens, max_decode_query_len);
         let num_decode_tokens: i64 = query_lens[..num_decodes].iter().sum();
         let decode_query_len = if num_decodes > 0 { query_lens[0] } else { 0 };
         Ok(Self {
             num_tokens: n,
+            max_decode_query_len,
             max_query_len,
             max_seq_len,
             num_decodes: num_decodes as i64,
@@ -1814,7 +1879,7 @@ impl<'w> QsaLayer<'w> {
             logical_indices: selected,
             block_table: &meta.block_table,
             token_to_req: &meta.token_to_req,
-            use_prefill_config: meta.max_query_len > MAX_DECODE_QUERY_LEN,
+            use_prefill_config: meta.max_query_len > meta.max_decode_query_len,
             k_scale: self.k_scale,
             v_scale: self.v_scale,
         };
@@ -1864,7 +1929,8 @@ pub struct SparseAttention<'a> {
     pub logical_indices: &'a Tensor,
     pub block_table: &'a Tensor,
     pub token_to_req: &'a Tensor,
-    /// `max_query_len > 1`: steers the top of `_select_config`.
+    /// `max_query_len > _max_decode_query_len`: steers the top of
+    /// `_select_config`.
     pub use_prefill_config: bool,
     /// `_k_scale_float` and `_v_scale_float` (unused for nvfp4).
     pub k_scale: f64,
@@ -2174,13 +2240,22 @@ mod tests {
 
     #[test]
     fn decodes_lead_like_the_uniform_split() {
-        assert_eq!(qsa_leading_decodes(&[1, 1, 1]), 3);
-        assert_eq!(qsa_leading_decodes(&[1, 28, 35]), 1);
-        assert_eq!(qsa_leading_decodes(&[1, 1, 1, 47]), 3);
-        assert_eq!(qsa_leading_decodes(&[34]), 0);
-        assert_eq!(qsa_leading_decodes(&[28, 1]), 0);
+        assert_eq!(qsa_leading_decodes(&[1, 1, 1], 1), 3);
+        assert_eq!(qsa_leading_decodes(&[1, 28, 35], 1), 1);
+        assert_eq!(qsa_leading_decodes(&[1, 1, 1, 47], 1), 3);
+        assert_eq!(qsa_leading_decodes(&[34], 1), 0);
+        assert_eq!(qsa_leading_decodes(&[28, 1], 1), 0);
         // A whole one-token prompt counts as a decode here.
-        assert_eq!(qsa_leading_decodes(&[1]), 1);
+        assert_eq!(qsa_leading_decodes(&[1], 1), 1);
+        // With seven drafts: requests of eight tokens lead, alone or before
+        // a prompt; equal short prompts count as decodes, unequal ones only
+        // up to the first that differs.
+        assert_eq!(qsa_leading_decodes(&[8, 8, 8], 8), 3);
+        assert_eq!(qsa_leading_decodes(&[8, 8, 1500], 8), 2);
+        assert_eq!(qsa_leading_decodes(&[8, 1, 71], 8), 1);
+        assert_eq!(qsa_leading_decodes(&[5], 8), 1);
+        assert_eq!(qsa_leading_decodes(&[1, 5], 8), 1);
+        assert_eq!(qsa_leading_decodes(&[28, 32], 8), 0);
     }
 
     /// The configurations the tape runs recorded for layer 3 (2051 columns).

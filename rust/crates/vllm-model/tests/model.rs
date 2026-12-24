@@ -262,7 +262,10 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
             dcp: None,
             images: &[],
         };
-        let hidden = model.forward(&rt, &comm, &caches, &inputs).unwrap();
+        let hidden = model
+            .forward(&rt, &comm, &caches, &inputs)
+            .unwrap()
+            .hidden_states;
         result.problems.extend(common::compare_with_dump(
             &format!("rank {rank} {step} root out.0"),
             &hidden,

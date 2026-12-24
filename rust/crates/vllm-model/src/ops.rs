@@ -355,6 +355,29 @@ pub fn index(x: &Tensor, indices: &[Option<&Tensor>]) -> Result<Tensor> {
     )
 }
 
+/// `x.index_select(dim, index)`.
+pub fn index_select(x: &Tensor, dim: i64, index: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::index_select",
+        "",
+        &[Arg::Tensor(x), Arg::Int(dim), Arg::Tensor(index)],
+    )
+}
+
+/// `x.index_copy_(dim, index, source)`.
+pub fn index_copy_(x: &Tensor, dim: i64, index: &Tensor, source: &Tensor) -> Result<()> {
+    call_void(
+        "aten::index_copy_",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::Int(dim),
+            Arg::Tensor(index),
+            Arg::Tensor(source),
+        ],
+    )
+}
+
 /// `x.narrow(dim, start, length)`: a view.
 pub fn narrow(x: &Tensor, dim: i64, start: i64, length: i64) -> Result<Tensor> {
     call_tensor(

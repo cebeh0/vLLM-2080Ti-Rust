@@ -27,7 +27,7 @@ use crate::runner::{CachedRequest, NewRequest, StepPlan, ZeroBlocks};
 #[derive(Debug, Clone, PartialEq)]
 pub enum RankMessage {
     /// Run this step.
-    Step(StepPlan),
+    Step(Box<StepPlan>),
     /// The engine stopped: leave the loop.
     Shutdown,
 }
@@ -292,6 +292,11 @@ pub fn encode_step(plan: &StepPlan) -> Result<Vec<u8>> {
         w.str(id);
         w.i64(*n);
     }
+    w.len(plan.num_draft_tokens.len());
+    for (id, n) in &plan.num_draft_tokens {
+        w.str(id);
+        w.i64(*n);
+    }
     w.strs(&plan.finished);
     w.strs(&plan.preempted);
     match &plan.zero_block_ids {
@@ -350,6 +355,10 @@ impl RankMessage {
                 let num_scheduled_tokens = (0..n)
                     .map(|_| Ok((r.str()?, r.i64()?)))
                     .collect::<Result<_>>()?;
+                let n = r.len(16)?;
+                let num_draft_tokens = (0..n)
+                    .map(|_| Ok((r.str()?, r.i64()?)))
+                    .collect::<Result<_>>()?;
                 let finished = r.strs()?;
                 let preempted = r.strs()?;
                 let zero_block_ids = if !r.bool()? {
@@ -362,16 +371,17 @@ impl RankMessage {
                 let n = r.len(40)?;
                 let encode = (0..n).map(|_| read_encode(&mut r)).collect::<Result<_>>()?;
                 let free_images = r.strs()?.into_iter().map(Arc::from).collect();
-                Self::Step(StepPlan {
+                Self::Step(Box::new(StepPlan {
                     new,
                     cached,
                     num_scheduled_tokens,
+                    num_draft_tokens,
                     finished,
                     preempted,
                     zero_block_ids,
                     encode,
                     free_images,
-                })
+                }))
             }
             tag => return Err(Error::new(format!("a message of kind {tag} for a rank"))),
         };
@@ -446,7 +456,8 @@ mod tests {
                     new_block_ids: None,
                 },
             ],
-            num_scheduled_tokens: vec![("b".to_owned(), 1), ("a".to_owned(), 4096)],
+            num_scheduled_tokens: vec![("b".to_owned(), 8), ("a".to_owned(), 4096)],
+            num_draft_tokens: vec![("b".to_owned(), 7)],
             finished: vec!["x".to_owned(), String::new()],
             preempted: vec!["y".to_owned()],
             zero_block_ids: Some(ZeroBlocks::Shared(vec![5, 3])),
@@ -471,9 +482,9 @@ mod tests {
     #[test]
     fn plans_survive_the_trip_to_the_ranks() {
         for message in [
-            RankMessage::Step(plan()),
-            RankMessage::Step(plan_with_group_pools()),
-            RankMessage::Step(StepPlan::default()),
+            RankMessage::Step(Box::new(plan())),
+            RankMessage::Step(Box::new(plan_with_group_pools())),
+            RankMessage::Step(Box::default()),
             RankMessage::Shutdown,
         ] {
             let bytes = message.encode().unwrap();
@@ -483,7 +494,7 @@ mod tests {
 
     #[test]
     fn broken_plans_are_refused() {
-        let bytes = RankMessage::Step(plan()).encode().unwrap();
+        let bytes = RankMessage::Step(Box::new(plan())).encode().unwrap();
         for cut in [0, 1, 9, bytes.len() / 2, bytes.len() - 1] {
             assert!(RankMessage::decode(&bytes[..cut]).is_err(), "cut at {cut}");
         }
@@ -498,6 +509,6 @@ mod tests {
         // Ids beyond 32 bits cannot be sent.
         let mut wide = plan();
         wide.new[0].prefill_token_ids.push(1 << 40);
-        assert!(RankMessage::Step(wide).encode().is_err());
+        assert!(RankMessage::Step(Box::new(wide)).encode().is_err());
     }
 }

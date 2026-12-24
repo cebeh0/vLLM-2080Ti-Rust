@@ -240,7 +240,7 @@ impl StepExecutor for StandIn {
     fn execute(&mut self, plan: &StepPlan) -> Result<Vec<SampledRow>> {
         // What the other ranks get.
         let RankMessage::Step(plan) =
-            RankMessage::decode(&RankMessage::Step(plan.clone()).encode()?)?
+            RankMessage::decode(&RankMessage::Step(Box::new(plan.clone())).encode()?)?
         else {
             return Err(Error::new("a step became another message"));
         };
@@ -1162,6 +1162,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
             devices: &DEVICES,
             route,
             images: None,
+            draft: None,
         };
         let sampling = setup.route_sampling()?;
         let blocks = KvBlockCount::Measured {
@@ -1335,6 +1336,7 @@ fn ranks_measure_their_kv_blocks() {
                     devices: &DEVICES,
                     route,
                     images: Some(IMAGES),
+                    draft: None,
                 };
                 let measured = KvBlockCount::Measured {
                     gpu_memory_utilization: GPU_UTIL,

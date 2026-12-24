@@ -506,6 +506,7 @@ fn sweep(name: &str, route: Route, long: bool) {
             devices: &DEVICES,
             route,
             images: None,
+            draft: None,
         };
         let sampling = setup.route_sampling()?;
         let summary = setup.with_runner(|runner| {

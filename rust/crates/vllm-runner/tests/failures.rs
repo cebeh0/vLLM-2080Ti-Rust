@@ -46,6 +46,7 @@ fn fail(group: &ProcessGroup, failing: usize) -> Result<()> {
         devices: &DEVICES,
         route: FP8_KV,
         images: None,
+        draft: None,
     };
     setup.with_runner(|runner| {
         if group.rank() == failing {

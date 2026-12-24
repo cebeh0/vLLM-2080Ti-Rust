@@ -28,7 +28,7 @@ use vllm_sys::dist::{dcp_group_ranks, GroupCommunicator, ProcessGroup, TpCommuni
 use vllm_sys::{cuda, Device, Error, Result};
 
 use crate::images::ImageSettings;
-use crate::kv_cache::{KvCache, KvLayout, KvPlan};
+use crate::kv_cache::{KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
 use crate::request::RouteSampling;
 use crate::route::Route;
 use crate::runner::{profile_run_blocks, Runner, RunnerConfig};
@@ -87,6 +87,18 @@ pub struct RouteFiles {
     pub humming_aot: PathBuf,
 }
 
+/// What speculative decoding with a DFlash2 draft model asks of the target
+/// model's rank.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftSetup<'a> {
+    /// The drafts of a step and the draft model's K/V, which share the KV
+    /// cache with the target's.
+    pub kv: SpecKv,
+    /// The target's layers whose mixer inputs the draft model reads
+    /// ([`TextModel::with_aux_layers`]).
+    pub aux_layers: &'a [usize],
+}
+
 /// The settings of one rank; every rank uses the same ones.
 #[derive(Debug)]
 pub struct RankSetup<'a> {
@@ -100,6 +112,8 @@ pub struct RankSetup<'a> {
     /// The images the rank takes; without them it does not load the vision
     /// tower, as in the reference with a limit of 0.
     pub images: Option<ImageSettings>,
+    /// Speculative decoding, if the rank's requests get drafts.
+    pub draft: Option<DraftSetup<'a>>,
 }
 
 /// The TP communicator of this rank: NCCL, as in the reference. Ranks that
@@ -149,6 +163,14 @@ impl RankSetup<'_> {
                 reasoning: Some(ReasoningMarkers::qwen4(&self.files.model_dir)?),
             },
         })
+    }
+
+    /// What shapes the rank's KV cache: the route, and the draft model.
+    fn kv_settings(&self) -> KvSettings {
+        KvSettings {
+            spec: self.draft.map(|draft| draft.kv),
+            ..self.route.kv_settings()
+        }
     }
 
     /// How the route turns request bodies into sampling parameters.
@@ -274,7 +296,8 @@ impl RankSetup<'_> {
         let weights = ModelWeights::load(self.ckpt, self.config, tp, device, &repack)?;
         let rt = Runtime::new(device_index, &self.files.triton_aot)?;
         let dispatch = HummingDispatch::open(&kernels, &self.files.humming_aot)?;
-        let model = TextModel::new(self.config, tp, &weights, self.ckpt, &dispatch, &rt)?;
+        let model = TextModel::new(self.config, tp, &weights, self.ckpt, &dispatch, &rt)?
+            .with_aux_layers(self.draft.map_or(&[], |draft| draft.aux_layers))?;
         let vision = match self.images {
             None => None,
             Some(_) => {
@@ -287,8 +310,13 @@ impl RankSetup<'_> {
         let vision = (vision.as_ref())
             .map(|(config, weights)| VisionTower::new(config, tp, weights))
             .transpose()?;
-        let layout = KvLayout::new(self.config, tp, &self.route.kv_settings())?;
+        let layout = KvLayout::new(self.config, tp, &self.kv_settings())?;
         let config = self.runner_config()?;
+        if self.draft.is_some() && matches!(blocks, KvBlockCount::Measured { .. }) {
+            return Err(Error::new(
+                "the memory profile runs no draft model: its KV pool needs a fixed block count",
+            ));
+        }
         let (plan, profile) = match (self.route.kv_plan, blocks, init) {
             (plan, KvBlockCount::Route, _) => (plan, None),
             (KvPlan::Shared { .. }, KvBlockCount::Fixed(num_blocks), _) => {

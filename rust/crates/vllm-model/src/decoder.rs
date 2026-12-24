@@ -7,8 +7,10 @@
 //! the mixer, the MLP hyper-connection and the MoE block. The combine of a
 //! layer's output into the multi-stream state is delayed into the next
 //! layer's mix, so a layer passes on its state with the pending block output
-//! and injection. The route runs without HC or MoE sequence parallelism,
-//! DFlash auxiliary states, deepstack embeddings and the looped core.
+//! and injection. The input of a layer's mixer is what DFlash reads of the
+//! layer (`dflash_aux_states`); the text model keeps it for the layers the
+//! draft names. The route runs without HC or MoE sequence parallelism,
+//! deepstack embeddings and the looped core.
 
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{Error, Result, Tensor};
@@ -123,7 +125,8 @@ impl<'w> DecoderLayer<'w> {
     }
 
     /// The layer's forward. Returns the new state with this layer's MoE
-    /// output pending.
+    /// output pending, and appends the mixer's input `[tokens, hidden]` to
+    /// `aux`, if given.
     pub fn forward(
         &self,
         rt: &Runtime,
@@ -131,6 +134,7 @@ impl<'w> DecoderLayer<'w> {
         state: HcState,
         mixer_step: MixerStep<'_>,
         ple_step: Option<PleStep<'_>>,
+        aux: Option<&mut Vec<Tensor>>,
     ) -> Result<HcState> {
         let HcState {
             mut hidden_states,
@@ -169,6 +173,9 @@ impl<'w> DecoderLayer<'w> {
             )?,
             None => self.attn_hc.mix(rt, hidden_states)?,
         };
+        if let Some(aux) = aux {
+            aux.push(mixed.block_input.shallow_clone()?);
+        }
         let attn_out = match (&self.mixer, mixer_step) {
             (Mixer::Gdn(gdn), MixerStep::Gdn { state, meta }) => {
                 gdn.forward(rt, comm, &mixed.block_input, state, meta)?
