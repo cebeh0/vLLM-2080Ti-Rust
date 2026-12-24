@@ -25,6 +25,7 @@ pub use request::{
     RequestStatus, StopParams, StopReason,
 };
 pub use sched::{
-    CachedRequestData, EngineCoreOutput, ModelRunnerOutput, NewRequestData, SchedError, Scheduler,
-    SchedulerConfig, SchedulerOutput, SchedulerTotals,
+    CachedRequestData, DraftMetrics, DraftMetricsLevel, DraftTotals, EngineCoreOutput,
+    ModelRunnerOutput, NewRequestData, SchedError, Scheduler, SchedulerConfig, SchedulerOutput,
+    SchedulerTotals, SpecDecoding,
 };

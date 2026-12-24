@@ -181,6 +181,17 @@ pub const ROUTES: [Route; 9] = [
     FP8_KV, NVFP4_KV, INT4, SIM_TP4, FP8_KV_4X, FP8_KV_3X, FP8_KV_2X, FP8_KV_1X, INT4_ALIGN,
 ];
 
+/// The launcher's `LONG_PREFILL_TOKEN_THRESHOLD` with DFlash, unless the
+/// profile sets one: with more than one sequence a prefill gets at most this
+/// many tokens per step, so that the decodes next to it go on; 0 is off.
+pub fn dflash_long_prefill_token_threshold(max_num_seqs: usize, tp_size: usize) -> usize {
+    match (max_num_seqs, tp_size) {
+        (0 | 1, _) => 0,
+        (_, 0..=3) => 2560,
+        _ => 512,
+    }
+}
+
 impl Route {
     /// What the route sets of the KV cache's shape; the routes run without
     /// speculative decoding.
@@ -223,5 +234,15 @@ mod tests {
         assert_eq!(Route::named("fp8kv3x").unwrap(), FP8_KV_3X);
         assert_eq!(Route::named("fp8kv2x").unwrap(), FP8_KV_2X);
         assert!(Route::named("fp8").is_err());
+    }
+
+    #[test]
+    fn dflash_limits_long_prefills_next_to_other_requests() {
+        for tp_size in [1, 2, 4] {
+            assert_eq!(dflash_long_prefill_token_threshold(1, tp_size), 0);
+        }
+        assert_eq!(dflash_long_prefill_token_threshold(2, 2), 2560);
+        assert_eq!(dflash_long_prefill_token_threshold(4, 3), 2560);
+        assert_eq!(dflash_long_prefill_token_threshold(4, 4), 512);
     }
 }

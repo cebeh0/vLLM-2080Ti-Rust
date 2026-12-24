@@ -4,7 +4,7 @@
 
 //! Runs the port's scheduler through the reference's synthetic loads and
 //! compares every step with the reference's (`kernels-aot/golden/
-//! scheduler.py`, run `p5-scheduler-2`).
+//! scheduler.py`, run `p5-scheduler-2`; with DFlash2 `p6-scheduler`).
 //!
 //! The test drives the engine core's loop with two steps in flight against
 //! the driver's fake worker, as the golden did: requests arrive and are
@@ -12,24 +12,39 @@
 //! (from the request's seed and output index), and after every plan and
 //! every output the port's plan, outputs, queues, per-request counters and
 //! free blocks must equal the reference's. Nothing is taken from the
-//! golden but the loads; the port plans every step itself.
+//! golden but the loads, which say with DFlash2 also how many drafts each step
+//! accepts; the port plans every step itself.
 //!
 //! Needs `RUSTPORT_GOLDEN_DIR` (`scripts/cargo-in-reference.sh` sets it).
 
 mod common;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use common::sched::{
-    context, finished_status, outputs_json, plan_json, scheduler_config, state_json, Spec, Tally,
-    GROUP_POOL_ROUTES, GROUP_POOL_RUN, IMAGES_ROUTES, IMAGES_RUN, ROUTES, RUN,
+    context, finished_status, outputs_json, plan_json, scheduler_config, state_json, DraftWorker,
+    Spec, Tally, DRAFT_IMAGES_ROUTES, DRAFT_IMAGES_RUN, DRAFT_ROUTES, DRAFT_RUN, GROUP_POOL_ROUTES,
+    GROUP_POOL_RUN, IMAGES_ROUTES, IMAGES_RUN, ROUTES, RUN,
 };
 use common::{configs, golden_dir, group_counts, read_json, usize_of};
 use serde_json::{json, Value as Json};
 use vllm_core::{ModelRunnerOutput, RequestStatus, Scheduler, SchedulerOutput};
 
 /// Runs one scenario and compares it event by event.
+/// Whether two steps have the same outputs, whatever the order of the requests
+/// that end with an error at the end of it: the reference keeps these in a
+/// `set` of strings, whose order Python draws anew for each process.
+fn same_outputs(ours: &Json, reference: &Json) -> bool {
+    let sorted = |outputs: &Json| {
+        let mut outputs = outputs.as_array().unwrap().clone();
+        let first = (outputs.iter().rposition(|o| o[2] != "ERROR")).map_or(0, |at| at + 1);
+        outputs[first..].sort_by_key(|o| o[0].to_string());
+        outputs
+    };
+    sorted(ours) == sorted(reference)
+}
+
 fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
     let golden = read_json(path);
     let threshold = usize_of(&golden["threshold"]);
@@ -59,6 +74,9 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
     );
 
     let images = sched.encoder_cache().size() > 0;
+    let num_spec_tokens = sched.config().spec.as_ref().map(|spec| spec.num_tokens);
+    let drafts = num_spec_tokens.is_some();
+    let mut worker = DraftWorker::default();
     let specs: Vec<Spec> = golden["requests"]
         .as_array()
         .unwrap()
@@ -82,7 +100,7 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
         let ctx = context(path, next, ev);
         assert_eq!(ours["ev"], ev["ev"], "{ctx}: event kind");
         for (key, value) in ours.as_object().unwrap() {
-            if value != &ev[key] {
+            if value != &ev[key] && !(key == "outputs" && same_outputs(value, &ev[key])) {
                 panic!(
                     "{ctx}: {key} differs\n  port:      {value}\n  reference: {}",
                     ev[key]
@@ -147,8 +165,11 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
             let mut req_ids = Vec::new();
             let mut sampled = Vec::new();
             for (id, _) in &out.num_scheduled_tokens {
-                let req = sched.request(id).unwrap();
                 req_ids.push(id.clone());
+                if drafts {
+                    continue;
+                }
+                let req = sched.request(id).unwrap();
                 if req.is_prefill_chunk {
                     sampled.push(Vec::new());
                     continue;
@@ -156,8 +177,23 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
                 let k = req.num_output_tokens() + req.num_output_placeholders - 1;
                 sampled.push(vec![spec_of(id).token(k, stop_token, eos_token)]);
             }
+            if let Some(num_spec_tokens) = num_spec_tokens {
+                let accept = |id: &str, step: usize| {
+                    let pattern = &spec_of(id).accept;
+                    pattern[step % pattern.len()]
+                };
+                let token = |id: &str, k| spec_of(id).token(k, stop_token, eos_token);
+                sampled = worker.sample(&out, &sched, token, accept);
+                for (id, rows) in &out.num_scheduled_drafts {
+                    tally.cut_drafts += usize::from(*rows < num_spec_tokens);
+                    tally.padded += (out.scheduled_new_reqs.iter())
+                        .filter(|new| &new.req_id == id)
+                        .count();
+                }
+                tally.skipped_drafts += usize::from(out.skip_drafts && !req_ids.is_empty());
+            }
             check(json!({
-                "ev": "schedule", "step": step, "out": plan_json(&out, images),
+                "ev": "schedule", "step": step, "out": plan_json(&out, images, drafts),
                 "sampled": req_ids.iter().zip(&sampled).map(|(id, t)| json!([id, t])).collect::<Vec<_>>(),
                 "state": state_json(&sched),
             }));
@@ -189,10 +225,17 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
             break;
         }
         let (output, out, out_step) = queue.pop_back().unwrap();
+        let stale: HashSet<String> = (out.num_scheduled_tokens.iter())
+            .filter(|(id, _)| (sched.request(id)).is_some_and(|r| r.num_stale_output_tokens > 0))
+            .map(|(id, _)| id.clone())
+            .collect();
         let outputs = sched
             .update_from_output(&out, &output)
             .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        let outs = outputs_json(&outputs);
+        let outs = outputs_json(&outputs, drafts);
+        tally.stale_stops += (outputs.iter())
+            .filter(|o| o.finish_reason.is_some() && stale.contains(&o.request_id))
+            .count();
         check(
             json!({ "ev": "update", "step": out_step, "outputs": outs, "state": state_json(&sched) }),
         );
@@ -256,6 +299,46 @@ fn scheduler_matches_reference_with_images() {
     assert!(total.finishes.contains_key("FINISHED_ERROR"));
 }
 
+/// DFlash2: drafts accepted and rejected by given patterns, padded requests,
+/// drafts cut at the model's length, preemptions with a step in flight, and
+/// the long-prefill threshold.
+#[test]
+fn scheduler_matches_reference_with_drafts() {
+    let total = replay_routes(DRAFT_RUN, &DRAFT_ROUTES);
+    assert!(total.preemptions > 0 && total.stale_stops > 0);
+    assert!(total.padded > 0 && total.cut_drafts > 0 && total.skipped_drafts > 0);
+}
+
+/// Images with DFlash2, which reads one token further than the step.
+#[test]
+fn scheduler_matches_reference_with_drafts_and_images() {
+    let total = replay_routes(DRAFT_IMAGES_RUN, &DRAFT_IMAGES_ROUTES);
+    assert!(total.images > 0 && total.preemptions > 0);
+}
+
+/// Each running request has a row in the drafter's pass for every place it
+/// writes: the token budget limits how many can run.
+#[test]
+fn the_drafters_rows_limit_the_running_requests() {
+    let cfg = read_json(&golden_dir(DRAFT_RUN).join("4x262K").join("config.json"));
+    let (kv, settings) = configs(&cfg, usize_of(&cfg["num_blocks"]));
+    let mut config = scheduler_config(&cfg, 0);
+    assert_eq!(config.max_num_seqs, 4);
+    config.max_num_batched_tokens = 23;
+    config.max_num_scheduled_tokens = None;
+    let mut sched = Scheduler::new(config, kv, &settings).unwrap();
+    assert_eq!(sched.max_num_active_reqs(), 2);
+    for id in ["a", "b", "c"] {
+        let stop = vllm_core::StopParams::max_tokens(9);
+        let hasher = sched.kv_cache_manager().block_hasher();
+        let request = vllm_core::Request::new(id, vec![5], stop, None, None, hasher);
+        sched.add_request(request).unwrap();
+    }
+    let out = sched.schedule().unwrap();
+    assert_eq!(out.num_scheduled_tokens.len(), 2);
+    assert_eq!(sched.waiting().collect::<Vec<_>>(), ["c"]);
+}
+
 fn replay_routes(run: &str, routes: &[&str]) -> Tally {
     let dir = golden_dir(run);
     let mut total = Tally::default();
@@ -272,21 +355,10 @@ fn replay_routes(run: &str, routes: &[&str]) -> Tally {
         for path in &files {
             replay(&cfg, path, &mut tally);
         }
-        println!(
-            "{route}: {} scenarios, {} steps, {} events, {} preemptions, {} images, finishes {:?}",
-            tally.scenarios,
-            tally.steps,
-            tally.events,
-            tally.preemptions,
-            tally.images,
-            tally.finishes
-        );
+        println!("{route}: {}", tally.line());
         total.add(tally);
     }
-    println!(
-        "total: {} scenarios, {} steps, {} events, {} preemptions, {} images, finishes {:?}",
-        total.scenarios, total.steps, total.events, total.preemptions, total.images, total.finishes
-    );
+    println!("total: {}", total.line());
     assert!(total.scenarios > 0);
     total
 }

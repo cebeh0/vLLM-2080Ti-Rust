@@ -8,15 +8,15 @@
 //! scheduler's replay (`tests/scheduler.rs`) and the engine's
 //! (`vllm-runner/tests/engine.rs`) use them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{json, Value as Json};
 use vllm_core::kv::NewBlockIds;
 use vllm_core::{
-    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, KvCacheManager, PromptSpan,
-    RepetitionDetection, Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput,
-    StopParams, StopReason,
+    prefix_cache_hit_limit, DraftMetricsLevel, EngineCoreOutput, FinishReason, KvCacheManager,
+    PromptSpan, RepetitionDetection, Request, RequestStatus, Scheduler, SchedulerConfig,
+    SchedulerOutput, SpecDecoding, StopParams, StopReason,
 };
 
 use super::{ids_of, seg_token, splitmix64, usize_of};
@@ -37,6 +37,27 @@ pub const IMAGES_ROUTES: [&str; 5] = [
     "4x262K-nocache",
     "2x208K-nvfp4kv",
 ];
+
+/// The routes with DFlash2, and two that no profile has: their model length
+/// is where the padding of a prefix hit does not fit anymore.
+pub const DRAFT_RUN: &str = "p6-scheduler";
+pub const DRAFT_ROUTES: [&str; 10] = [
+    "4x262K",
+    "3x300K",
+    "2x524K",
+    "4x262K-nocache",
+    "1x1M",
+    "1x420K-int4",
+    "1x208K-nvfp4kv",
+    "2x208K-nvfp4kv",
+    "4x16136",
+    "4x16137",
+];
+
+/// Requests with images and DFlash2.
+pub const DRAFT_IMAGES_RUN: &str = "p6-scheduler-images";
+pub const DRAFT_IMAGES_ROUTES: [&str; 5] =
+    ["4x262K", "2x524K", "1x1M", "1x420K-int4", "1x208K-nvfp4kv"];
 
 /// The driver's `IMAGE_TOKEN`.
 const IMAGE_TOKEN: u32 = 9;
@@ -69,6 +90,8 @@ pub struct Spec {
     pub prefix_of: Option<(String, usize)>,
     /// The images among the segments, their places from the first of these.
     pub images: Vec<PromptSpan>,
+    /// How many drafts its successive steps accept, repeated.
+    pub accept: Vec<usize>,
 }
 
 pub fn opt_count(v: &Json) -> Option<usize> {
@@ -126,6 +149,7 @@ impl Spec {
                     length: usize_of(&image[2]),
                 })
                 .collect(),
+            accept: r.get("accept").map(ids_of).unwrap_or_default(),
         }
     }
 
@@ -217,6 +241,57 @@ impl Spec {
     }
 }
 
+/// The driver's fake worker with drafts: it samples one token more than the
+/// drafts it accepts.
+#[derive(Debug, Default)]
+pub struct DraftWorker {
+    /// The tokens sampled so far, and the steps that verified drafts.
+    produced: HashMap<String, usize>,
+    verified: HashMap<String, usize>,
+    /// The requests its last step made drafts for.
+    drafted: HashSet<String>,
+}
+
+impl DraftWorker {
+    /// The tokens of the plan's rows, in plan order.
+    pub fn sample(
+        &mut self,
+        out: &SchedulerOutput,
+        sched: &Scheduler,
+        token: impl Fn(&str, usize) -> u32,
+        accept: impl Fn(&str, usize) -> usize,
+    ) -> Vec<Vec<u32>> {
+        for id in &out.preempted_req_ids {
+            self.drafted.remove(id);
+        }
+        let mut rows = Vec::new();
+        for (id, _) in &out.num_scheduled_tokens {
+            if sched.request(id).unwrap().is_prefill_chunk {
+                rows.push(Vec::new());
+                continue;
+            }
+            let drafts = (out.num_scheduled_drafts.iter())
+                .find(|(of, _)| of == id)
+                .map_or(0, |(_, n)| *n);
+            let mut accepted = 0;
+            if drafts > 0 && self.drafted.contains(id) {
+                let step = self.verified.entry(id.clone()).or_default();
+                accepted = accept(id, *step).min(drafts);
+                *step += 1;
+            }
+            if out.skip_drafts {
+                self.drafted.remove(id);
+            } else {
+                self.drafted.insert(id.clone());
+            }
+            let first = self.produced.entry(id.clone()).or_default();
+            rows.push((*first..=*first + accepted).map(|k| token(id, k)).collect());
+            *first += 1 + accepted;
+        }
+        rows
+    }
+}
+
 /// The status of a request that finished with `reason`.
 pub fn finished_status(reason: Option<FinishReason>) -> &'static str {
     match reason {
@@ -229,12 +304,13 @@ pub fn finished_status(reason: Option<FinishReason>) -> &'static str {
     }
 }
 
-/// The driver's summary of a step's outputs.
-pub fn outputs_json(outputs: &[EngineCoreOutput]) -> Vec<Json> {
+/// The driver's summary of a step's outputs, with the counts of the drafts if
+/// there are any.
+pub fn outputs_json(outputs: &[EngineCoreOutput], drafts: bool) -> Vec<Json> {
     outputs
         .iter()
         .map(|o| {
-            json!([
+            let mut output = json!([
                 o.request_id,
                 o.new_token_ids,
                 o.finish_reason.map(|r| format!("{r:?}").to_uppercase()),
@@ -244,7 +320,19 @@ pub fn outputs_json(outputs: &[EngineCoreOutput]) -> Vec<Json> {
                     s.num_cached_tokens,
                     s.num_cache_creation_tokens,
                 ]),
-            ])
+            ]);
+            if drafts {
+                let metrics = o.draft_metrics.as_ref().map(|m| {
+                    json!([
+                        m.histogram,
+                        m.num_draft_tokens,
+                        m.per_step_accepted,
+                        m.per_step_drafted
+                    ])
+                });
+                output.as_array_mut().unwrap().push(json!(metrics));
+            }
+            output
         })
         .collect()
 }
@@ -263,9 +351,9 @@ pub fn status_name(s: RequestStatus) -> &'static str {
     }
 }
 
-/// The driver's `summarize` of a plan, with what it says of images if the
-/// load has any.
-pub fn plan_json(out: &SchedulerOutput, images: bool) -> Json {
+/// The driver's `summarize` of a plan, with what it says of images and of
+/// drafts if the load has any.
+pub fn plan_json(out: &SchedulerOutput, images: bool, drafts: bool) -> Json {
     let mut plan = json!({
         "tokens": out.num_scheduled_tokens.iter().map(|(id, n)| json!([id, n])).collect::<Vec<_>>(),
         "total": out.total_num_scheduled_tokens,
@@ -282,6 +370,12 @@ pub fn plan_json(out: &SchedulerOutput, images: bool) -> Json {
     if images {
         plan["encoder"] = json!(out.scheduled_encoder_inputs);
         plan["free_encoder"] = (out.free_encoder_mm_hashes.iter().map(|hash| &**hash)).collect();
+    }
+    if drafts {
+        plan["drafts"] = json!(out.num_scheduled_drafts);
+        plan["skip_drafts"] = json!(out.skip_drafts);
+    } else {
+        assert!(out.num_scheduled_drafts.is_empty() && !out.skip_drafts);
     }
     plan
 }
@@ -310,25 +404,27 @@ fn free_json(mgr: &KvCacheManager) -> Json {
     json!(free)
 }
 
-/// The driver's `state` of the scheduler, with the encoder cache if there is
-/// one.
+/// The driver's `state` of the scheduler, with the encoder cache and the
+/// drafts if there are any.
 pub fn state_json(sched: &Scheduler) -> Json {
+    let drafts = sched.config().spec.is_some();
     let reqs: serde_json::Map<String, Json> = sched
         .requests()
         .map(|r| {
-            (
-                r.request_id.clone(),
-                json!([
-                    status_name(r.status),
-                    r.num_tokens(),
-                    r.num_computed_tokens,
-                    r.num_in_flight_tokens,
-                    r.num_output_placeholders,
-                    r.num_stale_output_tokens,
-                    r.num_preemptions,
-                    r.is_prefill_chunk
-                ]),
-            )
+            let mut state = json!([
+                status_name(r.status),
+                r.num_tokens(),
+                r.num_computed_tokens,
+                r.num_in_flight_tokens,
+                r.num_output_placeholders,
+                r.num_stale_output_tokens,
+                r.num_preemptions,
+                r.is_prefill_chunk
+            ]);
+            if drafts {
+                state.as_array_mut().unwrap().push(json!(r.num_spec_tokens));
+            }
+            (r.request_id.clone(), state)
         })
         .collect();
     let mut state = json!({
@@ -341,6 +437,15 @@ pub fn state_json(sched: &Scheduler) -> Json {
     if cache.size() > 0 {
         let (free, reclaimable) = cache.space();
         state["encoder"] = json!([free, reclaimable, cache.freeable().collect::<Vec<_>>()]);
+    }
+    if drafts {
+        let totals = &sched.totals().drafts;
+        state["verified"] = json!([
+            totals.num_drafts,
+            totals.num_draft_tokens,
+            totals.num_accepted_tokens,
+            totals.num_accepted_tokens_per_pos,
+        ]);
     }
     state
 }
@@ -367,16 +472,12 @@ pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
         ("defer_block_free", json!(false)),
         ("num_sampled_tokens_per_step", json!(1)),
         ("decode_stagger", json!(1)),
-        ("num_spec_tokens", json!(0)),
-        ("num_lookahead_tokens", json!(0)),
-        ("num_prefill_lookahead", json!(0)),
         ("prefix_replay_tokens", json!(0)),
         ("use_eagle_block_drop", json!(false)),
         ("mamba_partial_cache_hit", json!(false)),
         ("mamba_has_prefill_checkpoint_blocks", json!(false)),
         ("mamba_shared_prefix_checkpoint", json!(false)),
         ("num_hash_lookahead_tokens", json!(0)),
-        ("long_prefill_token_threshold", json!(0)),
     ] {
         assert_eq!(s[key], off, "scheduler {key}");
     }
@@ -385,6 +486,25 @@ pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
     let images = |key: &str| s.get(key).map_or(0, usize_of);
     let max_num_seqs = usize_of(&s["max_num_running_reqs"]);
     let active = usize_of(&s["max_num_active_reqs"]);
+    // The drafter, and what the launcher sets with it.
+    let num_spec_tokens = usize_of(&s["num_spec_tokens"]);
+    let spec = (num_spec_tokens > 0)
+        .then(|| SpecDecoding::dflash(num_spec_tokens, DraftMetricsLevel::Detailed));
+    let (lookahead, prefill_lookahead, long_prefill) = match &spec {
+        Some(spec) => {
+            assert_eq!(s["spec_decode_metrics_level"], "detailed");
+            assert_eq!(s["can_skip_drafts"], true);
+            (
+                spec.num_lookahead_tokens,
+                spec.num_prefill_lookahead_tokens,
+                if max_num_seqs > 1 { 2560 } else { 0 },
+            )
+        }
+        None => (0, 0, 0),
+    };
+    assert_eq!(s["num_lookahead_tokens"], lookahead);
+    assert_eq!(s["num_prefill_lookahead"], prefill_lookahead);
+    assert_eq!(s["long_prefill_token_threshold"], long_prefill);
     SchedulerConfig {
         max_num_seqs,
         max_num_active_seqs: (active != max_num_seqs).then_some(active),
@@ -395,6 +515,7 @@ pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
         scheduler_reserve_full_isl: s["scheduler_reserve_full_isl"].as_bool().unwrap(),
         max_num_encoder_input_tokens: images("max_num_encoder_input_tokens"),
         encoder_cache_size: images("encoder_cache_size"),
+        spec,
     }
 }
 
@@ -406,16 +527,45 @@ pub struct Tally {
     pub preemptions: usize,
     /// Images computed.
     pub images: usize,
+    /// Requests that joined a step padded to the rows of a decode.
+    pub padded: usize,
+    /// Decodes with fewer drafts than the drafter makes.
+    pub cut_drafts: usize,
+    /// Steps after which no drafts were made.
+    pub skipped_drafts: usize,
+    /// Requests that ended with the output of a step before a preemption.
+    pub stale_stops: usize,
     pub finishes: BTreeMap<String, usize>,
 }
 
 impl Tally {
+    pub fn line(&self) -> String {
+        format!(
+            "{} scenarios, {} steps, {} events, {} preemptions, {} images, {} padded, \
+             {} with fewer drafts, {} steps without drafting, {} stale stops, finishes {:?}",
+            self.scenarios,
+            self.steps,
+            self.events,
+            self.preemptions,
+            self.images,
+            self.padded,
+            self.cut_drafts,
+            self.skipped_drafts,
+            self.stale_stops,
+            self.finishes
+        )
+    }
+
     pub fn add(&mut self, other: Tally) {
         self.scenarios += other.scenarios;
         self.steps += other.steps;
         self.events += other.events;
         self.preemptions += other.preemptions;
         self.images += other.images;
+        self.padded += other.padded;
+        self.cut_drafts += other.cut_drafts;
+        self.skipped_drafts += other.skipped_drafts;
+        self.stale_stops += other.stale_stops;
         for (k, v) in other.finishes {
             *self.finishes.entry(k).or_default() += v;
         }

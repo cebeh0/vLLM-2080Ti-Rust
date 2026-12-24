@@ -9,6 +9,7 @@
 use std::sync::Arc;
 
 use crate::kv::hash::{BlockHash, BlockHasher};
+use crate::sched::DraftMetrics;
 
 /// `RequestStatus` of the reference, without the statuses of structured
 /// output, KV connectors and streaming input, which the port does not
@@ -178,9 +179,12 @@ pub struct Request {
     /// Scheduled tokens whose step has not reported back yet (asynchronous
     /// scheduling).
     pub num_in_flight_tokens: usize,
-    /// Sampled tokens scheduled but not yet appended (asynchronous
-    /// scheduling).
+    /// Sampled tokens and drafts scheduled but not yet appended or rejected
+    /// (asynchronous scheduling).
     pub num_output_placeholders: usize,
+    /// The drafts the request's next step verifies (`spec_token_ids`: the
+    /// scheduler knows only how many, the worker keeps them).
+    pub num_spec_tokens: usize,
     /// The block-aligned end of a shared prefix that a state group has not
     /// cached yet (`get_computed_blocks`), 0 if none.
     pub shared_prefix_boundary: usize,
@@ -204,6 +208,8 @@ pub struct Request {
     pub num_preemptions: usize,
     /// Set when the request is first scheduled, taken with its first output.
     pub prefill_stats: Option<PrefillStats>,
+    /// The counts of its drafts, if the scheduler keeps them.
+    pub draft_metrics: Option<DraftMetrics>,
     cache_salt: Option<String>,
     block_hashes: Vec<BlockHash>,
     hasher: Option<BlockHasher>,
@@ -227,6 +233,7 @@ impl Request {
             num_computed_tokens: 0,
             num_in_flight_tokens: 0,
             num_output_placeholders: 0,
+            num_spec_tokens: 0,
             shared_prefix_boundary: 0,
             status: RequestStatus::Waiting,
             prefix_cache_hit_limit,
@@ -237,6 +244,7 @@ impl Request {
             is_prefill_chunk: false,
             num_preemptions: 0,
             prefill_stats: None,
+            draft_metrics: None,
             cache_salt,
             block_hashes: Vec::new(),
             hasher,

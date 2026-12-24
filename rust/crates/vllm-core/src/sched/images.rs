@@ -24,9 +24,10 @@ pub(super) struct ImagePlan {
 }
 
 /// Plans the images with tokens among the next `num_new_tokens` after the
-/// first `num_computed_tokens`. An image is computed as a whole, in the step
-/// that gets to its first token. One that the budget or the cache has no
-/// space for ends the request's tokens before it.
+/// first `num_computed_tokens`, and among the `lookahead` tokens after these,
+/// which a drafter reads. An image is computed as a whole, in the step that
+/// gets to its first token. One that the budget or the cache has no space for
+/// ends the request's tokens before it.
 ///
 /// The request refers to the embeddings found in the cache from here on,
 /// whether or not the step then takes place, as in the reference.
@@ -35,6 +36,7 @@ pub(super) fn plan(
     req: &Request,
     num_computed_tokens: usize,
     num_new_tokens: usize,
+    lookahead: usize,
     budget: usize,
 ) -> ImagePlan {
     let mut plan = ImagePlan {
@@ -47,7 +49,7 @@ pub(super) fn plan(
     }
     let images = req.images();
     let mut scheduled = 0;
-    let end = num_computed_tokens + num_new_tokens;
+    let end = num_computed_tokens + num_new_tokens + lookahead;
     for i in PromptSpan::in_window(images, num_computed_tokens, end) {
         let image = &images[i];
         let same = (plan.inputs.iter())
@@ -73,8 +75,10 @@ pub(super) fn plan(
         }
         if !cache.can_allocate(image, plan.budget, scheduled) {
             // A prefix hit can end inside of an image: then there is nothing
-            // before it to compute.
-            plan.num_new_tokens = image.offset.saturating_sub(num_computed_tokens);
+            // before it to compute. An image that only the drafter reaches
+            // leaves the tokens as they are.
+            plan.num_new_tokens =
+                num_new_tokens.min(image.offset.saturating_sub(num_computed_tokens));
             break;
         }
         scheduled += image.length;
@@ -109,12 +113,13 @@ mod tests {
         };
         let stop = StopParams::max_tokens(1);
         let req = Request::new("a", vec![0; 9], stop, None, None, None).with_images(vec![image]);
-        let inputs = |computed, new| {
+        let ahead = |computed, new, lookahead| {
             let mut cache = EncoderCacheManager::new(10);
-            let plan = plan(&mut cache, &req, computed, new, 10);
+            let plan = plan(&mut cache, &req, computed, new, lookahead, 10);
             assert_eq!(plan.num_new_tokens, new);
             plan.inputs
         };
+        let inputs = |computed, new| ahead(computed, new, 0);
         assert!(inputs(0, 3).is_empty());
         assert_eq!(inputs(0, 4), [0]);
         assert_eq!(inputs(3, 1), [0]);
@@ -123,5 +128,13 @@ mod tests {
         assert!(inputs(7, 2).is_empty());
         // Without tokens there is no image either.
         assert!(inputs(5, 0).is_empty());
+        // A drafter reads the token after the step's last one.
+        assert!(ahead(0, 2, 1).is_empty());
+        assert_eq!(ahead(0, 3, 1), [0]);
+        assert!(ahead(7, 1, 1).is_empty());
+        // It does not hold back the tokens before an image without space.
+        let mut full = EncoderCacheManager::new(10);
+        let plan = plan(&mut full, &req, 0, 3, 1, 3);
+        assert_eq!((plan.num_new_tokens, plan.inputs.len()), (3, 0));
     }
 }

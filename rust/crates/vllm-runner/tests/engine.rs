@@ -327,7 +327,7 @@ impl StepHooks for Recorder {
 
     fn scheduled(&mut self, step: u64, plan: &SchedulerOutput, scheduler: &Scheduler) {
         self.events.push(json!({
-            "ev": "schedule", "step": step, "out": plan_json(plan, false),
+            "ev": "schedule", "step": step, "out": plan_json(plan, false, false),
             "state": state_json(scheduler),
         }));
         self.preemptions += plan.preempted_req_ids.len();
@@ -356,7 +356,7 @@ impl StepHooks for Recorder {
 
     fn updated(&mut self, step: u64, outputs: &[EngineCoreOutput], scheduler: &Scheduler) {
         self.events.push(json!({
-            "ev": "update", "step": step, "outputs": outputs_json(outputs),
+            "ev": "update", "step": step, "outputs": outputs_json(outputs, false),
             "state": state_json(scheduler),
         }));
         self.outputs = outputs.to_vec();

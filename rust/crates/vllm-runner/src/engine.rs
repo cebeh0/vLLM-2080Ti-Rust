@@ -214,6 +214,7 @@ pub fn scheduler_config(
         scheduler_reserve_full_isl: true,
         max_num_encoder_input_tokens: encoder,
         encoder_cache_size: encoder,
+        spec: None,
     })
 }
 
@@ -571,6 +572,11 @@ impl<E: StepExecutor> EngineCore<E> {
 
     /// The runner's plan of a scheduler step.
     fn step_plan(&self, out: &SchedulerOutput) -> Result<StepPlan> {
+        if !out.num_scheduled_drafts.is_empty() {
+            return Err(Error::new(
+                "a plan with drafts, which the runner does not verify",
+            ));
+        }
         let new = out
             .scheduled_new_reqs
             .iter()
@@ -813,7 +819,7 @@ pub enum EngineEvent {
 }
 
 /// What the server's metrics show of the engine (`SchedulerStats`).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct EngineStats {
     pub running: usize,
     pub waiting: usize,
@@ -828,7 +834,7 @@ impl EngineStats {
             running: scheduler.running().len(),
             waiting: scheduler.waiting().count(),
             kv_cache_usage: scheduler.kv_cache_manager().usage(),
-            totals: scheduler.totals(),
+            totals: scheduler.totals().clone(),
         }
     }
 }

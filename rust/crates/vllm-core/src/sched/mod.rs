@@ -6,7 +6,8 @@
 //! for the configurations the launcher's routes run: first come, first
 //! served; asynchronous scheduling with one sampled token per step and one
 //! pipeline stage; chunked prefill with the long-prefill threshold; Mamba
-//! `align` splits; preemption by recompute.
+//! `align` splits; preemption by recompute; speculative decoding with the
+//! same number of drafts in every step.
 //!
 //! The engine core runs it with two steps in flight
 //! (`step_with_batch_queue`): step N+1 is planned before the output of N is
@@ -17,23 +18,33 @@
 //! request's id reaches the worker with the plan after the one that
 //! reported its end.
 //!
+//! With drafts ([`SpecDecoding`]) a decode has a row for the last token and
+//! one for each draft. The drafts stay with the worker; the scheduler plans
+//! as if all of them were accepted, and takes back those that were not when
+//! the step's output arrives. By then the next step is planned: its counts
+//! are upper bounds, and the worker corrects them. A waiting request with a
+//! single token to compute is padded to the same number of rows if it joins
+//! decodes, so that the step keeps the shape of a graph.
+//!
 //! The embeddings of a prompt's images are computed in the step that gets to
 //! the image's first token, as far as the encoder's budget and cache
 //! ([`EncoderCacheManager`]) allow.
 //!
 //! [`SchedulerConfig`] has no way to express what the routes do not use:
-//! speculative decoding and its lookahead, KV and encoder connectors, LoRA,
-//! images that are never split between steps, structured output, streaming
-//! input, pause states, data-parallel prefill throttling, a prefill interval,
+//! drafts of other numbers per step, KV and encoder connectors, LoRA, images
+//! that are never split between steps, structured output, streaming input,
+//! pause states, data-parallel prefill throttling, a prefill interval,
 //! cache-aware admission, the adaptive threshold, the priority policy and
-//! synchronous scheduling. Requests never hold blocks while waiting, so
-//! the waiting queues of the reference that need connectors or streaming
-//! input are not carried either.
+//! synchronous scheduling. Requests never hold blocks while waiting, so the
+//! waiting queues of the reference that need connectors or streaming input
+//! are not carried either.
 
+mod drafts;
 mod images;
 mod output;
 mod stop;
 
+pub use drafts::{DraftMetrics, DraftMetricsLevel, DraftTotals, SpecDecoding};
 pub use output::{
     CachedRequestData, EngineCoreOutput, ModelRunnerOutput, NewRequestData, SchedulerOutput,
 };
@@ -103,6 +114,8 @@ pub struct SchedulerConfig {
     pub max_num_encoder_input_tokens: usize,
     /// the space for them, in embeddings. Both 0 without images.
     pub encoder_cache_size: usize,
+    /// Speculative decoding, if on. The KV cache must be laid out for it.
+    pub spec: Option<SpecDecoding>,
 }
 
 /// `math.lcm` of two block sizes.
@@ -141,13 +154,14 @@ pub struct Scheduler {
 }
 
 /// Counts since the start, for the server's metrics.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchedulerTotals {
     /// Tokens of admitted requests that were looked up in the prefix cache.
     pub prefix_cache_queries: usize,
     /// Those of them that were found.
     pub prefix_cache_hits: usize,
     pub preemptions: usize,
+    pub drafts: DraftTotals,
 }
 
 impl Scheduler {
@@ -176,12 +190,19 @@ impl Scheduler {
                 config.max_num_batched_tokens, config.max_num_seqs
             )));
         }
-        let max_num_active_reqs = config.max_num_active_seqs.unwrap_or(config.max_num_seqs);
+        let mut max_num_active_reqs = config.max_num_active_seqs.unwrap_or(config.max_num_seqs);
         if max_num_active_reqs == 0 || max_num_active_reqs > config.max_num_seqs {
             return Err(invalid(format!(
                 "max_num_active_seqs ({max_num_active_reqs}) must be in 1..=max_num_seqs ({})",
                 config.max_num_seqs
             )));
+        }
+        let mut totals = SchedulerTotals::default();
+        if let Some(spec) = &config.spec {
+            spec.check(config.max_num_batched_tokens)?;
+            max_num_active_reqs =
+                max_num_active_reqs.min(spec.max_num_seqs(config.max_num_batched_tokens));
+            totals.drafts = DraftTotals::new(spec.num_tokens);
         }
         if config.long_prefill_token_threshold > max_model_len {
             return Err(invalid(format!(
@@ -231,12 +252,17 @@ impl Scheduler {
             finished_req_ids: BTreeSet::new(),
             reset_preempted_req_ids: BTreeSet::new(),
             current_step: 0,
-            totals: SchedulerTotals::default(),
+            totals,
         })
     }
 
-    pub fn totals(&self) -> SchedulerTotals {
-        self.totals
+    pub fn totals(&self) -> &SchedulerTotals {
+        &self.totals
+    }
+
+    /// `num_spec_tokens`: the drafts of a step.
+    fn num_spec_tokens(&self) -> usize {
+        self.config.spec.as_ref().map_or(0, |s| s.num_tokens)
     }
 
     pub fn config(&self) -> &SchedulerConfig {
@@ -290,7 +316,7 @@ impl Scheduler {
     }
 
     /// Queues a new request (`add_request`).
-    pub fn add_request(&mut self, req: Request) -> Result<(), SchedError> {
+    pub fn add_request(&mut self, mut req: Request) -> Result<(), SchedError> {
         if self.requests.contains_key(&req.request_id) {
             return Err(invalid(format!("duplicate request id {}", req.request_id)));
         }
@@ -315,6 +341,12 @@ impl Scheduler {
                 req.request_id, image.length
             )));
         }
+        req.draft_metrics = match &self.config.spec {
+            Some(spec) if spec.metrics != DraftMetricsLevel::None => {
+                Some(DraftMetrics::new(spec.num_tokens))
+            }
+            _ => None,
+        };
         self.waiting.push_back(req.request_id.clone());
         self.requests.insert(req.request_id.clone(), req);
         Ok(())
@@ -396,6 +428,7 @@ impl Scheduler {
         req.num_computed_tokens = 0;
         req.num_stale_output_tokens = req.num_in_flight_tokens;
         req.num_output_placeholders = 0;
+        req.num_spec_tokens = 0;
         req.num_preemptions += 1;
         self.totals.preemptions += 1;
         self.waiting.push_front(request_id.to_owned());
@@ -479,6 +512,16 @@ impl Scheduler {
         let mut num_preempted = 0usize;
         let mut new_blocks_of: HashMap<String, KvBlocks> = HashMap::new();
         let mut num_scheduled: Vec<(String, usize)> = Vec::new();
+        let num_spec_tokens = self.num_spec_tokens();
+        let (num_lookahead_tokens, image_lookahead) = (self.config.spec.as_ref())
+            .map_or((0, 0), |s| {
+                (s.num_lookahead_tokens, s.num_prefill_lookahead_tokens)
+            });
+        let mut num_scheduled_drafts: Vec<(String, usize)> = Vec::new();
+        // A drafter without a pass of its own always drafts.
+        let mut drafts_needed = num_lookahead_tokens == 0;
+        // Whether a running request is still in its prefill.
+        let mut prefill_scheduled = false;
         self.kv.new_step_starts();
 
         let num_eligible_reqs = self.running.len() + self.waiting.len();
@@ -499,7 +542,8 @@ impl Scheduler {
                 .requests
                 .get(&id)
                 .ok_or_else(|| invalid(format!("running request {id} is unknown")))?;
-            // The token in flight reaches max_tokens: no extra step.
+            // The token in flight reaches max_tokens, even if every draft of
+            // its step is rejected: no extra step.
             if req.num_output_placeholders > 0
                 && req.num_computed_tokens + 2
                     >= (req.num_prompt_tokens() + req.num_output_placeholders)
@@ -512,14 +556,15 @@ impl Scheduler {
                 req_index += 1;
                 continue;
             }
-            let mut n = (req.num_tokens() + req.num_output_placeholders)
+            let mut n = (req.num_tokens() + req.num_spec_tokens + req.num_output_placeholders)
                 .checked_sub(req.num_computed_tokens)
                 .ok_or_else(|| invalid(format!("{id} computed past its tokens")))?;
             if 0 < threshold && threshold < n {
                 n = threshold;
             }
             n = n.min(token_budget).min(input_budget);
-            // One sampled token per step must still fit.
+            // One sampled token per step must still fit: the last steps
+            // before the model's length verify fewer drafts.
             let room = self
                 .max_model_len
                 .checked_sub(req.num_computed_tokens + 1)
@@ -533,6 +578,7 @@ impl Scheduler {
                 req,
                 req.num_computed_tokens,
                 n,
+                image_lookahead,
                 encoder_budget,
             );
             if images.mismatch {
@@ -546,7 +592,11 @@ impl Scheduler {
             let mut new_blocks = None;
             loop {
                 let req = &self.requests[&id];
-                if let Some(blocks) = self.kv.allocate_slots(req, n, AllocateArgs::default())? {
+                let args = AllocateArgs {
+                    num_lookahead_tokens,
+                    ..AllocateArgs::default()
+                };
+                if let Some(blocks) = self.kv.allocate_slots(req, n, args)? {
                     new_blocks = Some(blocks);
                     break;
                 }
@@ -568,6 +618,19 @@ impl Scheduler {
                 images::allocate(&mut self.encoder_cache, &self.requests[&id], &images);
                 encoder_budget = images.budget;
                 scheduled_encoder_inputs.push((id.clone(), images.inputs));
+            }
+            let req = self
+                .requests
+                .get_mut(&id)
+                .ok_or_else(|| invalid(format!("running request {id} is unknown")))?;
+            prefill_scheduled |= req.is_prefill_chunk;
+            drafts_needed |= !drafts::unused(req, req.num_computed_tokens, n);
+            // The rows after the last sampled token are for drafts.
+            let rows = (n + req.num_computed_tokens)
+                .saturating_sub(req.num_tokens() + req.num_output_placeholders)
+                .min(std::mem::take(&mut req.num_spec_tokens));
+            if rows > 0 {
+                num_scheduled_drafts.push((id.clone(), rows));
             }
             scheduled_running.push(id.clone());
             new_blocks_of.insert(id.clone(), blocks);
@@ -623,6 +686,21 @@ impl Scheduler {
                     .num_tokens()
                     .checked_sub(num_computed_tokens)
                     .ok_or_else(|| invalid(format!("{id}: hit past its tokens")))?;
+                // A single token, next to decodes or after a prefix hit, gets
+                // the rows of a decode, if a sampled token still fits.
+                let rows = 1 + num_spec_tokens;
+                let mut padded = num_spec_tokens > 0
+                    && n == 1
+                    && !prefill_scheduled
+                    && (!scheduled_running.is_empty() || num_computed_tokens > 0)
+                    && num_computed_tokens + rows < self.max_model_len;
+                if padded {
+                    // Rather later than without the rows.
+                    if rows > request_token_budget {
+                        break;
+                    }
+                    n = rows;
+                }
                 if 0 < threshold && threshold < n {
                     n = threshold;
                 }
@@ -643,12 +721,17 @@ impl Scheduler {
                     if n == 0 {
                         break;
                     }
+                    if padded && n != rows {
+                        n = 1;
+                        padded = false;
+                    }
                 }
                 let images = images::plan(
                     &mut self.encoder_cache,
                     req,
                     num_computed_tokens,
                     n,
+                    image_lookahead,
                     encoder_budget,
                 );
                 if images.mismatch {
@@ -674,7 +757,7 @@ impl Scheduler {
                 let args = AllocateArgs {
                     num_new_computed_tokens: num_new_local_computed_tokens,
                     new_computed_blocks: hit_blocks.as_deref(),
-                    num_lookahead_tokens: 0,
+                    num_lookahead_tokens,
                     delay_cache_blocks: false,
                     full_sequence_must_fit: self.config.scheduler_reserve_full_isl,
                     reserved_blocks: 0,
@@ -711,6 +794,10 @@ impl Scheduler {
                 }
                 req.status = RequestStatus::Running;
                 req.num_computed_tokens = num_computed_tokens;
+                drafts_needed |= !drafts::unused(req, num_computed_tokens, n);
+                if padded {
+                    num_scheduled_drafts.push((id.clone(), num_spec_tokens));
+                }
                 // The first prefill counts, not one after a preemption.
                 if req.num_preemptions == 0 {
                     req.prefill_stats = Some(PrefillStats {
@@ -769,6 +856,8 @@ impl Scheduler {
             scheduled_cached_reqs,
             num_scheduled_tokens: num_scheduled,
             total_num_scheduled_tokens,
+            num_scheduled_drafts,
+            skip_drafts: !drafts_needed,
             preempted_req_ids: std::mem::take(&mut self.reset_preempted_req_ids),
             finished_req_ids: std::mem::take(&mut self.finished_req_ids),
             scheduled_encoder_inputs,
@@ -777,9 +866,12 @@ impl Scheduler {
         };
 
         // `_update_after_schedule`: the scheduled tokens count as computed
-        // and in flight; a request past its last chunk gets a placeholder
-        // for the token being sampled.
+        // and in flight; a request past its last chunk gets placeholders for
+        // the token being sampled and the drafts being verified, and its next
+        // step verifies the drafts made in this one.
+        let mut drafts = output.num_scheduled_drafts.iter().peekable();
         for (id, n) in &output.num_scheduled_tokens {
+            let rows = drafts.next_if(|(of, _)| of == id).map_or(0, |(_, n)| *n);
             let req = self
                 .requests
                 .get_mut(id)
@@ -789,17 +881,19 @@ impl Scheduler {
             req.is_prefill_chunk =
                 req.num_computed_tokens < req.num_tokens() + req.num_output_placeholders;
             if !req.is_prefill_chunk {
-                req.num_output_placeholders += 1;
+                req.num_output_placeholders += 1 + rows;
+                req.num_spec_tokens = num_spec_tokens;
                 req.next_decode_eligible_step = self.current_step + 1;
             }
         }
         Ok(output)
     }
 
-    /// Takes a step's output back (`update_from_output`): appends the
-    /// sampled tokens, checks them for a stop, publishes the states the
-    /// step completed and frees finished requests. Returns the outputs in
-    /// plan order, then those of requests that cannot go on.
+    /// Takes a step's output back (`update_from_output`): takes back the
+    /// rejected drafts, appends the sampled tokens, checks them for a stop,
+    /// publishes the states the step completed and frees finished requests.
+    /// Returns the outputs in plan order, then those of requests that cannot
+    /// go on.
     pub fn update_from_output(
         &mut self,
         scheduler_output: &SchedulerOutput,
@@ -814,7 +908,11 @@ impl Scheduler {
         let mut stopped_running: HashSet<String> = HashSet::new();
         let mut stopped_preempted: HashSet<String> = HashSet::new();
         let mut outputs = Vec::new();
+        let detailed = (self.config.spec.as_ref())
+            .is_some_and(|spec| spec.metrics == DraftMetricsLevel::Detailed);
+        let mut drafts = scheduler_output.num_scheduled_drafts.iter().peekable();
         for (id, num_tokens_scheduled) in &scheduler_output.num_scheduled_tokens {
+            let num_drafts = drafts.next_if(|(of, _)| of == id).map_or(0, |(_, n)| *n);
             // Finished (and aborted) requests are gone.
             let Some(req) = self.requests.get_mut(id) else {
                 continue;
@@ -846,6 +944,27 @@ impl Scheduler {
                     .cloned()
                     .ok_or_else(|| invalid(format!("{id}: no sampled row {row}")))?
             };
+            if num_drafts > 0 && !new_token_ids.is_empty() {
+                let accepted = new_token_ids.len() - 1;
+                let rejected = num_drafts.checked_sub(accepted).ok_or_else(|| {
+                    invalid(format!("{id}: {accepted} drafts accepted of {num_drafts}"))
+                })?;
+                // The preemption that made an output stale has taken back
+                // the step as a whole.
+                if !stale {
+                    let back = |count: usize| {
+                        count.checked_sub(rejected).ok_or_else(|| {
+                            invalid(format!("{id}: {rejected} drafts rejected of {count} rows"))
+                        })
+                    };
+                    req.num_computed_tokens = back(req.num_computed_tokens)?;
+                    req.num_output_placeholders = back(req.num_output_placeholders)?;
+                }
+                self.totals.drafts.observe(num_drafts, accepted);
+                if let Some(metrics) = &mut req.draft_metrics {
+                    metrics.observe(num_drafts, accepted, detailed);
+                }
+            }
             // The step is done: images whose tokens are all in the KV cache
             // are no longer needed.
             let done = (req.num_computed_tokens).saturating_sub(req.num_output_placeholders);
@@ -873,6 +992,11 @@ impl Scheduler {
                 None
             };
             let stop_reason = req.stop_reason;
+            let draft_metrics = if stopped {
+                req.draft_metrics.take()
+            } else {
+                None
+            };
             let mut prefill_stats = None;
             if emit {
                 prefill_stats = req.prefill_stats.take();
@@ -898,6 +1022,7 @@ impl Scheduler {
                     finish_reason,
                     stop_reason,
                     prefill_stats,
+                    draft_metrics,
                     row: Some(row),
                 });
             }
@@ -918,6 +1043,7 @@ impl Scheduler {
                 finish_reason: status.finish_reason(),
                 stop_reason: None,
                 prefill_stats: None,
+                draft_metrics: None,
                 row: None,
             });
         }

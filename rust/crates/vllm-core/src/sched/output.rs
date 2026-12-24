@@ -12,6 +12,8 @@ use std::sync::Arc;
 use crate::kv::{KvBlocks, NewBlockIds};
 use crate::request::{FinishReason, PrefillStats, StopReason};
 
+use super::drafts::DraftMetrics;
+
 /// A request scheduled for the first time, or again after a preemption
 /// (`NewRequestData`). The worker gets its sampling parameters from the
 /// engine.
@@ -46,6 +48,14 @@ pub struct SchedulerOutput {
     /// ones.
     pub num_scheduled_tokens: Vec<(String, usize)>,
     pub total_num_scheduled_tokens: usize,
+    /// Of these tokens, the rows for drafts (`scheduled_spec_decode_tokens`),
+    /// in plan order, for the requests that have any. The worker puts in the
+    /// drafts it made in the request's step before; a request without one is
+    /// padded, and its rows accept nothing.
+    pub num_scheduled_drafts: Vec<(String, usize)>,
+    /// No request of the step can use drafts made after it: the worker makes
+    /// none.
+    pub skip_drafts: bool,
     /// Requests preempted since the last plan; the worker drops their state.
     pub preempted_req_ids: BTreeSet<String>,
     /// Requests finished since the last plan; the worker drops their state.
@@ -60,8 +70,8 @@ pub struct SchedulerOutput {
     pub new_block_ids_to_zero: Option<NewBlockIds>,
 }
 
-/// The worker's answer to a plan: per row, the tokens sampled (none for a
-/// prefill chunk).
+/// The worker's answer to a plan: per row, the accepted drafts and the token
+/// sampled after them (none for a prefill chunk).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModelRunnerOutput {
     pub req_ids: Vec<String>,
@@ -79,6 +89,8 @@ pub struct EngineCoreOutput {
     pub stop_reason: Option<StopReason>,
     /// With the request's first output only.
     pub prefill_stats: Option<PrefillStats>,
+    /// With the request's last output only, if the scheduler counts them.
+    pub draft_metrics: Option<DraftMetrics>,
     /// The request's row in the worker's output, where its sample and
     /// prompt logprobs are: the engine takes the first
     /// `new_token_ids.len()` sample logprobs of the row
