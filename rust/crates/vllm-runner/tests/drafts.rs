@@ -128,6 +128,15 @@ const SLOTS: DraftRun = DraftRun {
     own_selections: None,
 };
 
+const MIXED: DraftRun = DraftRun {
+    tape: "p6-b5-tape-mixed",
+    route: FP8_KV_4X,
+    blocks: SHARED_BLOCKS,
+    scenarios: &["spec-mixed"],
+    full_dumps: None,
+    own_selections: None,
+};
+
 const ALONE: DraftRun = DraftRun {
     tape: "p6-b5-tape-nvfp4kv",
     route: NVFP4_KV,
@@ -150,6 +159,11 @@ fn runner_verifies_drafts_after_a_prefix_hit() {
 #[test]
 fn runner_fills_up_requests_in_slots_used_before() {
     replay_tape("runner_fills_up_requests_in_slots_used_before", SLOTS);
+}
+
+#[test]
+fn runner_verifies_drafts_beside_a_prompt_of_one_token() {
+    replay_tape("runner_verifies_drafts_beside_a_prompt_of_one_token", MIXED);
 }
 
 #[test]

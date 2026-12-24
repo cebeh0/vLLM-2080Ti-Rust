@@ -80,6 +80,11 @@ accepted, and digests of the GDN and PLE states it left:
                  fills up to eight rows; the reference reads the positions of
                  the seven behind the prompt from the slot's row of prompt
                  positions, where the first of the three left its own.
+  spec-mixed     the same flags: beside a decoding request a prompt of 9000
+                 tokens, and while its chunks run a prompt of one token and
+                 one of eight. The scheduler does not fill the one token up,
+                 as another request is still in its prefill; the eight are as
+                 many as a decode with drafts has.
   spec-alone     flags dv, for a route of one request without prefix caching
                  (mamba mode `none`): two short prompts, one after the other.
   spec-alone-long  the flags of spec-blocks: a prompt of 2290 tokens alone.
@@ -113,7 +118,8 @@ CHUNKED_DUMPS = ["language_model.logits_processor", "language_model.model"]
 # with at least `cut` tokens; a list of (id, tokens) joins the first tokens of
 # each, "@name" for the prompt and output of an earlier request, whole with
 # tokens None), prompt length cut (None: whole), max_tokens, sampling, start:
-# None (at once), ("tokens", name, n) or ("end", name); stream
+# None (at once), ("tokens", name, n), ("end", name) or ("sent", name, s),
+# s seconds after that request; stream
 GREEDY = {"temperature": 0.0, "ignore_eos": True}
 SPEC_LONG = {"values": True, "dump_only": CHUNKED_DUMPS, "dump_topk": True, "states": True}
 SCENARIOS = {
@@ -218,6 +224,15 @@ SCENARIOS = {
              ("end", "c"), False),
         ],
     },
+    "spec-mixed": {
+        "control": SPEC_LONG,
+        "requests": [
+            ("a", "short-planets", None, 100, GREEDY, None, True),
+            ("b", "raw-repeat-9k", 9000, 8, GREEDY, ("tokens", "a", 1), False),
+            ("c", "raw-single", None, 24, GREEDY, ("sent", "b", 3.5), False),
+            ("d", "raw-repeat-4k", 8, 24, GREEDY, ("sent", "b", 3.5), False),
+        ],
+    },
     "spec-alone": {
         "control": {"dump": True, "values": True, "states": True},
         "requests": [
@@ -235,12 +250,19 @@ SCENARIOS = {
 
 
 class Progress:
-    """Tokens streamed and the end of each request, for the start triggers."""
+    """Tokens streamed, the start and the end of each request, for the start
+    triggers."""
 
     def __init__(self):
         self.cond = threading.Condition()
         self.tokens = {}
+        self.sent = set()
         self.ended = set()
+
+    def start(self, name):
+        with self.cond:
+            self.sent.add(name)
+            self.cond.notify_all()
 
     def add(self, name, n):
         with self.cond:
@@ -257,8 +279,12 @@ class Progress:
             if start[0] == "tokens":
                 self.cond.wait_for(lambda: self.tokens.get(start[1], 0) >= start[2]
                                    or start[1] in self.ended)
+            elif start[0] == "sent":
+                self.cond.wait_for(lambda: start[1] in self.sent)
             else:
                 self.cond.wait_for(lambda: start[1] in self.ended)
+        if start[0] == "sent":
+            time.sleep(start[2])
 
 
 def payload(served, ids, max_tokens, sampling, stream):
@@ -356,6 +382,7 @@ def run_scenario(base, served, label, scenario, by_id, out, lock):
             ids = [t for part in ids for t in resolve(part)]
             body["prompt"] = ids
             sent = time.perf_counter()
+            progress.start(name)
             tokens, top, finish = send(base, body, name, progress)
             results[name] = {"scenario": label, "name": name, "prompt_id": pid,
                              "prompt_token_ids": ids,
