@@ -30,7 +30,8 @@
    "aggressive",
    "fast",
    "normal",
-   "parity"
+   "parity",
+   "safe"
   ],
   "name": "process_input_kernel",
   "phases": [

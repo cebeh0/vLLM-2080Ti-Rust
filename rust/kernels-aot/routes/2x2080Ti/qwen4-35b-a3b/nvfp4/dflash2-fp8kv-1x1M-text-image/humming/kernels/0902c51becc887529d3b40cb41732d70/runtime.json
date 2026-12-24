@@ -17,7 +17,8 @@
    "aggressive",
    "fast",
    "normal",
-   "parity"
+   "parity",
+   "safe"
   ],
   "name": "weight_repack_nk",
   "phases": [

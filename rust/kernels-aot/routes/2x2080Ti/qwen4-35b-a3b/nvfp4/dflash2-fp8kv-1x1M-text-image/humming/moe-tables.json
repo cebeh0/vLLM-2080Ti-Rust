@@ -1,6 +1,10 @@
 {
  "modes": [
-  "parity"
+  "parity",
+  "fast",
+  "normal",
+  "aggressive",
+  "safe"
  ],
  "source": [
   "medium-04/rank0/step1.jsonl",
@@ -36,9 +40,17 @@
   "very-long-64k/rank1/step15.jsonl",
   "very-long-64k/rank1/step16.jsonl",
   "very-long-64k/rank1/step17.jsonl",
-  "very-long-64k/rank1/step18.jsonl"
+  "very-long-64k/rank1/step18.jsonl",
+  "c17-1x-fast/trace/humming-tape/133.jsonl",
+  "c17-1x-fast/trace/humming-tape/134.jsonl",
+  "c22-1x-normal/trace/humming-tape/133.jsonl",
+  "c22-1x-normal/trace/humming-tape/134.jsonl",
+  "c27-1x-aggressive/trace/humming-tape/135.jsonl",
+  "c27-1x-aggressive/trace/humming-tape/136.jsonl",
+  "c32-1x-safe/trace/humming-tape/133.jsonl",
+  "c32-1x-safe/trace/humming-tape/134.jsonl"
  ],
- "launches": 4080,
+ "launches": 8880,
  "w13": [
   {
    "lo": 0,

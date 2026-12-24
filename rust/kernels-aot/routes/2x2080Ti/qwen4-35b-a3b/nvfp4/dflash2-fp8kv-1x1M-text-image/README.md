@@ -15,8 +15,8 @@ Die Referenz ist v0.3.5-post8 (Fork-Commit e2682f08c7a4), Image
 
 ## Herkunft
 
-Am 2026-12-19 lief auf ki-rig je Modus eine Erfassung mit
-`kernels-aot/capture/capture.sh`:
+Erfasst sind die vier Modi des Launchers mit DFlash2 und der Modus `parity`,
+alle auf ki-rig mit `kernels-aot/capture/capture.sh`:
 
 | Lauf | Modus | Anfragen (davon HTTP 400) |
 |---|---|---|
@@ -27,6 +27,12 @@ Am 2026-12-19 lief auf ki-rig je Modus eine Erfassung mit
 | c3 | `parity` | 99 (0) |
 | c4 | `parity`, nur Phasen `sampling` und `chat` | 34 (0) |
 | c10 | `parity` mit Präfix-Caching, alle Phasen | 111 (0) |
+| c17 (2026-12-24) | `fast`, kürzerer Satz | 73 (3) |
+| c22 (2026-12-24) | `normal`, kürzerer Satz | 73 (3) |
+| c27 (2026-12-24) | `aggressive`, kürzerer Satz | 73 (3) |
+| c32 (2026-12-24) | `safe`, kürzerer Satz | 73 (3) |
+
+c1 und c2 sind vom 2026-12-19.
 
 Die beiden HTTP-400-Antworten sind in den Läufen c1 und c2 dieselben: `min_p`
 und `logit_bias`. Die Referenz lehnt beide zusammen mit spekulativem Dekodieren
@@ -77,18 +83,33 @@ Gründe:
 
 Humming-Kernel kommen nicht dazu.
 
+Die Läufe c17, c22, c27 und c32 (Phase 6, Baustein 1) liefern die
+MoE-Dispatch-Tabellen der vier Modi mit DFlash2: c1 und c2 schrieben sie noch
+nicht mit. Der kürzere Satz hat die Phasen `decode`, `prefix`, `sampling`,
+`chat`, `spec` und `end`; der längste Prompt hat 1 048 536 Token. Zu `min_p`
+und `logit_bias` kommt `min_p` mit Seed als dritte Anfrage, die die Referenz
+mit HTTP 400 ablehnt. Das ergibt 7 neue Varianten, die `enumerate.py` alle schon
+ergänzt hatte:
+- drei Kontextlängen des Kurz-Prefills in zwei Kerneln (`fast`);
+- eine von `_topk_topp_kernel`, in allen vier Modi.
+
 ## Inhalt
 
-- `triton/specs.jsonl`: 297 Spezialisierungen von 84 Kernels. Jede trägt
-  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 297
+- `triton/specs.jsonl`: 304 Spezialisierungen von 84 Kerneln. Jede trägt
+  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 304
   lagen im Referenz-Cache und waren nachgebaut byte-identisch. `modes` und
   `phases` sagen, in welchem Modus und in welcher Phase der Erfassung die
   Variante vorkam.
+  - `parity` nutzt 123 davon (65 Kernel), 40 kommen nur dort vor.
+  - `safe` nutzt 151, `normal` und `aggressive` je 170, `fast` 247. Davon hat
+    nur `fast` 92: 46 Kontextlängen des SM75-Kurz-Prefills in zwei Kerneln.
 - `triton/rules.json`: Constexpr-Werte für vier Kernel, mit Quellstelle.
 - `humming/`: 25 Humming-Kernel, ohne `patch_cubin` (die Route nutzt keine
   der Patch-Modi).
 
-`kernels-aot/build.sh` baut daraus zusätzlich 8148 ergänzte Triton-Varianten (mit c10; mit c4 8144, mit c3 8141, vorher 8096).
-Davon sind 8042 Kontextlängen des SM75-Kurz-Prefills (`_masked_softmax`,
-`_fill_selection_mask`, nur `fast`). Zahlen zu Größe und Bauzeit stehen in
-`docs/rust-port/BEFUND-PHASE1.md`.
+`kernels-aot/build.sh` baut daraus 8 445 Triton-Varianten (2026-12-24, 243 MB
+Cubins, 5 Minuten mit 9 Prozessen): die 304 erfassten und 8 141 ergänzte in 18
+Kerneln. 8 036 davon sind Kontextlängen des Kurz-Prefills (`_masked_softmax`,
+`_fill_selection_mask`, nur `fast`). Vor den Läufen c17 bis c32 waren es
+dieselben 8 445. Der Test `triton_cache` (vllm-sys) wählt jede erreichbare
+Variante über ihre eigenen Argumente.

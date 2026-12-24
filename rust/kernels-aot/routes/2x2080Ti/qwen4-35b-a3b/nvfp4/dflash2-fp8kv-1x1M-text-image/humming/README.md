@@ -21,5 +21,7 @@ diese Werte.
 `moe-tables.json` hält die MoE-Dispatch-Tabellen der Referenz (w13, w2,
 process_input) mit den Kerneln als Hash. `kernels-aot/humming/moe_tables.py`
 hat sie aus den Op-Tapes des Paritätslaufs gelesen: Modus `parity`, alle 40
-MoE-Schichten, Prefill und Decode, vier Prompts. `build.py` kopiert die
-Datei in die Ausgabe.
+MoE-Schichten, Prefill und Decode, vier Prompts. Mit `--add` sind sie gegen
+die Mitschnitte c17, c22, c27 und c32 der vier Modi mit DFlash2 geprüft (je
+1200 Aufrufe, dieselben Tabellen). `build.py` kopiert die Datei in die
+Ausgabe.

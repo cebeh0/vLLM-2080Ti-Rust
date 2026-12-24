@@ -68,7 +68,8 @@
    "aggressive",
    "fast",
    "normal",
-   "parity"
+   "parity",
+   "safe"
   ],
   "name": "humming",
   "phases": [
