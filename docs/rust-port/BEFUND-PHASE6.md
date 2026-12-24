@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -333,3 +333,54 @@ Lauf `p6-kv-manager` vom 2026-12-24: Scheduler und Manager der Referenz auf der 
 ### 9.5 Prüfung
 
 Am 2026-12-24 auf ki-rig: 199 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 173 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Sechs Tests sind neu. Die Goldens aus Phase 5 bestehen unverändert.
+
+## 10. Scheduler (Baustein 4)
+
+**Ergebnis:** Der Scheduler des Ports plant mit DFlash2 auf allen Routen für zwei Karten Schritt für Schritt dasselbe wie die Referenz. Geprüft ist er mit vorgegebenen Annahmen auf der CPU. Drafts erzeugen und prüfen kann der Port noch nicht: Die Engine lehnt einen Plan mit Drafts ab, und die Routen laufen weiter ohne (Bausteine 5 bis 8).
+
+### 10.1 Was der Scheduler jetzt tut
+
+- **Platzhalter:** Eine laufende Anfrage bekommt je Schritt acht Zeilen, eine für das letzte Token und sieben für die Drafts. Geplant wird, als würden alle angenommen.
+- **Rücknahme:** Kommt die Ausgabe zurück, zieht der Scheduler die abgelehnten Drafts wieder ab. Der nächste Schritt ist dann schon geplant; seine Zahlen sind Obergrenzen, die der Worker berichtigt.
+- **Auffüllen auf 8:** Eine wartende Anfrage mit nur einem offenen Token bekommt ebenfalls acht Zeilen, wenn sie zu laufenden Anfragen stößt oder einen Präfix-Treffer hat. Das unterbleibt, solange eine laufende Anfrage noch im Prefill ist und wenn die Zeilen nicht mehr in die Kontextlänge passen. Reicht das Budget des Schritts nicht, wartet sie.
+- **Verdrängung mit Ausgabe im Flug:** Die Anfrage beginnt von vorn und verliert ihre Drafts. Die Token des Schritts, der noch unterwegs ist, bekommt der Client trotzdem, und ein Stopp darin beendet die Anfrage.
+- **Schwelle:** `dflash_long_prefill_token_threshold` gibt den Wert des Launchers: 2 560 ab zwei Anfragen, 512 ab TP4, keine Schwelle bei einer Anfrage. Der Server setzt ihn erst in Baustein 8 selbst; bis dahin gibt es nur `--long-prefill-token-threshold`.
+- **Zähler:** Schritte mit Drafts, geprüfte und angenommene Drafts, auch je Position, insgesamt und je Anfrage. `/metrics` und die Antwort zeigen sie ab Baustein 8.
+
+### 10.2 Goldens
+
+Läufe `p6-scheduler` und `p6-scheduler-images` vom 2026-12-24. Der Scheduler der Referenz läuft auf der CPU mit zwei Schritten im Flug; ein nachgestellter Worker nimmt je Schritt eine vorgegebene Zahl von Drafts an. Der Port plant jeden Schritt selbst. Verglichen werden Plan, Ausgaben, Zustand jeder Anfrage, freie Blöcke und alle Zähler.
+
+| | Phase 5, ohne Drafts | mit DFlash2 | Bilder mit DFlash2 |
+|---|---:|---:|---:|
+| Routen / Lasten | 7 / 235 | 10 / 2 331 | 5 / 177 |
+| Schritte | 32 628 | 145 444 | 16 827 |
+| verglichene Ereignisse | 67 646 | 311 247 | 36 246 |
+| Verdrängungen | 141 | 1 991 | 12 |
+| Stopp in der Ausgabe eines verdrängten Schritts | 0 | 51 | 0 |
+| auf acht Zeilen aufgefüllte Anfragen | – | 389 | 0 |
+| Schritte mit gekürzten Drafts (Kontextende) | – | 324 | 0 |
+
+**Alles gleich.** In den Textlasten prüften die Schritte zusammen 1 010 251 Drafts, davon wurden 413 563 angenommen. Zwei der zehn Routen, 4×16 136 und 4×16 137 Token, sind keine Profile der Referenz: Zwischen diesen beiden Längen liegt die Grenze, ab der eine Anfrage nicht mehr aufgefüllt wird.
+
+### 10.3 Was dabei auffiel
+
+1. **Bilder kommen mit DFlash2 ein Token früher dran.** Das Draft-Modell liest das Token hinter dem Schritt. Beginnt dort ein Bild, rechnet die Referenz es schon in diesem Schritt. Ist kein Platz dafür, läuft der Schritt unverändert, und der Draft liest an dieser Stelle die gewöhnliche Token-Einbettung (wichtig für Baustein 6).
+2. **Die Referenz lässt das Draft-Modell aus, wenn niemand die Drafts braucht:** bei Prefill-Stücken vor dem Ende und vor dem letzten Token wegen `max_tokens`. Der Plan sagt das mit `skip_drafts`; Baustein 8 muss es auswerten.
+3. **Freigabe von Bildern:** Die Referenz geht die Bilder einer Anfrage in der Reihenfolge eines Python-Sets durch. Ab dem neunten Bild ist das nicht die im Prompt, und davon hängt ab, welche Einbettung ein voller Cache zuerst verdrängt. BEFUND-PHASE5 §19.6 führte das als Abweichung ohne sichtbare Folge; hier wurde sie sichtbar. Der Port bildet die Reihenfolge jetzt nach (`py_set.rs`, geprüft mit 200 000 Schritten gegen das Python 3.12 des Images).
+4. **Nicht festgelegt** ist die Reihenfolge, wenn im selben Schritt mehrere Anfragen an einem widersprüchlichen Bild scheitern: Die Referenz würfelt sie je Prozess neu aus. Der Test vergleicht diese Meldungen ohne Reihenfolge.
+
+### 10.4 Eingebaute Fehler
+
+32 absichtlich eingebaute Fehler, jeder für sich in einer Kopie des Schedulers: 30 fallen auf, alle in den Vergleichen mit der Referenz oder im Test zur Zahl der laufenden Anfragen. Zwei bleiben ohne Wirkung, weil es die Lage nicht gibt:
+
+- **Gekürzte Token einer veralteten Ausgabe zurücknehmen:** Nach der Verdrängung stehen die Zähler der Anfrage schon auf null.
+- **Auffüllung nach einer Kürzung an der Blockgrenze behalten:** Aufgefüllt wird nur ein einzelnes Token am Anfang oder hinter einem Treffer, und Treffer enden an Blockgrenzen. Acht Zeilen von dort erreichen keine Grenze.
+
+Im ersten Durchgang überlebten fünf. Zwei der Fehler waren so gebaut, dass sie nichts ändern konnten, und sind durch schärfere ersetzt. Eine Bedingung im Port war überflüssig und ist entfernt.
+
+### 10.5 Prüfung
+
+Am 2026-12-24 auf ki-rig: 200 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 181 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Neun Tests sind neu. Nach dem GPU-Lauf änderte sich noch eine Schleife in `py_set.rs` (nur Schreibweise, Hinweis von `clippy`); danach liefen alle Tests ohne GPU und der GPU-Test mit Bildern noch einmal.
+
+Die Goldens aus Phase 5 bestehen weiter. Ohne Drafts schreibt der geänderte Generator für 4×262K dieselben Lasten und Ereignisse wie damals (74 Dateien; neu sind nur Zähler und Konfigurationsfelder).

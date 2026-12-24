@@ -1532,7 +1532,7 @@ Der letzte Vergleich fährt die ganze Kette: Bilddatei, Patches, Scheduler, Turm
 | Punkt | Referenz | Port |
 |---|---|---|
 | Kennung eines Bildes | blake3 über Modell, Datei oder `uuid` und Optionen | SHA-256 über Datei oder `uuid`. Gleich sind zwei Bilder in beiden unter denselben Bedingungen; die Kennung selbst sieht der Client nicht |
-| Reihenfolge, in der die Bilder einer beendeten Anfrage frei werden | die eines Python-Sets | die im Prompt. Sie entscheidet nur, welche Einbettung der volle Cache zuerst verdrängt, und fiel in keinem der 170 Szenarien auf |
+| Reihenfolge, in der die Bilder einer beendeten Anfrage frei werden | die eines Python-Sets | die im Prompt. Sie entscheidet nur, welche Einbettung der volle Cache zuerst verdrängt, und fiel in keinem der 170 Szenarien auf. Seit Phase 6 wie die Referenz ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §10.3) |
 | Deepstack | vorhanden | lehnt solche Konfigurationen beim Start ab |
 
 ### 19.7 Offene Punkte aus Baustein 13
