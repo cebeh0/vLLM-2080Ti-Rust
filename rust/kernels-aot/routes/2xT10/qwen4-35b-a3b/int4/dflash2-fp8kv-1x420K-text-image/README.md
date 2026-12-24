@@ -19,11 +19,13 @@ geschrieben; erfasst wurde auf 2 × RTX 2080 Ti (ki-rig). Status:
 
 ## Herkunft
 
-Erfasst ist nur der Modus `parity`: `safe` ohne spekulatives Dekodieren
+Erfasst sind die vier Modi des Launchers mit DFlash2 (Phase 6, Baustein 1) und
+der Modus `parity`: `safe` ohne spekulatives Dekodieren
 (Abweichung A2 in `docs/rust-port/PHASENPLAN.md`), in Lauf c6 auch ohne
 Prefix-Caching, in Lauf c11 mit dem des Launchers (`MAMBA_CACHE_MODE=align`,
-Route `int4align` in `rust/parity/routes.sh`). Die
-Referenz läuft dabei mit `GPU_UTIL=0.95` statt der 0,9685 des Profils
+Route `int4align` in `rust/parity/routes.sh`). Die Läufe mit DFlash2 haben
+das Prefix-Caching des Launchers. Die
+Referenz läuft in allen Läufen mit `GPU_UTIL=0.95` statt der 0,9685 des Profils
 (`rust/parity/routes.sh`): Mit 0,9685 brach der erste Prefill gewöhnlichen
 Texts ab etwa 3 000 Token mit CUDA-OOM ab (`docs/rust-port/BEFUND-PHASE3.md`,
 Baustein 10). Der Wert ändert nur die Größe des KV-Caches; alle Profile
@@ -37,34 +39,52 @@ NVFP4-Checkpoints (byte-gleich geprüft). Code aus dem Download läuft nicht.
 |---|---|---|
 | c6 (2026-12-21) | `parity`, alle Phasen | 111 (0) |
 | c11 (2026-12-22) | `parity` mit Präfix-Caching, alle Phasen | 111 (0) |
+| c16 (2026-12-24) | `fast` mit DFlash2, alle Phasen | 139 (3) |
+| c21 (2026-12-24) | `normal` mit DFlash2, alle Phasen | 139 (3) |
+| c26 (2026-12-24) | `aggressive` mit DFlash2, alle Phasen | 139 (3) |
+| c31 (2026-12-24) | `safe` mit DFlash2, alle Phasen | 139 (3) |
 
-Der längste Prompt hat in beiden Läufen 419 936 Token.
+Die drei Fehler je Lauf sind HTTP 400: `min_p` (ohne und mit Seed) und
+`logit_bias` lehnt die Referenz mit spekulativem Dekodieren ab.
+
+Der längste Prompt hat in c6 und c11 419 936 Token, mit DFlash2 419 960.
 
 ## Inhalt
 
-- `triton/specs.jsonl`: 123 Spezialisierungen von 65 Kerneln. Jede trägt
-  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 123
+- `triton/specs.jsonl`: 305 Spezialisierungen von 84 Kerneln, denselben
+  Kerneln wie in der Route `dflash2-fp8kv-1x1M-text-image`. Jede trägt
+  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 305
   lagen im Referenz-Cache und waren nachgebaut byte-identisch
   (`triton/build.py --require-reference`).
-  - Neun davon kamen mit c11 dazu: die fünf Kernel, die mit `align` die
+  - `parity` nutzt 123 davon (65 Kernel), 40 kommen nur dort vor.
+  - `safe` nutzt 155, `normal` und `aggressive` je 171, `fast` 248. Davon hat
+    nur `fast` 92: 46 Kontextlängen des SM75-Kurz-Prefills in zwei Kerneln.
+  - Neun der 123 kamen mit c11 dazu: die fünf Kernel, die mit `align` die
     Zustände der Gruppen verwalten, und je eine Variante der vier Kernel, die
     Zustandsindizes lesen. Die Indizes der Gruppen liegen dann 4 Byte
     auseinander, nicht mehr auf 16 Byte ausgerichtet.
-  - Kernel und Zahl der übrigen 114 gleichen der FP8-KV-Route
+  - Kernel und Zahl der übrigen 114 in `parity` gleichen der FP8-KV-Route
     (Modus `parity` ohne Präfix-Caching). Zehn Spezialisierungen haben andere Konstanten:
     - `moe_fused_mul_sum_kernel` mit `already_weighted=False`: Die
       INT4-Experten gewichten erst in der Summe;
     - drei QSA-Kernel (`_build_qsa_metadata_kernel`, 7 des
       Split-K-Kernels, `_qsa_mqa_paged_uniform_kernel`) mit 200 statt 498
       Verlaufsblöcken, aus dem kleineren `max_model_len`.
-- `triton/rules.json`: Constexpr-Werte für `_topk_log_softmax_kernel`, wie in
-  der NVFP4-KV-Route; der Grund steht dort.
-- `humming/`: 59 Humming-Kernel (`humming/README.md`), dazu die
-  Dispatch-Tabellen aus dem Tape-Lauf `p3-tape-int4`:
+- `triton/rules.json`: Constexpr-Werte für vier Kernel, wie in der Route
+  `dflash2-fp8kv-1x1M-text-image`, mit Quellstelle.
+- `humming/`: 59 Humming-Kernel (`humming/README.md`), in allen Modi
+  dieselben, dazu die Dispatch-Tabellen aus dem Tape-Lauf `p3-tape-int4`:
   - `moe-tables.json` (w13, w2, process_input);
   - `dense-tables.json`: je Schichtform der INT4-Linearschichten eine
     Tabelle.
 
-`kernels-aot/build.sh` baut daraus 144 Triton-Varianten: die 123 erfassten
-und 21 ergänzte in 6 Kerneln. Die 59 Humming-Cubins sind byte-identisch mit
-`expected.jsonl`.
+`kernels-aot/build.sh` baut daraus 8 446 Triton-Varianten (2026-12-24, 243 MB
+Cubins, 5 Minuten mit 9 Prozessen): die 305 erfassten und 8 141 ergänzte in 18
+Kerneln. 8 036 davon sind Kontextlängen des Kurz-Prefills (`_masked_softmax`,
+`_fill_selection_mask`, nur `fast`). Die 59 Humming-Cubins sind byte-identisch
+mit `expected.jsonl`. Der Test `triton_cache` (vllm-sys) wählt jede erreichbare
+Variante über ihre eigenen Argumente.
+
+Nicht enthalten sind die Varianten der QSA-Kernel für eine KV-Blockzahl, die
+ein Vielfaches von 16 ist: Kein Mitschnitt hatte eine. Der Port weicht einer
+solchen Zahl aus (`aot_block_count` in `vllm-runner/src/rank.rs`).

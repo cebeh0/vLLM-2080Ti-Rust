@@ -119,9 +119,10 @@ Zur Prüfung auf dem Zielrechner laden beide Beispiele alles:
 
    Die Tabellen stammen aus Hummings SM75-Heuristik und, in den
    NVFP4-Routen, vLLMs Stream-K-Abschaltung. Der Port übernimmt sie als
-   Routendaten, wie die Cubins selbst; die Heuristik ist nicht portiert. Die
-   Tabellen der Routen sind bisher nur für den Modus `parity` (`safe`)
-   erfasst.
+   Routendaten, wie die Cubins selbst; die Heuristik ist nicht portiert. Seit
+   Phase 6 sind die Tabellen jeder Route in allen Modi geprüft, die der
+   Launcher für sie zulässt: `--add` verlangt für jeden weiteren Modus
+   dieselben Tabellen und trägt ihn in `modes` ein.
 
 ## Golden-Läufe (ohne Route)
 

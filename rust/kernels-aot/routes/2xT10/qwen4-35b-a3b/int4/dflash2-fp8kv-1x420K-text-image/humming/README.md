@@ -28,8 +28,9 @@ Nullpunkt und ohne zweite Skala. Dazu kommen:
 
 Die Tabellen hat `kernels-aot/humming/moe_tables.py` aus den Op-Tapes des
 Tape-Laufs `p3-tape-int4` gelesen: Modus `parity`, alle Schichten, Prefill
-und Decode, vier Prompts (6800 MoE-Aufrufe). `build.py` kopiert beide Dateien
-in die Ausgabe.
+und Decode, vier Prompts (6800 MoE-Aufrufe). Mit `--add` sind sie gegen die
+Mitschnitte c16, c21, c26 und c31 der vier Modi mit DFlash2 geprüft (je 2000
+Aufrufe, dieselben Tabellen). `build.py` kopiert beide Dateien in die Ausgabe.
 - `moe-tables.json`: w13, w2 und process_input der MoE-Schichten. Anders als
   in den NVFP4-Routen bleibt Stream-K in den Tabellen. vLLM schaltet es nur
   ab, wenn die w2-GEMM die Router-Gewichte anwendet, und das erzwingt nur das

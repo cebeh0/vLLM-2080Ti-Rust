@@ -8,7 +8,11 @@
   },
   "kernel_expr": "convert_weight_kernel<IntegerType<false, 4>, FloatingPointType<4, 0, 3>, true>",
   "modes": [
-   "parity"
+   "aggressive",
+   "fast",
+   "normal",
+   "parity",
+   "safe"
   ],
   "name": "convert_weight",
   "phases": [
