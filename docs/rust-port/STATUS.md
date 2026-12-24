@@ -57,7 +57,7 @@ Das ausgelieferte 1×1M-Profil (`fast` mit DFlash2) erreicht mit der Referenz am
 
 Die drei Profile mit mehreren Anfragen rechnen mit denselben Gewichten und demselben KV wie das 1×1M-Profil. Ein Schritt mit mehreren Anfragen braucht aber andere Kernel-Spezialisierungen und den Scheduler. Beides ist seit Phase 5, Baustein 6 geprüft. Alle Paritätsläufe über HTTP haben auf beiden Seiten eine feste Blockzahl (550).
 
-**So wie ausgeliefert, mit DFlash2, startet die Referenz diese drei Profile auf dem Prüfrechner nur zum Teil:** Der KV-Cache fasst dort nicht alle Anfragen in voller Länge, und der Launcher bricht ab. Es starten nur 3×300K in `fast` und `safe`; 2×524K und 4×262K starten in keinem Modus ([BEFUND-PHASE6](BEFUND-PHASE6.md) §4). Wie der Port damit umgeht, ist offen.
+**So wie ausgeliefert, mit DFlash2, startet die Referenz diese drei Profile auf dem Prüfrechner nur zum Teil:** Der KV-Cache fasst dort nicht alle Anfragen in voller Länge, und der Launcher bricht ab. Es starten nur 3×300K in `fast` und `safe`; 2×524K und 4×262K starten in keinem Modus ([BEFUND-PHASE6](BEFUND-PHASE6.md) §4). Der Port wird genauso prüfen, mit seiner eigenen Blockzahl, und ablehnen, was nicht passt (entschieden am 2026-12-24, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). Gebaut ist die Prüfung noch nicht.
 
 ## 2 × T10 (TP2)
 

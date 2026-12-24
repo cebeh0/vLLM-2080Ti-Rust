@@ -3,7 +3,7 @@
 
 # Phase 6 – DFlash2, CUDA-Graphen, Startmodi: Plan
 
-Stand: 2026-12-23. Der Nutzer hat den Plan am 2026-12-23 mit allen Vorschlägen freigegeben (Abschnitt 9). Der Plan entstand ohne GPU-Läufe. Grundlage sind:
+Stand: 2026-12-23. Der Nutzer hat den Plan am 2026-12-23 mit allen Vorschlägen freigegeben und am 2026-12-24 zwei Fragen aus Baustein 1 entschieden (Abschnitt 9). Der Plan entstand ohne GPU-Läufe. Grundlage sind:
 - der Code der Referenz v0.3.5-post8 (Python-Quellen aus dem Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Pfade unten relativ zum Paket `vllm/`);
 - `launcher.sh`, `tools/docker_runtime.sh` und `profiles/` am Tag `v0.3.5-post8`;
 - Konfiguration und Tensorliste des Draft-Checkpoints `Qwen4-35B-A3B-Dflash2`, auf ki-rig gelesen;
@@ -145,8 +145,8 @@ Sonderfälle: Nach dem letzten Prefill-Chunk wird sofort gedraftet. Bleibt einer
 - **Bis 2 048 Token Kontext:** gleiche Token und bitgleiche Logprobs unter Greedy, dazu gleiche angenommene Drafts je Schritt. Mit einer Anfrage zur Zeit wiederholt sich die Referenz in allen vier Modi selbst (BEFUND-PHASE6 §3.1), INT4 ausgenommen.
 - **Darüber:** Wiedergabe mit der Blockauswahl der Referenz und Streuung nach A6. Das geht in allen vier Modi: Die Sonde zeichnet die Auswahl auch in CUDA-Graphen auf (BEFUND-PHASE6 §2).
 - **Gesampelt:** exakt nur mit Seed, wie in Phase 3 entschieden. Mit Seed liefert auch die Referenz andere Token als ohne Draft.
-- **Mehrere Anfragen zugleich:** Mit DFlash2 streut dort auch, was kurz ist, sobald eine lange Anfrage mitläuft. Mit nachgespielter Blockauswahl ist die Referenz bitgleich (BEFUND-PHASE6 §3.4). **Vorschlag aus Baustein 1, noch nicht entschieden:** Solche Läufe vergleiche ich im Ganzen mit Wiedergabe exakt. Dazu kommt ein Lauf nur mit kurzen Anfragen ohne Eingriff.
-- **Blockzahl:** fest auf beiden Seiten, wie in Phase 5; Werte in BEFUND-PHASE6 §6.
+- **Mehrere Anfragen zugleich:** Mit DFlash2 streut dort auch, was kurz ist, sobald eine lange Anfrage mitläuft. Mit nachgespielter Blockauswahl ist die Referenz bitgleich (BEFUND-PHASE6 §3.4). Solche Läufe vergleiche ich deshalb im Ganzen mit Wiedergabe, und zwar exakt und bei jeder Länge. Dazu kommt ein Lauf nur mit kurzen Anfragen, exakt und ohne Eingriff (Entscheidung zu Frage 9).
+- **Blockzahl:** fest auf beiden Seiten, wie in Phase 5; Werte in BEFUND-PHASE6 §6. Die Startprüfung ist in diesen Läufen auf beiden Seiten abgeschaltet (Entscheidung zu Frage 8).
 
 Tiefe je Route und Modus (Entscheidung zu Frage 3):
 
@@ -171,14 +171,14 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 
 **Teil A – DFlash2 ohne Graphen (`safe`)**
 
-1. **Inventur:** Zeilenangaben dieses Plans nachprüfen. Wiederholt sich die Referenz mit DFlash2 selbst, je Modus? Hooks für Drafts, angenommene Token und Blockauswahl, auch im Graphen. Mitschnitte der 17 fehlenden Kombinationen, daraus Rezepte, AOT-Kernel und Humming-Tabellen; für 1×1M nur die Tabellen. Feste Blockzahl für die Paritätsläufe. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md); zwei Entscheidungen daraus sind offen (§7 dort).
+1. **Inventur:** Zeilenangaben dieses Plans nachprüfen. Wiederholt sich die Referenz mit DFlash2 selbst, je Modus? Hooks für Drafts, angenommene Token und Blockauswahl, auch im Graphen. Mitschnitte der 17 fehlenden Kombinationen, daraus Rezepte, AOT-Kernel und Humming-Tabellen; für 1×1M nur die Tabellen. Feste Blockzahl für die Paritätsläufe. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md); die zwei Entscheidungen daraus stehen in Abschnitt 9.
 2. **Probe zu den Graphen:** Anbindung von `CUDAGraph` in `vllm-sys` mit Pool und eigenem Stream. Ein kleiner Test auf zwei Rängen nimmt Triton-Kernel, cuBLAS und Custom-All-Reduce auf und spielt sie ab, mit und ohne erweiterbare Segmente. Das kommt früh, weil es entscheidet, wie Teil B aussieht (Risiko 2).
 3. **KV-Layout und Block-Manager:** 2 304er-Blöcke, 12er-Ring, 7 Zusatzblöcke je Zustandsgruppe, Draft-Gruppe mit gleitendem Fenster und Präfix-Caching. Goldens: der Manager der Referenz auf der CPU, wie in Phase 5.
 4. **Scheduler:** Platzhalter für Drafts, Rücknahme, Auffüllen auf 8, Verdrängung mit Ausgabe im Flug, Schwelle 2 560. Goldens: Schrittfolgen des Schedulers der Referenz mit vorgegebenen Annahmen.
 5. **Zielmodell mit 8 Token je Anfrage:** GDN, PLE, QSA und Indexer; Zustandsslots und Nachkopie über Blockgrenzen, mit einem gezielten Test dafür; Ausgabe der fünf Zwischenzustände.
 6. **Draft-Modell:** Gewichte, SM75-Variante, Attention mit gleitendem Fenster, Kontext-K/V, Kandidaten und Pfadwahl. Goldens je Modul.
 7. **Rejection-Sampler:** alle Sampling-Parameter, die der Port heute kennt, je Zeile mit Draft-Präfix; Logprobs für mehrere Token je Schritt.
-8. **Runner, Engine und Frontend:** Zähler auf der GPU, Drafts ohne Umweg über den Host, mehrere Token je Schritt bis zum Detokenizer, HTTP 400 für `min_p` und `logit_bias`, Zähler in `/metrics` und `metrics.speculative_decoding` in der Antwort.
+8. **Runner, Engine und Frontend:** Zähler auf der GPU, Drafts ohne Umweg über den Host, mehrere Token je Schritt bis zum Detokenizer, HTTP 400 für `min_p` und `logit_bias`, Zähler in `/metrics` und `metrics.speculative_decoding` in der Antwort. Dazu die Startprüfung bei mehreren Anfragen (Entscheidung zu Frage 8).
 9. **Parität in `safe`** nach §4.
 
 **Teil B – `fast`**
@@ -208,11 +208,11 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 
 - `cargo clippy -- -D warnings`, `cargo fmt --check` und `cargo test` sind grün. Kein `todo!`, `unimplemented!` oder Stub.
 - **Block-Manager und Scheduler:** Schrittfolgen gleich den Goldens der Referenz, mit Annahmen, Ablehnungen, Verdrängung und Präfix-Treffern.
-- **Parität je Modus** nach §4: bis 2 048 Token gleiche Token, bitgleiche Logprobs und gleiche Annahmen je Schritt; darüber Wiedergabe und Streuung nach A6. Für INT4 gilt bei jeder Länge die Streuung der Referenz (Entscheidung zu Frage 6).
+- **Parität je Modus** nach §4: bis 2 048 Token gleiche Token, bitgleiche Logprobs und gleiche Annahmen je Schritt; darüber Wiedergabe und Streuung nach A6. Mit mehreren Anfragen zugleich gilt die Entscheidung zu Frage 9, für INT4 bei jeder Länge die Streuung der Referenz (Entscheidung zu Frage 6).
 - **Graph gegen eager im Port:** bei gleichen Formen bitgleich.
 - **HTTP:** Antworten gleich bis auf IDs, Zeitstempel und Messwerte; `profile_request.py` besteht unverändert.
 - **Host-Zielwerte** aus [PHASENPLAN.md](PHASENPLAN.md), der Durchsatz nach der Entscheidung zu Frage 5. Was nicht erreicht wird, dokumentiere ich mit Messwerten und frage nach.
-- **Kombinationen ohne Rezept** weist der Server beim Start mit einer klaren Meldung ab.
+- **Kombinationen ohne Rezept** weist der Server beim Start mit einer klaren Meldung ab, ebenso Starts mit zu kleinem KV-Cache (Entscheidung zu Frage 8).
 
 ## 8. Risiken
 
@@ -237,7 +237,12 @@ Der Nutzer hat am 2026-12-23 alle sieben Fragen wie vorgeschlagen entschieden:
 - **Zu 6:** Für INT4 sind `GPU_UTIL` 0,95 in den Paritätsläufen und die Streuung der Referenz als Kriterium bei jeder Länge bestätigt. Damit entfällt der Vorbehalt aus Phase 3 und 5.
 - **Zu 7:** Branch `rust-port/phase6-spec-decode`, ab `1b3e5a207e`, dem Abschluss von Phase 5 (`1cbbbc9f99`) plus diesem Planentwurf. Jeder Baustein startet auf ausdrücklichen Wunsch.
 
-Die Fragen im Wortlaut:
+Am 2026-12-24 kamen nach Baustein 1 zwei Entscheidungen dazu, beide wie vorgeschlagen. Vorschläge und Alternativen stehen in [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §7.
+
+- **Zu 8, Startprüfung:** Mit mehr als einer Anfrage prüft der Port wie der Launcher der Referenz, ob der KV-Cache alle Anfragen in voller Länge fasst. Er rechnet mit seiner eigenen Blockzahl und lehnt den Start ab, wenn sie nicht reicht. Die Paritätsläufe nach der Tabelle in §4 bleiben vollständig. Sie laufen mit fester Blockzahl und abgeschalteter Prüfung.
+- **Zu 9, Parität mit mehreren Anfragen zugleich:** Der ganze Lauf wird mit nachgespielter Blockauswahl exakt verglichen: Schedules, Drafts, Annahmen, Token und Logprobs, bei jeder Länge. Dazu kommt ein Lauf nur mit kurzen Anfragen, exakt und ohne Eingriff. Für eine Anfrage zur Zeit bleibt es bei der Entscheidung zu Frage 2.
+
+Die Fragen 1 bis 7 im Wortlaut:
 
 1. **Reihenfolge.** Vorschlag: A, B, C, D wie oben, also zuerst DFlash2 bitgleich in `safe`, dann `fast`, dann die beiden übrigen Modi. Alternative: Graphen zuerst, ohne Draft. Das brächte früher mehr Tempo, aber in einer Einstellung, die kein Profil ausliefert.
 2. **Paritätskriterium.** Vorschlag: wie in §4, also Referenz im selben Modus mit DFlash2, bis 2 048 Token exakt, darüber A6. Wiederholt sich die Referenz in einem Modus nicht, halte ich nach Baustein 1 an und lege die Messwerte vor.

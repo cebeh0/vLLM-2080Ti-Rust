@@ -150,7 +150,7 @@ Fett: zu wenig, der Launcher lehnt ab. Bei einer Anfrage (1×1M, INT4) prüft er
 - 4×262K passt auch dann nicht: 628 Blöcke sind 7,76 GiB, der größte Cache der Referenz hat 6,66 GiB.
 - 2×524K und die beiden abgelehnten Modi von 3×300K liegen im Bereich des Vorsprungs: Es fehlen 3 bis 42 Blöcke.
 
-Wie der Port solche Starts behandelt, ist eine Entscheidung für den Nutzer (§7).
+Der Port prüft solche Starts wie der Launcher, mit seiner eigenen Blockzahl (Entscheidung 1 in §7).
 
 **Für die Messungen dieses Bausteins** ist die Prüfung in der Paritätskopie abgeschaltet (`RUSTPORT_ALLOW_TIGHT_KV=1`). Die Engine selbst nimmt den kleineren Cache an; passt eine Anfrage nicht, wartet sie oder wird verdrängt.
 
@@ -205,7 +205,9 @@ Wie in Phase 5 bekommen Port und Referenz dieselbe Blockzahl über `--kv-cache-m
 
 Ob der Port in `fast` neben seinen Graphen auf 510 Blöcke kommt, ist nicht gemessen. Das zeigt sich in Baustein 11.
 
-## 7. Entscheidungen für den Nutzer
+## 7. Entscheidungen des Nutzers
+
+**Der Nutzer hat am 2026-12-24 beide Vorschläge übernommen.** Im Plan stehen sie als Entscheidungen zu Frage 8 und 9 ([PLAN-PHASE6.md](PLAN-PHASE6.md) §9).
 
 1. **Routen, deren Start der Launcher der Referenz mit DFlash2 ablehnt** (§4: 4×262K und 2×524K in allen Modi, 3×300K in `normal` und `aggressive`).
    - *Vorschlag:* Der Port prüft wie der Launcher, mit seiner eigenen Blockzahl, und lehnt ab, was nicht passt. Damit übernimmt er den Stand der Referenz, und eine Route startet nur dort zusätzlich, wo der Port wirklich genug Blöcke hat. Die Paritätsläufe bleiben wie freigegeben, mit fester Blockzahl und abgeschalteter Prüfung. Sie prüfen die Wege für zwei bis vier Anfragen.
