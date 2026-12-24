@@ -21,6 +21,8 @@ pub enum Arg<'a> {
     Double(f64),
     Bool(bool),
     IntList(&'a [i64]),
+    /// `int[][]`, e.g. of `_C_custom_ar::register_graph_buffers`.
+    IntListList(&'a [Vec<i64>]),
     Str(&'a str),
     /// A `Stream` argument, e.g. of `aten::record_stream`.
     Stream(Stream),
@@ -44,6 +46,7 @@ pub enum Value {
     Int(i64),
     Double(f64),
     Bool(bool),
+    IntList(Vec<i64>),
     Str(String),
     TensorList(Vec<Tensor>),
 }
@@ -179,6 +182,15 @@ impl Stack {
                 // SAFETY: see above; v points to v.len() readable i64 values.
                 unsafe { ffi::vs_stack_push_int_list(s, v.as_ptr(), v.len()) }
             }
+            Arg::IntListList(v) => {
+                let flat: Vec<i64> = v.iter().flatten().copied().collect();
+                let lens: Vec<usize> = v.iter().map(Vec::len).collect();
+                // SAFETY: see above; lens holds v.len() lengths, which add up to
+                // the number of readable i64 values in flat.
+                unsafe {
+                    ffi::vs_stack_push_int_list_list(s, flat.as_ptr(), lens.as_ptr(), lens.len())
+                }
+            }
             Arg::Str(v) => {
                 // SAFETY: see above; v points to v.len() readable bytes.
                 unsafe { ffi::vs_stack_push_string(s, v.as_ptr().cast::<c_char>(), v.len()) }
@@ -270,6 +282,17 @@ impl Stack {
                 let status = unsafe { ffi::vs_stack_get_bool(s, index, &mut v) };
                 check(status)?;
                 Ok(Value::Bool(v != 0))
+            }
+            ffi::VS_VALUE_INT_LIST => {
+                let mut len = 0;
+                // SAFETY: as above; len is a valid out-pointer.
+                let status = unsafe { ffi::vs_stack_get_int_list_len(s, index, &mut len) };
+                check(status)?;
+                let mut v = vec![0; len];
+                // SAFETY: as above; v holds len writable i64 values.
+                let status = unsafe { ffi::vs_stack_get_int_list(s, index, v.as_mut_ptr(), len) };
+                check(status)?;
+                Ok(Value::IntList(v))
             }
             ffi::VS_VALUE_STRING => read_string(|buf, len, needed| {
                 // SAFETY: as above; read_string passes either a null buffer

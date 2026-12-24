@@ -8,6 +8,8 @@
 
 #include <ATen/ATen.h>
 #include <ATen/DLConvertor.h>
+#include <ATen/cuda/CUDAGraph.h>
+#include <ATen/cuda/CachingHostAllocator.h>
 #include <ATen/cuda/Sleep.h>
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <c10/core/DeviceType.h>
@@ -88,6 +90,10 @@ struct vs_event {
 
 struct vs_stream_guard {
   c10::cuda::CUDAStreamGuard g;
+};
+
+struct vs_graph {
+  at::cuda::CUDAGraph g;
 };
 
 struct vs_module {
@@ -216,6 +222,7 @@ struct DriverApi {
   PFN_cuFuncSetCacheConfig_v3000 func_set_cache_config;
   PFN_cuFuncGetParamInfo_v12040 func_get_param_info;
   PFN_cuLaunchKernelEx_v11060 launch_kernel_ex;
+  PFN_cuMemGetAddressRange_v3020 mem_get_address_range;
 };
 
 // Resolves the driver function `symbol` with the ABI of CUDA `version`,
@@ -255,9 +262,21 @@ const DriverApi& driver() {
     resolve(a.func_set_cache_config, "cuFuncSetCacheConfig", 3000);
     resolve(a.func_get_param_info, "cuFuncGetParamInfo", 12040);
     resolve(a.launch_kernel_ex, "cuLaunchKernelEx", 11060);
+    resolve(a.mem_get_address_range, "cuMemGetAddressRange", 3020);
     return a;
   }();
   return api;
+}
+
+// Work on the stream is recorded into a graph, or was until the capture
+// became invalid.
+bool is_capturing(cudaStream_t stream) {
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  const cudaError_t err = cudaStreamIsCapturing(stream, &status);
+  if (err != cudaSuccess) {
+    throw std::runtime_error(std::string("cudaStreamIsCapturing: ") + cudaGetErrorString(err));
+  }
+  return status != cudaStreamCaptureStatusNone;
 }
 
 std::atomic<uint64_t> g_driver_memory_retries{0};
@@ -267,10 +286,12 @@ std::atomic<uint64_t> g_driver_memory_retries{0};
 // unused blocks back to CUDA only for its own requests (as malloc does in
 // CUDACachingAllocator.cpp), so without memory for the driver this gives them
 // back and tries once more. A launch that failed this way has enqueued nothing.
+// While a graph is recorded the allocator cannot empty its cache (it would have
+// to wait for the device), so the error stands.
 template <class Call>
 CUresult with_driver_memory(Call call) {
   CUresult result = call();
-  if (result == CUDA_ERROR_OUT_OF_MEMORY) {
+  if (result == CUDA_ERROR_OUT_OF_MEMORY && !is_capturing(c10::cuda::getCurrentCUDAStream())) {
     g_driver_memory_retries.fetch_add(1, std::memory_order_relaxed);
     c10::cuda::CUDACachingAllocator::emptyCache();
     result = call();
@@ -607,6 +628,35 @@ int32_t vs_cuda_set_allocator_settings(const char* settings) {
   });
 }
 
+int32_t vs_cuda_allocator_settings(char* buf, size_t len, size_t* needed) {
+  return guarded(
+      [&] { copy_string(c10::CachingAllocator::getAllocatorSettings(), buf, len, needed); });
+}
+
+int32_t vs_cuda_ipc_shareable(int32_t device, uint64_t ptr, int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    const c10::DeviceIndex index = cuda_index(device);
+    const c10::cuda::CUDAGuard guard(index);
+    ensure_context(index);
+    CUdeviceptr base = 0;
+    size_t size = 0;
+    cu_check(driver().mem_get_address_range(&base, &size, static_cast<CUdeviceptr>(ptr)),
+             "cuMemGetAddressRange");
+    cudaIpcMemHandle_t handle{};
+    const cudaError_t status = cudaIpcGetMemHandle(&handle, reinterpret_cast<void*>(base));
+    if (status == cudaErrorInvalidValue) {
+      // The runtime keeps a failed call's status as its last error; this one
+      // is an answer.
+      (void)cudaGetLastError();
+      *out = 0;
+      return;
+    }
+    cuda_check(status, "cudaIpcGetMemHandle");
+    *out = 1;
+  });
+}
+
 int32_t vs_cuda_expandable_segments(int32_t* out) {
   return guarded([&] {
     require(out != nullptr, "out is null");
@@ -722,6 +772,63 @@ int32_t vs_stream_guard_new(vs_stream s, vs_stream_guard** out) {
 }
 
 void vs_stream_guard_free(vs_stream_guard* g) { delete g; }
+
+int32_t vs_stream_is_capturing(vs_stream s, int32_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = is_capturing(to_cuda(s).stream()) ? 1 : 0;
+  });
+}
+
+int32_t vs_graph_pool_handle(vs_mempool* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    const c10::MempoolId_t id = at::cuda::graph_pool_handle();
+    *out = vs_mempool{id.first, id.second};
+  });
+}
+
+int32_t vs_host_empty_cache(void) {
+  return guarded([&] { at::getHostAllocator(at::kCUDA)->empty_cache(); });
+}
+
+int32_t vs_graph_new(vs_graph** out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    *out = new vs_graph{};
+  });
+}
+
+void vs_graph_free(vs_graph* g) { delete g; }
+
+int32_t vs_graph_capture_begin(vs_graph* g, vs_mempool pool) {
+  return guarded([&] {
+    require(g != nullptr, "graph is null");
+    g->g.capture_begin({pool.first, pool.second}, cudaStreamCaptureModeGlobal);
+  });
+}
+
+int32_t vs_graph_capture_end(vs_graph* g) {
+  return guarded([&] {
+    require(g != nullptr, "graph is null");
+    g->g.capture_end();
+  });
+}
+
+int32_t vs_graph_capture_abandon(vs_graph* g) {
+  return guarded([&] {
+    require(g != nullptr, "graph is null");
+    g->g.capture_end_pre();
+  });
+}
+
+int32_t vs_graph_replay(vs_graph* g) {
+  return guarded([&] {
+    require(g != nullptr, "graph is null");
+    require(g->g.has_graph_exec(), "the graph has no finished capture");
+    g->g.replay();
+  });
+}
 
 int32_t vs_event_new(int32_t enable_timing, int32_t blocking, vs_event** out) {
   return guarded([&] {
@@ -1361,6 +1468,25 @@ int32_t vs_stack_len(const vs_stack* s, size_t* out) {
   });
 }
 
+int32_t vs_stack_push_int_list_list(vs_stack* s, const int64_t* v, const size_t* lens,
+                                    size_t count) {
+  return guarded([&] {
+    require(s != nullptr && (lens != nullptr || count == 0), "null argument");
+    c10::List<c10::List<int64_t>> lists;
+    lists.reserve(count);
+    for (size_t i = 0; i < count; ++i) {
+      require(v != nullptr || lens[i] == 0, "null argument");
+      c10::List<int64_t> list;
+      list.reserve(lens[i]);
+      for (size_t j = 0; j < lens[i]; ++j) {
+        list.push_back(*v++);
+      }
+      lists.push_back(std::move(list));
+    }
+    s->v.emplace_back(std::move(lists));
+  });
+}
+
 int32_t vs_stack_kind(const vs_stack* s, size_t index, int32_t* out) {
   return guarded([&] {
     require(out != nullptr, "out is null");
@@ -1395,6 +1521,27 @@ int32_t vs_stack_get_tensor(const vs_stack* s, size_t index, vs_tensor** out) {
     const auto& v = stack_at(s, index);
     require(v.isTensor() && v.toTensor().defined(), "stack value is not a defined tensor");
     *out = new vs_tensor{v.toTensor()};
+  });
+}
+
+int32_t vs_stack_get_int_list_len(const vs_stack* s, size_t index, size_t* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    const auto& v = stack_at(s, index);
+    require(v.isIntList(), "stack value is not an int list");
+    *out = v.toIntList().size();
+  });
+}
+
+int32_t vs_stack_get_int_list(const vs_stack* s, size_t index, int64_t* out, size_t len) {
+  return guarded([&] {
+    const auto& v = stack_at(s, index);
+    require(v.isIntList(), "stack value is not an int list");
+    const auto list = v.toIntList();
+    require(list.size() == len && (out != nullptr || len == 0), "wrong length of an int list");
+    for (size_t i = 0; i < len; ++i) {
+      out[i] = list.get(i);
+    }
   });
 }
 

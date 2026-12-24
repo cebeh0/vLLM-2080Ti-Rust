@@ -8,7 +8,7 @@ use std::env;
 use std::ffi::CString;
 
 use crate::error::{check, Error, Result};
-use crate::ffi;
+use crate::{ffi, read_string};
 
 /// Number of visible CUDA devices.
 pub fn device_count() -> Result<i32> {
@@ -157,6 +157,70 @@ pub fn default_to_expandable_segments() -> Result<bool> {
     expandable_segments()
 }
 
+/// The settings of this process's caching allocator that were applied last,
+/// from the environment or by [`set_allocator_settings`].
+pub fn allocator_settings() -> Result<String> {
+    read_string(|buf, len, needed| {
+        // SAFETY: read_string passes either a null buffer with len 0 or a
+        // buffer of len writable bytes, and a valid out-pointer for needed.
+        unsafe { ffi::vs_cuda_allocator_settings(buf, len, needed) }
+    })
+}
+
+/// `non_expandable_allocations()` of `vllm/device_allocator/alloc_conf.py`:
+/// runs `work` with expandable segments off and restores the settings after
+/// it, also when it fails. Memory reserved meanwhile stays in plain segments,
+/// which CUDA IPC can share with the other ranks.
+pub fn without_expandable_segments<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !expandable_segments()? {
+        return work();
+    }
+    /// Puts the settings back, also when `work` panics.
+    struct Restore(String);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // The settings were in force before, so libtorch takes them.
+            let _ = set_allocator_settings(&self.0);
+        }
+    }
+    let before = allocator_settings()?;
+    set_allocator_settings(&without_expandable(&before))?;
+    let _restore = Restore(before);
+    work()
+}
+
+/// `with_conf_flag(conf, "expandable_segments", False)`. libtorch resets every
+/// option the string does not name, so the others are kept as they are.
+fn without_expandable(settings: &str) -> String {
+    const KEY: &str = "expandable_segments";
+    let mut fields: Vec<&str> = settings
+        .split(',')
+        .map(str::trim)
+        .filter(|field| !field.is_empty())
+        .filter(|field| field.split(':').next().map(str::trim) != Some(KEY))
+        .collect();
+    fields.push("expandable_segments:False");
+    fields.join(",")
+}
+
+/// Whether CUDA IPC can share the allocation that holds the device address
+/// `address`, as the ranks do with the inputs of a captured all-reduce. It
+/// cannot share expandable segments.
+pub fn ipc_shareable(device: i32, address: u64) -> Result<bool> {
+    let mut out = 0;
+    // SAFETY: plain values and a valid out-pointer; the driver looks the
+    // address up and refuses one it does not know.
+    check(unsafe { ffi::vs_cuda_ipc_shareable(device, address, &mut out) })?;
+    Ok(out != 0)
+}
+
+/// `torch._C._host_emptyCache()`: frees the unused blocks of the pinned host
+/// memory cache.
+pub fn host_empty_cache() -> Result<()> {
+    // SAFETY: no arguments.
+    check(unsafe { ffi::vs_host_empty_cache() })
+}
+
 /// How often, in this process, the driver found no device memory for a kernel
 /// launch or module load and the shim ran [`empty_cache`] and tried again. The
 /// driver takes a kernel's local memory at its first launch and keeps it; the
@@ -172,4 +236,27 @@ pub fn driver_memory_retries() -> u64 {
 pub fn sleep(cycles: i64) -> Result<()> {
     // SAFETY: plain value argument; the shim rejects negative cycle counts.
     check(unsafe { ffi::vs_cuda_sleep(cycles) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_expandable;
+
+    #[test]
+    fn other_allocator_settings_are_kept() {
+        for (settings, expected) in [
+            ("", "expandable_segments:False"),
+            ("expandable_segments:True", "expandable_segments:False"),
+            (
+                "expandable_segments:True, max_split_size_mb:512",
+                "max_split_size_mb:512,expandable_segments:False",
+            ),
+            (
+                "max_split_size_mb:512,,expandable_segments : true",
+                "max_split_size_mb:512,expandable_segments:False",
+            ),
+        ] {
+            assert_eq!(without_expandable(settings), expected, "{settings:?}");
+        }
+    }
 }

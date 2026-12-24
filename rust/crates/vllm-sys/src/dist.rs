@@ -16,7 +16,8 @@
 //!   `vllm/distributed/device_communicators/pynccl.py` does.
 //! - [`CustomAllReduce`] is `custom_all_reduce.py` on the image's
 //!   `_C_custom_ar` operators, with the same CUDA IPC handles, kernels,
-//!   buffer sizes and reduction order.
+//!   buffer sizes and reduction order. Inside a CUDA graph it reads its
+//!   inputs as [`GraphInputs`] says.
 //! - [`TpCommunicator`] is the all-reduce and all-gather dispatch of
 //!   `cuda_communicator.py` for these two backends.
 //! - [`GroupCommunicator`] is `CudaCommunicator` of a group other than `tp`,
@@ -28,16 +29,20 @@
 
 pub use crate::group::{run_ranks, test_args, ProcessGroup};
 
+use std::any::Any;
+use std::cell::{Cell, RefCell};
 use std::fmt;
 use std::ptr::{self, NonNull};
+use std::rc::Rc;
 use std::sync::OnceLock;
 use std::thread;
 
 use crate::error::{check, Error, Result};
-use crate::ffi;
+use crate::graph::GraphPool;
 use crate::op::{Arg, Operator, Value};
 use crate::stream::Stream;
 use crate::tensor::{DType, Device, Tensor};
+use crate::{cuda, ffi};
 
 // --- Devices -----------------------------------------------------------------
 
@@ -421,6 +426,8 @@ struct CustomArOps {
     init: Operator,
     register_buffer: Operator,
     all_reduce: Operator,
+    graph_buffer_ipc_meta: Operator,
+    register_graph_buffers: Operator,
     dispose: Operator,
 }
 
@@ -438,6 +445,8 @@ fn custom_ar_ops() -> Result<&'static CustomArOps> {
         init: find("init_custom_ar")?,
         register_buffer: find("register_buffer")?,
         all_reduce: find("all_reduce")?,
+        graph_buffer_ipc_meta: find("get_graph_buffer_ipc_meta")?,
+        register_graph_buffers: find("register_graph_buffers")?,
         dispose: find("dispose")?,
     };
     Ok(OPS.get_or_init(|| ops))
@@ -468,9 +477,26 @@ fn pointer_list(ptrs: &[u64]) -> Result<Vec<i64>> {
         .collect()
 }
 
-/// `CustomAllreduce` of the reference for one rank, on its eager path: the
-/// input is copied into the rank's pre-registered buffer, then the
-/// `_C_custom_ar` kernel reduces across the ranks.
+/// How a custom all-reduce that is captured into a graph reads its input.
+/// Both give the same sums; the graph's other work does not change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphInputs {
+    /// The peers read the input where it lies, as in the reference
+    /// (`register_graph_buffers=True`). After the capture the ranks exchange
+    /// CUDA IPC handles of the inputs, which must therefore not lie in
+    /// expandable segments: capture inside
+    /// [`cuda::without_expandable_segments`].
+    Registered,
+    /// The graph copies the input into the rank's pre-registered buffer
+    /// first, as every all-reduce outside a graph does. The reference does
+    /// this for memory that CUDA IPC cannot share
+    /// (`register_graph_buffers=False`).
+    Copied,
+}
+
+/// `CustomAllreduce` of the reference for one rank. The input is copied into
+/// the rank's pre-registered buffer, then the `_C_custom_ar` kernel reduces
+/// across the ranks. In a graph the copy can be left out ([`GraphInputs`]).
 pub struct CustomAllReduce {
     fa: i64,
     rank: usize,
@@ -481,6 +507,12 @@ pub struct CustomAllReduce {
     buffer_ptrs: Vec<u64>,
     // Read by the C++ object through a raw pointer; dropped after dispose.
     _rank_data: Tensor,
+    /// Set inside [`CustomAllReduce::graph_capture`] (`_IS_CAPTURING` and
+    /// `_capture_registered`).
+    capturing: Cell<Option<GraphInputs>>,
+    /// The addresses that captured kernels read from and whose handles the
+    /// ranks still have to exchange, as the C++ object lists them.
+    unregistered: RefCell<Vec<u64>>,
     ops: &'static CustomArOps,
 }
 
@@ -564,6 +596,8 @@ impl CustomAllReduce {
             meta_ptrs,
             buffer_ptrs,
             _rank_data: rank_data,
+            capturing: Cell::new(None),
+            unregistered: RefCell::new(Vec::new()),
             ops,
         };
         ops.register_buffer.call(&[
@@ -649,10 +683,14 @@ impl CustomAllReduce {
         Ok(false)
     }
 
-    /// `CustomAllreduce.all_reduce(inp, registered=False)` for inputs that
-    /// pass [`CustomAllReduce::should_custom_ar`]: one chunk, staged through
-    /// this rank's pre-registered buffer. Returns a new tensor
-    /// (`torch.empty_like`). Runs on the current stream.
+    /// `CustomAllreduce.custom_all_reduce(inp)` for inputs that pass
+    /// [`CustomAllReduce::should_custom_ar`]: one chunk, staged through this
+    /// rank's pre-registered buffer unless it is captured with
+    /// [`GraphInputs::Registered`]. Returns a new tensor (`torch.empty_like`).
+    /// Runs on the current stream.
+    ///
+    /// The reference skips the all-reduce in the warm-up before a capture and
+    /// returns uninitialized memory; this one always reduces.
     pub fn all_reduce(&self, input: &Tensor) -> Result<Tensor> {
         let size = input.numel()? * size_of_dtype(input.dtype()?)?;
         if size >= CUSTOM_AR_MAX_SIZE {
@@ -663,17 +701,144 @@ impl CustomAllReduce {
             )));
         }
         let output = aten()?.empty_like(input)?;
-        let reg_buffer = i64::try_from(self.buffer_ptrs[self.rank])
-            .map_err(|_| Error::new("device pointer does not fit int"))?;
+        let buffer = self.buffer_ptrs[self.rank];
+        // Work of the warm-up before a capture is not recorded itself.
+        let recorded = match self.capturing.get() {
+            Some(inputs) if Stream::current(self.device)?.is_capturing()? => Some(inputs),
+            _ => None,
+        };
+        let registered = recorded == Some(GraphInputs::Registered);
+        let source = if registered {
+            input.data_ptr()?
+        } else {
+            buffer
+        };
+        // The operator that exchanges the handles would end the process.
+        if registered && !cuda::ipc_shareable(self.device, source)? {
+            return Err(Error::new(
+                "CUDA IPC cannot share the input of a captured all-reduce: it lies in an \
+                 expandable segment (capture without them, or copy the inputs)",
+            ));
+        }
+        // `ops.all_reduce(ptr, inp, out, 0, 0)` for a registered input.
+        let (reg_buffer, reg_buffer_size) = if registered {
+            (0, 0)
+        } else {
+            let buffer =
+                i64::try_from(buffer).map_err(|_| Error::new("device pointer does not fit int"))?;
+            (buffer, CUSTOM_AR_MAX_SIZE)
+        };
         self.ops.all_reduce.call(&[
             Arg::Int(self.fa),
             Arg::Tensor(input),
             Arg::Tensor(&output),
             Arg::Int(reg_buffer),
-            Arg::Int(CUSTOM_AR_MAX_SIZE),
+            Arg::Int(reg_buffer_size),
         ])?;
+        if recorded.is_some() {
+            self.unregistered.borrow_mut().push(source);
+        }
         Ok(output)
     }
+
+    /// `with CustomAllreduce.capture():` around `work`. Afterwards the ranks
+    /// of `group` exchange the handles of the memory the captured all-reduces
+    /// read from; the graphs may be replayed only then.
+    fn graph_capture<T>(
+        &self,
+        group: &ProcessGroup,
+        inputs: GraphInputs,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if self.capturing.get().is_some() {
+            return Err(Error::new("nested graph captures of one communicator"));
+        }
+        // What a failed capture leaves in the C++ object is registered with
+        // the next one. The rank's own buffer stays valid, a graph's memory
+        // is gone by then.
+        let buffer = self.buffer_ptrs[self.rank];
+        if self.unregistered.borrow().iter().any(|&a| a != buffer) {
+            return Err(Error::new(
+                "an earlier capture with registered all-reduce inputs failed; \
+                 this communicator cannot capture any more",
+            ));
+        }
+        self.capturing.set(Some(inputs));
+        let result = work();
+        self.capturing.set(None);
+        let value = result?;
+        self.register_graph_buffers(group)?;
+        Ok(value)
+    }
+
+    /// `CustomAllreduce.register_graph_buffers()`: the ranks exchange the
+    /// handles, map each other's memory and write the peers' pointers where
+    /// the captured kernels read them. A captured all-reduce that copies its
+    /// input needs this as well: its kernel finds the ranks' pre-registered
+    /// buffers the same way.
+    fn register_graph_buffers(&self, group: &ProcessGroup) -> Result<()> {
+        let addresses = self.unregistered.borrow().clone();
+        // The operator reads past a peer's list that is shorter than its own.
+        let counts = group.all_gather_u64(addresses.len() as u64)?;
+        if counts.iter().any(|&count| count != addresses.len() as u64) {
+            return Err(Error::new(format!(
+                "the ranks captured different numbers of all-reduces: {counts:?}"
+            )));
+        }
+        if addresses.is_empty() {
+            return Ok(());
+        }
+        let mut meta = self
+            .ops
+            .graph_buffer_ipc_meta
+            .call(&[Arg::Int(self.fa)])?
+            .into_iter();
+        let (handles, offsets) = match (meta.next(), meta.next(), meta.next()) {
+            (Some(Value::IntList(handles)), Some(Value::IntList(offsets)), None)
+                if offsets.len() == addresses.len() =>
+            {
+                (handles, offsets)
+            }
+            other => {
+                return Err(Error::new(format!(
+                    "get_graph_buffer_ipc_meta returned {other:?} for {} inputs",
+                    addresses.len()
+                )))
+            }
+        };
+        let handles = all_gather_ints(group, &handles)?;
+        let offsets = all_gather_ints(group, &offsets)?;
+        self.ops.register_graph_buffers.call(&[
+            Arg::Int(self.fa),
+            Arg::IntListList(&handles),
+            Arg::IntListList(&offsets),
+        ])?;
+        self.unregistered.borrow_mut().clear();
+        Ok(())
+    }
+}
+
+/// `dist.broadcast_object_list` from every rank in turn, of one list of ints
+/// per rank: the lists of all ranks in rank order.
+fn all_gather_ints(group: &ProcessGroup, values: &[i64]) -> Result<Vec<Vec<i64>>> {
+    let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+    group
+        .all_gather(&bytes)?
+        .iter()
+        .map(|bytes| {
+            let mut values = Vec::with_capacity(bytes.len() / 8);
+            let mut rest = bytes.as_slice();
+            while let Some((value, tail)) = rest.split_first_chunk::<8>() {
+                values.push(i64::from_le_bytes(*value));
+                rest = tail;
+            }
+            if rest.is_empty() {
+                Ok(values)
+            } else {
+                Err(Error::new("a rank sent a broken list of integers"))
+            }
+        })
+        .collect()
 }
 
 impl Drop for CustomAllReduce {
@@ -781,8 +946,9 @@ pub struct TpCommunicator {
     rank: usize,
     world_size: usize,
     device: i32,
-    pynccl: Option<PyNccl>,
-    custom_ar: Option<CustomAllReduce>,
+    // Shared with the pools of the graphs that use them.
+    pynccl: Option<Rc<PyNccl>>,
+    custom_ar: Option<Rc<CustomAllReduce>>,
     /// Host collectives instead of NCCL and the custom all-reduce, in a
     /// test build only ([`TpCommunicator::new_simulated`]).
     #[cfg(feature = "sim-tp")]
@@ -806,11 +972,11 @@ impl TpCommunicator {
         let device = devices[rank];
         crate::cuda::require_current_device(device, &format!("TP rank {rank}"))?;
         let pynccl = if world_size > 1 {
-            Some(PyNccl::new(group, device)?)
+            Some(Rc::new(PyNccl::new(group, device)?))
         } else {
             None
         };
-        let custom_ar = CustomAllReduce::new(group, devices)?;
+        let custom_ar = CustomAllReduce::new(group, devices)?.map(Rc::new);
         Ok(Self {
             rank,
             world_size,
@@ -890,7 +1056,36 @@ impl TpCommunicator {
     }
 
     pub fn custom_all_reduce(&self) -> Option<&CustomAllReduce> {
-        self.custom_ar.as_ref()
+        self.custom_ar.as_deref()
+    }
+
+    /// `graph_capture` of `parallel_state.py` for the TP group: every graph
+    /// that holds a collective of this communicator is captured into `pool`
+    /// inside `work`, and none of them is replayed before this returns. All
+    /// ranks call it at the same point and capture the same graphs in it. A
+    /// rank whose `work` fails leaves the others waiting for its handles, like
+    /// any rank that fails between collectives.
+    ///
+    /// The pool keeps the communicator's NCCL and all-reduce state until its
+    /// graphs are gone: NCCL would wait for them forever before it destroys a
+    /// communicator they use.
+    pub fn graph_capture<T>(
+        &self,
+        group: &ProcessGroup,
+        inputs: GraphInputs,
+        pool: &GraphPool,
+        work: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if let Some(pynccl) = &self.pynccl {
+            pool.keep(Rc::clone(pynccl) as Rc<dyn Any>);
+        }
+        match &self.custom_ar {
+            Some(ca) => {
+                pool.keep(Rc::clone(ca) as Rc<dyn Any>);
+                ca.graph_capture(group, inputs, work)
+            }
+            None => work(),
+        }
     }
 
     /// `tensor_model_parallel_all_reduce`: the input itself for one rank,
@@ -929,7 +1124,7 @@ impl TpCommunicator {
 
     fn pynccl(&self) -> Result<&PyNccl> {
         self.pynccl
-            .as_ref()
+            .as_deref()
             .ok_or_else(|| Error::new("no NCCL communicator for this group"))
     }
 }

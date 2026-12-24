@@ -49,6 +49,20 @@ pub(crate) struct VsTvmFunction {
     _private: [u8; 0],
 }
 
+/// Opaque `vs_graph` (owns one `at::cuda::CUDAGraph`).
+#[repr(C)]
+pub(crate) struct VsGraph {
+    _private: [u8; 0],
+}
+
+/// `vs_mempool` (`at::cuda::MempoolId_t`).
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VsMempool {
+    pub(crate) first: u64,
+    pub(crate) second: u64,
+}
+
 /// Opaque `vs_nccl_comm` (owns one `ncclComm_t`).
 #[repr(C)]
 pub(crate) struct VsNcclComm {
@@ -154,6 +168,7 @@ pub(crate) const VS_VALUE_TENSOR: i32 = 1;
 pub(crate) const VS_VALUE_INT: i32 = 2;
 pub(crate) const VS_VALUE_DOUBLE: i32 = 3;
 pub(crate) const VS_VALUE_BOOL: i32 = 4;
+pub(crate) const VS_VALUE_INT_LIST: i32 = 5;
 pub(crate) const VS_VALUE_STRING: i32 = 6;
 pub(crate) const VS_VALUE_TENSOR_LIST: i32 = 8;
 
@@ -172,7 +187,13 @@ extern "C" {
     pub(crate) fn vs_cuda_mem_get_info(device: i32, free: *mut i64, total: *mut i64) -> i32;
     pub(crate) fn vs_cuda_empty_cache() -> i32;
     pub(crate) fn vs_cuda_set_allocator_settings(settings: *const c_char) -> i32;
+    pub(crate) fn vs_cuda_allocator_settings(
+        buf: *mut c_char,
+        len: usize,
+        needed: *mut usize,
+    ) -> i32;
     pub(crate) fn vs_cuda_expandable_segments(out: *mut i32) -> i32;
+    pub(crate) fn vs_cuda_ipc_shareable(device: i32, ptr: u64, out: *mut i32) -> i32;
     pub(crate) fn vs_driver_memory_retries() -> u64;
     pub(crate) fn vs_cuda_sleep(cycles: i64) -> i32;
     pub(crate) fn vs_cuda_can_access_peer(device: i32, peer: i32, out: *mut i32) -> i32;
@@ -186,8 +207,18 @@ extern "C" {
     pub(crate) fn vs_stream_query(s: VsStream, out: *mut i32) -> i32;
     pub(crate) fn vs_stream_raw(s: VsStream, out: *mut *mut c_void) -> i32;
     pub(crate) fn vs_stream_priority(s: VsStream, out: *mut i32) -> i32;
+    pub(crate) fn vs_stream_is_capturing(s: VsStream, out: *mut i32) -> i32;
     pub(crate) fn vs_stream_guard_new(s: VsStream, out: *mut *mut VsStreamGuard) -> i32;
     pub(crate) fn vs_stream_guard_free(g: *mut VsStreamGuard);
+
+    pub(crate) fn vs_graph_pool_handle(out: *mut VsMempool) -> i32;
+    pub(crate) fn vs_host_empty_cache() -> i32;
+    pub(crate) fn vs_graph_new(out: *mut *mut VsGraph) -> i32;
+    pub(crate) fn vs_graph_free(g: *mut VsGraph);
+    pub(crate) fn vs_graph_capture_begin(g: *mut VsGraph, pool: VsMempool) -> i32;
+    pub(crate) fn vs_graph_capture_end(g: *mut VsGraph) -> i32;
+    pub(crate) fn vs_graph_capture_abandon(g: *mut VsGraph) -> i32;
+    pub(crate) fn vs_graph_replay(g: *mut VsGraph) -> i32;
 
     pub(crate) fn vs_event_new(enable_timing: i32, blocking: i32, out: *mut *mut VsEvent) -> i32;
     pub(crate) fn vs_event_free(e: *mut VsEvent);
@@ -293,6 +324,12 @@ extern "C" {
     pub(crate) fn vs_stack_push_double(s: *mut VsStack, v: f64) -> i32;
     pub(crate) fn vs_stack_push_bool(s: *mut VsStack, v: i32) -> i32;
     pub(crate) fn vs_stack_push_int_list(s: *mut VsStack, v: *const i64, len: usize) -> i32;
+    pub(crate) fn vs_stack_push_int_list_list(
+        s: *mut VsStack,
+        v: *const i64,
+        lens: *const usize,
+        count: usize,
+    ) -> i32;
     pub(crate) fn vs_stack_push_string(s: *mut VsStack, v: *const c_char, len: usize) -> i32;
     pub(crate) fn vs_stack_push_stream(s: *mut VsStack, v: VsStream) -> i32;
     pub(crate) fn vs_stack_push_tensor_list(
@@ -362,6 +399,17 @@ extern "C" {
         out: *mut *mut VsTensor,
     ) -> i32;
     pub(crate) fn vs_stack_get_int(s: *const VsStack, index: usize, out: *mut i64) -> i32;
+    pub(crate) fn vs_stack_get_int_list_len(
+        s: *const VsStack,
+        index: usize,
+        out: *mut usize,
+    ) -> i32;
+    pub(crate) fn vs_stack_get_int_list(
+        s: *const VsStack,
+        index: usize,
+        out: *mut i64,
+        len: usize,
+    ) -> i32;
     pub(crate) fn vs_stack_get_double(s: *const VsStack, index: usize, out: *mut f64) -> i32;
     pub(crate) fn vs_stack_get_bool(s: *const VsStack, index: usize, out: *mut i32) -> i32;
     pub(crate) fn vs_stack_get_tensor_list_len(

@@ -10,8 +10,8 @@
 //   through vs_last_error() until the next shim call on that thread.
 // - No C++ exception crosses this boundary.
 // - Handles (vs_tensor, vs_stack, vs_op, vs_event, vs_stream_guard,
-//   vs_module, vs_function, vs_tvm_module, vs_tvm_function, vs_nccl_comm) are owned by the
-//   caller and released with the matching *_free function.
+//   vs_module, vs_function, vs_tvm_module, vs_tvm_function, vs_nccl_comm, vs_graph) are owned
+//   by the caller and released with the matching *_free function.
 // - dtype and device_type values are the numeric values of c10::ScalarType
 //   and c10::DeviceType; shim.cpp checks them with static_assert.
 
@@ -34,6 +34,7 @@ typedef struct vs_module vs_module;
 typedef struct vs_function vs_function;
 typedef struct vs_tvm_module vs_tvm_module;
 typedef struct vs_tvm_function vs_tvm_function;
+typedef struct vs_graph vs_graph;
 
 // A CUDA stream of libtorch (c10::cuda::CUDAStream), passed by value. Only
 // values produced by the shim are valid; streams are never destroyed (they
@@ -42,6 +43,12 @@ typedef struct vs_stream {
   int64_t id;
   int32_t device;
 } vs_stream;
+
+// Id of a memory pool for CUDA graphs (at::cuda::MempoolId_t).
+typedef struct vs_mempool {
+  uint64_t first;
+  uint64_t second;
+} vs_mempool;
 
 typedef struct vs_memory_stats {
   int64_t allocated_bytes;
@@ -95,10 +102,18 @@ int32_t vs_cuda_empty_cache(void);
 // The caching allocator's settings of this process, in the form of
 // PYTORCH_CUDA_ALLOC_CONF; they apply to the memory it reserves from then on.
 int32_t vs_cuda_set_allocator_settings(const char* settings);
+// The settings string that was applied last, from the environment or by
+// vs_cuda_set_allocator_settings; empty if there was none.
+int32_t vs_cuda_allocator_settings(char* buf, size_t len, size_t* needed);
 // Whether the caching allocator reserves expandable segments (0 or 1).
 int32_t vs_cuda_expandable_segments(int32_t* out);
+// *out = 1 if CUDA IPC can share the allocation that holds the device address
+// ptr (cudaIpcGetMemHandle on its base), 0 if CUDA refuses it as an invalid
+// value, as it does for the virtual memory behind expandable segments.
+int32_t vs_cuda_ipc_shareable(int32_t device, uint64_t ptr, int32_t* out);
 // How often a kernel launch or module load of this shim found no device memory
-// for the driver, emptied the cache and tried again.
+// for the driver, emptied the cache and tried again. Not while the current
+// stream records a graph: the allocator cannot empty its cache then.
 uint64_t vs_driver_memory_retries(void);
 // at::cuda::sleep: launches a kernel that spins for the given number of GPU
 // clock cycles on the current stream (torch.cuda._sleep).
@@ -318,6 +333,27 @@ int32_t vs_nccl_all_gather(const vs_nccl_comm* c, const vs_tensor* in, const vs_
 int32_t vs_nccl_reduce_scatter(const vs_nccl_comm* c, const vs_tensor* in, const vs_tensor* out,
                                int32_t op, vs_stream s);
 
+// CUDA graphs (at::cuda::CUDAGraph).
+// torch.cuda.graph_pool_handle(): a new pool id.
+int32_t vs_graph_pool_handle(vs_mempool* out);
+// torch._C._host_emptyCache(): frees the unused blocks of pinned host memory.
+int32_t vs_host_empty_cache(void);
+// *out = 1 if work on the stream is recorded into a graph
+// (cudaStreamIsCapturing; also for a capture that has become invalid).
+int32_t vs_stream_is_capturing(vs_stream s, int32_t* out);
+int32_t vs_graph_new(vs_graph** out);
+// Destroys the graph and gives its hold on the pool up.
+void vs_graph_free(vs_graph* g);
+// CUDAGraph::capture_begin(pool) on the current stream, which must not be a
+// default stream, with torch's default error mode "global".
+int32_t vs_graph_capture_begin(vs_graph* g, vs_mempool pool);
+// CUDAGraph::capture_end(): ends the capture and instantiates the graph.
+int32_t vs_graph_capture_end(vs_graph* g);
+// Ends the capture without a graph to replay, after the recorded work failed.
+int32_t vs_graph_capture_abandon(vs_graph* g);
+// CUDAGraph::replay(): launches the graph on the current stream.
+int32_t vs_graph_replay(vs_graph* g);
+
 // Argument / return stack.
 int32_t vs_stack_new(vs_stack** out);
 void vs_stack_free(vs_stack* s);
@@ -336,6 +372,9 @@ int32_t vs_stack_push_optional_tensor_list(vs_stack* s, const vs_tensor* const* 
 int32_t vs_stack_push_device(vs_stack* s, int32_t device_type, int32_t device_index);
 int32_t vs_stack_push_double_list(vs_stack* s, const double* v, size_t len);
 int32_t vs_stack_push_bool_list(vs_stack* s, const int32_t* v, size_t len);
+// int[][]: count lists of lens[i] values each, one after the other in v.
+int32_t vs_stack_push_int_list_list(vs_stack* s, const int64_t* v, const size_t* lens,
+                                    size_t count);
 int32_t vs_stack_len(const vs_stack* s, size_t* out);
 int32_t vs_stack_kind(const vs_stack* s, size_t index, int32_t* out);
 int32_t vs_stack_get_tensor(const vs_stack* s, size_t index, vs_tensor** out);
@@ -344,6 +383,9 @@ int32_t vs_stack_get_double(const vs_stack* s, size_t index, double* out);
 int32_t vs_stack_get_bool(const vs_stack* s, size_t index, int32_t* out);
 int32_t vs_stack_get_string(const vs_stack* s, size_t index, char* buf,
                             size_t len, size_t* needed);
+int32_t vs_stack_get_int_list_len(const vs_stack* s, size_t index, size_t* out);
+// Copies the list's len values; len must be its length.
+int32_t vs_stack_get_int_list(const vs_stack* s, size_t index, int64_t* out, size_t len);
 int32_t vs_stack_get_tensor_list_len(const vs_stack* s, size_t index,
                                      size_t* out);
 int32_t vs_stack_get_tensor_list_item(const vs_stack* s, size_t index,

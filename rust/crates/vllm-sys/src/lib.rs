@@ -15,6 +15,7 @@ use std::ptr;
 
 mod error;
 mod ffi;
+mod graph;
 mod group;
 mod op;
 #[cfg(feature = "sim-tp")]
@@ -31,6 +32,7 @@ pub mod triton;
 pub mod tvm;
 
 pub use error::{Error, Result};
+pub use graph::{Graph, GraphPool};
 pub use op::{Arg, Operator, Value};
 pub use stream::{Event, EventOptions, Stream, StreamGuard};
 pub use tensor::{DType, Device, Element, Tensor};

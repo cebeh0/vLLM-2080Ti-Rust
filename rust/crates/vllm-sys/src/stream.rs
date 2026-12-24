@@ -122,6 +122,15 @@ impl Stream {
         Ok(out != 0)
     }
 
+    /// Whether work on this stream is recorded into a graph
+    /// (`torch.cuda.is_current_stream_capturing()` for the current stream).
+    pub fn is_capturing(self) -> Result<bool> {
+        let mut out = 0;
+        // SAFETY: self.raw was produced by the shim; out is a valid out-pointer.
+        check(unsafe { ffi::vs_stream_is_capturing(self.raw, &mut out) })?;
+        Ok(out != 0)
+    }
+
     /// `torch.cuda.Stream.wait_event`: later work on this stream waits for
     /// the work recorded in `event`.
     pub fn wait_event(self, event: &Event) -> Result<()> {
