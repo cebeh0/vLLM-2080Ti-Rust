@@ -17,6 +17,7 @@
 #   GOLDEN_DRAFT=<dir> plans and runs with DFlash2 and this draft model;
 #   routes of more than one sequence get the launcher's long-prefill
 #   threshold of 2,560 tokens.
+#   GOLDEN_BATCH=<tokens> replaces the route's token budget of a step.
 #   GOLDEN_SCRIPT=scheduler.py runs the scheduler goldens instead (scheduler.sh),
 #   with GOLDEN_IMAGES=1 its loads of requests with images.
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
@@ -37,6 +38,7 @@ if [[ $KV_DTYPE == nvfp4 ]]; then
     -e VLLM_USE_V2_MODEL_RUNNER=1 -e VLLM_USE_FLASHINFER_SAMPLER=0)
   KV_ARGS+=(--max-num-batched-tokens 2048)
 fi
+[[ -z ${GOLDEN_BATCH:-} ]] || KV_ARGS+=(--max-num-batched-tokens "$GOLDEN_BATCH")
 DRAFT=${GOLDEN_DRAFT:-} DRAFT_MOUNT=()
 if [[ -n $DRAFT ]]; then
   [[ -d "$DRAFT" ]] || { echo "no draft model $DRAFT" >&2; exit 64; }
@@ -45,7 +47,7 @@ fi
 mkdir -p "$OUT/out"
 {
   date -Is
-  echo "run=$RUN gpu=$GPU model=$MODEL quantization=$QUANT kv=$KV_DTYPE draft=${DRAFT:-none} routes=$*"
+  echo "run=$RUN gpu=$GPU model=$MODEL quantization=$QUANT kv=$KV_DTYPE draft=${DRAFT:-none} batch=${GOLDEN_BATCH:-default} routes=$*"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
   nvidia-smi --id="$GPU" --query-gpu=index,name,driver_version --format=csv
 } >>"$OUT/env.txt" 2>&1

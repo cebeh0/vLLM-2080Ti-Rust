@@ -196,6 +196,7 @@ def draft_scenarios(config):
     b = groups[main[0]]["block_size"]
     fixed = sum(1 + (g["spec"]["num_speculative_blocks"] or 0) for g in groups
                 if g["manager"] == "MambaManager") + 1
+    draft = groups[[g["manager"] for g in groups].index("SlidingWindowManager")]
     names = list(ACCEPT)
     out = []
 
@@ -255,6 +256,27 @@ def draft_scenarios(config):
         req("w3", [(80, 7 * b), (82, 2 * b)], 10, after="w2", seed=804, accept=ACCEPT["most"]),
         req("w4", [(80, 7 * b), (83, 5 * b)], 10, after="w3", seed=805, accept=ACCEPT["all"]),
     ])
+    # Decodes one token at a time, and a few, past the tokens where the
+    # window leaves a block of the draft.
+    window = draft["spec"]["sliding_window"]
+    leave = []
+    for n in range(8):
+        leave.append(req(f"v{n}", [(840 + n, (1 + n % 3) * b + window - 6 + n)], 14,
+                         after=None if n < max_num_seqs else f"v{n - max_num_seqs}",
+                         at=0 if n < max_num_seqs else None, seed=840 + n,
+                         accept=ACCEPT[["none", "few"][n % 2]]))
+    add("window_edge", leave)
+    if config["max_num_batched_tokens"] >= 4 * b:
+        # No profile has such a budget: chunks of several blocks, after which
+        # the speculative blocks move behind the state's new block.
+        add("wide_chunks", [
+            req("k0", [(860, 23 * b + 40)], 30, at=0, seed=861, accept=ACCEPT["mixed"]),
+            req("k1", [(860, 11 * b), (861, 2 * b + 9)], 20, after="k0", seed=862,
+                accept=ACCEPT["all"]),
+            req("k2", [(862, 13 * b - 1)], 20, after="k1", seed=863, accept=ACCEPT["few"]),
+            req("k3", [(862, 12 * b), (863, 14 * b)], 20, after="k2", seed=864,
+                accept=ACCEPT["most"]),
+        ])
     conc = []
     lengths = [9000, 300, 4500, b, 7000, 1200, 3000, 5200]
     for n, length in enumerate(lengths[: max_num_seqs + 3]):
@@ -305,8 +327,7 @@ def draft_scenarios(config):
             # by its window) and not both ninth blocks, so one is preempted,
             # with its last step's tokens still to come, and resumes with a
             # prefix hit.
-            window = groups[[g["manager"] for g in groups].index("SlidingWindowManager")]
-            admitted = fixed + 8 + window["max_admission_blocks_per_request"]
+            admitted = fixed + 8 + draft["max_admission_blocks_per_request"]
             for extra in range(4):
                 add(f"preempt{extra}", [
                     req(f"p{n}", [(130 + n, 8 * b - 21)], 60, at=n, seed=140 + n,
