@@ -3,7 +3,13 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The per-group managers (`single_type_kv_cache_manager.py`):
-//! `FullAttentionManager`, `CircularBufferManager` and `MambaManager`.
+//! `FullAttentionManager`, `SlidingWindowManager`, `CircularBufferManager`
+//! and `MambaManager`.
+//!
+//! A sliding window (the draft model's KV) frees the blocks its window has
+//! passed and leaves null blocks in their place. A hit needs only the
+//! cached blocks the window reads at the hit's end, so of a request's
+//! blocks only those before a reachable boundary are cached.
 //!
 //! Mamba in `align` mode keeps one state block per request: the state after
 //! the last computed block boundary. Positions before it point to the null
@@ -14,6 +20,12 @@
 //! prompt token, block-aligned down) or at a pinned shared-prefix junction
 //! (retention interval 0), and not where the step started mid-block. A hit
 //! on a state cached in the current step is deferred to the next step.
+//!
+//! With speculative decoding a request holds one more block per draft of a
+//! step, behind its state block. A state that moves one block on takes the
+//! first of them; if it moves further, those that would lie before it move
+//! to the end (`_relocate_speculative_block`) and leave null blocks. A step
+//! takes one new block as without drafts.
 //!
 //! The request maps behave like the reference's `defaultdict`: the calls
 //! that index it create an empty entry.
@@ -75,7 +87,7 @@ impl SingleTypeManager {
         needs_kv_cache_zeroing: bool,
         scheduler_block_size: usize,
     ) -> Self {
-        let align = matches!(kind, GroupKind::Mamba { align: true }).then(MambaAlign::default);
+        let align = matches!(kind, GroupKind::Mamba { align: true, .. }).then(MambaAlign::default);
         Self {
             group_id,
             kind,
@@ -83,7 +95,11 @@ impl SingleTypeManager {
             prefix_cacheable,
             enable_caching,
             // Attention specs other than the ring (not Mamba).
-            record_new_block_ids: needs_kv_cache_zeroing && kind == GroupKind::FullAttention,
+            record_new_block_ids: needs_kv_cache_zeroing
+                && matches!(
+                    kind,
+                    GroupKind::FullAttention | GroupKind::SlidingWindow { .. }
+                ),
             cache_hit_alignment_tokens: scheduler_block_size,
             new_block_ids: Vec::new(),
             req_to_blocks: HashMap::new(),
@@ -116,7 +132,20 @@ impl SingleTypeManager {
     pub(crate) fn get_num_skipped_tokens(&self, num_computed_tokens: usize) -> i64 {
         match self.kind {
             GroupKind::Mamba { .. } => num_computed_tokens as i64 - 1,
+            GroupKind::SlidingWindow { window, .. } => {
+                (num_computed_tokens as i64 - window as i64 + 1).max(0)
+            }
             GroupKind::FullAttention | GroupKind::CircularBuffer => 0,
+        }
+    }
+
+    /// `num_speculative_blocks` of a Mamba group.
+    fn speculative_blocks(&self) -> usize {
+        match self.kind {
+            GroupKind::Mamba {
+                speculative_blocks, ..
+            } => speculative_blocks,
+            _ => 0,
         }
     }
 
@@ -139,7 +168,7 @@ impl SingleTypeManager {
                 let has = self.req_to_blocks.get(id).is_some_and(|b| !b.is_empty());
                 Ok(if has { 0 } else { 1 })
             }
-            GroupKind::Mamba { align: true } => self.mamba_align_blocks_to_allocate(
+            GroupKind::Mamba { align: true, .. } => self.mamba_align_blocks_to_allocate(
                 pool,
                 id,
                 new_computed,
@@ -148,16 +177,35 @@ impl SingleTypeManager {
                 num_tokens_main_model,
                 apply_admission_cap,
             ),
-            GroupKind::Mamba { align: false } | GroupKind::FullAttention => {
-                if let GroupKind::Mamba { .. } = self.kind {
-                    if self.deferred_hit(pool, new_computed) {
-                        return Ok(pool.num_gpu_blocks() as i64 + 1);
-                    }
+            GroupKind::Mamba { align: false, .. } => {
+                if self.deferred_hit(pool, new_computed) {
+                    return Ok(pool.num_gpu_blocks() as i64 + 1);
                 }
                 self.base_blocks_to_allocate(
                     pool,
                     id,
-                    num_tokens,
+                    cdiv(num_tokens, self.block_size) + self.speculative_blocks(),
+                    new_computed,
+                    total_computed_tokens,
+                    num_local_computed_tokens,
+                )
+            }
+            GroupKind::FullAttention | GroupKind::SlidingWindow { .. } => {
+                let mut required = cdiv(num_tokens, self.block_size);
+                if let (
+                    true,
+                    GroupKind::SlidingWindow {
+                        max_admission_blocks,
+                        ..
+                    },
+                ) = (apply_admission_cap, self.kind)
+                {
+                    required = required.min(max_admission_blocks);
+                }
+                self.base_blocks_to_allocate(
+                    pool,
+                    id,
+                    required,
                     new_computed,
                     total_computed_tokens,
                     num_local_computed_tokens,
@@ -179,12 +227,12 @@ impl SingleTypeManager {
         &self,
         pool: &BlockPool,
         id: &str,
-        num_tokens: usize,
+        num_required_blocks: usize,
         new_computed: &[usize],
         total_computed_tokens: usize,
         num_local_computed_tokens: usize,
     ) -> Result<i64, KvError> {
-        let required = cdiv(num_tokens, self.block_size) as i64;
+        let required = num_required_blocks as i64;
         let num_req_blocks = self.req_to_blocks.get(id).map_or(0, Vec::len) as i64;
         if self.num_cached_block.contains_key(id) {
             assert!(
@@ -223,7 +271,8 @@ impl SingleTypeManager {
             return Ok(pool.num_gpu_blocks() as i64 + 1);
         }
         let num_tokens = num_tokens_main_model;
-        let required = cdiv(num_tokens, self.block_size) as i64;
+        let speculative = self.speculative_blocks();
+        let required = (cdiv(num_tokens, self.block_size) + speculative) as i64;
         let num_req_blocks = self.blocks_mut(id).len() as i64;
         let mut num_new = required - new_computed.len() as i64 - num_req_blocks;
         if self.has_partial_local_hit(new_computed, num_local_computed_tokens) {
@@ -240,9 +289,13 @@ impl SingleTypeManager {
                 .insert(id.to_owned(), (total_computed_tokens, num_tokens));
         }
         if num_new > 0 {
-            // One state block per step (no checkpoint, no partial hit, no
-            // speculative blocks).
-            num_new = num_new.min(1);
+            // One state block per step (no checkpoint, no partial hit), and
+            // the speculative blocks with the request's first ones.
+            let mut cap = 1;
+            if !align.allocated_block_reqs.contains(id) {
+                cap += speculative as i64;
+            }
+            num_new = num_new.min(cap);
         }
         Ok(num_new + Self::num_evictable(pool, new_computed))
     }
@@ -309,11 +362,13 @@ impl SingleTypeManager {
                 self.blocks_mut(id).extend_from_slice(&new);
                 Ok(new)
             }
-            GroupKind::Mamba { align: true } => {
+            GroupKind::Mamba { align: true, .. } => {
                 self.mamba_align_allocate(pool, id, num_tokens_main_model)
             }
-            GroupKind::Mamba { align: false } | GroupKind::FullAttention => {
-                let required = cdiv(num_tokens, self.block_size);
+            GroupKind::Mamba { align: false, .. }
+            | GroupKind::FullAttention
+            | GroupKind::SlidingWindow { .. } => {
+                let required = cdiv(num_tokens, self.block_size) + self.speculative_blocks();
                 let have = self.blocks_mut(id).len();
                 if required <= have {
                     return Ok(Vec::new());
@@ -334,7 +389,8 @@ impl SingleTypeManager {
         id: &str,
         num_tokens: usize,
     ) -> Result<Vec<usize>, KvError> {
-        let required = cdiv(num_tokens, self.block_size);
+        let speculative = self.speculative_blocks();
+        let required = cdiv(num_tokens, self.block_size) + speculative;
         let prev_len = self.blocks_mut(id).len();
         let align = self
             .align
@@ -346,23 +402,44 @@ impl SingleTypeManager {
         }
         let allocated = align.allocated_block_reqs.contains(id);
         if allocated {
-            assert!(prev_len > 0, "an allocated Mamba request without blocks");
+            assert!(
+                prev_len > speculative,
+                "an allocated Mamba request without a state block"
+            );
+            // The state lies before the speculative blocks.
             align
                 .last_state_block_idx
-                .insert(id.to_owned(), prev_len - 1);
+                .insert(id.to_owned(), prev_len - 1 - speculative);
         } else if prev_len > 0 {
+            // The last block of a prefix hit holds its state.
             align
                 .last_state_block_idx
                 .insert(id.to_owned(), prev_len - 1);
         }
         align.allocated_block_reqs.insert(id.to_owned());
-        let num_skipped_blocks = required - 1;
+        let num_skipped_blocks = required - speculative - 1;
         let blocks = self.req_to_blocks.entry(id.to_owned()).or_default();
         if prev_len < num_skipped_blocks {
             blocks.resize(num_skipped_blocks, NULL_BLOCK_ID);
         }
+        if allocated {
+            // The speculative blocks this step leaves behind move to the
+            // end (`_relocate_speculative_block`).
+            for i in (prev_len - speculative)..prev_len.min(num_skipped_blocks) {
+                let block = pool.block(blocks[i]);
+                assert!(
+                    blocks[i] != NULL_BLOCK_ID && block.ref_cnt == 1 && block.block_hash.is_none(),
+                    "a speculative state block must be the request's own and unhashed"
+                );
+                blocks.push(blocks[i]);
+                blocks[i] = NULL_BLOCK_ID;
+            }
+        }
         let num_new = required.saturating_sub(blocks.len());
-        assert!(num_new <= 1, "{num_new} new state blocks in one step");
+        assert!(
+            num_new <= if allocated { 1 } else { 1 + speculative },
+            "{num_new} new state blocks in one step"
+        );
         let new = pool.get_new_blocks(num_new)?;
         let mut returned = blocks[prev_len..].to_vec();
         blocks.extend_from_slice(&new);
@@ -384,7 +461,7 @@ impl SingleTypeManager {
     ) {
         match self.kind {
             GroupKind::CircularBuffer => {}
-            GroupKind::FullAttention => {
+            GroupKind::FullAttention | GroupKind::SlidingWindow { .. } => {
                 self.base_cache_blocks(pool, req, num_tokens, replay_boundaries)
             }
             GroupKind::Mamba { .. } => {
@@ -430,24 +507,27 @@ impl SingleTypeManager {
     }
 
     /// Which of the blocks `start..end` may be cached: all for full
-    /// attention; for Mamba with retention interval 0 only those at a
-    /// reachable boundary.
+    /// attention; with retention interval 0 for a sliding window those it
+    /// reads at a reachable boundary, for Mamba the one that ends there.
     fn reachable_block_mask(
         &self,
         start: usize,
         end: usize,
         reachable: &[usize],
     ) -> Option<Vec<bool>> {
-        if !matches!(self.kind, GroupKind::Mamba { .. }) {
-            return None;
-        }
         let alignment = self.cache_hit_alignment_tokens;
+        let tail = match self.kind {
+            GroupKind::Mamba { .. } => 1,
+            // Without block-granular alignment every block is reachable.
+            GroupKind::SlidingWindow { .. } if alignment % self.block_size != 0 => return None,
+            GroupKind::SlidingWindow { window, .. } => window_blocks(window, self.block_size),
+            GroupKind::FullAttention | GroupKind::CircularBuffer => return None,
+        };
         let mut mask = vec![false; end - start];
         for &boundary in reachable {
-            let aligned = boundary / alignment * alignment;
-            let block = (aligned / self.block_size) as i64 - 1;
-            if start as i64 <= block && block < end as i64 {
-                mask[block as usize - start] = true;
+            let last = boundary / alignment * alignment / self.block_size;
+            for block in last.saturating_sub(tail).max(start)..last.min(end) {
+                mask[block - start] = true;
             }
         }
         Some(mask)
@@ -705,6 +785,12 @@ impl SingleTypeManager {
     }
 }
 
+/// The cached blocks in a row a sliding window needs for a hit
+/// (`_contiguous_blocks_for_hit`): what it reads for the next token.
+fn window_blocks(window: usize, block_size: usize) -> usize {
+    cdiv(window - 1, block_size)
+}
+
 /// The longest cached prefix of a set of groups with one spec
 /// (`find_longest_cache_hit`), aligned to `alignment` tokens; the group's
 /// block size is the hash block size.
@@ -752,6 +838,136 @@ pub(crate) fn find_longest_cache_hit(
             }
             (computed, 0)
         }
+        GroupKind::SlidingWindow { window, .. } => {
+            let aligned = |blocks: usize| blocks * block_size % alignment == 0;
+            let needed = window_blocks(window, block_size);
+            let max_blocks = max_length / block_size;
+            for blocks in &mut computed {
+                blocks.resize(max_blocks, NULL_BLOCK_ID);
+            }
+            // The blocks of a hit in a row, from the right.
+            let mut run = 0;
+            let mut len = None;
+            for i in (0..max_blocks).rev() {
+                let Some(cached) = pool.get_cached_block(&hashes[i], group_ids) else {
+                    run = 0;
+                    continue;
+                };
+                if run == 0 && !aligned(i + 1) {
+                    continue;
+                }
+                for (blocks, b) in computed.iter_mut().zip(cached) {
+                    blocks[i] = b;
+                }
+                run += 1;
+                if run >= needed {
+                    len = Some(i + run);
+                    break;
+                }
+            }
+            // The first blocks are a hit though the window reaches back
+            // further.
+            let len = len.unwrap_or_else(|| (0..=run).rev().find(|&n| aligned(n)).unwrap_or(0));
+            for blocks in &mut computed {
+                blocks.truncate(len);
+            }
+            (computed, len * block_size)
+        }
         GroupKind::CircularBuffer => (computed, 0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kv::BlockHasher;
+    use crate::StopParams;
+
+    const BLOCK: usize = 4;
+
+    fn request(num_blocks: usize) -> Request {
+        Request::new(
+            "r",
+            (0..(num_blocks * BLOCK) as u32).collect(),
+            StopParams::max_tokens(1),
+            None,
+            None,
+            Some(BlockHasher::new(BLOCK)),
+        )
+    }
+
+    /// The hit of a window of `window` tokens on six blocks of which
+    /// `cached` are cached; block `i` has the id `i + 1`.
+    fn window_hit(window: usize, cached: &[usize], alignment: usize) -> (Vec<usize>, usize) {
+        let mut pool = BlockPool::new(16, true, BLOCK, 0);
+        let req = request(6);
+        let blocks = pool.get_new_blocks(6).unwrap();
+        assert_eq!(blocks, [1, 2, 3, 4, 5, 6]);
+        let mask: Vec<bool> = (0..6).map(|i| cached.contains(&i)).collect();
+        pool.cache_full_blocks(req.block_hashes(), &blocks, 0, 6, BLOCK, 0, Some(&mask));
+        let kind = GroupKind::SlidingWindow {
+            window,
+            max_admission_blocks: 4,
+        };
+        let max_length = 6 * BLOCK;
+        let hashes = req.block_hashes();
+        let (mut hit, len) =
+            find_longest_cache_hit(kind, &pool, hashes, max_length, &[0], BLOCK, alignment);
+        (hit.remove(0), len)
+    }
+
+    #[test]
+    fn a_window_hits_at_the_last_blocks_it_reads() {
+        // One block holds what a window of five tokens reads.
+        assert_eq!(window_hit(5, &[1, 3], BLOCK), (vec![0, 0, 0, 4], 16));
+        assert_eq!(window_hit(5, &[], BLOCK), (vec![], 0));
+        // Nine tokens need two blocks in a row.
+        assert_eq!(window_hit(9, &[1, 2, 4], BLOCK), (vec![0, 2, 3], 12));
+        // The first blocks are a hit without the full window.
+        assert_eq!(window_hit(9, &[0, 2, 4], BLOCK), (vec![1], 4));
+        assert_eq!(window_hit(9, &[2, 4], BLOCK), (vec![], 0));
+        // A hit ends at the alignment.
+        assert_eq!(window_hit(5, &[1, 4], 2 * BLOCK), (vec![0, 2], 8));
+        assert_eq!(window_hit(9, &[0], 2 * BLOCK), (vec![], 0));
+    }
+
+    #[test]
+    fn a_window_keeps_the_blocks_it_still_reads() {
+        let kind = GroupKind::SlidingWindow {
+            window: 5,
+            max_admission_blocks: 4,
+        };
+        let group = SingleTypeManager::new(0, kind, BLOCK, true, true, true, BLOCK);
+        // The token after 7 reads 3 to 6, after 8 it reads 4 to 7.
+        let skipped: Vec<i64> = [0, 4, 7, 8, 9]
+            .into_iter()
+            .map(|n| group.get_num_skipped_tokens(n))
+            .collect();
+        assert_eq!(skipped, [0, 0, 3, 4, 5]);
+    }
+
+    #[test]
+    fn speculative_blocks_follow_the_state() {
+        let mut pool = BlockPool::new(32, true, BLOCK, 0);
+        let kind = GroupKind::Mamba {
+            align: true,
+            speculative_blocks: 3,
+        };
+        let mut group = SingleTypeManager::new(0, kind, BLOCK, true, true, true, BLOCK);
+        let mut grow = |group: &mut SingleTypeManager, blocks: usize| {
+            group
+                .allocate_new_blocks(&mut pool, "r", blocks * BLOCK, blocks * BLOCK)
+                .unwrap()
+        };
+        assert_eq!(grow(&mut group, 1), [1, 2, 3, 4]);
+        // One block on: the state moves into the first speculative block.
+        assert_eq!(grow(&mut group, 2), [5]);
+        assert_eq!(group.get_blocks("r"), [1, 2, 3, 4, 5]);
+        // Two on: the one before the new state moves to the end.
+        assert_eq!(grow(&mut group, 4), [3, 6]);
+        assert_eq!(group.get_blocks("r"), [1, 2, 0, 4, 5, 3, 6]);
+        // Past all of them: null blocks, then the three and a new one.
+        assert_eq!(grow(&mut group, 9), [0, 5, 3, 6, 7]);
+        assert_eq!(group.get_blocks("r"), [1, 2, 0, 4, 0, 0, 0, 0, 5, 3, 6, 7]);
     }
 }

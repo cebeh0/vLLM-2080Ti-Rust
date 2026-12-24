@@ -21,13 +21,14 @@ use vllm_sys::{Error, Result};
 /// How a KV-cache group grows with a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupKind {
-    /// One block for the life of the request: the GDN and PLE states
-    /// (block size `max_model_len`) and the QSA raw-key ring (a circular
-    /// buffer).
-    State,
-    /// `cdiv(tokens, block_size)` blocks: the QSA main and compressed KV.
-    /// New blocks of such a group are zeroed before the step that first
-    /// uses them (`needs_kv_cache_zeroing`).
+    /// `blocks` blocks for the life of the request: the GDN and PLE states
+    /// (block size `max_model_len`), one and one more per speculative
+    /// token, and the QSA raw-key ring (a circular buffer), one.
+    State { blocks: usize },
+    /// `cdiv(tokens, block_size)` blocks: the QSA main and compressed KV,
+    /// and the draft's KV, of which these pools keep also the blocks its
+    /// window has passed. New blocks of such a group are zeroed before the
+    /// step that first uses them (`needs_kv_cache_zeroing`).
     Paged { block_size: i64 },
 }
 
@@ -35,7 +36,7 @@ impl GroupKind {
     /// The blocks a request of `tokens` tokens holds in the group.
     pub fn blocks_for(self, tokens: i64) -> usize {
         match self {
-            Self::State => 1,
+            Self::State { blocks } => blocks,
             Self::Paged { block_size } => usize::try_from((tokens + block_size - 1) / block_size)
                 .expect("token counts are positive"),
         }
@@ -262,11 +263,11 @@ mod tests {
     /// The route's groups: three GDN groups, PLE, the QSA ring and the QSA
     /// main KV.
     const KINDS: [GroupKind; 6] = [
-        GroupKind::State,
-        GroupKind::State,
-        GroupKind::State,
-        GroupKind::State,
-        GroupKind::State,
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
         GroupKind::Paged { block_size: 2112 },
     ];
 
@@ -347,13 +348,13 @@ mod tests {
     /// five GDN groups, PLE and ring of 2 blocks each, the main history of
     /// 100 (1 + cdiv(208896, 2112)).
     const COMPACT_KINDS: [GroupKind; 8] = [
-        GroupKind::State,
-        GroupKind::State,
-        GroupKind::State,
-        GroupKind::State,
-        GroupKind::State,
-        GroupKind::State,
-        GroupKind::State,
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
+        GroupKind::State { blocks: 1 },
         GroupKind::Paged { block_size: 2112 },
     ];
 

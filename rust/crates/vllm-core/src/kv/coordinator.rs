@@ -8,10 +8,11 @@
 //!
 //! The hybrid cache hit is the longest prefix every cacheable group holds:
 //! full attention first (its hit only shrinks), then each set of state
-//! groups with one spec, repeated until the length is stable. The state
-//! groups hit only at a cached block's end, so the length can drop below
-//! the full-attention hit; the request then recomputes up to it and pins
-//! the junction (`shared_prefix_boundary`) so its state gets cached there.
+//! groups with one spec and the draft's sliding window, repeated until the
+//! length is stable. The state groups hit only at a cached block's end, so
+//! the length can drop below the full-attention hit; the request then
+//! recomputes up to it and pins the junction (`shared_prefix_boundary`) so
+//! its state gets cached there.
 //!
 //! The groups share one block pool, or without prefix caching each has its
 //! own (`num_blocks_per_group`): then a request also has to fit every
@@ -65,6 +66,17 @@ impl Coordinator {
                 "scheduler block size {scheduler_block_size} is not a multiple of the hash \
                  block size {hash_block_size} and of every group's block size"
             )));
+        }
+        if let Some(i) = config.groups.iter().position(|g| {
+            matches!(
+                g.kind,
+                GroupKind::SlidingWindow {
+                    window,
+                    max_admission_blocks,
+                } if window == 0 || max_admission_blocks == 0
+            )
+        }) {
+            return Err(KvError::Invalid(format!("group {i}: an empty window")));
         }
         let n = config.groups.len();
         let per_group = config.num_blocks_per_group.is_some();
@@ -142,7 +154,7 @@ impl Coordinator {
                     g.block_size
                 )));
             }
-            if let GroupKind::Mamba { align: false } = g.kind {
+            if let GroupKind::Mamba { align: false, .. } = g.kind {
                 return Err(KvError::Invalid(format!(
                     "group {i}: Mamba prefix caching requires mamba_cache_mode='align'"
                 )));

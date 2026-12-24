@@ -124,7 +124,7 @@ fn serve(
     let blocks = match sizing.plan {
         KvPlan::Shared { num_blocks } => {
             // `_check_enough_kv_cache_memory`; one block stands for none.
-            let needed = layout.blocks_per_request(route.max_model_len) + 1;
+            let needed = layout.blocks_per_request() + 1;
             if num_blocks < needed {
                 return Err(Error::new(format!(
                     "a request of {} tokens needs {needed} blocks of {} bytes, the KV cache has \
@@ -143,7 +143,7 @@ fn serve(
             format!("{counts:?} blocks per KV-cache group in {bytes} bytes")
         }
     };
-    let (kv, manager) = kv_cache_config(layout, sizing.plan, route.mamba_align)?;
+    let (kv, manager) = kv_cache_config(layout, sizing.plan)?;
     let settings = scheduler_config(
         route,
         args.long_prefill_token_threshold,
@@ -229,9 +229,7 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
     let layout = KvLayout::new(
         &config,
         TpRank::new(group.rank(), group.world_size())?,
-        args.route.dcp_size,
-        args.route.max_model_len,
-        args.route.kv_cache_dtype,
+        &args.route.kv_settings(),
     )?;
     let blocks = match (args.kv_memory, args.route.kv_plan) {
         (KvMemory::Utilization(gpu_memory_utilization), _) => KvBlockCount::Measured {

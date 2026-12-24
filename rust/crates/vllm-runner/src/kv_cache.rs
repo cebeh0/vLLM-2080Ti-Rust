@@ -3,19 +3,23 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The KV cache of one rank, laid out as the reference's planner lays it
-//! out for the routes: fp8 or NVFP4 attention KV (stored as uint8), no
-//! prefix caching, no speculative tokens.
+//! out for the routes: fp8 or NVFP4 attention KV (stored as uint8), with
+//! or without a DFlash2 draft model.
 //!
 //! - Block size: the smallest attention block whose page holds the largest
 //!   Mamba state (`Platform._align_hybrid_block_size`); the Mamba pages
 //!   are padded to the attention page. The platform sizes that page with
 //!   the launcher's `--kv-cache-dtype fp8` also on the NVFP4-KV routes,
 //!   where only the QSA layer switches its main cache to nvfp4.
+//! - Speculative tokens ([`SpecKv`]): the conv states and the raw-key ring
+//!   keep the seven drafts a step may take back, so the Mamba page and
+//!   with it the block grow (2 112 to 2 304 tokens, the ring 4 to 12
+//!   rows).
 //! - Groups: `_get_packed_kv_cache_groups`. The layer specs are bucketed by
 //!   type (GDN states, the PLE state, the QSA raw-key rings, the QSA
-//!   compressed and main caches). The buckets are split into groups of
-//!   equal repeats of their layer pattern, and the state buckets are capped
-//!   at the states a block holds.
+//!   compressed and main caches, the draft's sliding-window KV). The
+//!   buckets are split into groups of equal repeats of their layer pattern,
+//!   and the state buckets are capped at the states a block holds.
 //! - Placement in a block: `_place_cache_groups`. A group's layers lie from
 //!   byte 0 of its blocks, layers of equal spec back to back, in first-seen
 //!   order.
@@ -63,11 +67,78 @@ const TABLE_TOKEN_ALIGNMENT: i64 = 128;
 /// The largest chunk one program of `_zero_kv_blocks_kernel` clears.
 const ZERO_CHUNK: i64 = 1024;
 const ZERO_KERNEL: &str = "vllm.v1.worker.utils._zero_kv_blocks_kernel";
-/// The route runs without speculative decoding; the ring, the conv states
-/// and the Mamba pages grow with speculative tokens.
-const NUM_SPECULATIVE_TOKENS: i64 = 0;
-/// `max_num_seqs` of the routes.
-const MAX_NUM_SEQS: usize = 1;
+/// Bytes of the draft's KV per value (`kv_cache_dtype=float16` of the
+/// launcher's speculative config).
+const DRAFT_KV_VALUE_BYTES: i64 = 2;
+
+/// What shapes the KV cache besides the model: the settings of a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvSettings {
+    pub max_model_len: i64,
+    pub kv_dtype: KvCacheDtype,
+    /// `decode_context_parallel_size` (1: none).
+    pub dcp_size: usize,
+    /// Prefix caching with `mamba_cache_mode=align`; else mode `none`.
+    pub mamba_align: bool,
+    pub max_num_seqs: usize,
+    /// Speculative decoding with a DFlash2 draft.
+    pub spec: Option<SpecKv>,
+}
+
+/// What speculative decoding with a DFlash2 draft adds to the KV cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecKv {
+    /// `num_speculative_tokens`.
+    pub num_tokens: i64,
+    /// `VllmConfig.max_in_flight_tokens`: tokens scheduled but not settled,
+    /// one step's budget per concurrent step.
+    pub max_in_flight_tokens: i64,
+    pub draft: DraftKv,
+}
+
+/// The attention KV of the draft model's layers on one rank: float16 keys
+/// and values of the last `sliding_window` tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DraftKv {
+    pub num_layers: usize,
+    /// KV heads of this rank.
+    pub num_kv_heads: i64,
+    pub head_dim: i64,
+    pub sliding_window: i64,
+}
+
+impl DraftKv {
+    /// Bytes of one token's keys and values in a layer.
+    pub fn row_bytes(&self) -> i64 {
+        2 * self.num_kv_heads * self.head_dim * DRAFT_KV_VALUE_BYTES
+    }
+}
+
+impl SpecKv {
+    fn check(&self) -> Result<()> {
+        let draft = &self.draft;
+        let sizes = [
+            self.num_tokens,
+            self.max_in_flight_tokens,
+            draft.num_kv_heads,
+            draft.head_dim,
+            draft.sliding_window,
+        ];
+        if draft.num_layers == 0 || sizes.iter().any(|&n| n <= 0) {
+            return Err(Error::new(format!("invalid speculative KV {self:?}")));
+        }
+        Ok(())
+    }
+
+    /// `SlidingWindowSpec.max_admission_blocks_per_request`: the most
+    /// blocks of `block_size` tokens the draft group holds for a request of
+    /// up to `max_len` tokens. The window and the tokens in flight need not
+    /// start at a block's first token.
+    fn window_blocks(&self, block_size: i64, max_len: i64) -> i64 {
+        let tokens = (self.draft.sliding_window - 1 + self.max_in_flight_tokens).min(max_len);
+        cdiv(tokens, block_size) + 1
+    }
+}
 
 /// How the groups' blocks are laid out in the buffer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,17 +179,8 @@ pub enum GroupRole {
     QsaRing,
     /// The QSA compressed keys and main K/V.
     QsaMain,
-}
-
-impl GroupRole {
-    /// How the group grows; `block_size` is the tokens a block of the
-    /// paged group spans for the scheduler.
-    pub fn kind(self, block_size: i64) -> GroupKind {
-        match self {
-            Self::QsaMain => GroupKind::Paged { block_size },
-            Self::Gdn | Self::Ple | Self::QsaRing => GroupKind::State,
-        }
-    }
+    /// The K/V of the draft model's layers.
+    Draft,
 }
 
 /// One layer's KV-cache spec, in registration order.
@@ -129,6 +191,8 @@ enum Spec {
     Ring,
     Compressed,
     Main,
+    /// A layer of the draft model, counted among those.
+    Draft,
 }
 
 impl Spec {
@@ -140,6 +204,7 @@ impl Spec {
             Self::Ple => GroupRole::Ple,
             Self::Ring => GroupRole::QsaRing,
             Self::Compressed | Self::Main => GroupRole::QsaMain,
+            Self::Draft => GroupRole::Draft,
         }
     }
 
@@ -171,7 +236,11 @@ pub struct LayerPlacement {
 pub struct KvLayout {
     pub kv_dtype: KvCacheDtype,
     pub max_model_len: i64,
-    /// Tokens per block of the attention group on this rank: the page of
+    /// Whether the states run in mode `align` ([`KvSettings`]).
+    pub mamba_align: bool,
+    pub max_num_seqs: usize,
+    pub spec: Option<SpecKv>,
+    /// Tokens per block of the attention groups on this rank: the page of
     /// the main K/V.
     pub block_size: i64,
     /// `decode_context_parallel_size` and this rank's place in its DCP
@@ -188,11 +257,13 @@ pub struct KvLayout {
     pub main_page_bytes: i64,
     /// Rows of the raw-key ring.
     pub ring_size: i64,
-    /// Columns of the attention group's block table: one per
+    /// Columns of the main group's block table: one per
     /// `block_size * dcp_size` tokens.
     pub table_width: i64,
     pub groups: Vec<GroupRole>,
     pub layers: Vec<LayerPlacement>,
+    /// The offset of each draft layer's K/V in the draft group's block.
+    pub draft_offsets: Vec<i64>,
     gdn: GdnDims,
     ple: PleDims,
     qsa: QsaDims,
@@ -312,22 +383,34 @@ fn check_dcp(config: &TextConfig, tp: TpRank, dcp_size: usize) -> Result<()> {
 }
 
 impl KvLayout {
-    /// The layout of TP rank `tp` with `dcp_size`-way decode context
-    /// parallelism (1: none).
-    pub fn new(
-        config: &TextConfig,
-        tp: TpRank,
-        dcp_size: usize,
-        max_model_len: i64,
-        kv_dtype: KvCacheDtype,
-    ) -> Result<Self> {
-        let gdn = GdnDims::new(config, tp)?;
-        let ple = PleDims::new(config)?;
+    /// The layout of TP rank `tp` for a route's `settings`.
+    pub fn new(config: &TextConfig, tp: TpRank, settings: &KvSettings) -> Result<Self> {
+        let KvSettings {
+            max_model_len,
+            kv_dtype,
+            dcp_size,
+            mamba_align,
+            max_num_seqs,
+            spec,
+        } = *settings;
+        if let Some(spec) = &spec {
+            spec.check()?;
+        }
+        let num_spec = spec.map_or(0, |s| s.num_tokens);
+        let gdn = GdnDims::new(config, tp)?.with_spec_tokens(num_spec);
+        let ple = PleDims::new(config)?.with_spec_tokens(num_spec);
         let qsa = QsaDims::new(config, tp)?;
-        if max_model_len <= 0 {
-            return Err(Error::new(format!("max_model_len {max_model_len}")));
+        if max_model_len <= 0 || max_num_seqs == 0 {
+            return Err(Error::new(format!("invalid KV settings {settings:?}")));
         }
         check_dcp(config, tp, dcp_size)?;
+        if dcp_size > 1 && spec.is_some() {
+            // SlidingWindowSpec.max_memory_usage_bytes: "DCP not support
+            // sliding window."
+            return Err(Error::new(
+                "a sliding-window draft with decode context parallelism",
+            ));
+        }
         if dcp_size > 1 && kv_dtype != KvCacheDtype::Fp8 {
             // Qwen4ExpQSAImpl: NVFP4 KV requires DCP1.
             return Err(Error::new(
@@ -337,7 +420,8 @@ impl KvLayout {
         let dcp_rank = i64::try_from(tp.rank % dcp_size).map_err(|_| Error::new("DCP rank"))?;
         let dcp_size = i64::try_from(dcp_size).map_err(|_| Error::new("DCP size"))?;
         // Registration order: a layer's PLE state, then its mixer; a QSA
-        // layer registers its ring, its compressed keys, then its KV.
+        // layer registers its ring, its compressed keys, then its KV. The
+        // draft model is loaded after the target.
         let mut specs = Vec::new();
         for (layer, layer_type) in config.layer_types.iter().enumerate() {
             if config.ple_dense_layer_id(layer).is_some() {
@@ -353,9 +437,10 @@ impl KvLayout {
         if !specs.iter().any(|(s, _)| *s == Spec::Main) {
             return Err(Error::new("the route's layout needs QSA layers"));
         }
+        let draft = spec.map(|s| s.draft);
+        specs.extend((0..draft.map_or(0, |d| d.num_layers)).map(|l| (Spec::Draft, l)));
 
-        // _align_hybrid_block_size, without speculative tokens, with the
-        // platform's fp8 attention spec.
+        // _align_hybrid_block_size with the platform's fp8 attention spec.
         let attn_page_1tok = qsa.kv_row_bytes(KvCacheDtype::Fp8);
         let mamba_page = (gdn.conv_state_bytes() + gdn.ssm_state_bytes()).max(ple.state_bytes());
         let kernel_alignment = QSA_KERNEL_BLOCK.max(DEFAULT_BLOCK_SIZE);
@@ -363,7 +448,7 @@ impl KvLayout {
         let mut block_size = kernel_alignment * cdiv(mamba_page, kernel_alignment * attn_page_1tok);
         block_size = backend_alignment * cdiv(block_size, backend_alignment);
         let ratio = qsa.compress_ratio;
-        let ring_size = ratio * cdiv(ratio + NUM_SPECULATIVE_TOKENS, ratio);
+        let ring_size = ratio * cdiv(ratio + num_spec, ratio);
         if block_size % ring_size != 0 {
             let alignment = lcm(lcm(backend_alignment, kernel_alignment), ring_size);
             block_size = alignment * cdiv(block_size, alignment);
@@ -378,6 +463,7 @@ impl KvLayout {
             Spec::Compressed => {
                 qsa.compressed_rows(block_size, dcp_size) * qsa.compressed_row_bytes()
             }
+            Spec::Draft => block_size * draft.map_or(0, |d| d.row_bytes()),
         };
 
         // _get_packed_kv_cache_groups.
@@ -422,10 +508,14 @@ impl KvLayout {
             Some(r) if b.balanced() => cdiv(b.max_layers_per_page_size(), r),
             _ => 1,
         };
+        // A sliding window splits like a state unless the repeat pattern
+        // fixes its groups.
+        let is_state =
+            |b: &Bucket| b.is_state() || (repeats.is_none() && b.role == GroupRole::Draft);
         let anchor = buckets
             .iter()
             .map(|b| {
-                let n = if b.is_state() {
+                let n = if is_state(b) {
                     b.num_layers as i64
                 } else {
                     groups_for(b)
@@ -438,7 +528,7 @@ impl KvLayout {
         let mut groups: Vec<(GroupRole, Vec<Member>)> = Vec::new();
         for b in &buckets {
             let mut n = groups_for(b);
-            if anchor > 0 && b.is_state() {
+            if anchor > 0 && is_state(b) {
                 let states_per_block = (anchor / b.by_page[0].1).max(1);
                 n = n.max(cdiv(b.num_layers as i64, states_per_block));
             }
@@ -474,6 +564,7 @@ impl KvLayout {
         let mut ple_offsets: Vec<Option<i64>> = vec![None; num_layers];
         // Ring, compressed and main offsets of each QSA layer.
         let mut qsa_parts: BTreeMap<usize, [Option<i64>; 3]> = BTreeMap::new();
+        let mut draft_offsets = vec![0; draft.map_or(0, |d| d.num_layers)];
         let mut group_bytes = Vec::with_capacity(groups.len());
         let mut gdn_groups = 0;
         for (role, members) in &groups {
@@ -497,6 +588,7 @@ impl KvLayout {
                         Spec::Ring => qsa_parts.entry(layer).or_default()[0] = Some(offset),
                         Spec::Compressed => qsa_parts.entry(layer).or_default()[1] = Some(offset),
                         Spec::Main => qsa_parts.entry(layer).or_default()[2] = Some(offset),
+                        Spec::Draft => draft_offsets[layer] = offset,
                     }
                     offset += page;
                 }
@@ -537,7 +629,12 @@ impl KvLayout {
         }
         let page_bytes = group_bytes.iter().copied().max().unwrap_or(0);
         let roles: Vec<GroupRole> = groups.iter().map(|(r, _)| *r).collect();
-        for role in [GroupRole::Ple, GroupRole::QsaRing, GroupRole::QsaMain] {
+        for role in [
+            GroupRole::Ple,
+            GroupRole::QsaRing,
+            GroupRole::QsaMain,
+            GroupRole::Draft,
+        ] {
             if roles.iter().filter(|&&r| r == role).count() > 1 {
                 return Err(Error::new(format!("more than one {role:?} group")));
             }
@@ -549,6 +646,9 @@ impl KvLayout {
         Ok(Self {
             kv_dtype,
             max_model_len,
+            mamba_align,
+            max_num_seqs,
+            spec,
             block_size,
             dcp_size,
             dcp_rank,
@@ -560,6 +660,7 @@ impl KvLayout {
             table_width: cdiv(max_blocks, alignment) * alignment,
             groups: roles,
             layers,
+            draft_offsets,
             gdn,
             ple,
             qsa,
@@ -599,10 +700,60 @@ impl KvLayout {
             .compressed_pages(&self.qsa, self.page_bytes)
     }
 
-    /// How group `g` grows: the main group by blocks of
+    /// `num_speculative_blocks`: the state blocks a request holds besides
+    /// those of its computed tokens, one per draft of a step.
+    pub fn speculative_blocks(&self) -> usize {
+        self.spec
+            .map_or(0, |s| usize::try_from(s.num_tokens).unwrap_or(0))
+    }
+
+    /// How group `g` grows in the steps of the runner's own block pools
+    /// ([`crate::blocks`]): the main group by blocks of
     /// `block_size * dcp_size` tokens (`resolve_dcp_kv_block_size`).
     pub fn group_kind(&self, g: usize) -> GroupKind {
-        self.groups[g].kind(self.block_size * self.dcp_size)
+        match self.groups[g] {
+            GroupRole::Gdn | GroupRole::Ple => GroupKind::State {
+                blocks: 1 + self.speculative_blocks(),
+            },
+            GroupRole::QsaRing => GroupKind::State { blocks: 1 },
+            GroupRole::QsaMain | GroupRole::Draft => GroupKind::Paged {
+                block_size: self.block_size * self.dcp_size,
+            },
+        }
+    }
+
+    /// The most blocks of group `g` the scheduler gives one request
+    /// (`max_memory_usage_bytes` over the page): the pools are sized for
+    /// them, and a request of `max_model_len` tokens needs them to run.
+    pub fn max_blocks_per_request(&self, g: usize) -> usize {
+        let blocks = match self.groups[g] {
+            // In mode align also the block the state is copied from.
+            GroupRole::Gdn | GroupRole::Ple => {
+                return 1 + usize::from(self.mamba_align) + self.speculative_blocks()
+            }
+            GroupRole::QsaRing => 1,
+            GroupRole::QsaMain => cdiv(self.max_model_len, self.block_size * self.dcp_size),
+            GroupRole::Draft => self
+                .spec
+                .map_or(0, |s| s.window_blocks(self.block_size, self.max_model_len)),
+        };
+        usize::try_from(blocks).expect("block counts are positive")
+    }
+
+    /// The row length of group `g`'s block table on the worker
+    /// (`max_num_blocks_per_req`). A state in mode align lies in the column
+    /// of its token's block, null blocks before it; the draft's blocks stay
+    /// in their columns when the window has passed them.
+    pub fn table_width_of(&self, g: usize) -> usize {
+        let per_len = cdiv(self.max_model_len, self.block_size * self.dcp_size);
+        let per_len = usize::try_from(per_len).expect("block counts are positive");
+        match self.groups[g] {
+            GroupRole::Gdn | GroupRole::Ple if self.mamba_align => {
+                per_len + self.speculative_blocks()
+            }
+            GroupRole::Gdn | GroupRole::Ple | GroupRole::QsaRing => self.max_blocks_per_request(g),
+            GroupRole::QsaMain | GroupRole::Draft => per_len,
+        }
     }
 
     /// The absolute group of each GDN group.
@@ -623,7 +774,7 @@ impl KvLayout {
         let n = self.groups.len();
         match plan {
             KvPlan::Shared { num_blocks } => {
-                let needed = self.blocks_per_request(self.max_model_len) + 1;
+                let needed = self.blocks_per_request() + 1;
                 if whole_requests && num_blocks < needed {
                     return Err(Error::new(format!(
                         "{num_blocks} blocks cannot hold a request of max_model_len {} \
@@ -648,8 +799,7 @@ impl KvLayout {
                 let mut pools = vec![None; n];
                 let mut offset = 0;
                 for g in (0..n).filter(|&g| g != history).chain([history]) {
-                    let per_request = self.group_kind(g).blocks_for(self.max_model_len);
-                    let blocks = 1 + MAX_NUM_SEQS * per_request;
+                    let blocks = 1 + self.max_num_seqs * self.max_blocks_per_request(g);
                     let page_bytes = self.group_bytes[g];
                     pools[g] = Some(GroupPool {
                         base: offset,
@@ -680,24 +830,33 @@ impl KvLayout {
         let required = Self::pool_bytes(&self.pools(KvPlan::Compact)?)?;
         if required > budget {
             return Err(Error::new(format!(
-                "compact QSA KV requires {required} bytes for {MAX_NUM_SEQS} full sequences, \
-                 budget {budget} bytes"
+                "compact QSA KV requires {required} bytes for {} full sequences, budget \
+                 {budget} bytes",
+                self.max_num_seqs
             )));
         }
         Ok(())
     }
 
-    /// The blocks a request of `max_model_len` tokens holds, over all
+    /// The blocks a request of `max_model_len` tokens needs, over all
     /// groups: a shared pool needs one more for the null block.
-    pub fn blocks_per_request(&self, max_model_len: i64) -> usize {
+    pub fn blocks_per_request(&self) -> usize {
         (0..self.groups.len())
-            .map(|g| self.group_kind(g).blocks_for(max_model_len))
+            .map(|g| self.max_blocks_per_request(g))
+            .sum()
+    }
+
+    /// The blocks the runner's own pools give a request for its first
+    /// `tokens` tokens, over all groups.
+    pub fn run_blocks(&self, tokens: i64) -> usize {
+        (0..self.groups.len())
+            .map(|g| self.group_kind(g).blocks_for(tokens))
             .sum()
     }
 
     /// The attention layers' parts of a block (`KVBlockZeroer`): (group,
     /// byte offset in the group's block, bytes), the rings first, then the
-    /// compressed keys, then the main KV.
+    /// compressed keys, the main KV and the draft's KV.
     fn attention_parts(&self) -> Result<Vec<(usize, i64, i64)>> {
         let ring_group = self.group_of(GroupRole::QsaRing)?;
         let main_group = self.group_of(GroupRole::QsaMain)?;
@@ -722,6 +881,11 @@ impl KvLayout {
             qsa.iter()
                 .map(|q| (main_group, q.kv_offset, self.main_page_bytes)),
         );
+        if let Some(spec) = &self.spec {
+            let draft_group = self.group_of(GroupRole::Draft)?;
+            let page = self.block_size * spec.draft.row_bytes();
+            parts.extend(self.draft_offsets.iter().map(|&o| (draft_group, o, page)));
+        }
         Ok(parts)
     }
 

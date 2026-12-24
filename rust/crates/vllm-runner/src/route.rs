@@ -13,7 +13,7 @@
 use vllm_model::qsa::KvCacheDtype;
 use vllm_sys::{Error, Result};
 
-use crate::kv_cache::KvPlan;
+use crate::kv_cache::{KvPlan, KvSettings};
 
 /// The parameters of one route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +182,19 @@ pub const ROUTES: [Route; 9] = [
 ];
 
 impl Route {
+    /// What the route sets of the KV cache's shape; the routes run without
+    /// speculative decoding.
+    pub fn kv_settings(&self) -> KvSettings {
+        KvSettings {
+            max_model_len: self.max_model_len,
+            kv_dtype: self.kv_cache_dtype,
+            dcp_size: self.dcp_size,
+            mamba_align: self.mamba_align,
+            max_num_seqs: self.max_num_seqs,
+            spec: None,
+        }
+    }
+
     /// The route of a `RUSTPORT_ROUTE` name.
     pub fn named(name: &str) -> Result<Self> {
         ROUTES.into_iter().find(|r| r.name == name).ok_or_else(|| {

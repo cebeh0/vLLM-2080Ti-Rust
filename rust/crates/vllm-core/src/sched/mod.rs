@@ -200,7 +200,7 @@ impl Scheduler {
             .groups
             .iter()
             .filter_map(|g| match g.kind {
-                GroupKind::Mamba { align } => Some((align, g.block_size)),
+                GroupKind::Mamba { align, .. } => Some((align, g.block_size)),
                 _ => None,
             })
             .collect();

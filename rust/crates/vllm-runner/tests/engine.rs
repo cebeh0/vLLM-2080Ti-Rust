@@ -66,7 +66,7 @@ use vllm_runner::engine_parity::{
     run_arrivals, ArrivalRun, PlacedRequest, ScheduleTape, TapeConfig, TapeWriter,
 };
 use vllm_runner::images::ImageSettings;
-use vllm_runner::kv_cache::{KvLayout, KvPlan};
+use vllm_runner::kv_cache::{KvLayout, KvPlan, KvSettings};
 use vllm_runner::plan::RankMessage;
 use vllm_runner::rank::{KvBlockCount, KvSizing, RankSetup};
 use vllm_runner::route::{Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV};
@@ -112,14 +112,8 @@ fn profile_requests_spread_the_step_budget() {
         (FP8_KV_4X, &[1024, 1024, 1024, 1024]),
     ];
     for (route, lens) in expected {
-        let layout = KvLayout::new(
-            &config,
-            TpRank::new(0, 2).unwrap(),
-            route.dcp_size,
-            route.max_model_len,
-            route.kv_cache_dtype,
-        )
-        .unwrap();
+        let layout =
+            KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &route.kv_settings()).unwrap();
         let runner = RunnerConfig {
             max_num_batched_tokens: route.max_num_batched_tokens,
             max_model_len: route.max_model_len,
@@ -141,7 +135,7 @@ fn profile_requests_spread_the_step_budget() {
             lens,
             "{name}"
         );
-        let blocks: usize = lens.iter().map(|&n| layout.blocks_per_request(n)).sum();
+        let blocks: usize = lens.iter().map(|&n| layout.run_blocks(n)).sum();
         assert_eq!(
             profile_run_blocks(&runner, &layout).unwrap(),
             blocks + 1,
@@ -160,15 +154,12 @@ fn scheduler_settings_follow_the_runner_layout() {
         let (route, caching) = route_of(name);
         assert_eq!(cfg["prefix_caching"], caching, "{name}: prefix caching");
         let num_blocks = usize_of(&cfg["num_blocks"]);
-        let layout = KvLayout::new(
-            &config,
-            TpRank::new(0, 2).unwrap(),
-            route.dcp_size,
-            route.max_model_len,
-            route.kv_cache_dtype,
-        )
-        .unwrap();
-        let (kv, settings) = kv_cache_config(&layout, route.kv_plan, caching).unwrap();
+        let settings = KvSettings {
+            mamba_align: caching,
+            ..route.kv_settings()
+        };
+        let layout = KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings).unwrap();
+        let (kv, settings) = kv_cache_config(&layout, route.kv_plan).unwrap();
         let (ref_kv, ref_settings) = configs(&cfg, num_blocks);
         assert_eq!(settings, ref_settings, "{name}: manager settings");
         assert_eq!(
@@ -1187,13 +1178,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
             assert_eq!(caching, route.mamba_align, "the runner's align mode");
             let max_model_len = usize_of(&cfg["max_model_len"]);
             let tokens = tokens_of(&cfg);
-            let layout = KvLayout::new(
-                &config,
-                TpRank::new(0, WORLD)?,
-                route.dcp_size,
-                route.max_model_len,
-                route.kv_cache_dtype,
-            )?;
+            let layout = KvLayout::new(&config, TpRank::new(0, WORLD)?, &route.kv_settings())?;
             // The request bodies: prompt logprobs from the first position
             // (the API sets no other start).
             let params = |raw: &Json, prompt_len: usize| {
@@ -1212,7 +1197,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
                 let plan = KvPlan::Shared {
                     num_blocks: usize_of(&golden["num_blocks"]),
                 };
-                let (kv, settings) = kv_cache_config(&layout, plan, caching)?;
+                let (kv, settings) = kv_cache_config(&layout, plan)?;
                 let scheduler = Scheduler::new(
                     scheduler_config(&route, usize_of(&golden["threshold"]), None)?,
                     kv,

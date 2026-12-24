@@ -88,16 +88,15 @@ fn size(name: &str, v: i64) -> Result<usize> {
 /// the attention block, else `none` with one block of `max_model_len`),
 /// the QSA ring a circular buffer of its rows (never cached, not split by
 /// DCP), the QSA main keys full attention of `block_size * dcp_size`
-/// tokens. The scheduler's block is the LCM of the groups' blocks; the hash
+/// tokens, the draft's KV a sliding window. The layout knows whether the
+/// route caches prefixes (`mamba_align`). The scheduler's block is the LCM
+/// of the groups' blocks; the hash
 /// block the GCD of the cacheable ones with prefix caching, else the
 /// scheduler's. New attention blocks are reported for zeroing
 /// (`needs_kv_cache_zeroing`, set by the QSA layers), and no block spills
 /// to host memory (`qsa_gpu_block_limit` 0 on the routes).
-pub fn kv_cache_config(
-    layout: &KvLayout,
-    plan: KvPlan,
-    prefix_caching: bool,
-) -> Result<(KvCacheConfig, ManagerConfig)> {
+pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig, ManagerConfig)> {
+    let prefix_caching = layout.mamba_align;
     let block = size("block_size", layout.block_size)?;
     let dcp = size("dcp_size", layout.dcp_size)?;
     let max_model_len = size("max_model_len", layout.max_model_len)?;
@@ -112,6 +111,7 @@ pub fn kv_cache_config(
     let mamba = |spec: &str| KvCacheGroup {
         kind: CoreGroupKind::Mamba {
             align: prefix_caching,
+            speculative_blocks: layout.speculative_blocks(),
         },
         block_size: mamba_block,
         prefix_cacheable: true,
@@ -120,7 +120,8 @@ pub fn kv_cache_config(
     let groups: Vec<KvCacheGroup> = layout
         .groups
         .iter()
-        .map(|role| -> Result<KvCacheGroup> {
+        .enumerate()
+        .map(|(g, role)| -> Result<KvCacheGroup> {
             Ok(match role {
                 GroupRole::Gdn => mamba("gdn"),
                 GroupRole::Ple => mamba("ple"),
@@ -136,6 +137,20 @@ pub fn kv_cache_config(
                     prefix_cacheable: true,
                     spec: "qsa".to_owned(),
                 },
+                GroupRole::Draft => {
+                    let spec = layout
+                        .spec
+                        .ok_or_else(|| Error::new("a draft group without a draft"))?;
+                    KvCacheGroup {
+                        kind: CoreGroupKind::SlidingWindow {
+                            window: size("sliding_window", spec.draft.sliding_window)?,
+                            max_admission_blocks: layout.max_blocks_per_request(g),
+                        },
+                        block_size: block,
+                        prefix_cacheable: true,
+                        spec: "draft".to_owned(),
+                    }
+                }
             })
         })
         .collect::<Result<_>>()?;

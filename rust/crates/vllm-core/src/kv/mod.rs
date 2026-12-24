@@ -8,16 +8,18 @@
 //!
 //! - one pool shared by all groups, or without prefix caching one per
 //!   group (`num_blocks_per_group`, the compact QSA plan of NVFP4 KV);
-//! - prefix caching on, with full-attention groups, the QSA ring
-//!   (`CircularBufferSpec`) and Mamba groups in `align` mode, hash block,
-//!   scheduler block and every cacheable group's block of one size (so no
-//!   partial-block hits and no copy-on-write), no prefill checkpoint blocks
-//!   (the SM75 GDN prefill backend exports none), retention interval 0, no
-//!   speculative blocks; or prefix caching off (Mamba mode `none`).
+//! - prefix caching on, with full-attention groups, the sliding window of
+//!   a DFlash2 draft, the QSA ring (`CircularBufferSpec`) and Mamba groups
+//!   in `align` mode, hash block, scheduler block and every cacheable
+//!   group's block of one size (so no partial-block hits and no
+//!   copy-on-write), no prefill checkpoint blocks (the SM75 GDN prefill
+//!   backend exports none), retention interval 0; or prefix caching off
+//!   (Mamba mode `none`);
+//! - in both modes with or without speculative blocks in the Mamba groups.
 //!
-//! [`KvCacheConfig`] has no way to express the rest (sliding windows,
-//! eagle and speculative blocks, checkpoint blocks, retention intervals,
-//! KV connectors and events). Building a manager refuses with
+//! [`KvCacheConfig`] has no way to express the rest (eagle blocks, tokens
+//! retained behind a window, checkpoint blocks, retention intervals, KV
+//! connectors and events). Building a manager refuses with
 //! [`KvError::Unsupported`] a cacheable group whose block differs from the
 //! hash block (partial-block hits), prefix caching over a single group (the
 //! reference's unitary coordinator) and prefix caching with a pool per

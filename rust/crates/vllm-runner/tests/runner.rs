@@ -53,8 +53,7 @@ fn layout_matches_the_tape_run() {
     let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
     for rank in 0..WORLD {
         let tp = TpRank::new(rank, WORLD).unwrap();
-        let layout =
-            KvLayout::new(&config, tp, 1, FP8_KV.max_model_len, FP8_KV.kv_cache_dtype).unwrap();
+        let layout = KvLayout::new(&config, tp, &FP8_KV.kv_settings()).unwrap();
         assert_eq!(layout.block_size, 2112);
         assert_eq!(layout.page_bytes, PAGE_BYTES);
         assert_eq!(layout.layer_page_bytes, LAYER_PAGE_BYTES);
@@ -82,7 +81,7 @@ fn layout_matches_the_tape_run() {
         }
         // The capacity check: 3 GDN, PLE and ring blocks and 497 attention
         // blocks for a 1M request.
-        assert_eq!(layout.blocks_per_request(FP8_KV.max_model_len), 502);
+        assert_eq!(layout.blocks_per_request(), 502);
         // The tape's _zero_kv_blocks_kernel tables: 29 segments of int32
         // pages [33792, 280 x 9, 33792 x 9, 270336 x 10].
         let pages: Vec<i64> = layout
@@ -111,14 +110,7 @@ fn compact_layout_matches_the_nvfp4_server_log() {
     let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
     for rank in 0..WORLD {
         let tp = TpRank::new(rank, WORLD).unwrap();
-        let layout = KvLayout::new(
-            &config,
-            tp,
-            1,
-            NVFP4_KV.max_model_len,
-            NVFP4_KV.kv_cache_dtype,
-        )
-        .unwrap();
+        let layout = KvLayout::new(&config, tp, &NVFP4_KV.kv_settings()).unwrap();
         // The block size still comes from the fp8 row of the platform.
         assert_eq!(layout.block_size, 2112);
         assert_eq!(layout.layer_page_bytes, LAYER_PAGE_BYTES);

@@ -457,6 +457,7 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
                                 b.push(source.blocks[g][whole - 1]);
                                 b
                             }
+                            GroupRole::Draft => unreachable!("the routes here have no draft"),
                         };
                     }
                     hits.push(r);

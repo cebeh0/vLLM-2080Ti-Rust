@@ -89,23 +89,32 @@ pub fn configs(cfg: &Json, num_blocks: usize) -> (KvCacheConfig, ManagerConfig) 
         .enumerate()
         .map(|(i, g)| {
             let spec = &g["spec"];
-            assert_eq!(spec["num_speculative_blocks"].as_u64().unwrap_or(0), 0);
             assert_eq!(
                 spec["num_prefill_checkpoint_blocks"].as_u64().unwrap_or(0),
                 0
             );
-            assert!(g["max_admission_blocks_per_request"].is_null());
+            let cap = opt_usize(&g["max_admission_blocks_per_request"]);
             let kind = match g["manager"].as_str().unwrap() {
                 "FullAttentionManager" => GroupKind::FullAttention,
+                "SlidingWindowManager" => {
+                    assert_eq!(spec["extra_retained_tokens"], 0, "group {i}");
+                    GroupKind::SlidingWindow {
+                        window: usize_of(&spec["sliding_window"]),
+                        max_admission_blocks: cap.expect("a window without a cap"),
+                    }
+                }
                 "CircularBufferManager" => GroupKind::CircularBuffer,
                 "MambaManager" => GroupKind::Mamba {
                     align: spec["mamba_cache_mode"] == "align",
+                    speculative_blocks: usize_of(&spec["num_speculative_blocks"]),
                 },
                 other => panic!("group {i}: manager {other}"),
             };
+            let window = matches!(kind, GroupKind::SlidingWindow { .. });
+            assert_eq!(cap.is_some(), window, "group {i}: admission cap");
             assert_eq!(
                 g["records_new_block_ids"].as_bool().unwrap(),
-                zeroing && kind == GroupKind::FullAttention,
+                zeroing && (window || kind == GroupKind::FullAttention),
                 "group {i}: zeroing of new blocks"
             );
             KvCacheGroup {

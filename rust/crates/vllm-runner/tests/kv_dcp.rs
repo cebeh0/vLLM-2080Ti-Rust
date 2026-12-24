@@ -27,7 +27,7 @@ use std::path::Path;
 use serde_json::Value;
 use vllm_model::qsa::{KvCacheDtype, QsaMetadata, QsaRequest};
 use vllm_model::{TextConfig, TpRank};
-use vllm_runner::kv_cache::{GroupRole, KvLayout, KvPlan, MixerPlacement};
+use vllm_runner::kv_cache::{GroupRole, KvLayout, KvPlan, KvSettings, MixerPlacement};
 use vllm_runner::route::{FP8_KV, SIM_TP4};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::Device;
@@ -71,7 +71,11 @@ fn role_of(layers: &[Value]) -> GroupRole {
 
 fn layout(config: &TextConfig, world: usize, dcp: usize, rank: usize) -> KvLayout {
     let tp = TpRank::new(rank, world).unwrap();
-    KvLayout::new(config, tp, dcp, FP8_KV.max_model_len, FP8_KV.kv_cache_dtype).unwrap()
+    let settings = KvSettings {
+        dcp_size: dcp,
+        ..FP8_KV.kv_settings()
+    };
+    KvLayout::new(config, tp, &settings).unwrap()
 }
 
 #[test]
@@ -116,7 +120,7 @@ fn layout_matches_the_reference_planner() {
             );
             let per_request = int(&group["max_num_blocks_per_req"]);
             assert_eq!(
-                layout.group_kind(g).blocks_for(FP8_KV.max_model_len) as i64,
+                layout.max_blocks_per_request(g) as i64,
                 per_request,
                 "{what}: blocks of group {g} for a full request"
             );
@@ -139,7 +143,7 @@ fn layout_matches_the_reference_planner() {
             }
         }
         assert_eq!(
-            layout.blocks_per_request(FP8_KV.max_model_len) as i64,
+            layout.blocks_per_request() as i64,
             blocks_per_request,
             "{what}"
         );
@@ -292,14 +296,7 @@ fn compressed_pages_match_the_simulated_server() {
     let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
     for rank in 0..4 {
         let tp = TpRank::new(rank, 4).unwrap();
-        let layout = KvLayout::new(
-            &config,
-            tp,
-            SIM_TP4.dcp_size,
-            SIM_TP4.max_model_len,
-            SIM_TP4.kv_cache_dtype,
-        )
-        .unwrap();
+        let layout = KvLayout::new(&config, tp, &SIM_TP4.kv_settings()).unwrap();
         let pages = layout.qsa_compressed_pages().unwrap();
         assert_eq!((pages.rows, pages.per_block), (272, 2), "rank {rank}");
         assert_eq!(layout.table_width * pages.per_block, 244, "rank {rank}");
@@ -318,14 +315,7 @@ fn compressed_pages_match_the_simulated_server() {
         };
         assert_eq!(pages.num_pages(num_blocks), (num_blocks - 1) * 100 + 2);
     }
-    let tp2 = KvLayout::new(
-        &config,
-        TpRank::new(0, 2).unwrap(),
-        FP8_KV.dcp_size,
-        FP8_KV.max_model_len,
-        FP8_KV.kv_cache_dtype,
-    )
-    .unwrap();
+    let tp2 = KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &FP8_KV.kv_settings()).unwrap();
     let pages = tp2.qsa_compressed_pages().unwrap();
     assert_eq!((pages.rows, pages.per_block, pages.stride), (528, 1, 0));
     assert_eq!(pages.table(&[5, 0]).unwrap(), [5, 0]);
@@ -339,13 +329,12 @@ fn compressed_pages_match_the_simulated_server() {
 fn dcp_is_refused_where_the_reference_refuses_it() {
     let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
     let new = |world: usize, dcp: usize, dtype: KvCacheDtype| {
-        KvLayout::new(
-            &config,
-            TpRank::new(0, world).unwrap(),
-            dcp,
-            FP8_KV.max_model_len,
-            dtype,
-        )
+        let settings = KvSettings {
+            dcp_size: dcp,
+            kv_dtype: dtype,
+            ..FP8_KV.kv_settings()
+        };
+        KvLayout::new(&config, TpRank::new(0, world).unwrap(), &settings)
     };
     assert_eq!(config.num_key_value_heads, 2);
     // TP not above the KV heads.
@@ -361,6 +350,6 @@ fn dcp_is_refused_where_the_reference_refuses_it() {
     // The compact plan without DCP only.
     let layout = new(4, 2, KvCacheDtype::Fp8).unwrap();
     assert!(layout.pools(KvPlan::Compact).is_err());
-    let needed = layout.blocks_per_request(FP8_KV.max_model_len) + 1;
+    let needed = layout.blocks_per_request() + 1;
     assert!(layout.pools(KvPlan::Shared { num_blocks: needed }).is_ok());
 }

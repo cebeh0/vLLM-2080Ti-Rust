@@ -178,9 +178,7 @@ fn drive(
     let layout = KvLayout::new(
         setup.config,
         TpRank::new(0, setup.group.world_size())?,
-        route.dcp_size,
-        route.max_model_len,
-        route.kv_cache_dtype,
+        &route.kv_settings(),
     )?;
     let c = &tape.config;
     let (kv, manager) = kv_cache_config(
@@ -188,7 +186,6 @@ fn drive(
         KvPlan::Shared {
             num_blocks: c.num_blocks,
         },
-        route.mamba_align,
     )?;
     let settings = scheduler_config(route, c.long_prefill_token_threshold, None)?;
     // What the reference's scheduler ran with must be the route's.

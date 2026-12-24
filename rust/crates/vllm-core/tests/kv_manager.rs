@@ -3,7 +3,11 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! Replays the reference's KV-cache manager on the port's
-//! (`kernels-aot/golden/kv_manager.py`, run `p5-kv-manager`).
+//! (`kernels-aot/golden/kv_manager.py`): run `p5-kv-manager` without
+//! speculative decoding, run `p6-kv-manager` with a DFlash2 draft (seven
+//! drafts per step, blocks of 2 304 tokens, the draft's sliding window),
+//! with prefix caching over one pool and, on the NVFP4-KV routes, without
+//! it and with a pool per group.
 //!
 //! The golden drove the reference's scheduler over synthetic loads and
 //! logged every call it made on the manager: the request's state before the
@@ -21,13 +25,37 @@ mod common;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use common::{configs, golden_dir, ids_of, opt_usize, read_json, seg_token, usize_of};
+use common::{
+    configs, golden_dir, group_counts, ids_of, opt_usize, read_json, seg_token, usize_of,
+};
 use serde_json::{json, Value as Json};
 use vllm_core::kv::{AllocateArgs, KvCacheManager, ManagerSnapshot, NewBlockIds};
 use vllm_core::{Request, RequestStatus, StopParams};
 
+/// The routes of a run with their scenario counts.
 const RUN: &str = "p5-kv-manager";
-const ROUTES: [&str; 5] = ["4x262K", "3x300K", "2x524K", "1x1M", "4x262K-nocache"];
+const ROUTES: [(&str, usize); 5] = [
+    ("4x262K", 8),
+    ("3x300K", 8),
+    ("2x524K", 8),
+    ("1x1M", 8),
+    ("4x262K-nocache", 8),
+];
+const DRAFT_RUN: &str = "p6-kv-manager";
+/// The last two are the profile 1x1M with larger step budgets than any
+/// profile has, so that a chunk spans several blocks.
+const DRAFT_ROUTES: [(&str, usize); 10] = [
+    ("4x262K", 26),
+    ("3x300K", 26),
+    ("2x524K", 26),
+    ("1x1M", 22),
+    ("1x420K-int4", 22),
+    ("4x262K-nocache", 26),
+    ("1x208K-nvfp4kv", 21),
+    ("2x208K-nvfp4kv", 24),
+    ("1x1M-batch9216", 23),
+    ("1x1M-batch23040", 23),
+];
 
 fn groups_of(v: &Json) -> Vec<Vec<usize>> {
     v["blocks"].as_array().unwrap().iter().map(ids_of).collect()
@@ -78,15 +106,39 @@ fn pool_json(snap: &ManagerSnapshot, cfg: &Json) -> Json {
             rec
         })
         .collect();
-    let [pool] = snap.pools.as_slice() else {
-        panic!("{} pools, these goldens have one", snap.pools.len());
-    };
-    let blocks: Vec<Json> = pool
-        .blocks
+    let pools: Vec<Json> = snap
+        .pools
         .iter()
-        .map(|&(id, r, t)| json!([id, r, t]))
+        .map(|pool| {
+            let blocks: Vec<Json> = pool
+                .blocks
+                .iter()
+                .map(|&(id, r, t)| json!([id, r, t]))
+                .collect();
+            json!({ "free_order": pool.free_order, "blocks": blocks })
+        })
         .collect();
-    json!({ "free_order": pool.free_order, "blocks": blocks, "managers": managers })
+    json!({ "pools": pools, "managers": managers })
+}
+
+/// Compares the pools (the golden's one pool, or its `pools` with one per
+/// group) and the managers' bookkeeping.
+fn compare_state(ours: &Json, golden: &Json, ctx: &str) {
+    let pools = ours["pools"].as_array().unwrap();
+    match golden.get("pools") {
+        None => {
+            assert_eq!(pools.len(), 1, "{ctx}: pools");
+            compare_pool(&pools[0], golden, ctx);
+        }
+        Some(golden) => {
+            let golden = golden.as_array().unwrap();
+            assert_eq!(pools.len(), golden.len(), "{ctx}: pools");
+            for (g, (o, r)) in pools.iter().zip(golden).enumerate() {
+                compare_pool(o, r, &format!("{ctx}, pool {g}"));
+            }
+        }
+    }
+    compare_managers(ours, golden, ctx);
 }
 
 fn compare_pool(ours: &Json, golden: &Json, ctx: &str) {
@@ -109,6 +161,9 @@ fn compare_pool(ours: &Json, golden: &Json, ctx: &str) {
         ours["blocks"], golden["blocks"],
         "{ctx}: referenced and cached blocks"
     );
+}
+
+fn compare_managers(ours: &Json, golden: &Json, ctx: &str) {
     let (om, gm) = (
         ours["managers"].as_array().unwrap(),
         golden["managers"].as_array().unwrap(),
@@ -134,13 +189,18 @@ struct Tally {
     hits: usize,
     hit_tokens: usize,
     refused: usize,
+    preemptions: usize,
     snapshots: usize,
 }
 
 fn replay(route: &str, cfg: &Json, path: &Path) -> Tally {
     let golden = read_json(path);
     let scenario = golden["scenario"].as_str().unwrap().to_owned();
-    let (kv, settings) = configs(cfg, usize_of(&golden["num_blocks"]));
+    let (mut kv, settings) = configs(cfg, usize_of(&golden["num_blocks"]));
+    // The scenario's own pools: some give a group fewer blocks.
+    let counts = group_counts(&golden);
+    assert_eq!(counts.is_some(), kv.num_blocks_per_group.is_some());
+    kv.num_blocks_per_group = counts;
     let mut mgr =
         KvCacheManager::new(kv, &settings).unwrap_or_else(|e| panic!("{route}/{scenario}: {e}"));
     let mut reqs: HashMap<String, Request> = HashMap::new();
@@ -296,7 +356,10 @@ fn replay(route: &str, cfg: &Json, path: &Path) -> Tally {
             "get_blocks" => blocks_json(&mgr.get_blocks(args[0].as_str().unwrap())),
             "take_new_block_ids" => match mgr.take_new_block_ids() {
                 NewBlockIds::Shared(ids) => json!(ids),
-                other => panic!("{ctx}: a shared pool, {other:?}"),
+                NewBlockIds::PerGroup(groups) => groups
+                    .into_iter()
+                    .map(|(g, ids)| (g.to_string(), json!(ids)))
+                    .collect(),
             },
             "take_boundary_state_offloads" => {
                 let map: serde_json::Map<String, Json> = mgr
@@ -316,7 +379,7 @@ fn replay(route: &str, cfg: &Json, path: &Path) -> Tally {
             }
             "new_step_starts" => {
                 let ours = pool_json(&mgr.snapshot(), cfg);
-                compare_pool(&ours, &op["pool"], &ctx);
+                compare_state(&ours, &op["pool"], &ctx);
                 tally.snapshots += 1;
                 mgr.new_step_starts();
                 Json::Null
@@ -350,18 +413,18 @@ fn replay(route: &str, cfg: &Json, path: &Path) -> Tally {
         usize_of(&stats["refused"]),
         "{route}/{scenario}: refused allocations"
     );
+    tally.preemptions = usize_of(&stats["preemptions"]);
     println!(
         "{route}/{scenario}: {} calls, {} step snapshots, {} hits ({} tokens), {} refused, {} preemptions",
-        tally.ops, tally.snapshots, tally.hits, tally.hit_tokens, tally.refused, stats["preemptions"]
+        tally.ops, tally.snapshots, tally.hits, tally.hit_tokens, tally.refused, tally.preemptions
     );
     tally
 }
 
-#[test]
-fn kv_manager_matches_reference_goldens() {
-    let dir = golden_dir(RUN);
+fn replay_run(run: &str, routes: &[(&str, usize)]) -> Tally {
+    let dir = golden_dir(run);
     let mut total = Tally::default();
-    for route in ROUTES {
+    for &(route, scenarios) in routes {
         let rdir = dir.join(route);
         let cfg = read_json(&rdir.join("config.json"));
         let mut files: Vec<PathBuf> = std::fs::read_dir(&rdir)
@@ -370,16 +433,31 @@ fn kv_manager_matches_reference_goldens() {
             .filter(|p| p.extension().is_some_and(|x| x == "json") && !p.ends_with("config.json"))
             .collect();
         files.sort();
-        assert_eq!(files.len(), 8, "{route}: scenarios");
+        assert_eq!(files.len(), scenarios, "{route}: scenarios");
         for f in &files {
             let t = replay(route, &cfg, f);
             total.ops += t.ops;
             total.snapshots += t.snapshots;
             total.hits += t.hits;
+            total.refused += t.refused;
+            total.preemptions += t.preemptions;
         }
     }
     println!(
-        "all routes: {} manager calls, {} step snapshots, {} prefix hits",
-        total.ops, total.snapshots, total.hits
+        "{run}: {} manager calls, {} step snapshots, {} prefix hits, {} refused, {} preemptions",
+        total.ops, total.snapshots, total.hits, total.refused, total.preemptions
     );
+    total
+}
+
+#[test]
+fn kv_manager_matches_reference_goldens() {
+    replay_run(RUN, &ROUTES);
+}
+
+#[test]
+fn kv_manager_matches_reference_goldens_with_drafts() {
+    let total = replay_run(DRAFT_RUN, &DRAFT_ROUTES);
+    // The loads reach what the drafts change.
+    assert!(total.hits > 0 && total.refused > 0 && total.preemptions > 0);
 }

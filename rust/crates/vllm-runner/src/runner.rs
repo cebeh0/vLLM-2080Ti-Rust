@@ -422,7 +422,7 @@ pub fn profile_request_lens(config: &RunnerConfig, layout: &KvLayout) -> Result<
 pub fn profile_run_blocks(config: &RunnerConfig, layout: &KvLayout) -> Result<usize> {
     Ok(profile_request_lens(config, layout)?
         .iter()
-        .map(|&len| layout.blocks_per_request(len))
+        .map(|&len| layout.run_blocks(len))
         .sum::<usize>()
         + 1)
 }
@@ -521,6 +521,15 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             return Err(Error::new(format!(
                 "a KV layout of DCP rank {} of {} with DCP group {group:?}",
                 layout.dcp_rank, layout.dcp_size
+            )));
+        }
+        if layout.spec.is_some() {
+            return Err(Error::new("the runner does not run a draft model"));
+        }
+        if layout.mamba_align != config.mamba_align {
+            return Err(Error::new(format!(
+                "a KV layout with mode align {} for a runner with {}",
+                layout.mamba_align, config.mamba_align
             )));
         }
         if config.sampler.max_num_reqs == 0
@@ -1132,7 +1141,8 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                         .collect::<Result<Vec<_>>>()?;
                     ple = Some(PleMetadata::new(&ple_requests, device)?);
                 }
-                GroupRole::QsaRing => {}
+                // No step runs a draft model (`Runner::new`).
+                GroupRole::QsaRing | GroupRole::Draft => {}
                 GroupRole::QsaMain => {
                     let ring_group = ring_group
                         .ok_or_else(|| Error::new("QSA layers without a raw-key ring"))?;

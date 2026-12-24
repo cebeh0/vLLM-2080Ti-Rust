@@ -11,12 +11,29 @@ pub enum GroupKind {
     /// `FullAttentionSpec`, including the QSA compressed keys (an MLA spec):
     /// `FullAttentionManager`.
     FullAttention,
+    /// `SlidingWindowSpec` (the KV of the DFlash2 draft model):
+    /// `SlidingWindowManager` without extra retained tokens. A request
+    /// keeps the blocks of its last `window` tokens.
+    SlidingWindow {
+        window: usize,
+        /// `max_admission_blocks_per_request`: the most blocks a request
+        /// holds while its steps free what the window has passed. Admission
+        /// counts no more than these for a whole request.
+        max_admission_blocks: usize,
+    },
     /// `CircularBufferSpec` (the QSA ring): `CircularBufferManager`, one
     /// block per request, never cached.
     CircularBuffer,
     /// `MambaSpec` (GDN, PLE): `MambaManager`. `align` is
     /// `mamba_cache_mode == "align"` (prefix caching on), else `none`.
-    Mamba { align: bool },
+    Mamba {
+        align: bool,
+        /// `num_speculative_blocks`: the blocks a request holds behind that
+        /// of its state, one per draft of a step (0 without speculative
+        /// decoding). The step writes the state after each draft there, so
+        /// that rejecting drafts goes back to one of them.
+        speculative_blocks: usize,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,7 +80,8 @@ pub struct KvCacheConfig {
     pub num_blocks_per_group: Option<Vec<usize>>,
     pub groups: Vec<KvCacheGroup>,
     /// Whether newly allocated attention blocks are reported for zeroing
-    /// (`needs_kv_cache_zeroing`; the full-attention groups only).
+    /// (`needs_kv_cache_zeroing`; the full-attention and sliding-window
+    /// groups only).
     pub needs_kv_cache_zeroing: bool,
     /// `qsa_gpu_block_limit`: freed blocks at or above it go to the free
     /// queue's tail; 0 when there is none.

@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The KV layout with a DFlash2 draft against the reference's planner
+//! (Phase 6, Baustein 3). The golden run `p6-kv-manager`
+//! (`kernels-aot/golden/kv_manager.py`) planned the cache of the routes
+//! with the draft model and wrote the plan (`plan` in each `config.json`):
+//! the groups with their layers, pages and block counts, and the tensors
+//! with the offsets of every layer, once as one pool for all groups and on
+//! the NVFP4-KV routes as a pool per group. The scheduler's KV-cache config
+//! the runner derives from the layout must be the reference's too.
+//!
+//! Needs `RUSTPORT_GOLDEN_DIR` and the checkpoint's `config.json`; no GPU.
+
+#[path = "../../vllm-model/tests/common/mod.rs"]
+mod common;
+#[path = "../../vllm-core/tests/common/mod.rs"]
+mod golden;
+
+use golden::{configs, golden_dir, group_counts, ids_of, read_json, usize_of};
+use serde_json::Value;
+use vllm_core::kv::KvCacheManager;
+use vllm_model::{TextConfig, TpRank};
+use vllm_runner::engine::kv_cache_config;
+use vllm_runner::kv_cache::{
+    DraftKv, GroupRole, KvLayout, KvPlan, KvSettings, MixerPlacement, SpecKv,
+};
+use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, NVFP4_KV};
+
+const RUN: &str = "p6-kv-manager";
+/// The golden routes with the runner's; the last two are the profile
+/// 1x1M with larger step budgets than any profile has.
+const ROUTES: [(&str, Route); 10] = [
+    ("4x262K", FP8_KV_4X),
+    ("4x262K-nocache", FP8_KV_4X),
+    ("3x300K", FP8_KV_3X),
+    ("2x524K", FP8_KV_2X),
+    ("1x1M", FP8_KV_1X),
+    ("1x420K-int4", INT4_ALIGN),
+    ("1x208K-nvfp4kv", NVFP4_KV),
+    ("2x208K-nvfp4kv", NVFP4_KV),
+    ("1x1M-batch9216", FP8_KV_1X),
+    ("1x1M-batch23040", FP8_KV_1X),
+];
+/// Layers of the target; the draft's are numbered after them.
+const TARGET_LAYERS: usize = 40;
+
+fn int(v: &Value) -> i64 {
+    v.as_i64().unwrap_or_else(|| panic!("not an integer: {v}"))
+}
+
+/// (layer, rest) of a cache's name; the draft's layers count from 0 and
+/// have the kind `draft`.
+fn layer_of(name: &str) -> (usize, &str) {
+    let (target, rest) = match name.strip_prefix("language_model.model.layers.") {
+        Some(rest) => (true, rest),
+        None => (
+            false,
+            name.strip_prefix("model.layers.")
+                .unwrap_or_else(|| panic!("layer name {name}")),
+        ),
+    };
+    let (l, rest) = rest.split_once('.').unwrap();
+    let l: usize = l.parse().unwrap();
+    if target {
+        return (l, rest);
+    }
+    assert_eq!(rest, "self_attn.attn", "{name}");
+    (l - TARGET_LAYERS, "draft")
+}
+
+fn role_of(group: &Value) -> GroupRole {
+    match layer_of(group["layers"][0].as_str().unwrap()).1 {
+        "linear_attn" => GroupRole::Gdn,
+        "ple" => GroupRole::Ple,
+        "self_attn.indexer.raw_key_cache" => GroupRole::QsaRing,
+        "self_attn.indexer.compressed_key_cache" | "self_attn.attn" => GroupRole::QsaMain,
+        "draft" => GroupRole::Draft,
+        other => panic!("layer kind {other}"),
+    }
+}
+
+/// The route's KV settings with the draft the golden's config describes.
+fn settings(route: &Route, cfg: &Value) -> KvSettings {
+    let window = cfg["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["manager"] == "SlidingWindowManager")
+        .expect("a draft group");
+    let spec = &window["spec"];
+    KvSettings {
+        mamba_align: cfg["prefix_caching"].as_bool().unwrap(),
+        max_num_seqs: usize_of(&cfg["max_num_seqs"]),
+        spec: Some(SpecKv {
+            num_tokens: int(&cfg["num_speculative_tokens"]),
+            max_in_flight_tokens: int(&cfg["max_in_flight_tokens"]),
+            draft: DraftKv {
+                num_layers: window["layers"].as_array().unwrap().len(),
+                num_kv_heads: int(&spec["num_kv_heads"]),
+                head_dim: int(&spec["head_size"]),
+                sliding_window: int(&spec["sliding_window"]),
+            },
+        }),
+        ..route.kv_settings()
+    }
+}
+
+/// Every group's pages, counts and table width.
+fn check_groups(name: &str, layout: &KvLayout, plan: &Value) {
+    let groups = plan["groups"].as_array().unwrap();
+    let roles: Vec<GroupRole> = groups.iter().map(role_of).collect();
+    assert_eq!(layout.groups, roles, "{name}: groups");
+    assert_eq!(roles.last(), Some(&GroupRole::Draft), "{name}");
+    for (g, group) in groups.iter().enumerate() {
+        let what = format!("{name}: group {g} ({:?})", roles[g]);
+        assert_eq!(
+            layout.group_bytes[g],
+            int(&group["page_size_bytes"]),
+            "{what}: page"
+        );
+        assert_eq!(
+            layout.max_blocks_per_request(g),
+            usize_of(&group["max_blocks"]),
+            "{what}: blocks per request"
+        );
+        assert_eq!(
+            layout.table_width_of(g),
+            usize_of(&group["max_num_blocks_per_req"]),
+            "{what}: blocks per row"
+        );
+        if roles[g] == GroupRole::QsaMain {
+            assert_eq!(layout.table_width, int(&group["table_width"]), "{what}");
+        }
+    }
+}
+
+/// Every tensor's pool, and every layer's place in it.
+fn check_tensors(name: &str, layout: &KvLayout, plan: &Value, kv_plan: KvPlan) {
+    let groups = plan["groups"].as_array().unwrap();
+    let group_of = |layer: &Value| {
+        groups
+            .iter()
+            .position(|g| g["layers"].as_array().unwrap().contains(layer))
+            .unwrap_or_else(|| panic!("{name}: {layer} in no group"))
+    };
+    let pools = layout.pools(kv_plan).unwrap();
+    let gdn_groups: Vec<usize> = (0..layout.groups.len())
+        .filter(|&g| layout.groups[g] == GroupRole::Gdn)
+        .collect();
+    let mut seen = 0;
+    for t in plan["tensors"].as_array().unwrap() {
+        assert_eq!(
+            KvLayout::pool_bytes(&pools).unwrap(),
+            int(&t["size"]),
+            "{name}: bytes of the buffer"
+        );
+        for (k, layer) in t["layers"].as_array().unwrap().iter().enumerate() {
+            let what = format!("{name}: {layer}");
+            let g = group_of(layer);
+            let pool = pools[g];
+            assert_eq!(pool.page_bytes, int(&t["block_stride"]), "{what}: page");
+            if kv_plan == KvPlan::Compact {
+                assert_eq!(
+                    pool.blocks,
+                    usize_of(&t["group_num_blocks"]),
+                    "{what}: blocks"
+                );
+            }
+            let (l, kind) = layer_of(layer.as_str().unwrap());
+            let offset = match kind {
+                "draft" => layout.draft_offsets[l],
+                "ple" => layout.layers[l].ple_offset.unwrap(),
+                _ => match (kind, layout.layers[l].mixer) {
+                    ("linear_attn", MixerPlacement::Gdn { group, offset }) => {
+                        assert_eq!(gdn_groups[group], g, "{what}: group");
+                        offset
+                    }
+                    ("self_attn.indexer.raw_key_cache", MixerPlacement::Qsa(q)) => q.ring_offset,
+                    ("self_attn.indexer.compressed_key_cache", MixerPlacement::Qsa(q)) => {
+                        q.compressed_offset
+                    }
+                    ("self_attn.attn", MixerPlacement::Qsa(q)) => q.kv_offset,
+                    (_, mixer) => panic!("{what} on {mixer:?}"),
+                },
+            };
+            assert_eq!(
+                pool.base + offset,
+                int(&t["offset"]) + k as i64 * int(&t["layer_stride"]),
+                "{what}: offset"
+            );
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 66, "{name}: 30 GDN, 1 PLE, 3 x 10 QSA and 5 draft");
+}
+
+/// The scheduler's config from the layout against the reference's.
+fn check_scheduler_config(name: &str, layout: &KvLayout, cfg: &Value, kv_plan: KvPlan) {
+    let (kv, settings) = kv_cache_config(layout, kv_plan).unwrap();
+    let (ref_kv, ref_settings) = configs(cfg, usize_of(&cfg["num_blocks"]));
+    assert_eq!(settings, ref_settings, "{name}: manager settings");
+    assert_eq!(
+        (kv.num_blocks, &kv.num_blocks_per_group),
+        (ref_kv.num_blocks, &ref_kv.num_blocks_per_group),
+        "{name}: blocks"
+    );
+    assert_eq!(kv.needs_kv_cache_zeroing, ref_kv.needs_kv_cache_zeroing);
+    assert_eq!(kv.gpu_block_limit, ref_kv.gpu_block_limit);
+    assert_eq!(kv.groups.len(), ref_kv.groups.len(), "{name}");
+    for (i, (g, r)) in kv.groups.iter().zip(&ref_kv.groups).enumerate() {
+        assert_eq!(
+            (g.kind, g.block_size, g.prefix_cacheable),
+            (r.kind, r.block_size, r.prefix_cacheable),
+            "{name}: group {i}"
+        );
+        if settings.enable_caching {
+            // The groups the coordinator looks up together.
+            for (j, (g2, r2)) in kv.groups.iter().zip(&ref_kv.groups).enumerate() {
+                assert_eq!(
+                    g.spec == g2.spec,
+                    r.spec == r2.spec,
+                    "{name}: groups {i} and {j} looked up together"
+                );
+            }
+        }
+    }
+    KvCacheManager::new(kv, &settings).unwrap();
+}
+
+#[test]
+fn layout_with_a_draft_matches_the_reference_planner() {
+    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    assert_eq!(config.layer_types.len(), TARGET_LAYERS);
+    for (name, route) in ROUTES {
+        let cfg = read_json(&golden_dir(RUN).join(name).join("config.json"));
+        let plan = &cfg["plan"];
+        let settings = settings(&route, &cfg);
+        assert_eq!(settings.max_model_len, int(&cfg["max_model_len"]), "{name}");
+        let layout = KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings).unwrap();
+        assert_eq!(layout.block_size, int(&plan["block_size"]), "{name}: block");
+        assert_eq!(
+            layout.layer_page_bytes,
+            int(&plan["mamba_page_size_padded"]),
+            "{name}: Mamba page"
+        );
+        let ring = layout
+            .groups
+            .iter()
+            .position(|&r| r == GroupRole::QsaRing)
+            .unwrap();
+        assert_eq!(
+            layout.ring_size,
+            int(&cfg["groups"][ring]["block_size"]),
+            "{name}: ring"
+        );
+        check_groups(name, &layout, plan);
+        let counts = group_counts(&cfg);
+        let kv_plan = match &counts {
+            Some(_) => KvPlan::Compact,
+            None => KvPlan::Shared {
+                num_blocks: usize_of(&cfg["num_blocks"]),
+            },
+        };
+        assert_eq!(
+            counts.is_some(),
+            route.kv_plan == KvPlan::Compact,
+            "{name}: plan"
+        );
+        if let Some(counts) = counts {
+            let pools = layout.pools(kv_plan).unwrap();
+            let ours: Vec<usize> = pools.iter().map(|p| p.blocks).collect();
+            assert_eq!(ours, counts, "{name}: blocks of the pools");
+            assert_eq!(ours, ids_of(&plan["num_blocks_per_group"]), "{name}");
+        }
+        check_tensors(name, &layout, plan, kv_plan);
+        check_scheduler_config(name, &layout, &cfg, kv_plan);
+    }
+}
+
+#[test]
+fn new_blocks_are_zeroed_with_the_draft_pages() {
+    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let layout_of = |name: &str, route: &Route| {
+        let cfg = read_json(&golden_dir(RUN).join(name).join("config.json"));
+        KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings(route, &cfg)).unwrap()
+    };
+    // One pool: the draft's five pages (2 304 tokens, 1 KV head of 128,
+    // float16) lie over the rings and the compressed keys at the start of a
+    // block, so the segment at 0 grows to a page; the others are new.
+    let page = 2304 * 512;
+    let layout = layout_of("4x262K", &FP8_KV_4X);
+    let segments = layout.zero_segments().unwrap();
+    assert_eq!(segments[0], (0, page / 4));
+    for k in 1..5 {
+        assert!(segments.contains(&(k * page, page / 4)), "draft page {k}");
+    }
+    // The main pages follow the ten compressed ones.
+    let compressed = 2304 / 4 * 256;
+    for k in 0..10 {
+        let main = 10 * compressed + k * page;
+        assert!(segments.contains(&(main, page / 4)), "main page {k}");
+    }
+    // Ten rings, ten compressed and ten main pages, five of the draft; the
+    // first ring, compressed and draft page share a segment, and so does
+    // the draft's second page with the ninth compressed one.
+    let offsets: std::collections::BTreeSet<i64> = segments.iter().map(|s| s.0).collect();
+    assert_eq!(offsets.len(), segments.len(), "one segment per offset");
+    assert_eq!(segments.len(), 10 + 10 + 10 + 5 - 3);
+    // A pool per group: the draft's pages alone.
+    let layout = layout_of("1x208K-nvfp4kv", &NVFP4_KV);
+    let segments = layout.group_zero_segments().unwrap();
+    let draft: Vec<(i64, i64)> = (0..5).map(|k| (k * page, page / 4)).collect();
+    assert_eq!(segments[layout.groups.len() - 1], draft);
+}

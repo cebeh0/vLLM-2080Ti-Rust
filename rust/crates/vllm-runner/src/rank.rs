@@ -287,13 +287,7 @@ impl RankSetup<'_> {
         let vision = (vision.as_ref())
             .map(|(config, weights)| VisionTower::new(config, tp, weights))
             .transpose()?;
-        let layout = KvLayout::new(
-            self.config,
-            tp,
-            self.route.dcp_size,
-            self.route.max_model_len,
-            self.route.kv_cache_dtype,
-        )?;
+        let layout = KvLayout::new(self.config, tp, &self.route.kv_settings())?;
         let config = self.runner_config()?;
         let (plan, profile) = match (self.route.kv_plan, blocks, init) {
             (plan, KvBlockCount::Route, _) => (plan, None),

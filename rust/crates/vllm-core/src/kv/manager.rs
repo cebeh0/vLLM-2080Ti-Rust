@@ -441,6 +441,11 @@ mod tests {
     use crate::kv::config::KvCacheGroup;
     use crate::request::StopParams;
 
+    const MAMBA_ALIGN: GroupKind = GroupKind::Mamba {
+        align: true,
+        speculative_blocks: 0,
+    };
+
     /// Full attention and one Mamba `align` group, blocks of 4 tokens.
     fn manager() -> KvCacheManager {
         let group = |kind, spec: &str| KvCacheGroup {
@@ -453,7 +458,7 @@ mod tests {
             num_blocks: 32,
             num_blocks_per_group: None,
             groups: vec![
-                group(GroupKind::Mamba { align: true }, "gdn"),
+                group(MAMBA_ALIGN, "gdn"),
                 group(GroupKind::FullAttention, "fa"),
             ],
             needs_kv_cache_zeroing: true,
@@ -562,7 +567,10 @@ mod tests {
             num_blocks_per_group: Some(vec![1 + states, 1 + main]),
             groups: vec![
                 KvCacheGroup {
-                    kind: GroupKind::Mamba { align: false },
+                    kind: GroupKind::Mamba {
+                        align: false,
+                        speculative_blocks: 0,
+                    },
                     block_size: 64,
                     prefix_cacheable: true,
                     spec: "gdn".into(),

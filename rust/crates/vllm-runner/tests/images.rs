@@ -342,14 +342,8 @@ fn engine_answers_the_chats_with_images_of_the_tape() {
                     tape.run(&plan, runner)?;
                 }
             } else {
-                let layout = KvLayout::new(
-                    &config,
-                    TpRank::new(0, WORLD)?,
-                    route.dcp_size,
-                    route.max_model_len,
-                    route.kv_cache_dtype,
-                )?;
-                let (kv, manager) = kv_cache_config(&layout, route.kv_plan, route.mamba_align)?;
+                let layout = KvLayout::new(&config, TpRank::new(0, WORLD)?, &route.kv_settings())?;
+                let (kv, manager) = kv_cache_config(&layout, route.kv_plan)?;
                 let settings = scheduler_config(&route, 0, setup.images.as_ref())?;
                 let max_model_len = manager.max_model_len;
                 let scheduler = Scheduler::new(settings, kv, &manager)
