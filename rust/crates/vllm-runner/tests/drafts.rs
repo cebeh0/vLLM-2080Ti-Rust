@@ -1,0 +1,936 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! The target model with drafts (Phase 6, Baustein 5): the runner against
+//! tape runs of `parity/tape_multi.py` with DFlash2, where a request that
+//! decodes computes its last token and seven drafts per step.
+//!
+//! The runner takes each step's plan, drafts and sampled tokens from the
+//! tape ([`Runner::verify_given`]): the draft model and the rejection
+//! sampler are later building blocks. Checked per step and rank:
+//! - every module output equals its dump bit for bit: in a scenario with
+//!   every module dumped every module's, else the text model's and the
+//!   logits. The text model's include the five states the draft model
+//!   reads, and the logits have a row per draft and one more;
+//! - each scheduled request has the slot, the computed and the accepted
+//!   tokens and the state column the reference gave it;
+//! - the GDN and PLE states the next step starts from, and the state left at
+//!   a block boundary for the prefix cache, have the reference's SHA-256.
+//!
+//! Runs, all in mode `safe`:
+//! - `p6-b5-tape`: route fp8kv4x with 399 blocks, up to four requests per
+//!   step (mode `align`). spec-short dumped every module; spec-medium
+//!   decodes beside long prefills; the requests of spec-blocks pass the
+//!   block boundary with every kind of accepted tokens; spec-prefix has
+//!   chunks and a last chunk of one token.
+//! - `p6-b5-tape-hit`: the same route; a request starts from a cached state.
+//! - `p6-b5-tape-slots`: the same route; requests with one token to compute,
+//!   filled up to eight rows, in a slot a longer prompt had before.
+//! - `p6-b5-tape-nvfp4kv`: route nvfp4kv with one request (mode `none`).
+//!
+//! Past the indexer budget the reference selects blocks
+//! nondeterministically, so the runner gets each step's recorded selections
+//! and must use them all. spec-medium stays within the budget and was
+//! recorded without them; there the runner selects for itself.
+//!
+//! The copies of a state to another block are also checked alone, for every
+//! count of accepted tokens, against copies made on the host.
+
+#[path = "../../vllm-model/tests/common/mod.rs"]
+mod common;
+mod support;
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ops::Range;
+use std::path::Path;
+use std::rc::Rc;
+
+use serde_json::Value as Json;
+use sha2::{Digest, Sha256};
+use vllm_loader::Checkpoint;
+use vllm_model::model::MixerCache;
+use vllm_model::{ops, Runtime, TextConfig, TpRank};
+use vllm_runner::align::{idx_mapping, AcceptedTokens, AlignStates};
+use vllm_runner::kv_cache::{DraftKv, GroupRole, KvCache, KvLayout, KvSettings, SpecKv};
+use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup};
+use vllm_runner::route::{Route, FP8_KV_4X, NVFP4_KV};
+use vllm_runner::runner::{CachedRequest, GivenDrafts, NewRequest, Runner, StepPlan, ZeroBlocks};
+use vllm_sys::dist::{run_ranks, test_args};
+use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::{Arg, DType, Device, Error, Result, Tensor, Value};
+
+use support::tape::{block_lists, ints, param_differences, records, tape_steps};
+use support::{replay_next, route_files, step_selections, Position, DEVICES, WORLD};
+
+/// `num_speculative_tokens` of the launcher's DFlash2 routes.
+const NUM_SPEC: i64 = 7;
+/// `target_layer_ids` 19, 23, 27, 31 and 35 of the draft's config, which
+/// count from the layer before.
+const AUX_LAYERS: [usize; 5] = [20, 24, 28, 32, 36];
+
+/// The K/V of the draft model Qwen4-35B-A3B-Dflash2 on one of two ranks,
+/// with two steps in flight (the goldens of `tests/kv_draft.rs`).
+fn spec_kv(route: &Route) -> SpecKv {
+    SpecKv {
+        num_tokens: NUM_SPEC,
+        max_in_flight_tokens: 2 * route.max_num_batched_tokens,
+        draft: DraftKv {
+            num_layers: 5,
+            num_kv_heads: 1,
+            head_dim: 128,
+            sliding_window: 2048,
+        },
+    }
+}
+
+/// A tape run with DFlash2.
+#[derive(Debug, Clone, Copy)]
+struct DraftRun {
+    tape: &'static str,
+    route: Route,
+    blocks: KvBlockCount,
+    scenarios: &'static [&'static str],
+    /// The scenario whose steps the run dumped every module of.
+    full_dumps: Option<&'static str>,
+    /// The scenario the run recorded no block selections of: its requests
+    /// stay within the indexer budget, and the runner selects for itself.
+    own_selections: Option<&'static str>,
+}
+
+const SHARED_BLOCKS: KvBlockCount = KvBlockCount::Fixed(399);
+
+const SEVERAL: DraftRun = DraftRun {
+    tape: "p6-b5-tape",
+    route: FP8_KV_4X,
+    blocks: SHARED_BLOCKS,
+    scenarios: &["spec-short", "spec-medium", "spec-blocks", "spec-prefix"],
+    full_dumps: Some("spec-short"),
+    own_selections: Some("spec-medium"),
+};
+
+const HIT: DraftRun = DraftRun {
+    tape: "p6-b5-tape-hit",
+    route: FP8_KV_4X,
+    blocks: SHARED_BLOCKS,
+    scenarios: &["spec-hit"],
+    full_dumps: None,
+    own_selections: None,
+};
+
+const SLOTS: DraftRun = DraftRun {
+    tape: "p6-b5-tape-slots",
+    route: FP8_KV_4X,
+    blocks: SHARED_BLOCKS,
+    scenarios: &["spec-slots"],
+    full_dumps: None,
+    own_selections: None,
+};
+
+const ALONE: DraftRun = DraftRun {
+    tape: "p6-b5-tape-nvfp4kv",
+    route: NVFP4_KV,
+    blocks: KvBlockCount::Route,
+    scenarios: &["spec-alone", "spec-alone-long"],
+    full_dumps: Some("spec-alone"),
+    own_selections: None,
+};
+
+#[test]
+fn runner_verifies_the_drafts_of_several_requests() {
+    replay_tape("runner_verifies_the_drafts_of_several_requests", SEVERAL);
+}
+
+#[test]
+fn runner_verifies_drafts_after_a_prefix_hit() {
+    replay_tape("runner_verifies_drafts_after_a_prefix_hit", HIT);
+}
+
+#[test]
+fn runner_fills_up_requests_in_slots_used_before() {
+    replay_tape("runner_fills_up_requests_in_slots_used_before", SLOTS);
+}
+
+#[test]
+fn runner_verifies_drafts_without_state_blocks() {
+    replay_tape("runner_verifies_drafts_without_state_blocks", ALONE);
+}
+
+/// The event of kind `kind` a rank's step recorded with its sampling.
+fn sample_event(run: &str, scenario: &str, rank: usize, step: usize, kind: &str) -> Option<Json> {
+    let path = common::tape_run_trace_dir(run)
+        .join("tape")
+        .join(scenario)
+        .join(format!("rank{rank}"))
+        .join(format!("step{step}.sample.jsonl"));
+    let text = std::fs::read_to_string(path).ok()?;
+    // Only these lines are JSON for certain: launches of the sampler's
+    // kernels list infinite logits.
+    let kind_field = format!("\"k\": \"{kind}\"");
+    let mut events = text
+        .lines()
+        .filter(|line| line.contains(&kind_field))
+        .map(|line| serde_json::from_str::<Json>(line).unwrap());
+    let event = events.next();
+    assert!(
+        events.next().is_none(),
+        "{scenario} step{step}: two {kind} events"
+    );
+    event
+}
+
+fn strings(v: &Json) -> Vec<String> {
+    v.as_array()
+        .unwrap_or_else(|| panic!("not a list: {v}"))
+        .iter()
+        .map(|s| s.as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The step's requests with their drafts and sampled tokens.
+fn given_drafts(accept: &Json) -> Vec<GivenDrafts> {
+    let drafts = ints(&accept["drafts"]);
+    let rejected = ints(&accept["rejected"]);
+    strings(&accept["reqs"])
+        .into_iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let input = ints(&accept["input"][i]);
+            let sampled = ints(&accept["sampled"][i]);
+            let n = drafts[i];
+            if !sampled.is_empty() {
+                assert_eq!(rejected[i], n + 1 - sampled.len() as i64, "{id}");
+            }
+            GivenDrafts {
+                id,
+                drafts: input[input.len() - n as usize..].to_vec(),
+                sampled,
+            }
+        })
+        .collect()
+}
+
+/// `new_block_ids_to_zero` of a recorded plan.
+fn zero_blocks(zero: &Json, groups: usize) -> ZeroBlocks {
+    match zero {
+        Json::Object(lists) => {
+            let mut per_group = vec![Vec::new(); groups];
+            for (g, ids) in lists {
+                per_group[g.parse::<usize>().unwrap()] =
+                    ints(ids).into_iter().map(|b| b as i32).collect();
+            }
+            ZeroBlocks::PerGroup(per_group)
+        }
+        Json::Null => ZeroBlocks::Shared(Vec::new()),
+        ids => ZeroBlocks::Shared(ints(ids).into_iter().map(|b| b as i32).collect()),
+    }
+}
+
+fn sha256(t: &Tensor) -> Result<String> {
+    let bytes = ops::contiguous(t)?.to_bytes()?;
+    Ok(Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// The digests of a request's GDN and PLE states as the tape made them
+/// (`_states_event`): per layer the conv rows a step reads from token
+/// `first` on in the block of `column`, and the SSM state `first` columns
+/// further.
+fn state_digests(
+    runner: &Runner<'_, '_, '_>,
+    blocks: &[Vec<i32>],
+    column: usize,
+    first: usize,
+) -> Result<HashMap<String, Vec<String>>> {
+    let kv = runner.kv_cache();
+    let groups_of = |role: GroupRole| -> Vec<usize> {
+        (0..kv.group_roles().len())
+            .filter(|&g| kv.group_roles()[g] == role)
+            .collect()
+    };
+    let (gdn, ple) = (groups_of(GroupRole::Gdn), groups_of(GroupRole::Ple));
+    // The stored rows are the last dimension of the port's view.
+    let conv_digest = |conv: &Tensor, block: i32| -> Result<String> {
+        let rows = conv.sizes()?[2] - NUM_SPEC;
+        let state = ops::select(conv, 0, i64::from(block))?;
+        sha256(&ops::transpose(
+            &ops::narrow(&state, 1, first as i64, rows)?,
+            0,
+            1,
+        )?)
+    };
+    let mut digests = HashMap::new();
+    for (l, layer) in kv.layer_caches().iter().enumerate() {
+        let name = format!("language_model.model.layers.{l}");
+        if let MixerCache::Gdn { state, group } = &layer.mixer {
+            let row = &blocks[gdn[*group]];
+            let ssm = ops::select(&state.ssm, 0, i64::from(row[column + first]))?;
+            digests.insert(
+                format!("{name}.linear_attn"),
+                vec![conv_digest(&state.conv, row[column])?, sha256(&ssm)?],
+            );
+        }
+        if let Some(state) = &layer.ple {
+            let row = &blocks[ple[0]];
+            digests.insert(
+                format!("{name}.ple"),
+                vec![conv_digest(&state.conv, row[column])?],
+            );
+        }
+    }
+    Ok(digests)
+}
+
+/// Where `ours` differs from the recorded digests.
+fn digest_differences(what: &str, ours: &HashMap<String, Vec<String>>, tape: &Json) -> Vec<String> {
+    let tape = tape.as_object().unwrap();
+    let mut differing: Vec<&str> = tape
+        .iter()
+        .filter(|(layer, digests)| ours.get(*layer) != Some(&strings(digests)))
+        .map(|(layer, _)| layer.as_str())
+        .collect();
+    differing.sort_unstable();
+    let mut problems = Vec::new();
+    if !differing.is_empty() {
+        problems.push(format!(
+            "{what}: {} of {} layers differ, first {:?}",
+            differing.len(),
+            tape.len(),
+            &differing[..differing.len().min(3)]
+        ));
+    }
+    if ours.len() != tape.len() {
+        problems.push(format!(
+            "{what}: {} layers with states, the reference's {}",
+            ours.len(),
+            tape.len()
+        ));
+    }
+    problems
+}
+
+/// Compares the states a step left with the tape's; also returns how many
+/// digests it compared.
+fn state_differences(
+    what: &str,
+    runner: &Runner<'_, '_, '_>,
+    states: &Json,
+) -> Result<(usize, Vec<String>)> {
+    let (accepted, columns) = runner.state_counters()?;
+    let block_size = runner.kv_cache().layout().block_size;
+    let mut problems = Vec::new();
+    let mut count = 0;
+    for r in states["reqs"].as_array().unwrap() {
+        let id = r["req"].as_str().unwrap();
+        let what = format!("{what} {id}");
+        let (Some(slot), Some(computed), Some(blocks)) = (
+            runner.slot_of(id),
+            runner.num_computed_tokens(id),
+            runner.blocks_of(id),
+        ) else {
+            problems.push(format!("{what}: not running"));
+            continue;
+        };
+        let column = columns.as_ref().map_or(0, |c| c[slot]);
+        let ours = [
+            slot as i64,
+            computed,
+            i64::from(column),
+            i64::from(accepted[slot]),
+        ];
+        let theirs = ["slot", "computed", "column", "accepted"].map(|k| r[k].as_i64().unwrap());
+        if ours != theirs {
+            problems.push(format!(
+                "{what}: slot, computed, column, accepted {ours:?}, the reference's {theirs:?}"
+            ));
+            continue;
+        }
+        let live = state_digests(runner, blocks, column as usize, accepted[slot] as usize - 1)?;
+        problems.extend(digest_differences(&what, &live, &r["live"]));
+        count += live.len();
+        if !r["boundary"].is_null() {
+            let column = (computed / block_size - 1) as usize;
+            let boundary = state_digests(runner, blocks, column, 0)?;
+            let what = format!("{what} boundary");
+            problems.extend(digest_differences(&what, &boundary, &r["boundary"]));
+            count += boundary.len();
+        }
+    }
+    Ok((count, problems))
+}
+
+fn replay_tape(name: &str, run: DraftRun) {
+    let _gpus = support::gpus();
+    let problems = run_ranks(WORLD, &test_args(name), |group| {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        let files = route_files(&run.route);
+        let ckpt = Checkpoint::open(&files.model_dir)?;
+        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let setup = RankSetup {
+            files: &files,
+            ckpt: &ckpt,
+            config: &config,
+            group,
+            devices: &DEVICES,
+            route: run.route,
+            images: None,
+            draft: Some(DraftSetup {
+                kv: spec_kv(&run.route),
+                aux_layers: &AUX_LAYERS,
+            }),
+        };
+        let rank = group.rank();
+        let route = setup.route_sampling()?;
+        let position = Rc::new(RefCell::new(Position::new(rank, run.tape, run.full_dumps)));
+        let selections = Rc::new(RefCell::new(VecDeque::new()));
+        let own_selections = Rc::new(Cell::new(false));
+        let problems = setup.with_sized_runner(run.blocks, |runner, _| {
+            let observer = Rc::clone(&position);
+            runner
+                .runtime()
+                .set_observer(Some(Box::new(move |module, outputs| {
+                    observer.borrow_mut().observe(module, outputs);
+                    Ok(())
+                })));
+            let (source, own) = (Rc::clone(&selections), Rc::clone(&own_selections));
+            runner
+                .runtime()
+                .set_topk_replay(Some(Box::new(move |visible, out| {
+                    Ok(!own.get() && replay_next(&source, visible, out)?)
+                })));
+            let num_groups = runner.kv_cache().group_roles().len();
+            let mut problems = Vec::new();
+            let mut running: BTreeSet<String> = BTreeSet::new();
+            for &scenario in run.scenarios {
+                own_selections.set(run.own_selections == Some(scenario));
+                let records = records(run.tape, scenario);
+                // Request id -> its record and the tokens sampled for it.
+                let mut requests: HashMap<String, (usize, Vec<i64>)> = HashMap::new();
+                let (mut drafted, mut kept, mut digests) = (0, 0, 0);
+                let steps = tape_steps(run.tape, scenario);
+                // Requests of the scenario before that ended in a step
+                // between the recordings.
+                let ends_here: BTreeSet<String> = steps
+                    .iter()
+                    .flat_map(|step| strings(&step.plan["finished"]))
+                    .collect();
+                let finished: Vec<String> = running.difference(&ends_here).cloned().collect();
+                if !finished.is_empty() {
+                    running.retain(|id| ends_here.contains(id));
+                    let step_plan = StepPlan {
+                        finished,
+                        ..StepPlan::default()
+                    };
+                    runner.verify_given(&step_plan, &[])?;
+                }
+                for (k, step) in steps.iter().enumerate() {
+                    let what = format!("rank {rank} {scenario} step{}", k + 1);
+                    let plan = &step.plan;
+                    let accept = sample_event(run.tape, scenario, rank, k + 1, "accept");
+                    let finished = strings(&plan["finished"]);
+                    for id in &finished {
+                        if !running.remove(id) {
+                            problems.push(format!("{what}: {id} finishes without running"));
+                        }
+                    }
+                    let schedules = !plan["tokens"].as_array().unwrap().is_empty();
+                    if schedules != accept.is_some() {
+                        // The step in flight when the scenario's last request
+                        // ended: the recording stopped before its sampling,
+                        // and its drafts are unknown. Of its plan only the
+                        // finished requests count for the next scenario.
+                        if k + 1 != steps.len() || accept.is_some() {
+                            problems.push(format!("{what}: no recorded sampling"));
+                        }
+                        let step_plan = StepPlan {
+                            finished,
+                            ..StepPlan::default()
+                        };
+                        runner.verify_given(&step_plan, &[])?;
+                        break;
+                    }
+                    let mut new = Vec::new();
+                    for n in plan["new"].as_array().unwrap() {
+                        let id = n["req"].as_str().unwrap().to_owned();
+                        let prompt = ints(&n["prompt"]);
+                        let r = records
+                            .iter()
+                            .position(|r| r.prompt == prompt)
+                            .unwrap_or_else(|| panic!("{what}: no record of {id}'s prompt"));
+                        let params = route.params(&records[r].body, prompt.len())?;
+                        problems.extend(param_differences(&id, &params, &n["params"]));
+                        requests.insert(id.clone(), (r, Vec::new()));
+                        running.insert(id.clone());
+                        new.push(NewRequest {
+                            id,
+                            prompt_len: prompt.len() as i64,
+                            images: Vec::new(),
+                            prefill_token_ids: prompt,
+                            params,
+                            block_ids: block_lists(&n["blocks"]),
+                            num_computed_tokens: n["computed"].as_i64().unwrap(),
+                            forced_output: None,
+                            record: false,
+                        });
+                    }
+                    let cached = plan["cached"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|c| CachedRequest {
+                            id: c["req"].as_str().unwrap().to_owned(),
+                            num_computed_tokens: c["computed"].as_i64().unwrap(),
+                            new_block_ids: (!c["new_blocks"].is_null())
+                                .then(|| block_lists(&c["new_blocks"])),
+                        })
+                        .collect();
+                    let step_plan = StepPlan {
+                        new,
+                        cached,
+                        num_scheduled_tokens: plan["tokens"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .map(|t| (t[0].as_str().unwrap().to_owned(), t[1].as_i64().unwrap()))
+                            .collect(),
+                        num_draft_tokens: plan["spec"]
+                            .as_object()
+                            .unwrap()
+                            .iter()
+                            .map(|(id, d)| (id.clone(), d.as_array().unwrap().len() as i64))
+                            .collect(),
+                        finished,
+                        zero_block_ids: Some(zero_blocks(&plan["zero"], num_groups)),
+                        ..StepPlan::default()
+                    };
+                    let given = accept.as_ref().map_or_else(Vec::new, given_drafts);
+                    for g in &given {
+                        let (_, tokens) = requests
+                            .get_mut(&g.id)
+                            .unwrap_or_else(|| panic!("{what}: {} did not start", g.id));
+                        tokens.extend(&g.sampled);
+                        drafted += g.drafts.len();
+                        kept += g.sampled.len().saturating_sub(1);
+                    }
+                    position.borrow_mut().begin(scenario, k + 1);
+                    let recorded = step_selections(run.tape, scenario, rank, k + 1);
+                    let count = recorded.len();
+                    *selections.borrow_mut() = recorded;
+                    let output = runner.verify_given(&step_plan, &given)?;
+                    problems.extend(position.borrow_mut().end());
+                    if let Some(output) = &output {
+                        if output.aux_hidden_states.len() != AUX_LAYERS.len() {
+                            problems.push(format!(
+                                "{what}: {} states for the draft model",
+                                output.aux_hidden_states.len()
+                            ));
+                        }
+                    }
+                    let left = selections.borrow().len();
+                    if left != 0 {
+                        problems.push(format!(
+                            "{what}: {left} of {count} recorded block selections unused"
+                        ));
+                    }
+                    for (id, slot) in &step.slots {
+                        if runner.slot_of(id) != Some(*slot) {
+                            problems.push(format!(
+                                "{what}: request {id} in slot {:?}, the reference's {slot}",
+                                runner.slot_of(id)
+                            ));
+                        }
+                    }
+                    match sample_event(run.tape, scenario, rank, k + 1, "states") {
+                        Some(states) => {
+                            let (n, differing) = state_differences(&what, runner, &states)?;
+                            digests += n;
+                            problems.extend(differing);
+                        }
+                        None if output.is_some() => {
+                            problems.push(format!("{what}: no recorded states"));
+                        }
+                        None => {}
+                    }
+                }
+                for (r, tokens) in requests.values() {
+                    let record = &records[*r];
+                    if !tokens.starts_with(&record.tokens) {
+                        problems.push(format!(
+                            "{scenario} {}: sampled {tokens:?}, served {:?}",
+                            record.name, record.tokens
+                        ));
+                    }
+                }
+                if requests.len() != records.len() || kept == 0 || digests == 0 {
+                    problems.push(format!(
+                        "{scenario}: {} of {} requests, {kept} accepted drafts, {digests} states",
+                        requests.len(),
+                        records.len()
+                    ));
+                }
+                eprintln!(
+                    "rank {rank} {scenario}: {} requests, {kept} of {drafted} drafts accepted, \
+                     states of {digests} layers",
+                    requests.len()
+                );
+            }
+            runner.runtime().set_observer(None);
+            runner.runtime().set_topk_replay(None);
+            Ok(problems)
+        })?;
+        group.all_gather_strings(&problems)
+    })
+    .unwrap();
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// One state of a layer in the KV buffer, by bytes from its start.
+#[derive(Debug, Clone, Copy)]
+struct HostState {
+    /// The absolute KV-cache group.
+    group: usize,
+    /// Where the state of block 0 lies, and how far the next block's.
+    base: usize,
+    block_stride: usize,
+    /// A conv state's rows of tokens; an SSM state is one row.
+    rows: usize,
+    row_bytes: usize,
+}
+
+impl HostState {
+    /// `rows` rows of `block` from `row` on.
+    fn at(&self, block: i32, row: usize, rows: usize) -> Range<usize> {
+        let start =
+            self.base + usize::try_from(block).unwrap() * self.block_stride + row * self.row_bytes;
+        start..start + rows * self.row_bytes
+    }
+
+    /// Where the state `bias` tokens after the first of column `src` lies
+    /// and where its copy in column `dst` goes: a conv state's rows from
+    /// there to its end, an SSM state from the block `bias` columns on.
+    fn copy(
+        &self,
+        row: &[i32],
+        (src, dst, bias): (usize, usize, usize),
+    ) -> (Range<usize>, Range<usize>) {
+        if self.rows == 1 {
+            return (self.at(row[src + bias], 0, 1), self.at(row[dst], 0, 1));
+        }
+        let rows = self.rows - bias;
+        (self.at(row[src], bias, rows), self.at(row[dst], 0, rows))
+    }
+}
+
+/// Every GDN and PLE state of `kv`.
+fn host_states(kv: &KvCache) -> Result<Vec<HostState>> {
+    let start = kv.buffer().data_ptr()?;
+    let roles = kv.group_roles();
+    let gdn: Vec<usize> = (0..roles.len())
+        .filter(|&g| roles[g] == GroupRole::Gdn)
+        .collect();
+    let ple = roles.iter().position(|&r| r == GroupRole::Ple).unwrap();
+    // The port's view of a conv state is [blocks, channels, rows].
+    let conv = |t: &Tensor, group: usize| -> Result<HostState> {
+        let (sizes, strides) = (t.sizes()?, t.strides()?);
+        assert_eq!(strides[1], 1);
+        assert_eq!(strides[2], sizes[1]);
+        Ok(HostState {
+            group,
+            base: (t.data_ptr()? - start) as usize,
+            block_stride: strides[0] as usize * t.dtype()?.size_in_bytes(),
+            rows: sizes[2] as usize,
+            row_bytes: sizes[1] as usize * t.dtype()?.size_in_bytes(),
+        })
+    };
+    let mut states = Vec::new();
+    for layer in kv.layer_caches() {
+        if let MixerCache::Gdn { state, group } = &layer.mixer {
+            states.push(conv(&state.conv, gdn[*group])?);
+            let (sizes, strides) = (state.ssm.sizes()?, state.ssm.strides()?);
+            let bytes = state.ssm.dtype()?.size_in_bytes();
+            states.push(HostState {
+                group: gdn[*group],
+                base: (state.ssm.data_ptr()? - start) as usize,
+                block_stride: strides[0] as usize * bytes,
+                rows: 1,
+                row_bytes: sizes[1..].iter().product::<i64>() as usize * bytes,
+            });
+        }
+        if let Some(state) = &layer.ple {
+            states.push(conv(&state.conv, ple)?);
+        }
+    }
+    Ok(states)
+}
+
+/// Bytes that repeat nowhere near.
+fn pattern(len: usize) -> Vec<u8> {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut bytes = Vec::with_capacity(len + 8);
+    while bytes.len() < len {
+        // xorshift64
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        bytes.extend_from_slice(&x.to_le_bytes());
+    }
+    bytes.truncate(len);
+    bytes
+}
+
+/// `torch.equal`.
+fn equal(a: &Tensor, b: &Tensor) -> Result<bool> {
+    match ops::op("aten::equal", "")?.call(&[Arg::Tensor(a), Arg::Tensor(b)])?[..] {
+        [Value::Bool(equal)] => Ok(equal),
+        ref other => Err(Error::new(format!("aten::equal returned {other:?}"))),
+    }
+}
+
+/// The states of two requests in a small KV cache whose blocks are filled
+/// with a pattern.
+struct CopyBench {
+    rt: Runtime,
+    kv: KvCache,
+    align: AlignStates,
+    accepted: AcceptedTokens,
+    states: Vec<HostState>,
+    /// Per request each group's blocks by column.
+    blocks: Vec<Vec<Vec<i32>>>,
+    before: Vec<u8>,
+    filled: Tensor,
+}
+
+/// The slots of the two requests, in batch order.
+const COPY_SLOTS: [usize; 2] = [3, 1];
+/// Columns of a request's state blocks: two of tokens and one per draft.
+const COPY_COLUMNS: usize = 2 + NUM_SPEC as usize + 1;
+
+impl CopyBench {
+    fn new() -> Result<Self> {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        let files = route_files(&FP8_KV_4X);
+        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let layout = KvLayout::new(
+            &config,
+            TpRank::new(0, WORLD)?,
+            &KvSettings {
+                spec: Some(spec_kv(&FP8_KV_4X)),
+                ..FP8_KV_4X.kv_settings()
+            },
+        )?;
+        let device = Device::Cuda(0);
+        let rt = Runtime::new(0, &files.triton_aot)?;
+        let groups = layout.groups.len();
+        // Every column a block of its own, behind the null block.
+        let mut next = 0..;
+        let mut take = || next.next().map(|b: i32| b + 1).unwrap();
+        let blocks: Vec<Vec<Vec<i32>>> = COPY_SLOTS
+            .iter()
+            .map(|_| {
+                (0..groups)
+                    .map(|g| match layout.groups[g] {
+                        GroupRole::Gdn | GroupRole::Ple => {
+                            (0..COPY_COLUMNS).map(|_| take()).collect()
+                        }
+                        _ => Vec::new(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let num_blocks = usize::try_from(take()).unwrap();
+        let kv = KvCache::for_profile_run(&rt, layout, num_blocks)?;
+        let align = AlignStates::new(&kv, FP8_KV_4X.max_model_len, FP8_KV_4X.max_num_seqs, device)?;
+        for (&slot, blocks) in COPY_SLOTS.iter().zip(&blocks) {
+            align.write_tables(slot, blocks)?;
+        }
+        let before = pattern(usize::try_from(kv.bytes()).unwrap());
+        let filled = Tensor::from_bytes(&before, &[kv.bytes()], DType::U8, device)?;
+        Ok(Self {
+            accepted: AcceptedTokens::new(FP8_KV_4X.max_num_seqs, device)?,
+            states: host_states(&kv)?,
+            rt,
+            kv,
+            align,
+            blocks,
+            before,
+            filled,
+        })
+    }
+
+    /// Sets every slot's accepted tokens and state column as a step that
+    /// ended `columns` further and kept `accepted` leaves them.
+    fn set(&self, accepted: [i32; 2], columns: [i64; 2]) -> Result<Tensor> {
+        ops::copy_(self.kv.buffer(), &self.filled, false)?;
+        let mapping = idx_mapping(&COPY_SLOTS, self.rt.device())?;
+        let counts = Tensor::from_slice(&accepted, &[2], self.rt.device())?;
+        self.accepted.store(&self.rt, &mapping, &counts)?;
+        let block_size = self.kv.layout().block_size;
+        for (&slot, column) in COPY_SLOTS.iter().zip(columns) {
+            // The column of a request that computed all of its tokens.
+            self.align.add_request(slot, (column + 1) * block_size)?;
+        }
+        Ok(mapping)
+    }
+
+    /// The whole buffer against the pattern with the `(src, dst, bias)`
+    /// copies of the two requests made on the host, and the counters.
+    fn check(
+        &self,
+        what: &str,
+        copies: [Option<(usize, usize, usize)>; 2],
+        accepted: [i32; 2],
+        columns: [i64; 2],
+    ) -> Result<()> {
+        let expected = ops::clone(&self.filled)?;
+        for (blocks, copy) in self.blocks.iter().zip(copies) {
+            let Some(copy) = copy else {
+                continue;
+            };
+            for state in &self.states {
+                let (from, to) = state.copy(&blocks[state.group], copy);
+                let len = to.len() as i64;
+                let bytes = &self.before[from];
+                ops::copy_(
+                    &ops::narrow(&expected, 0, to.start as i64, len)?,
+                    &Tensor::from_bytes(bytes, &[len], DType::U8, self.rt.device())?,
+                    false,
+                )?;
+            }
+        }
+        let actual = self.kv.buffer();
+        assert_eq!(
+            equal(actual, &self.filled)?,
+            copies.iter().all(Option::is_none),
+            "{what}: whether anything was copied"
+        );
+        if !equal(actual, &expected)? {
+            let (actual, expected) = (actual.to_bytes()?, expected.to_bytes()?);
+            let mut differing = (0..actual.len()).filter(|&i| actual[i] != expected[i]);
+            let first = differing.next();
+            panic!(
+                "{what}: {} bytes differ, first {first:?}",
+                differing.count() + 1
+            );
+        }
+        let (counts, all_columns) = (self.accepted.to_vec()?, self.align.state_columns()?);
+        for (i, &slot) in COPY_SLOTS.iter().enumerate() {
+            assert_eq!(counts[slot], accepted[i], "{what}: accepted of slot {slot}");
+            assert_eq!(
+                i64::from(all_columns[slot]),
+                columns[i],
+                "{what}: column of slot {slot}"
+            );
+        }
+        // The slots outside the batch keep theirs.
+        for slot in (0..counts.len()).filter(|s| !COPY_SLOTS.contains(s)) {
+            assert_eq!((counts[slot], all_columns[slot]), (1, 0), "{what}: {slot}");
+        }
+        Ok(())
+    }
+}
+
+/// `postprocess_state` for every step that can reach a block boundary: with
+/// 0 to 7 drafts, every count of kept tokens and every place of the
+/// boundary among them. The state at the boundary must arrive in the block
+/// that ends there, from the block column of the step's end, and nothing
+/// else may change.
+#[test]
+fn states_at_a_boundary_are_copied_for_every_count_of_accepted_tokens() {
+    let _gpus = support::gpus();
+    let bench = CopyBench::new().unwrap();
+    let block_size = bench.kv.layout().block_size;
+    // (tokens past the boundary, kept tokens, column of the step's end
+    // relative to the boundary's)
+    let mut cases = BTreeSet::new();
+    for drafts in 0..=NUM_SPEC {
+        for kept in 1..=drafts + 1 {
+            for past in 0..kept {
+                let end = past - kept + drafts + 1;
+                cases.insert((past, kept, i64::from(end > 0)));
+            }
+        }
+    }
+    // Every bias from another column, and within the block when the step
+    // ended at the boundary itself.
+    assert_eq!(cases.len(), 35 + 8);
+    // Steps that do not reach the boundary, or that began behind it.
+    cases.extend([(-1, 3, 0), (3, 3, 1), (-1, 3, 1)]);
+    let cases: Vec<_> = cases.into_iter().collect();
+    // The two requests of a launch are at different cases and boundaries.
+    let half = cases.len() / 2;
+    for i in 0..cases.len() {
+        let pair = [cases[i], cases[(i + half) % cases.len()]];
+        let kept = pair.map(|(_, kept, _)| kept as i32);
+        // Boundaries after the first and the second block.
+        let ends = [0i64, 1];
+        let columns = [ends[0] + pair[0].2, ends[1] + pair[1].2];
+        let columns = columns.map(|c| c.min(1 + NUM_SPEC));
+        let mapping = bench.set(kept, columns).unwrap();
+        let computed = [
+            (ends[0] + 1) * block_size + pair[0].0,
+            (ends[1] + 1) * block_size + pair[1].0,
+        ];
+        bench
+            .align
+            .postprocess(&bench.rt, &bench.accepted, &COPY_SLOTS, &computed, &mapping)
+            .unwrap();
+        let mut copies = [None; 2];
+        let mut accepted = kept;
+        for r in 0..2 {
+            let (past, kept, _) = pair[r];
+            if (0..kept).contains(&past) {
+                let bias = (kept - 1 - past) as usize;
+                if columns[r] == ends[r] {
+                    accepted[r] = 1;
+                }
+                if columns[r] != ends[r] || bias != 0 {
+                    copies[r] = Some((columns[r] as usize, ends[r] as usize, bias));
+                }
+            }
+        }
+        let what = format!("cases {pair:?}");
+        bench.check(&what, copies, accepted, columns).unwrap();
+    }
+}
+
+/// `preprocess_state` after every count of kept tokens: a step that ends in
+/// the next block takes the state behind the kept tokens along, one that
+/// stays leaves it where it is.
+#[test]
+fn states_move_to_the_next_block_after_every_count_of_accepted_tokens() {
+    let _gpus = support::gpus();
+    let bench = CopyBench::new().unwrap();
+    let block_size = bench.kv.layout().block_size;
+    for kept in 1..=(NUM_SPEC as i32 + 1) {
+        let kept = [kept, NUM_SPEC as i32 + 2 - kept];
+        // The first request passes a boundary with eight more tokens, the
+        // second stays short of its one.
+        let mapping = bench.set(kept, [0, 1]).unwrap();
+        let computed = [block_size - 3, 2 * block_size - 8];
+        let starts = Tensor::from_slice(&[0i32, 8, 16, 16, 16], &[5], bench.rt.device()).unwrap();
+        bench
+            .align
+            .preprocess(
+                &bench.rt,
+                &bench.accepted,
+                &COPY_SLOTS,
+                &computed,
+                &mapping,
+                &starts,
+            )
+            .unwrap();
+        let copy = Some((0, 1, kept[0] as usize - 1));
+        bench
+            .check(
+                &format!("kept {kept:?}"),
+                [copy, None],
+                [1, kept[1]],
+                [1, 1],
+            )
+            .unwrap();
+    }
+}
