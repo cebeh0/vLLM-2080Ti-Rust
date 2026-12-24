@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use crate::py_set::PySet;
 use crate::request::{PromptSpan, Request};
 
 /// An embedding in the cache.
@@ -27,7 +28,7 @@ struct Entry {
 #[derive(Clone, Debug, Default)]
 struct References {
     /// The places of its images among the images of the request.
-    inputs: BTreeSet<usize>,
+    inputs: PySet,
     /// How many of them have the same embedding.
     uses: BTreeMap<Arc<str>, usize>,
 }
@@ -148,12 +149,13 @@ impl EncoderCacheManager {
         }
     }
 
-    /// The images of a request whose embeddings it refers to, in the order of
-    /// the prompt.
+    /// The images of a request whose embeddings it refers to, in the order in
+    /// which the reference goes through them: which of several embeddings
+    /// goes first later follows from it.
     fn inputs_of(&self, request_id: &str) -> Vec<usize> {
         self.requests
             .get(request_id)
-            .map(|references| references.inputs.iter().copied().collect())
+            .map(|references| references.inputs.iter().collect())
             .unwrap_or_default()
     }
 
@@ -164,7 +166,7 @@ impl EncoderCacheManager {
         let id = &request.request_id;
         let identifier = &request.images()[input].identifier;
         if let Some(references) = self.requests.get_mut(id) {
-            if references.inputs.remove(&input) {
+            if references.inputs.remove(input) {
                 if let Some(uses) = references.uses.get_mut(identifier) {
                     *uses -= 1;
                     if *uses > 0 {
@@ -187,10 +189,6 @@ impl EncoderCacheManager {
     }
 
     /// The request goes, or starts over (`free`).
-    ///
-    /// The reference goes through a Python set of the images; which of
-    /// several embeddings is the first to go later follows from its order.
-    /// Here it is that of the prompt.
     pub fn free(&mut self, request: &Request) {
         for input in self.inputs_of(&request.request_id) {
             self.free_input(request, input);
@@ -199,7 +197,6 @@ impl EncoderCacheManager {
 
     /// `_free_encoder_inputs` of the scheduler: the request no longer needs
     /// the images within its first `done` tokens, which are in the KV cache.
-    /// In the order of the prompt, as [`EncoderCacheManager::free`].
     pub fn free_before(&mut self, request: &Request, done: usize) {
         for input in self.inputs_of(&request.request_id) {
             if request.images()[input].end() <= done {

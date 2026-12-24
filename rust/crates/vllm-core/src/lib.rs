@@ -14,6 +14,7 @@
 
 pub mod encoder_cache;
 pub mod kv;
+mod py_set;
 pub mod request;
 pub mod sched;
 
