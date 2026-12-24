@@ -31,12 +31,14 @@
 # RUSTPORT_KV_BLOCKS  the KV cache's block count, fixed with
 #                     --kv-cache-memory-bytes as decision 5 of PLAN-PHASE5.md
 #                     asks for parity runs (default 550, with speculative
-#                     decoding "profile": the size the profile's GPU_UTIL
-#                     gives). A repeated run takes the
-#                     earlier run's count. The launcher refuses a count that
-#                     cannot hold every sequence at full length; the loads
-#                     "tight" and "preempt" need one and the opt-in of
-#                     allow_tight_kv.sh in the fork copy.
+#                     decoding 399, BEFUND-PHASE6.md section 6: no multiple of
+#                     16, as Triton picks other variants of the QSA kernels
+#                     for one; "profile" leaves the size to the profile's
+#                     GPU_UTIL). A repeated run takes the earlier run's count.
+#                     The launcher refuses a count that cannot hold every
+#                     sequence at full length; the default with speculative
+#                     decoding and the loads "tight" and "preempt" need the
+#                     opt-in of allow_tight_kv.sh in the fork copy.
 # RUSTPORT_IN_FLIGHT  requests in flight in a natural run (default
 #                     max_num_seqs + 2, so that some always wait)
 set -euo pipefail
@@ -50,7 +52,7 @@ OUT=$BASE/parity/$RUN
 DRAFT=${RUSTPORT_REF_DRAFT:-0}
 MODE=${RUSTPORT_REF_MODE:-safe}
 if [[ $DRAFT == 1 ]]; then
-  BLOCKS=${RUSTPORT_KV_BLOCKS:-profile}
+  BLOCKS=${RUSTPORT_KV_BLOCKS:-399}
 else
   BLOCKS=${RUSTPORT_KV_BLOCKS:-550}
 fi
