@@ -1,14 +1,26 @@
 {
  "modes": [
-  "parity"
+  "parity",
+  "fast",
+  "normal",
+  "aggressive",
+  "safe"
  ],
  "source": [
   "short-sky-blue/rank0/step1.jsonl",
   "short-sky-blue/rank0/step2.jsonl",
   "short-sky-blue/rank1/step1.jsonl",
-  "short-sky-blue/rank1/step2.jsonl"
+  "short-sky-blue/rank1/step2.jsonl",
+  "c15-2x-fast/trace/humming-tape/133.jsonl",
+  "c15-2x-fast/trace/humming-tape/134.jsonl",
+  "c20-2x-normal/trace/humming-tape/133.jsonl",
+  "c20-2x-normal/trace/humming-tape/134.jsonl",
+  "c25-2x-aggressive/trace/humming-tape/133.jsonl",
+  "c25-2x-aggressive/trace/humming-tape/134.jsonl",
+  "c30-2x-safe/trace/humming-tape/133.jsonl",
+  "c30-2x-safe/trace/humming-tape/134.jsonl"
  ],
- "launches": 480,
+ "launches": 5280,
  "w13": [
   {
    "lo": 0,

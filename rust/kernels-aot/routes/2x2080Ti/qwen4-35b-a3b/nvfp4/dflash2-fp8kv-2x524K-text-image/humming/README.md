@@ -19,13 +19,14 @@ hat. `kernels-aot/humming/build.py` baut daraus ohne GPU und prüft gegen
 diese Werte.
 
 Die 25 Kernel und ihre Cubins sind dieselben wie in der Route
-`dflash2-fp8kv-1x1M-text-image`; nur `runtime.json` nennt hier allein den
-Modus `parity`.
+`dflash2-fp8kv-1x1M-text-image`, in allen Modi.
 
 `moe-tables.json` hält die MoE-Dispatch-Tabellen der Referenz (w13, w2,
 process_input) mit den Kerneln als Hash. `kernels-aot/humming/moe_tables.py`
 hat sie im Modus `parity` aus dem Tape-Lauf `p5-b2-moe-fp8kv2x` (`short-sky-blue`, Prefill
-und ein Decode, beide Ränge) gelesen. Die
+und ein Decode, beide Ränge) gelesen und mit `--add` gegen die Mitschnitte
+c15, c20, c25 und c30 der vier Modi mit DFlash2 geprüft (je 1200 Aufrufe,
+dieselben Tabellen). Die
 Tabellen sind dieselben wie in der Route `dflash2-fp8kv-1x1M-text-image`:
 Humming baut sie beim Start je Schicht, unabhängig von der Zahl der
 Anfragen. `build.py` kopiert die Datei in die Ausgabe.

@@ -27,7 +27,11 @@
   },
   "kernel_expr": "process_input_kernel<Config, TuningConfig, Context::kPhase>",
   "modes": [
-   "parity"
+   "aggressive",
+   "fast",
+   "normal",
+   "parity",
+   "safe"
   ],
   "name": "process_input_kernel",
   "phases": [
