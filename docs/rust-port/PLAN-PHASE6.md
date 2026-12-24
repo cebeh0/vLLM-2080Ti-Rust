@@ -132,10 +132,10 @@ Sonderfälle: Nach dem letzten Prefill-Chunk wird sofort gedraftet. Bleibt einer
 
 - **Spec-Decode ist überall fest ausgeschaltet:** `NUM_SPECULATIVE_TOKENS = 0` (`vllm-runner/src/kv_cache.rs:68`), `DECODE_QUERY_LEN = 1` (`runner.rs:79`), `MAX_DECODE_QUERY_LEN = 1` (`qsa.rs:77`); GDN und PLE kennen nur ein Token je Decode-Anfrage. Der Scheduler kann schon mehrere Token je Ausgabe annehmen, Platzhalter für Drafts fehlen.
 - **Neu zu bauen:** Draft-Modell, Speculator, Rejection-Sampler, Draft-KV mit gleitendem Fenster, Nachkopie der Zustände, die Ausgabefelder und Zähler für Spec-Decode.
-- **Graphen:** Es gibt keine Anbindung in `vllm-sys`. Der Forward verträgt heute keine Aufnahme:
+- **Graphen:** Es gibt keine Anbindung in `vllm-sys` (seit Baustein 2 vorhanden, BEFUND-PHASE6 §8). Der Forward verträgt heute keine Aufnahme:
   - Er liest die N-Gramm-Zeilen mittendrin vom Host (`vllm-model/src/ngram.rs:270-288`).
   - Eingaben und Metadaten entstehen je Schritt an neuen Adressen (`Tensor::from_slice`, `runner.rs:1060-1081`).
-  - Bei Speichermangel leert der Shim den Allocator-Cache und versucht es erneut (`shim.cpp:271-279`); während einer Aufnahme geht das nicht.
+  - Bei Speichermangel leert der Shim den Allocator-Cache und versucht es erneut (`shim.cpp:271-279`); während einer Aufnahme geht das nicht. (Seit Baustein 2 kommt dort stattdessen der Fehler zurück.)
 - **Warten kostet Kerne:** Beide Rang-Prozesse belegen je einen Kern dauernd. Bei 440 Token/s wären das rund 4,5 ms CPU je Token (eigene Rechnung). Das Ziel ist die Hälfte der Referenz, also 3,52 ms.
 - **Kernel-Rezepte:** Nur 1×1M hat Rezepte für die vier Modi mit DFlash2 (297 Spezialisierungen). Die fünf anderen Routen haben nur `parity`, und Humming-Tabellen gibt es für keinen der vier Modi. Zugelassen sind auf zwei Karten 21 Kombinationen aus Route und Modus (fünf FP8-KV-Routen mit je vier Modi, NVFP4-KV mit `fast`); 17 davon brauchen einen neuen Mitschnitt. (Stand des Plans. Seit Baustein 1 haben alle 21 Kombinationen Rezepte, Kernel und Tabellen, BEFUND-PHASE6 §5.)
 
@@ -172,7 +172,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 **Teil A – DFlash2 ohne Graphen (`safe`)**
 
 1. **Inventur:** Zeilenangaben dieses Plans nachprüfen. Wiederholt sich die Referenz mit DFlash2 selbst, je Modus? Hooks für Drafts, angenommene Token und Blockauswahl, auch im Graphen. Mitschnitte der 17 fehlenden Kombinationen, daraus Rezepte, AOT-Kernel und Humming-Tabellen; für 1×1M nur die Tabellen. Feste Blockzahl für die Paritätsläufe. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md); die zwei Entscheidungen daraus stehen in Abschnitt 9.
-2. **Probe zu den Graphen:** Anbindung von `CUDAGraph` in `vllm-sys` mit Pool und eigenem Stream. Ein kleiner Test auf zwei Rängen nimmt Triton-Kernel, cuBLAS und Custom-All-Reduce auf und spielt sie ab, mit und ohne erweiterbare Segmente. Das kommt früh, weil es entscheidet, wie Teil B aussieht (Risiko 2).
+2. **Probe zu den Graphen:** Anbindung von `CUDAGraph` in `vllm-sys` mit Pool und eigenem Stream. Ein kleiner Test auf zwei Rängen nimmt Triton-Kernel, cuBLAS und Custom-All-Reduce auf und spielt sie ab, mit und ohne erweiterbare Segmente. Das kommt früh, weil es entscheidet, wie Teil B aussieht (Risiko 2). **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §8: Pool der Graphen in einfachen Segmenten, Eingaben des All-Reduce direkt gelesen wie in der Referenz.
 3. **KV-Layout und Block-Manager:** 2 304er-Blöcke, 12er-Ring, 7 Zusatzblöcke je Zustandsgruppe, Draft-Gruppe mit gleitendem Fenster und Präfix-Caching. Goldens: der Manager der Referenz auf der CPU, wie in Phase 5.
 4. **Scheduler:** Platzhalter für Drafts, Rücknahme, Auffüllen auf 8, Verdrängung mit Ausgabe im Flug, Schwelle 2 560. Goldens: Schrittfolgen des Schedulers der Referenz mit vorgegebenen Annahmen.
 5. **Zielmodell mit 8 Token je Anfrage:** GDN, PLE, QSA und Indexer; Zustandsslots und Nachkopie über Blockgrenzen, mit einem gezielten Test dafür; Ausgabe der fünf Zwischenzustände.
@@ -217,10 +217,10 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 ## 8. Risiken
 
 1. **Die Referenz wiederholt sich mit DFlash2 womöglich nicht.** Eine abweichende Annahme verschiebt alle folgenden Schritte. Gemessen in Baustein 1: Mit einer Anfrage zur Zeit tritt das nicht ein, mit mehreren schon (§4).
-2. **Erweiterbare Segmente gegen Graph-Puffer.** Der Server schaltet sie seit Phase 5 ein, um den Speicherrand zu schließen. Direkt teilen lassen sich solche Puffer zwischen den Karten vermutlich nicht. Auswege: Segmente nur für den Graph-Pool abschalten, oder in den registrierten Puffer kopieren wie die Referenz in solchen Fällen. Baustein 2 misst beides. Kostet jeder Ausweg spürbar Durchsatz oder KV-Blöcke, halte ich an und frage.
+2. **Erweiterbare Segmente gegen Graph-Puffer.** Der Server schaltet sie seit Phase 5 ein, um den Speicherrand zu schließen. Direkt teilen lassen sich solche Puffer zwischen den Karten vermutlich nicht. Auswege: Segmente nur für den Graph-Pool abschalten, oder in den registrierten Puffer kopieren wie die Referenz in solchen Fällen. Baustein 2 misst beides. Kostet jeder Ausweg spürbar Durchsatz oder KV-Blöcke, halte ich an und frage. **Geklärt in Baustein 2:** Ein Graph-Pool in einfachen Segmenten kostet keine messbare Zeit und in der Probe weniger als einen KV-Block; Kopieren kostet rund 0,15 ms je Schritt.
 3. **Stille Fehler in den Zuständen.** Ein falscher Slot nach einer Teilannahme verdirbt GDN oder PLE, ohne dass etwas abbricht. Blockgrenzen trifft es selten, deshalb der gezielte Test in Baustein 5.
 4. **Obergrenze gegen echte Zählung:** Scheduler und GPU zählen verschieden, bis das Ergebnis zurück ist. Verdrängung in diesem Fenster ist der schwierigste Fall.
-5. **Eingefrorene Entscheidungen:** Jede Verzweigung im Host-Code, die von Daten abhängt, steht nach der Aufnahme fest. Späte Modul-Ladevorgänge während der Aufnahme können hängen, wie in Phase 2.
+5. **Eingefrorene Entscheidungen:** Jede Verzweigung im Host-Code, die von Daten abhängt, steht nach der Aufnahme fest. Späte Modul-Ladevorgänge während der Aufnahme können hängen, wie in Phase 2. In der Probe von Baustein 2 trat das nicht ein (BEFUND-PHASE6 §8.4).
 6. **Gleichstände im Top-16** hängen an der Reihenfolge, zweimal hintereinander.
 7. **Durchsatzziele:** Mit denselben Kerneln ist höchstens das 1,09-Fache im Decode und das 1,1-Fache im Prefill drin. Der Port muss fast jeden Verlust am Host vermeiden, um „≥ Referenz“ zu erreichen.
 8. **Umfang der Mitschnitte:** Fehlt eine Kernel-Variante, etwa bei gemischten Schritten mit vier Anfragen, fällt das erst im Lauf auf. Der Server meldet sie dann, statt falsch zu rechnen.

@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-24, Phase 6 nach Baustein 1 (Inventur). Am Port selbst hat sich seit dem Abschluss der Phase 5 nichts geändert. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-24, Phase 6 nach Baustein 2 (Probe zu den CUDA-Graphen). Was der Port auf den Routen kann, hat sich seit dem Abschluss der Phase 5 nicht geändert. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 
@@ -28,7 +28,7 @@ Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 4
 
 Es fehlen noch:
 
-- **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen. Die Kernel dafür sind für alle 21 zugelassenen Kombinationen auf zwei Karten erfasst und gebaut ([BEFUND-PHASE6](BEFUND-PHASE6.md) §5), der Port nutzt sie noch nicht;
+- **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen. Die Kernel dafür sind für alle 21 zugelassenen Kombinationen auf zwei Karten erfasst und gebaut ([BEFUND-PHASE6](BEFUND-PHASE6.md) §5), der Port nutzt sie noch nicht. CUDA-Graphen kann der Port aufnehmen und abspielen, bisher nur in einer Probe ohne das Modell (§8);
 - **Phase 7:** der Launcher, der `profiles/` liest.
 
 ## Geschwindigkeit

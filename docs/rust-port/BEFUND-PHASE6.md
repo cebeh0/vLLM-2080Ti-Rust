@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -217,3 +217,69 @@ Ob der Port in `fast` neben seinen Graphen auf 510 Blöcke kommt, ist nicht geme
    - *Alternative:* Mit mehreren Anfragen gilt nur die Streuung der Referenz. Das ist einfacher, verdeckt aber Fehler im Scheduler.
 
 Für eine Anfrage zur Zeit gilt das freigegebene Kriterium unverändert (§3.1).
+
+## 8. Probe zu den CUDA-Graphen (Baustein 2)
+
+**Ergebnis:** Der Port kann CUDA-Graphen aufnehmen und abspielen, auch mit All-Reduce über zwei Ränge. Die Wiedergabe ist bitgleich mit derselben Rechnung ohne Graph. Erweiterbare Segmente bleiben eingeschaltet, nur der Speicherpool der Graphen kommt in einfache Segmente. Das kostet keine messbare Zeit und in der Probe höchstens 8 MiB je Rang, also weniger als einen KV-Block. Risiko 2 des Plans ist damit geklärt, eine Entscheidung ist nicht nötig.
+
+### 8.1 Anbindung
+
+- **`vllm_sys::GraphPool`** nimmt auf wie `torch.cuda.graph`: auf das Gerät warten, Allocator-Caches leeren, auf einem eigenen Stream aufnehmen. `Graph::replay` spielt ab. Scheitert die Aufnahme, kommt der Fehler zurück, und der Prozess bleibt benutzbar.
+- **`TpCommunicator::graph_capture`** entspricht `CustomAllreduce.capture()`: Danach tauschen die Ränge die CUDA-IPC-Handles der Puffer aus. Das ist auch nötig, wenn der Graph die Eingaben kopiert. Ohne den Austausch greift der Kernel auf ungültige Adressen zu; die Referenz tauscht ebenfalls in jedem Fall aus.
+- **`cuda::without_expandable_segments`** schaltet die Segmente vorübergehend ab, wie `non_expandable_allocations()` der Referenz.
+
+### 8.2 Bitgleichheit
+
+`crates/vllm-sys/tests/cuda_graph.rs` rechnet einen verkleinerten Decode-Schritt: je Schicht ein cuBLAS-Produkt in FP16, der All-Reduce und ein Triton-Kernel, am Ende ein All-Gather über NCCL. Zwei Graphen verschiedener Größe teilen sich einen Pool und laufen abwechselnd mit ungraphierten Schritten.
+
+| Segmente im Prozess | Pool der Graphen | Eingaben des All-Reduce | Ergebnis |
+|---|---|---|---|
+| einfach | einfach | direkt gelesen | bitgleich |
+| einfach | einfach | kopiert | bitgleich |
+| erweiterbar | erweiterbar | kopiert | bitgleich |
+| erweiterbar | **einfach** | **direkt gelesen** | bitgleich |
+| erweiterbar | erweiterbar | direkt gelesen | nicht möglich; der Port meldet es bei der Aufnahme |
+
+Der letzte Fall bestätigt die Vermutung des Plans: CUDA IPC kann erweiterbare Segmente nicht teilen.
+
+### 8.3 Kosten der beiden Auswege
+
+Gemessen am 2026-12-24 auf 2 × RTX 2080 Ti (260 W) mit `crates/vllm-sys/examples/graph_probe.rs`: 80 Schichten, also so viele All-Reduces wie ein Decode-Schritt mit 40 Schichten, 300 Runden je Prozess, die Wege im Wechsel. **Das ist ein Ersatzmodell.** Die Zeiten vergleichen die Wege und sagen nichts über Token je Sekunde.
+
+Zeit je Schritt, Median in ms:
+
+| Anfragen (Zeilen) | Segmente im Prozess | ohne Graph | Graph, direkt gelesen | Graph, kopiert |
+|---|---|---:|---:|---:|
+| 1 (8) | einfach | 3,034 | 2,899 | 3,048 |
+| 1 (8) | erweiterbar | 3,023 | 2,901 | 3,052 |
+| 4 (32) | einfach | 4,041 | 4,052 | 4,212 |
+| 4 (32) | erweiterbar | 4,036 | 4,053 | 4,215 |
+
+Das 10. und das 90. Perzentil liegen bei den Graphen höchstens 0,004 ms neben dem Median.
+
+Speicher des Pools je Rang, alle Graphgrößen einer Route zusammen:
+
+| Anfragen | Zusätzliche Zwischentensoren | erweiterbarer Pool (kopiert) | einfacher Pool (direkt gelesen) |
+|---|---|---:|---:|
+| 1 | keine | 2 MiB | 4 MiB |
+| 1 | künstlich, 1,5 bis 25 MiB | 42 MiB | 50 MiB |
+| 4 | keine | 4 MiB | 6 MiB |
+| 4 | künstlich, 6 bis 102 MiB | 124 MiB | 128 MiB |
+
+- **Kopieren kostet 0,15 bis 0,16 ms je Schritt**, knapp 2 µs je All-Reduce. Ein Schritt der Referenz in `fast` dauert im Durchsatz-Benchmark rund 19 ms (eigene Rechnung: 259 Graph-Starts auf 1 024 Token, also je Schritt zwei Graphen und knapp 8 Token, bei 412,7 Token/s). Das wären etwa 0,8 %, fast der ganze Abstand von 1 %, den das Durchsatzziel zulässt.
+- **Der einfache Pool kostet 2 bis 8 MiB mehr** als ein erweiterbarer. Ein KV-Block hat 12,7 MiB.
+- **Wie groß der Pool des echten Modells wird, ist nicht gemessen.** Das zeigt Baustein 11, der den Graph-Speicher in die Blockzahl aufnimmt.
+
+**Festgelegt für Teil B:** Pool in einfachen Segmenten, Eingaben direkt gelesen. So nimmt auch die Referenz auf dieser Route auf. Der kopierende Weg bleibt eingebaut und geprüft.
+
+### 8.4 Was dabei auffiel
+
+1. **libtorch gibt mit jedem Graphen den cuBLAS-Arbeitsspeicher seines Streams frei**, auch nach einer gescheiterten Aufnahme. Andere Graphen desselben Streams rechnen damit weiter. Das ergäbe falsche Werte ohne Fehlermeldung. Der Pool gibt seine Graphen deshalb nur alle zusammen frei.
+2. **NCCL wartet beim Schließen eines Kommunikators endlos auf Graphen, die ihn benutzen.** Das Messprogramm hing daran beim Beenden. Der Pool hält die Kommunikatoren jetzt, bis seine Graphen weg sind; die Reihenfolge beim Aufräumen ist damit gleichgültig.
+3. **Aufwärmen gehört auf den Aufnahme-Stream.** Sonst landet der cuBLAS-Arbeitsspeicher (8,1 MiB) im Pool, und der wächst in der Probe von 2 auf 22 MiB.
+4. **Späte Modul-Ladevorgänge stören die Aufnahme nicht** (Risiko 5): Ein Rang lädt einen Kernel zwischen zwei aufgenommenen All-Reduces, die Wiedergabe ist bitgleich. Während der Aufnahme läuft auf der GPU nichts, auf das der Treiber warten müsste. Für Schritte ohne Graph gilt das nicht, dort bleibt es beim Vorabladen.
+5. **Speicher für den ersten Start eines Kernels** holt der Treiber erst am Ende der Aufnahme. Reicht er nicht, scheitert sie mit einer klaren Meldung. Den Allocator-Cache leert der Shim während einer Aufnahme nicht mehr, das geht dort nicht.
+
+### 8.5 Prüfung
+
+Am 2026-12-24 auf ki-rig: 197 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 169 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Drei Tests sind neu. Das Modell selbst nutzt die Graphen noch nicht; das folgt in Teil B.

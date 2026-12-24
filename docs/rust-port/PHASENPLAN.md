@@ -118,7 +118,7 @@ Plan freigegeben am 2026-12-21, mit allen Vorschlägen: [PLAN-PHASE5.md](PLAN-PH
 
 ### Phase 6 – Spec-Decode, CUDA-Graphen, Startmodi
 
-Plan freigegeben am 2026-12-23, mit allen Vorschlägen: [PLAN-PHASE6.md](PLAN-PHASE6.md). Teil A (DFlash2 in `safe`), Teil B (`fast`), Teil C (`normal`, `aggressive`), Teil D (Abschluss für zwei Karten), Teil E (TP4 mit DCP2, nur auf eigenen Wunsch). Befund: [BEFUND-PHASE6.md](BEFUND-PHASE6.md), Baustein 1 ist erledigt.
+Plan freigegeben am 2026-12-23, mit allen Vorschlägen: [PLAN-PHASE6.md](PLAN-PHASE6.md). Teil A (DFlash2 in `safe`), Teil B (`fast`), Teil C (`normal`, `aggressive`), Teil D (Abschluss für zwei Karten), Teil E (TP4 mit DCP2, nur auf eigenen Wunsch). Befund: [BEFUND-PHASE6.md](BEFUND-PHASE6.md), Baustein 1 und 2 sind erledigt.
 
 - DFlash2 (n=7), Graphen über `at::cuda::CUDAGraph`:
   - `fast`: FULL_DECODE_ONLY
