@@ -64,7 +64,7 @@ rust/scripts/cargo-in-reference.sh run --release -p vllm-server --bin rustport-s
 
 Auf den Routen für mehrere Anfragen startet er nur, wenn der KV-Cache alle in voller Länge fasst, wie der Launcher der Referenz. Die beiden Bildeinstellungen im Beispiel sind die des Launchers. Ohne sie plant das Speicherprofil mit größeren Bildern, und auf 4×262K reicht der Rest nicht. `--allow-tight-kv` startet trotzdem.
 
-**Mit DFlash2** (bisher nur im Modus `safe`, Parität noch nicht gemessen, [`BEFUND-PHASE6.md`](../docs/rust-port/BEFUND-PHASE6.md) §14) kommen die Schalter dazu, die der Launcher schreibt. `RUSTPORT_MODEL_DIR_DRAFT` nennt das Draft-Modell, damit es im Container liegt:
+**Mit DFlash2** (bisher nur im Modus `safe`, dort ist die Parität gemessen, [`BEFUND-PHASE6.md`](../docs/rust-port/BEFUND-PHASE6.md) §15) kommen die Schalter dazu, die der Launcher schreibt. `RUSTPORT_MODEL_DIR_DRAFT` nennt das Draft-Modell, damit es im Container liegt:
 
 ```bash
     --speculative-config '{"method":"dflash","num_speculative_tokens":7,"model":"…/Qwen4-35B-A3B-Dflash2",

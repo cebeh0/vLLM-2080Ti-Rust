@@ -179,7 +179,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 6. **Draft-Modell:** Gewichte, SM75-Variante, Attention mit gleitendem Fenster, Kontext-K/V, Kandidaten und Pfadwahl. Goldens je Modul. **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §12.
 7. **Rejection-Sampler:** alle Sampling-Parameter, die der Port heute kennt, je Zeile mit Draft-Präfix; Logprobs für mehrere Token je Schritt. **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §13.
 8. **Runner, Engine und Frontend:** Zähler auf der GPU, Drafts ohne Umweg über den Host, mehrere Token je Schritt bis zum Detokenizer, HTTP 400 für `min_p` und `logit_bias`, Zähler in `/metrics` und `metrics.speculative_decoding` in der Antwort. Dazu die Startprüfung bei mehreren Anfragen (Entscheidung zu Frage 8). **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §14.
-9. **Parität in `safe`** nach §4.
+9. **Parität in `safe`** nach §4. **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §15.
 
 **Teil B – `fast`**
 

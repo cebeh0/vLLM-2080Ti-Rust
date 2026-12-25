@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-25. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-25. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -655,3 +655,101 @@ HTTP-Vergleich über `run_http.sh`, beide Seiten in `safe` mit DFlash2 und feste
 - Verdrängen und Fortsetzen einer Anfrage mit Drafts. Der Scheduler ist dafür gegen die Referenz geprüft (§10), der Runner noch nicht.
 - Erzwungene Ausgabe mit Drafts. INT4 braucht sie für sein Streuungskriterium. Der Runner kann sie, `rustport-engine` übergibt noch keine Drafts.
 - Durchsatz mit Drafts ist nicht gemessen (Baustein 18).
+
+## 15. Parität in `safe` (Baustein 9)
+
+**Ergebnis:** Mit DFlash2 im Modus `safe` hält der Port die Parität auf allen sechs Routen für zwei Karten. Bis 2 048 Token sind Token, Logprobs und die angenommenen Drafts jedes Schritts bitgleich. Darüber gilt dasselbe, wenn der Port die Blockauswahl der Referenz nachspielt; ohne Nachspielen liegt er in ihrer Streuung. INT4 wird wie bisher bei jeder Länge an der Streuung gemessen, weil sich die Referenz dort selbst nicht wiederholt.
+
+Geprüft ist auf 2 × 2080 Ti, mit fester Blockzahl und abgeschalteter Startprüfung (Entscheidung zu Frage 8): 510 Blöcke auf 1×1M, sonst 399. Nur NVFP4-KV bemisst seinen Cache selbst. `fast`, `normal` und `aggressive` fehlen noch, ebenso jede Messung der Geschwindigkeit.
+
+### 15.1 Engine gegen Engine
+
+`run_engine.sh` zeichnet in der Referenz auf, wann welche Anfrage ankam, was der Scheduler plante und welche Drafts jeder Schritt prüfte. `rustport-engine` bekommt nur die Ankünfte und plant, prüft und schlägt selbst vor. Bei „mit Blockauswahl“ spielt er zusätzlich die Auswahl des QSA-Indexers nach, sonst nichts.
+
+| Route | Last | Schritte | angenommene / geprüfte Drafts | Anfragen bitgleich bis 2 048 | darüber |
+|---|---|---:|---:|---:|---:|
+| 4×262K | alle Anfragen, mit Blockauswahl | 1 344 | 9 745 / 31 787 | 43/43 | 39/39 |
+| 3×300K | alle Anfragen, mit Blockauswahl | 1 723 | 9 697 / 31 745 | 43/43 | 39/39 |
+| 2×524K | alle Anfragen, mit Blockauswahl | 2 484 | 9 865 / 31 745 | 43/43 | 39/39 |
+| 1×1M | ohne lange Prompt-Logprobs, mit Blockauswahl | 4 902 | 9 776 / 31 598 | 42/42 | 37/37 |
+| 4×262K | nur kurze, ohne Eingriff | 893 | 6 921 / 22 449 | 43/43 | – |
+| 3×300K | nur kurze, ohne Eingriff | 1 118 | 6 939 / 22 092 | 43/43 | – |
+| 2×524K | nur kurze, ohne Eingriff | 1 671 | 7 051 / 22 302 | 43/43 | – |
+| 4×262K | Verdrängung, 235 Blöcke, mit Blockauswahl | 485 | 2 025 / 5 754 | 5/5 | 6/6 |
+
+- **Schedule und Drafts sind in jedem Schritt aller acht Läufe gleich.** In den vier Läufen mit allen Anfragen kamen je 99 072 Token aus dem Präfix-Cache.
+- **Verdrängung:** Vier Mal verlor eine Anfrage mit Drafts ihre Blöcke und setzte später fort, darunter eine mit Prompt-Logprobs.
+- **In den Läufen mit allen Anfragen und auf 1×1M ziehen zwei ohne Seed.** Ihre Token wechseln von Prozess zu Prozess, und mit anderen Token nähme der Port andere Drafts an; ab dann verschöben sich alle Schritte. Sie bekommen deshalb die Token der Referenz vorgegeben und zählen in der Tabelle nicht mit. Damit ist auch die erzwungene Ausgabe mit Drafts geprüft (offen aus §14.5).
+
+### 15.2 Server gegen Server
+
+Dieselben Anfragen über HTTP, eine zur Zeit, ohne Eingriff:
+
+| Route | Prompts bis 2 048 | darüber | Sampling mit Seed | Einzelanfragen | Chats mit Bildern bis 2 048 | darüber |
+|---|---|---|---|---|---|---|
+| 1×1M | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61 gleich | 37/37 bitgleich | 20 in der Streuung |
+| 4×262K | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61 gleich | 37/37 bitgleich | 20 in der Streuung |
+| 3×300K | 32/32 bitgleich | – | 25/25 bitgleich | 61/61 gleich | – | – |
+| 2×524K | 32/32 bitgleich | – | 25/25 bitgleich | 61/61 gleich | – | – |
+| NVFP4-KV 1×208K | 32/32 bitgleich | – | 25/25 bitgleich | 61/61 gleich | – | – |
+| INT4 1×420K | 32 in der Streuung | – | 25 in der Streuung | siehe unten | – | – |
+
+- **Tiefe:** 1×1M und 4×262K voll, die anderen kurz, nach der Tabelle in [PLAN-PHASE6.md](PLAN-PHASE6.md) §4. NVFP4-KV ist eine Zugabe: Der Launcher lässt dieses Profil nur in `fast` zu, hier war seine Sperre umgangen.
+- **Bilder:** Auf beiden vollen Routen sind auch die 27 Einzelanfragen mit Bildern gleich. Auf 4×262K liefen dazu 37 Bild-Chats mit mehreren zugleich: bis 2 048 Token 32/32 bitgleich, fünf liegen darüber.
+- **Aus dem Präfix-Cache:** 17 Prompts und 19 Bild-Chats, alle über 2 048 Token, laufen ein zweites Mal. Auch sie liegen in der Streuung.
+- **`/metrics`:** Auf 3×300K, 2×524K und NVFP4-KV sind alle 20 Zähler gleich. Auf 1×1M und 4×262K weichen nur die Draft-Zähler ab. Sie laufen über alle Anfragen mit, und oberhalb von 2 048 Token kommen andere Token.
+
+**Streuung oberhalb von 2 048 Token** (`spread.py`, Port gegen zwei oder drei Referenzläufe). Wäre der Port nur ein weiterer Lauf der Referenz, stünde er im Mittel so oft am weitesten ab wie „erwartet“:
+
+| Route, Schritt | Port am weitesten | erwartet | p | angenommene Drafts Port | Referenz |
+|---|---:|---:|---:|---:|---:|
+| 4×262K, Prompts | 11 von 18 | 9,0 | 0,24 | 33,1 % | 32,0 / 31,5 / 32,3 % |
+| 4×262K, Prompts aus dem Cache | 11 von 17 | 11,3 | 0,67 | 31,2 % | 30,0 / 31,8 % |
+| 4×262K, Bilder | 14 von 20 | 13,3 | 0,48 | 22,3 % | 21,5 / 19,9 % |
+| 4×262K, Bilder aus dem Cache | 12 von 19 | 12,7 | 0,72 | 23,6 % | 22,4 / 22,0 % |
+| 1×1M, Prompts | 9 von 18 | 9,0 | 0,59 | 31,6 % | 32,5 / 32,0 / 31,5 % |
+| 1×1M, Prompts aus dem Cache | 11 von 17 | 11,3 | 0,67 | 32,0 % | 31,1 / 32,3 % |
+| 1×1M, Bilder | 15 von 20 | 13,3 | 0,30 | 21,9 % | 22,3 / 22,4 % |
+| 1×1M, Bilder aus dem Cache | 11 von 19 | 12,7 | 0,85 | 23,9 % | 21,3 / 22,3 % |
+| INT4, Prompts | 16 von 32 | 16,0 | 0,57 | 31,9 % | 33,2 / 32,0 / 32,5 % |
+| INT4, Sampling | 10 von 25 | 12,5 | 0,89 | 22,6 % | 24,0 / 23,1 / 24,2 % |
+
+**Die fünf langen Bild-Chats zugleich** habe ich genauer geprüft, weil der Port im ersten Lauf bei allen fünf am weitesten abstand (p = 0,13). Mit drei Läufen des Ports und vier der Referenz lassen sich beide Seiten nicht unterscheiden: Ein Permutationstest über alle 35 Aufteilungen der sieben Läufe gibt p = 0,14 für den größten und p = 0,71 für den mittleren Abstand der Logprobs am ersten Token. Bei fünf Chats und sieben Läufen findet er allerdings nur grobe Abweichungen. Exakt, mit nachgespielter Blockauswahl, sind mehrere lange Anfragen zugleich nur mit Text verglichen (§15.1).
+
+**INT4, Einzelanfragen:** Der Port stimmt mit den drei Referenzläufen in 30 bis 35 von 61 Antworten überein, die Referenzläufe untereinander in 32 bis 34. 36 Antworten sind gleich einer der drei Aufnahmen, bei 23 sind sich auch die Aufnahmen nicht einig. Zwei Antworten im Stream weichen von allen dreien ab: Bei `text-stream` kam ein anderes Token, bei `tool-thinking-stream` ist derselbe Text anders auf die Ereignisse verteilt, weil andere Drafts angenommen wurden. Ein zweiter Lauf des Ports teilt ihn genauso auf. Deshalb habe ich beiden Servern dieselbe Anfrage als ganze Antwort je 20-mal gestellt: Diesen Weg nimmt der Port in 14 von 20 Fällen, die Referenz in 13 von 20. Es ist also Zufall, dass alle drei Aufnahmen den anderen Weg nahmen.
+
+### 15.3 Was dabei auffiel
+
+1. **Auf 1×1M fehlt der Referenz mit DFlash2 der Speicher für lange Prompt-Logprobs.** Mit 510 Blöcken endet sie bei einem Prompt von 1 515 Token mit `torch.OutOfMemoryError`: Angefordert sind 486 MiB, frei rund 466 MiB. Mit 500 Blöcken, der kleinsten Zahl für eine Anfrage voller Länge, kommt sie weiter und bricht beim Prompt mit 3 623 Token ab; frei sind da noch 103 MiB. Danach bekommt jede Anfrage HTTP 500. Ausgeliefert hat das Profil in `safe` 538 Blöcke, also noch weniger Platz. Ohne DFlash2 ist das aus Phase 5 bekannt ([BEFUND-PHASE5.md](BEFUND-PHASE5.md) §12.3). Die Last `single` lässt die drei Anfragen mit Prompt-Logprobs weg; auf den drei anderen FP8-KV-Routen sind sie verglichen und gleich.
+2. **Ein Prompt aus einem einzigen Token bekommt schon bei der Aufnahme sieben Drafts.** Sie stehen auf null, denn das Draft-Modell hat noch nichts vorgeschlagen. Der Port macht das genauso; nur der Mitschnitt des Ports kannte den Fall nicht und brach ab. Er ist ergänzt.
+3. **Mit Drafts sind Anfragen schneller fertig.** `image_groups.py` hält die Slots mit kurzen Anfragen besetzt, bis alle Chats einer Gruppe eingereiht sind. 160 Token reichten dem Port dafür nicht mehr; jetzt sind es 480, auf beiden Seiten.
+4. **`tight` läuft mit Drafts nicht.** Diese Last aus Phase 5 prüft das Warten auf Blöcke und ist auf Blöcke von 2 112 Token zugeschnitten. `preempt` deckt das Warten mit ab.
+
+### 15.4 Werkzeuge
+
+- `reference.py`, `sampling.py` und `image_set.py` halten je Schritt fest, wie viele Drafts angenommen wurden; `compare.py` und `spread.py` vergleichen das mit.
+- `rustport-engine` nimmt ein Draft-Modell an und schreibt die Drafts im Format der Sonde `rp_spec.py`. `engine_compare.py` vergleicht sie; fehlt die Aufzeichnung auf einer Seite, gilt das als Abweichung.
+- `run_http.sh` hat einen neunten Schritt (Sampling mit Seed) und `RUSTPORT_DEPTH=short`, `run_engine.sh` die Lasten `short` und `single` ([README](../../rust/README.md)).
+
+### 15.5 Eingebaute Fehler
+
+Zehn Fehler, jeder einzeln eingebaut, sechs im Mitschnitt der Drafts (Unit-Tests ohne GPU) und vier in Runner und Engine-Vergleich auf beiden Karten. Dazu neun von Hand verfälschte Aufzeichnungen. **Alle fallen auf**, die unveränderten Quellen und Aufzeichnungen bestehen. Die vier auf den Karten:
+
+| Fehler | fällt auf in |
+|---|---|
+| Ein Slot behält die Zahl angenommener Token seiner letzten Anfrage | 4×262K, alle Anfragen: Der Forward sieht andere Blöcke |
+| Der Mitschnitt zeigt für alle Anfragen die Drafts der ersten | Schritt 0 |
+| Drafts bei der Aufnahme sind nicht null | Schritt 86, der Prompt mit einem Token |
+| Anfragen ohne Seed ziehen selbst | 4×262K, alle Anfragen: Der Forward sieht andere Blöcke |
+
+Den ersten Fehler findet die kurze Last nicht: Die alte Zahl wirkt nur, wenn eine Anfrage aus dem Präfix-Cache startet, und dort startet keine.
+
+### 15.6 Prüfung
+
+Am 2026-12-25 auf ki-rig: 233 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 186 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber.
+
+**Noch offen:**
+
+- Geschwindigkeit mit Drafts (Baustein 18).
+- 2×524K, 3×300K, INT4 und NVFP4-KV mit Drafts über HTTP sind nur mit Prompts bis 2 048 Token geprüft, ohne Bilder. Die Engine ist auf 2×524K und 3×300K auch darüber verglichen.
+- Verdrängung mit Drafts ist nur auf 4×262K gelaufen.
