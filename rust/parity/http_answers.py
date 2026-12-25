@@ -131,6 +131,13 @@ def cases(model: str, max_model_len: int):
     yield "chat-n2", *chat(RHINE, 24, n=2, **QUIET, **seeded)
     yield "chat-logprobs", *chat(SUM, 16, logprobs=True, top_logprobs=3, **QUIET)
     yield "chat-stream-logprobs", *chat(SUM, 16, logprobs=True, top_logprobs=2, stream=True, **QUIET)
+    # The logprob kernels come in one variant per width: 16 columns, and ids
+    # of the request's own choice.
+    yield "text-logprobs-15", *complete(france, 8, logprobs=15)
+    yield "chat-logprobs-15", *chat(SUM, 8, logprobs=True, top_logprobs=15, **QUIET)
+    yield "text-one-token-id", *complete(france, 8, logprobs=1, logprob_token_ids=[11751])
+    yield "chat-five-token-ids", *chat(SUM, 8, logprobs=True, logprob_token_ids=[15, 16, 17, 18, 19], **QUIET)
+    yield "chat-all-token-ids", *chat(SUM, 4, logprobs=True, logprob_token_ids=list(range(128)), **QUIET)
     yield "chat-turns", *chat(TURNS, 32, **QUIET)
     yield "chat-stop", *chat(RHINE, 96, stop=["\n"], **QUIET)
     yield "chat-one-token", "POST", "/v1/chat/completions", {
