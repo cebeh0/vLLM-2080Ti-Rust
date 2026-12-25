@@ -57,8 +57,22 @@ export RUSTPORT_TRITON_AOT=~/rustport/aot/route-4x262K/triton
 export RUSTPORT_HUMMING_AOT=~/rustport/aot/route-4x262K/humming
 rust/scripts/cargo-in-reference.sh run --release -p vllm-server --bin rustport-server -- \
     --route fp8kv4x --host 127.0.0.1 --port 8000 --served-model-name qwen4 \
-    --gpu-memory-utilization 0.95 --reasoning-parser qwen4 --enable-prompt-tokens-details
+    --gpu-memory-utilization 0.95 --reasoning-parser qwen4 --enable-prompt-tokens-details \
+    --limit-mm-per-prompt '{"image":64,"video":0,"audio":0}' \
+    --mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":1048576}}'
 ```
+
+Auf den Routen für mehrere Anfragen startet er nur, wenn der KV-Cache alle in voller Länge fasst, wie der Launcher der Referenz. Die beiden Bildeinstellungen im Beispiel sind die des Launchers. Ohne sie plant das Speicherprofil mit größeren Bildern, und auf 4×262K reicht der Rest nicht. `--allow-tight-kv` startet trotzdem.
+
+**Mit DFlash2** (bisher nur im Modus `safe`, Parität noch nicht gemessen, [`BEFUND-PHASE6.md`](../docs/rust-port/BEFUND-PHASE6.md) §14) kommen die Schalter dazu, die der Launcher schreibt. `RUSTPORT_MODEL_DIR_DRAFT` nennt das Draft-Modell, damit es im Container liegt:
+
+```bash
+    --speculative-config '{"method":"dflash","num_speculative_tokens":7,"model":"…/Qwen4-35B-A3B-Dflash2",
+        "attention_backend":"TRITON_ATTN","kv_cache_dtype":"float16","draft_sample_method":"greedy"}' \
+    --per-request-spec-decode-metrics detailed
+```
+
+Auf 4×262K passt das auf zwei 2080 Ti nicht in den Speicher.
 
 Nachrichten dürfen Bilder enthalten (PNG, JPEG, WebP, GIF, BMP), als `data:`-URL oder über `http` und `https`. `--limit-mm-per-prompt` begrenzt ihre Zahl, `--mm-processor-kwargs` ihre Größe, `--allowed-media-domains` die Server, von denen er lädt. `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'` schaltet sie ab und spart den Speicher des Vision-Turms; `--skip-mm-profiling` lässt nur dessen Probelauf beim Start aus. **Ohne `--allowed-media-domains` lädt er wie die Referenz von jeder Adresse, die eine Anfrage nennt, auch aus dem eigenen Netz.** Zeitlimit, Wiederholungen und Größengrenzen stehen in denselben Variablen wie dort (`VLLM_IMAGE_FETCH_TIMEOUT`, `VLLM_MEDIA_FETCH_MAX_RETRIES`, `VLLM_MEDIA_URL_ALLOW_REDIRECTS`, `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB`, `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB`, `VLLM_MAX_IMAGE_PIXELS`, `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`, `VLLM_MEDIA_LOADING_THREAD_COUNT`).
 
@@ -82,6 +96,7 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 ```
 
 - `run_http.sh` fährt ohne weitere Angabe vier Schritte: Prompts mit Text, noch einmal aus dem Präfix-Cache, Einzelanfragen und die Startprüfungen des Launchers. Ein drittes Argument wählt die Schritte; `5678` sind die mit Bildern.
+- `RUSTPORT_REF_DRAFT=1` lässt `run_http.sh` auf beiden Seiten mit DFlash2 laufen. Der Port startet dabei immer mit `--allow-tight-kv`; die Referenz braucht mit mehreren Anfragen `RUSTPORT_ALLOW_TIGHT_KV=1`.
 - `run_bench.sh` fährt den Leistungstest des Launchers, mit `--lanes` auch die Lasten aus Phase 0. Es verlangt 260 W je Karte (`RP_POWER_LIMIT_W`). `RUSTPORT_REF_MODE` setzt den Modus der Referenz (Standard `safe`), `RUSTPORT_REF_DRAFT=1` lässt DFlash2 an.
 
 Ergebnisse stehen in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §17, §20 und §21.

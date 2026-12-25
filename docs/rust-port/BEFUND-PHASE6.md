@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-25. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-25. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -587,3 +587,71 @@ Beim neuen Test der Grenze ohne Netz zeigte sich ein kleiner Fehler im Port: End
 - Runner und Engine geben dem Sampler noch keine Drafts (Baustein 8).
 - Verglichen ist mit künstlichen Logits, nicht mit denen des Modells; das folgt mit der Parität in Baustein 9.
 - Vier Ränge sind nicht geprüft (Teil E).
+
+## 14. Runner, Engine und Frontend (Baustein 8)
+
+**Ergebnis:** Der Server läuft jetzt mit DFlash2, im Modus `safe`. Auf 1×1M und auf 4×262K stimmen je alle 61 Antworten von `http_answers.py` und alle 20 verglichenen Zähler von `/metrics` mit der Referenz überein. Auf 1×1M waren das 436 Prüfungen mit 3 052 Drafts, 667 davon angenommen; auf 4×262K 439 mit 3 073 und 662.
+
+Das ist noch nicht die Parität nach §4 des Plans. Diese Vergleiche stellen eine Anfrage zur Zeit und nutzen Prompts bis 3 704 Token; der Rest folgt in Baustein 9.
+
+### 14.1 Was neu ist
+
+- **Zähler auf der GPU:** Wie viele Token einer Anfrage berechnet sind, welches Token zuletzt kam und welche Drafts als Nächstes geprüft werden, steht in Puffern der Karte (`vllm-model/src/input_batch.rs`). Ein Schritt liest seine Eingaben von dort und schreibt sie am Ende mit den Kerneln der Referenz fort. Die Drafts gehen nie über den Host.
+- **Ein Schritt** rechnet das Zielmodell, prüft die Drafts, führt die Zähler nach und lässt das Draft-Modell neue vorschlagen. Die Kopie der Token zum Host startet gleich nach dem Prüfen (`vllm-runner/src/sampled.rs`). Kann keine Anfrage des Schritts Drafts brauchen, folgt das Draft-Modell nur dem Kontext.
+- **Mehrere Token je Schritt** gehen bis zum Detokenizer. Endet eine Anfrage mitten darin, fallen die Token dahinter weg, samt ihren Logprobs.
+- **Server:** `--speculative-config` nimmt genau die Einstellungen an, die der Launcher für DFlash2 schreibt, und lehnt andere ab. `min_p` über 0,00001 und jeder `logit_bias` geben HTTP 400 mit dem Text der Referenz. `/metrics` zeigt die vier Draft-Zähler, die Antwort `metrics.speculative_decoding` wie die Referenz: nur bei einer Antwort je Anfrage, im Stream nur im letzten Stück mit `usage`, und nicht nach einem Stop-String.
+- **Startprüfung** (Entscheidung zu Frage 8): Mit mehr als einer Anfrage startet der Server nur, wenn der KV-Cache alle in voller Länge fasst. `--allow-tight-kv` schaltet das für die Paritätsläufe ab.
+- **Speicherprofil:** Es rechnet jetzt auch das Draft-Modell mit. Bisher verlangte der Port mit Drafts eine feste Blockzahl.
+
+### 14.2 Goldens
+
+- **Mitschnitte:** Der Runner spielt die acht Aufnahmen aus Baustein 5 und 8 nach, mit einer bis vier Anfragen je Schritt, auf 4×262K, 1×1M und NVFP4-KV. Er bekommt aus der Aufnahme nur den Plan des Schedulers und die Blockauswahl der QSA. Drafts, Token und Zähler führt er selbst. Zusammen sind das 47 Anfragen in 13 Szenarien mit 2 422 geprüften Drafts, 958 davon angenommen.
+- **Je Schritt gleich, Bit für Bit:** die geprüften Drafts, die Token mit Logprobs, die Zähler auf der Karte, die GDN- und PLE-Zustände (SHA-256) und jede Ausgabe des Draft-Modells.
+- **Engine:** Auf 1×1M und NVFP4-KV plant der Scheduler des Ports die Schritte selbst. Jeder Schritt hat dieselben Token und Drafts wie in der Aufnahme.
+- **Server:** 2 500 aufgezeichnete Anfragen mit Drafts, ohne GPU, dazu die Seite `/metrics`.
+- **Startprüfung:** Die Kapazitäten und Grenzen stimmen mit den Zahlen überein, die die Referenz auf allen Routen ins Log schreibt.
+
+### 14.3 Was dabei auffiel
+
+1. **4×262K startet mit DFlash2 nicht**, weder in der Referenz noch im Port. Für vier Anfragen in voller Länge braucht es 628 Blöcke. Gemessen mit `--gpu-memory-utilization 0.95` und je Route mit den Bildeinstellungen ihres Profils:
+
+   | Route | nötig | Referenz in `safe` | Port, Server | Port startet |
+   |---|---:|---:|---:|---|
+   | 1×1M | 499 | 538 | 556 | ja |
+   | 2×524K | 542 | 539, lehnt ab | 556 | **ja** |
+   | 3×300K | 522 | 539 | 556 | ja |
+   | 4×262K | 628 | 538, lehnt ab | 555 | nein |
+
+   Der Port hat mehr Blöcke, weil er erweiterbare Segmente nutzt ([BEFUND-PHASE5.md](BEFUND-PHASE5.md) §23). Deshalb startet er auf 2×524K, wo die Referenz in `safe` abbricht. Der Server lief dort bisher nur an; Anfragen mit Drafts hat er auf dieser Route noch nicht beantwortet.
+2. **Größere Bilder kosten Blöcke.** Ohne die Bildeinstellungen des Profils misst der Server auf 4×262K nur 402 Blöcke statt 555, weil das Speicherprofil dann mit viel größeren Bildern rechnet. Dann lehnt er auch 2×524K und 3×300K ab, und 4×262K selbst ohne Draft-Modell. Wer den Server von Hand startet, muss `--mm-processor-kwargs` und `--limit-mm-per-prompt` wie der Launcher setzen. Dem Beispiel im [README](../../rust/README.md) fehlten sie; mit der neuen Prüfung wäre es nicht mehr gestartet. Es ist ergänzt und mit 681 Blöcken gestartet.
+3. **Ein Test fehlte für die Engine.** Die Tests des Runners bekommen ihren Plan aus der Aufnahme. Ein Fehler zwischen Scheduler und Runner, der Drafts zu oft auslässt, fiel ihnen nicht auf. Dafür gibt es jetzt zwei Tests, in denen die Engine selbst plant.
+
+### 14.4 Eingebaute Fehler
+
+26 Fehler, jeder einzeln eingebaut, dazu die unveränderten Quellen als Gegenprobe. **Alle fallen auf**, die Gegenproben bestehen. 16 stecken in Server, Textausgabe und Startprüfung und laufen ohne GPU, zehn in Runner und Engine. Beispiele:
+
+| Fehler | fällt auf in |
+|---|---|
+| `min_p` wird mit Drafts angenommen | 39 von 2 500 HTTP-Antworten |
+| Annahmequote je Schritt statt je Draft | 411 HTTP-Antworten |
+| Nach einem Stop-String bleiben die Draft-Zahlen stehen | 711 HTTP-Antworten |
+| Startprüfung zählt den Null-Block nicht | Kapazität auf 1×1M |
+| Ein Prompt-Stück gibt dem Draft-Modell keinen Kontext | `draft-short`, Schritt 11 |
+| Verworfene Drafts gelten als berechnet | Zähler im nächsten Schritt |
+| Zustand an der Blockgrenze wird nicht gesichert | `draft-window`, Schritt 9 |
+| Drafts werden zu oft ausgelassen | nur in den zwei neuen Engine-Tests |
+
+### 14.5 Prüfung
+
+Am 2026-12-25 auf ki-rig: 231 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 186 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber.
+
+HTTP-Vergleich über `run_http.sh`, beide Seiten in `safe` mit DFlash2 und fester Blockzahl, der Port mit `--allow-tight-kv`: 1×1M mit 510 Blöcken, 4×262K mit 399.
+
+**Noch offen** (Baustein 9, wenn nicht anders genannt):
+
+- Der Paritätssatz nach §4 des Plans, mit langen Prompts und mehreren Anfragen zugleich über den Server.
+- 2×524K, 3×300K, INT4 und NVFP4-KV mit Drafts über HTTP. Die Engine ist auf NVFP4-KV geprüft, die anderen drei Routen bisher nur in den Tests der Bausteine 6 und 7.
+- Bilder zusammen mit Drafts.
+- Verdrängen und Fortsetzen einer Anfrage mit Drafts. Der Scheduler ist dafür gegen die Referenz geprüft (§10), der Runner noch nicht.
+- Erzwungene Ausgabe mit Drafts. INT4 braucht sie für sein Streuungskriterium. Der Runner kann sie, `rustport-engine` übergibt noch keine Drafts.
+- Durchsatz mit Drafts ist nicht gemessen (Baustein 18).

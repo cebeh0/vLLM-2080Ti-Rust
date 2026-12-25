@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-25, Phase 6 nach Baustein 7 (Rejection-Sampler). Was der Port auf den Routen kann, hat sich seit dem Abschluss der Phase 5 nicht geändert, bis auf einen behobenen Fehler: Anfragen mit `top_logprobs: 15` und solche mit einem, zwei oder mehr als vier `logprob_token_ids` beendeten bisher die Engine ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §13.3). Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-25, Phase 6 nach Baustein 8 (Runner, Engine und Frontend). Neu ist, dass der Server mit DFlash2 im Modus `safe` läuft ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §14). Die Parität damit ist noch nicht gemessen; die Einstufungen unten gelten weiter ohne Spec-Decode. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 
@@ -15,7 +15,7 @@ Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der R
 
 ## Was allen Profilen noch fehlt
 
-Kein Profil läuft heute so, wie die Referenz es ausliefert: Es fehlen DFlash2 und der Modus `fast`. Gemessen ist der Port in `safe` ohne Spec-Decode. Für die sechs Profile für zwei Karten läuft er dort über den HTTP-Server `rustport-server`, mit Text und Bildern und mit denselben Anfragen wie an die Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §17 und §20).
+Kein Profil läuft heute so, wie die Referenz es ausliefert: Es fehlen der Modus `fast` und der Paritätslauf mit DFlash2. Gemessen ist der Port in `safe` ohne Spec-Decode. Für die sechs Profile für zwei Karten läuft er dort über den HTTP-Server `rustport-server`, mit Text und Bildern und mit denselben Anfragen wie an die Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §17 und §20).
 
 Was der Server kann:
 
@@ -28,7 +28,7 @@ Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 4
 
 Es fehlen noch:
 
-- **Phase 6:** DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen. Die Kernel dafür sind für alle 21 zugelassenen Kombinationen auf zwei Karten erfasst und gebaut ([BEFUND-PHASE6](BEFUND-PHASE6.md) §5), der Port nutzt sie noch nicht. CUDA-Graphen kann der Port aufnehmen und abspielen, bisher nur in einer Probe ohne das Modell (§8);
+- **Phase 6:** die Parität mit DFlash2 (alle 12 Profile nutzen es), die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen. In `safe` rechnet der Port mit DFlash2; auf 1×1M stimmen 61 HTTP-Antworten mit der Referenz überein ([BEFUND-PHASE6](BEFUND-PHASE6.md) §14), der volle Paritätssatz folgt in Baustein 9. Die Kernel für die übrigen Modi sind für alle zugelassenen Kombinationen auf zwei Karten erfasst und gebaut (§5), der Port nutzt sie noch nicht. CUDA-Graphen kann der Port aufnehmen und abspielen, bisher nur in einer Probe ohne das Modell (§8);
 - **Phase 7:** der Launcher, der `profiles/` liest.
 
 ## Geschwindigkeit
@@ -57,7 +57,7 @@ Das ausgelieferte 1×1M-Profil (`fast` mit DFlash2) erreicht mit der Referenz am
 
 Die drei Profile mit mehreren Anfragen rechnen mit denselben Gewichten und demselben KV wie das 1×1M-Profil. Ein Schritt mit mehreren Anfragen braucht aber andere Kernel-Spezialisierungen und den Scheduler. Beides ist seit Phase 5, Baustein 6 geprüft. Alle Paritätsläufe über HTTP haben auf beiden Seiten eine feste Blockzahl (550).
 
-**So wie ausgeliefert, mit DFlash2, startet die Referenz diese drei Profile auf dem Prüfrechner nur zum Teil:** Der KV-Cache fasst dort nicht alle Anfragen in voller Länge, und der Launcher bricht ab. Es starten nur 3×300K in `fast` und `safe`; 2×524K und 4×262K starten in keinem Modus ([BEFUND-PHASE6](BEFUND-PHASE6.md) §4). Der Port wird genauso prüfen, mit seiner eigenen Blockzahl, und ablehnen, was nicht passt (entschieden am 2026-12-24, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). Gebaut ist die Prüfung noch nicht.
+**So wie ausgeliefert, mit DFlash2, startet die Referenz diese drei Profile auf dem Prüfrechner nur zum Teil:** Der KV-Cache fasst dort nicht alle Anfragen in voller Länge, und der Launcher bricht ab. Es starten nur 3×300K in `fast` und `safe`; 2×524K und 4×262K starten in keinem Modus ([BEFUND-PHASE6](BEFUND-PHASE6.md) §4). Der Port prüft genauso, mit seiner eigenen Blockzahl (entschieden am 2026-12-24, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). In `safe` startet er mit DFlash2 auf 2×524K und 3×300K und lehnt 4×262K ab ([BEFUND-PHASE6](BEFUND-PHASE6.md) §14.3).
 
 ## 2 × T10 (TP2)
 
