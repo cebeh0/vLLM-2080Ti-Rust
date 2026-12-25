@@ -279,6 +279,51 @@ fn layout_with_a_draft_matches_the_reference_planner() {
     }
 }
 
+/// "GPU KV cache size" in the reference's server logs of Phase 6 (runs
+/// `p6-b1-*` and `p6-b8-tape*`), by the blocks of the pool; and from which
+/// block count on the launcher's check lets a route with several requests
+/// start.
+#[test]
+fn capacity_is_what_the_reference_logs() {
+    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let layout_of = |name: &str| {
+        let route = ROUTES.iter().find(|(own, _)| *own == name).unwrap().1;
+        let cfg = read_json(&golden_dir(RUN).join(name).join("config.json"));
+        KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings(&route, &cfg)).unwrap()
+    };
+    for (name, num_blocks, tokens) in [
+        ("1x1M", 510, 1_071_690),
+        ("1x1M", 520, 1_092_704),
+        ("1x1M", 527, 1_107_413),
+        ("1x1M", 538, 1_130_528),
+        ("2x524K", 399, 771_922),
+        ("3x300K", 399, 687_931),
+        ("3x300K", 536, 924_137),
+        ("4x262K", 399, 666_213),
+        ("4x262K", 400, 667_882),
+        ("1x420K-int4", 676, 1_256_283),
+    ] {
+        let plan = KvPlan::Shared { num_blocks };
+        let own = layout_of(name).capacity_tokens(plan).unwrap();
+        assert_eq!(own, tokens, "{name}: {num_blocks} blocks");
+    }
+    let compact = layout_of("1x208K-nvfp4kv");
+    assert_eq!(compact.capacity_tokens(KvPlan::Compact).unwrap(), 208_896);
+
+    for (name, needed) in [("2x524K", 542), ("3x300K", 522), ("4x262K", 628)] {
+        let layout = layout_of(name);
+        let check = |num_blocks| layout.check_concurrency(KvPlan::Shared { num_blocks });
+        check(needed).unwrap();
+        let refused = check(needed - 1).unwrap_err().to_string();
+        assert!(refused.contains("requests of full length"), "{refused}");
+    }
+    // One request at a time is not the check's business.
+    let alone = layout_of("1x1M");
+    alone
+        .check_concurrency(KvPlan::Shared { num_blocks: 100 })
+        .unwrap();
+}
+
 #[test]
 fn new_blocks_are_zeroed_with_the_draft_pages() {
     let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();

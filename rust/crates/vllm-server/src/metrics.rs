@@ -177,6 +177,38 @@ impl Metrics {
             "Count of successfully processed requests.",
             &finished,
         );
+        // Only an engine that decodes with drafts has places for them.
+        let drafts = &engine.totals.drafts;
+        if drafts.num_accepted_tokens_per_pos.is_empty() {
+            return page;
+        }
+        for (name, help, value) in [
+            (
+                "spec_decode_num_drafts",
+                "Number of spec decoding drafts.",
+                drafts.num_drafts,
+            ),
+            (
+                "spec_decode_num_draft_tokens",
+                "Number of draft tokens.",
+                drafts.num_draft_tokens,
+            ),
+            (
+                "spec_decode_num_accepted_tokens",
+                "Number of accepted tokens.",
+                drafts.num_accepted_tokens,
+            ),
+        ] {
+            counter(name, help, &[(labels.clone(), value)]);
+        }
+        let per_place: Vec<_> = (drafts.num_accepted_tokens_per_pos.iter().enumerate())
+            .map(|(place, count)| (format!("{labels},position=\"{place}\""), *count))
+            .collect();
+        counter(
+            "spec_decode_num_accepted_tokens_per_pos",
+            "Accepted tokens per draft position.",
+            &per_place,
+        );
         page
     }
 }

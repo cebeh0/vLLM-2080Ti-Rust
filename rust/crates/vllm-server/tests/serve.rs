@@ -2,7 +2,7 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Whole exchanges against the reference's server: 7500 requests to the
+//! Whole exchanges against the reference's server: 10000 requests to the
 //! completions, chat and tokenize routes, with the engine's part played from
 //! the recording (`kernels-aot/golden/http_server.py`, parts `serve-*`).
 //! Compared are what the engine gets, each piece of the answer together with
@@ -10,22 +10,25 @@
 
 mod common;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock, Mutex};
 
 use common::{config_of, in_parallel, lines, route, start, Exchange};
 use fancy_regex::Regex;
 use serde_json::{json, Value as Json};
-use vllm_core::{FinishReason, PrefillStats, StopReason};
+use vllm_core::{DraftMetrics, FinishReason, PrefillStats, StopReason};
 use vllm_model::sampler::SamplingParams;
-use vllm_runner::engine::{EngineCommand, EngineEvent, EngineInbox, EngineRequest, RequestOutput};
+use vllm_runner::engine::{
+    EngineCommand, EngineEvent, EngineInbox, EngineRequest, EngineStats, RequestOutput,
+};
 use vllm_runner::request::RouteSampling;
 use vllm_runner::runner::PromptLogprobs;
 use vllm_server::Service;
 
 static COUNTER: LazyLock<Regex> = LazyLock::new(|| {
-    let names = "prompt_tokens|generation_tokens|request_success";
-    let reason = r#"(?:.*finished_reason="(\w+)")?"#;
+    let names = "prompt_tokens|generation_tokens|request_success|spec_decode_\\w+";
+    let reason = r#"(?:.*(?:finished_reason|position)="(\w+)")?"#;
     Regex::new(&format!(
         r"(?m)^(vllm:(?:{names})_total)\{{{reason}.*\}} (.*)$"
     ))
@@ -85,6 +88,15 @@ fn output(o: &Json, id: String) -> RequestOutput {
             ranks: ints(&p["ranks"]),
         }),
         records: Vec::new(),
+        draft_metrics: o.get("drafts").map(|d| {
+            let counts = |name: &str| d[name].as_array().unwrap().iter().map(size).collect();
+            DraftMetrics {
+                histogram: counts("histogram"),
+                num_draft_tokens: size(&d["num_draft_tokens"]),
+                per_step_accepted: counts("per_step_accepted"),
+                per_step_drafted: counts("per_step_drafted"),
+            }
+        }),
     }
 }
 
@@ -118,12 +130,49 @@ fn params_differ(params: &SamplingParams, want: &Json) -> Option<String> {
 struct Server {
     service: Arc<Service>,
     inbox: EngineInbox,
+    /// What the scheduler counted so far.
+    stats: RefCell<EngineStats>,
 }
 
 impl Server {
     fn new(config: &str, first: &Json, route: &RouteSampling) -> Self {
         let (service, inbox) = start(config_of(config, first), route);
-        Self { service, inbox }
+        let mut stats = EngineStats::default();
+        if config == "drafts" {
+            stats.totals.drafts.num_accepted_tokens_per_pos = vec![0; 7];
+        }
+        // As the engine does when it has started.
+        let event = EngineEvent::Stats(stats.clone());
+        service.frontend().handle(event);
+        let stats = RefCell::new(stats);
+        Self {
+            service,
+            inbox,
+            stats,
+        }
+    }
+
+    /// The drafts of a step: how many each request had, and how many of them
+    /// it accepted.
+    fn count_drafts(&self, verified: &[Json]) {
+        let mut stats = self.stats.borrow_mut();
+        let drafts = &mut stats.totals.drafts;
+        for request in verified {
+            let accepted = size(&request[1]);
+            drafts.num_drafts += 1;
+            drafts.num_draft_tokens += size(&request[0]);
+            drafts.num_accepted_tokens += accepted;
+            for count in &mut drafts.num_accepted_tokens_per_pos[..accepted] {
+                *count += 1;
+            }
+        }
+        let event = EngineEvent::Stats(stats.clone());
+        self.service.frontend().handle(event);
+    }
+
+    fn metrics_page(&self) -> String {
+        let page = json!({"path": "/metrics", "body": "", "sent_headers": []});
+        Exchange::new(&self.service, "GET", &page).text()
     }
 
     /// The requests and aborts that reached the engine since the last call.
@@ -140,8 +189,7 @@ impl Server {
 
     /// The counters of `/metrics` that the outputs of the engine move.
     fn counters(&self) -> BTreeMap<(String, String), i64> {
-        let page = json!({"path": "/metrics", "body": "", "sent_headers": []});
-        let page = Exchange::new(&self.service, "GET", &page).text();
+        let page = self.metrics_page();
         COUNTER
             .captures_iter(&page)
             .map(|found| {
@@ -221,6 +269,9 @@ impl Server {
             self.service
                 .frontend()
                 .handle(EngineEvent::Outputs(outputs));
+            if let Some(verified) = step["verified"].as_array() {
+                self.count_drafts(verified);
+            }
             exchange.poll(number);
             let left = case["left"].as_u64() == Some(number);
             if left {
@@ -269,6 +320,30 @@ fn check_file(config: &str) {
         eprintln!("{text}\n");
     }
     assert!(failures.is_empty(), "{} exchanges differ", failures.len());
+}
+
+/// The answers of a server with a draft model: the counts of a request, those
+/// of `/metrics`, and the parameters that do not go with drafts.
+#[test]
+fn answers_with_drafts() {
+    check_file("drafts");
+}
+
+/// What `/metrics` says about drafts is what the reference's page says, and
+/// without a draft model it says nothing.
+#[test]
+fn metrics_page_with_drafts() {
+    let first = &lines("serve-drafts.jsonl", 2501)[0];
+    let created = Regex::new(r"(_created\{.*\}) .*").unwrap();
+    for (config, want) in [("drafts", first["page"].clone()), ("launcher", json!([]))] {
+        let page = Server::new(config, first, &route()).metrics_page();
+        let page = created.replace_all(&page, "$1 0");
+        let got: Vec<&str> = page
+            .lines()
+            .filter(|line| line.contains("vllm:spec_decode_"))
+            .collect();
+        assert_eq!(json!(got), want);
+    }
 }
 
 #[test]

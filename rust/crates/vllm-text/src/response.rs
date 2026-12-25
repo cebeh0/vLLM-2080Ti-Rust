@@ -8,9 +8,9 @@
 //! `entrypoints/serve/engine/protocol.py` and the `serving.py` of both
 //! routes).
 
-use serde::ser::{SerializeMap, SerializeSeq};
+use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
-use vllm_core::FinishReason;
+use vllm_core::{DraftMetrics, FinishReason};
 
 use crate::logprobs::{Logprob, Position};
 use crate::output::StopReason;
@@ -286,6 +286,94 @@ impl UsageInfo {
     /// no value.
     pub fn without_nulls(&self) -> impl Serialize + '_ {
         UsageWithoutNulls(self)
+    }
+}
+
+/// `metrics` of a response (`PerRequestMetrics`). The times are those of
+/// `--enable-per-request-metrics`, which no route sets; what is left are the
+/// request's drafts.
+#[derive(Debug, Clone, Copy)]
+pub struct PerRequestMetrics<'a> {
+    drafts: &'a DraftMetrics,
+    nulls: bool,
+}
+
+impl<'a> PerRequestMetrics<'a> {
+    /// Of the only answer of a request, if the engine counted its drafts.
+    pub fn new(drafts: Option<&'a DraftMetrics>) -> Option<Self> {
+        drafts.map(|drafts| Self {
+            drafts,
+            nulls: true,
+        })
+    }
+
+    /// As the last chunk of a stream shows it.
+    pub fn without_nulls(self) -> Self {
+        Self {
+            nulls: false,
+            ..self
+        }
+    }
+}
+
+/// `SpeculativeDecodingMetrics`, as `RequestSpecDecodeMetrics.to_dict` fills
+/// it.
+struct SpeculativeDecoding<'a>(PerRequestMetrics<'a>);
+
+/// Serializes the fields that have a value, and with `nulls` the others as
+/// `null`.
+macro_rules! optional_field {
+    ($s:expr, $nulls:expr, $name:expr, $value:expr) => {
+        match $value {
+            Some(value) => $s.serialize_field($name, &value)?,
+            None if $nulls => $s.serialize_field($name, &())?,
+            None => $s.skip_field($name)?,
+        }
+    };
+}
+
+impl Serialize for PerRequestMetrics<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("PerRequestMetrics", 6)?;
+        for time in [
+            "time_to_first_token_ms",
+            "generation_time_ms",
+            "queue_time_ms",
+            "mean_itl_ms",
+            "tokens_per_second",
+        ] {
+            optional_field!(s, self.nulls, time, None::<f64>);
+        }
+        s.serialize_field("speculative_decoding", &SpeculativeDecoding(*self))?;
+        s.end()
+    }
+}
+
+impl Serialize for SpeculativeDecoding<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let PerRequestMetrics { drafts, nulls } = self.0;
+        let steps: usize = drafts.histogram.iter().sum();
+        let accepted = drafts.histogram.iter().enumerate();
+        let accepted: usize = accepted.map(|(j, count)| j * count).sum();
+        let share = |of: usize| match of {
+            0 => 0.0,
+            of => accepted as f64 / of as f64,
+        };
+        let mut s = serializer.serialize_struct("SpeculativeDecodingMetrics", 9)?;
+        // The token after the drafts counts here.
+        s.serialize_field("mean_acceptance_length", &(1.0 + share(steps)))?;
+        s.serialize_field("draft_acceptance_rate", &share(drafts.num_draft_tokens))?;
+        s.serialize_field("acceptance_histogram", &drafts.histogram)?;
+        s.serialize_field("num_spec_steps", &steps)?;
+        s.serialize_field("num_accepted_draft_tokens", &accepted)?;
+        s.serialize_field("num_draft_tokens", &drafts.num_draft_tokens)?;
+        s.serialize_field("num_spec_tokens", &drafts.histogram.len().saturating_sub(1))?;
+        let detailed = !drafts.per_step_accepted.is_empty();
+        let accepted = detailed.then_some(&drafts.per_step_accepted);
+        optional_field!(s, nulls, "per_step_accepted", accepted);
+        let drafted = detailed.then_some(&drafts.per_step_drafted);
+        optional_field!(s, nulls, "per_step_drafted", drafted);
+        s.end()
     }
 }
 

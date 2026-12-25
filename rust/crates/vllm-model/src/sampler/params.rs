@@ -259,6 +259,18 @@ impl SamplingParams {
         Ok(())
     }
 
+    /// What a request must not ask for with speculative decoding
+    /// (`_validate_spec_decode`).
+    pub fn verify_spec_decode(&self) -> Checked<()> {
+        if self.min_p > SAMPLING_EPS || !self.logit_bias.is_empty() {
+            return Err(ClientError::new(
+                "The min_p and logit_bias sampling parameters are not yet supported with \
+                 speculative decoding.",
+            ));
+        }
+        Ok(())
+    }
+
     /// The vocabulary checks of `verify` (`_validate_logprobs`,
     /// `_validate_logit_bias`, `_validate_stop_token_ids`,
     /// `_validate_allowed_token_ids`) for a model with `vocab_size` entries

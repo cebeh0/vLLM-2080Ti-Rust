@@ -219,12 +219,7 @@ fn an_engine_that_returns_nonsense() {
     let output = RequestOutput {
         request_id: request.id.clone(),
         new_token_ids: vec![5, -1],
-        finish_reason: None,
-        stop_reason: None,
-        prefill_stats: None,
-        logprobs: Vec::new(),
-        prompt_logprobs: None,
-        records: Vec::new(),
+        ..RequestOutput::default()
     };
     service
         .frontend()
@@ -254,11 +249,7 @@ fn a_request_that_the_engine_gives_up() {
             request_id: request.id.clone(),
             new_token_ids: Vec::new(),
             finish_reason: Some(reason),
-            stop_reason: None,
-            prefill_stats: None,
-            logprobs: Vec::new(),
-            prompt_logprobs: None,
-            records: Vec::new(),
+            ..RequestOutput::default()
         };
         service
             .frontend()
@@ -314,9 +305,7 @@ fn metrics_follow_the_engine() {
             num_cached_tokens: 2,
             num_cache_creation_tokens: 3,
         }),
-        logprobs: Vec::new(),
-        prompt_logprobs: None,
-        records: Vec::new(),
+        ..RequestOutput::default()
     };
     frontend.handle(EngineEvent::Outputs(vec![output.clone()]));
     // A request that is gone does not count anymore.

@@ -195,7 +195,7 @@ impl RankSetup<'_> {
 
     /// What shapes the KV cache of rank `tp`: the route, and the draft
     /// model.
-    fn kv_settings(&self, tp: TpRank) -> Result<KvSettings> {
+    pub fn kv_settings(&self, tp: TpRank) -> Result<KvSettings> {
         Ok(KvSettings {
             spec: self
                 .draft
@@ -372,11 +372,6 @@ impl RankSetup<'_> {
             comm,
             dcp,
         };
-        if self.draft.is_some() && matches!(blocks, KvBlockCount::Measured { .. }) {
-            return Err(Error::new(
-                "the memory profile runs no draft model: its KV pool needs a fixed block count",
-            ));
-        }
         let (plan, profile) = match (self.route.kv_plan, blocks, init) {
             (plan, KvBlockCount::Route, _) => (plan, None),
             (KvPlan::Shared { .. }, KvBlockCount::Fixed(num_blocks), _) => {
@@ -490,7 +485,8 @@ struct MeasureInputs<'a, 'm, 'w, 'c> {
 /// enough for [`Runner::profile_run`] (with the compact plan on its own
 /// pools, whose sizes are fixed) runs it, and the blocks are what
 /// the requested memory leaves after the memory taken since `init` and the
-/// run's peak above what stayed allocated (`memory_profiling`). The
+/// run's peak above what stayed allocated (`memory_profiling`). With a draft
+/// model the run also drafts. The
 /// profile pool's own bytes come off the peak: the pool the rank then gets
 /// takes their place. No CUDA graphs are captured (the routes run eager),
 /// so none are estimated.

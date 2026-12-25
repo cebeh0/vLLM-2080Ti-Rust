@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use common::{assert_error, golden, ids, in_parallel, lines, tokenizer};
 use serde_json::{json, Value as Json};
-use vllm_core::{FinishReason, PrefillStats, StopReason};
+use vllm_core::{DraftMetrics, FinishReason, PrefillStats, StopReason};
 use vllm_text::logprobs::{Position, PromptLogprobRows};
 use vllm_text::response::{
     chat_finish_reason, ChatCompletionLogProbs, CompletionLogProbs, CompletionTokenUsageInfo,
@@ -101,6 +101,7 @@ fn engine_output(o: &Json) -> EngineOutput {
             num_cached_tokens: size(&p[0]),
             num_cache_creation_tokens: size(&p[1]),
         }),
+        draft_metrics: None,
     }
 }
 
@@ -346,6 +347,7 @@ fn detokenizer() {
                         logprobs: Vec::new(),
                         prompt_logprobs: None,
                         prefill_stats: None,
+                        draft_metrics: None,
                     }]);
                     let (_, output) = done.outputs.into_iter().next().unwrap();
                     output.outputs.into_iter().next().unwrap().text
@@ -451,4 +453,51 @@ fn refused_requests_leave_nothing() {
     assert_eq!(processor.reject("1_r").as_deref(), Some("r"));
     assert!(!processor.has_unfinished_requests());
     assert_eq!(processor.abort("r"), (Vec::new(), None));
+}
+
+/// A request's drafts come with its last piece, also when that is put
+/// together with earlier ones (`RequestOutput.add`), unless a stop string
+/// ended it: then the engine's own end is still to come.
+#[test]
+fn drafts_come_with_the_last_piece() {
+    let drafts = DraftMetrics {
+        histogram: vec![0, 0, 1, 0, 0, 0, 0, 0],
+        num_draft_tokens: 7,
+        per_step_accepted: vec![2],
+        per_step_drafted: vec![7],
+    };
+    let output = |tokens: &[u32], last: bool| EngineOutput {
+        request_id: "r".to_owned(),
+        new_token_ids: tokens.to_vec(),
+        finish_reason: last.then_some(FinishReason::Length),
+        stop_reason: None,
+        logprobs: Vec::new(),
+        prompt_logprobs: None,
+        prefill_stats: None,
+        draft_metrics: last.then(|| drafts.clone()),
+    };
+    let text = tokenizer().encode("one two three", false).unwrap();
+    let (first, rest) = text.split_at(1);
+    for stop in [None, Some("two")] {
+        let mut processor = OutputProcessor::new(tokenizer().clone());
+        let params = OutputParams {
+            stream: true,
+            stop: stop.into_iter().map(str::to_owned).collect(),
+            ..OutputParams::default()
+        };
+        processor.add_request("r", &[1, 2], &params);
+        let mut pieces = processor.process(vec![output(first, false)]).outputs;
+        assert_eq!(pieces[0].1.outputs[0].draft_metrics, None);
+        pieces.extend(
+            processor
+                .process(vec![output(rest, stop.is_none())])
+                .outputs,
+        );
+        let mut pieces = pieces.into_iter().map(|(_, piece)| piece);
+        let mut whole = pieces.next().unwrap();
+        pieces.for_each(|piece| whole.merge(piece));
+        assert!(whole.finished);
+        let want = stop.is_none().then_some(&drafts);
+        assert_eq!(whole.outputs[0].draft_metrics.as_ref(), want);
+    }
 }

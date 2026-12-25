@@ -246,6 +246,9 @@ pub(crate) fn process_inputs(
     service.frontend.check_alive()?;
     let route = &service.route;
     params.verify(route.vocab_size())?;
+    if service.config.speculative_decoding {
+        params.verify_spec_decode()?;
+    }
     if params.thinking_token_budget.is_some() && !service.config.parsers.reasoning {
         return Err(ClientError::new(
             "thinking_token_budget is set but reasoning_config is not configured. Please set \

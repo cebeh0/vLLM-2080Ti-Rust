@@ -9,8 +9,9 @@
 
 use std::path::PathBuf;
 
+use vllm_core::DraftMetricsLevel;
 use vllm_media::load::Settings;
-use vllm_runner::rank::RouteFiles;
+use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS};
 use vllm_runner::route::Route;
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{loads, Dict, Value};
@@ -24,8 +25,14 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE
     [--tool-call-parser qwen4 --enable-auto-tool-choice] [--enable-prompt-tokens-details]
     [--default-chat-template-kwargs JSON] [--limit-mm-per-prompt JSON]
     [--mm-processor-kwargs JSON] [--skip-mm-profiling] [--allowed-media-domains DOMAIN...]
+    [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
+    [--allow-tight-kv]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
+The speculative config is the launcher's for DFlash2, {\"method\":\"dflash\",\"model\":DIR,
+\"num_speculative_tokens\":7,...}; the kernels must be those of the route with drafts.
+A route with more than one request at a time starts only if the KV cache holds all of them at
+full length, unless --allow-tight-kv is given.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT,
 the key to VLLM_API_KEY. The limits for loading images are the reference's variables
 (VLLM_IMAGE_FETCH_TIMEOUT, VLLM_MAX_IMAGE_PIXELS and so on). Unless PYTORCH_ALLOC_CONF or
@@ -43,6 +50,16 @@ pub enum KvMemory {
     Bytes(u64),
 }
 
+/// `--speculative-config` of the routes with DFlash2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftArgs {
+    pub model_dir: PathBuf,
+    /// `num_speculative_tokens`.
+    pub num_tokens: usize,
+    /// `--per-request-spec-decode-metrics`.
+    pub metrics: DraftMetricsLevel,
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerArgs {
     pub route: Route,
@@ -58,6 +75,10 @@ pub struct ServerArgs {
     pub allowed_origins: Vec<String>,
     pub kv_memory: KvMemory,
     pub long_prefill_token_threshold: usize,
+    pub draft: Option<DraftArgs>,
+    /// The server starts even if its KV cache cannot hold every request at
+    /// full length.
+    pub allow_tight_kv: bool,
     pub parsers: ParserConfig,
     pub enable_prompt_tokens_details: bool,
     pub default_chat_template_kwargs: Dict,
@@ -129,6 +150,9 @@ struct Given {
     utilization: Option<f64>,
     kv_bytes: Option<u64>,
     long_prefill_token_threshold: usize,
+    spec: Option<SpecConfig>,
+    draft_metrics: DraftMetricsLevel,
+    allow_tight_kv: bool,
     reasoning_parser: bool,
     tool_parser: bool,
     auto_tool_choice: bool,
@@ -147,6 +171,7 @@ impl Given {
             "--enable-auto-tool-choice" => self.auto_tool_choice = true,
             "--enable-prompt-tokens-details" => self.prompt_tokens_details = true,
             "--skip-mm-profiling" => self.skip_mm_profiling = true,
+            "--allow-tight-kv" => self.allow_tight_kv = true,
             _ => return false,
         }
         true
@@ -185,6 +210,15 @@ impl Given {
             "--kv-cache-memory-bytes" => self.kv_bytes = Some(byte_count(flag, &first()?)?),
             "--long-prefill-token-threshold" => {
                 self.long_prefill_token_threshold = number(flag, &first()?)?;
+            }
+            "--speculative-config" => self.spec = Some(SpecConfig::parse(&first()?)?),
+            "--per-request-spec-decode-metrics" => {
+                self.draft_metrics = match first()?.as_str() {
+                    "none" => DraftMetricsLevel::None,
+                    "summary" => DraftMetricsLevel::Summary,
+                    "detailed" => DraftMetricsLevel::Detailed,
+                    other => return Err(format!("{flag} {other:?}: none, summary or detailed")),
+                };
             }
             "--reasoning-parser" => self.reasoning_parser = known_parser(flag, &first()?)?,
             "--tool-call-parser" => self.tool_parser = known_parser(flag, &first()?)?,
@@ -236,6 +270,23 @@ impl Given {
             api_keys.extend(env("VLLM_API_KEY"));
         }
         api_keys.retain(|key| !key.is_empty());
+        let devices = self.devices.unwrap_or_else(|| vec![0, 1]);
+        let draft = match self.spec {
+            None => None,
+            Some(spec) => {
+                if spec.tp_size.is_some_and(|size| size != devices.len()) {
+                    return Err(format!(
+                        "--speculative-config: the draft model runs on the target's {} devices",
+                        devices.len()
+                    ));
+                }
+                Some(DraftArgs {
+                    model_dir: spec.model,
+                    num_tokens: spec.num_tokens,
+                    metrics: self.draft_metrics,
+                })
+            }
+        };
         let strict = env("VLLM_ENFORCE_STRICT_TOOL_CALLING");
         let strict_tools = strict.map_or(true, |on| {
             matches!(on.to_lowercase().as_str(), "true" | "1")
@@ -247,7 +298,7 @@ impl Given {
                 triton_aot: triton_aot.into(),
                 humming_aot: humming_aot.into(),
             },
-            devices: self.devices.unwrap_or_else(|| vec![0, 1]),
+            devices,
             host: self.host,
             port: self.port.unwrap_or(8000),
             model,
@@ -260,6 +311,8 @@ impl Given {
                 None => KvMemory::Utilization(self.utilization.unwrap_or(0.92)),
             },
             long_prefill_token_threshold: self.long_prefill_token_threshold,
+            draft,
+            allow_tight_kv: self.allow_tight_kv,
             parsers: ParserConfig {
                 reasoning: self.reasoning_parser,
                 // Without `--enable-auto-tool-choice` the reference does not
@@ -276,6 +329,66 @@ impl Given {
                 .unwrap_or_else(|| serde_json::json!({})),
             allowed_media_domains: self.media_domains,
             media_loading: Settings::from_env(&env)?,
+        })
+    }
+}
+
+/// What `--speculative-config` says.
+#[derive(Debug)]
+struct SpecConfig {
+    model: PathBuf,
+    num_tokens: usize,
+    /// `draft_tensor_parallel_size`; the draft runs on all ranks of the
+    /// target.
+    tp_size: Option<usize>,
+}
+
+impl SpecConfig {
+    /// The launcher's config for DFlash2 (`build_generated_speculative_config`).
+    /// The port has one way to draft: another value than the launcher's is
+    /// refused.
+    fn parse(text: &str) -> Result<Self, String> {
+        let fail = |what: String| format!("--speculative-config: {what}");
+        let given: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(text).map_err(|_| fail(format!("not a JSON object: {text}")))?;
+        let only = [
+            ("method", serde_json::json!("dflash")),
+            ("num_speculative_tokens", serde_json::json!(DFLASH_DRAFTS)),
+            ("draft_decode_context_parallel_size", serde_json::json!(1)),
+            (
+                "draft_load_config",
+                serde_json::json!({"load_format": "safetensors"}),
+            ),
+            ("attention_backend", serde_json::json!("TRITON_ATTN")),
+            ("kv_cache_dtype", serde_json::json!("float16")),
+            ("draft_sample_method", serde_json::json!("greedy")),
+        ];
+        let (mut model, mut tp_size) = (None, None);
+        for (key, value) in &given {
+            match key.as_str() {
+                "model" => model = value.as_str().map(PathBuf::from),
+                "draft_tensor_parallel_size" => {
+                    let size = value.as_u64().and_then(|n| usize::try_from(n).ok());
+                    tp_size = Some(size.ok_or_else(|| fail(format!("{key} is {value}")))?);
+                }
+                _ => match only.iter().find(|(own, _)| own == key) {
+                    Some((_, own)) if own == value => {}
+                    Some((_, own)) => {
+                        return Err(fail(format!("{key} is {value}, the routes have {own}")))
+                    }
+                    None => return Err(fail(format!("unknown field {key:?}"))),
+                },
+            }
+        }
+        for needed in ["method", "num_speculative_tokens"] {
+            if !given.contains_key(needed) {
+                return Err(fail(format!("{needed} is missing")));
+            }
+        }
+        Ok(Self {
+            model: model.ok_or_else(|| fail("no directory of a draft model".into()))?,
+            num_tokens: DFLASH_DRAFTS as usize,
+            tp_size,
         })
     }
 }
@@ -376,6 +489,8 @@ mod tests {
         assert_eq!(args.allowed_origins, ["*"]);
         assert_eq!(args.kv_memory, KvMemory::Utilization(0.92));
         assert_eq!(args.long_prefill_token_threshold, 0);
+        assert_eq!(args.draft, None);
+        assert!(!args.allow_tight_kv);
         assert!(args.api_keys.is_empty());
         assert!(!args.parsers.reasoning && !args.parsers.tools);
         assert!(args.parsers.strict_tools);
@@ -419,6 +534,48 @@ mod tests {
         let size = &args.mm_processor_kwargs["size"];
         assert_eq!(size["longest_edge"], 1_048_576);
         assert_eq!(args.allowed_media_domains, ["a.test", "b.test"]);
+    }
+
+    #[test]
+    fn takes_the_launchers_draft_model() {
+        // What the launcher makes of a DFlash2 profile.
+        let config = "{\"method\":\"dflash\",\"num_speculative_tokens\":7,\
+                      \"draft_tensor_parallel_size\":2,\"draft_decode_context_parallel_size\":1,\
+                      \"draft_load_config\":{\"load_format\":\"safetensors\"},\"model\":\"/d\",\
+                      \"attention_backend\":\"TRITON_ATTN\",\"kv_cache_dtype\":\"float16\",\
+                      \"draft_sample_method\":\"greedy\"}";
+        let line = format!(
+            "{DIRS} --speculative-config {config} --per-request-spec-decode-metrics detailed \
+             --allow-tight-kv"
+        );
+        let args = parse(&line, &[]).unwrap();
+        let expected = DraftArgs {
+            model_dir: "/d".into(),
+            num_tokens: 7,
+            metrics: DraftMetricsLevel::Detailed,
+        };
+        assert_eq!(args.draft, Some(expected));
+        assert!(args.allow_tight_kv);
+        for (from, to) in [
+            ("dflash", "mtp"),
+            (":7", ":5"),
+            ("size\":2", "size\":1"),
+            ("size\":1", "size\":2"),
+            ("TRITON_ATTN", "FLASH_ATTN"),
+            ("float16", "int8"),
+            ("greedy", "sample"),
+            ("safetensors", "dummy"),
+            ("\"model\":\"/d\",", ""),
+            ("\"method\":\"dflash\",", ""),
+            ("\"model\"", "\"max_model_len\":1,\"model\""),
+        ] {
+            let other = config.replacen(from, to, 1);
+            assert_ne!(other, config);
+            assert!(
+                parse(&format!("{DIRS} --speculative-config {other}"), &[]).is_err(),
+                "{other}"
+            );
+        }
     }
 
     #[test]
@@ -485,6 +642,8 @@ mod tests {
             "--enable-prompt-tokens-details=1",
             "--served-model-name --port 1",
             "--speculative-config {}",
+            "--speculative-config 7",
+            "--per-request-spec-decode-metrics all",
             "--limit-mm-per-prompt 4",
             "--limit-mm-per-prompt {\"image\":-1}",
             "--limit-mm-per-prompt {\"smell\":1}",

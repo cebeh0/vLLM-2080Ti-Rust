@@ -68,7 +68,7 @@ use vllm_runner::engine_parity::{
 use vllm_runner::images::ImageSettings;
 use vllm_runner::kv_cache::{KvLayout, KvPlan, KvSettings};
 use vllm_runner::plan::RankMessage;
-use vllm_runner::rank::{KvBlockCount, KvSizing, RankSetup};
+use vllm_runner::rank::{DraftSetup, KvBlockCount, KvSizing, RankSetup, DFLASH_DRAFTS};
 use vllm_runner::route::{Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV};
 use vllm_runner::runner::{
     profile_request_lens, profile_run_blocks, PromptLogprobs, RunnerConfig, SampledRow, StepPlan,
@@ -190,7 +190,7 @@ fn scheduler_settings_follow_the_runner_layout() {
                 );
             }
         }
-        let ours = scheduler_config(&route, 0, None).unwrap();
+        let ours = scheduler_config(&route, 0, None, None).unwrap();
         let theirs = golden_scheduler_config(&cfg, 0);
         assert_eq!(
             (
@@ -1199,7 +1199,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
                 };
                 let (kv, settings) = kv_cache_config(&layout, plan)?;
                 let scheduler = Scheduler::new(
-                    scheduler_config(&route, usize_of(&golden["threshold"]), None)?,
+                    scheduler_config(&route, usize_of(&golden["threshold"]), None, None)?,
                     kv,
                     &settings,
                 )
@@ -1314,56 +1314,86 @@ const IMAGES: ImageSettings = ImageSettings {
 
 #[test]
 fn ranks_measure_their_kv_blocks() {
+    measured_blocks("ranks_measure_their_kv_blocks", false);
+}
+
+/// With the draft model, whose steps run in the profile, too. The reference
+/// counts 538 to 539 blocks on these routes in mode `safe`
+/// (docs/rust-port/BEFUND-PHASE6.md, section 4).
+#[test]
+fn ranks_measure_their_kv_blocks_beside_a_draft() {
+    measured_blocks("ranks_measure_their_kv_blocks_beside_a_draft", true);
+}
+
+fn measured_blocks(name: &str, with_draft: bool) {
     let _gpus = support::gpus();
-    let lines = run_ranks(
-        WORLD,
-        &test_args("ranks_measure_their_kv_blocks"),
-        |group| {
-            load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
-            // As the server does.
-            cuda::default_to_expandable_segments()?;
-            let mut lines = Vec::new();
-            for route in [FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X] {
-                let files = route_files(&route);
-                let ckpt = Checkpoint::open(&files.model_dir)?;
-                let config = TextConfig::from_checkpoint(&files.model_dir)?;
-                let setup = RankSetup {
-                    files: &files,
-                    ckpt: &ckpt,
-                    config: &config,
-                    group,
-                    devices: &DEVICES,
-                    route,
-                    images: Some(IMAGES),
-                    draft: None,
+    let routes = match with_draft {
+        false => [(FP8_KV, 0), (FP8_KV_2X, 0), (FP8_KV_3X, 0), (FP8_KV_4X, 0)],
+        true => [
+            (FP8_KV_1X, 538),
+            (FP8_KV_2X, 539),
+            (FP8_KV_3X, 539),
+            (FP8_KV_4X, 538),
+        ],
+    };
+    let lines = run_ranks(WORLD, &test_args(name), |group| {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        // As the server does.
+        cuda::default_to_expandable_segments()?;
+        let draft = match with_draft {
+            false => None,
+            true => Some(DraftSetup::open(&common::draft_model_dir(), DFLASH_DRAFTS)?),
+        };
+        let mut lines = Vec::new();
+        for (route, with_drafts) in routes {
+            let files = route_files(&route);
+            let ckpt = Checkpoint::open(&files.model_dir)?;
+            let config = TextConfig::from_checkpoint(&files.model_dir)?;
+            let setup = RankSetup {
+                files: &files,
+                ckpt: &ckpt,
+                config: &config,
+                group,
+                devices: &DEVICES,
+                route,
+                images: Some(IMAGES),
+                draft: draft.as_ref(),
+            };
+            let measured = KvBlockCount::Measured {
+                gpu_memory_utilization: GPU_UTIL,
+            };
+            let line = setup.with_sized_runner(measured, |runner, sizing| {
+                let KvPlan::Shared { num_blocks } = sizing.plan else {
+                    return Err(Error::new("a measured pool that is not shared"));
                 };
-                let measured = KvBlockCount::Measured {
-                    gpu_memory_utilization: GPU_UTIL,
+                // The pool the rank got, and the reference's.
+                let theirs = match route.kv_plan {
+                    _ if with_draft => with_drafts,
+                    KvPlan::Shared { num_blocks } => num_blocks,
+                    KvPlan::Compact => return Err(Error::new("a route without a shared pool")),
                 };
-                let line = setup.with_sized_runner(measured, |runner, sizing| {
-                    let KvPlan::Shared { num_blocks } = sizing.plan else {
-                        return Err(Error::new("a measured pool that is not shared"));
-                    };
-                    // The pool the rank got, and the reference's.
-                    let KvPlan::Shared { num_blocks: theirs } = route.kv_plan else {
-                        return Err(Error::new("a route without a shared pool"));
-                    };
-                    assert_eq!(runner.kv_cache().plan(), sizing.plan);
-                    // The profile's step fits beside the pool it left.
-                    runner.profile_run(&IMAGES.profile(&route)?)?;
-                    assert_eq!(runner.num_embedded_images(), 0);
-                    Ok(format!(
-                        "{} rank {}: {num_blocks} blocks (reference {theirs}); {}",
-                        route.name,
-                        group.rank(),
-                        sizing_line(sizing)
-                    ))
-                })?;
-                lines.push(line);
-            }
-            group.all_gather_strings(&lines)
-        },
-    )
+                assert_eq!(runner.kv_cache().plan(), sizing.plan);
+                // The profile's step fits beside the pool it left.
+                runner.profile_run(&IMAGES.profile(&route)?)?;
+                assert_eq!(runner.num_embedded_images(), 0);
+                let layout = runner.kv_cache().layout();
+                let all_fit = layout.check_concurrency(sizing.plan).is_ok();
+                Ok(format!(
+                    "{} rank {}: {num_blocks} blocks (reference {theirs}) for {} tokens, \
+                         {} x {} {}; {}",
+                    route.name,
+                    group.rank(),
+                    layout.capacity_tokens(sizing.plan)?,
+                    route.max_num_seqs,
+                    route.max_model_len,
+                    if all_fit { "fit" } else { "do not fit" },
+                    sizing_line(sizing)
+                ))
+            })?;
+            lines.push(line);
+        }
+        group.all_gather_strings(&lines)
+    })
     .unwrap();
     for line in lines.concat() {
         eprintln!("{line}");

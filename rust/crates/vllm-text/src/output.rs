@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use vllm_core::{FinishReason, PrefillStats, StopReason as EngineStop};
+use vllm_core::{DraftMetrics, FinishReason, PrefillStats, StopReason as EngineStop};
 
 use crate::detokenizer::Detokenizer;
 use crate::error::ClientError;
@@ -82,6 +82,8 @@ pub struct EngineOutput {
     pub prompt_logprobs: Option<PromptLogprobRows>,
     /// Comes with the request's first output.
     pub prefill_stats: Option<PrefillStats>,
+    /// Comes with the request's last output, if the engine counts drafts.
+    pub draft_metrics: Option<DraftMetrics>,
 }
 
 /// Why a request stopped, beyond the finish reason (`stop_reason`): nothing
@@ -111,6 +113,9 @@ pub struct CompletionOutput {
     pub logprobs: Option<Vec<Position>>,
     pub finish_reason: Option<FinishReason>,
     pub stop_reason: Option<StopReason>,
+    /// The answer's drafts, with its last piece. An answer that a stop string
+    /// ended has none: the engine did not end it.
+    pub draft_metrics: Option<DraftMetrics>,
 }
 
 /// What a request's reader gets (`RequestOutput`).
@@ -145,6 +150,9 @@ impl RequestOutput {
             }
             own.finish_reason = piece.finish_reason;
             own.stop_reason = piece.stop_reason;
+            if piece.draft_metrics.is_some() {
+                own.draft_metrics = piece.draft_metrics;
+            }
         }
     }
 }
@@ -176,6 +184,7 @@ struct Answer {
     logprobs: LogprobsProcessor,
     num_cached_tokens: usize,
     num_cache_creation_tokens: usize,
+    draft_metrics: Option<DraftMetrics>,
     /// Tokens handed out.
     sent: usize,
 }
@@ -235,6 +244,7 @@ impl OutputProcessor {
                 logprobs: LogprobsProcessor::new(self.tokenizer.clone(), params),
                 num_cached_tokens: 0,
                 num_cache_creation_tokens: 0,
+                draft_metrics: None,
                 sent: 0,
             };
             self.answers.insert(id.clone(), answer);
@@ -260,6 +270,9 @@ impl OutputProcessor {
                 answer.num_cached_tokens = stats.num_cached_tokens;
                 answer.num_cache_creation_tokens = stats.num_cache_creation_tokens;
                 processed.prompt_tokens += stats.num_prompt_tokens;
+            }
+            if output.draft_metrics.is_some() {
+                answer.draft_metrics = output.draft_metrics;
             }
             processed.generation_tokens += output.new_token_ids.len();
             let mut finish_reason = output.finish_reason;
@@ -345,6 +358,7 @@ impl OutputProcessor {
             logprobs: answer.logprobs.take_sampled(),
             finish_reason,
             stop_reason,
+            draft_metrics: answer.draft_metrics.take().filter(|_| finished),
         };
         answer.sent = num_tokens;
         let mut output = RequestOutput {

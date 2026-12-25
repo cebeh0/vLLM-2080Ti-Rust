@@ -718,6 +718,12 @@ impl KvLayout {
             .map_or(0, |s| usize::try_from(s.num_tokens).unwrap_or(0))
     }
 
+    /// `num_lookahead_tokens`: the places the draft model writes behind the
+    /// tokens of a step, one per draft and one more.
+    pub fn num_lookahead_tokens(&self) -> i64 {
+        self.spec.map_or(0, |s| s.num_tokens + 1)
+    }
+
     /// How group `g` grows in the steps of the runner's own block pools
     /// ([`crate::blocks`]): the main group by blocks of
     /// `block_size * dcp_size` tokens (`resolve_dcp_kv_block_size`).
@@ -855,6 +861,41 @@ impl KvLayout {
         (0..self.groups.len())
             .map(|g| self.max_blocks_per_request(g))
             .sum()
+    }
+
+    /// The tokens the pools of `plan` hold in requests of `max_model_len`
+    /// (`get_kv_cache_capacity`, the reference's "GPU KV cache size"). A
+    /// shared pool counts its null block, pools per group do not.
+    pub fn capacity_tokens(&self, plan: KvPlan) -> Result<i64> {
+        let requests = match plan {
+            KvPlan::Shared { num_blocks } => num_blocks as f64 / self.blocks_per_request() as f64,
+            KvPlan::Compact => (self.pools(plan)?.iter().enumerate())
+                .map(|(g, pool)| (pool.blocks - 1) as f64 / self.max_blocks_per_request(g) as f64)
+                .fold(f64::INFINITY, f64::min),
+        };
+        Ok((requests * self.max_model_len as f64) as i64)
+    }
+
+    /// The launcher's check after a start (`validate_configured_kv_concurrency`):
+    /// with more than one request at a time, all of them must fit at
+    /// `max_model_len`.
+    pub fn check_concurrency(&self, plan: KvPlan) -> Result<()> {
+        if self.max_num_seqs <= 1 {
+            return Ok(());
+        }
+        let total = self.capacity_tokens(plan)?;
+        let required = i64::try_from(self.max_num_seqs)
+            .ok()
+            .and_then(|n| n.checked_mul(self.max_model_len))
+            .ok_or_else(|| Error::new("max_num_seqs too large"))?;
+        if total < required {
+            return Err(Error::new(format!(
+                "the KV cache holds {total} tokens in requests of full length, {} x {} = \
+                 {required} are needed: fewer or shorter requests, or more memory for the KV cache",
+                self.max_num_seqs, self.max_model_len
+            )));
+        }
+        Ok(())
     }
 
     /// The blocks the runner's own pools give a request for its first

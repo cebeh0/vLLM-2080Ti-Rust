@@ -9,13 +9,14 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use serde::Serialize;
-use vllm_core::FinishReason;
+use vllm_core::{DraftMetrics, FinishReason};
 use vllm_text::logprobs::Position;
 use vllm_text::output::{CompletionOutput, StopReason};
 use vllm_text::params::TokenizeRequest;
 use vllm_text::pyjson::Value;
 use vllm_text::response::{
-    CompletionLogProbs, LogprobStyle, PromptLogprobs, PromptTokenUsageInfo, UsageInfo,
+    CompletionLogProbs, LogprobStyle, PerRequestMetrics, PromptLogprobs, PromptTokenUsageInfo,
+    UsageInfo,
 };
 use vllm_text::{ClientError, RequestOutput, TokenizeParams, Tokenizer};
 
@@ -389,6 +390,11 @@ impl Answer {
             }
         }
         let cached = outputs.last().map(|output| output.num_cached_tokens);
+        // The drafts belong to one answer.
+        let drafts = match outputs {
+            [output] => only_drafts(output),
+            _ => None,
+        };
         Ok(json::response(&Completion {
             id: &self.id,
             object: "text_completion",
@@ -400,7 +406,7 @@ impl Answer {
             usage: self.usage(completion_tokens, cached),
             kv_transfer_params: (),
             ec_transfer_params: (),
-            metrics: (),
+            metrics: PerRequestMetrics::new(drafts),
         }))
     }
 
@@ -417,6 +423,14 @@ impl Answer {
                 }),
             ..UsageInfo::new(prompt_tokens, completion_tokens)
         }
+    }
+}
+
+/// The drafts of a request with one answer.
+pub(crate) fn only_drafts(output: &RequestOutput) -> Option<&DraftMetrics> {
+    match &output.outputs[..] {
+        [answer] => answer.draft_metrics.as_ref(),
+        _ => None,
     }
 }
 
@@ -438,7 +452,7 @@ struct Completion<'a> {
     usage: UsageInfo,
     kv_transfer_params: (),
     ec_transfer_params: (),
-    metrics: (),
+    metrics: Option<PerRequestMetrics<'a>>,
 }
 
 #[derive(Serialize)]
@@ -492,6 +506,8 @@ struct UsageChunk<'a, U> {
     choices: [(); 0],
     usage: U,
     system_fingerprint: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<PerRequestMetrics<'a>>,
 }
 
 /// `completion_stream_generator`.
@@ -505,6 +521,8 @@ struct CompletionEvents {
     streams: Vec<StreamState>,
     /// Of the first output.
     cached: Option<usize>,
+    /// Of the last output, if the request has one answer.
+    drafts: Option<DraftMetrics>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -527,6 +545,7 @@ impl CompletionEvents {
             n,
             streams: vec![StreamState::default(); n * answer.prompts.len()],
             cached: None,
+            drafts: None,
             answer,
         }
     }
@@ -608,6 +627,9 @@ impl Events for CompletionEvents {
         events: &mut VecDeque<String>,
     ) -> Result<(), Failure> {
         self.cached.get_or_insert(output.num_cached_tokens);
+        if self.streams.len() == 1 {
+            self.drafts = only_drafts(&output).cloned();
+        }
         for piece in &output.outputs {
             events.extend(self.chunk(prompt, piece, output.prompt_logprobs.as_deref())?);
         }
@@ -629,6 +651,8 @@ impl Events for CompletionEvents {
             choices: [],
             usage: usage.without_nulls(),
             system_fingerprint: &answer.service.config.system_fingerprint,
+            metrics: PerRequestMetrics::new(self.drafts.as_ref())
+                .map(PerRequestMetrics::without_nulls),
         };
         events.push_back(event(&json::stream(&chunk)));
         Ok(())

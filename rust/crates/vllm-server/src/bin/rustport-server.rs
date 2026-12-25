@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use tokio::net::TcpSocket;
 use tokio::runtime::Builder;
 use tokio::signal::unix::{signal, SignalKind};
-use vllm_core::Scheduler;
+use vllm_core::{Scheduler, SpecDecoding};
 use vllm_loader::Checkpoint;
 use vllm_media::processor::Processor;
 use vllm_model::{TextConfig, TpRank};
@@ -26,7 +26,7 @@ use vllm_runner::engine::{
 };
 use vllm_runner::images::ImageSettings;
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
-use vllm_runner::rank::{aot_block_count, KvBlockCount, KvSizing, RankSetup};
+use vllm_runner::rank::{aot_block_count, DraftSetup, KvBlockCount, KvSizing, RankSetup};
 use vllm_runner::runner::Runner;
 use vllm_server::args::{KvMemory, ServerArgs, USAGE};
 use vllm_server::{image_processor, run, Frontend, MediaConfig, ServerConfig, Service, VERSION};
@@ -42,8 +42,8 @@ fn system_fingerprint(args: &ServerArgs) -> Result<String> {
     let config =
         std::fs::read(&path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
     let settings = format!(
-        "{:?} {:?} {}",
-        args.route, args.kv_memory, args.long_prefill_token_threshold
+        "{:?} {:?} {} {:?}",
+        args.route, args.kv_memory, args.long_prefill_token_threshold, args.draft
     );
     let hash = Sha256::new()
         .chain_update(config)
@@ -144,10 +144,21 @@ fn serve(
         }
     };
     let (kv, manager) = kv_cache_config(layout, sizing.plan)?;
+    if !args.allow_tight_kv {
+        layout
+            .check_concurrency(sizing.plan)
+            .map_err(|e| Error::new(format!("{e} (--allow-tight-kv starts anyway)")))?;
+    }
+    let spec = (args.draft.as_ref()).map(|d| SpecDecoding::dflash(d.num_tokens, d.metrics));
+    let drafts = match &spec {
+        None => "no drafts".to_owned(),
+        Some(spec) => format!("{} drafts per step", spec.num_tokens),
+    };
     let settings = scheduler_config(
         route,
         args.long_prefill_token_threshold,
         setup.images.as_ref(),
+        spec,
     )?;
     let images = match &setup.images {
         None => "no images".to_owned(),
@@ -158,11 +169,12 @@ fn serve(
     };
     front.media.encoder_cache_size = settings.encoder_cache_size;
     println!(
-        "route {}: {} requests of up to {} tokens, {blocks} per rank, prefix caching {}, \
-         {images}",
+        "route {}: {} requests of up to {} tokens, {blocks} per rank for {} tokens, prefix \
+         caching {}, {drafts}, {images}",
         route.name,
         route.max_num_seqs,
         route.max_model_len,
+        layout.capacity_tokens(sizing.plan)?,
         if route.mamba_align { "on" } else { "off" },
     );
     let max_model_len = manager.max_model_len;
@@ -176,6 +188,7 @@ fn serve(
         parsers: args.parsers,
         default_chat_template_kwargs: args.default_chat_template_kwargs.clone(),
         enable_prompt_tokens_details: args.enable_prompt_tokens_details,
+        speculative_decoding: args.draft.is_some(),
         allowed_origins: args.allowed_origins.clone(),
         api_keys: args.api_keys.clone(),
         media: front.media,
@@ -217,6 +230,13 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
     }
     let ckpt = Checkpoint::open(&args.files.model_dir)?;
     let config = TextConfig::from_checkpoint(&args.files.model_dir)?;
+    let draft = (args.draft.as_ref())
+        .map(|draft| {
+            let num_tokens = i64::try_from(draft.num_tokens)
+                .map_err(|_| Error::new("too many speculative tokens"))?;
+            DraftSetup::open(&draft.model_dir, num_tokens)
+        })
+        .transpose()?;
     let setup = RankSetup {
         files: &args.files,
         ckpt: &ckpt,
@@ -225,13 +245,10 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
         devices: &args.devices,
         route: args.route,
         images,
-        draft: None,
+        draft: draft.as_ref(),
     };
-    let layout = KvLayout::new(
-        &config,
-        TpRank::new(group.rank(), group.world_size())?,
-        &args.route.kv_settings(),
-    )?;
+    let tp = TpRank::new(group.rank(), group.world_size())?;
+    let layout = KvLayout::new(&config, tp, &setup.kv_settings(tp)?)?;
     let blocks = match (args.kv_memory, args.route.kv_plan) {
         (KvMemory::Utilization(gpu_memory_utilization), _) => KvBlockCount::Measured {
             gpu_memory_utilization,

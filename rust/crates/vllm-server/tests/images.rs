@@ -305,11 +305,7 @@ fn the_usage_counts_the_tokens_of_images() {
             request_id: request.id.clone(),
             new_token_ids: vec![1919],
             finish_reason: Some(FinishReason::Length),
-            stop_reason: None,
-            prefill_stats: None,
-            logprobs: Vec::new(),
-            prompt_logprobs: None,
-            records: Vec::new(),
+            ..RequestOutput::default()
         };
         let frontend = server.service.frontend();
         frontend.handle(EngineEvent::Outputs(vec![output]));

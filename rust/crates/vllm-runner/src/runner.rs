@@ -577,12 +577,13 @@ pub fn profile_request_lens(config: &RunnerConfig, layout: &KvLayout) -> Result<
     Ok(lens)
 }
 
-/// The blocks of the memory profile's pool: those of its requests and the
-/// null block.
+/// The blocks of the memory profile's pool: those of its requests, with the
+/// places the draft model writes behind their tokens, and the null block.
 pub fn profile_run_blocks(config: &RunnerConfig, layout: &KvLayout) -> Result<usize> {
+    let ahead = layout.num_lookahead_tokens();
     Ok(profile_request_lens(config, layout)?
         .iter()
-        .map(|&len| layout.run_blocks(len))
+        .map(|&len| layout.run_blocks(len + ahead))
         .sum::<usize>()
         + 1)
 }
@@ -1081,6 +1082,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
     /// pool the profile leaves.
     pub fn profile_run(&mut self, images: &[[usize; 3]]) -> Result<()> {
         let lens = profile_request_lens(&self.config, self.kv.layout())?;
+        let ahead = self.kv.layout().num_lookahead_tokens();
         let kinds = self.kv.group_kinds();
         let mut held = Vec::with_capacity(lens.len());
         let encode: Vec<EncodeImage> = images
@@ -1102,7 +1104,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         for (i, &len) in lens.iter().enumerate() {
             let id = format!("profile-run-{i}");
             let mut blocks = RequestBlocks::new(&kinds);
-            if let Err(e) = blocks.grow(&mut self.pools, len) {
+            if let Err(e) = blocks.grow(&mut self.pools, len + ahead) {
                 taken = Err(e);
                 held.push(blocks);
                 break;
@@ -1142,6 +1144,10 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
     /// and blocks are free again afterwards.
     pub fn generate(&mut self, request: &GenerateRequest<'_>) -> Result<Generation> {
         let start = Instant::now();
+        if self.draft.is_some() {
+            // Its steps give no blocks to the places behind their tokens.
+            return Err(Error::new("a runner with a draft model needs the engine"));
+        }
         if self.requests.contains_key(GENERATE_ID) {
             return Err(Error::new("a generation is already running"));
         }

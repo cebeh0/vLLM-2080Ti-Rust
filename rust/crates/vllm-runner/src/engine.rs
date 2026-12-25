@@ -32,9 +32,9 @@ use vllm_core::kv::{
     GroupKind as CoreGroupKind, KvBlocks, KvCacheConfig, KvCacheGroup, ManagerConfig, NewBlockIds,
 };
 use vllm_core::{
-    prefix_cache_hit_limit, EngineCoreOutput, FinishReason, ModelRunnerOutput, PrefillStats,
-    PromptSpan, Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput,
-    SchedulerTotals, StopParams, StopReason,
+    prefix_cache_hit_limit, DraftMetrics, EngineCoreOutput, FinishReason, ModelRunnerOutput,
+    PrefillStats, PromptSpan, Request, RequestStatus, Scheduler, SchedulerConfig, SchedulerOutput,
+    SchedulerTotals, SpecDecoding, StopParams, StopReason,
 };
 use vllm_media::processor::PromptImage;
 use vllm_model::sampler::SamplingParams;
@@ -194,12 +194,14 @@ pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig
 
 /// The scheduler settings of a route: its sequences and token budget,
 /// chunked prefill, the reference's `scheduler_reserve_full_isl` (on), the
-/// launcher's `long_prefill_token_threshold` (0: off) and the budget for the
-/// images of a server that takes some.
+/// launcher's `long_prefill_token_threshold` (0: off), the budget for the
+/// images of a server that takes some, and the drafts of a route with
+/// speculative decoding.
 pub fn scheduler_config(
     route: &Route,
     long_prefill_token_threshold: usize,
     images: Option<&ImageSettings>,
+    spec: Option<SpecDecoding>,
 ) -> Result<SchedulerConfig> {
     let max_num_batched_tokens = size("max_num_batched_tokens", route.max_num_batched_tokens)?;
     // `compute_mm_encoder_budget` returns the same number for both.
@@ -214,7 +216,7 @@ pub fn scheduler_config(
         scheduler_reserve_full_isl: true,
         max_num_encoder_input_tokens: encoder,
         encoder_cache_size: encoder,
-        spec: None,
+        spec,
     })
 }
 
@@ -271,7 +273,7 @@ impl EngineRequest {
 
 /// What a step gave one request (`EngineCoreOutput` with the worker's
 /// logprobs).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RequestOutput {
     pub request_id: String,
     pub new_token_ids: Vec<i64>,
@@ -286,6 +288,9 @@ pub struct RequestOutput {
     pub prompt_logprobs: Option<PromptLogprobs>,
     /// The new tokens' [`StepRecord`]s, for a request that asked for them.
     pub records: Vec<StepRecord>,
+    /// The request's drafts, with its last output if the scheduler counts
+    /// them.
+    pub draft_metrics: Option<DraftMetrics>,
 }
 
 impl RequestOutput {
@@ -314,6 +319,7 @@ impl RequestOutput {
             logprobs: logprobs.collect::<Result<_>>()?,
             prompt_logprobs: prompt_logprobs.transpose()?,
             prefill_stats: self.prefill_stats,
+            draft_metrics: self.draft_metrics,
         })
     }
 }
@@ -720,13 +726,11 @@ impl<E: StepExecutor> EngineCore<E> {
                 self.requests.remove(&o.request_id);
                 outputs.push(RequestOutput {
                     request_id: o.request_id,
-                    new_token_ids: Vec::new(),
                     finish_reason: o.finish_reason,
                     stop_reason: o.stop_reason,
                     prefill_stats: o.prefill_stats,
-                    logprobs: Vec::new(),
-                    prompt_logprobs: None,
-                    records: Vec::new(),
+                    draft_metrics: o.draft_metrics,
+                    ..RequestOutput::default()
                 });
                 continue;
             };
@@ -755,6 +759,7 @@ impl<E: StepExecutor> EngineCore<E> {
                 logprobs: std::mem::take(&mut row.top_logprobs),
                 prompt_logprobs: row.prompt_logprobs.take(),
                 records: std::mem::take(&mut row.records),
+                draft_metrics: o.draft_metrics,
             });
         }
         Ok(outputs)

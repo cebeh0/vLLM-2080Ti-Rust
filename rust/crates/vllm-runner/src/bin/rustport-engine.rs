@@ -187,7 +187,7 @@ fn drive(
             num_blocks: c.num_blocks,
         },
     )?;
-    let settings = scheduler_config(route, c.long_prefill_token_threshold, None)?;
+    let settings = scheduler_config(route, c.long_prefill_token_threshold, None, None)?;
     // What the reference's scheduler ran with must be the route's.
     let own = TapeConfig {
         num_blocks: kv.num_blocks,

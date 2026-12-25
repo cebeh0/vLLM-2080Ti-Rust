@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 use serde::Serialize;
-use vllm_core::FinishReason;
+use vllm_core::{DraftMetrics, FinishReason};
 use vllm_media::processor::PromptImage;
 use vllm_text::output::{CompletionOutput, StopReason};
 use vllm_text::params::TokenizeRequest;
@@ -17,13 +17,13 @@ use vllm_text::parser::{ChatStream, DeltaMessage, ParserError, ParserRequest, To
 use vllm_text::pydantic::{self, Finding};
 use vllm_text::pyjson::{Dict, Value};
 use vllm_text::response::{
-    ChatCompletionLogProbs, CompletionTokenUsageInfo, LogprobStyle, PromptLogprobs,
-    PromptTokenUsageInfo, UsageInfo,
+    ChatCompletionLogProbs, CompletionTokenUsageInfo, LogprobStyle, PerRequestMetrics,
+    PromptLogprobs, PromptTokenUsageInfo, UsageInfo,
 };
 use vllm_text::{ChatOptions, ClientError, RequestOutput, TokenizeParams};
 
 use crate::body::{to_int, ValidRequest};
-use crate::completion::decode;
+use crate::completion::{decode, only_drafts};
 use crate::error::{ApiError, Failure};
 use crate::frontend::Job;
 use crate::json;
@@ -458,7 +458,7 @@ impl Answer {
             prompt_text: self.prompt_text.as_deref(),
             kv_transfer_params: (),
             ec_transfer_params: (),
-            metrics: (),
+            metrics: PerRequestMetrics::new(only_drafts(output)),
         });
         Ok(body)
     }
@@ -513,7 +513,7 @@ struct ChatCompletion<'a, M> {
     prompt_text: Option<&'a str>,
     kv_transfer_params: (),
     ec_transfer_params: (),
-    metrics: (),
+    metrics: Option<PerRequestMetrics<'a>>,
 }
 
 #[derive(Serialize)]
@@ -545,6 +545,8 @@ struct Chunk<'a, U> {
     prompt_token_ids: Option<Option<&'a Vec<u32>>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt_text: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metrics: Option<PerRequestMetrics<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kv_transfer_params: Option<()>,
 }
@@ -585,6 +587,8 @@ struct ChatEvents {
     choices: Vec<ChoiceState>,
     /// Of the first output, which opens the answer.
     prompt_details: Option<Option<PromptTokenUsageInfo>>,
+    /// Of the last output, if the request has one answer.
+    drafts: Option<DraftMetrics>,
     answer: Answer,
 }
 
@@ -614,6 +618,7 @@ impl ChatEvents {
                 })
                 .collect(),
             prompt_details: None,
+            drafts: None,
             answer,
         }
     }
@@ -629,6 +634,7 @@ impl ChatEvents {
             system_fingerprint: None,
             prompt_token_ids: None,
             prompt_text: None,
+            metrics: None,
             kv_transfer_params: None,
         }
     }
@@ -739,6 +745,9 @@ impl Events for ChatEvents {
             self.prompt_details = Some(self.answer.prompt_details(&output));
             self.open(events)?;
         }
+        if self.choices.len() == 1 {
+            self.drafts = only_drafts(&output).cloned();
+        }
         for piece in &output.outputs {
             events.extend(self.piece(piece)?);
         }
@@ -764,6 +773,8 @@ impl Events for ChatEvents {
         let chunk = Chunk {
             usage: Some(usage.without_nulls()),
             system_fingerprint: Some(&self.answer.service.config.system_fingerprint),
+            metrics: PerRequestMetrics::new(self.drafts.as_ref())
+                .map(PerRequestMetrics::without_nulls),
             ..self.chunk(&[])
         };
         events.push_back(event(&json::stream(&chunk)));

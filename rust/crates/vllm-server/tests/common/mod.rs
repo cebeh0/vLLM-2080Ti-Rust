@@ -120,6 +120,7 @@ pub fn config_of(config: &str, first: &Json) -> ServerConfig {
         },
         default_chat_template_kwargs: defaults,
         enable_prompt_tokens_details: config != "plain",
+        speculative_decoding: config == "drafts",
         allowed_origins: vec!["*".into()],
         api_keys: Vec::new(),
         media: media(),

@@ -345,7 +345,7 @@ fn engine_answers_the_chats_with_images_of_the_tape() {
             } else {
                 let layout = KvLayout::new(&config, TpRank::new(0, WORLD)?, &route.kv_settings())?;
                 let (kv, manager) = kv_cache_config(&layout, route.kv_plan)?;
-                let settings = scheduler_config(&route, 0, setup.images.as_ref())?;
+                let settings = scheduler_config(&route, 0, setup.images.as_ref(), None)?;
                 let max_model_len = manager.max_model_len;
                 let scheduler = Scheduler::new(settings, kv, &manager)
                     .map_err(|e| Error::new(e.to_string()))?;

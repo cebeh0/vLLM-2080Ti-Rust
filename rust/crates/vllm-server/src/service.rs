@@ -39,6 +39,9 @@ pub struct ServerConfig {
     pub parsers: ParserConfig,
     pub default_chat_template_kwargs: Dict,
     pub enable_prompt_tokens_details: bool,
+    /// The engine decodes with drafts, which some sampling parameters do not
+    /// go with.
+    pub speculative_decoding: bool,
     pub allowed_origins: Vec<String>,
     /// `--api-key`; without one everybody may ask.
     pub api_keys: Vec<String>,
