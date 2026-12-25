@@ -94,19 +94,21 @@ Der längste Prompt hat 262 080 Token, mit DFlash2 262 104.
     - Vor- und Nachbereitung der Mamba-Zustände.
 
     Dazu kommen Varianten der Conv-, PLE-, QSA- und Top-p-Kernel mit mehreren Anfragen.
-- `triton/rules.json`: Constexpr-Werte für vier Kernel, wie in der Route
-  `dflash2-fp8kv-1x1M-text-image`, mit Quellstelle. Dazu eine Regel für die
-  PLE-Faltung, die es nur mit mehreren Anfragen und DFlash2 braucht
-  (docs/rust-port/BEFUND-PHASE6.md §11.3).
+- `triton/rules.json`: Werte für sechs Kernel, wie in der Route
+  `dflash2-fp8kv-1x1M-text-image`, mit Quellstelle. Die Regel für
+  `logprob_token_ids` deckt hier auch Anfragen ab, neben denen eine andere
+  `top_logprobs` verlangt. Dazu eine Regel für die PLE-Faltung, die es nur mit
+  mehreren Anfragen und DFlash2 braucht (docs/rust-port/BEFUND-PHASE6.md §11.3
+  und §13.3).
 - `humming/`: 25 Humming-Kernel (`humming/README.md`). Dazu
   `moe-tables.json`.
 
 ## Vollbau
 
-`kernels-aot/build.sh` baute auf ki-rig ohne GPU (2026-12-24, 9 Prozesse, 4
+`kernels-aot/build.sh` baute auf ki-rig ohne GPU (2026-12-25, 10 Prozesse, 3
 Minuten):
-- 8 500 Triton-Varianten, 236 MB Cubins: die 309 erfassten und 8 191 von
-  `enumerate.py` ergänzte, in 16 Kerneln. 8 034 davon sind Kontextlängen des
+- 8 679 Triton-Varianten, 238 MB Cubins: die 309 erfassten und 8 370 von
+  `enumerate.py` ergänzte, in 18 Kerneln. 8 034 davon sind Kontextlängen des
   Kurz-Prefills (`_masked_softmax`, `_fill_selection_mask`, nur `fast`);
 - die 25 Humming-Kernel, alle identisch mit dem Mitschnitt.
 

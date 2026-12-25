@@ -21,12 +21,13 @@ variation can leave gaps:
    the source reference. Each captured variant is a template: every config
    overrides the template's values, then (1) applies. A config can also name
    another element type for a pointer that the kernel gets from different
-   tensors.
+   tensors, and the value of an integer that goes with the constexprs (a
+   width, a stride), which then takes that value's state under (1).
 
 rules.json:
   {"<module>.<qualname>": {
      "configs": [{"<constexpr or launch option>": value,
-                  "<pointer>": "*<element type>", ...}, ...]
+                  "<pointer>": "*<element type>", "<integer>": value, ...}, ...]
        or "configs_expr": "<python expression giving that list>",
      "why": "<source reference and reasoning>"}}
 configs_expr may use range, min, max, next_power_of_2 and cdiv.
@@ -117,7 +118,7 @@ class Kernel:
         self.states = [decode(d) for _, d in captured]
         # Integer parameters: those some variant passes as an integer; in
         # others Triton may have made a constexpr 1 of them.
-        self.int_params = {n for s in self.states for n, v in s.items() if v[0] == "int"}
+        self.int_params = {n: v[1] for s in self.states for n, v in s.items() if v[0] == "int"}
 
     def call_site(self, data: dict, state: dict) -> tuple:
         parts = []
@@ -164,13 +165,15 @@ class Kernel:
                 state[name] = ("const", value)
             elif name in state and state[name][0] == "ptr" and str(value).startswith("*"):
                 state[name] = ("ptr", value, state[name][2])
+            elif name in self.int_params and state[name][0] in ("int", "const") and type(value) is int:
+                state[name] = ("const", 1) if value == 1 else ("int", self.int_params[name], value % 16 == 0)
             else:
-                raise ValueError(f"{name} is neither a constexpr parameter nor a launch option, "
+                raise ValueError(f"{name} is no constexpr or integer parameter and no launch option, "
                                  f"or {value!r} is no element type of a pointer")
         return encode(data, state)
 
 
-def expand(template: dict, domains: dict, int_params: set):
+def expand(template: dict, domains: dict, int_params: dict):
     """All combinations of the runtime states this template's parameters can take.
 
     A parameter that is a pointer here gets the alignment states, an integer

@@ -70,16 +70,17 @@ Der längste Prompt hat in c6 und c11 419 936 Token, mit DFlash2 419 960.
     - drei QSA-Kernel (`_build_qsa_metadata_kernel`, 7 des
       Split-K-Kernels, `_qsa_mqa_paged_uniform_kernel`) mit 200 statt 498
       Verlaufsblöcken, aus dem kleineren `max_model_len`.
-- `triton/rules.json`: Constexpr-Werte für vier Kernel, wie in der Route
-  `dflash2-fp8kv-1x1M-text-image`, mit Quellstelle.
+- `triton/rules.json`: Werte für fünf Kernel, wie in der Route
+  `dflash2-fp8kv-1x1M-text-image`, mit Quellstelle. Den Rejection-Sampler auf
+  ungefilterten Logits hat hier schon der Mitschnitt, die Regel dafür entfällt.
 - `humming/`: 59 Humming-Kernel (`humming/README.md`), in allen Modi
   dieselben, dazu die Dispatch-Tabellen aus dem Tape-Lauf `p3-tape-int4`:
   - `moe-tables.json` (w13, w2, process_input);
   - `dense-tables.json`: je Schichtform der INT4-Linearschichten eine
     Tabelle.
 
-`kernels-aot/build.sh` baut daraus 8 446 Triton-Varianten (2026-12-24, 243 MB
-Cubins, 5 Minuten mit 9 Prozessen): die 305 erfassten und 8 141 ergänzte in 18
+`kernels-aot/build.sh` baut daraus 8 458 Triton-Varianten (2026-12-25, 244 MB
+Cubins, 3 Minuten mit 10 Prozessen): die 305 erfassten und 8 153 ergänzte in 19
 Kerneln. 8 036 davon sind Kontextlängen des Kurz-Prefills (`_masked_softmax`,
 `_fill_selection_mask`, nur `fast`). Die 59 Humming-Cubins sind byte-identisch
 mit `expected.jsonl`. Der Test `triton_cache` (vllm-sys) wählt jede erreichbare

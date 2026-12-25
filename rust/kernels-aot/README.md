@@ -24,9 +24,9 @@ Referenz Byte für Byte geprüft. Python ist dabei nur Build-Abhängigkeit
   Cache-Umgebung, die Spezialisierungsdaten von Triton und unter `expected` der
   Cache-Schlüssel und SHA-256 der Referenz-Cubin.
 - `triton/rules.json`: Constexpr-Werte, die der Referenzcode aus
-  Laufzeitgrößen berechnet, und Elementtypen von Zeigern, die er je nach Lage
-  aus verschiedenen Tensoren nimmt. Jeder Eintrag nennt die Quellstelle (siehe
-  `triton/enumerate.py`).
+  Laufzeitgrößen berechnet, Breiten und Schrittweiten, die mit ihnen gehen, und
+  Elementtypen von Zeigern, die er je nach Lage aus verschiedenen Tensoren
+  nimmt. Jeder Eintrag nennt die Quellstelle (siehe `triton/enumerate.py`).
 - `humming/`: die von Humming erzeugten Quelltexte, Compiler-Aufrufe, Patches
   und erwarteten Cubin-Hashes (siehe dort `README.md`).
 

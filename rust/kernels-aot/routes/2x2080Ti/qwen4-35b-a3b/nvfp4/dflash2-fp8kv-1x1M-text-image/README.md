@@ -103,13 +103,14 @@ ergänzt hatte:
   - `parity` nutzt 123 davon (65 Kernel), 40 kommen nur dort vor.
   - `safe` nutzt 151, `normal` und `aggressive` je 170, `fast` 247. Davon hat
     nur `fast` 92: 46 Kontextlängen des SM75-Kurz-Prefills in zwei Kerneln.
-- `triton/rules.json`: Constexpr-Werte für vier Kernel, mit Quellstelle.
+- `triton/rules.json`: Werte für sechs Kernel, mit Quellstelle. Zwei Regeln kamen
+  in Phase 6 dazu (docs/rust-port/BEFUND-PHASE6.md §13.3): die Spalten von
+  `logprob_token_ids` und der Rejection-Sampler auf ungefilterten Logits.
 - `humming/`: 25 Humming-Kernel, ohne `patch_cubin` (die Route nutzt keine
   der Patch-Modi).
 
-`kernels-aot/build.sh` baut daraus 8 445 Triton-Varianten (2026-12-24, 243 MB
-Cubins, 5 Minuten mit 9 Prozessen): die 304 erfassten und 8 141 ergänzte in 18
+`kernels-aot/build.sh` baut daraus 8 458 Triton-Varianten (2026-12-25, 244 MB
+Cubins, 3 Minuten mit 10 Prozessen): die 304 erfassten und 8 154 ergänzte in 20
 Kerneln. 8 036 davon sind Kontextlängen des Kurz-Prefills (`_masked_softmax`,
-`_fill_selection_mask`, nur `fast`). Vor den Läufen c17 bis c32 waren es
-dieselben 8 445. Der Test `triton_cache` (vllm-sys) wählt jede erreichbare
-Variante über ihre eigenen Argumente.
+`_fill_selection_mask`, nur `fast`). Der Test `triton_cache` (vllm-sys) wählt
+jede erreichbare Variante über ihre eigenen Argumente.

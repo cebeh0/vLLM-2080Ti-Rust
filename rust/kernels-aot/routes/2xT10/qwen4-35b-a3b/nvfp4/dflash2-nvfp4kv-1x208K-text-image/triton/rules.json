@@ -3,9 +3,13 @@
     "configs_expr": "[{'DECODE_QUERY_LEN': d, 'BLOCK_N': 32 if d in (4, 8) else 64, 'num_warps': 4 if d in (4, 8) else 2} for d in range(1, 9)]",
     "why": "DECODE_QUERY_LEN is the uniform query length of the decode rows (common/qsa_indexer.py build(): decode_threshold = reorder_batch_threshold, set by _init_reorder_batch_threshold(1, supports_spec_as_decode=True), i.e. 1 + 7 DFlash2 draft tokens), so 1..8; prompts of up to 8 uncached tokens count as decodes. BLOCK_N and num_warps come from ops/qsa_indexer.py _decode_kernel_launch(): with tune_sm75 (FP16 on SM75, Qwen4MoeForConditionalGeneration, in every mode), fp16 indexer cache, 4 heads of 128 and query length 4 or 8 it is (32, 4), otherwise (_DECODE_BLOCK_N = 64, 2). The fork's own warmup (warmup_qsa_mqa_paged_decode) enumerates the same profiles, but the launcher disables JIT warmup for qwen4 (--kernel-config.enable_jit_warmup=false)."
   },
+  "vllm.v1.worker.gpu.sample.logprob._fill_logprob_token_ids_kernel": {
+    "configs_expr": "[{'NUM_TOPK': 0, 'PADDED_COLS': next_power_of_2(n), 'topk_indices_stride': 128, 'out_token_ids_stride': 1 + n, 'out_valid_mask_stride': 1 + n} for n in range(1, 129)]",
+    "why": "v1/worker/gpu/sample/logprob.py compute_topk_scores(): NUM_TOPK = num_logprobs, the most logprobs a request of the batch asks for (0 to max_logprobs = 20), PADDED_COLS = next_power_of_2(num_cols) with num_cols = max(num_logprobs, max_per_req_token_ids), the latter 1 to MAX_LOGPROB_TOKEN_IDS = 128 (sampling_params.py). The output's rows are 1 + num_cols wide, those of the top tokens num_logprobs; without top tokens the kernel gets the state's token ids, 128 wide. A request has logprobs or logprob_token_ids, not both (entrypoints/openai/chat_completion/protocol.py and completion/protocol.py, to_sampling_params()), and the route serves one at a time, so NUM_TOPK is 0. The captures asked for four ids only."
+  },
   "vllm.v1.worker.gpu.sample.logprob._topk_log_softmax_kernel": {
-    "configs_expr": "[{'TOPK_BLOCK_SIZE': min(next_power_of_2(n), 1024)} for n in range(1, 22)]",
-    "why": "v1/worker/gpu/sample/logprob.py compute_token_logprobs(): TOPK_BLOCK_SIZE = min(next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK = 1024) with num_logprobs = token_ids.shape[1], the sampled or prompt token plus k top logprobs; k is at most max_logprobs, which the route leaves at its default 20 (config/model.py), so num_logprobs is 1..21."
+    "configs_expr": "[{'TOPK_BLOCK_SIZE': min(next_power_of_2(n), 1024), 'topk': n, 'topk_ids_stride': n} for n in range(1, 130)]",
+    "why": "v1/worker/gpu/sample/logprob.py compute_token_logprobs(): TOPK_BLOCK_SIZE = min(next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK = 1024) with num_logprobs = token_ids.shape[1], the sampled or prompt token plus k top logprobs; k is at most max_logprobs, which the route leaves at its default 20 (config/model.py), or the sampled token plus the batch's most logprob_token_ids, at most MAX_LOGPROB_TOKEN_IDS = 128 (sampling_params.py), so num_logprobs is 1..129. topk and the row stride are num_logprobs too: 16 of them (top_logprobs 15) are another variant than 15 or 17."
   },
   "vllm.models.qwen4_exp.nvidia.qsa_sm75_prefill._masked_softmax": {
     "configs_expr": "[{'CTX': n, 'MASK_STRIDE': n, 'WIDTH': next_power_of_2(n)} for n in range(33, 4097)]",
@@ -22,5 +26,9 @@
   "vllm.models.qwen4_exp.nvidia.ops.qsa._qsa_sparse_paged_gqa_splitk_kernel": {
     "configs_expr": "[{'PAGE_SIZE': 2304, 'PAGE_TABLE_WIDTH': 91}]",
     "why": "Parity runs only: the reference copy of rust/parity/allow_nvfp4kv_safe.sh in mode safe with DFlash2. The launcher admits this route only in mode fast, whose capture launches the kernel for at most 24 rows (NUM_SPLITS 64); without the SM75 tuning ops/qsa.py _select_config() takes 1, 4, 8 or 16 splits for longer steps, as the captures without a draft model did with blocks of 2112 tokens. With DFlash2 the QSA block is 2304 tokens (PAGE_SIZE) and the block table ceil(208896 / 2304) = 91 columns wide."
+  },
+  "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils._resample_kernel": {
+    "configs": [{"target_logits_ptr": "*fp32", "SKIP_MASKED_BLOCKS": false}],
+    "why": "v1/worker/gpu/spec_decode/rejection_sampler.py _verify(): apply_sampling_params() turns the logits into float32 as soon as one request of the batch needs logits processing, and SKIP_MASKED_BLOCKS is True only if one of them may mask logits. A temperature other than 0 and 1 needs processing without masking anything (v1/worker/gpu/sample/states.py add_request() and masks_logits()) when the request switches off the top_k 20 and top_p 0.95 the checkpoint's generation config would add (top_k=0, top_p=1). The capture's sampling cases always kept one of them; only the INT4 checkpoint, whose generation config has neither, reached the variant."
   }
 }
