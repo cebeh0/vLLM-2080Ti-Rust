@@ -250,6 +250,7 @@ extern "C" {
         device_index: i32,
         out: *mut *mut VsTensor,
     ) -> i32;
+    pub(crate) fn vs_tensor_write(t: *const VsTensor, data: *const c_void, nbytes: usize) -> i32;
     pub(crate) fn vs_tensor_to_host(t: *const VsTensor, dst: *mut c_void, nbytes: usize) -> i32;
     pub(crate) fn vs_tensor_share(t: *const VsTensor, out: *mut *mut VsTensor) -> i32;
     pub(crate) fn vs_tensor_free(t: *mut VsTensor);

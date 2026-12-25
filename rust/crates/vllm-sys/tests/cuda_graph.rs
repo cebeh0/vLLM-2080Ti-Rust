@@ -242,6 +242,15 @@ fn failed_captures_leave_nothing_behind(dir: &Path) -> Result<()> {
     assert!(error.contains("captur"), "{error}");
     usable("host read")?;
 
+    // Every replay would copy from host memory that is long in other use.
+    let bytes = tensor_bytes(&input);
+    let error = capture_error("host write", &pool, || {
+        model.forward(None, &input)?;
+        input.write_bytes(&bytes)
+    });
+    assert!(error.contains("captur"), "{error}");
+    usable("host write")?;
+
     // The default stream cannot record.
     capture_error(
         "default stream",

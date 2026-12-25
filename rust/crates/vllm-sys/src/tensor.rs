@@ -261,6 +261,44 @@ impl Tensor {
         Self::from_raw(raw)
     }
 
+    /// Overwrites the contiguous tensor with `data`, one value for each of
+    /// its elements in row-major order: `self.copy_(torch.tensor(data,
+    /// pin_memory=True), non_blocking=True)`.
+    ///
+    /// On the GPU the copy runs behind the work of the current stream so far,
+    /// and the host does not wait for it. `data` may change right after the
+    /// call. While a graph is captured this is an error.
+    pub fn write<T: Element>(&self, data: &[T]) -> Result<()> {
+        let dtype = self.dtype()?;
+        if dtype != T::DTYPE {
+            return Err(Error::new(format!(
+                "{:?} values for a tensor of {dtype:?}",
+                T::DTYPE
+            )));
+        }
+        // SAFETY: self.as_ptr() is a live handle and data points to
+        // size_of_val(data) readable bytes, which the shim copies before it
+        // returns. It checks that the tensor has exactly that many.
+        let status = unsafe {
+            ffi::vs_tensor_write(
+                self.as_ptr(),
+                data.as_ptr().cast::<c_void>(),
+                size_of_val(data),
+            )
+        };
+        check(status)
+    }
+
+    /// [`Tensor::write`] for a tensor of any dtype, from the bytes of its
+    /// elements in native (little-endian) byte order.
+    pub fn write_bytes(&self, bytes: &[u8]) -> Result<()> {
+        // SAFETY: as in Tensor::write.
+        let status = unsafe {
+            ffi::vs_tensor_write(self.as_ptr(), bytes.as_ptr().cast::<c_void>(), bytes.len())
+        };
+        check(status)
+    }
+
     /// Copies the bytes of the tensor (in row-major order) to the host,
     /// whatever its dtype.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {

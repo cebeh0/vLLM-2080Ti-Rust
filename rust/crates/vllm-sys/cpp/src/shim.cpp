@@ -908,6 +908,32 @@ int32_t vs_tensor_from_host(const void* data, size_t nbytes, const int64_t* size
   });
 }
 
+int32_t vs_tensor_write(const vs_tensor* t, const void* data, size_t nbytes) {
+  return guarded([&] {
+    require(t != nullptr, "tensor is null");
+    const auto& dst = t->t;
+    require(dst.is_contiguous(), "tensor is not contiguous");
+    require(static_cast<size_t>(dst.nbytes()) == nbytes, "byte length does not match tensor");
+    if (nbytes == 0) return;
+    require(data != nullptr, "data is null");
+    if (dst.is_cpu()) {
+      std::memcpy(dst.data_ptr(), data, nbytes);
+      return;
+    }
+    // A graph would copy from the pinned block again with every replay.
+    require(!is_capturing(c10::cuda::getCurrentCUDAStream(dst.device().index())),
+            "host data written while a graph is captured");
+    // The operators run in inference mode, and only there their outputs may
+    // be written to.
+    c10::InferenceMode mode;
+    // The pinned block goes back to its allocator here, which hands it out
+    // again only after the copy has run (copy_ records an event on it).
+    auto src = at::empty(dst.sizes(), dst.options().device(c10::kCPU).pinned_memory(true));
+    std::memcpy(src.data_ptr(), data, nbytes);
+    dst.copy_(src, /*non_blocking=*/true);
+  });
+}
+
 int32_t vs_tensor_to_host(const vs_tensor* t, void* dst, size_t nbytes) {
   return guarded([&] {
     require(t != nullptr, "tensor is null");

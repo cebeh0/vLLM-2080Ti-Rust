@@ -173,6 +173,10 @@ int32_t vs_tensor_from_host(const void* data, size_t nbytes,
                             const int64_t* sizes, size_t ndim, int32_t dtype,
                             int32_t device_type, int32_t device_index,
                             vs_tensor** out);
+// Overwrites a contiguous tensor of exactly nbytes with host data, without
+// waiting for the device: the data goes to pinned memory first and from
+// there behind the work of the current stream. Not while a graph is captured.
+int32_t vs_tensor_write(const vs_tensor* t, const void* data, size_t nbytes);
 // Copies a tensor of exactly nbytes (in row-major order) into host memory.
 int32_t vs_tensor_to_host(const vs_tensor* t, void* dst, size_t nbytes);
 // New handle to the same storage (shared, reference counted).

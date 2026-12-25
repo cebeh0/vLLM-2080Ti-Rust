@@ -6,7 +6,7 @@
 //! (`docker run --gpus ...`); there is no CPU fallback.
 
 use half::f16;
-use vllm_sys::{cuda, Arg, DType, Device, Operator, Tensor, Value};
+use vllm_sys::{cuda, Arg, DType, Device, EventOptions, Operator, Stream, Tensor, Value};
 
 fn devices() -> Vec<i32> {
     let n = cuda::device_count().unwrap();
@@ -26,6 +26,44 @@ fn roundtrip_on_every_visible_device() {
         assert_eq!(t.to_vec::<f16>().unwrap(), data);
         cuda::synchronize(device).unwrap();
     }
+}
+
+/// Writes to the same tensor take effect in the order of the stream: the
+/// kernels between two of them see the values of the first, although the
+/// device has not come to it when the host makes the second.
+#[test]
+fn writes_keep_their_place_among_the_kernels() {
+    let device = Device::Cuda(0);
+    let t = Tensor::empty(&[4, 256], DType::I64, device).unwrap();
+    let address = t.data_ptr().unwrap();
+    let copy = Operator::find("aten::clone", "").unwrap();
+    // About 0.2 s at 1.6 GHz.
+    cuda::set_device(0).unwrap();
+    cuda::sleep(300_000_000).unwrap();
+    let slept = Stream::current(0)
+        .unwrap()
+        .record_event(EventOptions::default())
+        .unwrap();
+    let mut seen = Vec::new();
+    for round in 0..20i64 {
+        let values: Vec<i64> = (0..1024).map(|i| round * 10_000 + i).collect();
+        t.write(&values).unwrap();
+        let [Value::Tensor(copied)] = &copy.call(&[Arg::Tensor(&t), Arg::None]).unwrap()[..] else {
+            panic!("expected one tensor");
+        };
+        seen.push((values, copied.shallow_clone().unwrap()));
+    }
+    assert!(!slept.query().unwrap(), "a write waited for the device");
+    for (values, copied) in &seen {
+        assert_eq!(&copied.to_vec::<i64>().unwrap(), values);
+    }
+    assert_eq!(t.data_ptr().unwrap(), address);
+    assert!(t.write(&[0i64; 1023]).is_err());
+    assert!(t.write(&[0f64; 1024]).is_err());
+    // An operator's output, which is an inference tensor.
+    let (_, last) = &seen[0];
+    last.write(&[5i64; 1024]).unwrap();
+    assert_eq!(last.to_vec::<i64>().unwrap(), [5; 1024]);
 }
 
 #[test]

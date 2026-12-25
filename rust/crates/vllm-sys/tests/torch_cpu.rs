@@ -59,6 +59,29 @@ fn from_slice_rejects_length_mismatch() {
 }
 
 #[test]
+fn write_replaces_the_values_of_a_contiguous_tensor() {
+    let t = Tensor::from_slice(&[1i32, 2, 3, 4, 5, 6], &[2, 3], Device::Cpu).unwrap();
+    let address = t.data_ptr().unwrap();
+    t.write(&[7i32, 8, 9, 10, 11, 12]).unwrap();
+    assert_eq!(t.to_vec::<i32>().unwrap(), [7, 8, 9, 10, 11, 12]);
+    assert_eq!(t.data_ptr().unwrap(), address);
+    t.write_bytes(&[1; 24]).unwrap();
+    assert_eq!(t.to_vec::<i32>().unwrap(), [0x0101_0101; 6]);
+    assert!(t.write(&[0i32; 5]).is_err());
+    assert!(t.write(&[0f32; 6]).is_err());
+    assert!(t.write_bytes(&[0; 25]).is_err());
+    // A view with gaps between its rows.
+    let transposed = Operator::find("aten::transpose", "int")
+        .unwrap()
+        .call(&[Arg::Tensor(&t), Arg::Int(0), Arg::Int(1)])
+        .unwrap();
+    let [Value::Tensor(transposed)] = &transposed[..] else {
+        panic!("expected one tensor, got {transposed:?}");
+    };
+    assert!(transposed.write(&[0i32; 6]).is_err());
+}
+
+#[test]
 fn to_vec_rejects_other_element_type() {
     let t = Tensor::from_slice(&[1.0f32, 2.0], &[2], Device::Cpu).unwrap();
     let err = t.to_vec::<i32>().unwrap_err();

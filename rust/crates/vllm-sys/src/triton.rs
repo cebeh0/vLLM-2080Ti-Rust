@@ -477,6 +477,17 @@ impl TritonCache {
         self.functions.get(function).map_or(0, |f| f.variants.len())
     }
 
+    /// The cache directories of the variants launched so far, sorted (for
+    /// tests).
+    pub fn launched_variants(&self) -> Vec<String> {
+        let mut dirs: Vec<String> = (self.loaded.borrow().keys())
+            .map(|(_, dir)| dir.clone())
+            .collect();
+        dirs.sort();
+        dirs.dedup();
+        dirs
+    }
+
     /// Decorators around `function`'s JITFunction (`Heuristics`,
     /// `Autotuner`), outermost first: their choices must be made by the
     /// caller.
