@@ -4,8 +4,7 @@
 
 //! The GPU model runner's sampler (`v1/worker/gpu/sample/sampler.py`) as
 //! the route configures it: `raw_logprobs`, float32 Gumbel noise, no
-//! sampling mask, no trace replay, no custom logits processors, no
-//! watermark, no NaN count.
+//! sampling mask, no custom logits processors, no watermark, no NaN count.
 //!
 //! One step: if any request of the batch needs it, copy the logits to
 //! float32 and apply logit bias (with allowed tokens and the min-tokens
@@ -14,6 +13,9 @@
 //! uses it and every request of the batch is random, unseeded and filtered)
 //! or top-k/top-p masking and Gumbel-max sampling. Logprobs come from the
 //! raw logits.
+//!
+//! A request can have its output forced (`trace_replay.py`): its tokens
+//! replace the sampled ones before the logprobs are computed.
 //!
 //! A step with drafts takes [`Sampler::verify`] ([`rejection`]) instead, for
 //! the whole batch.
@@ -37,7 +39,7 @@ use vllm_sys::{Arg, DType, Device, Error, Result, Tensor};
 pub use gumbel::gumbel_sample;
 pub use logprob::{compute_topk_scores, Logprobs, TokenIdColumns};
 pub use params::{RequestedSampling, SamplingDefaults, SamplingParams};
-pub use rejection::{VerifiedOutput, VerifyBatch};
+pub use rejection::VerifiedOutput;
 pub use thinking_budget::ReasoningMarkers;
 
 use bad_words::BadWordsState;
@@ -51,6 +53,7 @@ use states::{SamplingStates, NO_LOGPROBS};
 use thinking_budget::ThinkingBudgetState;
 use topk_topp::TopKTopPCache;
 
+use crate::input_batch::{post_update, StepResult};
 use crate::ops;
 use crate::runtime::Runtime;
 
@@ -128,8 +131,11 @@ impl StepRows {
 /// `SamplerOutput` of one step.
 #[derive(Debug)]
 pub struct SamplerOutput {
-    /// int64 `[rows]`.
+    /// int64 `[rows]`: the output tokens.
     pub sampled: Tensor,
+    /// int64 `[rows]`: the tokens drawn; `sampled` itself unless one was
+    /// forced.
+    pub drawn: Tensor,
     pub logprobs: Option<Logprobs>,
     /// The logits the token was sampled from: the raw logits when no
     /// request needs processing, else float32 after processing, and on the
@@ -175,6 +181,26 @@ fn float32_copy(logits: &Tensor) -> Result<Tensor> {
     Ok(out)
 }
 
+/// `apply_trace_tokens`: `sampled` `[rows]` with the forced tokens in
+/// place.
+fn force_tokens(sampled: &Tensor, forced: &[Option<i64>]) -> Result<Tensor> {
+    if forced.iter().all(Option::is_none) {
+        return sampled.shallow_clone();
+    }
+    let mut tokens = sampled.to_vec::<i64>()?;
+    if tokens.len() != forced.len() {
+        return Err(Error::new(format!(
+            "forced tokens for {} of {} rows",
+            forced.len(),
+            tokens.len()
+        )));
+    }
+    for (token, forced) in tokens.iter_mut().zip(forced) {
+        *token = forced.unwrap_or(*token);
+    }
+    Tensor::from_slice(&tokens, &sampled.sizes()?, sampled.device()?)
+}
+
 impl Sampler {
     pub fn new(config: &SamplerConfig, device: Device) -> Result<Self> {
         let slots = config.max_num_reqs;
@@ -184,7 +210,12 @@ impl Sampler {
             )))
         });
         Ok(Self {
-            requests: RequestTokens::new(slots, config.max_model_len, device)?,
+            requests: RequestTokens::new(
+                slots,
+                config.max_model_len,
+                config.num_spec_tokens,
+                device,
+            )?,
             states: SamplingStates::new(slots, config.vocab_size, config.engine_seed, device)?,
             logit_bias: LogitBiasState::new(slots, device)?,
             penalties: PenaltiesState::new(slots, config.vocab_size, device)?,
@@ -201,16 +232,18 @@ impl Sampler {
 
     /// `RequestState.add_request` and `Sampler.add_request` of a request in
     /// `slot`: `all_token_ids` are its prefill (prompt plus any earlier
-    /// output), of which the first `prompt_len` are the prompt. `params`
-    /// must be finalized.
+    /// output), of which the first `prompt_len` are the prompt and the first
+    /// `num_computed_tokens` are computed. `params` must be finalized.
     pub fn add_request(
         &mut self,
         slot: usize,
         params: &SamplingParams,
         prompt_len: usize,
         all_token_ids: &[i64],
+        num_computed_tokens: usize,
     ) -> Result<()> {
-        self.requests.add_request(slot, prompt_len, all_token_ids)?;
+        self.requests
+            .add_request(slot, prompt_len, all_token_ids, num_computed_tokens)?;
         let needs_processing = self.states.add_request(slot, params)?;
         let mut may_mask = self.states.masks_logits(slot);
         may_mask |= self.thinking_budget.add_request(slot, params);
@@ -235,13 +268,10 @@ impl Sampler {
         self.logprob_token_ids.apply_staged_writes()
     }
 
-    /// The sampler's part of `_post_update_kernel` once a request's token
-    /// is final: appends it to the slot's tokens and output counts. A
-    /// request with accepted drafts commits them in order, then the token
-    /// after them.
-    pub fn commit(&mut self, slot: usize, token: i64) -> Result<()> {
-        self.requests.commit(slot, token)?;
-        self.penalties.commit(slot, token)
+    /// `post_update`: the requests of a batch go on with what the step
+    /// sampled, their accepted drafts and the token after them.
+    pub fn post_update(&self, rt: &Runtime, step: &StepResult<'_>) -> Result<()> {
+        post_update(rt, &self.requests, self.penalties.output_bin_counts(), step)
     }
 
     /// `get_logprobs_dims`: `(num_logprobs, max_per_req_token_ids)`, or
@@ -261,12 +291,15 @@ impl Sampler {
     }
 
     /// `Sampler.__call__`: the token of each row of `logits` `[rows,
-    /// vocab]` and, if any request asked, their logprobs.
+    /// vocab]` and, if any request asked, their logprobs. `forced` holds
+    /// per row the token to output instead of the drawn one; empty when no
+    /// request has any.
     pub fn sample(
         &mut self,
         rt: &Runtime,
         logits: &Tensor,
         rows: &StepRows,
+        forced: &[Option<i64>],
     ) -> Result<SamplerOutput> {
         let dims = self.logprobs_dims(&rows.slots);
         let processed = self.apply_sampling_params(rt, logits, rows)?;
@@ -282,7 +315,7 @@ impl Sampler {
         let fused_eligible = !((top_k.is_none() && top_p.is_none())
             || self.states.any_greedy(&rows.slots)
             || self.states.any_explicit_seed(&rows.slots));
-        let (sampled, processed, fused) = match (&mut self.flashinfer, fused_eligible) {
+        let (drawn, processed, fused) = match (&mut self.flashinfer, fused_eligible) {
             (Some(fused), true) => {
                 let sampled = fused.sample(&processed, top_k.as_ref(), top_p.as_ref())?;
                 (sampled, processed, true)
@@ -307,6 +340,7 @@ impl Sampler {
                 (sampled, processed, false)
             }
         };
+        let sampled = force_tokens(&drawn, forced)?;
         let logprobs = match dims {
             None => None,
             Some((num_logprobs, max_per_req_token_ids)) => Some(compute_topk_scores(
@@ -323,6 +357,7 @@ impl Sampler {
         };
         Ok(SamplerOutput {
             sampled,
+            drawn,
             logprobs,
             processed_logits: processed,
             fused,

@@ -22,6 +22,7 @@ use std::sync::Mutex;
 
 use serde_json::Value as Json;
 use vllm_loader::SafetensorsFile;
+use vllm_model::input_batch::StepResult;
 use vllm_model::ops;
 use vllm_model::sampler::flashinfer::PhiloxGenerator;
 use vllm_model::sampler::logprob::{
@@ -91,7 +92,7 @@ fn run_case(
     let prompt = common::ids(&case["prompt"]);
     let mut sampler = Sampler::new(&config, device).unwrap();
     sampler
-        .add_request(slot, &params, prompt.len(), &prompt)
+        .add_request(slot, &params, prompt.len(), &prompt, 0)
         .unwrap();
     // The reference's numpy draw for unseeded requests (or the request's
     // own seed).
@@ -121,7 +122,7 @@ fn run_case(
             file,
             &format!("{key}.processed"),
         );
-        let out = sampler.sample(rt, &logits, &rows).unwrap();
+        let out = sampler.sample(rt, &logits, &rows, &[]).unwrap();
         compare(
             problems,
             &what("drawn from"),
@@ -177,8 +178,16 @@ fn run_case(
                 ));
             }
         }
-        let token = out.sampled.to_vec::<i64>().unwrap()[0];
-        sampler.commit(slot, token).unwrap();
+        let one = Tensor::from_slice(&[1i32], &[1], device).unwrap();
+        let none = Tensor::from_slice(&[0i32], &[1], device).unwrap();
+        let step = StepResult {
+            idx_mapping: &rows.idx_mapping,
+            query_start_loc: &Tensor::from_slice(&[0i32, 1], &[2], device).unwrap(),
+            sampled: &ops::view(&out.sampled, &[-1, 1]).unwrap(),
+            num_sampled: &one,
+            num_rejected: &none,
+        };
+        sampler.post_update(rt, &step).unwrap();
     }
 }
 
@@ -227,26 +236,20 @@ fn prompt_logprobs(
     let mut requests = RequestTokens::new(
         slots,
         golden["max_model_len"].as_u64().unwrap() as usize,
+        0,
         device,
     )
     .unwrap();
-    requests.add_request(slot, prompt.len(), &prompt).unwrap();
+    let computed = p["num_computed_tokens"].as_u64().unwrap() as usize;
+    requests
+        .add_request(slot, prompt.len(), &prompt, computed)
+        .unwrap();
     requests.apply_staged_writes().unwrap();
     let num_tokens = p["num_tokens"].as_i64().unwrap();
-    let mut computed = vec![0i32; slots];
-    computed[slot] = p["num_computed_tokens"].as_i64().unwrap() as i32;
-    let num_computed = Tensor::from_slice(&computed, &[slots as i64], device).unwrap();
     let query_start_loc = Tensor::from_slice(&[0i32, num_tokens as i32], &[2], device).unwrap();
     let idx_mapping = Tensor::from_slice(&[slot as i64], &[1], device).unwrap();
-    let next = prompt_logprobs_token_ids(
-        rt,
-        num_tokens,
-        &query_start_loc,
-        &idx_mapping,
-        &num_computed,
-        &requests,
-    )
-    .unwrap();
+    let next = prompt_logprobs_token_ids(rt, num_tokens, &query_start_loc, &idx_mapping, &requests)
+        .unwrap();
     compare(
         problems,
         "next prompt tokens",

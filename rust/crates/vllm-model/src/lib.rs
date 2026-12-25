@@ -16,6 +16,7 @@ pub mod embedding;
 pub mod gdn;
 pub mod hc;
 pub mod humming;
+pub mod input_batch;
 pub mod linear;
 pub mod model;
 pub mod moe;

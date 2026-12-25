@@ -232,12 +232,12 @@ fn replay_tape(name: &str, run: TapeRun) {
                         }
                     }
                     for row in rows {
-                        let Some(token) = row.token else {
+                        if row.tokens.is_empty() {
                             continue;
-                        };
+                        }
                         let out = outputs.entry(row.id).or_default();
-                        out.tokens.push(token);
-                        out.own_tokens.push(row.own_token);
+                        out.tokens.extend(row.tokens);
+                        out.own_tokens.extend(row.own_tokens);
                         out.top_logprobs.extend(row.top_logprobs);
                     }
                 }

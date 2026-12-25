@@ -9,6 +9,7 @@
 // Each test binary uses a subset of these helpers.
 #![allow(dead_code)]
 
+pub mod draft;
 pub mod tape;
 
 use std::cell::RefCell;
@@ -20,7 +21,9 @@ use vllm_loader::SafetensorsFile;
 use vllm_model::model::{EMBED_TOKENS, LOGITS_PROCESSOR, TEXT_MODEL};
 use vllm_model::ops;
 use vllm_runner::rank::RouteFiles;
-use vllm_runner::route::{Route, FP8_KV, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, NVFP4_KV};
+use vllm_runner::route::{
+    Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, NVFP4_KV,
+};
 
 use vllm_sys::{DType, Error, Result, Tensor};
 
@@ -76,6 +79,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
         (FP8_KV_4X.name, "4x262K"),
         (FP8_KV_3X.name, "3x300K"),
         (FP8_KV_2X.name, "2x524K"),
+        (FP8_KV_1X.name, "1x1M"),
     ];
     if let Some((_, size)) = multi.iter().find(|(name, _)| *name == route.name) {
         let aot = common::multi_aot_dir(size);
@@ -344,7 +348,8 @@ impl Position {
             Some((dumps, sample)) => {
                 // The draft model runs after the sampling and embeds its
                 // tokens with the target's embedding.
-                let sample = sample.files.iter().filter(|(_, m, _)| m != EMBED_TOKENS);
+                let sample = (sample.files.iter())
+                    .filter(|(_, m, _)| m != EMBED_TOKENS && !m.starts_with("draft."));
                 let mut expected: Vec<&str> = dumps
                     .files
                     .iter()

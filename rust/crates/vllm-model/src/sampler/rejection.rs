@@ -31,12 +31,10 @@ use super::gumbel::rows_and_vocab;
 use super::logprob::{compute_topk_scores, Logprobs, TokenIdColumns};
 use super::topk_topp;
 use super::{Sampler, StepRows};
+use crate::input_batch::{expand_idx_mapping, num_sampled_and_rejected, InputBatch};
 use crate::ops;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 
-const EXPAND_IDX_MAPPING: &str = "vllm.v1.worker.gpu.input_batch._expand_idx_mapping_kernel";
-const SAMPLED_AND_REJECTED: &str =
-    "vllm.v1.worker.gpu.input_batch._get_num_sampled_and_rejected_kernel";
 const GATHER_DRAFTS: &str =
     "vllm.v1.worker.gpu.spec_decode.rejection_sampler._gather_draft_sampled_kernel";
 const FLATTEN_SAMPLED: &str =
@@ -60,35 +58,18 @@ const FLY_ENTROPY_THRESHOLD: f64 = 0.3;
 /// verifies at a time.
 const MAX_CHUNK_BYTES: i64 = 1 << 30;
 
-/// A step with drafts as the rejection sampler reads it (`InputBatch`).
-#[derive(Debug, Clone, Copy)]
-pub struct VerifyBatch<'a> {
-    /// The requests' slots in batch order (`idx_mapping_np`).
-    pub slots: &'a [usize],
-    /// int64 `[requests]`: the slots.
-    pub idx_mapping: &'a Tensor,
-    /// int32 `[tokens]`: the step's tokens, drafts included.
-    pub input_ids: &'a Tensor,
-    /// int64 `[tokens]`: their positions.
-    pub positions: &'a Tensor,
-    /// int64 `[rows]`: the token of each logits row.
-    pub logits_indices: &'a Tensor,
-    /// `cu_num_logits_np`: where each request's rows start, and their end.
-    pub cu_num_logits: &'a [i32],
-    /// int32 `[requests]`: the tokens of each request after the step, drafts
-    /// included.
-    pub seq_lens: &'a Tensor,
-}
-
 /// `SamplerOutput` of a step with drafts.
 #[derive(Debug)]
 pub struct VerifiedOutput {
-    /// int64 `[requests, 1 + num_spec_tokens]`: the accepted drafts and the
-    /// token after them. What is behind a request's `num_sampled` is
-    /// undefined.
+    /// int64 `[requests, 1 + num_spec_tokens]`: the output tokens, the
+    /// accepted drafts and the token after them. What is behind a request's
+    /// `num_sampled` is undefined.
     pub sampled: Tensor,
     /// int32 `[requests]`; 0 for a chunk that does not end its prompt.
     pub num_sampled: Tensor,
+    /// The sampler's own `sampled` and `num_sampled` when a request's output
+    /// was forced; the latter also counts the token of a chunk.
+    pub drawn: Option<(Vec<i64>, Vec<i32>)>,
     /// int32 `[requests]`: the drafts to take back.
     pub num_rejected: Tensor,
     /// The logprobs of every row, for the requests' tokens as
@@ -134,57 +115,6 @@ fn check_rows(num_reqs: usize, cu: &[i32], rows: i64, vocab: i64, num_spec: usiz
         )));
     }
     Ok(())
-}
-
-/// `expand_idx_mapping`: each row's slot and its place among its request's
-/// rows.
-fn expand_idx_mapping(
-    rt: &Runtime,
-    idx_mapping: &Tensor,
-    rows: i64,
-    cu_num_logits: &Tensor,
-    max_rows_per_request: i64,
-) -> Result<(Tensor, Tensor)> {
-    let expanded = Tensor::empty(&[rows], DType::I64, rt.device())?;
-    let local_pos = Tensor::empty(&[rows], DType::I32, rt.device())?;
-    rt.triton(
-        EXPAND_IDX_MAPPING,
-        [grid_dim(idx_mapping.sizes()?[0])?, 1, 1],
-        &[
-            TritonArg::Tensor(idx_mapping),
-            TritonArg::Tensor(&expanded),
-            TritonArg::Tensor(&local_pos),
-            TritonArg::Tensor(cu_num_logits),
-            TritonArg::Int(next_power_of_2(max_rows_per_request)),
-        ],
-    )?;
-    Ok((expanded, local_pos))
-}
-
-/// `get_num_sampled_and_rejected`: nothing for a chunk that does not end
-/// its prompt, else `num_sampled` and the rest of the request's rows.
-fn num_sampled_and_rejected(
-    rt: &Runtime,
-    num_sampled: &Tensor,
-    seq_lens: &Tensor,
-    cu_num_logits: &Tensor,
-    idx_mapping: &Tensor,
-    prefill_len: &Tensor,
-) -> Result<Tensor> {
-    let num_rejected = Tensor::empty(&num_sampled.sizes()?, DType::I32, rt.device())?;
-    rt.triton(
-        SAMPLED_AND_REJECTED,
-        [grid_dim(idx_mapping.sizes()?[0])?, 1, 1],
-        &[
-            TritonArg::Tensor(num_sampled),
-            TritonArg::Tensor(&num_rejected),
-            TritonArg::Tensor(seq_lens),
-            TritonArg::Tensor(cu_num_logits),
-            TritonArg::Tensor(idx_mapping),
-            TritonArg::Tensor(prefill_len),
-        ],
-    )?;
-    Ok(num_rejected)
 }
 
 /// A tensor and its row stride, as the kernels take them.
@@ -393,6 +323,65 @@ fn rejection_sample(
     Ok((sampled, num_sampled))
 }
 
+/// `_trace_replay_verified_kernel` for one request: writes the output its
+/// forced tokens make of a step to `out` and returns their number. A draft
+/// holds if it is the forced token of its place.
+fn force_output(forced: &[i64], drafts: &[i32], out: &mut [i64]) -> i32 {
+    let mut n = 0;
+    for (i, (&token, out)) in forced.iter().zip(out).enumerate() {
+        *out = token;
+        n += 1;
+        if drafts.get(i).map(|&draft| i64::from(draft)) != Some(token) {
+            break;
+        }
+    }
+    n
+}
+
+/// `apply_trace_tokens_to_verified`: puts the forced output of the requests
+/// that have one in place of theirs in `sampled` and `num_sampled`. Returns
+/// what the sampler drew, if any has.
+fn force_verified(
+    sampled: &Tensor,
+    num_sampled: &Tensor,
+    draft_sampled: &Tensor,
+    cu: &[i32],
+    forced: &[&[i64]],
+) -> Result<Option<(Vec<i64>, Vec<i32>)>> {
+    if forced.iter().all(|forced| forced.is_empty()) {
+        return Ok(None);
+    }
+    let drawn = (sampled.to_vec::<i64>()?, num_sampled.to_vec::<i32>()?);
+    let drafts = draft_sampled.to_vec::<i32>()?;
+    let (mut tokens, mut counts) = drawn.clone();
+    if forced.len() != counts.len() {
+        return Err(Error::new(format!(
+            "forced tokens for {} of {} requests",
+            forced.len(),
+            counts.len()
+        )));
+    }
+    let width = tokens.len() / counts.len();
+    let requests = tokens.chunks_mut(width).zip(&mut counts).zip(cu.windows(2));
+    for (((out, count), rows), forced) in requests.zip(forced) {
+        if !forced.is_empty() {
+            // The first row is the token's before the drafts.
+            *count = force_output(forced, &drafts[rows[0] as usize + 1..rows[1] as usize], out);
+        }
+    }
+    let device = sampled.device()?;
+    let write = |t: &Tensor, new: &Tensor| ops::copy_(t, new, false);
+    write(
+        sampled,
+        &Tensor::from_slice(&tokens, &sampled.sizes()?, device)?,
+    )?;
+    write(
+        num_sampled,
+        &Tensor::from_slice(&counts, &num_sampled.sizes()?, device)?,
+    )?;
+    Ok(Some(drawn))
+}
+
 impl Logprobs {
     /// `slice_request`: the rows of the `num_tokens` tokens that request
     /// `request` of the batch got in the step.
@@ -408,15 +397,17 @@ impl Logprobs {
 
 impl Sampler {
     /// `RejectionSampler.__call__`: verifies the drafts of `batch` on the
-    /// `logits` `[rows, vocab]` of the step.
+    /// `logits` `[rows, vocab]` of the step. `forced` holds per request the
+    /// rest of its forced output, if it has any; empty when no request does.
     pub fn verify(
         &mut self,
         rt: &Runtime,
         logits: &Tensor,
-        batch: &VerifyBatch<'_>,
+        batch: &InputBatch,
+        forced: &[&[i64]],
     ) -> Result<VerifiedOutput> {
         let (num_logits, vocab_size) = rows_and_vocab(logits)?;
-        let cu = batch.cu_num_logits;
+        let cu = &batch.cu_num_logits;
         check_rows(
             batch.slots.len(),
             cu,
@@ -426,12 +417,12 @@ impl Sampler {
         )?;
         let num_spec = len_i64(self.num_spec_tokens)?;
         let device = rt.device();
-        let cu_num_logits = Tensor::from_slice(cu, &[len_i64(cu.len())?], device)?;
+        let cu_num_logits = &batch.cu_num_logits_gpu;
         let (expanded_idx_mapping, expanded_local_pos) = expand_idx_mapping(
             rt,
-            batch.idx_mapping,
+            &batch.idx_mapping,
             num_logits,
-            &cu_num_logits,
+            cu_num_logits,
             num_spec + 1,
         )?;
 
@@ -444,9 +435,9 @@ impl Sampler {
             &[
                 TritonArg::Tensor(&draft_sampled),
                 TritonArg::Tensor(&pos),
-                TritonArg::Tensor(batch.input_ids),
-                TritonArg::Tensor(batch.positions),
-                TritonArg::Tensor(batch.logits_indices),
+                TritonArg::Tensor(&batch.input_ids),
+                TritonArg::Tensor(&batch.positions),
+                TritonArg::Tensor(&batch.logits_indices),
                 TritonArg::Tensor(&expanded_idx_mapping),
                 TritonArg::Tensor(&expanded_local_pos),
                 TritonArg::Tensor(self.requests.prefill_len.gpu()),
@@ -455,7 +446,7 @@ impl Sampler {
             ],
         )?;
         let rows = StepRows {
-            slots: batch.slots.to_vec(),
+            slots: batch.slots.clone(),
             idx_mapping: batch.idx_mapping.shallow_clone()?,
             expanded_idx_mapping,
             expanded_local_pos,
@@ -481,34 +472,29 @@ impl Sampler {
             &processed,
             &rows,
             &Verification {
-                cu_num_logits: &cu_num_logits,
+                cu_num_logits,
                 temperature: self.states.temperature.gpu(),
                 seeds: self.states.seeds.gpu(),
                 num_spec,
                 skip_masked_blocks: may_mask,
             },
         )?;
-        let logprobs = self.verified_logprobs(
-            rt,
-            logits,
-            &rows,
-            &sampled,
-            &num_sampled,
-            cu,
-            &cu_num_logits,
-        )?;
+        let drawn = force_verified(&sampled, &num_sampled, &rows.input_ids, cu, forced)?;
+        let logprobs =
+            self.verified_logprobs(rt, logits, &rows, &sampled, &num_sampled, cu, cu_num_logits)?;
         let num_rejected = num_sampled_and_rejected(
             rt,
             &num_sampled,
-            batch.seq_lens,
-            &cu_num_logits,
-            batch.idx_mapping,
+            &batch.seq_lens,
+            cu_num_logits,
+            &batch.idx_mapping,
             self.requests.prefill_len.gpu(),
         )?;
         Ok(VerifiedOutput {
             sampled,
             num_sampled,
             num_rejected,
+            drawn,
             logprobs,
             processed_logits: processed,
             draft_sampled: rows.input_ids,
@@ -573,6 +559,22 @@ mod tests {
     use super::*;
 
     const VOCAB: i64 = 248_320;
+
+    #[test]
+    fn a_forced_output_accepts_the_drafts_it_holds() {
+        let force = |forced: &[i64], drafts: &[i32]| {
+            let mut out = vec![-1; 4];
+            let n = force_output(forced, drafts, &mut out);
+            (n, out)
+        };
+        // All drafts and the token after them, the first two, none.
+        assert_eq!(force(&[5, 6, 7, 8, 9], &[5, 6, 7]), (4, vec![5, 6, 7, 8]));
+        assert_eq!(force(&[5, 6, 7, 8], &[5, 6, 1]), (3, vec![5, 6, 7, -1]));
+        assert_eq!(force(&[5, 6], &[1, 6]), (1, vec![5, -1, -1, -1]));
+        // The output ends within the drafts, or there are none.
+        assert_eq!(force(&[5, 6], &[5, 6, 7]), (2, vec![5, 6, -1, -1]));
+        assert_eq!(force(&[5, 6], &[]), (1, vec![5, -1, -1, -1]));
+    }
 
     #[test]
     fn a_batch_must_fit_the_sampler() {

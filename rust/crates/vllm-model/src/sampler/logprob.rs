@@ -243,14 +243,12 @@ pub fn compute_topk_scores(
 /// `get_prompt_logprobs_token_ids`: int64 `[num_tokens]`, for each
 /// scheduled token the prompt token that follows it (`all_token_ids` at
 /// `num_computed_tokens + 1 + i`). `query_start_loc` (int32) delimits the
-/// requests, `idx_mapping` (int64) maps them to slots and
-/// `num_computed_tokens` (int32) is per slot.
+/// requests and `idx_mapping` (int64) maps them to slots.
 pub fn prompt_logprobs_token_ids(
     rt: &Runtime,
     num_tokens: i64,
     query_start_loc: &Tensor,
     idx_mapping: &Tensor,
-    num_computed_tokens: &Tensor,
     requests: &RequestTokens,
 ) -> Result<Tensor> {
     let token_ids = Tensor::empty(&[num_tokens], DType::I64, rt.device())?;
@@ -263,7 +261,7 @@ pub fn prompt_logprobs_token_ids(
             TritonArg::Tensor(&token_ids),
             TritonArg::Tensor(query_start_loc),
             TritonArg::Tensor(idx_mapping),
-            TritonArg::Tensor(num_computed_tokens),
+            TritonArg::Tensor(&requests.num_computed_tokens),
             TritonArg::Tensor(all_token_ids),
             TritonArg::Int(all_token_ids.strides()?[0]),
             TritonArg::Int(PROMPT_TOKEN_IDS_BLOCK),

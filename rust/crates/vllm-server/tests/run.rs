@@ -86,11 +86,9 @@ impl StepExecutor for StandIn {
             });
             rows.push(SampledRow {
                 id: id.clone(),
-                token,
-                own_token: token.unwrap_or(0),
-                top_logprobs: None,
-                record: None,
-                prompt_logprobs: None,
+                tokens: token.into_iter().collect(),
+                own_tokens: vec![token.unwrap_or(0)],
+                ..SampledRow::default()
             });
         }
         Ok(rows)

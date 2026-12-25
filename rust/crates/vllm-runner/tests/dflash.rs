@@ -33,11 +33,11 @@ mod common;
 mod support;
 
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use vllm_loader::{Checkpoint, SafetensorsFile};
+use vllm_loader::Checkpoint;
 use vllm_model::dflash::{
     DraftConfig, DraftLimits, DraftModel, DraftWeights, TargetHead, TargetStep,
 };
@@ -50,25 +50,11 @@ use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, Device, Result, Tensor};
 
+use support::draft::DraftDumps;
 use support::{route_files, DEVICES, WORLD};
 
 /// `num_speculative_tokens` of the launcher's DFlash2 routes.
 const NUM_SPEC: i64 = 7;
-
-/// The buffers `draft.inputs` reports, by the names the tape gave them.
-const INPUTS: [&str; 11] = [
-    "input_ids",
-    "positions",
-    "is_padding",
-    "query_start_loc",
-    "seq_lens",
-    "query_slot_mapping",
-    "context_positions",
-    "context_slot_mapping",
-    "sample_indices",
-    "sample_pos",
-    "sample_idx_mapping",
-];
 
 /// A tape run that dumped the draft model.
 #[derive(Debug, Clone, Copy)]
@@ -159,108 +145,9 @@ fn draft_model_runs_with_the_kernels_of_int4() {
 
 /// The precompiled Triton kernels of the run's route, those with DFlash2.
 fn triton_dir(route: &Route) -> PathBuf {
-    let size = match route.name {
-        n if n == FP8_KV_1X.name => "1x1M",
-        n if n == INT4_ALIGN.name => "int4",
-        _ => return route_files(route).triton_aot,
-    };
-    common::multi_aot_dir(size).join("triton")
-}
-
-/// The comparison of the draft's modules with a step's dumps.
-#[derive(Debug, Default)]
-struct Dumps {
-    what: String,
-    files: Vec<(String, PathBuf)>,
-    /// How often each module ran so far in the step.
-    seen: HashMap<String, usize>,
-    compared: BTreeSet<PathBuf>,
-    problems: Vec<String>,
-}
-
-impl Dumps {
-    fn begin(&mut self, what: String, dumps: common::StepDumps) {
-        self.what = what;
-        self.files = dumps
-            .files
-            .into_iter()
-            .filter(|(_, m, _)| m.starts_with("draft."))
-            .map(|(_, m, p)| (m, p))
-            .collect();
-        self.seen.clear();
-        self.compared.clear();
-    }
-
-    fn has(&self, module: &str) -> bool {
-        self.files.iter().any(|(m, _)| m == module)
-    }
-
-    fn file(&self, module: &str) -> SafetensorsFile {
-        let (_, path) = self
-            .files
-            .iter()
-            .find(|(m, _)| m == module)
-            .unwrap_or_else(|| panic!("{}: no dump of {module}", self.what));
-        SafetensorsFile::open(path).unwrap()
-    }
-
-    fn observe(&mut self, module: &str, outputs: &[&Tensor]) {
-        // All layers share the rotary embedding: the tape has it as the
-        // first layer's, once per layer.
-        let module = match module.strip_suffix(".self_attn.rotary_emb") {
-            Some(_) => "draft.layers.0.self_attn.rotary_emb",
-            None => module,
-        };
-        let run = self.seen.entry(module.to_owned()).or_default();
-        *run += 1;
-        let path = self
-            .files
-            .iter()
-            .filter(|(m, _)| m == module)
-            .nth(*run - 1)
-            .map(|(_, p)| p.clone());
-        let what = format!("{} {module}", self.what);
-        let Some(path) = path else {
-            self.problems.push(format!("{what}: no dump of run {run}"));
-            return;
-        };
-        let file = SafetensorsFile::open(&path).unwrap();
-        self.compared.insert(path);
-        let keys: Vec<String> = match module {
-            "draft.inputs" => INPUTS.iter().map(|k| format!("out.{k}")).collect(),
-            "draft.walk" => vec!["out.draft_tokens".into(), "out.scores".into()],
-            _ => (0..outputs.len()).map(|i| format!("out.{i}")).collect(),
-        };
-        let dumped: BTreeSet<&str> = file
-            .tensors()
-            .keys()
-            .map(String::as_str)
-            .filter(|k| k.starts_with("out."))
-            .collect();
-        if keys.len() != outputs.len() || dumped != keys.iter().map(String::as_str).collect() {
-            self.problems.push(format!(
-                "{what}: {} outputs, the tape dumped {dumped:?}",
-                outputs.len()
-            ));
-            return;
-        }
-        for (key, t) in keys.iter().zip(outputs) {
-            let what = format!("{what} {key}");
-            self.problems
-                .extend(common::compare_with_dump(&what, t, &file, key));
-        }
-    }
-
-    /// How many dumps the step compared; every one but those of `skipped`
-    /// must be among them.
-    fn end(&mut self, skipped: &[&str]) -> usize {
-        for (module, path) in &self.files {
-            if !self.compared.contains(path) && !skipped.contains(&module.as_str()) {
-                self.problems
-                    .push(format!("{}: {module} did not run", self.what));
-            }
-        }
-        self.compared.len()
+    match route.name == INT4_ALIGN.name {
+        true => common::multi_aot_dir("int4").join("triton"),
+        false => route_files(route).triton_aot,
     }
 }
 
@@ -385,7 +272,7 @@ fn replay(name: &str, run: DraftTape) {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let rank = group.rank();
         with_draft_model(group, &run, |rt, comm, model, table_width| {
-            let dumps = Rc::new(RefCell::new(Dumps::default()));
+            let dumps = Rc::new(RefCell::new(DraftDumps::default()));
             let observer = Rc::clone(&dumps);
             rt.set_observer(Some(Box::new(move |module, outputs| {
                 observer.borrow_mut().observe(module, outputs);
@@ -449,7 +336,7 @@ fn replay_step(
     comm: &TpCommunicator,
     model: &DraftModel<'_>,
     table_width: i64,
-    dumps: &RefCell<Dumps>,
+    dumps: &RefCell<DraftDumps>,
     covered: &mut Covered,
 ) -> Result<()> {
     let (inputs, hidden, drafts) = {

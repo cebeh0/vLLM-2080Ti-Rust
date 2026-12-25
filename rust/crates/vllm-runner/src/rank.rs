@@ -14,9 +14,10 @@
 //! smallest count of all ranks.
 
 use std::panic::{self, AssertUnwindSafe};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use vllm_loader::Checkpoint;
+use vllm_model::dflash::{DraftConfig, DraftLimits, DraftModel, DraftWeights, TargetHead};
 use vllm_model::humming::{HummingDispatch, HummingKernels, WeightRepack};
 use vllm_model::model::TextModel;
 use vllm_model::ngram::ngram_eos_token_id;
@@ -28,10 +29,10 @@ use vllm_sys::dist::{dcp_group_ranks, GroupCommunicator, ProcessGroup, TpCommuni
 use vllm_sys::{cuda, Device, Error, Result};
 
 use crate::images::ImageSettings;
-use crate::kv_cache::{KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
+use crate::kv_cache::{DraftKv, KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
 use crate::request::RouteSampling;
 use crate::route::Route;
-use crate::runner::{profile_run_blocks, Runner, RunnerConfig};
+use crate::runner::{profile_run_blocks, RankModel, Runner, RunnerConfig};
 
 /// The blocks of a rank's KV pool.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -87,16 +88,41 @@ pub struct RouteFiles {
     pub humming_aot: PathBuf,
 }
 
-/// What speculative decoding with a DFlash2 draft model asks of the target
-/// model's rank.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DraftSetup<'a> {
-    /// The drafts of a step and the draft model's K/V, which share the KV
-    /// cache with the target's.
-    pub kv: SpecKv,
-    /// The target's layers whose mixer inputs the draft model reads
-    /// ([`TextModel::with_aux_layers`]).
-    pub aux_layers: &'a [usize],
+/// `num_speculative_tokens` of the launcher's routes with DFlash2.
+pub const DFLASH_DRAFTS: i64 = 7;
+
+/// The steps the engine has in flight at once (`max_concurrent_batches` with
+/// asynchronous scheduling); the draft model's KV holds their tokens beside
+/// its window.
+pub const STEPS_IN_FLIGHT: i64 = 2;
+
+/// The DFlash2 draft model of a route with speculative decoding.
+#[derive(Debug)]
+pub struct DraftSetup {
+    pub ckpt: Checkpoint,
+    pub config: DraftConfig,
+    /// `num_speculative_tokens`: the drafts of a request in a step.
+    pub num_tokens: i64,
+}
+
+impl DraftSetup {
+    /// The draft model in `dir`, for `num_tokens` drafts per step.
+    pub fn open(dir: &Path, num_tokens: i64) -> Result<Self> {
+        Ok(Self {
+            ckpt: Checkpoint::open(dir)?,
+            config: DraftConfig::from_dir(dir)?,
+            num_tokens,
+        })
+    }
+
+    /// What the drafts add to the KV cache of `route` on rank `tp`.
+    pub fn kv(&self, route: &Route, tp: TpRank) -> Result<SpecKv> {
+        Ok(SpecKv {
+            num_tokens: self.num_tokens,
+            max_in_flight_tokens: STEPS_IN_FLIGHT * route.max_num_batched_tokens,
+            draft: DraftKv::new(&self.config, tp)?,
+        })
+    }
 }
 
 /// The settings of one rank; every rank uses the same ones.
@@ -113,7 +139,7 @@ pub struct RankSetup<'a> {
     /// tower, as in the reference with a limit of 0.
     pub images: Option<ImageSettings>,
     /// Speculative decoding, if the rank's requests get drafts.
-    pub draft: Option<DraftSetup<'a>>,
+    pub draft: Option<&'a DraftSetup>,
 }
 
 /// The TP communicator of this rank: NCCL, as in the reference. Ranks that
@@ -161,18 +187,22 @@ impl RankSetup<'_> {
                 engine_seed: ENGINE_SEED,
                 use_flashinfer: self.route.flashinfer_sampler,
                 reasoning: Some(ReasoningMarkers::qwen4(&self.files.model_dir)?),
-                num_spec_tokens: usize::try_from(self.draft.map_or(0, |d| d.kv.num_tokens))
+                num_spec_tokens: usize::try_from(self.draft.map_or(0, |d| d.num_tokens))
                     .map_err(|_| vllm_sys::Error::new("negative number of drafts"))?,
             },
         })
     }
 
-    /// What shapes the rank's KV cache: the route, and the draft model.
-    fn kv_settings(&self) -> KvSettings {
-        KvSettings {
-            spec: self.draft.map(|draft| draft.kv),
+    /// What shapes the KV cache of rank `tp`: the route, and the draft
+    /// model.
+    fn kv_settings(&self, tp: TpRank) -> Result<KvSettings> {
+        Ok(KvSettings {
+            spec: self
+                .draft
+                .map(|draft| draft.kv(&self.route, tp))
+                .transpose()?,
             ..self.route.kv_settings()
-        }
+        })
     }
 
     /// How the route turns request bodies into sampling parameters.
@@ -298,8 +328,29 @@ impl RankSetup<'_> {
         let weights = ModelWeights::load(self.ckpt, self.config, tp, device, &repack)?;
         let rt = Runtime::new(device_index, &self.files.triton_aot)?;
         let dispatch = HummingDispatch::open(&kernels, &self.files.humming_aot)?;
+        let aux_layers = self
+            .draft
+            .map_or_else(Vec::new, |draft| draft.config.aux_hidden_state_ids());
         let model = TextModel::new(self.config, tp, &weights, self.ckpt, &dispatch, &rt)?
-            .with_aux_layers(self.draft.map_or(&[], |draft| draft.aux_layers))?;
+            .with_aux_layers(&aux_layers)?;
+        let draft = self
+            .draft
+            .map(|draft| -> Result<DraftParts<'_>> {
+                Ok(DraftParts {
+                    config: &draft.config,
+                    weights: DraftWeights::load(&draft.ckpt, &draft.config, tp, device)?,
+                    head: model.target_head(),
+                    tp,
+                    limits: DraftLimits {
+                        max_num_reqs: i64::try_from(self.route.max_num_seqs)
+                            .map_err(|_| Error::new("max_num_seqs too large"))?,
+                        max_num_tokens: self.route.max_num_batched_tokens,
+                        max_model_len: self.route.max_model_len,
+                        num_drafts: draft.num_tokens,
+                    },
+                })
+            })
+            .transpose()?;
         let vision = match self.images {
             None => None,
             Some(_) => {
@@ -312,8 +363,15 @@ impl RankSetup<'_> {
         let vision = (vision.as_ref())
             .map(|(config, weights)| VisionTower::new(config, tp, weights))
             .transpose()?;
-        let layout = KvLayout::new(self.config, tp, &self.kv_settings())?;
+        let layout = KvLayout::new(self.config, tp, &self.kv_settings(tp)?)?;
         let config = self.runner_config()?;
+        let on = RankModel {
+            model: &model,
+            vision: vision.as_ref(),
+            rt: &rt,
+            comm,
+            dcp,
+        };
         if self.draft.is_some() && matches!(blocks, KvBlockCount::Measured { .. }) {
             return Err(Error::new(
                 "the memory profile runs no draft model: its KV pool needs a fixed block count",
@@ -332,11 +390,8 @@ impl RankSetup<'_> {
                 Some(init),
             ) => {
                 let inputs = MeasureInputs {
-                    model: &model,
-                    vision: vision.as_ref(),
-                    rt: &rt,
-                    comm,
-                    dcp,
+                    rank: on,
+                    draft: draft.as_ref(),
                     layout: &layout,
                     plan,
                     config: &config,
@@ -373,8 +428,34 @@ impl RankSetup<'_> {
         };
         let kv = KvCache::new(&rt, layout, plan)?;
         let sizing = KvSizing { plan, profile };
-        let mut runner = Runner::new(&model, vision.as_ref(), &rt, comm, dcp, kv, config)?;
+        let draft = draft.as_ref().map(|d| d.model(&rt, &kv)).transpose()?;
+        let mut runner = Runner::new(on, kv, draft, config)?;
         self.in_group(comm, dcp, || f(&mut runner, &sizing))
+    }
+}
+
+/// The draft model of a rank without the K/V views each runner's KV cache
+/// gives it.
+struct DraftParts<'a> {
+    config: &'a DraftConfig,
+    weights: DraftWeights,
+    head: TargetHead<'a>,
+    tp: TpRank,
+    limits: DraftLimits,
+}
+
+impl DraftParts<'_> {
+    /// The draft model with its keys and values in `kv`.
+    fn model(&self, rt: &Runtime, kv: &KvCache) -> Result<DraftModel<'_>> {
+        DraftModel::new(
+            rt,
+            self.config,
+            &self.weights,
+            self.head,
+            self.tp,
+            self.limits,
+            kv.draft_caches()?,
+        )
     }
 }
 
@@ -395,11 +476,8 @@ pub fn aot_block_count(measured: usize) -> usize {
 
 /// What the memory profile runs on.
 struct MeasureInputs<'a, 'm, 'w, 'c> {
-    model: &'m TextModel<'w, 'c>,
-    vision: Option<&'m VisionTower<'w>>,
-    rt: &'m Runtime,
-    comm: &'m TpCommunicator,
-    dcp: Option<&'m GroupCommunicator>,
+    rank: RankModel<'m, 'w, 'c>,
+    draft: Option<&'w DraftParts<'w>>,
     layout: &'a KvLayout,
     plan: KvPlan,
     config: &'a RunnerConfig,
@@ -428,6 +506,7 @@ fn measure_kv_blocks(
         )));
     }
     let device = inputs.device;
+    let rt = inputs.rank.rt;
     cuda::synchronize(device)?;
     cuda::empty_cache()?;
     cuda::reset_peak_memory_stats(device)?;
@@ -435,21 +514,14 @@ fn measure_kv_blocks(
     let kv = match inputs.plan {
         KvPlan::Shared { .. } => {
             let blocks = profile_run_blocks(inputs.config, inputs.layout)?;
-            KvCache::for_profile_run(inputs.rt, layout, blocks)?
+            KvCache::for_profile_run(rt, layout, blocks)?
         }
-        KvPlan::Compact => KvCache::new(inputs.rt, layout, inputs.plan)?,
+        KvPlan::Compact => KvCache::new(rt, layout, inputs.plan)?,
     };
     let profile_kv = kv.bytes();
     {
-        let mut runner = Runner::new(
-            inputs.model,
-            inputs.vision,
-            inputs.rt,
-            inputs.comm,
-            inputs.dcp,
-            kv,
-            inputs.config.clone(),
-        )?;
+        let draft = inputs.draft.map(|d| d.model(rt, &kv)).transpose()?;
+        let mut runner = Runner::new(inputs.rank, kv, draft, inputs.config.clone())?;
         runner.profile_run(inputs.images)?;
     }
     cuda::synchronize(device)?;

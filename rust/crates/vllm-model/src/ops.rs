@@ -276,6 +276,24 @@ pub fn copy_(dst: &Tensor, src: &Tensor, non_blocking: bool) -> Result<()> {
     )
 }
 
+/// `x.to("cpu", non_blocking=True)`: a copy in pinned memory, which the GPU
+/// writes behind the work of the current stream so far.
+pub fn to_host(x: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::_to_copy",
+        "",
+        &[
+            Arg::Tensor(&contiguous(x)?),
+            Arg::None,
+            Arg::None,
+            Arg::Device(Device::Cpu),
+            Arg::None,
+            Arg::Bool(true),
+            Arg::None,
+        ],
+    )
+}
+
 /// `c10::MemoryFormat::Contiguous`, passed as int like every enum IValue.
 const MEMORY_FORMAT_CONTIGUOUS: i64 = 0;
 

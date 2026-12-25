@@ -2,19 +2,25 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The target model with drafts (Phase 6, Baustein 5): the runner against
-//! tape runs of `parity/tape_multi.py` with DFlash2, where a request that
-//! decodes computes its last token and seven drafts per step.
+//! Speculative decoding in the runner (Phase 6, Bausteine 5 and 8): the
+//! runner against tape runs of `parity/tape_multi.py` with DFlash2, where a
+//! request that decodes computes its last token and seven drafts per step.
 //!
-//! The runner takes each step's plan, drafts and sampled tokens from the
-//! tape ([`Runner::verify_given`]): the draft model and the rejection
-//! sampler are later building blocks. Checked per step and rank:
-//! - every module output equals its dump bit for bit: in a scenario with
-//!   every module dumped every module's, else the text model's and the
-//!   logits. The text model's include the five states the draft model
-//!   reads, and the logits have a row per draft and one more;
+//! The runner takes each step's plan from the tape and does the rest itself:
+//! it verifies the drafts it proposed in the step before, moves the request
+//! state on the GPU on and proposes the next drafts. Checked per step and
+//! rank:
+//! - each request verifies the reference's drafts and gets its tokens, in
+//!   the end with its logprobs;
+//! - every dumped module output is equal bit for bit: in a scenario with
+//!   every module dumped every module of the target, else the text model and
+//!   the logits. The text model's include the five states the draft model
+//!   reads, and the logits have a row per draft and one more. The runs of
+//!   Baustein 8 also dumped the draft model, from the inputs its kernel
+//!   prepares to the candidates' scores;
 //! - each scheduled request has the slot, the computed and the accepted
-//!   tokens and the state column the reference gave it;
+//!   tokens and the state column the reference gave it, on the GPU and on the
+//!   host;
 //! - the GDN and PLE states the next step starts from, and the state left at
 //!   a block boundary for the prefix cache, have the reference's SHA-256.
 //!
@@ -28,6 +34,9 @@
 //! - `p6-b5-tape-slots`: the same route; requests with one token to compute,
 //!   filled up to eight rows, in a slot a longer prompt had before.
 //! - `p6-b5-tape-nvfp4kv`: route nvfp4kv with one request (mode `none`).
+//! - `p6-b8-tape`, `p6-b8-tape-1x`, `p6-b8-tape-nvfp4kv`: the scenarios of
+//!   `tests/dflash.rs`, which gives the draft model the recorded steps, with
+//!   several requests on fp8kv4x and with one on fp8kv1x and nvfp4kv.
 //!
 //! Past the indexer budget the reference selects blocks
 //! nondeterministically, so the runner gets each step's recorded selections
@@ -54,21 +63,18 @@ use vllm_model::model::MixerCache;
 use vllm_model::{ops, Runtime, TextConfig, TpRank};
 use vllm_runner::align::{idx_mapping, AcceptedTokens, AlignStates};
 use vllm_runner::kv_cache::{DraftKv, GroupRole, KvCache, KvLayout, KvSettings, SpecKv};
-use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup};
-use vllm_runner::route::{Route, FP8_KV_4X, NVFP4_KV};
-use vllm_runner::runner::{CachedRequest, GivenDrafts, NewRequest, Runner, StepPlan, ZeroBlocks};
+use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup, DFLASH_DRAFTS};
+use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_4X, NVFP4_KV};
+use vllm_runner::runner::{CachedRequest, NewRequest, Runner, SampledRow, StepPlan, ZeroBlocks};
 use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{Arg, DType, Device, Error, Result, Tensor, Value};
 
+use support::draft::DraftDumps;
 use support::tape::{block_lists, ints, param_differences, records, tape_steps};
 use support::{replay_next, route_files, step_selections, Position, DEVICES, WORLD};
 
-/// `num_speculative_tokens` of the launcher's DFlash2 routes.
-const NUM_SPEC: i64 = 7;
-/// `target_layer_ids` 19, 23, 27, 31 and 35 of the draft's config, which
-/// count from the layer before.
-const AUX_LAYERS: [usize; 5] = [20, 24, 28, 32, 36];
+const NUM_SPEC: i64 = DFLASH_DRAFTS;
 
 /// The K/V of the draft model Qwen4-35B-A3B-Dflash2 on one of two ranks,
 /// with two steps in flight (the goldens of `tests/kv_draft.rs`).
@@ -97,6 +103,8 @@ struct DraftRun {
     /// The scenario the run recorded no block selections of: its requests
     /// stay within the indexer budget, and the runner selects for itself.
     own_selections: Option<&'static str>,
+    /// Whether the run dumped the draft model too.
+    draft_dumps: bool,
 }
 
 const SHARED_BLOCKS: KvBlockCount = KvBlockCount::Fixed(399);
@@ -108,6 +116,7 @@ const SEVERAL: DraftRun = DraftRun {
     scenarios: &["spec-short", "spec-medium", "spec-blocks", "spec-prefix"],
     full_dumps: Some("spec-short"),
     own_selections: Some("spec-medium"),
+    draft_dumps: false,
 };
 
 const HIT: DraftRun = DraftRun {
@@ -117,6 +126,7 @@ const HIT: DraftRun = DraftRun {
     scenarios: &["spec-hit"],
     full_dumps: None,
     own_selections: None,
+    draft_dumps: false,
 };
 
 const SLOTS: DraftRun = DraftRun {
@@ -126,6 +136,7 @@ const SLOTS: DraftRun = DraftRun {
     scenarios: &["spec-slots"],
     full_dumps: None,
     own_selections: None,
+    draft_dumps: false,
 };
 
 const MIXED: DraftRun = DraftRun {
@@ -135,6 +146,7 @@ const MIXED: DraftRun = DraftRun {
     scenarios: &["spec-mixed"],
     full_dumps: None,
     own_selections: None,
+    draft_dumps: false,
 };
 
 const ALONE: DraftRun = DraftRun {
@@ -144,6 +156,32 @@ const ALONE: DraftRun = DraftRun {
     scenarios: &["spec-alone", "spec-alone-long"],
     full_dumps: Some("spec-alone"),
     own_selections: None,
+    draft_dumps: false,
+};
+
+const DRAFTED: DraftRun = DraftRun {
+    tape: "p6-b8-tape",
+    route: FP8_KV_4X,
+    blocks: SHARED_BLOCKS,
+    scenarios: &["draft-short", "draft-window"],
+    full_dumps: None,
+    own_selections: None,
+    draft_dumps: true,
+};
+
+const DRAFTED_ALONE: DraftRun = DraftRun {
+    tape: "p6-b8-tape-1x",
+    route: FP8_KV_1X,
+    blocks: KvBlockCount::Fixed(510),
+    scenarios: &["draft-alone"],
+    ..DRAFTED
+};
+
+const DRAFTED_ALONE_NVFP4: DraftRun = DraftRun {
+    tape: "p6-b8-tape-nvfp4kv",
+    route: NVFP4_KV,
+    blocks: KvBlockCount::Route,
+    ..DRAFTED_ALONE
 };
 
 #[test]
@@ -169,6 +207,24 @@ fn runner_verifies_drafts_beside_a_prompt_of_one_token() {
 #[test]
 fn runner_verifies_drafts_without_state_blocks() {
     replay_tape("runner_verifies_drafts_without_state_blocks", ALONE);
+}
+
+#[test]
+fn runner_proposes_the_drafts_of_several_requests() {
+    replay_tape("runner_proposes_the_drafts_of_several_requests", DRAFTED);
+}
+
+#[test]
+fn runner_proposes_the_drafts_of_one_request() {
+    replay_tape("runner_proposes_the_drafts_of_one_request", DRAFTED_ALONE);
+}
+
+#[test]
+fn runner_proposes_the_drafts_of_one_request_with_pools_per_group() {
+    replay_tape(
+        "runner_proposes_the_drafts_of_one_request_with_pools_per_group",
+        DRAFTED_ALONE_NVFP4,
+    );
 }
 
 /// The event of kind `kind` a rank's step recorded with its sampling.
@@ -202,8 +258,18 @@ fn strings(v: &Json) -> Vec<String> {
         .collect()
 }
 
+/// What a step of the reference did with a request.
+#[derive(Debug)]
+struct Accepted {
+    id: String,
+    drafts: Vec<i64>,
+    /// The accepted drafts and the token after them; empty for a chunk that
+    /// does not end its prompt.
+    sampled: Vec<i64>,
+}
+
 /// The step's requests with their drafts and sampled tokens.
-fn given_drafts(accept: &Json) -> Vec<GivenDrafts> {
+fn accepted_drafts(accept: &Json) -> Vec<Accepted> {
     let drafts = ints(&accept["drafts"]);
     let rejected = ints(&accept["rejected"]);
     strings(&accept["reqs"])
@@ -216,7 +282,7 @@ fn given_drafts(accept: &Json) -> Vec<GivenDrafts> {
             if !sampled.is_empty() {
                 assert_eq!(rejected[i], n + 1 - sampled.len() as i64, "{id}");
             }
-            GivenDrafts {
+            Accepted {
                 id,
                 drafts: input[input.len() - n as usize..].to_vec(),
                 sampled,
@@ -333,7 +399,8 @@ fn state_differences(
     runner: &Runner<'_, '_, '_>,
     states: &Json,
 ) -> Result<(usize, Vec<String>)> {
-    let (accepted, columns) = runner.state_counters()?;
+    let counters = runner.slot_counters()?;
+    let (accepted, columns) = (counters.accepted, counters.columns);
     let block_size = runner.kv_cache().layout().block_size;
     let mut problems = Vec::new();
     let mut count = 0;
@@ -349,6 +416,12 @@ fn state_differences(
             continue;
         };
         let column = columns.as_ref().map_or(0, |c| c[slot]);
+        if i64::from(counters.computed[slot]) != computed {
+            problems.push(format!(
+                "{what}: {} computed tokens on the GPU, {computed} on the host",
+                counters.computed[slot]
+            ));
+        }
         let ours = [
             slot as i64,
             computed,
@@ -376,6 +449,30 @@ fn state_differences(
     Ok((count, problems))
 }
 
+/// A request of a scenario as the runner played it.
+#[derive(Debug)]
+struct Played {
+    /// Its place in the client's records.
+    record: usize,
+    tokens: Vec<i64>,
+    top_logprobs: Vec<Vec<(i64, f64)>>,
+}
+
+impl Played {
+    fn of(record: usize) -> Self {
+        Self {
+            record,
+            tokens: Vec::new(),
+            top_logprobs: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, row: SampledRow) {
+        self.tokens.extend(row.tokens);
+        self.top_logprobs.extend(row.top_logprobs);
+    }
+}
+
 fn replay_tape(name: &str, run: DraftRun) {
     let _gpus = support::gpus();
     let problems = run_ranks(WORLD, &test_args(name), |group| {
@@ -383,6 +480,7 @@ fn replay_tape(name: &str, run: DraftRun) {
         let files = route_files(&run.route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
         let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let draft = DraftSetup::open(&common::draft_model_dir(), NUM_SPEC)?;
         let setup = RankSetup {
             files: &files,
             ckpt: &ckpt,
@@ -391,22 +489,24 @@ fn replay_tape(name: &str, run: DraftRun) {
             devices: &DEVICES,
             route: run.route,
             images: None,
-            draft: Some(DraftSetup {
-                kv: spec_kv(&run.route),
-                aux_layers: &AUX_LAYERS,
-            }),
+            draft: Some(&draft),
         };
         let rank = group.rank();
         let route = setup.route_sampling()?;
         let position = Rc::new(RefCell::new(Position::new(rank, run.tape, run.full_dumps)));
+        let drafted = Rc::new(RefCell::new(DraftDumps::default()));
         let selections = Rc::new(RefCell::new(VecDeque::new()));
         let own_selections = Rc::new(Cell::new(false));
         let problems = setup.with_sized_runner(run.blocks, |runner, _| {
-            let observer = Rc::clone(&position);
+            let (target, dumps) = (Rc::clone(&position), Rc::clone(&drafted));
             runner
                 .runtime()
                 .set_observer(Some(Box::new(move |module, outputs| {
-                    observer.borrow_mut().observe(module, outputs);
+                    if !module.starts_with("draft.") {
+                        target.borrow_mut().observe(module, outputs);
+                    } else if run.draft_dumps {
+                        dumps.borrow_mut().observe(module, outputs);
+                    }
                     Ok(())
                 })));
             let (source, own) = (Rc::clone(&selections), Rc::clone(&own_selections));
@@ -421,9 +521,8 @@ fn replay_tape(name: &str, run: DraftRun) {
             for &scenario in run.scenarios {
                 own_selections.set(run.own_selections == Some(scenario));
                 let records = records(run.tape, scenario);
-                // Request id -> its record and the tokens sampled for it.
-                let mut requests: HashMap<String, (usize, Vec<i64>)> = HashMap::new();
-                let (mut drafted, mut kept, mut digests) = (0, 0, 0);
+                let mut requests: HashMap<String, Played> = HashMap::new();
+                let (mut proposed, mut kept, mut digests) = (0, 0, 0);
                 let steps = tape_steps(run.tape, scenario);
                 // Requests of the scenario before that ended in a step
                 // between the recordings.
@@ -438,7 +537,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                         finished,
                         ..StepPlan::default()
                     };
-                    runner.verify_given(&step_plan, &[])?;
+                    runner.step(&step_plan)?;
                 }
                 for (k, step) in steps.iter().enumerate() {
                     let what = format!("rank {rank} {scenario} step{}", k + 1);
@@ -453,9 +552,9 @@ fn replay_tape(name: &str, run: DraftRun) {
                     let schedules = !plan["tokens"].as_array().unwrap().is_empty();
                     if schedules != accept.is_some() {
                         // The step in flight when the scenario's last request
-                        // ended: the recording stopped before its sampling,
-                        // and its drafts are unknown. Of its plan only the
-                        // finished requests count for the next scenario.
+                        // ended: the recording stopped before its sampling.
+                        // Of its plan only the finished requests count for the
+                        // next scenario.
                         if k + 1 != steps.len() || accept.is_some() {
                             problems.push(format!("{what}: no recorded sampling"));
                         }
@@ -463,7 +562,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                             finished,
                             ..StepPlan::default()
                         };
-                        runner.verify_given(&step_plan, &[])?;
+                        runner.step(&step_plan)?;
                         break;
                     }
                     let mut new = Vec::new();
@@ -476,7 +575,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                             .unwrap_or_else(|| panic!("{what}: no record of {id}'s prompt"));
                         let params = route.params(&records[r].body, prompt.len())?;
                         problems.extend(param_differences(&id, &params, &n["params"]));
-                        requests.insert(id.clone(), (r, Vec::new()));
+                        requests.insert(id.clone(), Played::of(r));
                         running.insert(id.clone());
                         new.push(NewRequest {
                             id,
@@ -501,6 +600,23 @@ fn replay_tape(name: &str, run: DraftRun) {
                                 .then(|| block_lists(&c["new_blocks"])),
                         })
                         .collect();
+                    let accepted = accept.as_ref().map_or_else(Vec::new, accepted_drafts);
+                    // The scheduler asks for no drafts when no request of the
+                    // step can use them: after a chunk of a prompt, and when
+                    // all reach their last token anyway. The tape's plan does
+                    // not say so, the dumps do (the rule itself is checked in
+                    // `vllm-core`'s tests).
+                    let mut skip_drafts = accepted.iter().all(|a| a.sampled.is_empty());
+                    if run.draft_dumps && schedules {
+                        let step = format!("step{}.sample", k + 1);
+                        let dumps = common::StepDumps::open_in(run.tape, scenario, rank, &step);
+                        let mut drafted = drafted.borrow_mut();
+                        drafted.begin(what.clone(), dumps);
+                        if skip_drafts && drafted.has("draft.walk") {
+                            problems.push(format!("{what}: drafts without a sampled token"));
+                        }
+                        skip_drafts = !drafted.has("draft.walk");
+                    }
                     let step_plan = StepPlan {
                         new,
                         cached,
@@ -516,32 +632,57 @@ fn replay_tape(name: &str, run: DraftRun) {
                             .iter()
                             .map(|(id, d)| (id.clone(), d.as_array().unwrap().len() as i64))
                             .collect(),
+                        skip_drafts,
                         finished,
                         zero_block_ids: Some(zero_blocks(&plan["zero"], num_groups)),
                         ..StepPlan::default()
                     };
-                    let given = accept.as_ref().map_or_else(Vec::new, given_drafts);
-                    for g in &given {
-                        let (_, tokens) = requests
-                            .get_mut(&g.id)
-                            .unwrap_or_else(|| panic!("{what}: {} did not start", g.id));
-                        tokens.extend(&g.sampled);
-                        drafted += g.drafts.len();
-                        kept += g.sampled.len().saturating_sub(1);
+                    for a in &accepted {
+                        proposed += a.drafts.len();
+                        kept += a.sampled.len().saturating_sub(1);
+                        // Before a request's first token its drafts are
+                        // placeholders.
+                        if requests.get(&a.id).is_some_and(|r| !r.tokens.is_empty()) {
+                            let ours = runner.next_drafts(&a.id)?;
+                            if !ours.starts_with(&a.drafts) {
+                                problems.push(format!(
+                                    "{what} {}: drafts {ours:?}, the reference's {:?}",
+                                    a.id, a.drafts
+                                ));
+                            }
+                        }
                     }
                     position.borrow_mut().begin(scenario, k + 1);
                     let recorded = step_selections(run.tape, scenario, rank, k + 1);
                     let count = recorded.len();
                     *selections.borrow_mut() = recorded;
-                    let output = runner.verify_given(&step_plan, &given)?;
-                    problems.extend(position.borrow_mut().end());
-                    if let Some(output) = &output {
-                        if output.aux_hidden_states.len() != AUX_LAYERS.len() {
+                    let rows = runner.step(&step_plan)?;
+                    if rows.len() != accepted.len() {
+                        problems.push(format!(
+                            "{what}: {} rows for {} requests",
+                            rows.len(),
+                            accepted.len()
+                        ));
+                    }
+                    for (row, a) in rows.into_iter().zip(&accepted) {
+                        if row.id != a.id || row.tokens != a.sampled {
                             problems.push(format!(
-                                "{what}: {} states for the draft model",
-                                output.aux_hidden_states.len()
+                                "{what}: {} got {:?}, the reference's {} {:?}",
+                                row.id, row.tokens, a.id, a.sampled
                             ));
                         }
+                        requests
+                            .get_mut(&row.id)
+                            .unwrap_or_else(|| panic!("{what}: {} did not start", row.id))
+                            .take(row);
+                    }
+                    problems.extend(position.borrow_mut().end());
+                    if run.draft_dumps && schedules {
+                        // The proposed tokens are the walk's. In a step
+                        // without drafts the reference hands on those of the
+                        // pass before, which its runner then drops.
+                        drafted.borrow_mut().end(&["draft.propose"]);
+                        problems.append(&mut drafted.borrow_mut().problems);
                     }
                     let left = selections.borrow().len();
                     if left != 0 {
@@ -563,18 +704,26 @@ fn replay_tape(name: &str, run: DraftRun) {
                             digests += n;
                             problems.extend(differing);
                         }
-                        None if output.is_some() => {
+                        None if !accepted.is_empty() => {
                             problems.push(format!("{what}: no recorded states"));
                         }
                         None => {}
                     }
                 }
-                for (r, tokens) in requests.values() {
-                    let record = &records[*r];
-                    if !tokens.starts_with(&record.tokens) {
+                for played in requests.values() {
+                    let record = &records[played.record];
+                    let n = record.top_logprobs.len();
+                    if !played.tokens.starts_with(&record.tokens)
+                        || played.top_logprobs.get(..n) != Some(&record.top_logprobs[..])
+                    {
                         problems.push(format!(
-                            "{scenario} {}: sampled {tokens:?}, served {:?}",
-                            record.name, record.tokens
+                            "{scenario} {}: sampled {:?}, served {:?}; their logprobs {:?}, \
+                             served {:?}",
+                            record.name,
+                            played.tokens,
+                            record.tokens,
+                            played.top_logprobs,
+                            record.top_logprobs
                         ));
                     }
                 }
@@ -586,7 +735,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                     ));
                 }
                 eprintln!(
-                    "rank {rank} {scenario}: {} requests, {kept} of {drafted} drafts accepted, \
+                    "rank {rank} {scenario}: {} requests, {kept} of {proposed} drafts accepted, \
                      states of {digests} layers",
                     requests.len()
                 );
@@ -790,6 +939,16 @@ impl CopyBench {
         Ok(mapping)
     }
 
+    /// int32 `[slots]` with the computed tokens of the two requests.
+    fn of_slots(&self, computed: [i64; 2]) -> Result<Tensor> {
+        let mut values = vec![0i32; FP8_KV_4X.max_num_seqs];
+        for (&slot, computed) in COPY_SLOTS.iter().zip(computed) {
+            values[slot] = computed as i32;
+        }
+        let len = values.len() as i64;
+        Tensor::from_slice(&values, &[len], self.rt.device())
+    }
+
     /// The whole buffer against the pattern with the `(src, dst, bias)`
     /// copies of the two requests made on the host, and the counters.
     fn check(
@@ -890,7 +1049,12 @@ fn states_at_a_boundary_are_copied_for_every_count_of_accepted_tokens() {
         ];
         bench
             .align
-            .postprocess(&bench.rt, &bench.accepted, &COPY_SLOTS, &computed, &mapping)
+            .postprocess(
+                &bench.rt,
+                &bench.accepted,
+                &bench.of_slots(computed).unwrap(),
+                &mapping,
+            )
             .unwrap();
         let mut copies = [None; 2];
         let mut accepted = kept;
@@ -931,8 +1095,7 @@ fn states_move_to_the_next_block_after_every_count_of_accepted_tokens() {
             .preprocess(
                 &bench.rt,
                 &bench.accepted,
-                &COPY_SLOTS,
-                &computed,
+                &bench.of_slots(computed).unwrap(),
                 &mapping,
                 &starts,
             )

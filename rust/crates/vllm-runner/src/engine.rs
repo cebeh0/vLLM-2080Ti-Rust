@@ -435,15 +435,13 @@ struct InFlight {
 
 /// What the scheduler takes back of a step's rows.
 fn runner_output(rows: &[SampledRow]) -> Result<ModelRunnerOutput> {
-    let token = |t: i64| {
-        let id = u32::try_from(t).map_err(|_| Error::new(format!("sampled token id {t}")))?;
-        Ok(vec![id])
-    };
+    let token =
+        |&t: &i64| u32::try_from(t).map_err(|_| Error::new(format!("sampled token id {t}")));
     Ok(ModelRunnerOutput {
         req_ids: rows.iter().map(|r| r.id.clone()).collect(),
         sampled_token_ids: rows
             .iter()
-            .map(|r| r.token.map_or(Ok(Vec::new()), token))
+            .map(|r| r.tokens.iter().map(token).collect())
             .collect::<Result<_>>()?,
     })
 }
@@ -572,11 +570,6 @@ impl<E: StepExecutor> EngineCore<E> {
 
     /// The runner's plan of a scheduler step.
     fn step_plan(&self, out: &SchedulerOutput) -> Result<StepPlan> {
-        if !out.num_scheduled_drafts.is_empty() {
-            return Err(Error::new(
-                "a plan with drafts, which the runner does not verify",
-            ));
-        }
         let new = out
             .scheduled_new_reqs
             .iter()
@@ -617,11 +610,11 @@ impl<E: StepExecutor> EngineCore<E> {
                 })
             })
             .collect::<Result<_>>()?;
-        let num_scheduled_tokens = out
-            .num_scheduled_tokens
-            .iter()
-            .map(|(id, n)| Ok((id.clone(), count(*n)?)))
-            .collect::<Result<_>>()?;
+        let counts = |of: &[(String, usize)]| -> Result<Vec<(String, i64)>> {
+            of.iter()
+                .map(|(id, n)| Ok((id.clone(), count(*n)?)))
+                .collect()
+        };
         // An empty list when there is nothing to zero: the runner then does
         // not derive its own.
         let zero_block_ids = match &out.new_block_ids_to_zero {
@@ -652,9 +645,9 @@ impl<E: StepExecutor> EngineCore<E> {
         Ok(StepPlan {
             new,
             cached,
-            num_scheduled_tokens,
-            // Refused above.
-            num_draft_tokens: Vec::new(),
+            num_scheduled_tokens: counts(&out.num_scheduled_tokens)?,
+            num_draft_tokens: counts(&out.num_scheduled_drafts)?,
+            skip_drafts: out.skip_drafts,
             finished: out.finished_req_ids.iter().cloned().collect(),
             preempted: out.preempted_req_ids.iter().cloned().collect(),
             zero_block_ids: Some(zero_block_ids),
@@ -746,7 +739,10 @@ impl<E: StepExecutor> EngineCore<E> {
                     o.request_id, row.id
                 )));
             }
-            let has_tokens = !o.new_token_ids.is_empty();
+            // A stop among a step's tokens leaves out those behind it.
+            let kept = o.new_token_ids.len();
+            row.top_logprobs.truncate(kept);
+            row.records.truncate(kept);
             if o.finish_reason.is_some() {
                 self.requests.remove(&o.request_id);
             }
@@ -756,17 +752,9 @@ impl<E: StepExecutor> EngineCore<E> {
                 finish_reason: o.finish_reason,
                 stop_reason: o.stop_reason,
                 prefill_stats: o.prefill_stats,
-                logprobs: if has_tokens {
-                    row.top_logprobs.take().into_iter().collect()
-                } else {
-                    Vec::new()
-                },
+                logprobs: std::mem::take(&mut row.top_logprobs),
                 prompt_logprobs: row.prompt_logprobs.take(),
-                records: if has_tokens {
-                    row.record.take().into_iter().collect()
-                } else {
-                    Vec::new()
-                },
+                records: std::mem::take(&mut row.records),
             });
         }
         Ok(outputs)

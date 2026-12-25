@@ -180,15 +180,8 @@ impl PenaltiesState {
         )
     }
 
-    /// The output-count part of `_post_update_kernel`:
-    /// `output_bin_counts[slot, token] += 1`.
-    pub fn commit(&self, slot: usize, token: i64) -> Result<()> {
-        let row = ops::select(&self.output_bin_counts, 0, len_i64(slot)?)?;
-        let cell = ops::narrow(&row, 0, token, 1)?;
-        ops::call_void(
-            "aten::add_",
-            "Scalar",
-            &[Arg::Tensor(&cell), Arg::Int(1), Arg::Int(1)],
-        )
+    /// int32 `[slots, vocab]`: how often each token was sampled.
+    pub(crate) fn output_bin_counts(&self) -> &Tensor {
+        &self.output_bin_counts
     }
 }

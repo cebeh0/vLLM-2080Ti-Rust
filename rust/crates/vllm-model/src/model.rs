@@ -18,6 +18,7 @@ use vllm_sys::{DType, Error, Result, Tensor};
 
 use crate::config::TextConfig;
 use crate::decoder::{DecoderLayer, HcState, Mixer, MixerStep, PleStep};
+use crate::dflash::TargetHead;
 use crate::embedding::{vocab_parallel_embedding, VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::gdn::{GdnLayer, GdnMetadata, GdnState};
 use crate::hc::{GatedResidual, GatedResidualWeights};
@@ -443,6 +444,16 @@ impl<'w, 'c> TextModel<'w, 'c> {
             hidden_states: final_mix(rt, &self.final_mixer, hc_state, &aux)?,
             aux_hidden_states: aux,
         })
+    }
+
+    /// The embedding and the head as a draft model shares them.
+    pub fn target_head(&self) -> TargetHead<'w> {
+        TargetHead {
+            embed_tokens: self.embed_tokens,
+            lm_head: self.lm_head,
+            vocab: self.vocab,
+            vocab_size: self.vocab_size,
+        }
     }
 
     /// The logits `[rows, vocab_size]` of the int64 `logits_indices` rows

@@ -250,7 +250,7 @@ impl ParityResult {
             line["check"] = json!(r.check.as_str());
         }
         if !self.steps.is_empty() {
-            let own: Vec<i64> = self.steps.iter().map(|s| s.own_token).collect();
+            let own: Vec<Option<i64>> = self.steps.iter().map(|s| s.own_token).collect();
             let fused: Vec<bool> = self.steps.iter().map(|s| s.fused).collect();
             let sha: Vec<&str> = self
                 .steps
@@ -317,12 +317,12 @@ mod tests {
             request: sampled.clone(),
             steps: vec![
                 StepRecord {
-                    own_token: 9,
+                    own_token: Some(9),
                     fused: true,
                     processed_sha256: "ab".to_owned(),
                 },
                 StepRecord {
-                    own_token: 1156,
+                    own_token: Some(1156),
                     fused: true,
                     processed_sha256: "cd".to_owned(),
                 },

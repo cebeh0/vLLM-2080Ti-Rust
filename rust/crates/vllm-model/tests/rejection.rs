@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 use vllm_loader::SafetensorsFile;
-use vllm_model::sampler::{ReasoningMarkers, Sampler, SamplerConfig, VerifiedOutput, VerifyBatch};
+use vllm_model::input_batch::{InputBatch, StepResult};
+use vllm_model::sampler::{ReasoningMarkers, Sampler, SamplerConfig, VerifiedOutput};
 use vllm_model::{ops, Runtime};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
@@ -127,15 +128,14 @@ impl Report {
     }
 }
 
-/// Holds the port's output of a step against the reference's and returns
-/// the tokens each request got.
+/// Holds the port's output of a step against the reference's.
 fn compare_step(
     golden: &Golden,
     key: &str,
     step: &Json,
     out: &VerifiedOutput,
     report: &mut Report,
-) -> Vec<Vec<i64>> {
+) {
     let mut tensor = |actual: &Tensor, name: &str| {
         report.tensor(golden, actual, &format!("{key}.{name}"));
     };
@@ -211,7 +211,6 @@ fn compare_step(
     report.check(out.may_mask == may_mask, || {
         format!("{key}: reference skips masked blocks: {may_mask}")
     });
-    tokens
 }
 
 fn run_case(rt: &Runtime, golden: &Golden, case: &Json, report: &mut Report) {
@@ -224,7 +223,7 @@ fn run_case(rt: &Runtime, golden: &Golden, case: &Json, report: &mut Report) {
         let prompt = common::ids(&request["prompt"]);
         let params = common::sampling_params_of(request, &golden.index);
         sampler
-            .add_request(slot, &params, prompt.len(), &prompt)
+            .add_request(slot, &params, prompt.len(), &prompt, 0)
             .unwrap();
         // The reference's numpy draw for unseeded requests (or the request's
         // own seed).
@@ -237,21 +236,26 @@ fn run_case(rt: &Runtime, golden: &Golden, case: &Json, report: &mut Report) {
         Tensor::from_slice(&v, &[v.len() as i64], device).unwrap()
     };
     let ids64 = |v: &[i64]| Tensor::from_slice(v, &[v.len() as i64], device).unwrap();
-    let idx_mapping = ids64(&slots.iter().map(|&s| s as i64).collect::<Vec<_>>());
+    let idx: Vec<i64> = slots.iter().map(|&s| s as i64).collect();
     for (number, step) in case["steps"].as_array().unwrap().iter().enumerate() {
         let logits = golden.logits(step, device);
         let raw = logits.to_bytes().unwrap();
-        let batch = VerifyBatch {
-            slots: &slots,
-            idx_mapping: &idx_mapping,
-            input_ids: &ids32(&step["input_ids"]),
-            positions: &ids64(&common::ids(&step["positions"])),
-            logits_indices: &ids64(&common::ids(&step["logits_indices"])),
-            cu_num_logits: &ints32(&step["cu_num_logits"]),
-            seq_lens: &ids32(&step["seq_lens"]),
+        let cu_num_logits = ints32(&step["cu_num_logits"]);
+        let batch = InputBatch {
+            slots: slots.clone(),
+            idx_mapping: ids64(&idx),
+            input_ids: ids32(&step["input_ids"]),
+            positions: ids64(&common::ids(&step["positions"])),
+            // Of the tokens the test only reads those of the logits rows.
+            query_start_loc: ids32(&step["cu_num_logits"]),
+            logits_indices: ids64(&common::ids(&step["logits_indices"])),
+            num_drafts: logits.sizes().unwrap()[0] - slots.len() as i64,
+            cu_num_logits,
+            cu_num_logits_gpu: ids32(&step["cu_num_logits"]),
+            seq_lens: ids32(&step["seq_lens"]),
         };
         let key = format!("{label}.{number}");
-        let out = match sampler.verify(rt, &logits, &batch) {
+        let out = match sampler.verify(rt, &logits, &batch, &[]) {
             Ok(out) => out,
             Err(e) => {
                 // A missing kernel variant, for one. The case ends here.
@@ -260,12 +264,15 @@ fn run_case(rt: &Runtime, golden: &Golden, case: &Json, report: &mut Report) {
             }
         };
         assert_eq!(logits.to_bytes().unwrap(), raw, "{key}: raw logits changed");
-        let tokens = compare_step(golden, &key, step, &out, report);
-        for (&slot, tokens) in slots.iter().zip(&tokens) {
-            for &token in tokens {
-                sampler.commit(slot, token).unwrap();
-            }
-        }
+        compare_step(golden, &key, step, &out, report);
+        let step = StepResult {
+            idx_mapping: &batch.idx_mapping,
+            query_start_loc: &batch.query_start_loc,
+            sampled: &out.sampled,
+            num_sampled: &out.num_sampled,
+            num_rejected: &out.num_rejected,
+        };
+        sampler.post_update(rt, &step).unwrap();
     }
 }
 

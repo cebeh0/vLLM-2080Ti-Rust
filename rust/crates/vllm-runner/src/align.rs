@@ -20,8 +20,8 @@
 //! Both kernels read per-slot buffers on the device: the column of each slot
 //! (`_mamba_state_idx_gpu`), the source column and token bias the
 //! preprocess kernel leaves for the copy, the accepted tokens
-//! ([`AcceptedTokens`]), the computed tokens of each slot and each state
-//! group's per-slot block table (`BlockTables.block_tables[gid]`, of width
+//! ([`AcceptedTokens`]), the computed tokens of each slot
+//! ([`vllm_model::sampler::requests::RequestTokens`]) and each state group's per-slot block table (`BlockTables.block_tables[gid]`, of width
 //! `cdiv(max_model_len, block_size)` and a column more per draft of a
 //! step). The copy metadata lists every
 //! state of every layer of the state groups as `_populate_metadata` does:
@@ -262,7 +262,6 @@ impl CopyMetadata {
 #[derive(Debug)]
 pub struct AlignStates {
     block_size: i64,
-    max_reqs: usize,
     /// The columns of a block table ([`KvLayout::table_width_of`]).
     ///
     /// [`KvLayout::table_width_of`]: crate::kv_cache::KvLayout::table_width_of
@@ -279,9 +278,6 @@ pub struct AlignStates {
     /// `num_accepted_tokens_snapshot`, which the postprocess kernel reads
     /// while it resets counts.
     accepted_snapshot: Tensor,
-    /// `req_states.num_computed_tokens.gpu`: each slot's computed tokens,
-    /// written for the kernel about to run.
-    num_computed: Tensor,
     copies: CopyMetadata,
 }
 
@@ -358,14 +354,12 @@ impl AlignStates {
         let copies = CopyMetadata::new(&states, &tables, device)?;
         Ok(Self {
             block_size,
-            max_reqs,
             width,
             groups,
             state_idx: ops::full(&[reqs], 0.0, DType::I32, device)?,
             src_col: ops::full(&[reqs], f64::from(FRESH), DType::I32, device)?,
             src_off: ops::full(&[reqs], 0.0, DType::I32, device)?,
             accepted_snapshot: ops::full(&[reqs], 1.0, DType::I32, device)?,
-            num_computed: ops::full(&[reqs], 0.0, DType::I32, device)?,
             tables,
             copies,
         })
@@ -387,30 +381,6 @@ impl AlignStates {
     pub fn add_request(&self, slot: usize, num_computed_tokens: i64) -> Result<()> {
         let column = to_i32(self.column(num_computed_tokens), "state column")?;
         write_slot(&self.state_idx, slot, column)
-    }
-
-    /// Puts each batch request's computed tokens in its slot of
-    /// `num_computed`; no kernel reads the other slots.
-    fn write_computed(&self, slots: &[usize], computed: &[i64], device: Device) -> Result<()> {
-        if slots.len() != computed.len() {
-            return Err(Error::new(format!(
-                "computed tokens of {} requests for {} slots",
-                computed.len(),
-                slots.len()
-            )));
-        }
-        let mut values = vec![0i32; self.max_reqs];
-        for (&slot, &tokens) in slots.iter().zip(computed) {
-            let entry = values
-                .get_mut(slot)
-                .ok_or_else(|| Error::new(format!("slot {slot} of {}", self.max_reqs)))?;
-            *entry = to_i32(tokens, "computed tokens")?;
-        }
-        ops::copy_(
-            &self.num_computed,
-            &Tensor::from_slice(&values, &[to_i64(self.max_reqs, "slots")?], device)?,
-            false,
-        )
     }
 
     /// The grid of a state copy: requests, states, tiles.
@@ -474,24 +444,19 @@ impl AlignStates {
     }
 
     /// `preprocess_state`: advances the column of each request of the batch
-    /// (`slots` in batch order, `computed` the tokens each computed before
-    /// the step) and copies the states that change block; their accepted
-    /// tokens become 1. `query_start_loc` is the batch's int32
-    /// `[>= batch + 1]` offsets, `idx_mapping` that of `slots`.
+    /// (`idx_mapping`, the slots) and copies the states that change block;
+    /// their accepted tokens become 1. `num_computed` is each slot's int32
+    /// computed tokens before the step, `query_start_loc` the batch's int32
+    /// `[>= batch + 1]` offsets.
     pub fn preprocess(
         &self,
         rt: &Runtime,
         accepted: &AcceptedTokens,
-        slots: &[usize],
-        computed: &[i64],
+        num_computed: &Tensor,
         idx_mapping: &Tensor,
         query_start_loc: &Tensor,
     ) -> Result<()> {
-        if slots.is_empty() {
-            return Ok(());
-        }
-        self.write_computed(slots, computed, rt.device())?;
-        let num_reqs = to_i64(slots.len(), "requests")?;
+        let num_reqs = idx_mapping.numel()?;
         let blocks = u32::try_from((num_reqs + PREPROCESS_BLOCK - 1) / PREPROCESS_BLOCK)
             .map_err(|_| Error::new("preprocess grid"))?;
         rt.triton(
@@ -500,7 +465,7 @@ impl AlignStates {
             &[
                 TritonArg::Tensor(idx_mapping),
                 TritonArg::Tensor(&self.state_idx),
-                TritonArg::Tensor(&self.num_computed),
+                TritonArg::Tensor(num_computed),
                 TritonArg::Tensor(query_start_loc),
                 TritonArg::Tensor(&accepted.counts),
                 TritonArg::Tensor(&self.src_col),
@@ -536,21 +501,16 @@ impl AlignStates {
     /// `run_fused_postprocess_align`, after a step's accepted tokens are
     /// stored: a request of the batch whose accepted tokens reached or
     /// passed a block boundary gets the state at that boundary into the
-    /// block that ends there. `computed` are the tokens each request has
-    /// computed with the step.
+    /// block that ends there. `num_computed` is each slot's int32 computed
+    /// tokens with the step, short of its rejected drafts.
     pub fn postprocess(
         &self,
         rt: &Runtime,
         accepted: &AcceptedTokens,
-        slots: &[usize],
-        computed: &[i64],
+        num_computed: &Tensor,
         idx_mapping: &Tensor,
     ) -> Result<()> {
-        if slots.is_empty() {
-            return Ok(());
-        }
-        self.write_computed(slots, computed, rt.device())?;
-        let num_reqs = to_i64(slots.len(), "requests")?;
+        let num_reqs = idx_mapping.numel()?;
         // The kernel resets counts other programs still read.
         ops::copy_(&self.accepted_snapshot, &accepted.counts, false)?;
         let mut args = vec![
@@ -558,7 +518,7 @@ impl AlignStates {
             TritonArg::Tensor(&self.state_idx),
             // num_scheduled_tokens, unused with PRECOMPUTED_NEW_COMPUTED
             TritonArg::None,
-            TritonArg::Tensor(&self.num_computed),
+            TritonArg::Tensor(num_computed),
             // num_draft_tokens, unused as well
             TritonArg::None,
         ];

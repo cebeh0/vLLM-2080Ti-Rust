@@ -297,6 +297,7 @@ pub fn encode_step(plan: &StepPlan) -> Result<Vec<u8>> {
         w.str(id);
         w.i64(*n);
     }
+    w.bool(plan.skip_drafts);
     w.strs(&plan.finished);
     w.strs(&plan.preempted);
     match &plan.zero_block_ids {
@@ -359,6 +360,7 @@ impl RankMessage {
                 let num_draft_tokens = (0..n)
                     .map(|_| Ok((r.str()?, r.i64()?)))
                     .collect::<Result<_>>()?;
+                let skip_drafts = r.bool()?;
                 let finished = r.strs()?;
                 let preempted = r.strs()?;
                 let zero_block_ids = if !r.bool()? {
@@ -376,6 +378,7 @@ impl RankMessage {
                     cached,
                     num_scheduled_tokens,
                     num_draft_tokens,
+                    skip_drafts,
                     finished,
                     preempted,
                     zero_block_ids,
@@ -458,6 +461,7 @@ mod tests {
             ],
             num_scheduled_tokens: vec![("b".to_owned(), 8), ("a".to_owned(), 4096)],
             num_draft_tokens: vec![("b".to_owned(), 7)],
+            skip_drafts: true,
             finished: vec!["x".to_owned(), String::new()],
             preempted: vec!["y".to_owned()],
             zero_block_ids: Some(ZeroBlocks::Shared(vec![5, 3])),

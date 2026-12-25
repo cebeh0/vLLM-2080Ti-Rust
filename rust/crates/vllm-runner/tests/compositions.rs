@@ -274,17 +274,17 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
         }
         for row in &rows {
             let partial = chunks.contains(&row.id);
-            if row.token.is_some() == partial {
+            if row.tokens.len() != usize::from(!partial) {
                 return Err(Error::new(format!(
-                    "step {}: request {} gave token {:?}",
-                    self.steps, row.id, row.token
+                    "step {}: request {} gave tokens {:?}",
+                    self.steps, row.id, row.tokens
                 )));
             }
-            let token = row.token.unwrap_or(row.own_token);
-            if !(0..self.vocab_size).contains(&token) {
+            let valid = |t: &i64| (0..self.vocab_size).contains(t);
+            if row.own_tokens.len() != 1 || !row.tokens.iter().chain(&row.own_tokens).all(valid) {
                 return Err(Error::new(format!(
-                    "step {}: request {} sampled {token}",
-                    self.steps, row.id
+                    "step {}: request {} sampled {:?} and gave {:?}",
+                    self.steps, row.id, row.own_tokens, row.tokens
                 )));
             }
             for &(id, logprob) in row.top_logprobs.iter().flatten() {
