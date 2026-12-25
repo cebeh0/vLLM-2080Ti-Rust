@@ -111,7 +111,7 @@ impl BadWordsState {
             &[
                 TritonArg::Tensor(logits),
                 TritonArg::Int(logits.strides()?[0]),
-                TritonArg::Tensor(&rows.idx_mapping),
+                TritonArg::Tensor(&rows.expanded_idx_mapping),
                 TritonArg::Tensor(token_ids),
                 TritonArg::Int(token_ids.strides()?[0]),
                 TritonArg::Tensor(offsets),

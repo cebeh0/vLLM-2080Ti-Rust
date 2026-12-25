@@ -164,7 +164,7 @@ impl PenaltiesState {
             &[
                 TritonArg::Tensor(logits),
                 TritonArg::Int(logits.strides()?[0]),
-                TritonArg::Tensor(&rows.idx_mapping),
+                TritonArg::Tensor(&rows.expanded_idx_mapping),
                 TritonArg::Tensor(&rows.input_ids),
                 TritonArg::Tensor(&rows.expanded_local_pos),
                 TritonArg::Tensor(self.repetition_penalty.gpu()),

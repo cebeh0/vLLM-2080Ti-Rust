@@ -14,6 +14,9 @@
 //! uses it and every request of the batch is random, unseeded and filtered)
 //! or top-k/top-p masking and Gumbel-max sampling. Logprobs come from the
 //! raw logits.
+//!
+//! A step with drafts takes [`Sampler::verify`] ([`rejection`]) instead, for
+//! the whole batch.
 
 pub mod bad_words;
 pub mod buffers;
@@ -23,6 +26,7 @@ pub mod logit_bias;
 pub mod logprob;
 pub mod params;
 pub mod penalties;
+pub mod rejection;
 pub mod requests;
 pub mod states;
 pub mod thinking_budget;
@@ -33,6 +37,7 @@ use vllm_sys::{Arg, DType, Device, Error, Result, Tensor};
 pub use gumbel::gumbel_sample;
 pub use logprob::{compute_topk_scores, Logprobs, TokenIdColumns};
 pub use params::{RequestedSampling, SamplingDefaults, SamplingParams};
+pub use rejection::{VerifiedOutput, VerifyBatch};
 pub use thinking_budget::ReasoningMarkers;
 
 use bad_words::BadWordsState;
@@ -63,27 +68,34 @@ pub struct SamplerConfig {
     pub use_flashinfer: bool,
     /// The reasoning parser's markers; `None` disables the thinking budget.
     pub reasoning: Option<ReasoningMarkers>,
+    /// `num_speculative_tokens`: the most drafts of a request in a step; 0
+    /// without speculative decoding.
+    pub num_spec_tokens: usize,
 }
 
-/// One step's logits rows, without speculative decoding: one row per
-/// request, so `expanded_idx_mapping` is `idx_mapping`.
+/// One step's logits rows. A request has one row, or with drafts one for
+/// the token before them and one for each.
 #[derive(Debug)]
 pub struct StepRows {
     /// The requests' slots in batch order (`idx_mapping_np`).
     pub slots: Vec<usize>,
-    /// int64 `[rows]`.
+    /// int64 `[requests]`: the slots.
     pub idx_mapping: Tensor,
-    /// int32 `[rows]` of zeros.
+    /// int64 `[rows]`: each row's slot. `idx_mapping` itself with one row
+    /// per request.
+    pub expanded_idx_mapping: Tensor,
+    /// int32 `[rows]`: the row's place among its request's.
     pub expanded_local_pos: Tensor,
     /// int64 `[rows]`: `positions[logits_indices]`.
     pub pos: Tensor,
-    /// int32 `[rows]`: `input_ids[logits_indices]`.
+    /// int32 `[rows]`: `input_ids[logits_indices]`. A processor counts those
+    /// of a request's earlier rows as its output.
     pub input_ids: Tensor,
 }
 
 impl StepRows {
-    /// The rows of `slots`, whose last scheduled tokens are `input_ids` at
-    /// `positions`.
+    /// The rows of `slots` in a step without drafts, whose last scheduled
+    /// tokens are `input_ids` at `positions`.
     pub fn new(
         slots: Vec<usize>,
         positions: &[i64],
@@ -101,9 +113,11 @@ impl StepRows {
                 i32::try_from(t).map_err(|_| Error::new(format!("token id {t} out of range")))
             })
             .collect::<Result<Vec<i32>>>()?;
+        let idx_mapping = Tensor::from_slice(&idx, &[rows], device)?;
         Ok(Self {
             slots,
-            idx_mapping: Tensor::from_slice(&idx, &[rows], device)?,
+            expanded_idx_mapping: idx_mapping.shallow_clone()?,
+            idx_mapping,
             expanded_local_pos: ops::full(&[rows], 0.0, DType::I32, device)?,
             pos: Tensor::from_slice(positions, &[rows], device)?,
             input_ids: Tensor::from_slice(&ids, &[rows], device)?,
@@ -136,8 +150,11 @@ pub struct Sampler {
     thinking_budget: ThinkingBudgetState,
     logprob_token_ids: LogprobTokenIdsState,
     needs_logits_processing: Vec<bool>,
+    /// Whether a slot's request can have logits of -inf after processing.
+    may_mask_logits: Vec<bool>,
     topk_topp: TopKTopPCache,
     flashinfer: Option<FlashInferSampler>,
+    num_spec_tokens: usize,
 }
 
 /// `torch.empty_like(logits, dtype=torch.float32).copy_(logits)`.
@@ -175,8 +192,10 @@ impl Sampler {
             thinking_budget: ThinkingBudgetState::new(slots, config.reasoning.as_ref(), device)?,
             logprob_token_ids: LogprobTokenIdsState::new(slots, device)?,
             needs_logits_processing: vec![false; slots],
+            may_mask_logits: vec![false; slots],
             topk_topp: TopKTopPCache::default(),
             flashinfer,
+            num_spec_tokens: config.num_spec_tokens,
         })
     }
 
@@ -200,6 +219,7 @@ impl Sampler {
         may_mask |= self.penalties.add_request(slot, params);
         may_mask |= self.bad_words.add_request(slot, params)?;
         self.needs_logits_processing[slot] = needs_processing || may_mask;
+        self.may_mask_logits[slot] = may_mask;
         self.logprob_token_ids.add_request(slot, params)
     }
 
@@ -216,7 +236,9 @@ impl Sampler {
     }
 
     /// The sampler's part of `_post_update_kernel` once a request's token
-    /// is final: appends it to the slot's tokens and output counts.
+    /// is final: appends it to the slot's tokens and output counts. A
+    /// request with accepted drafts commits them in order, then the token
+    /// after them.
     pub fn commit(&mut self, slot: usize, token: i64) -> Result<()> {
         self.requests.commit(slot, token)?;
         self.penalties.commit(slot, token)
@@ -254,7 +276,7 @@ impl Sampler {
             .ok_or_else(|| Error::new("logits without a vocabulary dimension"))?;
         let (top_k, top_p, has_topp_only_rows) =
             self.states
-                .get_top_k_top_p(&rows.idx_mapping, &rows.slots, vocab_size)?;
+                .get_top_k_top_p(&rows.expanded_idx_mapping, &rows.slots, vocab_size)?;
         // No fused sampler if no request filters, any is greedy or any has
         // its own seed (raw logprobs never rule it out).
         let fused_eligible = !((top_k.is_none() && top_p.is_none())
@@ -277,7 +299,7 @@ impl Sampler {
                 let sampled = gumbel_sample(
                     rt,
                     &processed,
-                    &rows.idx_mapping,
+                    &rows.expanded_idx_mapping,
                     self.states.temperature.gpu(),
                     self.states.seeds.gpu(),
                     &rows.pos,
@@ -294,7 +316,7 @@ impl Sampler {
                 &sampled,
                 Some(TokenIdColumns {
                     state: &self.logprob_token_ids,
-                    expanded_idx_mapping: &rows.idx_mapping,
+                    expanded_idx_mapping: &rows.expanded_idx_mapping,
                     max_per_req_token_ids,
                 }),
             )?),
@@ -321,7 +343,7 @@ impl Sampler {
             return logits.shallow_clone();
         }
         let logits = float32_copy(logits)?;
-        let idx = &rows.idx_mapping;
+        let idx = &rows.expanded_idx_mapping;
         self.logit_bias.apply(rt, &logits, rows)?;
         self.penalties.apply(rt, &logits, rows)?;
         self.bad_words.apply(rt, &logits, rows, &self.requests)?;

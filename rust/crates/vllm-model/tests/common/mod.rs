@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value as Json;
 use vllm_loader::SafetensorsFile;
 use vllm_model::ops;
+use vllm_model::sampler::SamplingParams;
 use vllm_sys::{DType, Device, Tensor};
 
 /// The checkpoint of the route (`RUSTPORT_MODEL_DIR`, set by
@@ -440,4 +441,67 @@ pub fn compare_golden(what: &str, actual: &Seen, dir: &Path, desc: &Json) -> Opt
         "{what}: {differing} of {} elements differ, first at element {first:?}",
         bytes.len() / width
     ))
+}
+
+/// A JSON list of token ids.
+pub fn ids(v: &Json) -> Vec<i64> {
+    v.as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t.as_i64().unwrap())
+        .collect()
+}
+
+/// The `SamplingParams` of a request in the sampler's golden runs
+/// (`rust/parity/sampling_golden.py`, `rejection_golden.py`), as the script
+/// built them.
+pub fn sampling_params_of(case: &Json, golden: &Json) -> SamplingParams {
+    let mut p = SamplingParams::default();
+    for (key, value) in case["params"].as_object().unwrap() {
+        let f = || value.as_f64().unwrap();
+        let i = || value.as_i64().unwrap();
+        match key.as_str() {
+            "temperature" => p.temperature = f(),
+            "top_k" => p.top_k = i(),
+            "top_p" => p.top_p = f(),
+            "min_p" => p.min_p = f(),
+            "presence_penalty" => p.presence_penalty = f(),
+            "frequency_penalty" => p.frequency_penalty = f(),
+            "repetition_penalty" => p.repetition_penalty = f(),
+            "seed" => p.seed = Some(i()),
+            "logprobs" => p.logprobs = Some(i()),
+            "min_tokens" => p.min_tokens = i(),
+            "thinking_token_budget" => p.thinking_token_budget = Some(i()),
+            "allowed_token_ids" => p.allowed_token_ids = Some(ids(value)),
+            "logprob_token_ids" => p.logprob_token_ids = Some(ids(value)),
+            "bad_words" => {
+                p.bad_words = value
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|w| w.as_str().unwrap().to_owned())
+                    .collect();
+            }
+            "logit_bias" => {
+                p.logit_bias = value
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(t, b)| (t.parse().unwrap(), b.as_f64().unwrap()))
+                    .collect();
+            }
+            other => panic!("unknown sampling parameter {other}"),
+        }
+    }
+    p.max_tokens = Some(case["max_tokens"].as_i64().unwrap());
+    let mut p = p.finalize().unwrap();
+    p.update_from_generation_config(&golden["generation_config"], golden["eos"].as_i64())
+        .unwrap();
+    p.set_bad_words_token_ids(
+        case["bad_words_token_ids"]
+            .as_array()
+            .map(|w| w.iter().map(ids).collect())
+            .unwrap_or_default(),
+    );
+    p
 }

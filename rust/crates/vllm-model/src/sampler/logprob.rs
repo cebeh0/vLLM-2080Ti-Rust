@@ -49,6 +49,9 @@ pub struct Logprobs {
     pub logprobs: Tensor,
     /// int64 `[rows]`: how many logits are at least the sampled token's.
     pub ranks: Tensor,
+    /// `cu_num_generated_tokens`: each request's first row, where a request
+    /// can have several; else a request has the row of its place.
+    pub first_rows: Option<Vec<usize>>,
 }
 
 /// `LogprobTokenIdsState`: per request, which token ids' logprobs to
@@ -233,6 +236,7 @@ pub fn compute_topk_scores(
         token_ids,
         logprobs,
         ranks,
+        first_rows: None,
     })
 }
 

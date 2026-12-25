@@ -161,6 +161,8 @@ impl RankSetup<'_> {
                 engine_seed: ENGINE_SEED,
                 use_flashinfer: self.route.flashinfer_sampler,
                 reasoning: Some(ReasoningMarkers::qwen4(&self.files.model_dir)?),
+                num_spec_tokens: usize::try_from(self.draft.map_or(0, |d| d.kv.num_tokens))
+                    .map_err(|_| vllm_sys::Error::new("negative number of drafts"))?,
             },
         })
     }

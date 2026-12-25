@@ -626,6 +626,13 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 config.max_model_len, config.sampler
             )));
         }
+        let num_spec = layout.spec.map_or(0, |spec| spec.num_tokens);
+        if i64::try_from(config.sampler.num_spec_tokens).ok() != Some(num_spec) {
+            return Err(Error::new(format!(
+                "a KV layout for {num_spec} drafts for a sampler with {}",
+                config.sampler.num_spec_tokens
+            )));
+        }
         // compile_or_warm_up_model: the sampler's warm-up runs the model on
         // min(max_num_seqs, max_num_batched_tokens) tokens before the first
         // request; with DCP its correction kernels keep that run's variant.

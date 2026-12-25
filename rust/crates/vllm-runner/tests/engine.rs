@@ -127,6 +127,7 @@ fn profile_requests_spread_the_step_budget() {
                 engine_seed: 0,
                 use_flashinfer: route.flashinfer_sampler,
                 reasoning: None,
+                num_spec_tokens: 0,
             },
         };
         let name = format!("{} align {}", route.name, route.mamba_align);

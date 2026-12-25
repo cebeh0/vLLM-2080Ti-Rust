@@ -182,7 +182,7 @@ impl LogitBiasState {
                 TritonArg::Tensor(logits),
                 TritonArg::Int(logits.strides()?[0]),
                 TritonArg::Int(vocab_size),
-                TritonArg::Tensor(&rows.idx_mapping),
+                TritonArg::Tensor(&rows.expanded_idx_mapping),
                 TritonArg::Tensor(self.num_allowed_token_ids.gpu()),
                 TritonArg::Tensor(allowed),
                 TritonArg::Int(allowed.strides()?[0]),

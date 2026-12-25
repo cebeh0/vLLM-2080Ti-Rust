@@ -195,7 +195,7 @@ impl ThinkingBudgetState {
         if !rows.slots.iter().any(|&s| state.use_thinking_budget[s]) {
             return Ok(());
         }
-        // Without speculative decoding the request and row mappings agree.
+        // The cache is per request, the budget per row.
         let idx_mapping = &rows.idx_mapping;
         let num_reqs = idx_mapping.sizes()?[0];
         let all_token_ids = requests.all_token_ids.gpu();
@@ -225,7 +225,7 @@ impl ThinkingBudgetState {
             &[
                 TritonArg::Tensor(logits),
                 TritonArg::Int(logits.strides()?[0]),
-                TritonArg::Tensor(&rows.idx_mapping),
+                TritonArg::Tensor(&rows.expanded_idx_mapping),
                 TritonArg::Tensor(state.budget.gpu()),
                 TritonArg::Tensor(all_token_ids),
                 TritonArg::Int(all_token_ids.strides()?[0]),

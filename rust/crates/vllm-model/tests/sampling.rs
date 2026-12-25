@@ -28,7 +28,7 @@ use vllm_model::sampler::logprob::{
     compute_prompt_logprobs_with_chunking, compute_topk_scores, prompt_logprobs_token_ids,
 };
 use vllm_model::sampler::requests::RequestTokens;
-use vllm_model::sampler::{ReasoningMarkers, Sampler, SamplerConfig, SamplingParams, StepRows};
+use vllm_model::sampler::{ReasoningMarkers, Sampler, SamplerConfig, StepRows};
 use vllm_model::Runtime;
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, Arg, Device, Tensor};
@@ -37,66 +37,6 @@ fn golden_dir() -> PathBuf {
     let parity = std::env::var("RUSTPORT_PARITY_DIR")
         .expect("RUSTPORT_PARITY_DIR (run through scripts/cargo-in-reference.sh)");
     Path::new(&parity).join("p3-golden")
-}
-
-fn ids(v: &Json) -> Vec<i64> {
-    v.as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t.as_i64().unwrap())
-        .collect()
-}
-
-/// The case's `SamplingParams`, as the golden script built them.
-fn params_of(case: &Json, golden: &Json) -> SamplingParams {
-    let mut p = SamplingParams::default();
-    for (key, value) in case["params"].as_object().unwrap() {
-        let f = || value.as_f64().unwrap();
-        let i = || value.as_i64().unwrap();
-        match key.as_str() {
-            "temperature" => p.temperature = f(),
-            "top_k" => p.top_k = i(),
-            "top_p" => p.top_p = f(),
-            "min_p" => p.min_p = f(),
-            "presence_penalty" => p.presence_penalty = f(),
-            "frequency_penalty" => p.frequency_penalty = f(),
-            "repetition_penalty" => p.repetition_penalty = f(),
-            "seed" => p.seed = Some(i()),
-            "logprobs" => p.logprobs = Some(i()),
-            "min_tokens" => p.min_tokens = i(),
-            "thinking_token_budget" => p.thinking_token_budget = Some(i()),
-            "allowed_token_ids" => p.allowed_token_ids = Some(ids(value)),
-            "logprob_token_ids" => p.logprob_token_ids = Some(ids(value)),
-            "bad_words" => {
-                p.bad_words = value
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|w| w.as_str().unwrap().to_owned())
-                    .collect();
-            }
-            "logit_bias" => {
-                p.logit_bias = value
-                    .as_object()
-                    .unwrap()
-                    .iter()
-                    .map(|(t, b)| (t.parse().unwrap(), b.as_f64().unwrap()))
-                    .collect();
-            }
-            other => panic!("unknown sampling parameter {other}"),
-        }
-    }
-    p.max_tokens = Some(case["max_tokens"].as_i64().unwrap());
-    let mut p = p.finalize().unwrap();
-    p.update_from_generation_config(&golden["generation_config"], golden["eos"].as_i64())
-        .unwrap();
-    p.set_bad_words_token_ids(
-        case["bad_words_token_ids"]
-            .as_array()
-            .map(|w| w.iter().map(ids).collect())
-            .unwrap_or_default(),
-    );
-    p
 }
 
 /// The golden tensors compared so far, so the test can show that it
@@ -132,7 +72,7 @@ fn run_case(
     problems: &mut Vec<String>,
 ) {
     let label = case["label"].as_str().unwrap();
-    let thinking = ids(&golden["thinking"]);
+    let thinking = common::ids(&golden["thinking"]);
     let config = SamplerConfig {
         max_num_reqs: golden["max_num_reqs"].as_u64().unwrap() as usize,
         max_model_len: golden["max_model_len"].as_u64().unwrap() as usize,
@@ -144,10 +84,11 @@ fn run_case(
             end: vec![thinking[1]],
             natural_end: vec![thinking[1]],
         }),
+        num_spec_tokens: 0,
     };
-    let params = params_of(case, golden);
+    let params = common::sampling_params_of(case, golden);
     let slot = case["slot"].as_u64().unwrap() as usize;
-    let prompt = ids(&case["prompt"]);
+    let prompt = common::ids(&case["prompt"]);
     let mut sampler = Sampler::new(&config, device).unwrap();
     sampler
         .add_request(slot, &params, prompt.len(), &prompt)
@@ -281,7 +222,7 @@ fn prompt_logprobs(
 
     let p = &golden["prompt_logprobs"];
     let slot = p["slot"].as_u64().unwrap() as usize;
-    let prompt = ids(&p["prompt"]);
+    let prompt = common::ids(&p["prompt"]);
     let slots = golden["max_num_reqs"].as_u64().unwrap() as usize;
     let mut requests = RequestTokens::new(
         slots,
