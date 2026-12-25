@@ -13,8 +13,8 @@ sampling, usage and errors. http_compare.py compares two recordings.
 Every request that samples has a seed or temperature 0, and stays below the
 QSA indexer budget of 2,048 tokens, where the reference repeats itself
 bitwise. The exceptions are the two "hit" requests: their prompt fills more
-than one KV block (2,112 tokens), so the second one shows the prefix cache in
-its usage. They generate one token.
+than one KV block (2,112 tokens, with speculative decoding 2,304), so the
+second one shows the prefix cache in its usage. They generate one token.
 
 A request with two prompts or two choices (TWO_SEQUENCES) comes while the
 engine prefills another one, which ends with its first token. Both of its

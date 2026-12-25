@@ -15,7 +15,10 @@ From there on the scheduler decides, and the steps are the same in every run
 on the same route. The client fails if the slots come free less than MARGIN
 seconds after the last chat was sent.
 (One long prefill does not keep the chats waiting: with prefix caching it
-gets one KV block of 2,112 tokens per step, and they join it.)
+gets one KV block of 2,112 tokens per step, with speculative decoding 2,304,
+and they join it.)
+With speculative decoding the short prompts end apart, each in the step its
+accepted drafts take it to. That step is the same in every run, too.
 
 Groups:
   formats   ten chats with small pictures and different lengths: as many as

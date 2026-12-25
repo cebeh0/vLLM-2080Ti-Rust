@@ -7,8 +7,9 @@ docs/rust-port/BEFUND-PHASE2.md section 1).
 
 Up to the budget (prompt plus reference output at most --budget tokens) the
 reference runs agree bitwise, and so must the candidate: identical prompt and
-output token IDs and identical top logprobs. Above it the prompt still has to
-be the same, with as many tokens from the prefix cache and of images.
+output token IDs, identical top logprobs and, with speculative decoding, the
+same accepted and verified drafts in every step. Above it the prompt still has
+to be the same, with as many tokens from the prefix cache and of images.
 
 Above the budget `persistent_topk` makes the reference scatter against
 itself. There the candidate counts as one more sample of the reference: per
@@ -23,7 +24,9 @@ of being the farthest pair; n of the n(n+1)/2 pairs hold the candidate. So
 the candidate is farthest in about a fraction 2/(n+1) of the prompts. The
 script counts it and gives the binomial tail probability of a count at least
 that high. A low tail probability means the candidate is farther from the
-references than they are from each other.
+references than they are from each other. With speculative decoding it also
+gives each run's accepted share of the drafts above the budget: other tokens
+bring other drafts, so the shares only have to be near each other.
 
 A request that samples without a seed draws other tokens in every process, so
 neither part can judge it; it is listed and left to engine_compare.py
@@ -76,6 +79,12 @@ def parting(a: dict, b: dict) -> int | None:
     return first
 
 
+def accepted_share(records: list[dict]) -> str | None:
+    steps = [step for r in records for step in r.get("drafts", ())]
+    accepted, drafted = (sum(step[i] for step in steps) for i in (0, 1))
+    return f"{accepted} of {drafted} ({100 * accepted / drafted:.1f} %)" if drafted else None
+
+
 def binomial_tail(k: int, n: int, p: float) -> float:
     return sum(math.comb(n, i) * p**i * (1 - p) ** (n - i) for i in range(k, n + 1))
 
@@ -112,6 +121,7 @@ def main() -> int:
             same_prompt(c, r[pid])
             and c["output_token_ids"] == r[pid]["output_token_ids"]
             and c["top_logprobs"] == r[pid]["top_logprobs"]
+            and c.get("drafts") == r[pid].get("drafts")
             for r in refs
         )
         n_equal += same
@@ -158,6 +168,9 @@ def main() -> int:
           f"sample; P(>= {far_lp}) = {binomial_tail(far_lp, m, p):.3f})")
     print(f"  candidate parts first:        {far_part}/{m} (ties count as not first; "
           f"P(>= {far_part}) = {binomial_tail(far_part, m, p):.3f})")
+    shares = [accepted_share([run[pid] for pid, _ in above]) for run in (cand, *refs)]
+    if any(shares):
+        print(f"  accepted drafts: candidate {shares[0]}, references {', '.join(map(str, shares[1:]))}")
     print(f"\nresult={'PASS' if ok else 'FAIL'} (bitwise part and completeness)")
     return 0 if ok else 1
 

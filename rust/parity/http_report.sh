@@ -4,9 +4,10 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
 # Compares a run of run_http.sh with one or more reference runs, step by step:
-#   pass-1, pass-2, images-1, images-2, image-groups
-#                    compare.py against the first reference run (token ids and
-#                    top logprobs, bitwise), and with several reference runs
+#   pass-1, pass-2, sampling, images-1, images-2, image-groups
+#                    compare.py against the first reference run (token ids, top
+#                    logprobs and accepted drafts, bitwise), and with several
+#                    reference runs
 #                    spread.py: bitwise up to the QSA indexer budget, above it
 #                    against the references' spread among each other. The INT4
 #                    reference repeats itself at no length (BEFUND-PHASE3.md,
@@ -54,7 +55,7 @@ same_route() {
 
 BUDGET=()
 [[ $(route_of "$RUN") != int4* ]] || BUDGET=(--budget 0)
-for pass in pass-1 pass-2 images-1 images-2 image-groups; do
+for pass in pass-1 pass-2 sampling images-1 images-2 image-groups; do
   [[ -e $RUN/$pass.jsonl ]] || continue
   if [[ $pass == image-groups ]]; then
     same_route "$pass.jsonl"

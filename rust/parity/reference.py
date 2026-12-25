@@ -11,6 +11,8 @@ position. One JSON line per prompt:
   id, kind, prompt_token_ids, max_tokens, ignore_eos,
   output_token_ids, finish_reason,
   top_logprobs   per output position: [[token_id, logprob], ...] in server order
+  drafts         with speculative decoding: per step of the request
+                 [accepted, verified] drafts (Phase 6)
   wall_s
 
 The Rust runtime writes the same format, so compare.py checks both against
@@ -61,6 +63,18 @@ def token_id(key: str) -> int:
     return int(key[len(prefix):])
 
 
+def drafts_of(body: dict) -> dict:
+    """The drafts of an answer's steps as a server with speculative decoding
+    and --per-request-spec-decode-metrics detailed reports them."""
+    counts = (body.get("metrics") or {}).get("speculative_decoding")
+    if counts is None:
+        return {}
+    accepted, drafted = counts["per_step_accepted"], counts["per_step_drafted"]
+    if len(accepted) != len(drafted):
+        raise RuntimeError(f"{len(accepted)} steps accepted drafts, {len(drafted)} verified some")
+    return {"drafts": [list(step) for step in zip(accepted, drafted)]}
+
+
 def generate(base: str, served: str, p: dict, prompt_ids: list[int]) -> dict:
     payload = {
         "model": served,
@@ -82,7 +96,8 @@ def generate(base: str, served: str, p: dict, prompt_ids: list[int]) -> dict:
     if choice.get("prompt_token_ids") != prompt_ids:
         raise RuntimeError(f"{p['id']}: server did not echo the prompt token ids unchanged")
     top = [[[token_id(k), v] for k, v in pos.items()] for pos in lp["top_logprobs"]]
-    return {"output_token_ids": out_ids, "finish_reason": choice["finish_reason"], "top_logprobs": top}
+    return {"output_token_ids": out_ids, "finish_reason": choice["finish_reason"], "top_logprobs": top,
+            **drafts_of(body)}
 
 
 def main() -> int:

@@ -21,11 +21,13 @@ Two groups, told apart by the length of the prompt with its images:
 --image-limit leaves out the chats with more images than the route takes per
 prompt, --max-model-len those that are too long for it, --longer-than those
 whose prompt has at most that many tokens in the recording given by --known
-(a second pass that reads from the prefix cache).
+(a second pass that reads from the prefix cache). --block-tokens is the KV
+block of the server: with speculative decoding 2,304 tokens instead of 2,112.
 
 Usage: image_set.py --model-dir DIR --served-name NAME --out FILE
                     --image-limit N [--port 8000] [--only ID,...]
                     [--max-model-len N] [--known FILE --longer-than N]
+                    [--block-tokens N]
 """
 import argparse
 import base64
@@ -201,14 +203,14 @@ def short_chats():
                           {"role": "tool", "tool_call_id": "c1", "content": content("sign-koeln.png")}], 48, QUIET
 
 
-def long_chats(tokenizer):
+def long_chats(tokenizer, block_tokens: int):
     """All answer to their last token: where the reference scatters against
     itself, an answer that ends early would change the server's counters."""
-    for name, messages, max_tokens, more in long_texts(tokenizer):
+    for name, messages, max_tokens, more in long_texts(tokenizer, block_tokens):
         yield name, messages, max_tokens, {**more, "ignore_eos": True}
 
 
-def long_texts(tokenizer):
+def long_texts(tokenizer, block_tokens: int):
     source, at = prompts.Sources(tokenizer), 40
 
     def document(tokens: int) -> str:
@@ -241,11 +243,12 @@ def long_texts(tokenizer):
     yield "shared-question", [user(text, big[0], text[:3000], "What does the code do?")], 48, QUIET
     yield "shared-text", [user(text, big[1], text[:3000], "What is in the picture?")], 48, QUIET
     # Pictures at the start: two of them and the text after them fill the first
-    # block of 2,112 tokens, so another third one leaves it as it is.
+    # block, so another third one leaves it as it is.
     text = document(2000)
+    lead = 600 if block_tokens <= 2112 else 1600
 
     def three(first: str, second: str, third: str) -> list:
-        return [user(first, second, text[:600], third, text, "Compare the pictures.")]
+        return [user(first, second, text[:lead], third, text, "Compare the pictures.")]
 
     yield "pictures-first", three(*big[:3]), 48, QUIET
     yield "pictures-third-other", three(*big[:2], big[3]), 48, QUIET
@@ -270,7 +273,7 @@ def ask(base: str, served: str, messages: list, max_tokens: int, more: dict) -> 
     return {"prompt_token_ids": answer["prompt_token_ids"], "max_tokens": max_tokens,
             "ignore_eos": more.get("ignore_eos", False),
             "output_token_ids": choice["token_ids"], "finish_reason": choice["finish_reason"], "top_logprobs": top,
-            "message": choice["message"], "usage": answer["usage"]}
+            "message": choice["message"], "usage": answer["usage"], **reference.drafts_of(answer)}
 
 
 def main() -> int:
@@ -284,6 +287,7 @@ def main() -> int:
     ap.add_argument("--max-model-len", type=int, default=0, help="skip chats that do not fit into it (0: none)")
     ap.add_argument("--known", help="a recording of this set")
     ap.add_argument("--longer-than", type=int, default=0)
+    ap.add_argument("--block-tokens", type=int, default=2112)
     a = ap.parse_args()
     base = f"http://127.0.0.1:{a.port}"
     tokenizer = AutoTokenizer.from_pretrained(a.model_dir, trust_remote_code=True)
@@ -292,7 +296,7 @@ def main() -> int:
         with open(a.known, encoding="utf-8") as f:
             only |= {r["id"] for r in map(json.loads, f) if len(r["prompt_token_ids"]) > a.longer_than}
     with open(a.out, "w", encoding="utf-8") as out:
-        for kind, chats in (("image-short", short_chats()), ("image-long", long_chats(tokenizer))):
+        for kind, chats in (("image-short", short_chats()), ("image-long", long_chats(tokenizer, a.block_tokens))):
             for name, messages, max_tokens, more in chats:
                 if (only or a.known) and name not in only:
                     continue

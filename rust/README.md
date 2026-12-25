@@ -95,8 +95,9 @@ RUSTPORT_ROUTE=fp8kv1x RUSTPORT_REF_MODE=fast bash run_bench.sh reference bench-
 python3 -I bench_report.py ~/rustport/bench/bench-*
 ```
 
-- `run_http.sh` fährt ohne weitere Angabe vier Schritte: Prompts mit Text, noch einmal aus dem Präfix-Cache, Einzelanfragen und die Startprüfungen des Launchers. Ein drittes Argument wählt die Schritte; `5678` sind die mit Bildern.
-- `RUSTPORT_REF_DRAFT=1` lässt `run_http.sh` auf beiden Seiten mit DFlash2 laufen. Der Port startet dabei immer mit `--allow-tight-kv`; die Referenz braucht mit mehreren Anfragen `RUSTPORT_ALLOW_TIGHT_KV=1`.
+- `run_http.sh` fährt ohne weitere Angabe vier Schritte: Prompts mit Text, noch einmal aus dem Präfix-Cache, Einzelanfragen und die Startprüfungen des Launchers. Ein drittes Argument wählt die Schritte; `5678` sind die mit Bildern, `9` ist Sampling mit Seed. `RUSTPORT_DEPTH=short` lässt alle Prompts über 2 048 Token weg.
+- `RUSTPORT_REF_DRAFT=1` lässt `run_http.sh` auf beiden Seiten mit DFlash2 laufen. Der Port startet dabei immer mit `--allow-tight-kv`; die Referenz braucht mit mehreren Anfragen `RUSTPORT_ALLOW_TIGHT_KV=1`. Verglichen werden dann auch die angenommenen Drafts jedes Schritts.
+- `run_engine.sh` und `run_engine_port.sh` vergleichen die Engine ohne HTTP: Der Port nimmt jede Anfrage an derselben Stelle auf wie die Referenz, und Schedule, Drafts, Token und Logprobs müssen gleich sein. Über 2 048 Token geht das nur mit der aufgezeichneten Blockauswahl (`RUSTPORT_TOPK=1` beim Aufnehmen, `--topk` beim Port).
 - `run_bench.sh` fährt den Leistungstest des Launchers, mit `--lanes` auch die Lasten aus Phase 0. Es verlangt 260 W je Karte (`RP_POWER_LIMIT_W`). `RUSTPORT_REF_MODE` setzt den Modus der Referenz (Standard `safe`), `RUSTPORT_REF_DRAFT=1` lässt DFlash2 an.
 
 Ergebnisse stehen in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §17, §20 und §21.

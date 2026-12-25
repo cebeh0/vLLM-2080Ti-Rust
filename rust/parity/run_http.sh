@@ -21,6 +21,12 @@
 #   7. on a route for several requests at a time, image_groups.py
 #                                                     image-groups.jsonl
 #   8. http_image_answers.py                          image-answers.jsonl
+# and, only if the step is given:
+#   9. sampling.py, the seeded requests up to the QSA indexer budget; with
+#      drafts without the two settings the reference refuses then (min_p,
+#      logit_bias)                                    sampling.jsonl
+# The steps run in this order. With drafts every record of a single request
+# holds the accepted drafts of each of its steps.
 # After each step it keeps the /metrics page (metrics-<step>.txt). Writes
 # $RUSTPORT_BASE/parity/<run>/. Compare two runs with http_report.sh.
 #
@@ -37,6 +43,10 @@
 #                     --allow-tight-kv, the reference needs
 #                     RUSTPORT_ALLOW_TIGHT_KV=1 (allow_tight_kv.sh).
 # RUSTPORT_REF_MODE   the launcher's mode (default safe), the reference's only
+# RUSTPORT_DEPTH      "short" keeps steps 1 and 5 to the prompts whose context
+#                     stays within the QSA indexer budget of 2,048 tokens, up to
+#                     which the runs must agree bitwise ("kurz" in
+#                     PLAN-PHASE6.md section 4); default "full"
 # RUSTPORT_SERVER_AOT the port's kernels (default: see aot_dir)
 set -euo pipefail
 SIDE=$1 RUN=$2 STEPS=${3:-1234}
@@ -57,6 +67,13 @@ if [[ ${RUSTPORT_REF_DRAFT:-0} == 1 ]]; then
   BLOCK_TOKENS=2304 BLOCK_BYTES=13271040 BLOCKS=399
   [[ $ROUTE != fp8kv1x ]] || BLOCKS=510
 fi
+BUDGET=2048
+LONGEST=$MAX_MODEL_LEN
+case ${RUSTPORT_DEPTH:-full} in
+  full) ;;
+  short) LONGEST=$BUDGET ;;
+  *) echo "full or short, not $RUSTPORT_DEPTH" >&2; exit 64 ;;
+esac
 BLOCKS=${RUSTPORT_KV_BLOCKS:-$BLOCKS}
 [[ $BLOCKS =~ ^[0-9]+$ ]] || { echo "bad block count $BLOCKS" >&2; exit 64; }
 # Half a block more: the count is the size divided by a block, rounded down.
@@ -90,14 +107,14 @@ if [[ $SIDE == reference ]] && (( ${#KV_ARGS[@]} )); then
 fi
 wait_free_gpus
 mkdir -p "$OUT"
-write_env "$OUT" "run=$RUN http side=$SIDE steps=$STEPS"
+write_env "$OUT" "run=$RUN http side=$SIDE steps=$STEPS depth=${RUSTPORT_DEPTH:-full}"
 echo "http route=$ROUTE kv args=${KV_ARGS[*]:-<none>}" >>"$OUT/env.txt"
 trap 'stop_port; stop_server "$OUT"' EXIT
 if [[ $SIDE == reference ]]; then start_server "$OUT"; else start_port "$OUT" "${PORT_ARGS[@]}"; fi
 echo "server up after $SECONDS s"
 RC=0
 if [[ $STEPS == *1* ]]; then
-  client "$OUT" reference.py --out "$OUT/pass-1.jsonl" --max-model-len "$MAX_MODEL_LEN" 2>&1 |
+  client "$OUT" reference.py --out "$OUT/pass-1.jsonl" --max-model-len "$LONGEST" 2>&1 |
     tee "$OUT/client-1.log"
   metrics pass-1
 fi
@@ -116,16 +133,24 @@ if [[ $STEPS == *4* ]]; then
   metrics launcher
 fi
 if [[ $STEPS == *5* ]]; then
-  image_client image_set.py images-1 client-5 --max-model-len "$MAX_MODEL_LEN"
+  image_client image_set.py images-1 client-5 --max-model-len "$LONGEST" --block-tokens "$BLOCK_TOKENS"
 fi
 if [[ $STEPS == *6* ]] && (( ${#PARITY_PREFIX_SETS[@]} == 0 )); then
-  image_client image_set.py images-2 client-6 --known "$OUT/images-1.jsonl" --longer-than "$BLOCK_TOKENS"
+  image_client image_set.py images-2 client-6 --known "$OUT/images-1.jsonl" --longer-than "$BLOCK_TOKENS" \
+    --block-tokens "$BLOCK_TOKENS"
 fi
 if [[ $STEPS == *7* ]] && (( MAX_NUM_SEQS > 1 )); then
   image_client image_groups.py image-groups client-7 --slots "$MAX_NUM_SEQS"
 fi
 if [[ $STEPS == *8* ]]; then
   image_client http_image_answers.py image-answers client-8
+fi
+if [[ $STEPS == *9* ]]; then
+  SKIP=()
+  [[ ${RUSTPORT_REF_DRAFT:-0} != 1 ]] || SKIP=(--skip-config min-p-0.05,logit-bias)
+  client "$OUT" sampling.py --out "$OUT/sampling.jsonl" --only-check exact --max-model-len "$BUDGET" \
+    "${SKIP[@]}" 2>&1 | tee "$OUT/client-9.log"
+  metrics sampling
 fi
 echo "done: $OUT (status $RC, $SECONDS s)"
 exit "$RC"

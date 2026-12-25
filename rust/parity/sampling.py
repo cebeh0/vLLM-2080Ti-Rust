@@ -44,7 +44,8 @@ def generate(base: str, served: str, p: dict, prompt_ids: list[int], sampling: d
     if choice.get("prompt_token_ids") != prompt_ids:
         raise RuntimeError(f"{p['id']}: server did not echo the prompt token ids unchanged")
     top = [[[reference.token_id(k), v] for k, v in pos.items()] for pos in lp["top_logprobs"]]
-    return {"output_token_ids": out_ids, "finish_reason": choice["finish_reason"], "top_logprobs": top}
+    return {"output_token_ids": out_ids, "finish_reason": choice["finish_reason"], "top_logprobs": top,
+            **reference.drafts_of(body)}
 
 
 def main() -> int:
