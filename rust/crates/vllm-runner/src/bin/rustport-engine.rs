@@ -9,6 +9,7 @@
 //! to `--out`:
 //!   requests.jsonl       per request what the reference's client recorded
 //!   schedule/port.jsonl  the port's schedule tape
+//!   spec/port.jsonl      with speculative decoding its drafts, step by step
 //! which `rust/parity/engine_compare.py` sets beside the reference's.
 //!
 //! With `--topk` every rank takes the reference's recorded QSA block
@@ -16,11 +17,16 @@
 //! then nothing in the forward is left to chance, and every request of any
 //! length must match bit for bit.
 //!
+//! With `--draft-model-dir` the engine decodes speculatively with the DFlash2
+//! draft model there, as the run must have done (Phase 6, `safe`). A request
+//! that samples without a seed then gets the tokens the reference drew: with
+//! others it would accept other drafts, and every later step would differ.
+//!
 //! One process per rank, as in `rustport-parity`.
 //!
-//! Usage: rustport-engine --run DIR --out DIR --route fp8kv2x|fp8kv3x|fp8kv4x
-//!            [--topk] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR]
-//!            [--devices 0,1]
+//! Usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x
+//!            [--topk] [--draft-model-dir DIR] [--model-dir DIR]
+//!            [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
 //!
 //! The directories default as in `rustport-parity`.
 
@@ -33,27 +39,29 @@ use std::process::ExitCode;
 use std::rc::Rc;
 use std::time::Instant;
 
-use vllm_core::Scheduler;
+use vllm_core::{DraftMetricsLevel, Scheduler, SpecDecoding};
 use vllm_loader::Checkpoint;
 use vllm_model::{TextConfig, TpRank};
 use vllm_runner::engine::{
     kv_cache_config, scheduler_config, serve_plans, EngineCore, EngineRequest, RankExecutor,
 };
 use vllm_runner::engine_parity::{
-    request_name, run_arrivals, EngineRecord, PlacedRequest, ScheduleTape, TapeConfig, TapeWriter,
-    TopkTape,
+    request_name, run_arrivals, sampled_tokens, DraftTape, EngineRecord, PlacedRequest,
+    ScheduleTape, TapeConfig, TapeWriter, TapedExecutor, TopkTape,
 };
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
-use vllm_runner::rank::{KvBlockCount, RankSetup, RouteFiles};
+use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup, RouteFiles, DFLASH_DRAFTS};
 use vllm_runner::request::RouteSampling;
-use vllm_runner::route::Route;
+use vllm_runner::route::{dflash_long_prefill_token_threshold, Route};
 use vllm_runner::runner::Runner;
 use vllm_sys::dist::{run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{Error, Result};
 
-const USAGE: &str = "usage: rustport-engine --run DIR --out DIR --route fp8kv2x|fp8kv3x|fp8kv4x \
-[--topk] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]";
+const USAGE: &str =
+    "usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x \
+[--topk] [--draft-model-dir DIR] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
+[--devices 0,1]";
 
 #[derive(Debug)]
 struct Args {
@@ -63,6 +71,7 @@ struct Args {
     devices: Vec<i32>,
     route: Route,
     topk: bool,
+    draft_model_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args> {
@@ -73,6 +82,7 @@ fn parse_args() -> Result<Args> {
     let mut humming_aot = env_dir("RUSTPORT_HUMMING_AOT");
     let mut devices = vec![0, 1];
     let mut topk = false;
+    let mut draft_model_dir = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
         let mut value = || {
@@ -84,6 +94,7 @@ fn parse_args() -> Result<Args> {
             "--out" => out = Some(PathBuf::from(value()?)),
             "--route" => route = Some(Route::named(&value()?)?),
             "--topk" => topk = true,
+            "--draft-model-dir" => draft_model_dir = Some(PathBuf::from(value()?)),
             "--model-dir" => model_dir = Some(PathBuf::from(value()?)),
             "--triton-aot" => triton_aot = Some(PathBuf::from(value()?)),
             "--humming-aot" => humming_aot = Some(PathBuf::from(value()?)),
@@ -115,15 +126,18 @@ fn parse_args() -> Result<Args> {
         devices,
         route: route.ok_or_else(|| Error::new(format!("--route is required\n{USAGE}")))?,
         topk,
+        draft_model_dir,
     })
 }
 
 /// The run's requests in arrival order with the parameters the reference's
-/// server gives them, and the client's records by engine id.
+/// server gives them, and the client's records by engine id. Requests without
+/// a seed get their tokens from `sampled`, if the run has them.
 fn placed_requests(
     tape: &ScheduleTape,
     records: Vec<EngineRecord>,
     sampling: &RouteSampling,
+    mut sampled: Option<HashMap<String, Vec<i64>>>,
 ) -> Result<(Vec<PlacedRequest>, HashMap<String, EngineRecord>)> {
     let mut by_name: HashMap<String, EngineRecord> =
         records.into_iter().map(|r| (r.id.clone(), r)).collect();
@@ -140,16 +154,24 @@ fn placed_requests(
         let params = sampling
             .params(&record.body, record.prompt_token_ids.len())
             .map_err(|e| Error::new(format!("{id}: {e}")))?;
+        let unseeded = params.temperature > 0.0 && params.seed.is_none();
+        let mut request = EngineRequest::new(
+            id.clone(),
+            record.prompt_token_ids.clone(),
+            params,
+            tape.config.max_model_len,
+            record.salt.clone(),
+        )?;
+        if let Some(sampled) = sampled.as_mut().filter(|_| unseeded) {
+            let tokens = sampled.remove(id);
+            let tokens =
+                tokens.ok_or_else(|| Error::new(format!("{id}: not in the drafts tape")))?;
+            request.forced_output = Some(tokens);
+        }
         placed.push(PlacedRequest {
             schedules: a.schedules,
             updates: a.updates,
-            request: EngineRequest::new(
-                id.clone(),
-                record.prompt_token_ids.clone(),
-                params,
-                tape.config.max_model_len,
-                record.salt.clone(),
-            )?,
+            request,
         });
         by_id.insert(id.clone(), record);
     }
@@ -175,11 +197,8 @@ fn drive(
     tape: &ScheduleTape,
 ) -> Result<()> {
     let route = &args.route;
-    let layout = KvLayout::new(
-        setup.config,
-        TpRank::new(0, setup.group.world_size())?,
-        &route.kv_settings(),
-    )?;
+    let tp = TpRank::new(0, setup.group.world_size())?;
+    let layout = KvLayout::new(setup.config, tp, &setup.kv_settings(tp)?)?;
     let c = &tape.config;
     let (kv, manager) = kv_cache_config(
         &layout,
@@ -187,7 +206,18 @@ fn drive(
             num_blocks: c.num_blocks,
         },
     )?;
-    let settings = scheduler_config(route, c.long_prefill_token_threshold, None, None)?;
+    let spec = (setup.draft)
+        .map(|draft| {
+            usize::try_from(draft.num_tokens)
+                .map(|n| SpecDecoding::dflash(n, DraftMetricsLevel::Detailed))
+                .map_err(|_| Error::new("negative number of drafts"))
+        })
+        .transpose()?;
+    let num_drafts = spec.as_ref().map(|spec| spec.num_tokens);
+    let threshold = num_drafts.map_or(0, |_| {
+        dflash_long_prefill_token_threshold(route.max_num_seqs, setup.group.world_size())
+    });
+    let settings = scheduler_config(route, threshold, None, spec)?;
     // What the reference's scheduler ran with must be the route's.
     let own = TapeConfig {
         num_blocks: kv.num_blocks,
@@ -203,14 +233,21 @@ fn drive(
         )));
     }
     let records = EngineRecord::read_all(&args.run.join("requests.jsonl"))?;
-    let (requests, by_id) = placed_requests(tape, records, &setup.route_sampling()?)?;
+    let sampled = num_drafts
+        .map(|_| sampled_tokens(&args.run.join("trace/spec/rank0.jsonl")))
+        .transpose()?;
+    let (requests, by_id) = placed_requests(tape, records, &setup.route_sampling()?, sampled)?;
     let total = requests.len();
     let scheduler =
         Scheduler::new(settings, kv, &manager).map_err(|e| Error::new(e.to_string()))?;
-    let executor = RankExecutor::new(runner, setup.group)?;
+    let drafts = num_drafts
+        .map(|_| create(&args.out.join("spec/port.jsonl")).map(DraftTape::new))
+        .transpose()?;
+    let executor = TapedExecutor::new(RankExecutor::new(runner, setup.group)?, drafts);
     let mut engine = EngineCore::new(scheduler, executor, c.max_model_len);
     let mut results = create(&args.out.join("requests.jsonl"))?;
-    let mut writer = TapeWriter::new(create(&args.out.join("schedule/port.jsonl"))?);
+    let schedule = create(&args.out.join("schedule/port.jsonl"))?;
+    let mut writer = TapeWriter::new(schedule, num_drafts);
     writer.config(&own);
     let start = Instant::now();
     let run = run_arrivals(
@@ -240,7 +277,7 @@ fn drive(
         },
     )?;
     writer.finish()?;
-    engine.into_executor().shutdown()?;
+    engine.into_executor().finish()?;
     println!(
         "done: {total} requests, {} plans, {} outputs, {:.1} s",
         run.schedules,
@@ -270,6 +307,9 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
     };
     let ckpt = Checkpoint::open(&args.files.model_dir)?;
     let config = TextConfig::from_checkpoint(&args.files.model_dir)?;
+    let draft = (args.draft_model_dir.as_ref())
+        .map(|dir| DraftSetup::open(dir, DFLASH_DRAFTS))
+        .transpose()?;
     let setup = RankSetup {
         files: &args.files,
         ckpt: &ckpt,
@@ -278,7 +318,7 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
         devices: &args.devices,
         route: args.route,
         images: None,
-        draft: None,
+        draft: draft.as_ref(),
     };
     let blocks = KvBlockCount::Fixed(tape.config.num_blocks);
     setup.with_sized_runner(blocks, |runner, _| {
@@ -314,9 +354,10 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
 
 fn run() -> Result<()> {
     let args = parse_args()?;
-    let schedule = args.out.join("schedule");
-    std::fs::create_dir_all(&schedule)
-        .map_err(|e| Error::new(format!("{}: {e}", schedule.display())))?;
+    for name in ["schedule", "spec"] {
+        let dir = args.out.join(name);
+        std::fs::create_dir_all(&dir).map_err(|e| Error::new(format!("{}: {e}", dir.display())))?;
+    }
     let rank_args: Vec<_> = std::env::args_os().skip(1).collect();
     run_ranks(args.devices.len(), &rank_args, |group| {
         run_group(&args, group)

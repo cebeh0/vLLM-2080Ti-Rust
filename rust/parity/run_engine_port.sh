@@ -6,28 +6,44 @@
 # Repeats an engine parity run of the reference (run_engine.sh) with the port's
 # engine (rustport-engine, crates/vllm-runner) in the reference image and
 # compares the two (engine_compare.py). Writes $RUSTPORT_BASE/parity/<name>/:
-# requests.jsonl, schedule/port.jsonl, port.log, compare.log.
+# requests.jsonl, schedule/port.jsonl, with speculative decoding
+# spec/port.jsonl, port.log, compare.log.
 #
 # Usage: run_engine_port.sh <name> <run> [--topk]
 #   --topk  take the run's recorded QSA block selections (deviation A6); every
 #           request must then be equal, not only those within the indexer budget
+#
+# A run with speculative decoding (Phase 6) gets the draft model of server.sh.
+# With several requests at a time it can only be equal with --topk or if all of
+# its requests stay within the indexer budget (BEFUND-PHASE6.md section 3.4).
 #
 # RUSTPORT_AOT_MULTI  the routes' kernels (default $RUSTPORT_BASE/aot)
 set -euo pipefail
 NAME=$1 RUN=$2 TOPK=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
+DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2  # server.sh
 SRC=$BASE/parity/$RUN OUT=$BASE/parity/$NAME
 [[ -f "$SRC/requests.jsonl" ]] || { echo "no run $SRC" >&2; exit 1; }
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 [[ -z $TOPK || $TOPK == --topk ]] || { echo "unknown argument $TOPK" >&2; exit 64; }
 ROUTE=$(sed -n 's/^engine route=//p' "$SRC/env.txt")
 case $ROUTE in
+  fp8kv1x) SIZE=1x1M ;;
   fp8kv2x) SIZE=2x524K ;;
   fp8kv3x) SIZE=3x300K ;;
   fp8kv4x) SIZE=4x262K ;;
   *) echo "no route of an engine run in $SRC/env.txt" >&2; exit 1 ;;
 esac
+# Runs before Phase 6 have no such line: safe, without drafts.
+LAUNCH=$(sed -n 's/^engine launch=//p' "$SRC/env.txt")
+DRAFT=()
+case ${LAUNCH:-safe draft=0} in
+  "safe draft=0") ;;
+  "safe draft=1") DRAFT=(--draft-model-dir "$DRAFT_MODEL") ;;
+  *) echo "the port has no mode ${LAUNCH% draft=*}" >&2; exit 1 ;;
+esac
+export RUSTPORT_MODEL_DIR_DRAFT=$DRAFT_MODEL
 export RUSTPORT_AOT_MULTI=${RUSTPORT_AOT_MULTI:-$BASE/aot}
 export RUSTPORT_TRITON_AOT=$RUSTPORT_AOT_MULTI/route-$SIZE/triton
 export RUSTPORT_HUMMING_AOT=$RUSTPORT_AOT_MULTI/route-$SIZE/humming
@@ -47,7 +63,7 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 RC=0
 scripts/cargo-in-reference.sh run --release -p vllm-runner --bin rustport-engine -- \
-  --run "$SRC" --out "$WORK" --route "$ROUTE" ${TOPK:+"$TOPK"} >"$OUT/port.log" 2>&1 || RC=$?
+  --run "$SRC" --out "$WORK" --route "$ROUTE" "${DRAFT[@]}" ${TOPK:+"$TOPK"} >"$OUT/port.log" 2>&1 || RC=$?
 cp -r "$WORK"/. "$OUT/"
 rm -rf "$WORK"
 echo "port status $RC: $OUT"

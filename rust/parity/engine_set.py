@@ -30,9 +30,10 @@ Loads:
                     and short chats with a common system prompt below a block
   tight     four long prompts and short ones for a KV cache that cannot hold
             them all: admissions that wait for free blocks
-  preempt   for a KV cache of 140 blocks: three long prompts whose outputs
-            grow past the blocks left next to short sampled requests, then the
-            same next to one with prompt logprobs: preemption and resumption
+  preempt   for a KV cache of 140 blocks, with speculative decoding 235: three
+            long prompts whose outputs grow past the blocks left next to short
+            sampled requests, then the same next to one with prompt logprobs:
+            preemption and resumption
   long      a prompt that nearly fills the route's max_model_len next to short
             and long ones, then its document again with another question
   plp       one long prompt with prompt logprobs, alone and next to decodes,
@@ -244,7 +245,9 @@ def tight_load(b: Builder) -> None:
 def preempt_load(b: Builder) -> None:
     """Three prompts of 39 blocks fit into 140 with one block each for the
     other groups and a short request beside them; their last block fills up
-    during their output, and the pool has no three more."""
+    during their output, and the pool has no three more. With speculative
+    decoding a request holds 33 to 43 blocks more, for the states behind its
+    drafts and the drafter's window: 235 blocks are then as scarce."""
     longs, start = [], 560
     for _ in range(6):
         doc, start = b.src.document(start, 40 * b.block)

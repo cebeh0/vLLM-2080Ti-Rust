@@ -3,10 +3,11 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
-# Engine parity run of the reference (Phase 5, building block 6): a route with
-# several requests at a time (RUSTPORT_ROUTE fp8kv4x, fp8kv3x or fp8kv2x,
-# parity/routes.sh), started like every parity reference (server.sh), driven
-# with a load of engine_set.py. Writes $RUSTPORT_BASE/parity/<run>/:
+# Engine parity run of the reference (Phase 5, building block 6): a route of
+# parity/routes.sh (RUSTPORT_ROUTE fp8kv4x, fp8kv3x or fp8kv2x with several
+# requests at a time, fp8kv1x with one), started like every parity reference
+# (server.sh), driven with a load of engine_set.py. Writes
+# $RUSTPORT_BASE/parity/<run>/:
 #   requests.jsonl              what each request got (engine_load.py)
 #   trace/schedule/<pid>.jsonl  the schedule tape (probes/rp_schedule.py)
 #   trace/topk/rank<r>.bin      with RUSTPORT_TOPK=1 the QSA block selections
@@ -31,10 +32,11 @@
 # RUSTPORT_KV_BLOCKS  the KV cache's block count, fixed with
 #                     --kv-cache-memory-bytes as decision 5 of PLAN-PHASE5.md
 #                     asks for parity runs (default 550, with speculative
-#                     decoding 399, BEFUND-PHASE6.md section 6: no multiple of
-#                     16, as Triton picks other variants of the QSA kernels
-#                     for one; "profile" leaves the size to the profile's
-#                     GPU_UTIL). A repeated run takes the earlier run's count.
+#                     decoding 399 and on fp8kv1x 510, BEFUND-PHASE6.md
+#                     section 6: no multiple of 16, as Triton picks other
+#                     variants of the QSA kernels for one; "profile" leaves
+#                     the size to the profile's GPU_UTIL). A repeated run
+#                     takes the earlier run's count.
 #                     The launcher refuses a count that cannot hold every
 #                     sequence at full length; the default with speculative
 #                     decoding and the loads "tight" and "preempt" need the
@@ -46,13 +48,15 @@ RUN=$1 LOAD=$2 SOURCE=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=server.sh
 source "$HERE/server.sh"
-(( MAX_NUM_SEQS > 1 )) || { echo "route $ROUTE serves one request at a time" >&2; exit 64; }
+[[ $ROUTE == fp8kv[1-4]x ]] || { echo "no engine run on route $ROUTE" >&2; exit 64; }
 OUT=$BASE/parity/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 DRAFT=${RUSTPORT_REF_DRAFT:-0}
 MODE=${RUSTPORT_REF_MODE:-safe}
 if [[ $DRAFT == 1 ]]; then
-  BLOCKS=${RUSTPORT_KV_BLOCKS:-399}
+  BLOCKS=399
+  [[ $ROUTE != fp8kv1x ]] || BLOCKS=510
+  BLOCKS=${RUSTPORT_KV_BLOCKS:-$BLOCKS}
 else
   BLOCKS=${RUSTPORT_KV_BLOCKS:-550}
 fi

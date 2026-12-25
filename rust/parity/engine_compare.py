@@ -25,10 +25,10 @@ only with a seed). With --unseeded such a request may draw other tokens; up to
 and including the position where the tokens part, both runs saw the same
 context, so there the tokens both lists hold must have the same logprobs.
 
-Drafts: when both runs have a tape of the speculative decoding
-(probes/rp_spec.py), its steps must agree too: requests, input, drafts,
-accepted tokens and the next drafts. Without --exact a load with requests
-above the budget cannot pass: what they accept moves the steps of the others.
+Drafts: with speculative decoding both runs have a tape of it (probes/
+rp_spec.py), whose steps must agree too: requests, input, drafts, accepted
+tokens and the next drafts. Without --exact a load with requests above the
+budget cannot pass: what they accept moves the steps of the others.
 
 Usage: engine_compare.py CANDIDATE_DIR REFERENCE_DIR [--exact] [--unseeded]
          [--budget 2048]
@@ -131,8 +131,9 @@ def compare_tapes(cand: list, ref: list) -> int:
 
 
 def load_spec(run: str) -> list[dict] | None:
-    path = os.path.join(run, "trace", "spec", "rank0.jsonl")
-    if not os.path.exists(path):
+    paths = [os.path.join(run, *p) for p in (("trace", "spec", "rank0.jsonl"), ("spec", "port.jsonl"))]
+    path = next((p for p in paths if os.path.exists(p)), None)
+    if path is None:
         return None
     with open(path, encoding="utf-8") as f:
         steps = [json.loads(line) for line in f]
@@ -142,8 +143,11 @@ def load_spec(run: str) -> list[dict] | None:
 
 
 def compare_spec(cand: list | None, ref: list | None) -> int:
-    if cand is None or ref is None:
+    if cand is None and ref is None:
         return 0
+    if cand is None or ref is None:
+        print(f"drafts: no tape of the {'candidate' if cand is None else 'reference'}")
+        return 1
     drafted = sum(d for s in ref for d in s["drafts"])
     refused = sum(n for s in ref for n in s["rejected"])
     print(f"drafts: {len(ref)} steps, {drafted - refused} of {drafted} accepted")

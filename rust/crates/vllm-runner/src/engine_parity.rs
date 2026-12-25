@@ -13,6 +13,8 @@
 //!   (`parity/probes/rp_topk.py`) for the replay of deviation A6.
 //! - [`TapeWriter`]: the port's schedule tape, with the reference's records,
 //!   so `parity/engine_compare.py` sets both side by side.
+//! - [`DraftTape`], written by a [`TapedExecutor`]: likewise the port's tape
+//!   of speculative decoding (`parity/probes/rp_spec.py`, Phase 6).
 //! - [`run_arrivals`]: feeds an engine at the recorded places.
 
 use std::collections::HashMap;
@@ -27,8 +29,10 @@ use vllm_core::{EngineCoreOutput, FinishReason, Scheduler, SchedulerOutput, Stop
 use vllm_model::ops;
 use vllm_sys::{DType, Error, Result, Tensor};
 
-use crate::engine::{EngineCore, EngineRequest, RequestOutput, StepExecutor, StepHooks};
-use crate::runner::PromptLogprobs;
+use crate::engine::{
+    EngineCore, EngineRequest, RankExecutor, RequestOutput, StepExecutor, StepHooks,
+};
+use crate::runner::{PromptLogprobs, SampledRow, StepPlan};
 
 fn read_lines(path: &Path) -> Result<Vec<Json>> {
     let file = File::open(path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
@@ -245,6 +249,29 @@ impl EngineRecord {
     }
 }
 
+/// What each request of a run with speculative decoding sampled, by id, from
+/// the run's drafts tape: its output, and after it what its last steps
+/// accepted past the end.
+pub fn sampled_tokens(tape: &Path) -> Result<HashMap<String, Vec<i64>>> {
+    let mut sampled: HashMap<String, Vec<i64>> = HashMap::new();
+    for (i, step) in read_lines(tape)?.iter().enumerate() {
+        let bad = || Error::new(format!("{} line {}: a bad step", tape.display(), i + 1));
+        let reqs = step["reqs"].as_array().ok_or_else(bad)?;
+        let rows = step["sampled"].as_array().ok_or_else(bad)?;
+        if reqs.len() != rows.len() {
+            return Err(bad());
+        }
+        for (req, row) in reqs.iter().zip(rows) {
+            let id = req.as_str().ok_or_else(bad)?;
+            let tokens: Option<Vec<i64>> =
+                (row.as_array()).and_then(|row| row.iter().map(Json::as_i64).collect());
+            let output = sampled.entry(id.to_owned()).or_default();
+            output.extend(tokens.ok_or_else(bad)?);
+        }
+    }
+    Ok(sampled)
+}
+
 /// The blocks a plan lists for zeroing, as the reference's tape holds them:
 /// a list for the shared pool, per group a list by its number else.
 fn zero_json(ids: &NewBlockIds) -> Json {
@@ -421,15 +448,18 @@ impl<R: BufRead> TopkTape<R> {
 #[derive(Debug)]
 pub struct TapeWriter<W: Write> {
     out: W,
+    /// `num_speculative_tokens`, with speculative decoding.
+    num_drafts: Option<usize>,
     schedules: u64,
     updates: u64,
     error: Option<Error>,
 }
 
 impl<W: Write> TapeWriter<W> {
-    pub fn new(out: W) -> Self {
+    pub fn new(out: W, num_drafts: Option<usize>) -> Self {
         Self {
             out,
+            num_drafts,
             schedules: 0,
             updates: 0,
             error: None,
@@ -508,7 +538,7 @@ impl<W: Write> StepHooks for TapeWriter<W> {
             .iter()
             .map(|(id, n)| json!([id, n]))
             .collect();
-        self.record(&json!({
+        let mut record = json!({
             "kind": "schedule",
             "step": step,
             "new": new,
@@ -522,7 +552,17 @@ impl<W: Write> StepHooks for TapeWriter<W> {
             "copies": [],
             "running": scheduler.running().len(),
             "waiting": scheduler.waiting().count(),
-        }));
+        });
+        if let Some(n) = self.num_drafts {
+            let drafts: Vec<Json> = plan
+                .num_scheduled_drafts
+                .iter()
+                .map(|(id, n)| json!([id, n]))
+                .collect();
+            record["spec"] = drafts.into();
+            record["spec_next"] = n.into();
+        }
+        self.record(&record);
     }
 
     fn updated(&mut self, step: u64, outputs: &[EngineCoreOutput], _scheduler: &Scheduler) {
@@ -543,6 +583,172 @@ impl<W: Write> StepHooks for TapeWriter<W> {
             })
             .collect();
         self.record(&json!({"kind": "output", "step": step, "at": self.schedules, "outs": outs}));
+    }
+}
+
+/// Writes the steps of speculative decoding as `rp_spec.py` does, without the
+/// places in the reference's graphs and selections.
+#[derive(Debug)]
+pub struct DraftTape<W: Write> {
+    out: W,
+    steps: u64,
+    /// The newest token of each request with an output: the first of the
+    /// tokens its next step computes.
+    newest: HashMap<String, i64>,
+    /// The tokens every other request was admitted with. A step that ends
+    /// them with a single one gets drafts beside it.
+    prefill: HashMap<String, Vec<i64>>,
+}
+
+impl<W: Write> DraftTape<W> {
+    pub fn new(out: W) -> Self {
+        Self {
+            out,
+            steps: 0,
+            newest: HashMap::new(),
+            prefill: HashMap::new(),
+        }
+    }
+
+    /// A step that sampled `rows`, in batch order: `verified` holds the drafts
+    /// it looked at, by request, `proposed` for each row those it made.
+    fn step(
+        &mut self,
+        plan: &StepPlan,
+        verified: &HashMap<&str, Vec<i64>>,
+        rows: &[SampledRow],
+        proposed: &[Vec<i64>],
+    ) -> Result<()> {
+        for id in plan.finished.iter().chain(&plan.preempted) {
+            self.newest.remove(id);
+            self.prefill.remove(id);
+        }
+        for new in &plan.new {
+            let tokens = new.prefill_token_ids.clone();
+            self.prefill.insert(new.id.clone(), tokens);
+        }
+        let mut lists: [Vec<Json>; 7] = Default::default();
+        for row in rows {
+            let id = row.id.as_str();
+            let missing = |what: &str| Error::new(format!("request {id}: no {what} in the plan"));
+            let computed = (plan.new.iter().map(|r| (&r.id, r.num_computed_tokens)))
+                .chain(plan.cached.iter().map(|r| (&r.id, r.num_computed_tokens)))
+                .find_map(|(r, n)| (r == id).then_some(n))
+                .ok_or_else(|| missing("computed tokens"))?;
+            let tokens = (plan.num_scheduled_tokens.iter())
+                .find_map(|(r, n)| (r == id).then_some(*n))
+                .ok_or_else(|| missing("scheduled tokens"))?;
+            let drafts = verified.get(id).map_or(&[][..], Vec::as_slice);
+            let input = if drafts.is_empty() {
+                Json::Null
+            } else {
+                let newest = self.newest.get(id).or_else(|| {
+                    let at = usize::try_from(computed + tokens).ok()?;
+                    let last = at.checked_sub(drafts.len() + 1)?;
+                    self.prefill.get(id)?.get(last)
+                });
+                let newest = newest
+                    .ok_or_else(|| Error::new(format!("request {id}: drafts before a token")))?;
+                std::iter::once(newest).chain(drafts).copied().collect()
+            };
+            // A chunk that does not end its prompt samples and rejects nothing.
+            let rejected = match row.tokens.len() {
+                0 => 0,
+                n => (drafts.len() + 1).checked_sub(n).ok_or_else(|| {
+                    Error::new(format!(
+                        "request {id}: {n} tokens from {} drafts",
+                        drafts.len()
+                    ))
+                })?,
+            };
+            let values = [
+                json!(id),
+                json!(computed),
+                json!(tokens),
+                json!(drafts.len()),
+                input,
+                json!(row.tokens),
+                json!(rejected),
+            ];
+            for (list, value) in lists.iter_mut().zip(values) {
+                list.push(value);
+            }
+            if let Some(&token) = row.tokens.last() {
+                self.newest.insert(row.id.clone(), token);
+                self.prefill.remove(id);
+            }
+        }
+        let [reqs, computed, tokens, drafts, input, sampled, rejected] = lists;
+        let record = json!({
+            "step": self.steps,
+            "reqs": reqs,
+            "computed": computed,
+            "tokens": tokens,
+            "drafts": drafts,
+            "input": input,
+            "sampled": sampled,
+            "rejected": rejected,
+            "proposed": proposed,
+        });
+        self.steps += 1;
+        writeln!(self.out, "{record}").map_err(|e| Error::new(format!("drafts tape: {e}")))
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.out
+            .flush()
+            .map_err(|e| Error::new(format!("drafts tape: {e}")))
+    }
+}
+
+/// Rank 0's executor that writes a [`DraftTape`] if it has one. It reads the
+/// drafts back from the GPU before and after every step.
+#[derive(Debug)]
+pub struct TapedExecutor<'a, 'm, 'w, 'c, W: Write> {
+    inner: RankExecutor<'a, 'm, 'w, 'c>,
+    tape: Option<DraftTape<W>>,
+}
+
+impl<'a, 'm, 'w, 'c, W: Write> TapedExecutor<'a, 'm, 'w, 'c, W> {
+    pub fn new(inner: RankExecutor<'a, 'm, 'w, 'c>, tape: Option<DraftTape<W>>) -> Self {
+        Self { inner, tape }
+    }
+
+    /// Ends the other ranks' part and the tape.
+    pub fn finish(self) -> Result<()> {
+        self.inner.shutdown()?;
+        self.tape.map_or(Ok(()), DraftTape::finish)
+    }
+}
+
+impl<W: Write> StepExecutor for TapedExecutor<'_, '_, '_, '_, W> {
+    fn execute(&mut self, plan: &StepPlan) -> Result<Vec<SampledRow>> {
+        let Some(tape) = &mut self.tape else {
+            return self.inner.execute(plan);
+        };
+        let mut verified = HashMap::new();
+        for (id, n) in &plan.num_draft_tokens {
+            let n = usize::try_from(*n).map_err(|_| Error::new(format!("{n} drafts")))?;
+            // A request that enters with this step has a slot without drafts.
+            let drafts = if plan.new.iter().any(|new| new.id == *id) {
+                vec![0; n]
+            } else {
+                let mut drafts = self.inner.runner().next_drafts(id)?;
+                drafts.truncate(n);
+                drafts
+            };
+            verified.insert(id.as_str(), drafts);
+        }
+        let rows = self.inner.execute(plan)?;
+        if !rows.is_empty() {
+            let runner = self.inner.runner();
+            let proposed = rows
+                .iter()
+                .map(|row| runner.next_drafts(&row.id))
+                .collect::<Result<Vec<_>>>()?;
+            tape.step(plan, &verified, &rows, &proposed)?;
+        }
+        Ok(rows)
     }
 }
 
@@ -623,6 +829,7 @@ pub fn run_arrivals<E: StepExecutor, W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use vllm_model::sampler::SamplingParams;
 
     #[test]
     fn names_come_out_of_request_ids() {
@@ -683,6 +890,136 @@ mod tests {
             .next_selection()
             .is_err());
         assert!(TopkTape::new(&bytes[4..]).next_selection().is_err());
+    }
+
+    /// A step's plan, the drafts it verified, what it sampled and the drafts
+    /// it proposed.
+    type DraftedStep<'a> = (StepPlan, &'a [i64], &'a [i64], &'a [i64]);
+
+    /// The lines of a drafts tape over `steps` of request `a`.
+    fn drafts_tape(steps: &[DraftedStep<'_>]) -> Result<Vec<Json>> {
+        let mut out = Vec::new();
+        let mut tape = DraftTape::new(&mut out);
+        for (plan, drafts, sampled, proposed) in steps {
+            let verified = (!drafts.is_empty())
+                .then(|| ("a", drafts.to_vec()))
+                .into_iter()
+                .collect();
+            let row = SampledRow {
+                id: "a".to_owned(),
+                tokens: sampled.to_vec(),
+                ..SampledRow::default()
+            };
+            tape.step(plan, &verified, &[row], &[proposed.to_vec()])?;
+        }
+        tape.finish()?;
+        let text = String::from_utf8(out).unwrap();
+        Ok(text
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect())
+    }
+
+    /// A step of `tokens` for request `a`, `computed` before it.
+    fn plan_of_a(computed: i64, tokens: i64) -> StepPlan {
+        StepPlan {
+            cached: vec![crate::runner::CachedRequest {
+                id: "a".to_owned(),
+                num_computed_tokens: computed,
+                new_block_ids: None,
+            }],
+            num_scheduled_tokens: vec![("a".to_owned(), tokens)],
+            ..StepPlan::default()
+        }
+    }
+
+    #[test]
+    fn a_drafts_tape_gives_what_each_request_sampled() {
+        let path =
+            std::env::temp_dir().join(format!("rustport-drafts-{}.jsonl", std::process::id()));
+        let read = |lines: &[Json]| {
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            std::fs::write(&path, text).unwrap();
+            let read = sampled_tokens(&path);
+            std::fs::remove_file(&path).unwrap();
+            read
+        };
+        let sampled = read(&[
+            json!({"reqs": ["a"], "sampled": [[]]}),
+            json!({"reqs": ["b", "a"], "sampled": [[1, 2], [3]]}),
+            json!({"reqs": ["a"], "sampled": [[4, 5]]}),
+        ])
+        .unwrap();
+        let expected = [("a", vec![3, 4, 5]), ("b", vec![1, 2])];
+        assert_eq!(
+            sampled,
+            expected.map(|(id, tokens)| (id.to_owned(), tokens)).into()
+        );
+        assert!(read(&[json!({"reqs": ["a", "b"], "sampled": [[1]]})]).is_err());
+        assert!(read(&[json!({"reqs": ["a"], "sampled": [["1"]]})]).is_err());
+    }
+
+    #[test]
+    fn the_drafts_tape_has_the_records_of_the_probe() {
+        let steps = [
+            // A chunk, the end of the prompt, a step that keeps one of two
+            // drafts, one that keeps none.
+            (plan_of_a(0, 4), &[][..], &[][..], &[8, 9][..]),
+            (plan_of_a(4, 3), &[], &[50], &[51, 60]),
+            (plan_of_a(7, 3), &[51, 60], &[51, 52], &[53, 54]),
+            (plan_of_a(9, 3), &[53, 54], &[70], &[71, 72]),
+        ];
+        let lines = drafts_tape(&steps).unwrap();
+        assert_eq!(
+            lines,
+            [
+                json!({"step": 0, "reqs": ["a"], "computed": [0], "tokens": [4], "drafts": [0],
+                    "input": [null], "sampled": [[]], "rejected": [0], "proposed": [[8, 9]]}),
+                json!({"step": 1, "reqs": ["a"], "computed": [4], "tokens": [3], "drafts": [0],
+                    "input": [null], "sampled": [[50]], "rejected": [0], "proposed": [[51, 60]]}),
+                json!({"step": 2, "reqs": ["a"], "computed": [7], "tokens": [3], "drafts": [2],
+                    "input": [[50, 51, 60]], "sampled": [[51, 52]], "rejected": [1],
+                    "proposed": [[53, 54]]}),
+                json!({"step": 3, "reqs": ["a"], "computed": [9], "tokens": [3], "drafts": [2],
+                    "input": [[52, 53, 54]], "sampled": [[70]], "rejected": [2],
+                    "proposed": [[71, 72]]}),
+            ]
+        );
+        // A prompt that ends with a single token is computed with drafts.
+        let single = |computed, tokens, prefill: &[i64]| {
+            let new = crate::runner::NewRequest {
+                id: "a".to_owned(),
+                prefill_token_ids: prefill.to_vec(),
+                prompt_len: prefill.len() as i64,
+                images: Vec::new(),
+                params: SamplingParams::default(),
+                block_ids: Vec::new(),
+                num_computed_tokens: computed,
+                forced_output: None,
+                record: false,
+            };
+            StepPlan {
+                new: vec![new],
+                cached: Vec::new(),
+                ..plan_of_a(computed, tokens)
+            }
+        };
+        let whole = drafts_tape(&[(single(0, 3, &[40]), &[0, 0], &[41], &[42, 43])]).unwrap();
+        assert_eq!(whole[0]["input"], json!([[40, 0, 0]]));
+        let chunks = drafts_tape(&[
+            (single(0, 2, &[40, 41, 42]), &[], &[], &[8, 9]),
+            (plan_of_a(2, 3), &[8, 9], &[43], &[44, 45]),
+        ]);
+        assert_eq!(chunks.unwrap()[1]["input"], json!([[42, 8, 9]]));
+        // Drafts of a request that has no token yet or lost its own to a
+        // preemption, and more tokens than drafts allow.
+        let early = (plan_of_a(0, 3), &[1, 2][..], &[1][..], &[][..]);
+        assert!(drafts_tape(&[early]).is_err());
+        let (first, mut again) = (plan_of_a(4, 3), plan_of_a(7, 3));
+        again.preempted = vec!["a".to_owned()];
+        let gone = (again, &[51, 60][..], &[51][..], &[][..]);
+        assert!(drafts_tape(&[(first, &[], &[50], &[51, 60]), gone]).is_err());
+        assert!(drafts_tape(&[(plan_of_a(4, 3), &[], &[50, 51], &[])]).is_err());
     }
 
     #[test]

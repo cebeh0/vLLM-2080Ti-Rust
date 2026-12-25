@@ -962,7 +962,7 @@ fn taped_run(requests: Vec<PlacedRequest>) -> (Vec<u8>, HashMap<String, Vec<i64>
     let (scheduler, max_model_len) = route_scheduler(667);
     let mut engine = EngineCore::new(scheduler, StandIn::default(), max_model_len);
     let mut bytes = Vec::new();
-    let mut tape = TapeWriter::new(&mut bytes);
+    let mut tape = TapeWriter::new(&mut bytes, None);
     tape.config(&TapeConfig {
         num_blocks: 667,
         prefix_caching: true,
