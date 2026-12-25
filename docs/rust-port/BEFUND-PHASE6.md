@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-24. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-25. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -450,3 +450,62 @@ Noch offen:
 
 - Die Aufnahmen decken 4×262K und NVFP4-KV ab. Die übrigen Routen folgen mit den Paritätsläufen in Baustein 9, ebenso Bilder neben Drafts.
 - Ein selbst gemessener KV-Pool mit Draft-Modell wird abgelehnt, bis der Profil-Lauf das Draft-Modell enthält (Baustein 8). Feste Blockzahlen gehen.
+
+## 12. Draft-Modell (Baustein 6)
+
+**Ergebnis:** Das Draft-Modell rechnet jeden aufgezeichneten Schritt bitgenau wie die Referenz in `safe`, mit den Kernel-Sätzen aller sechs Routen für zwei Karten. Es läuft bisher nur in Tests, ohne das Zielmodell: Was das Zielmodell je Schritt hinterlässt, kommt aus Aufnahmen. Verbunden werden beide in Baustein 8, nachdem Baustein 7 den Sampler liefert, der Drafts annimmt oder verwirft.
+
+### 12.1 Was neu ist
+
+Alles liegt in `vllm-model/src/dflash/`:
+
+- **Gewichte:** Der Port lädt den Draft-Checkpoint `Qwen4-35B-A3B-Dflash2` (BF16, fünf Schichten) als FP16 und teilt Attention und MLP auf die Ränge auf. Einbettung und Ausgabekopf sind die des Zielmodells. Einen Checkpoint mit eigenen lehnt er ab, ebenso jede Einstellung, für die die Referenz einen anderen Weg nähme.
+- **SM75-Variante:** Die Schichten rechnen in FP16 auf verkleinerten Werten, der Reststrom bleibt in FP32. Das MLP gibt jeder Zeile einen eigenen Maßstab, den beide Ränge vor dem Aufsummieren abgleichen.
+- **Kontext:** Nach jedem Schritt werden die fünf Zwischenzustände des Zielmodells zu K/V aller fünf Schichten und landen im Draft-Teil des KV-Caches. Verworfene Drafts schreibt der Kernel nicht. In einem Schritt ohne Bedarf an Drafts bleibt es dabei (`DraftModel::store_context`).
+- **Vorschlag:** Ein Durchlauf über acht Token je Anfrage, das letzte angenommene und sieben Masken, mit einem Fenster von 2 048 Token. Der Ausgabekopf liefert je Maske 16 Kandidaten, ein Bewertungskopf jedes Paar benachbarter Kandidaten, und die Pfadwahl nimmt je Schritt den besten Nachfolger (`DraftModel::propose`).
+- **Kein Umweg über den Host:** Wie viele Drafts galten und welches Token zuletzt kam, liest der erste Kernel auf der GPU. Der Host kennt nur den Plan.
+
+### 12.2 Goldens
+
+Drei Aufnahmen vom 2026-12-25, alle in `safe` mit DFlash2. Der Mitschnitt legt jede Modulausgabe des Draft-Modells ab, dazu die Eingaben und die Schritte zwischen den Modulen. Der Test füttert das Draft-Modell mit dem, was das Zielmodell hinterließ, und lässt es alle Schritte der Reihe nach auf seinem eigenen KV-Cache rechnen. Ein falsch geschriebenes K oder V fällt damit in einem späteren Schritt auf.
+
+| Szenario | Route | Schritte | angenommene Drafts | Was es abdeckt |
+|---|---|---:|---:|---|
+| `draft-short` | 4×262K | 14 | 72 von 210 | ein bis vier Anfragen, jede Zahl verworfener Drafts von 0 bis 7 |
+| `draft-window` | 4×262K | 21 | 130 von 245 | Prompt mit 9 000 Token in Stücken, Kontext über Fenster und Block hinaus, zurückgegebene Blöcke |
+| `draft-alone` | 1×1M | 11 | 44 von 56 | eine Anfrage zur Zeit, ein Schritt ohne Drafts |
+| `draft-alone` | NVFP4-KV | 11 | 46 von 49 | eigener Pool je KV-Gruppe, zwei Schritte ohne Drafts |
+
+**Alles gleich:** 6 774 Ausgaben je Rang, Bit für Bit. Dieselben Aufnahmen laufen auch mit den Kerneln und dem KV-Layout von 2×524K, 3×300K und INT4, ebenfalls bitgleich.
+
+Dazu kommen zwei Tests auf einer GPU:
+
+- **Gewichte:** 81 Tensoren und Schranken je Rang gegen die Referenz, als SHA-256. Dabei sind auch die Werte, die sie einmal aus den Gewichten ableitet.
+- **Eingaben:** 400 erfundene Schritte gegen eine Nachbildung des Kernels auf dem Host. Sie treffen, was eine Aufnahme selten hat: Texte an der Längengrenze (117 Schritte), Kontext ohne Block (53 Anfragen) und Token des Vorschlags ohne Block (215).
+
+### 12.3 Was dabei auffiel
+
+1. **Kein Kernel fehlte.** Die Sätze aus Baustein 1 enthalten für alle sechs Routen, was das Draft-Modell in den Aufnahmen braucht.
+2. **Neben anderen Anfragen bekommt auch ein unfertiger Prompt Vorschläge.** Rechnet eine Anfrage noch an ihrem Prompt, während eine andere decodiert, schlägt die Referenz für beide vor. Als letztes Token dient dann das nächste Token des Prompts. Der Port macht es genauso.
+3. **Die Attention hat nur eine Form.** Die Referenz teilt den Kontext eines Kopfs in 16 Stücke, solange es höchstens acht Token je Anfrage und 128 Blöcke von Anfragezeilen sind. Bei vier Anfragen sind es 16 Blöcke. Darüber nähme sie eine andere Form des Kernels, die für keine Route gebaut ist; der Port lehnt das mit einer Meldung ab.
+
+### 12.4 Eingebaute Fehler
+
+22 absichtlich eingebaute Fehler, jeder für sich in einer Kopie des Ports: Alle fallen auf.
+
+- 14 an Modulausgaben, die von der Referenz abweichen, oder an einem Modul, das nicht lief;
+- 6 schon daran, dass es zum falschen Aufruf keinen Kernel gibt. Fünfmal steckt der Wert fest im übersetzten Kernel, zum Beispiel das Fenster von 2 048 Token; einmal ist es die Schrittweite eines Tensors, nach der Triton Varianten unterscheidet. Ob auch die Ausgaben abwichen, zeigen diese sechs Proben nicht;
+- 2 an der Lage der K/V im Puffer. Beim falschen Pool bliebe das Draft-Modell in sich stimmig und überschriebe nur Zustände des Zielmodells, das in diesem Test nicht läuft. Deshalb vergleicht der Test auch die Adressen.
+
+Die unveränderten Quellen bestehen auf demselben Weg gebaut und gestartet. Die erste Kontrolle schlug fehl, weil ihr Binary aus einem anderen Verzeichnis stammte und die Prüfsumme der FlashInfer-Bibliothek nicht passte. Kontrolle und Proben liefen danach noch einmal.
+
+### 12.5 Prüfung
+
+Am 2026-12-25 auf ki-rig: 219 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 181 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Zehn Tests sind neu. Nach dem GPU-Lauf änderten sich an vier Dateien nur die Zeilenenden; danach liefen die acht GPU-Tests des Draft-Modells, alle Tests ohne GPU, `clippy` und `fmt` noch einmal.
+
+Noch offen:
+
+- Eigene Aufnahmen des Draft-Modells gibt es für 4×262K, 1×1M und NVFP4-KV. Die übrigen Routen folgen mit den Paritätsläufen in Baustein 9.
+- Bilder neben Drafts sind nicht geprüft, sie folgen ebenfalls in Baustein 9.
+- Der Port lässt einen selbst gemessenen KV-Pool mit Draft-Modell weiter nicht zu (Baustein 8).
+- Zum Durchsatz sagt dieser Baustein nichts. Gemessen wird in Baustein 18.
