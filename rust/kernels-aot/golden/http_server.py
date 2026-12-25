@@ -18,6 +18,7 @@ gives back prescribed outputs, step by step. The parts run on their own, so
   serve-<config>   OUT/serve-<config>.jsonl requests with the core's outputs ->
                                            what the core got and what the
                                            client got, chunk by chunk
+                   (`drafts`: with DFlash2)
   long             OUT/long.jsonl          prompts at the limit of the context
   misc             OUT/misc.jsonl          the other routes, headers and methods
   images           OUT/images.jsonl        chats with images -> what the core gets
@@ -56,7 +57,20 @@ CONFIGS = {
               "--enable-prompt-tokens-details"],
     # Neither, with what else the launcher can set.
     "plain": ["--default-chat-template-kwargs", '{"enable_thinking": false}'],
+    # The launcher with DFlash2; `part_serve` adds the config of the draft
+    # model, whose directory is an argument.
+    "drafts": ["--reasoning-parser", "qwen4", "--enable-prompt-tokens-details",
+               "--per-request-spec-decode-metrics", "detailed"],
 }
+NUM_DRAFTS = 7
+
+
+def speculative_config(draft):
+    """`--speculative-config` as the launcher writes it for this route."""
+    return ["--speculative-config", json.dumps({
+        "method": "dflash", "num_speculative_tokens": NUM_DRAFTS, "draft_tensor_parallel_size": 2,
+        "draft_decode_context_parallel_size": 1, "draft_load_config": {"load_format": "safetensors"}, "model": draft,
+        "attention_backend": "TRITON_ATTN", "kv_cache_dtype": "float16", "draft_sample_method": "greedy"})]
 
 
 # ----------------------------------------------------------------- server
@@ -768,8 +782,8 @@ def sampling_of(params):
 class Play:
     """The engine core's part in one exchange."""
 
-    def __init__(self, rng, server):
-        self.rng, self.server = rng, server
+    def __init__(self, rng, server, drafts=False):
+        self.rng, self.server, self.drafts = rng, server, drafts
         self.gen, self.speech = Tokens(server.tok, rng), Speech(server.tok, rng)
 
     def tokens(self, request, chat):
@@ -838,14 +852,33 @@ class Play:
                 width = 1 + (9 if params.prompt_logprobs == -1 else params.prompt_logprobs)
                 made["prompt_rows"] = [logprob_row(rng, self.gen, t, width) for t in prompt[1:]]
             plan["first"] = False
+        if self.drafts and last:
+            made["drafts"] = self.request_drafts()
         return made
+
+    def request_drafts(self):
+        """The drafts of a request that ends: per step how many the engine
+        verified and accepted. Without steps, and as with `summary` or `none`
+        too."""
+        rng = self.rng
+        steps = []
+        for _ in range(rng.choice((0, 1, 2, 5, 40))):
+            drafted = rng.choice((NUM_DRAFTS, NUM_DRAFTS, NUM_DRAFTS, rng.randrange(1, NUM_DRAFTS + 1)))
+            steps.append((drafted, rng.randrange(drafted + 1)))
+        return {"level": rng.choice(("detailed",) * 6 + ("summary", "none")), "steps": steps}
+
+    def step_drafts(self):
+        """The drafts of all requests in a step of the engine."""
+        rng = self.rng
+        return [(NUM_DRAFTS, rng.randrange(NUM_DRAFTS + 1)) for _ in range(rng.choice((0, 0, 1, 1, 2, 4)))]
 
     def core_outputs(self, requests, made):
         import numpy as np
         import torch
         from vllm.v1.engine import EngineCoreOutput, EngineCoreOutputs, FinishReason
-        from vllm.v1.metrics.stats import PrefillStats, SchedulerStats
+        from vllm.v1.metrics.stats import PrefillStats, RequestSpecDecodeMetrics, SchedulerStats
         from vllm.v1.outputs import LogprobsLists, LogprobsTensors
+        from vllm.v1.spec_decode.metrics import SpecDecodingStats
 
         ecos, log = [], []
         for o in made:
@@ -873,9 +906,22 @@ class Play:
                 stats.finalize(created)
                 eco.prefill_stats = stats
                 item["prefill"] = [prompt, stats.num_cached_tokens, stats.num_cache_creation_tokens]
+            if o.get("drafts") and o["drafts"]["level"] != "none":
+                drafts = RequestSpecDecodeMetrics.new(NUM_DRAFTS)
+                for drafted, accepted in o["drafts"]["steps"]:
+                    drafts.observe(drafted, accepted, detailed=o["drafts"]["level"] == "detailed")
+                eco.spec_decode_metrics = drafts
+                item["drafts"] = dataclasses.asdict(drafts)
             ecos.append(eco)
             log.append(item)
-        return EngineCoreOutputs(outputs=ecos, scheduler_stats=SchedulerStats()), log
+        stats, verified = SchedulerStats(), []
+        if self.drafts:
+            verified = self.step_drafts()
+            if verified:
+                stats.spec_decoding_stats = SpecDecodingStats.new(NUM_DRAFTS)
+            for drafted, accepted in verified:
+                stats.spec_decoding_stats.observe_draft(drafted, accepted)
+        return EngineCoreOutputs(outputs=ecos, scheduler_stats=stats), log, verified
 
 
 def expected_requests(path, body):
@@ -912,7 +958,7 @@ async def play(server, player, path, headers, body, chat, leave=None):
                 made = script.send(aborted)
             except StopIteration:
                 break
-            message, log = player.core_outputs(requests, made)
+            message, log, verified = player.core_outputs(requests, made)
             exchange.step += 1
             before = len(core.aborted)
             core.outputs.put_nowait(message)
@@ -920,7 +966,7 @@ async def play(server, player, path, headers, body, chat, leave=None):
             await server.settle()
             ids = [r.request_id for r in requests]
             places = sorted(ids.index(i) for i in core.aborted[before:] if i in ids)
-            steps.append({"outputs": log, "aborted": places})
+            steps.append({"outputs": log, "aborted": places, **({"verified": verified} if verified else {})})
             aborted = places
             if exchange.task.done():
                 break
@@ -1159,9 +1205,18 @@ def counters():
     """The counters of `/metrics` that the outputs of the engine move."""
     from prometheus_client import REGISTRY
 
-    return {(sample.name, sample.labels.get("finished_reason", "")): int(sample.value)
+    return {(sample.name, sample.labels.get("finished_reason", sample.labels.get("position", ""))): int(sample.value)
             for metric in REGISTRY.collect() for sample in metric.samples
-            if sample.name in ("vllm:prompt_tokens_total", "vllm:generation_tokens_total", "vllm:request_success_total")}
+            if sample.name in ("vllm:prompt_tokens_total", "vllm:generation_tokens_total", "vllm:request_success_total")
+            or sample.name.startswith("vllm:spec_decode_") and sample.name.endswith("_total")}
+
+
+def draft_page():
+    """The lines of `/metrics` about drafts, before any request."""
+    from prometheus_client import REGISTRY, generate_latest
+
+    page = [line for line in generate_latest(REGISTRY).decode().splitlines() if "vllm:spec_decode_" in line]
+    return [re.sub(r"(_created\{.*\}) .*", r"\1 0", line) for line in page]
 
 
 def part_serve(args, config, count):
@@ -1170,10 +1225,13 @@ def part_serve(args, config, count):
 
         rng = random.Random(f"serve-{config}")
         names = (NAME, "zweiter Name") if config == "plain" else (NAME,)
-        server = await Server.start(server_args(args.model, CONFIGS[config], names=names))
-        requests, player = Requests(rng, server, config), Play(rng, server)
+        drafts = config == "drafts"
+        extra = CONFIGS[config] + (speculative_config(args.draft) if drafts else [])
+        server = await Server.start(server_args(args.model, extra, names=names))
+        requests, player = Requests(rng, server, config), Play(rng, server, drafts)
         out = Out(args.out / f"serve-{config}.jsonl")
-        out.write({"config": config, "names": names, "fingerprint": server.fingerprint, "root": args.model})
+        out.write({"config": config, "names": names, "fingerprint": server.fingerprint, "root": args.model,
+                   **({"page": draft_page()} if drafts else {})})
         seen = {}
         for number in range(count):
             k = rng.random()
@@ -1605,6 +1663,7 @@ def main():
     p.add_argument("--model", required=True)
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--count", type=int, default=2500)
+    p.add_argument("--draft", help="the draft model, for `serve-drafts`")
     args = p.parse_args()
     kind, _, name = args.part.partition("-")
     if kind == "schema":

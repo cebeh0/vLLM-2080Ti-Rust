@@ -4,7 +4,8 @@
 #
 # Starts and stops the port's rustport-server on a route of routes.sh, sourced
 # by run_http.sh and run_bench.sh after server.sh. Needs HERE, BASE, ROUTE,
-# MODEL and SERVED. RUSTPORT_SERVER_AOT names other kernels than aot_dir's.
+# MODEL, SERVED and MAX_NUM_SEQS. RUSTPORT_SERVER_AOT names other kernels than aot_dir's.
+# RUSTPORT_REF_DRAFT=1 gives the port the draft model of server.sh, too.
 
 # What the launcher gives the reference for images (profiles with text and
 # images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
@@ -52,6 +53,15 @@ stop_port() {
 start_port() {
   local out=$1
   shift
+  local -a draft=()
+  if [[ ${RUSTPORT_REF_DRAFT:-0} == 1 ]]; then
+    # As the launcher generates it for these profiles.
+    draft=(--speculative-config "{\"method\":\"dflash\",\"num_speculative_tokens\":7,\"model\":\"$DRAFT_MODEL\",\"attention_backend\":\"TRITON_ATTN\",\"kv_cache_dtype\":\"float16\",\"draft_sample_method\":\"greedy\"}"
+      --per-request-spec-decode-metrics detailed)
+    # The launcher's default for DFlash2 on two GPUs with several requests.
+    (( MAX_NUM_SEQS <= 1 )) || draft+=(--long-prefill-token-threshold 2560)
+    export RUSTPORT_MODEL_DIR_DRAFT=$DRAFT_MODEL
+  fi
   echo "port kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}")" >>"$out/env.txt"
   # exec in port_cargo keeps the PID that of cargo-in-reference.sh, which
   # becomes docker run and hands SIGTERM on to the server.
@@ -59,7 +69,7 @@ start_port() {
     --route "$ROUTE" --model "$MODEL" --served-model-name "$SERVED" \
     --host 127.0.0.1 --port 8000 --reasoning-parser qwen4 \
     --tool-call-parser qwen4 --enable-auto-tool-choice --enable-prompt-tokens-details \
-    "$@" "${IMAGE_ARGS[@]}" >"$out/port.log" 2>&1 </dev/null &
+    "${draft[@]}" "$@" "${IMAGE_ARGS[@]}" >"$out/port.log" 2>&1 </dev/null &
   PORT_PID=$!
   local _
   for _ in $(seq 1 900); do

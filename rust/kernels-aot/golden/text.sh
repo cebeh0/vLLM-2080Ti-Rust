@@ -12,6 +12,7 @@
 #   GOLDEN_SCRIPT=http_server.py the server goldens (http_server.sh),
 #   GOLDEN_SCRIPT=image.py the image goldens (image.sh).
 #   GOLDEN_GPUS=all lets the containers see the GPUs (no part uses their memory).
+#   GOLDEN_DRAFT=<dir> is the draft model, for the part serve-drafts.
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
 #   env.txt, <part>.log, out/
 set -euo pipefail
@@ -42,6 +43,12 @@ mkdir -p "$OUT/out"
   (cd "$MODEL" && sha256sum tiktoken.model tokenizer_config.json tokenization_qwen4.py encoding_qwen4.py)
 } >>"$OUT/env.txt" 2>&1
 
+DRAFT=()
+DRAFT_ARG=()
+if [[ -n "${GOLDEN_DRAFT:-}" ]]; then
+  DRAFT=(--mount "type=bind,source=$GOLDEN_DRAFT,target=$GOLDEN_DRAFT,readonly")
+  DRAFT_ARG=(--draft "$GOLDEN_DRAFT")
+fi
 GPUS=()
 [[ -z "${GOLDEN_GPUS:-}" ]] || GPUS=(--gpus "$GOLDEN_GPUS")
 pids=()
@@ -49,9 +56,9 @@ for PART in "${PARTS[@]}"; do
   docker run --rm "${GPUS[@]}" --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
     --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
-    --mount "type=bind,source=$OUT,target=$OUT" \
+    --mount "type=bind,source=$OUT,target=$OUT" "${DRAFT[@]}" \
     --entrypoint python3 "$IMAGE" "/rp-golden/$SCRIPT" \
-    --part "$PART" --model "$MODEL" --out "$OUT/out" >"$OUT/$PART.log" 2>&1 &
+    --part "$PART" --model "$MODEL" --out "$OUT/out" "${DRAFT_ARG[@]}" >"$OUT/$PART.log" 2>&1 &
   pids+=($!)
 done
 failed=0

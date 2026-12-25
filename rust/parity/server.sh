@@ -19,6 +19,7 @@ IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
 # shellcheck source=routes.sh
 source "$(dirname "${BASH_SOURCE[0]}")/routes.sh"
 select_route "$FORK"
+DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
 CID=""
 
 # Fails unless the GPUs are free: llama-swap stopped, under 300 MiB in use.
@@ -51,6 +52,7 @@ write_env() {
     echo "parity sets: ${PARITY_SETS[*]}"
     echo "parity prefix sets: ${PARITY_PREFIX_SETS[*]}"
     echo "RUSTPORT_VLLM_EXTRA=${RUSTPORT_VLLM_EXTRA-<unset>}"
+    echo "mode=${RUSTPORT_REF_MODE:-safe} draft=${RUSTPORT_REF_DRAFT:-0}"
     echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
     echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
     nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
@@ -77,7 +79,7 @@ start_server() {
   local out=$1 mode=${RUSTPORT_REF_MODE:-safe}
   local -a spec=(--set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=)
   if [[ ${RUSTPORT_REF_DRAFT:-0} == 1 ]]; then
-    spec=(--speculative-model /opt/ki-server/models/Qwen4-35B-A3B-Dflash2)
+    spec=(--speculative-model "$DRAFT_MODEL")
   fi
   export SKIP_STARTUP_SMOKE=1
   if ! (cd "$FORK" && ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \

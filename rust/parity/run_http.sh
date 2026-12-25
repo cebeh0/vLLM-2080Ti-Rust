@@ -8,7 +8,8 @@
 # the same requests to it, in the same order:
 #   1. reference.py with the whole parity set         pass-1.jsonl
 #   2. on a route with prefix caching, reference.py again with the prompts that
-#      fill at least one KV block (2,112 tokens): they come from the cache now
+#      fill at least one KV block (2,112 tokens, with drafts 2,304): they come
+#      from the cache now
 #                                                     pass-2.jsonl
 #   3. http_answers.py                                answers.jsonl
 #   4. the launcher's start-up checks (launcher_checks.sh)
@@ -27,8 +28,15 @@
 #
 # RUSTPORT_ROUTE      a route of routes.sh: fp8kv1x to fp8kv4x, int4align, nvfp4kv
 # RUSTPORT_KV_BLOCKS  the KV cache's block count on both sides (decision 5 of
-#                     PLAN-PHASE5.md), default 550. Without effect on nvfp4kv,
-#                     whose plan fixes the blocks of every group.
+#                     PLAN-PHASE5.md), default 550, with drafts 510 on fp8kv1x
+#                     and 399 elsewhere. Without effect on nvfp4kv, whose plan
+#                     fixes the blocks of every group.
+# RUSTPORT_REF_DRAFT  1 runs both sides with DFlash2 (Phase 6). With several
+#                     requests at a time such a pool holds fewer than all of
+#                     them at full length: the port starts with
+#                     --allow-tight-kv, the reference needs
+#                     RUSTPORT_ALLOW_TIGHT_KV=1 (allow_tight_kv.sh).
+# RUSTPORT_REF_MODE   the launcher's mode (default safe), the reference's only
 # RUSTPORT_SERVER_AOT the port's kernels (default: see aot_dir)
 set -euo pipefail
 SIDE=$1 RUN=$2 STEPS=${3:-1234}
@@ -42,12 +50,19 @@ source "$HERE/launcher_checks.sh"
 OUT=$BASE/parity/$RUN
 [[ $SIDE == reference || $SIDE == port ]] || { echo "reference or port, not $SIDE" >&2; exit 64; }
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
-BLOCKS=${RUSTPORT_KV_BLOCKS:-550}
+# Tokens and bytes of a block of the FP8-KV routes on TP2 (the port's
+# KvLayout::page_bytes).
+BLOCK_TOKENS=2112 BLOCK_BYTES=12165120 BLOCKS=550
+if [[ ${RUSTPORT_REF_DRAFT:-0} == 1 ]]; then
+  BLOCK_TOKENS=2304 BLOCK_BYTES=13271040 BLOCKS=399
+  [[ $ROUTE != fp8kv1x ]] || BLOCKS=510
+fi
+BLOCKS=${RUSTPORT_KV_BLOCKS:-$BLOCKS}
 [[ $BLOCKS =~ ^[0-9]+$ ]] || { echo "bad block count $BLOCKS" >&2; exit 64; }
-# Bytes of a block of the FP8-KV routes on TP2 (the port's KvLayout::page_bytes),
-# and half a block more: the count is the size divided by a block, rounded down.
-KV_ARGS=(--kv-cache-memory-bytes $((BLOCKS * 12165120 + 12165120 / 2)))
+# Half a block more: the count is the size divided by a block, rounded down.
+KV_ARGS=(--kv-cache-memory-bytes $((BLOCKS * BLOCK_BYTES + BLOCK_BYTES / 2)))
 [[ $ROUTE != nvfp4kv ]] || KV_ARGS=()
+PORT_ARGS=("${KV_ARGS[@]}" --allow-tight-kv)
 
 metrics() {
   curl -fsS http://127.0.0.1:8000/metrics >"$OUT/metrics-$1.txt"
@@ -66,8 +81,8 @@ image_client() {
 filling_a_block() {
   python3 -I -c '
 import json, sys
-print(",".join(r["id"] for r in map(json.loads, open(sys.argv[1])) if len(r["prompt_token_ids"]) > 2112))' \
-    "$OUT/pass-1.jsonl"
+print(",".join(r["id"] for r in map(json.loads, open(sys.argv[1])) if len(r["prompt_token_ids"]) > int(sys.argv[2])))' \
+    "$OUT/pass-1.jsonl" "$BLOCK_TOKENS"
 }
 
 if [[ $SIDE == reference ]] && (( ${#KV_ARGS[@]} )); then
@@ -78,7 +93,7 @@ mkdir -p "$OUT"
 write_env "$OUT" "run=$RUN http side=$SIDE steps=$STEPS"
 echo "http route=$ROUTE kv args=${KV_ARGS[*]:-<none>}" >>"$OUT/env.txt"
 trap 'stop_port; stop_server "$OUT"' EXIT
-if [[ $SIDE == reference ]]; then start_server "$OUT"; else start_port "$OUT" "${KV_ARGS[@]}"; fi
+if [[ $SIDE == reference ]]; then start_server "$OUT"; else start_port "$OUT" "${PORT_ARGS[@]}"; fi
 echo "server up after $SECONDS s"
 RC=0
 if [[ $STEPS == *1* ]]; then
@@ -104,7 +119,7 @@ if [[ $STEPS == *5* ]]; then
   image_client image_set.py images-1 client-5 --max-model-len "$MAX_MODEL_LEN"
 fi
 if [[ $STEPS == *6* ]] && (( ${#PARITY_PREFIX_SETS[@]} == 0 )); then
-  image_client image_set.py images-2 client-6 --known "$OUT/images-1.jsonl" --longer-than 2112
+  image_client image_set.py images-2 client-6 --known "$OUT/images-1.jsonl" --longer-than "$BLOCK_TOKENS"
 fi
 if [[ $STEPS == *7* ]] && (( MAX_NUM_SEQS > 1 )); then
   image_client image_groups.py image-groups client-7 --slots "$MAX_NUM_SEQS"
