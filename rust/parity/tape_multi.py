@@ -89,6 +89,19 @@ accepted, and digests of the GDN and PLE states it left:
                  (mamba mode `none`): two short prompts, one after the other.
   spec-alone-long  the flags of spec-blocks: a prompt of 2290 tokens alone.
 
+The draft model alone (Phase 6, block 6), flags v plus "draft": every module
+output of the draft model and what each step gives it:
+  draft-short    the requests of spec-short: batches of one to four requests,
+                 prefills beside decodes, and every number of accepted drafts
+                 up to seven.
+  draft-window   beside a decoding request a prompt of 9000 tokens, whose
+                 chunks ask for no token, and one of 4590 tokens that passes
+                 two block ends while decoding: contexts longer than the
+                 draft's window of 2048 tokens and the 2304 of a block, with
+                 blocks behind the window given back.
+  draft-alone    for a route of one request: a short prompt, then one of 4600
+                 tokens.
+
 Every request asks for logprobs 5 with token ids. Output: one line per
 request with the scenario, name, prompt token ids, request parameters,
 output token ids, top logprobs, finish reason and times.
@@ -122,6 +135,7 @@ CHUNKED_DUMPS = ["language_model.logits_processor", "language_model.model"]
 # s seconds after that request; stream
 GREEDY = {"temperature": 0.0, "ignore_eos": True}
 SPEC_LONG = {"values": True, "dump_only": CHUNKED_DUMPS, "dump_topk": True, "states": True}
+DRAFT = {"values": True, "draft": True}
 SCENARIOS = {
     "multi-short": {
         "control": {"dump": True, "values": True},
@@ -246,7 +260,23 @@ SCENARIOS = {
             ("a", [("short-sheep", 6), ("raw-repeat-4k", 2284)], None, 32, GREEDY, None, False),
         ],
     },
+    "draft-window": {
+        "control": DRAFT,
+        "requests": [
+            ("a", "short-planets", None, 60, GREEDY, None, True),
+            ("b", "long-12k", 9000, 24, GREEDY, ("tokens", "a", 1), False),
+            ("c", "raw-repeat-9k", 4590, 60, GREEDY, ("tokens", "a", 1), False),
+        ],
+    },
+    "draft-alone": {
+        "control": DRAFT,
+        "requests": [
+            ("a", "short-sky-blue", None, 24, GREEDY, None, False),
+            ("b", "raw-repeat-9k", 4600, 24, GREEDY, ("end", "a"), False),
+        ],
+    },
 }
+SCENARIOS["draft-short"] = {**SCENARIOS["spec-short"], "control": DRAFT}
 
 
 class Progress:

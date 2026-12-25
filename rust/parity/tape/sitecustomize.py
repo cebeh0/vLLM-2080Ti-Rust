@@ -59,6 +59,13 @@
 #                 It is not deterministic above the indexer budget
 #                 (docs/rust-port/BEFUND-PHASE2.md); the Rust forward replays
 #                 it to compare the rest of the sparse path exactly
+#   tape/<label>/rank<r>/step<k>.sample/<n>-draft.<name>.safetensors  with
+#                 "draft": the DFlash2 draft model (speculator.model): the
+#                 tensors each of its modules returned, and of the steps
+#                 between them (_DRAFT_SPANS) also the inputs (in.<name>)
+# With "draft": true in TAPE, the first recorded sampling also writes
+# weights-draft/rank<r>.jsonl and modules-draft/rank<r>.jsonl, as below for the
+# draft model, with the tensors and bounds it derives from its weights.
 # With "weights": true in TAPE, the first recorded step also writes
 #   weights/rank<r>.jsonl   every parameter and buffer with its SHA-256
 #   modules/rank<r>.jsonl   every module with class and plain attributes
@@ -69,6 +76,7 @@
 # Test-time only; the Rust runtime does not use Python.
 import importlib.abc
 import importlib.machinery
+import inspect
 import json
 import os
 import sys
@@ -133,6 +141,8 @@ class _Recorder:
         self.dump_only = frozenset(dump_only)
         self.dump_topk = dump or dump_topk
         self.states = False
+        self.draft = False
+        self.open_modules = []
         self.values = values
         self.names = names
         self.n = 0
@@ -146,6 +156,19 @@ class _Recorder:
 
     def summ(self, x):
         return _summ(x, self.values)
+
+    def dumps(self, name):
+        """Whether the outputs of module `name` are dumped."""
+        return self.dump or name in self.dump_only or (self.draft and name.startswith("draft."))
+
+    def save(self, i, name, tensors):
+        """`tensors` by key as the dump of event `i`."""
+        from safetensors.torch import save_file
+
+        d = os.path.join(self.dir, f"step{self.step}")
+        os.makedirs(d, exist_ok=True)
+        save_file({k: t.detach().contiguous().cpu().clone() for k, t in tensors.items()},
+                  os.path.join(d, f"{i:06d}-{name}.safetensors"))
 
     def close(self):
         self.f.close()
@@ -213,6 +236,7 @@ def _make_mode():
 
 def _module_hooks():
     import torch
+    from torch.utils._python_dispatch import _disable_current_modes
 
     def pre(module, inputs):
         rec = _State.active
@@ -223,6 +247,7 @@ def _module_hooks():
             return
         rec.event("enter", name, cls=type(module).__name__, inputs=rec.summ(inputs))
         rec.depth += 1
+        rec.open_modules.append(name)
 
     def post(module, inputs, output):
         rec = _State.active
@@ -232,22 +257,13 @@ def _module_hooks():
         if name is None:
             return
         rec.depth -= 1
+        rec.open_modules.pop()
         i = rec.event("exit", name, out=rec.summ(output))
-        if rec.dump or name in rec.dump_only:
-            from safetensors.torch import save_file
-
-            outputs = output if isinstance(output, (tuple, list)) else (output,)
-            tensors = {}
-            for k, t in enumerate(outputs):
-                parts = [(f"out.{k}", t)]
-                if isinstance(t, (tuple, list)):
-                    parts = [(f"out.{k}.{j}", x) for j, x in enumerate(t)]
-                tensors.update((key, x.detach().contiguous().cpu())
-                               for key, x in parts if isinstance(x, torch.Tensor))
-            if tensors:
-                d = os.path.join(rec.dir, f"step{rec.step}")
-                os.makedirs(d, exist_ok=True)
-                save_file(tensors, os.path.join(d, f"{i:06d}-{name}.safetensors"))
+        if rec.dumps(name):
+            with _disable_current_modes():
+                tensors = _flat(output)
+                if tensors:
+                    rec.save(i, name, tensors)
 
     torch.nn.modules.module.register_module_forward_pre_hook(pre)
     torch.nn.modules.module.register_module_forward_hook(post)
@@ -349,7 +365,157 @@ def _install_topk_recorder(module) -> None:
     module._topk = wrapped
 
 
-def _dump_model(model, rank):
+def _flat(output, prefix="out"):
+    """The tensors of a function's output by position, those of a list or
+    tuple in it by theirs."""
+    import torch
+
+    tensors = {}
+    for k, t in enumerate(output if isinstance(output, (tuple, list)) else (output,)):
+        parts = [(f"{prefix}.{k}", t)]
+        if isinstance(t, (tuple, list)):
+            parts = [(f"{prefix}.{k}.{j}", x) for j, x in enumerate(t)]
+        tensors.update((key, x) for key, x in parts if isinstance(x, torch.Tensor))
+    return tensors
+
+
+def _dflash_inputs(a):
+    """The inputs of prepare_dflash_inputs: what the target's step left."""
+    import torch
+
+    batch, n = a["input_batch"], a["num_reqs_override"]
+    return {
+        "in.positions": batch.positions[:batch.num_tokens],
+        "in.query_start_loc": batch.query_start_loc[:n + 1],
+        "in.num_scheduled_tokens": torch.as_tensor(batch.num_scheduled_tokens[:n]),
+        "in.idx_mapping": batch.idx_mapping[:n],
+        "in.num_sampled": a["num_sampled"][:n],
+        "in.num_rejected": a["num_rejected"][:n],
+        "in.last_sampled": a["last_sampled"],
+        "in.next_prefill_tokens": a["next_prefill_tokens"],
+        "in.temperature": a["input_temperature"],
+        "in.seeds": a["input_seeds"],
+        "in.block_table": a["block_table"][:n],
+    }
+
+
+def _dflash_prepared(a, _out):
+    """The buffers it wrote; of the context's only the step's rows, as the
+    rest is left from earlier steps."""
+    buffers, tokens = a["input_buffers"], a["input_batch"].num_tokens
+    return {
+        "out.input_ids": buffers.input_ids,
+        "out.positions": buffers.positions,
+        "out.is_padding": buffers.is_padding,
+        "out.query_start_loc": buffers.query_start_loc,
+        "out.seq_lens": buffers.seq_lens,
+        "out.query_slot_mapping": a["query_slot_mapping"],
+        "out.context_positions": a["context_positions"][:tokens],
+        "out.context_slot_mapping": a["context_slot_mapping"][:tokens],
+        "out.sample_indices": a["sample_indices"],
+        "out.sample_pos": a["sample_pos"],
+        "out.sample_idx_mapping": a["sample_idx_mapping"],
+    }
+
+
+def _walked(a, _out):
+    n = a["num_reqs"]
+    return {"out.draft_tokens": a["draft_tokens"][:n], "out.scores": a["self"].scores[:n]}
+
+
+_DFLASH = "vllm.model_executor.models.qwen3_dflash"
+_DFLASH2 = "vllm.model_executor.models.qwen3_dflash2"
+_SM75 = "vllm.model_executor.models.dflash2_sm75"
+_SPEC = "vllm.v1.worker.gpu.spec_decode"
+# The steps of the DFlash2 draft that are no module calls: module, class (None
+# for a function), attribute, the span's name (after the draft module the
+# method belongs to, or the one that is running), and what to dump: the
+# arguments by name before the call and a function of all arguments and the
+# output after it (None: the output).
+_DRAFT_SPANS = (
+    (f"{_SPEC}.dflash.speculator", None, "prepare_dflash_inputs", "draft.inputs",
+     _dflash_inputs, _dflash_prepared),
+    (f"{_SPEC}.dflash.speculator", "DFlashSpeculator", "propose", "draft.propose", None, None),
+    (_DFLASH, "DFlashQwen3ForCausalLM", "combine_hidden_states", "draft.combine",
+     lambda a: {"in.hidden_states": a["hidden_states"]}, None),
+    (_DFLASH2, "DFlash2Qwen3Model", "_normalize_context_states", "draft.context.norm", None, None),
+    (_DFLASH, "DFlashQwen3Model", "_project_context_kv", "draft.context.kv", None, None),
+    (_DFLASH, "DFlashQwen3Model", "_normalize_context_k", "draft.context.k_norm", None, None),
+    (_DFLASH, "DFlashQwen3Model", "_apply_context_rope", "draft.context.k_rope", None,
+     lambda a, _out: {"out.0": a["all_k"]}),
+    (_DFLASH, "DFlashQwen3Model", "forward", "draft.model", None, None),
+    (_DFLASH2, "DFlashGroupedConv", "prepare", ".prepare", None, None),
+    (_DFLASH2, "DFlashGroupedConv", "finish", ".finish", None, None),
+    (_SM75, None, "encode_dflash2_mlp_sm75", ".encode", None, None),
+    (_SM75, None, "synchronize_dflash2_mlp_scales", ".synchronize", None, None),
+    (_SM75, None, "restore_dflash2_mlp_sm75", ".restore", None, None),
+    (_DFLASH2, "DFlash2Qwen3ForCausalLM", "compute_candidates", "draft.candidates", None, None),
+    (_DFLASH2, "CandidateSelector", "forward", "draft.candidate_selector", None, None),
+    (f"{_SPEC}.dflash2.speculator", "CandidateSampler", "sample", "draft.walk", None, _walked),
+)
+_SPANS_DONE = []
+
+
+def _install_draft_spans() -> None:
+    if _SPANS_DONE:
+        return
+    _SPANS_DONE.append(True)
+    for module, cls, attr, name, before, after in _DRAFT_SPANS:
+        owner = sys.modules[module]
+        if cls is not None:
+            owner = getattr(owner, cls)
+        setattr(owner, attr, _wrap_span(owner.__dict__[attr], name, before, after))
+
+
+def _wrap_span(fn, name, before, after):
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    signature = inspect.signature(fn)
+
+    def wrapper(*args, **kwargs):
+        rec = _State.active
+        if rec is None or not rec.draft:
+            return fn(*args, **kwargs)
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        a = bound.arguments
+        # A method's span is its module's, a function's the running module's.
+        owner = rec.names.get(id(a["self"])) if "self" in a else None
+        full = (owner or rec.open_modules[-1]) + name if name.startswith(".") else name
+        with _disable_current_modes():
+            tensors = {k: t.detach().clone() for k, t in before(a).items()} if before else {}
+            rec.event("enter", full, args={k: rec.summ(v) for k, v in a.items() if k != "self"})
+        rec.depth += 1
+        out = fn(*args, **kwargs)
+        rec.depth -= 1
+        with _disable_current_modes():
+            tensors.update(after(a, out) if after else _flat(out))
+            i = rec.event("exit", full, out=rec.summ(out))
+            if tensors:
+                rec.save(i, full, tensors)
+        return out
+
+    wrapper.__wrapped__ = fn
+    return wrapper
+
+
+def _draft_names(model) -> dict:
+    """The draft's modules by id; `model.` (the trunk) is left out."""
+    return {id(m): "draft." + n.removeprefix("model.") for n, m in model.named_modules()
+            if n not in ("", "model")}
+
+
+def _draft_derived(model):
+    """What the draft derives from its weights after loading."""
+    trunk = model.model
+    yield "fused_kv_weight", trunk._fused_kv_weight
+    yield "k_norm_weights", trunk._k_norm_weights
+    for n, layer in enumerate(trunk.layers):
+        yield f"layers.{n}.mlp.down_projection_l2_bound", layer.mlp._down_projection_l2_bound
+        yield f"layers.{n}.mlp.accumulation_limit", layer.mlp._accumulation_limit
+
+
+def _dump_model(model, rank, suffix="", derived=()):
     """weights/rank<r>.jsonl: every parameter and buffer after loading, with the
     SHA-256 of its bytes; modules/rank<r>.jsonl: every module with its class and
     its plain attributes (numbers, strings, flags, small tuples, dtypes)."""
@@ -366,8 +532,14 @@ def _dump_model(model, rank):
             return all(plain(x) for x in v)
         return False
 
-    os.makedirs(os.path.join(_DIR, "weights"), exist_ok=True)
-    with open(os.path.join(_DIR, "weights", f"rank{rank}.jsonl"), "w") as f:
+    def digest(t):
+        flat = t.detach().contiguous().reshape(-1)
+        if flat.dtype == torch.bool:
+            flat = flat.to(torch.uint8)
+        return hashlib.sha256(flat.view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+
+    os.makedirs(os.path.join(_DIR, "weights" + suffix), exist_ok=True)
+    with open(os.path.join(_DIR, "weights" + suffix, f"rank{rank}.jsonl"), "w") as f:
         seen = set()
         for kind, items in (("param", model.named_parameters(remove_duplicate=False)),
                             ("buffer", model.named_buffers(remove_duplicate=False))):
@@ -376,13 +548,17 @@ def _dump_model(model, rank):
                 key = (t.data_ptr(), t.dtype, tuple(t.shape), tuple(t.stride()))
                 rec["alias"] = key in seen
                 seen.add(key)
-                flat = t.detach().contiguous().reshape(-1)
-                if flat.dtype == torch.bool:
-                    flat = flat.to(torch.uint8)
-                rec["sha256"] = hashlib.sha256(flat.view(torch.uint8).cpu().numpy().tobytes()).hexdigest()
+                rec["sha256"] = digest(t)
                 f.write(json.dumps(rec) + "\n")
-    os.makedirs(os.path.join(_DIR, "modules"), exist_ok=True)
-    with open(os.path.join(_DIR, "modules", f"rank{rank}.jsonl"), "w") as f:
+        for name, v in derived:
+            rec = {"kind": "derived", "name": name}
+            if isinstance(v, torch.Tensor):
+                rec.update(_summ(v, False), sha256=digest(v))
+            else:
+                rec["value"] = v
+            f.write(json.dumps(rec) + "\n")
+    os.makedirs(os.path.join(_DIR, "modules" + suffix), exist_ok=True)
+    with open(os.path.join(_DIR, "modules" + suffix, f"rank{rank}.jsonl"), "w") as f:
         for name, m in model.named_modules():
             attrs = {k: _summ(v, False) for k, v in vars(m).items()
                      if not k.startswith("_") and plain(v)}
@@ -570,6 +746,7 @@ def _install_runner(mr) -> None:
     mode_cls = None
     hooks_done = []
     weights_done = []
+    draft_done = []
 
     def begin(runner, what):
         nonlocal mode_cls
@@ -608,11 +785,20 @@ def _install_runner(mr) -> None:
         if mode_cls is None:
             mode_cls = _make_mode()
         names = {id(m): n for n, m in runner.get_model().named_modules()}
+        draft = getattr(getattr(runner, "speculator", None), "model", None)
+        if ctl.get("draft") and what == "sample_tokens":
+            _install_draft_spans()
+            # The embedding and the LM head are the target's modules.
+            names = {**_draft_names(draft), **names}
+            if not draft_done:
+                _dump_model(draft, rank, "-draft", _draft_derived(draft))
+                draft_done.append(True)
         suffix = "" if what == "execute_model" else ".sample"
         rec = _Recorder(_State.label, rank, f"{_State.step}{suffix}", bool(ctl.get("dump")),
                         bool(ctl.get("values")), names, bool(ctl.get("dump_topk")),
                         ctl.get("dump_only") or ())
         rec.states = bool(ctl.get("states"))
+        rec.draft = bool(ctl.get("draft")) and what == "sample_tokens"
         return rec
 
     def run(what, orig, runner, args, kwargs):
