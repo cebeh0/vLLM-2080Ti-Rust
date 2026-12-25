@@ -89,8 +89,9 @@ accepted, and digests of the GDN and PLE states it left:
                  (mamba mode `none`): two short prompts, one after the other.
   spec-alone-long  the flags of spec-blocks: a prompt of 2290 tokens alone.
 
-The draft model alone (Phase 6, block 6), flags v plus "draft": every module
-output of the draft model and what each step gives it:
+The draft model (Phase 6, block 6), flags v plus "draft": every module output
+of the draft model and what each step gives it. Since block 8 also the flags
+of spec-blocks, for the runner that drafts by itself:
   draft-short    the requests of spec-short: batches of one to four requests,
                  prefills beside decodes, and every number of accepted drafts
                  up to seven.
@@ -135,7 +136,7 @@ CHUNKED_DUMPS = ["language_model.logits_processor", "language_model.model"]
 # s seconds after that request; stream
 GREEDY = {"temperature": 0.0, "ignore_eos": True}
 SPEC_LONG = {"values": True, "dump_only": CHUNKED_DUMPS, "dump_topk": True, "states": True}
-DRAFT = {"values": True, "draft": True}
+DRAFT = {**SPEC_LONG, "draft": True}
 SCENARIOS = {
     "multi-short": {
         "control": {"dump": True, "values": True},
