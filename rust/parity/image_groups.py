@@ -18,7 +18,8 @@ seconds after the last chat was sent.
 gets one KV block of 2,112 tokens per step, with speculative decoding 2,304,
 and they join it.)
 With speculative decoding the short prompts end apart, each in the step its
-accepted drafts take it to. That step is the same in every run, too.
+accepted drafts take it to. That step is the same in every run, too. They
+also end sooner: 160 tokens were not enough for the ten chats of a group.
 
 Groups:
   formats   ten chats with small pictures and different lengths: as many as
@@ -47,7 +48,7 @@ import reference  # noqa: E402
 from image_set import QUIET, user  # noqa: E402
 
 FILLING = 2_000
-AHEAD = 160
+AHEAD = 480
 GAP = 0.15
 MARGIN = 0.5
 
