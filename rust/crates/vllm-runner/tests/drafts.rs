@@ -45,6 +45,10 @@
 //!
 //! The copies of a state to another block are also checked alone, for every
 //! count of accepted tokens, against copies made on the host.
+//!
+//! The engine runs the requests of the tapes with one request at a time, too:
+//! its own scheduler plans the steps, and each must schedule the tape's
+//! tokens and drafts and give the tape's tokens.
 
 #[path = "../../vllm-model/tests/common/mod.rs"]
 mod common;
@@ -58,10 +62,17 @@ use std::rc::Rc;
 
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
+use vllm_core::{
+    DraftMetricsLevel, ModelRunnerOutput, Scheduler, SchedulerOutput, SpecDecoding, StopParams,
+};
 use vllm_loader::Checkpoint;
 use vllm_model::model::MixerCache;
 use vllm_model::{ops, Runtime, TextConfig, TpRank};
 use vllm_runner::align::{idx_mapping, AcceptedTokens, AlignStates};
+use vllm_runner::engine::{
+    kv_cache_config, scheduler_config, serve_plans, EngineCore, EngineRequest, RankExecutor,
+    StepHooks,
+};
 use vllm_runner::kv_cache::{DraftKv, GroupRole, KvCache, KvLayout, KvSettings, SpecKv};
 use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup, DFLASH_DRAFTS};
 use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_4X, NVFP4_KV};
@@ -223,6 +234,19 @@ fn runner_proposes_the_drafts_of_one_request() {
 fn runner_proposes_the_drafts_of_one_request_with_pools_per_group() {
     replay_tape(
         "runner_proposes_the_drafts_of_one_request_with_pools_per_group",
+        DRAFTED_ALONE_NVFP4,
+    );
+}
+
+#[test]
+fn engine_drafts_for_one_request() {
+    run_engine_steps("engine_drafts_for_one_request", DRAFTED_ALONE);
+}
+
+#[test]
+fn engine_drafts_for_one_request_with_pools_per_group() {
+    run_engine_steps(
+        "engine_drafts_for_one_request_with_pools_per_group",
         DRAFTED_ALONE_NVFP4,
     );
 }
@@ -742,6 +766,197 @@ fn replay_tape(name: &str, run: DraftRun) {
             }
             runner.runtime().set_observer(None);
             runner.runtime().set_topk_replay(None);
+            Ok(problems)
+        })?;
+        group.all_gather_strings(&problems)
+    })
+    .unwrap();
+    let problems: Vec<String> = problems.into_iter().flatten().collect();
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+/// A step with tokens for one request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EngineStep {
+    /// The request's place in the client's records.
+    request: usize,
+    num_tokens: i64,
+    num_drafts: i64,
+    /// What it sampled; `None` if the tape ends before.
+    sampled: Option<Vec<i64>>,
+}
+
+/// The tape's steps with tokens, whose requests came one after the other.
+fn taped_engine_steps(run: DraftRun, scenario: &str) -> Vec<EngineStep> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut steps = Vec::new();
+    for (k, step) in tape_steps(run.tape, scenario).iter().enumerate() {
+        for new in step.plan["new"].as_array().unwrap() {
+            ids.push(new["req"].as_str().unwrap().to_owned());
+        }
+        let tokens = step.plan["tokens"].as_array().unwrap();
+        let [scheduled] = &tokens[..] else {
+            assert!(tokens.is_empty(), "{scenario}: two requests in a step");
+            continue;
+        };
+        let id = scheduled[0].as_str().unwrap();
+        let drafts = &step.plan["spec"][id];
+        steps.push(EngineStep {
+            request: ids.iter().position(|i| i == id).unwrap(),
+            num_tokens: scheduled[1].as_i64().unwrap(),
+            num_drafts: drafts.as_array().map_or(0, |d| d.len() as i64),
+            sampled: sample_event(run.tape, scenario, 0, k + 1, "accept")
+                .map(|accept| accepted_drafts(&accept).remove(0).sampled),
+        });
+    }
+    steps
+}
+
+/// The engine's steps with tokens, for requests named by their place.
+#[derive(Debug, Default)]
+struct EngineSteps(Vec<EngineStep>);
+
+impl StepHooks for EngineSteps {
+    fn executed(&mut self, _step: u64, plan: &SchedulerOutput, output: &ModelRunnerOutput) {
+        for (id, n) in &plan.num_scheduled_tokens {
+            let drafts = plan.num_scheduled_drafts.iter().find(|(r, _)| r == id);
+            let row = output.req_ids.iter().position(|r| r == id).unwrap();
+            let sampled = &output.sampled_token_ids[row];
+            self.0.push(EngineStep {
+                request: id.parse().unwrap(),
+                num_tokens: *n as i64,
+                num_drafts: drafts.map_or(0, |(_, n)| *n as i64),
+                sampled: Some(sampled.iter().map(|&t| i64::from(t)).collect()),
+            });
+        }
+    }
+}
+
+fn run_engine_steps(name: &str, run: DraftRun) {
+    let _gpus = support::gpus();
+    let problems = run_ranks(WORLD, &test_args(name), |group| {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        let files = route_files(&run.route);
+        let ckpt = Checkpoint::open(&files.model_dir)?;
+        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let draft = DraftSetup::open(&common::draft_model_dir(), NUM_SPEC)?;
+        let setup = RankSetup {
+            files: &files,
+            ckpt: &ckpt,
+            config: &config,
+            group,
+            devices: &DEVICES,
+            route: run.route,
+            images: None,
+            draft: Some(&draft),
+        };
+        let route = setup.route_sampling()?;
+        let problems = setup.with_sized_runner(run.blocks, |runner, sizing| {
+            // The steps come in the tape's order, so its selections do.
+            let mut recorded = VecDeque::new();
+            for scenario in run.scenarios {
+                for k in 0..tape_steps(run.tape, scenario).len() {
+                    recorded.extend(step_selections(run.tape, scenario, group.rank(), k + 1));
+                }
+            }
+            let selections = Rc::new(RefCell::new(recorded));
+            let source = Rc::clone(&selections);
+            runner
+                .runtime()
+                .set_topk_replay(Some(Box::new(move |visible, out| {
+                    replay_next(&source, visible, out)
+                })));
+            if group.rank() != 0 {
+                serve_plans(group, runner)?;
+                return Ok(Vec::new());
+            }
+            let (kv, settings) = kv_cache_config(runner.kv_cache().layout(), sizing.plan)?;
+            let spec = SpecDecoding::dflash(NUM_SPEC as usize, DraftMetricsLevel::Detailed);
+            let scheduler = Scheduler::new(
+                scheduler_config(&run.route, 0, None, Some(spec))?,
+                kv,
+                &settings,
+            )
+            .map_err(|e| Error::new(e.to_string()))?;
+            let max_model_len = run.route.max_model_len as usize;
+            let executor = RankExecutor::new(runner, group)?;
+            let mut engine = EngineCore::new(scheduler, executor, max_model_len);
+            let mut problems = Vec::new();
+            for scenario in run.scenarios {
+                let mut steps = EngineSteps::default();
+                for (i, record) in records(run.tape, scenario).into_iter().enumerate() {
+                    let what = format!("{scenario} {}", record.name);
+                    engine.add_request(EngineRequest {
+                        id: i.to_string(),
+                        images: Vec::new(),
+                        params: route.params(&record.body, record.prompt.len())?,
+                        prompt_token_ids: record.prompt,
+                        stop: StopParams {
+                            max_tokens: record.body["max_tokens"].as_u64().unwrap() as usize,
+                            eos_token_id: None,
+                            stop_token_ids: Vec::new(),
+                            min_tokens: 0,
+                            repetition: None,
+                        },
+                        prefix_cache_hit_limit: None,
+                        cache_salt: None,
+                        forced_output: None,
+                        record: false,
+                    })?;
+                    let (mut tokens, mut top_logprobs) = (Vec::new(), Vec::new());
+                    let mut drafts = None;
+                    // The client sent the next request when it had this
+                    // one's answer, so the step in flight behind it ran.
+                    while engine.has_work() {
+                        for output in engine.step(&mut steps)?.outputs {
+                            if output.draft_metrics.is_some() != output.finish_reason.is_some() {
+                                problems.push(format!("{what}: draft metrics before its end"));
+                            }
+                            tokens.extend(output.new_token_ids);
+                            top_logprobs.extend(output.logprobs);
+                            drafts = output.draft_metrics.or(drafts);
+                        }
+                    }
+                    let n = record.top_logprobs.len();
+                    if tokens != record.tokens
+                        || top_logprobs.get(..n) != Some(&record.top_logprobs[..])
+                    {
+                        problems.push(format!(
+                            "{what}: served {tokens:?}, the reference {:?}; logprobs \
+                             {top_logprobs:?}, the reference's {:?}",
+                            record.tokens, record.top_logprobs
+                        ));
+                    }
+                    eprintln!("{what}: {} tokens, {drafts:?}", tokens.len());
+                }
+                let taped = taped_engine_steps(run, scenario);
+                // The step in flight at the end is planned on both sides;
+                // the tape has no sampling of it.
+                if steps.0.len() != taped.len() {
+                    problems.push(format!(
+                        "{scenario}: {} steps, the reference's {}",
+                        steps.0.len(),
+                        taped.len()
+                    ));
+                }
+                for (k, (mut ours, theirs)) in steps.0.into_iter().zip(taped).enumerate() {
+                    if theirs.sampled.is_none() {
+                        ours.sampled = None;
+                    }
+                    if ours != theirs {
+                        problems.push(format!(
+                            "{scenario} step {}: {ours:?}, the reference's {theirs:?}",
+                            k + 1
+                        ));
+                    }
+                }
+            }
+            let executor = engine.into_executor();
+            executor.shutdown()?;
+            let left = selections.borrow().len();
+            if left > 0 {
+                problems.push(format!("{left} recorded selections were not used"));
+            }
             Ok(problems)
         })?;
         group.all_gather_strings(&problems)
