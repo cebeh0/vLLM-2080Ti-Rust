@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-25. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-25. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -169,7 +169,7 @@ Je zugelassener Kombination aus Route und Modus ein Mitschnitt mit DFlash2 (`ker
 
 ¹ NVFP4-KV hat keinen anderen DFlash2-Modus; hier zählen alle Varianten, die `parity` nicht hat.
 
-Baustein 5 ergänzte je 12 Varianten auf 2×524K, 3×300K und 4×262K (jetzt 8 511, 8 561 und 8 500) und 15 auf NVFP4-KV (12 559), siehe §11.3.
+Baustein 5 ergänzte je 12 Varianten auf 2×524K, 3×300K und 4×262K (jetzt 8 511, 8 561 und 8 500) und 15 auf NVFP4-KV (12 559), siehe §11.3. Baustein 7 ergänzte alle sechs Rezepte, siehe §13.3.
 
 - **Alle erfassten Varianten sind byte-gleich zur Referenz nachgebaut**, Triton und Humming.
 - **Jede gebaute Variante wird gefunden:** Der Test `triton_cache` wählt auf jeder Route jede erreichbare Variante mit ihren eigenen Argumenten.
@@ -509,3 +509,81 @@ Noch offen:
 - Bilder neben Drafts sind nicht geprüft, sie folgen ebenfalls in Baustein 9.
 - Der Port lässt einen selbst gemessenen KV-Pool mit Draft-Modell weiter nicht zu (Baustein 8).
 - Zum Durchsatz sagt dieser Baustein nichts. Gemessen wird in Baustein 18.
+
+## 13. Rejection-Sampler (Baustein 7)
+
+**Ergebnis:** Der Port prüft Drafts bitgenau wie die Referenz: verarbeitete Logits, angenommene Token, Zähler und Logprobs, mit den Kernel-Sätzen aller sechs Routen für zwei Karten. Er tut das bisher nur in Tests. Runner und Engine rufen den Sampler ab Baustein 8.
+
+Nebenbei fiel ein Fehler auf, der schon den Server aus Phase 5 traf: Eine Anfrage mit `top_logprobs: 15` beendete die Engine (§13.3).
+
+### 13.1 Was neu ist
+
+- **`Sampler::verify`** (`vllm-model/src/sampler/rejection.rs`) nimmt den ganzen Batch, sobald eine Anfrage Drafts hat, auch Prompt-Zeilen und Anfragen ohne Drafts. Eine Anfrage hat eine Zeile für das Token vor den Drafts und eine je Draft.
+- **Sampling-Parameter je Zeile:** Jede Zeile durchläuft dieselben Stufen wie im gewöhnlichen Sampler. Penalties, gesperrte Wörter, `min_tokens` und das Denk-Budget zählen die Drafts davor als Ausgabe. Dafür trennt der Sampler jetzt zwischen dem Platz einer Anfrage und dem einer Zeile.
+- **Annehmen und verwerfen:** Greedy gilt ein Draft, wenn er das Argmax seiner Zeile ist. Gesampelt entscheidet das Rauschen aus Seed und Position. Nach dem ersten verworfenen Draft zieht der Sampler aus der Zeile ohne dieses Token; gelten alle, kommt noch ein weiteres dazu.
+- **Logprobs** gibt es für jede Zeile, aus den rohen Logits. `Logprobs::rows_of` nennt die Zeilen einer Anfrage.
+- **Abgelehnt** werden mehr als 1 081 Zeilen in einem Schritt; die Referenz teilt sie auf. Auf den Routen sind es höchstens 32.
+
+### 13.2 Goldens
+
+`rust/parity/rejection_golden.py` treibt den Sampler der Referenz selbst durch 230 Fälle mit 437 Schritten. Zwei Aufnahmen vom 2026-12-25 sind byte-gleich. Abgedeckt sind:
+
+- jeder Sampling-Parameter des Ports zusammen mit Drafts, darunter eine `min_tokens`-Grenze, ein gesperrtes Wort und ein Denk-Budget, die mitten in die Drafts fallen;
+- jede Zahl angenommener Drafts von 0 bis 7, greedy und gesampelt, dazu Platzhalter am Ende eines Prompts und Prompt-Stücke;
+- ein bis vier Anfragen mit verschieden vielen Drafts;
+- jede Breite der Logprobs, für die es eine eigene Kernel-Variante gibt.
+
+**Alles gleich:** 2 995 Tensoren und jede Zeile der verarbeiteten Logits (als SHA-256), Bit für Bit. Jeder Fall läuft auf jeder Route, die so viele Anfragen zulässt. Was hinter den Token einer Anfrage im Puffer steht, ist in der Referenz nicht gesetzt und wird nicht verglichen.
+
+### 13.3 Was dabei auffiel
+
+1. **Eine zulässige Anfrage konnte den Server beenden.** Triton übersetzt je Breite der Logprobs einen eigenen Kernel und unterscheidet dabei auch, ob die Breite durch 16 teilbar ist. Die Rezepte kannten nur, was ein Mitschnitt traf. Es fehlten:
+   - 16 Spalten, also `top_logprobs: 15`;
+   - `logprob_token_ids` mit einem, zwei oder mehr als vier Einträgen (zulässig sind 128);
+   - `logprob_token_ids` einer Anfrage neben `top_logprobs` einer anderen.
+
+   Die Referenz übersetzt solche Varianten bei Bedarf. Der Port findet keinen Kernel, der Schritt scheitert, und die Engine endet mit allen offenen Anfragen. Am 2026-12-25 auf 1×1M nachgestellt: Mit den Kerneln vor diesem Baustein kommt auf `logprobs: 15` HTTP 500, danach nimmt der Server nichts mehr an. Mit den neuen stimmen alle 61 Antworten von `http_answers.py` mit der Referenz überein, darunter fünf neue mit 16 Spalten und mit 1, 5 und 128 `logprob_token_ids`.
+2. **Dem Rejection-Sampler fehlte eine Variante auf fünf Routen.** Eine Anfrage mit einer Temperatur ungleich 0 und 1, die `top_k` und `top_p` ausdrücklich abschaltet, braucht verarbeitete Logits, maskiert aber nichts. Nur der Mitschnitt von INT4 hatte den Fall, weil dessen `generation_config` beides nicht vorgibt. Die neue Cubin ist auf allen fünf Routen byte-gleich mit der von INT4.
+3. **Neue Regeln, neue Sätze.** Eine Regel kann jetzt auch den Wert einer Ganzzahl nennen, die mit den Konstanten geht. Alle sechs Sätze sind neu gebaut. Je Satz fallen sechs Varianten weg, die kein Aufruf erreicht (etwa 32 Spalten mit einem Eintrag). Alle übrigen sind byte-gleich mit den alten, die mitgeschnittenen auch mit der Referenz:
+
+   | Route | Varianten vorher | jetzt | neu |
+   |---|---:|---:|---:|
+   | 1×1M | 8 445 | 8 458 | 19 |
+   | 2×524K | 8 511 | 8 690 | 185 |
+   | 3×300K | 8 561 | 8 740 | 185 |
+   | 4×262K | 8 500 | 8 679 | 185 |
+   | INT4 1×420K | 8 446 | 8 458 | 18 |
+   | NVFP4-KV 1×208K | 12 559 | 12 572 | 19 |
+
+4. **Die übrigen Kernel des Samplers** habe ich auf Größen durchgesehen, die eine Anfrage bestimmt. Offen bleibt nur eine Variante für strukturierte Ausgabe, die der Port nicht hat.
+
+### 13.4 Eingebaute Fehler
+
+25 Fehler, jeder einzeln eingebaut, dazu auf jeder Karte die unveränderten Quellen als Gegenprobe. **24 fallen auf**, die Gegenproben bestehen. Beispiele:
+
+| Fehler | Abweichungen | zuerst in |
+|---|---:|---|
+| Platzhalter zählen als Drafts | 409 | `greedy`, geprüfte Drafts |
+| Temperatur eines anderen Platzes | 962 | `greedy`, Zahl der Token |
+| Rauschen nach Zeilennummer statt Position | 377 | `temp-1` (Temperatur 1), Token |
+| `top_k`/`top_p` der ersten Anfrage für alle Zeilen | 122 | `two`, Logits |
+| Denk-Budget sieht keine Drafts | 7 | `thinking-budget-ends`, Zahl der Token |
+| Gesperrte Wörter sehen keine Drafts | 19 | `bad-words`, Zahl der Token |
+| Logit-Bias an der Position des ersten Tokens | 28 | `min-tokens`, Zahl der Token |
+| Prompt-Stücke liefern Token | 42 | `three`, Zahl der Token |
+
+**Einer fällt nicht auf und kann es nicht:** Vertauscht man die Logsummen von Zielmodell und Draft, ändert sich nichts. Der Kernel liest sie nur mit Draft-Logits. Die führt die Referenz nur mit `draft_sample_method=probabilistic`. Auf den Routen des Ports gilt `greedy`; `probabilistic` setzen nur die Profile von `inkling-2-mini`, die nicht zum Umfang gehören.
+
+### 13.5 Prüfung
+
+Am 2026-12-25 auf ki-rig mit den neuen Kernel-Sätzen: 221 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 182 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Drei Tests sind neu.
+
+**Ein Test aus Phase 5 fiel einmal aus**, kurz nach den Fehlerproben: `answers_of_a_server` in `vllm-media`, 1 von 568 Fällen. Ein Bild hinter 1 024 leeren gzip-Teilen soll scheitern, weil höchstens 1 024 Teile auf einmal erlaubt sind. Die Referenz zählt aber je empfangenem Stück, der Port ebenso. Kommen die 20 KB in zwei Stücken an, geht das Bild durch; so zeigt es die Referenz auch im Fall mit verteilter Zustellung. Der Test lässt jetzt beide Ergebnisse gelten.
+
+Beim neuen Test der Grenze ohne Netz zeigte sich ein kleiner Fehler im Port: Endet ein gzip-Teil genau am Ende eines Stücks, beginnt die Referenz (aiohttp 3.14.5) im nächsten Stück neu zu zählen. Der Port zählte den beendeten Teil mit und hätte 1 024 folgende abgelehnt. Er ist korrigiert; der Test hält sieben an der Referenz gemessene Aufteilungen für `gzip` und `deflate` fest.
+
+**Noch offen:**
+
+- Runner und Engine geben dem Sampler noch keine Drafts (Baustein 8).
+- Verglichen ist mit künstlichen Logits, nicht mit denen des Modells; das folgt mit der Parität in Baustein 9.
+- Vier Ränge sind nicht geprüft (Teil E).

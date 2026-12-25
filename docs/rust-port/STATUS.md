@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-25, Phase 6 nach Baustein 6 (Draft-Modell). Was der Port auf den Routen kann, hat sich seit dem Abschluss der Phase 5 nicht geändert. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-25, Phase 6 nach Baustein 7 (Rejection-Sampler). Was der Port auf den Routen kann, hat sich seit dem Abschluss der Phase 5 nicht geändert, bis auf einen behobenen Fehler: Anfragen mit `top_logprobs: 15` und solche mit einem, zwei oder mehr als vier `logprob_token_ids` beendeten bisher die Engine ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §13.3). Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 

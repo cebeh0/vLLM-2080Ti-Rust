@@ -26,7 +26,7 @@ Laut [PHASENPLAN.md](PHASENPLAN.md):
 Nicht in Phase 6:
 - der Launcher (Phase 7);
 - MTP als Draft-Verfahren. Alle 12 Profile im Umfang nutzen DFlash2; die MTP-Gewichte bleiben ungeladen;
-- Spielarten, die kein Profil einschaltet: `draft_sample_method=probabilistic`, adaptive und blockweise Verifikation, Watermarking. Der Port weist sie ab.
+- Spielarten, die kein Profil des Zielmodells einschaltet: `draft_sample_method=probabilistic`, adaptive und blockweise Verifikation, Watermarking. Der Port weist sie ab.
 
 **Wo der Port heute steht** (Leistungstest des Launchers, 4 096/128, 1×1M, 260 W, Prefill / Decode in Token/s, [STATUS.md](STATUS.md)):
 
@@ -131,7 +131,7 @@ Sonderfälle: Nach dem letzten Prefill-Chunk wird sofort gedraftet. Bleibt einer
 ## 3. Was dem Port fehlt
 
 - **Spec-Decode ist überall fest ausgeschaltet:** `NUM_SPECULATIVE_TOKENS = 0` (`vllm-runner/src/kv_cache.rs:68`), `DECODE_QUERY_LEN = 1` (`runner.rs:79`), `MAX_DECODE_QUERY_LEN = 1` (`qsa.rs:77`); GDN und PLE kennen nur ein Token je Decode-Anfrage. Der Scheduler kann schon mehrere Token je Ausgabe annehmen, Platzhalter für Drafts fehlen. (Seit Baustein 4 plant er mit Drafts, BEFUND-PHASE6 §10. Seit Baustein 5 rechnen GDN, PLE und QSA mit acht Token je Anfrage, BEFUND-PHASE6 §11.)
-- **Neu zu bauen:** Draft-Modell und Speculator (seit Baustein 6 vorhanden, BEFUND-PHASE6 §12), Rejection-Sampler, Draft-KV mit gleitendem Fenster (Layout und Block-Manager seit Baustein 3 vorhanden, BEFUND-PHASE6 §9), Nachkopie der Zustände (seit Baustein 5 vorhanden, BEFUND-PHASE6 §11), die Ausgabefelder und Zähler für Spec-Decode.
+- **Neu zu bauen:** Draft-Modell und Speculator (seit Baustein 6 vorhanden, BEFUND-PHASE6 §12), Rejection-Sampler (seit Baustein 7 vorhanden, BEFUND-PHASE6 §13), Draft-KV mit gleitendem Fenster (Layout und Block-Manager seit Baustein 3 vorhanden, BEFUND-PHASE6 §9), Nachkopie der Zustände (seit Baustein 5 vorhanden, BEFUND-PHASE6 §11), die Ausgabefelder und Zähler für Spec-Decode.
 - **Graphen:** Es gibt keine Anbindung in `vllm-sys` (seit Baustein 2 vorhanden, BEFUND-PHASE6 §8). Der Forward verträgt heute keine Aufnahme:
   - Er liest die N-Gramm-Zeilen mittendrin vom Host (`vllm-model/src/ngram.rs:270-288`).
   - Eingaben und Metadaten entstehen je Schritt an neuen Adressen (`Tensor::from_slice`, `runner.rs:1060-1081`).
@@ -177,7 +177,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 4. **Scheduler:** Platzhalter für Drafts, Rücknahme, Auffüllen auf 8, Verdrängung mit Ausgabe im Flug, Schwelle 2 560. Goldens: Schrittfolgen des Schedulers der Referenz mit vorgegebenen Annahmen. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §10.
 5. **Zielmodell mit 8 Token je Anfrage:** GDN, PLE, QSA und Indexer; Zustandsslots und Nachkopie über Blockgrenzen, mit einem gezielten Test dafür; Ausgabe der fünf Zwischenzustände. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §11.
 6. **Draft-Modell:** Gewichte, SM75-Variante, Attention mit gleitendem Fenster, Kontext-K/V, Kandidaten und Pfadwahl. Goldens je Modul. **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §12.
-7. **Rejection-Sampler:** alle Sampling-Parameter, die der Port heute kennt, je Zeile mit Draft-Präfix; Logprobs für mehrere Token je Schritt.
+7. **Rejection-Sampler:** alle Sampling-Parameter, die der Port heute kennt, je Zeile mit Draft-Präfix; Logprobs für mehrere Token je Schritt. **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §13.
 8. **Runner, Engine und Frontend:** Zähler auf der GPU, Drafts ohne Umweg über den Host, mehrere Token je Schritt bis zum Detokenizer, HTTP 400 für `min_p` und `logit_bias`, Zähler in `/metrics` und `metrics.speculative_decoding` in der Antwort. Dazu die Startprüfung bei mehreren Anfragen (Entscheidung zu Frage 8).
 9. **Parität in `safe`** nach §4.
 
