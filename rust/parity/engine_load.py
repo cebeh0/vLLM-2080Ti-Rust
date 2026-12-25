@@ -19,7 +19,7 @@ Output, one line per request in the load's order:
   usage, sent_s, done_s
 
 Usage: engine_load.py --model-dir DIR --served-name NAME --trace-dir DIR --out FILE
-         (--load main|tight|preempt|long|plp --in-flight N --max-model-len N | --repeat DIR)
+         (--load main|tight|preempt|long|plp|short|single --in-flight N --max-model-len N | --repeat DIR)
          [--topk] [--speculative] [--port 8000]
 """
 import argparse

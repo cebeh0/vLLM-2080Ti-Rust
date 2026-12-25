@@ -22,7 +22,7 @@
 # RUSTPORT_TOPK=replay hands a repeated run the block selections its source
 # recorded with RUSTPORT_TOPK=1 (Phase 6).
 #
-# Usage: run_engine.sh <run-name> <main|tight|preempt|long|plp|short>
+# Usage: run_engine.sh <run-name> <main|tight|preempt|long|plp|short|single>
 #                                                           natural arrivals
 #        run_engine.sh <run-name> repeat <run>              the requests of an
 #                                                           earlier run at its

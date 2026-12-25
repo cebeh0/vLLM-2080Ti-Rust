@@ -43,6 +43,10 @@ Loads:
             with speculative decoding a long request that scatters accepts
             other drafts, which changes the steps the short ones run in
 
+  single    the requests of main without prompt logprobs, for fp8kv1x: with
+            speculative decoding the reference has no memory left for them
+            there and ends, even with the fewest KV blocks its context needs
+
 Lengths: above the QSA indexer budget (2048 tokens of context) the reference
 is not deterministic (deviation A6), so a request whose prompt and max_tokens
 pass it ignores eos. Its length, and with it the schedule, then does not
@@ -316,8 +320,13 @@ def short_load(b: Builder) -> None:
              for name, reqs in b.out]
 
 
+def single_load(b: Builder) -> None:
+    main_load(b)
+    b.out = [(name, [r for r in reqs if "prompt_logprobs" not in r["body"]]) for name, reqs in b.out]
+
+
 LOADS = {"main": main_load, "tight": tight_load, "preempt": preempt_load,
-         "long": long_load, "plp": plp_load, "short": short_load}
+         "long": long_load, "plp": plp_load, "short": short_load, "single": single_load}
 # Seconds between the requests of a phase, for a load whose order of arrival
 # matters: sent at once, a short prompt overtakes a long one on its way in.
 SPACING = {"preempt": 0.3}
