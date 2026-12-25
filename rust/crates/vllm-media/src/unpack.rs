@@ -128,6 +128,11 @@ impl Unpacker {
             self.raw = Some(first & 15 != 8);
             self.enter(Part::Data);
         }
+        if self.is_gzip && self.part == Part::Data && self.inflate.is_done() {
+            // A stream that ended with the last call is no longer counted,
+            // unlike with `deflate`.
+            self.start_member();
+        }
         let mut members = 1;
         while !data.is_empty() {
             if self.part != Part::Data {
@@ -268,5 +273,35 @@ mod tests {
         assert_eq!(unpack(true, &[&head, RAW, &[0; 8]]), Err(Corrupt));
         assert_eq!(unpack(true, &[b"\n"]), Ok((Vec::new(), true)));
         assert_eq!(unpack(true, &[b"\n\n"]), Err(Corrupt));
+    }
+
+    /// The limit is one of the data of a call, not of all of it. With
+    /// `deflate` a stream that ended before counts. As aiohttp 3.14.5 does it.
+    #[test]
+    fn so_many_streams_at_once() {
+        // `gzip.compress(b"", mtime=0)` without the system, `zlib.compress(b"")`
+        let gzip = [
+            0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        let deflate = [0x78, 0x9c, 3, 0, 0, 0, 0, 1];
+        for (counts, gzip_passes, deflate_passes) in [
+            (&[1024][..], true, true),
+            (&[1025], false, false),
+            (&[1024, 1], true, true),
+            (&[1, 1023], true, true),
+            (&[1, 1024], true, false),
+            (&[1, 1025], false, false),
+            (&[1024, 1024], true, false),
+        ] {
+            for (is_gzip, stream, passes) in [
+                (true, &gzip[..], gzip_passes),
+                (false, &deflate[..], deflate_passes),
+            ] {
+                let pieces: Vec<_> = counts.iter().map(|&count| stream.repeat(count)).collect();
+                let pieces: Vec<&[u8]> = pieces.iter().map(Vec::as_slice).collect();
+                let want = passes.then(|| (Vec::new(), true)).ok_or(Corrupt);
+                assert_eq!(unpack(is_gzip, &pieces), want, "{is_gzip} {counts:?}");
+            }
+        }
     }
 }
