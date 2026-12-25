@@ -42,6 +42,7 @@
 
 use std::collections::BTreeMap;
 
+use vllm_model::dflash::{DraftCache, DraftConfig};
 use vllm_model::gdn::{GdnDims, GdnState};
 use vllm_model::model::{LayerCache, MixerCache};
 use vllm_model::ops;
@@ -108,6 +109,16 @@ pub struct DraftKv {
 }
 
 impl DraftKv {
+    /// What the draft model of `config` keeps on rank `tp`.
+    pub fn new(config: &DraftConfig, tp: TpRank) -> Result<Self> {
+        Ok(Self {
+            num_layers: config.num_hidden_layers,
+            num_kv_heads: config.kv_heads_per_rank(tp)?,
+            head_dim: config.head_dim,
+            sliding_window: config.sliding_window,
+        })
+    }
+
     /// Bytes of one token's keys and values in a layer.
     pub fn row_bytes(&self) -> i64 {
         2 * self.num_kv_heads * self.head_dim * DRAFT_KV_VALUE_BYTES
@@ -1153,6 +1164,24 @@ impl KvCache {
 
     pub fn layer_caches(&self) -> &[LayerCache] {
         &self.caches
+    }
+
+    /// The K/V of the draft model's layers, in order; none without a draft
+    /// model.
+    pub fn draft_caches(&self) -> Result<Vec<DraftCache>> {
+        let Some(spec) = &self.layout.spec else {
+            return Ok(Vec::new());
+        };
+        let pool = &self.pools[self.layout.group_of(GroupRole::Draft)?];
+        let blocks = i64::try_from(pool.blocks)
+            .map_err(|_| Error::new(format!("{} blocks", pool.blocks)))?;
+        let pages = Pages::new(&self.buffer, pool.base, pool.page_bytes, blocks)?;
+        let (heads, head_dim) = (spec.draft.num_kv_heads, spec.draft.head_dim);
+        self.layout
+            .draft_offsets
+            .iter()
+            .map(|&o| DraftCache::in_pages(&pages, o, self.layout.block_size, heads, head_dim))
+            .collect()
     }
 
     pub fn group_roles(&self) -> &[GroupRole] {
