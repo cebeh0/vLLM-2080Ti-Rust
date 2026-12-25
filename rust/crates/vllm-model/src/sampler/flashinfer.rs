@@ -25,7 +25,7 @@ use super::gumbel::rows_and_vocab;
 use crate::ops;
 
 /// `flashinfer.topk._ROW_STATES_NBYTES`.
-const ROW_STATES_NBYTES: i64 = 1024 * 1024;
+pub(crate) const ROW_STATES_NBYTES: i64 = 1024 * 1024;
 
 /// The state `(seed, offset)` of a torch CUDA generator, as FlashInfer
 /// reads and advances it.

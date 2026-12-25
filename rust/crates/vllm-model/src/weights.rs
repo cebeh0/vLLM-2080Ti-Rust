@@ -239,6 +239,15 @@ fn zero_rows(like: &HostTensor, rows: usize) -> HostTensor {
     }
 }
 
+/// A tensor of `dtype` on `device` holding `host`: `param.copy_(loaded)`
+/// with `loaded` in host memory.
+pub(crate) fn upload(host: &HostTensor, dtype: DType, device: Device) -> Result<Tensor> {
+    let src = host.to_tensor(Device::Cpu)?;
+    let dst = Tensor::empty(&host.sizes(), dtype, device)?;
+    ops::copy_(&dst, &src, false)?;
+    Ok(dst)
+}
+
 /// Reads checkpoint tensors for one rank and places them on its device.
 #[derive(Debug)]
 pub(crate) struct Source<'a> {
@@ -275,10 +284,7 @@ impl Source<'_> {
     /// A tensor of `dtype` on the device holding `host`: `param.copy_(loaded)`
     /// with `loaded` in host memory.
     fn upload(&self, host: &HostTensor, dtype: DType) -> Result<Tensor> {
-        let src = host.to_tensor(Device::Cpu)?;
-        let dst = Tensor::empty(&host.sizes(), dtype, self.device)?;
-        ops::copy_(&dst, &src, false)?;
-        Ok(dst)
+        upload(host, dtype, self.device)
     }
 
     pub(crate) fn half(&self, host: &HostTensor) -> Result<Tensor> {

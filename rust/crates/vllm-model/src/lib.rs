@@ -4,11 +4,13 @@
 
 //! The Qwen4-Exp text model of the parity route (`vllm/models/qwen4_exp/nvidia`
 //! of the reference image) on one tensor-parallel rank: configuration,
-//! weights as the reference holds them after loading, and the forward.
+//! weights as the reference holds them after loading, and the forward; and
+//! the DFlash2 draft model that proposes tokens for it ([`dflash`]).
 
 pub mod config;
 pub mod dcp;
 pub mod decoder;
+pub mod dflash;
 pub mod drafts;
 pub mod embedding;
 pub mod gdn;

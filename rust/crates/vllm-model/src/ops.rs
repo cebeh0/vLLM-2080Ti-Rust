@@ -243,6 +243,21 @@ pub fn slice(x: &Tensor, dim: i64, start: Option<i64>, end: Option<i64>) -> Resu
     )
 }
 
+/// `x[start:end:step]` along `dim` (`aten::slice.Tensor`).
+pub fn slice_step(x: &Tensor, dim: i64, start: i64, end: i64, step: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::slice",
+        "Tensor",
+        &[
+            Arg::Tensor(x),
+            Arg::Int(dim),
+            Arg::Int(start),
+            Arg::Int(end),
+            Arg::Int(step),
+        ],
+    )
+}
+
 /// `x.flatten(start_dim, end_dim)`.
 pub fn flatten(x: &Tensor, start_dim: i64, end_dim: i64) -> Result<Tensor> {
     call_tensor(
@@ -297,6 +312,22 @@ pub fn empty_like(x: &Tensor) -> Result<Tensor> {
     )
 }
 
+/// `torch.empty_like(x, dtype=dtype)`.
+pub fn empty_like_dtype(x: &Tensor, dtype: DType) -> Result<Tensor> {
+    call_tensor(
+        "aten::empty_like",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::ScalarType(dtype),
+            Arg::None,
+            Arg::None,
+            Arg::Bool(false),
+            Arg::None,
+        ],
+    )
+}
+
 /// `x.as_strided(sizes, strides, storage_offset)`: a view of `x`'s storage.
 /// The offset counts elements of `x`'s dtype from the storage start.
 pub fn as_strided(
@@ -327,6 +358,24 @@ pub fn cat(tensors: &[&Tensor], dim: i64) -> Result<Tensor> {
     call_tensor("aten::cat", "", &[Arg::TensorList(tensors), Arg::Int(dim)])
 }
 
+/// `torch.stack(tensors, dim)`.
+pub fn stack(tensors: &[&Tensor], dim: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::stack",
+        "",
+        &[Arg::TensorList(tensors), Arg::Int(dim)],
+    )
+}
+
+/// `x.expand(sizes)`: a view.
+pub fn expand(x: &Tensor, sizes: &[i64]) -> Result<Tensor> {
+    call_tensor(
+        "aten::expand",
+        "",
+        &[Arg::Tensor(x), Arg::IntList(sizes), Arg::Bool(false)],
+    )
+}
+
 /// `torch.topk(x, k, dim)` (largest, sorted): (values, indices).
 pub fn topk(x: &Tensor, k: i64, dim: i64) -> Result<(Tensor, Tensor)> {
     let values = op("aten::topk", "")?.call(&[
@@ -352,6 +401,20 @@ pub fn index(x: &Tensor, indices: &[Option<&Tensor>]) -> Result<Tensor> {
         "aten::index",
         "Tensor",
         &[Arg::Tensor(x), Arg::OptionalTensorList(indices)],
+    )
+}
+
+/// `x.gather(dim, index)`.
+pub fn gather(x: &Tensor, dim: i64, index: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::gather",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::Int(dim),
+            Arg::Tensor(index),
+            Arg::Bool(false),
+        ],
     )
 }
 
@@ -447,6 +510,44 @@ pub fn add(x: &Tensor, other: &Tensor) -> Result<Tensor> {
         "aten::add",
         "Tensor",
         &[Arg::Tensor(x), Arg::Tensor(other), Arg::Int(1)],
+    )
+}
+
+/// `x + other` for a Python int (`aten::add.Scalar`, alpha 1).
+pub fn add_int(x: &Tensor, other: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::add",
+        "Scalar",
+        &[Arg::Tensor(x), Arg::Int(other), Arg::Int(1)],
+    )
+}
+
+/// `x / other` for two tensors (`aten::div.Tensor`).
+pub fn div(x: &Tensor, other: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::div", "Tensor", &[Arg::Tensor(x), Arg::Tensor(other)])
+}
+
+/// `x.amax(dim)`; the maximum of all elements for no dimension.
+pub fn amax(x: &Tensor, dims: &[i64]) -> Result<Tensor> {
+    call_tensor(
+        "aten::amax",
+        "",
+        &[Arg::Tensor(x), Arg::IntList(dims), Arg::Bool(false)],
+    )
+}
+
+/// `torch.linalg.vector_norm(x, dim=dim)`: the L2 norm.
+pub fn l2_norm(x: &Tensor, dim: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::linalg_vector_norm",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::Double(2.0),
+            Arg::IntList(&[dim]),
+            Arg::Bool(false),
+            Arg::None,
+        ],
     )
 }
 

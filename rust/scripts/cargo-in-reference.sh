@@ -43,6 +43,10 @@
 #                       mounted likewise (default target/aot-multi)
 #   RUSTPORT_AOT_INT4   kernels-aot output (triton/, humming/) of the INT4
 #                       route, mounted likewise (default target/aot-int4)
+#   RUSTPORT_MODEL_DIR_DRAFT
+#                       DFlash2 draft checkpoint, mounted read-only at the same
+#                       path and passed on (default: Qwen4-35B-A3B-Dflash2 on
+#                       the ki-rig host)
 #   RUSTPORT_MODEL_DIR_INT4
 #                       INT4 W4A16 checkpoint of the INT4 route, mounted
 #                       read-only at the same path and passed on (default
@@ -126,6 +130,10 @@ fi
 int4_model_dir=${RUSTPORT_MODEL_DIR_INT4:-$HOME/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound}
 if [[ -d $int4_model_dir ]]; then
     cache_args+=(-v "$int4_model_dir:$int4_model_dir:ro" -e RUSTPORT_MODEL_DIR_INT4="$int4_model_dir")
+fi
+draft_model_dir=${RUSTPORT_MODEL_DIR_DRAFT:-/opt/ki-server/models/Qwen4-35B-A3B-Dflash2}
+if [[ -d $draft_model_dir ]]; then
+    cache_args+=(-v "$draft_model_dir:$draft_model_dir:ro" -e RUSTPORT_MODEL_DIR_DRAFT="$draft_model_dir")
 fi
 fp8_aot=${RUSTPORT_AOT_FP8:-$workspace/target/aot-fp8}
 if [[ -d $fp8_aot ]]; then

@@ -107,6 +107,14 @@ pub fn int4_model_dir() -> PathBuf {
     )
 }
 
+/// The DFlash2 draft checkpoint (`RUSTPORT_MODEL_DIR_DRAFT`).
+pub fn draft_model_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_MODEL_DIR_DRAFT")
+            .expect("RUSTPORT_MODEL_DIR_DRAFT (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
 /// The tape run of the FP8-KV route.
 pub const P2_TAPE: &str = "p2-tape";
 
@@ -133,6 +141,9 @@ pub struct ManifestEntry {
     pub dtype: String,
     pub alias: bool,
     pub sha256: String,
+    /// The number of a record that is no tensor (a bound the draft model
+    /// derives from its weights).
+    pub value: Option<f64>,
 }
 
 /// The weight manifest of rank `rank` in tape run `run`, by name.
@@ -178,9 +189,10 @@ pub fn weight_manifest_at(path: &Path) -> BTreeMap<String, ManifestEntry> {
                 name: r["name"].as_str().unwrap().to_owned(),
                 shape: ints(&r["T"]),
                 strides: ints(&r["s"]),
-                dtype: r["dt"].as_str().unwrap().to_owned(),
+                dtype: r["dt"].as_str().unwrap_or_default().to_owned(),
                 alias: r["alias"].as_bool().unwrap_or(false),
                 sha256: r["sha256"].as_str().unwrap_or_default().to_owned(),
+                value: r["value"].as_f64(),
             };
             (e.name.clone(), e)
         })
