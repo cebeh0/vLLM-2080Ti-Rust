@@ -34,6 +34,10 @@ pub struct Route {
     /// Prefix caching with `mamba_cache_mode=align`, as the launcher sets it
     /// for FP8 KV.
     pub mamba_align: bool,
+    /// Whether the mode runs full CUDA graphs (`fast` and `aggressive`,
+    /// [`crate::runner::RunnerConfig::full_graphs`]). Off here: the routes
+    /// are those of mode `safe`.
+    pub full_graphs: bool,
 }
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`: fp8 KV,
@@ -49,6 +53,7 @@ pub const FP8_KV: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 1,
     mamba_align: false,
+    full_graphs: false,
 };
 
 /// The profile of [`FP8_KV`] with prefix caching in mode `align`, as the
@@ -77,6 +82,7 @@ pub const NVFP4_KV: Route = Route {
     flashinfer_sampler: false,
     max_num_seqs: 1,
     mamba_align: false,
+    full_graphs: false,
 };
 
 /// `2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image` on
@@ -96,6 +102,7 @@ pub const INT4: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 1,
     mamba_align: false,
+    full_graphs: false,
 };
 
 /// [`INT4`] with prefix caching in mode `align`, as the launcher sets it.
@@ -125,6 +132,7 @@ pub const SIM_TP4: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 1,
     mamba_align: false,
+    full_graphs: false,
 };
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image`: up to
@@ -143,6 +151,7 @@ pub const FP8_KV_4X: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 4,
     mamba_align: true,
+    full_graphs: false,
 };
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image`: as
@@ -159,6 +168,7 @@ pub const FP8_KV_3X: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 3,
     mamba_align: true,
+    full_graphs: false,
 };
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image`: as
@@ -175,6 +185,7 @@ pub const FP8_KV_2X: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 2,
     mamba_align: true,
+    full_graphs: false,
 };
 
 pub const ROUTES: [Route; 9] = [

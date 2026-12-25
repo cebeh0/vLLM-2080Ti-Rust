@@ -55,7 +55,7 @@ mod common;
 mod support;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::Path;
 use std::rc::Rc;
@@ -194,6 +194,57 @@ const DRAFTED_ALONE_NVFP4: DraftRun = DraftRun {
     blocks: KvBlockCount::Route,
     ..DRAFTED_ALONE
 };
+
+/// The tape runs with the steps as full CUDA graphs would read them. The
+/// modes run the same kernels there except for the PLE's: the results stay
+/// those of the tape.
+const SEVERAL_FOR_GRAPHS: DraftRun = DraftRun {
+    route: Route {
+        full_graphs: true,
+        ..SEVERAL.route
+    },
+    ..SEVERAL
+};
+
+const DRAFTED_ALONE_FOR_GRAPHS: DraftRun = DraftRun {
+    route: Route {
+        full_graphs: true,
+        ..DRAFTED_ALONE.route
+    },
+    ..DRAFTED_ALONE
+};
+
+const ALONE_FOR_GRAPHS: DraftRun = DraftRun {
+    route: Route {
+        full_graphs: true,
+        ..ALONE.route
+    },
+    ..ALONE
+};
+
+#[test]
+fn runner_verifies_the_drafts_of_several_requests_as_for_graphs() {
+    replay_tape(
+        "runner_verifies_the_drafts_of_several_requests_as_for_graphs",
+        SEVERAL_FOR_GRAPHS,
+    );
+}
+
+#[test]
+fn runner_proposes_the_drafts_of_one_request_as_for_graphs() {
+    replay_tape(
+        "runner_proposes_the_drafts_of_one_request_as_for_graphs",
+        DRAFTED_ALONE_FOR_GRAPHS,
+    );
+}
+
+#[test]
+fn runner_verifies_drafts_without_state_blocks_as_for_graphs() {
+    replay_tape(
+        "runner_verifies_drafts_without_state_blocks_as_for_graphs",
+        ALONE_FOR_GRAPHS,
+    );
+}
 
 #[test]
 fn runner_verifies_the_drafts_of_several_requests() {
@@ -497,6 +548,67 @@ impl Played {
     }
 }
 
+/// The requests of a step that a full CUDA graph can run: each with its last
+/// token and seven drafts, and none with its whole prompt.
+fn graph_requests(plan: &StepPlan) -> Option<usize> {
+    let whole_prompt =
+        |id: &str| (plan.new.iter()).any(|r| r.id == id && r.num_computed_tokens == 0);
+    let runs = !plan.num_scheduled_tokens.is_empty()
+        && plan.num_scheduled_tokens.iter().all(|(id, tokens)| {
+            let drafts = plan.num_draft_tokens.iter().find(|(d, _)| d == id);
+            *tokens == 1 + NUM_SPEC
+                && drafts.is_some_and(|(_, n)| *n == NUM_SPEC)
+                && !whole_prompt(id)
+        });
+    runs.then_some(plan.num_scheduled_tokens.len())
+}
+
+/// The kernels whose variant depends on whether the mode has full CUDA
+/// graphs, according to the recipes of the reference's routes
+/// (`kernels-aot/routes`): the reference launches one variant in `fast` and
+/// `aggressive` and another in `normal` and `safe`.
+fn variant_differences(what: &str, route: &Route, launched: &[String]) -> Vec<String> {
+    let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+        "../../kernels-aot/routes/2x2080Ti/qwen4-35b-a3b/nvfp4/\
+         dflash2-fp8kv-4x262K-text-image/triton/specs.jsonl",
+    );
+    let recipe =
+        std::fs::read_to_string(&recipe).unwrap_or_else(|e| panic!("{}: {e}", recipe.display()));
+    let mut problems = Vec::new();
+    let mut found = 0;
+    for line in recipe.lines() {
+        let spec: Json = serde_json::from_str(line).unwrap();
+        let modes = strings(&spec["modes"]);
+        let graphs = match &modes.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+            ["aggressive", "fast"] => true,
+            ["normal", "safe"] => false,
+            _ => continue,
+        };
+        let kernel = spec["qualname"].as_str().unwrap();
+        let dir = spec["expected"]["cache_dir"].as_str().unwrap();
+        let runs = launched.iter().any(|d| d == dir);
+        found += 1;
+        if runs != (graphs == route.full_graphs) {
+            problems.push(format!(
+                "{what}: variant {dir} of {kernel} for {modes:?}, launched: {runs}"
+            ));
+        }
+    }
+    if found == 0 {
+        problems.push(format!("{what}: no kernels that depend on the mode"));
+    }
+    problems
+}
+
+/// Tensors of all the sizes a step's own tensors have. While they live, the
+/// allocator has to put the next step's elsewhere: what lies in the same place
+/// in every step then does so for a reason.
+fn take_free_places(device: Device) -> Result<Vec<Tensor>> {
+    (9..=21)
+        .map(|power| ops::empty(&[1 << power], DType::I8, device))
+        .collect()
+}
+
 fn replay_tape(name: &str, run: DraftRun) {
     let _gpus = support::gpus();
     let problems = run_ranks(WORLD, &test_args(name), |group| {
@@ -542,6 +654,8 @@ fn replay_tape(name: &str, run: DraftRun) {
             let num_groups = runner.kv_cache().group_roles().len();
             let mut problems = Vec::new();
             let mut running: BTreeSet<String> = BTreeSet::new();
+            let mut graph_steps: BTreeMap<usize, usize> = BTreeMap::new();
+            let mut taken = Vec::new();
             for &scenario in run.scenarios {
                 own_selections.set(run.own_selections == Some(scenario));
                 let records = records(run.tape, scenario);
@@ -676,6 +790,12 @@ fn replay_tape(name: &str, run: DraftRun) {
                             }
                         }
                     }
+                    if let Some(requests) = graph_requests(&step_plan) {
+                        *graph_steps.entry(requests).or_default() += 1;
+                        if run.route.full_graphs {
+                            taken.push(take_free_places(runner.runtime().device())?);
+                        }
+                    }
                     position.borrow_mut().begin(scenario, k + 1);
                     let recorded = step_selections(run.tape, scenario, rank, k + 1);
                     let count = recorded.len();
@@ -766,6 +886,23 @@ fn replay_tape(name: &str, run: DraftRun) {
             }
             runner.runtime().set_observer(None);
             runner.runtime().set_topk_replay(None);
+            eprintln!("rank {rank}: steps for graphs by requests {graph_steps:?}");
+            if !run.route.full_graphs {
+                graph_steps.clear();
+            } else if graph_steps.is_empty() {
+                problems.push(format!("rank {rank}: no step for a graph"));
+            }
+            if runner.graph_steps() != graph_steps {
+                problems.push(format!(
+                    "rank {rank}: steps for graphs {:?}, in the tape {graph_steps:?}",
+                    runner.graph_steps()
+                ));
+            }
+            problems.extend(variant_differences(
+                &format!("rank {rank}"),
+                &run.route,
+                &runner.runtime().launched_triton_variants(),
+            ));
             Ok(problems)
         })?;
         group.all_gather_strings(&problems)

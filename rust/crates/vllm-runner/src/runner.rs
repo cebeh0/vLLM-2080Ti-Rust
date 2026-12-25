@@ -62,7 +62,8 @@
 //! state group one block, so in mode `align` it runs only requests within
 //! their first block.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -70,19 +71,16 @@ use sha2::{Digest, Sha256};
 use vllm_core::sched::check_stop;
 use vllm_core::{Request, RequestStatus};
 use vllm_model::dflash::{DraftModel, TargetStep};
-use vllm_model::drafts::DraftStep;
-use vllm_model::gdn::{GdnMetadata, GdnRequest};
 use vllm_model::input_batch::{BatchEntry, InputBatch, InputBuffers, StepResult};
-use vllm_model::model::{ModelOutput, ModelStep, TextModel};
+use vllm_model::model::{EmbedBuffers, ModelOutput, ModelStep, StepTokens, TextModel};
 use vllm_model::ngram::ngram_context;
 use vllm_model::ops;
-use vllm_model::ple::{PleMetadata, PleRequest};
-use vllm_model::qsa::{QsaDrafts, QsaMetadata, QsaRequest};
-use vllm_model::rope::{SlotPositions, StepPositions};
+use vllm_model::rope::{RopeBuffer, SlotPositions, StepPositions};
 use vllm_model::sampler::logprob::{
     compute_prompt_logprobs_with_chunking, prompt_logprobs_token_ids,
 };
 use vllm_model::sampler::{Logprobs, Sampler, SamplerConfig, SamplingParams};
+use vllm_model::step_buffer::{StepBuffer, StepSignature};
 use vllm_model::vision::VisionTower;
 use vllm_model::Runtime;
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
@@ -91,19 +89,14 @@ use vllm_sys::{DType, Error, Result, Tensor};
 use crate::align::{AcceptedTokens, AlignStates};
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
 use crate::images::{EncodeImage, Images, RequestImage, RequestImages};
-use crate::kv_cache::{GroupRole, KvCache, KvLayout};
+use crate::kv_cache::{KvCache, KvLayout};
 use crate::parity::FinishReason;
 use crate::sampled::{HostCopy, HostTokens};
+use crate::step_metadata::{MetadataBuffers, StepRequest};
 use crate::stop::stop_params;
 
 /// The request id under which [`Runner::generate`] runs its request.
 const GENERATE_ID: &str = "generate";
-
-/// `PAD_SLOT_ID`: the aligned state index of a row without a request.
-const PAD_SLOT_ID: i32 = -1;
-
-/// The block id of a block-table column without a block.
-const NULL_BLOCK_ID: i32 = 0;
 
 /// The scheduler and sampler settings of the route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +112,11 @@ pub struct RunnerConfig {
     /// Whether the GDN and PLE states are kept in mode `align` (prefix
     /// caching on, see the module docs).
     pub mamba_align: bool,
+    /// Whether the mode runs steps in full CUDA graphs
+    /// (`cudagraph_mode.has_full_cudagraphs()`: `fast` and `aggressive`).
+    /// Such steps then get their inputs as the reference's graphs read them,
+    /// and the runner checks that they are always in the same place.
+    pub full_graphs: bool,
     /// The sampler; its `max_num_reqs` is `max_num_seqs`, the runner's
     /// slots.
     pub sampler: SamplerConfig,
@@ -412,65 +410,6 @@ impl RequestState {
             && self.num_computed_tokens < self.prompt_len
             && self.prompt_len >= self.prefill_len
     }
-
-    /// The request's only block of group `g`: the QSA ring's, and the
-    /// state groups' without mode `align`.
-    fn state_block(&self, g: usize) -> Result<i32> {
-        self.blocks
-            .get(g)
-            .and_then(|blocks| blocks.first())
-            .copied()
-            .ok_or_else(|| Error::new(format!("a request without a block in group {g}")))
-    }
-
-    /// The block of state group `g` that the step reads and writes: in mode
-    /// `align` that of the request's last token after the step
-    /// (`block_table[g][(seq_len - 1) // block_size]`), else the only one.
-    fn step_state_block(&self, g: usize, seq_len: i64, align: Option<&AlignStates>) -> Result<i32> {
-        let Some(align) = align else {
-            return self.state_block(g);
-        };
-        let column = align.column(seq_len);
-        usize::try_from(column)
-            .ok()
-            .and_then(|c| self.blocks.get(g).and_then(|blocks| blocks.get(c)))
-            .copied()
-            .ok_or_else(|| {
-                Error::new(format!(
-                    "a request of {seq_len} tokens without a block in column {column} of \
-                     group {g}"
-                ))
-            })
-    }
-
-    /// The `slots` blocks of state group `g` for a step with drafts, from
-    /// the one that holds the request's state on (its columns of the block
-    /// table; the null block past the request's blocks). The first `used`
-    /// must be the request's own.
-    fn step_state_slots(
-        &self,
-        g: usize,
-        seq_len: i64,
-        align: Option<&AlignStates>,
-        slots: usize,
-        used: usize,
-    ) -> Result<Vec<i32>> {
-        let first = align.map_or(0, |align| align.column(seq_len));
-        let first = usize::try_from(first).map_err(|_| Error::new("negative state column"))?;
-        let blocks = self
-            .blocks
-            .get(g)
-            .ok_or_else(|| Error::new(format!("a request without blocks in group {g}")))?;
-        let row: Vec<i32> = (first..first + slots)
-            .map(|column| blocks.get(column).copied().unwrap_or(NULL_BLOCK_ID))
-            .collect();
-        if used > slots || row[..used].contains(&NULL_BLOCK_ID) {
-            return Err(Error::new(format!(
-                "{used} states of a request of {seq_len} tokens in blocks {row:?} of group {g}"
-            )));
-        }
-        Ok(row)
-    }
 }
 
 /// `free_indices` of `RequestState`: a new request takes the last free
@@ -528,6 +467,14 @@ pub struct Runner<'m, 'w, 'c> {
     /// The draft model, with speculative decoding. Its K/V are in `kv`.
     draft: Option<DraftModel<'w>>,
     inputs: InputBuffers,
+    /// int32 `[max_num_reqs, ngram_size - 1]`.
+    ngram_context: StepBuffer,
+    rope: RopeBuffer,
+    embeds: EmbedBuffers,
+    metadata: MetadataBuffers,
+    /// The first step of each number of requests that a full CUDA graph could
+    /// run, and how many there were.
+    graph_steps: RefCell<BTreeMap<usize, (StepSignature, usize)>>,
     /// The block pools [`Runner::generate`] allocates from.
     pools: BlockPools,
     sampler: Sampler,
@@ -718,6 +665,21 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 config.sampler.num_spec_tokens,
                 rt.device(),
             )?,
+            ngram_context: StepBuffer::new(
+                (config.sampler.max_num_reqs * config.ngram_context_len) as i64,
+                DType::I32,
+                rt.device(),
+            )?,
+            rope: RopeBuffer::new(config.max_num_batched_tokens, rt.device())?,
+            embeds: model.embed_buffers(config.max_num_batched_tokens, rt.device())?,
+            metadata: MetadataBuffers::new(
+                kv.layout(),
+                config.sampler.max_num_reqs,
+                config.max_num_batched_tokens,
+                config.full_graphs,
+                rt.device(),
+            )?,
+            graph_steps: RefCell::default(),
             accepted: AcceptedTokens::new(config.sampler.max_num_reqs, rt.device())?,
             positions: vec![SlotPositions::default(); config.sampler.max_num_reqs],
             pools: kv.block_pools()?,
@@ -1255,7 +1217,6 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
 
     /// One step's forward over `batch`, the requests in batch order.
     fn forward(&self, batch: Vec<BatchRequest>) -> Result<RunningStep> {
-        let device = self.rt.device();
         let max_reqs = self.config.sampler.max_num_reqs;
         if batch.len() > max_reqs {
             return Err(Error::new(format!(
@@ -1263,7 +1224,6 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 batch.len()
             )));
         }
-        let align = self.align.as_ref();
         let mut requests = Vec::with_capacity(batch.len());
         let mut entries = Vec::with_capacity(batch.len());
         for r in &batch {
@@ -1318,12 +1278,13 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             context.extend(ngram_context(&state.tokens, first, context_len, eos)?);
         }
         context.resize(max_reqs * context_len, eos_i32);
-        let ngram = Tensor::from_slice(&context, &[max_reqs as i64, context_len as i64], device)?;
-        let positions = positions.to_tensor(self.config.max_num_batched_tokens, device)?;
+        let sizes = [max_reqs as i64, context_len as i64];
+        let ngram_context = self.ngram_context.put(&context, &sizes)?;
+        let positions = self.rope.put(&positions)?;
 
         // preprocess_state: the states that change block move before the
         // forward, and their accepted tokens become 1.
-        if let Some(align) = align {
+        if let Some(align) = &self.align {
             align.preprocess(
                 self.rt,
                 &self.accepted,
@@ -1333,189 +1294,44 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             )?;
         }
 
-        let roles = self.kv.group_roles();
-        // align: the state indices of every GDN and PLE group in one
-        // buffer, in group order, a row per slot and a column per token a
-        // step may verify; the layers read views of it.
-        let num_spec = self.num_spec_tokens();
-        let state_slots =
-            usize::try_from(1 + num_spec).map_err(|_| Error::new("negative drafts"))?;
-        let state_groups: Vec<usize> = (0..roles.len())
-            .filter(|&g| matches!(roles[g], GroupRole::Gdn | GroupRole::Ple))
-            .collect();
-        // num_decode_draft_tokens >= 0
-        let verifies: Vec<bool> = requests
+        let step_requests: Vec<StepRequest<'_>> = requests
             .iter()
-            .map(|&(state, query_len, num_drafts)| {
-                num_spec > 0
-                    && query_len <= 1 + num_spec
-                    && !state.is_prefilling(query_len, num_drafts)
+            .map(|&(state, query_len, num_drafts)| StepRequest {
+                query_len,
+                num_computed_tokens: state.num_computed_tokens,
+                planned_computed_tokens: state.planned_computed_tokens,
+                is_prefilling: state.is_prefilling(query_len, num_drafts),
+                blocks: &state.blocks,
             })
             .collect();
-        let slots_of = |g: usize| -> Result<Vec<i32>> {
-            let mut rows = Vec::with_capacity(requests.len() * state_slots);
-            for (&(state, query_len, _), &verifies) in requests.iter().zip(&verifies) {
-                let used = if verifies { query_len as usize } else { 1 };
-                rows.extend(state.step_state_slots(
-                    g,
-                    state.num_computed_tokens + query_len,
-                    align,
-                    state_slots,
-                    used,
-                )?);
-            }
-            Ok(rows)
-        };
-        let aligned = match align {
-            None => None,
-            Some(_) => {
-                let group = max_reqs * state_slots;
-                let mut values = vec![PAD_SLOT_ID; state_groups.len() * group];
-                for (k, &g) in state_groups.iter().enumerate() {
-                    let rows = slots_of(g)?;
-                    values[k * group..k * group + rows.len()].copy_from_slice(&rows);
-                }
-                let sizes = [
-                    state_groups.len() as i64,
-                    max_reqs as i64,
-                    state_slots as i64,
-                ];
-                Some(Tensor::from_slice(&values, &sizes, device)?)
-            }
-        };
-        // int32 [requests, 1 + num_spec] of state group g
-        let state_rows = |g: usize| -> Result<Tensor> {
-            let n = requests.len() as i64;
-            match &aligned {
-                None => Tensor::from_slice(&slots_of(g)?, &[n, state_slots as i64], device),
-                Some(buffer) => {
-                    let k = state_groups
-                        .iter()
-                        .position(|&s| s == g)
-                        .ok_or_else(|| Error::new("a state group without state indices"))?;
-                    ops::slice(&ops::select(buffer, 0, k as i64)?, 0, None, Some(n))
-                }
-            }
-        };
-        let num_accepted = match num_spec {
+        let num_accepted = match self.num_spec_tokens() {
             0 => None,
             _ => Some(self.accepted.of_batch(&input.idx_mapping)?),
         };
-        let ring_group = roles.iter().position(|r| *r == GroupRole::QsaRing);
-        let mut gdn = Vec::new();
-        let mut ple = None;
-        let mut qsa = None;
-        for (g, role) in roles.iter().enumerate() {
-            match role {
-                GroupRole::Gdn => {
-                    let gdn_requests = requests
-                        .iter()
-                        .map(|&(state, query_len, num_drafts)| {
-                            let seq_len = state.num_computed_tokens + query_len;
-                            Ok(GdnRequest {
-                                query_len,
-                                num_computed_tokens: state.num_computed_tokens,
-                                is_prefilling: state.is_prefilling(query_len, num_drafts),
-                                state_index: state.step_state_block(g, seq_len, align)?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    gdn.push(match (&num_accepted, &aligned) {
-                        (Some(num_accepted), _) => {
-                            let step = DraftStep {
-                                state_slots: &state_rows(g)?,
-                                num_accepted,
-                                verifies: &verifies,
-                            };
-                            GdnMetadata::with_drafts(&gdn_requests, &step, device)?
-                        }
-                        (None, None) => GdnMetadata::new(&gdn_requests, device)?,
-                        (None, Some(_)) => {
-                            let view = ops::select(&state_rows(g)?, 1, 0)?;
-                            GdnMetadata::with_state_indices(&gdn_requests, view, device)?
-                        }
-                    });
-                }
-                GroupRole::Ple => {
-                    let ple_requests = requests
-                        .iter()
-                        .map(|&(state, query_len, _)| {
-                            let seq_len = state.num_computed_tokens + query_len;
-                            Ok(PleRequest {
-                                query_len,
-                                num_computed_tokens: state.num_computed_tokens,
-                                state_index: state.step_state_block(g, seq_len, align)?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    ple = Some(match &num_accepted {
-                        Some(num_accepted) => {
-                            let step = DraftStep {
-                                state_slots: &state_rows(g)?,
-                                num_accepted,
-                                verifies: &verifies,
-                            };
-                            PleMetadata::with_drafts(&ple_requests, &step, device)?
-                        }
-                        None => PleMetadata::new(&ple_requests, device)?,
-                    });
-                }
-                // The draft model's K/V, which the target does not read.
-                GroupRole::QsaRing | GroupRole::Draft => {}
-                GroupRole::QsaMain => {
-                    let ring_group = ring_group
-                        .ok_or_else(|| Error::new("QSA layers without a raw-key ring"))?;
-                    let qsa_requests = requests
-                        .iter()
-                        .map(|&(state, query_len, _)| {
-                            Ok(QsaRequest {
-                                query_len,
-                                num_computed_tokens: state.num_computed_tokens,
-                                blocks: &state.blocks[g],
-                                ring_block: state.state_block(ring_group)?,
-                            })
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let layout = self.kv.qsa_layout()?;
-                    let dims = self.kv.qsa_dims();
-                    let pages = self.kv.qsa_compressed_pages()?;
-                    let width = self.kv.layout().table_width;
-                    qsa = Some(if num_spec == 0 {
-                        QsaMetadata::new(&qsa_requests, layout, dims, &pages, width, device)?
-                    } else {
-                        let max_seq_len = requests
-                            .iter()
-                            .map(|(state, query_len, _)| state.planned_computed_tokens + query_len)
-                            .max()
-                            .unwrap_or(0);
-                        let drafts = QsaDrafts {
-                            num_spec_tokens: num_spec,
-                            max_seq_len,
-                        };
-                        QsaMetadata::with_drafts(
-                            &qsa_requests,
-                            layout,
-                            dims,
-                            &pages,
-                            width,
-                            drafts,
-                            device,
-                        )?
-                    });
-                }
-            }
-        }
-        let step = ModelStep {
+        let meta = self.metadata.build(
+            self.kv.layout(),
+            &step_requests,
+            &input.query_start_loc,
+            num_accepted.as_ref(),
+        )?;
+        let tokens = StepTokens {
             input_ids: &input.input_ids,
             query_start_loc: &input.query_start_loc,
-            ngram_context: &ngram,
-            positions: &positions,
+            ngram_context: &ngram_context,
             images: &images,
-            gdn: &gdn,
-            ple: ple.as_ref(),
-            qsa: qsa.as_ref(),
+        };
+        let embeds = (self.model).embed(self.rt, self.comm, &tokens, &self.embeds)?;
+        let step = ModelStep {
+            embeds: &embeds,
+            positions: &positions,
+            gdn: &meta.gdn,
+            ple: meta.ple.as_ref(),
+            qsa: meta.qsa.as_ref(),
             dcp: self.dcp,
         };
+        if let Some(requests) = self.metadata.graph_requests(&step_requests) {
+            self.check_graph_step(requests, &step)?;
+        }
         let output = self
             .model
             .forward(self.rt, self.comm, self.kv.layer_caches(), &step)?;
@@ -1524,6 +1340,36 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             input,
             output,
         })
+    }
+
+    /// The step looks to a full CUDA graph like every other of as many
+    /// `requests` that verify all drafts: a graph captured in one of them can
+    /// run it.
+    fn check_graph_step(&self, requests: usize, step: &ModelStep<'_>) -> Result<()> {
+        let signature = step.signature()?.ok_or_else(|| {
+            Error::new(format!(
+                "a step of {requests} requests that all verify drafts has metadata of its own"
+            ))
+        })?;
+        let mut seen = self.graph_steps.borrow_mut();
+        let (first, steps) = seen.entry(requests).or_insert((signature.clone(), 0));
+        let differences = first.differences(&signature);
+        if !differences.is_empty() {
+            return Err(Error::new(format!(
+                "a graph for {requests} requests cannot run the step: {}",
+                differences.join("; ")
+            )));
+        }
+        *steps += 1;
+        Ok(())
+    }
+
+    /// With [`RunnerConfig::full_graphs`], how many steps full CUDA graphs
+    /// could have run, by their number of requests.
+    pub fn graph_steps(&self) -> BTreeMap<usize, usize> {
+        (self.graph_steps.borrow().iter())
+            .map(|(&requests, &(_, steps))| (requests, steps))
+            .collect()
     }
 
     /// The logits of a step's rows: each request's last token before its
@@ -1629,23 +1475,9 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let input = &step.input;
         let requests = &self.sampler.requests;
         let num_tokens: Vec<i64> = step.batch.iter().map(|r| r.query_len).collect();
-        let group = (self.kv.group_roles().iter())
-            .position(|r| *r == GroupRole::Draft)
-            .ok_or_else(|| Error::new("a draft model without its KV group"))?;
-        let width = self.kv.layout().table_width_of(group);
-        let mut table = Vec::with_capacity(step.batch.len() * width);
-        for r in &step.batch {
-            let blocks = &self.state(&r.id)?.blocks[group];
-            if blocks.len() > width {
-                return Err(Error::new(format!(
-                    "request {}: {} draft blocks in a table of {width}",
-                    r.id,
-                    blocks.len()
-                )));
-            }
-            table.extend_from_slice(blocks);
-            table.extend((blocks.len()..width).map(|_| NULL_BLOCK_ID));
-        }
+        let blocks = (step.batch.iter())
+            .map(|r| Ok(&self.state(&r.id)?.blocks[..]))
+            .collect::<Result<Vec<_>>>()?;
         let rows = step.batch.len() as i64;
         let target = TargetStep {
             num_tokens: &num_tokens,
@@ -1659,7 +1491,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             next_prefill_tokens: requests.next_prefill_tokens(),
             temperature: self.sampler.states.temperature.gpu(),
             seeds: self.sampler.states.seeds.gpu(),
-            block_table: &Tensor::from_slice(&table, &[rows, width as i64], device)?,
+            block_table: &self.metadata.draft_table(&blocks)?,
         };
         let drafts = if skip_drafts {
             draft.store_context(self.rt, &target)?;

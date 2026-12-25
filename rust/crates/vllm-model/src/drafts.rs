@@ -28,6 +28,9 @@ pub struct DraftStep<'a> {
     /// the aligned state indices, else the block table. Offset and strides
     /// are part of the kernels' specialization.
     pub state_slots: &'a Tensor,
+    /// int32 `[requests + 1 or more]` on the device: where the tokens of each
+    /// request of the step start.
+    pub query_start_loc: &'a Tensor,
     /// `num_accepted_tokens`: int32 `[requests]` on the device, the tokens
     /// each request's last step kept (1 without one).
     pub num_accepted: &'a Tensor,
@@ -73,6 +76,13 @@ impl DraftStep<'_> {
     pub(crate) fn check(&self, what: &str, requests: usize) -> Result<()> {
         let n = requests as i64;
         let slots = self.state_slots.sizes()?;
+        let starts = self.query_start_loc.sizes()?;
+        if starts.len() != 1 || starts[0] <= n || self.query_start_loc.dtype()? != DType::I32 {
+            return Err(Error::new(format!(
+                "{what} step with drafts of {requests} requests: query starts {starts:?} {:?}",
+                self.query_start_loc.dtype()?
+            )));
+        }
         if slots.len() != 2
             || slots[0] != n
             || slots[1] < 1
@@ -91,6 +101,11 @@ impl DraftStep<'_> {
             )));
         }
         Ok(())
+    }
+
+    /// `query_start_loc[:requests + 1]` of a step whose requests all verify.
+    pub(crate) fn all_starts(&self) -> Result<Tensor> {
+        ops::narrow(self.query_start_loc, 0, 0, self.verifies.len() as i64 + 1)
     }
 
     /// `state_slots[:, 0]`: the slot of each request's state without drafts.

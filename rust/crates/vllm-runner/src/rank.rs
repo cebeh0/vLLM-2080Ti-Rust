@@ -177,6 +177,7 @@ impl RankSetup<'_> {
             ngram_context_len: usize::try_from(self.config.ngram_size - 1)
                 .map_err(|_| vllm_sys::Error::new("ngram_size 0"))?,
             mamba_align: self.route.mamba_align,
+            full_graphs: self.route.full_graphs,
             // A slot per sequence; the route's sampler; the reasoning parser
             // of the launcher is qwen4.
             sampler: SamplerConfig {

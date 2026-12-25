@@ -19,4 +19,5 @@ pub mod route;
 pub mod runner;
 pub mod sample;
 mod sampled;
+pub mod step_metadata;
 pub mod stop;

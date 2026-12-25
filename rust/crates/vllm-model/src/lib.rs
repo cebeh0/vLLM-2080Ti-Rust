@@ -29,6 +29,7 @@ pub mod quant;
 pub mod rope;
 pub mod runtime;
 pub mod sampler;
+pub mod step_buffer;
 pub mod vision;
 pub mod weights;
 

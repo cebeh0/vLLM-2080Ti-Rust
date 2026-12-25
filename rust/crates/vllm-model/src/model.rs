@@ -3,18 +3,23 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The text model on one rank: `Qwen4ExpModel.forward` of the route
-//! (`qwen4_exp/nvidia/model.py`) from the token ids through all decoder
-//! layers to the final hyper-connection mixer, which consumes the pending
-//! combine and returns the single stream the sampler reads, and
+//! (`qwen4_exp/nvidia/model.py`) from the token embeddings through all
+//! decoder layers to the final hyper-connection mixer, which consumes the
+//! pending combine and returns the single stream the sampler reads, and
 //! `compute_logits` (`LogitsProcessor` of
 //! `model_executor/layers/logits_processor.py`): the LM head on this rank's
 //! vocabulary rows, all-gathered across the TP group. The route runs
-//! without pipeline parallelism, HC sequence parallelism, input embeddings,
-//! deepstack embeddings, DFlash auxiliary states and the looped core.
+//! without pipeline parallelism, HC sequence parallelism, deepstack
+//! embeddings and the looped core.
+//!
+//! As in the reference's model runner, the token embeddings
+//! (`prepare_inputs_embeds`) and the n-gram rows (`stage_checkpoint_rows`,
+//! for which the host reads the disk) come before the forward
+//! ([`TextModel::embed`]). The forward itself runs on the GPU alone.
 
 use vllm_loader::Checkpoint;
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
-use vllm_sys::{DType, Error, Result, Tensor};
+use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use crate::config::TextConfig;
 use crate::decoder::{DecoderLayer, HcState, Mixer, MixerStep, PleStep};
@@ -29,7 +34,8 @@ use crate::ops;
 use crate::ple::{PleLayer, PleMetadata, PleState};
 use crate::qsa::{QsaCache, QsaLayer, QsaMetadata};
 use crate::runtime::Runtime;
-use crate::weights::{MixerWeights, ModelWeights, TpRank};
+use crate::step_buffer::{StepBuffer, StepSignature};
+use crate::weights::{MixerWeights, ModelWeights, TpRank, PARAM_DTYPE};
 
 /// Module path of the text model in the reference.
 pub const TEXT_MODEL: &str = "language_model.model";
@@ -141,9 +147,9 @@ pub struct LayerCache {
     pub ple: Option<PleState>,
 }
 
-/// The step's inputs to the text model, as the model runner prepares them.
+/// The step's tokens, as the model runner prepares them.
 #[derive(Debug, Clone, Copy)]
-pub struct ModelStep<'a> {
+pub struct StepTokens<'a> {
     /// int32 `[tokens]`.
     pub input_ids: &'a Tensor,
     /// int32 `[max_num_seqs + 1]`: the n-gram embedding's query_start_loc,
@@ -152,6 +158,35 @@ pub struct ModelStep<'a> {
     /// int32 `[max_num_seqs, ngram_size - 1]`: each request's tokens before
     /// the step, then rows of eos.
     pub ngram_context: &'a Tensor,
+    /// The embeddings of images among the step's tokens.
+    pub images: &'a [ImageEmbeds],
+}
+
+/// Where [`TextModel::embed`] puts a step's embeddings
+/// (`encoder_runner.inputs_embeds` and the staged rows of each
+/// `Qwen4ExpNGramEmbedding`).
+#[derive(Debug)]
+pub struct EmbedBuffers {
+    hidden: i64,
+    embeds: StepBuffer,
+    /// Per layer, for one with PLE.
+    ngrams: Vec<Option<StepBuffer>>,
+}
+
+/// What the forward reads of a step's tokens: views of [`EmbedBuffers`].
+#[derive(Debug)]
+pub struct StepEmbeds {
+    /// fp16 `[tokens, hidden]`, with the images in the place of the tokens
+    /// that stand for them.
+    pub embeds: Tensor,
+    /// float8_e4m3fn `[tokens, ple_embed_dim]` of each layer with PLE.
+    pub ngrams: Vec<Option<Tensor>>,
+}
+
+/// The step's inputs to the text model.
+#[derive(Debug, Clone, Copy)]
+pub struct ModelStep<'a> {
+    pub embeds: &'a StepEmbeds,
     /// The int64 `[3, tokens]` view of the rope position buffer.
     pub positions: &'a Tensor,
     /// The metadata of each GDN KV-cache group.
@@ -162,8 +197,31 @@ pub struct ModelStep<'a> {
     pub qsa: Option<&'a QsaMetadata>,
     /// This rank's DCP group, with decode context parallelism.
     pub dcp: Option<&'a GroupCommunicator>,
-    /// The embeddings of images among the step's tokens.
-    pub images: &'a [ImageEmbeds],
+}
+
+impl ModelStep<'_> {
+    /// What a CUDA graph of the step's forward would keep of the step. None
+    /// if a request of the step does not verify drafts: then the forward
+    /// makes tensors of its own from what the host knows of the step.
+    pub fn signature(&self) -> Result<Option<StepSignature>> {
+        let mut signature = StepSignature::default();
+        signature.tensor("embeddings", &self.embeds.embeds)?;
+        for rows in self.embeds.ngrams.iter().flatten() {
+            signature.tensor("n-gram rows", rows)?;
+        }
+        signature.tensor("positions", self.positions)?;
+        let mut verifies = true;
+        for gdn in self.gdn {
+            verifies &= gdn.sign(&mut signature)?;
+        }
+        if let Some(ple) = self.ple {
+            verifies &= ple.sign(&mut signature)?;
+        }
+        if let Some(qsa) = self.qsa {
+            verifies &= qsa.sign(&mut signature)?;
+        }
+        Ok(verifies.then_some(signature))
+    }
 }
 
 /// Embeddings `[n, hidden]` of an image, from the vision tower, for the `n`
@@ -192,6 +250,7 @@ pub struct TextModel<'w, 'c> {
     embed_tokens: &'w Tensor,
     vocab: VocabShard,
     vocab_size: i64,
+    hidden: i64,
     hc_count: i64,
     layers: Vec<DecoderLayer<'w>>,
     /// The n-gram embedding of each layer with PLE, `None` for the others.
@@ -289,6 +348,7 @@ impl<'w, 'c> TextModel<'w, 'c> {
                 tp.world as i64,
             )?,
             vocab_size: config.vocab_size,
+            hidden: config.hidden_size,
             hc_count: config.hc_count,
             layers,
             ngrams,
@@ -338,6 +398,80 @@ impl<'w, 'c> TextModel<'w, 'c> {
         Ok(())
     }
 
+    /// Buffers for the embeddings of steps of up to `max_num_tokens` tokens.
+    pub fn embed_buffers(&self, max_num_tokens: i64, device: Device) -> Result<EmbedBuffers> {
+        Ok(EmbedBuffers {
+            hidden: self.hidden,
+            embeds: StepBuffer::new(max_num_tokens * self.hidden, PARAM_DTYPE, device)?,
+            ngrams: self
+                .ngrams
+                .iter()
+                .map(|ngram| {
+                    ngram
+                        .as_ref()
+                        .map(|n| n.buffer(max_num_tokens, device))
+                        .transpose()
+                })
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    /// `prepare_inputs_embeds` and `stage_checkpoint_rows`: the embeddings
+    /// of the step's tokens and the n-gram rows of the layers with PLE, in
+    /// `buffers`. The host waits for the n-gram ids to read their rows from
+    /// the disk.
+    pub fn embed(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        tokens: &StepTokens<'_>,
+        buffers: &EmbedBuffers,
+    ) -> Result<StepEmbeds> {
+        if buffers.hidden != self.hidden || buffers.ngrams.len() != self.ngrams.len() {
+            return Err(Error::new("the embedding buffers of another model"));
+        }
+        let own = vocab_parallel_embedding(comm, tokens.input_ids, self.embed_tokens, &self.vocab)?;
+        if rt.observing() {
+            rt.observe(EMBED_TOKENS, &[&own])?;
+        }
+        let embeds = buffers.embeds.put_tensor(&own)?;
+        // `_merge_multimodal_embeddings`: in place of the embeddings of the
+        // tokens that stand for them. The n-gram embedding still sees these
+        // tokens.
+        for image in tokens.images {
+            let len = image.embeds.sizes()?.first().copied().unwrap_or(0);
+            let rows = ops::narrow(&embeds, 0, image.start, len)?;
+            ops::copy_(&rows, &image.embeds, false)?;
+        }
+        // All ids first: the host waits for the device once.
+        let ids = self
+            .ngrams
+            .iter()
+            .map(|ngram| {
+                ngram
+                    .as_ref()
+                    .map(|n| {
+                        n.ids(
+                            rt,
+                            tokens.input_ids,
+                            tokens.query_start_loc,
+                            tokens.ngram_context,
+                        )
+                    })
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut ngrams = Vec::with_capacity(ids.len());
+        for ((ngram, ids), buffer) in self.ngrams.iter().zip(&ids).zip(&buffers.ngrams) {
+            ngrams.push(match (ngram, ids, buffer) {
+                (Some(ngram), Some(ids), Some(buffer)) => Some(ngram.stage(rt, ids, buffer)?),
+                (None, None, None) => None,
+                _ => return Err(Error::new("the embedding buffers of another model")),
+            });
+        }
+        Ok(StepEmbeds { embeds, ngrams })
+    }
+
     /// `Qwen4ExpModel.forward` of one step: the sampled single stream and
     /// the auxiliary states, with the layers' states and caches in `caches`
     /// (one per layer) updated.
@@ -355,38 +489,20 @@ impl<'w, 'c> TextModel<'w, 'c> {
                 self.layers.len()
             )));
         }
-        let embeds =
-            vocab_parallel_embedding(comm, step.input_ids, self.embed_tokens, &self.vocab)?;
-        if rt.observing() {
-            rt.observe(EMBED_TOKENS, &[&embeds])?;
+        if step.embeds.ngrams.len() != self.layers.len() {
+            return Err(Error::new(format!(
+                "n-gram rows for {} of {} layers",
+                step.embeds.ngrams.len(),
+                self.layers.len()
+            )));
         }
-        // `_merge_multimodal_embeddings`: in place of the embeddings of the
-        // tokens that stand for them. The n-gram embedding still sees these
-        // tokens.
-        for image in step.images {
-            let len = image.embeds.sizes()?.first().copied().unwrap_or(0);
-            let rows = ops::narrow(&embeds, 0, image.start, len)?;
-            ops::copy_(&rows, &image.embeds, false)?;
-        }
-        // Qwen4ExpPLELayer.start_prefetch, which the reference starts one
-        // layer ahead: the staged rows depend only on the step's inputs.
-        let ple_embeddings = self
-            .ngrams
-            .iter()
-            .map(|ngram| {
-                ngram
-                    .as_ref()
-                    .map(|n| n.lookup(rt, step.input_ids, step.query_start_loc, step.ngram_context))
-                    .transpose()
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let mut hc_state = HcState::new(ops::repeat(&embeds, &[1, self.hc_count])?);
+        let mut hc_state = HcState::new(ops::repeat(&step.embeds.embeds, &[1, self.hc_count])?);
         let mut aux = Vec::with_capacity(self.aux_layers.len());
         for (l, ((layer, cache), embeddings)) in self
             .layers
             .iter()
             .zip(caches)
-            .zip(&ple_embeddings)
+            .zip(&step.embeds.ngrams)
             .enumerate()
         {
             let mixer_step = match &cache.mixer {

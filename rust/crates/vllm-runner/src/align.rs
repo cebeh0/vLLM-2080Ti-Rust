@@ -281,6 +281,12 @@ pub struct AlignStates {
     copies: CopyMetadata,
 }
 
+/// The column of a state group's block table whose block holds a request's
+/// state after `tokens` tokens in mode `align` (`-1` before the first).
+pub(crate) fn state_column(tokens: i64, block_size: i64) -> i64 {
+    floor_div(tokens - 1, block_size)
+}
+
 impl AlignStates {
     /// The states of the GDN and PLE groups of `kv`, for `max_reqs` slots
     /// and requests of up to `max_model_len` tokens.
@@ -373,7 +379,7 @@ impl AlignStates {
     /// The column of the block that holds a request's state after
     /// `tokens` tokens (`-1` before the first).
     pub fn column(&self, tokens: i64) -> i64 {
-        floor_div(tokens - 1, self.block_size)
+        state_column(tokens, self.block_size)
     }
 
     /// `add_request`: the slot's column becomes that of the request's

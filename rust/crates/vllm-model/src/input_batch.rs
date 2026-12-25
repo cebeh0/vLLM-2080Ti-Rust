@@ -16,9 +16,10 @@ use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use crate::ops;
 use crate::runtime::{grid_dim, next_power_of_2, Runtime};
-use crate::sampler::buffers::{int64_tensor, len_i64};
+use crate::sampler::buffers::len_i64;
 use crate::sampler::requests::RequestTokens;
 use crate::sampler::StepRows;
+use crate::step_buffer::StepBuffer;
 
 const PREPARE_PREFILL: &str = "vllm.v1.worker.gpu.input_batch._prepare_prefill_inputs_kernel";
 const PREPARE_POSITIONS: &str = "vllm.v1.worker.gpu.input_batch._prepare_pos_seq_lens_kernel";
@@ -58,10 +59,12 @@ pub struct InputBuffers {
     query_start_loc: Tensor,
     /// int32 `[max_num_reqs]`.
     seq_lens: Tensor,
+    idx_mapping: StepBuffer,
+    cu_num_logits: StepBuffer,
 }
 
-/// `InputBatch`: a step's requests, in batch order. The tensors but the
-/// logits rows' are views of the [`InputBuffers`], which the next step
+/// `InputBatch`: a step's requests, in batch order. The tensors but
+/// `logits_indices` are views of the [`InputBuffers`], which the next step
 /// overwrites.
 #[derive(Debug)]
 pub struct InputBatch {
@@ -125,6 +128,8 @@ impl InputBuffers {
             positions: zeros(max_num_tokens, DType::I64)?,
             query_start_loc: zeros(reqs + 1, DType::I32)?,
             seq_lens: zeros(reqs, DType::I32)?,
+            idx_mapping: StepBuffer::new(reqs, DType::I64, device)?,
+            cu_num_logits: StepBuffer::new(reqs + 1, DType::I32, device)?,
         })
     }
 
@@ -168,18 +173,13 @@ impl InputBuffers {
             .iter()
             .map(|&s| len_i64(s))
             .collect::<Result<Vec<_>>>()?;
-        let idx_mapping = int64_tensor(&idx, device)?;
+        let idx_mapping = self.idx_mapping.put(&idx, &[num_reqs])?;
         let cu_num_logits = starts(entries.iter().map(|e| e.num_drafts + NEW_SAMPLED))?;
-        let cu_num_logits_gpu = Tensor::from_slice(&cu_num_logits, &[num_reqs + 1], device)?;
+        let cu_num_logits_gpu = (self.cu_num_logits).put(&cu_num_logits, &[num_reqs + 1])?;
         let num_rows = i64::from(cu_num_logits[entries.len()]);
         let mut query_starts = starts(entries.iter().map(|e| e.num_tokens))?;
         query_starts.resize(self.max_num_reqs + 1, query_starts[entries.len()]);
-        let len = len_i64(query_starts.len())?;
-        ops::copy_(
-            &self.query_start_loc,
-            &Tensor::from_slice(&query_starts, &[len], device)?,
-            false,
-        )?;
+        self.query_start_loc.write(&query_starts)?;
 
         let idx_mapping_arg = TritonArg::Tensor(&idx_mapping);
         let query_start_loc = TritonArg::Tensor(&self.query_start_loc);

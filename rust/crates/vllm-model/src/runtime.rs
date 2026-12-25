@@ -147,6 +147,12 @@ impl Runtime {
             .map(str::to_owned)
     }
 
+    /// The cache directories of the Triton variants launched so far (for
+    /// tests).
+    pub fn launched_triton_variants(&self) -> Vec<String> {
+        self.triton.launched_variants()
+    }
+
     /// `function[grid](*args)` with the variant in `cache_dir`
     /// ([`Runtime::triton_variant`]), whatever these arguments would select.
     pub fn triton_in_variant(

@@ -22,13 +22,15 @@ use vllm_loader::Checkpoint;
 use vllm_model::gdn::{GdnDims, GdnMetadata, GdnRequest, GdnState};
 use vllm_model::humming::{HummingDispatch, HummingKernels, WeightRepack};
 use vllm_model::model::{
-    LayerCache, MixerCache, ModelStep, TextModel, LOGITS_PROCESSOR, TEXT_MODEL,
+    LayerCache, MixerCache, ModelStep, StepTokens, TextModel, LOGITS_PROCESSOR, TEXT_MODEL,
 };
 use vllm_model::ngram::{ngram_context, ngram_eos_token_id};
 use vllm_model::pages::Pages;
 use vllm_model::ple::{PleDims, PleMetadata, PleRequest, PleState};
-use vllm_model::qsa::{KvCacheDtype, QsaCache, QsaCacheLayout, QsaDims, QsaMetadata, QsaRequest};
-use vllm_model::rope::text_rope_positions;
+use vllm_model::qsa::{
+    KvCacheDtype, QsaBuffers, QsaCache, QsaCacheLayout, QsaDims, QsaMetadata, QsaRequest,
+};
+use vllm_model::rope::RopeBuffer;
 use vllm_model::sampler::gumbel_sample;
 use vllm_model::{ops, LayerType, ModelWeights, Runtime, TextConfig, TpRank};
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
@@ -192,6 +194,15 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
         tokens: Vec::new(),
         problems: Vec::new(),
     };
+    let embed_buffers = model.embed_buffers(MAX_NUM_TOKENS, device).unwrap();
+    let rope = RopeBuffer::new(MAX_NUM_TOKENS, device).unwrap();
+    let qsa_dims = QsaDims::new(config, tp).unwrap();
+    let qsa_pages = qsa_layout(3)
+        .compressed_pages(&qsa_dims, PAGE_BYTES)
+        .unwrap();
+    let qsa_buffers =
+        QsaBuffers::new(1, MAX_NUM_TOKENS, QSA_TABLE_WIDTH, &qsa_pages, device).unwrap();
+    let slot = |block: i32| Tensor::from_slice(&[block], &[1], device).unwrap();
     let mut num_computed_tokens = 0;
     for (step, ids) in STEPS.into_iter().zip(&step_ids) {
         let query_len = ids.len() as i64;
@@ -202,27 +213,25 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
 
         let gdn_meta: Vec<GdnMetadata> = GDN_BLOCKS
             .iter()
-            .map(|&state_index| {
+            .map(|&block| {
                 let request = GdnRequest {
                     query_len,
                     num_computed_tokens,
                     is_prefilling: num_computed_tokens == 0,
-                    state_index,
                 };
-                GdnMetadata::new(&[request], device).unwrap()
+                GdnMetadata::new(&[request], slot(block), device).unwrap()
             })
             .collect();
         let ple_meta = PleMetadata::new(
             &[PleRequest {
                 query_len,
                 num_computed_tokens,
-                state_index: PLE_BLOCK,
             }],
+            &slot(PLE_BLOCK),
             device,
         )
         .unwrap();
         assert_eq!(ple_meta.is_decode(), decode);
-        let qsa_dims = QsaDims::new(config, tp).unwrap();
         let qsa_meta = QsaMetadata::new(
             &[QsaRequest {
                 query_len,
@@ -232,16 +241,12 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
             }],
             &qsa_layout(3),
             &qsa_dims,
-            &qsa_layout(3)
-                .compressed_pages(&qsa_dims, PAGE_BYTES)
-                .unwrap(),
-            QSA_TABLE_WIDTH,
-            device,
+            &qsa_pages,
+            &qsa_buffers,
         )
         .unwrap();
         assert_eq!(qsa_meta.is_decode(), decode);
-        let positions =
-            text_rope_positions(num_computed_tokens, query_len, MAX_NUM_TOKENS, device).unwrap();
+        let positions = rope.put_text(num_computed_tokens, query_len).unwrap();
         // Qwen4ExpModelState.prepare_inputs: one request; its n-gram context
         // is the request's tokens before the step.
         let ids32: Vec<i32> = ids.iter().map(|&t| i32::try_from(t).unwrap()).collect();
@@ -251,16 +256,20 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
             ngram_context(&all_tokens, num_computed_tokens as usize, context_len, eos).unwrap();
         let ngram_context = Tensor::from_slice(&context, &[1, context_len as i64], device).unwrap();
 
-        let inputs = ModelStep {
+        let tokens = StepTokens {
             input_ids: &input_ids,
             query_start_loc: &query_start_loc,
             ngram_context: &ngram_context,
+            images: &[],
+        };
+        let embeds = model.embed(&rt, &comm, &tokens, &embed_buffers).unwrap();
+        let inputs = ModelStep {
+            embeds: &embeds,
             positions: &positions,
             gdn: &gdn_meta,
             ple: Some(&ple_meta),
             qsa: Some(&qsa_meta),
             dcp: None,
-            images: &[],
         };
         let hidden = model
             .forward(&rt, &comm, &caches, &inputs)

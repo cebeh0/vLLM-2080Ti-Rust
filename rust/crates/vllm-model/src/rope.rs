@@ -22,7 +22,7 @@
 //! buffer of prompt positions, a row per slot that nothing clears, and gets
 //! what an earlier, longer prompt left there ([`SlotPositions`]).
 
-use vllm_sys::{Device, Error, Result, Tensor};
+use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use crate::ops;
 
@@ -186,37 +186,49 @@ impl StepPositions {
     pub fn rows(&self) -> &[Vec<i64>; DIMS] {
         &self.rows
     }
-
-    /// The positions as the model sees them: the int64 `[3, n]` view of
-    /// `RopeState.positions` (`[3, max_num_tokens + 1]`). The view's row
-    /// stride is part of the kernels' specialization.
-    pub fn to_tensor(&self, max_num_tokens: i64, device: Device) -> Result<Tensor> {
-        let num_tokens = self.rows[0].len() as i64;
-        if num_tokens <= 0 || num_tokens > max_num_tokens {
-            return Err(Error::new(format!(
-                "{num_tokens} positions in a buffer of {max_num_tokens}"
-            )));
-        }
-        let columns = max_num_tokens + 1;
-        let mut buffer = vec![0i64; DIMS * columns as usize];
-        for (to, from) in buffer.chunks_mut(columns as usize).zip(&self.rows) {
-            to[..from.len()].copy_from_slice(from);
-        }
-        let buffer = Tensor::from_slice(&buffer, &[DIMS as i64, columns], device)?;
-        ops::slice(&buffer, 1, Some(0), Some(num_tokens))
-    }
 }
 
-/// The positions of a step of one request of text alone.
-pub fn text_rope_positions(
-    first: i64,
-    num_tokens: i64,
+/// `RopeState.positions`: the buffer the model reads a step's positions from.
+#[derive(Debug)]
+pub struct RopeBuffer {
+    /// int64 `[3, max_num_tokens + 1]`.
+    positions: Tensor,
     max_num_tokens: i64,
-    device: Device,
-) -> Result<Tensor> {
-    let mut positions = StepPositions::default();
-    RequestPositions::text().extend(first, num_tokens, &mut positions);
-    positions.to_tensor(max_num_tokens, device)
+}
+
+impl RopeBuffer {
+    pub fn new(max_num_tokens: i64, device: Device) -> Result<Self> {
+        let sizes = [DIMS as i64, max_num_tokens + 1];
+        Ok(Self {
+            positions: ops::full(&sizes, 0.0, DType::I64, device)?,
+            max_num_tokens,
+        })
+    }
+
+    /// Writes the positions of a step and returns them as the model sees
+    /// them: the int64 `[3, n]` view of the buffer. The view's row stride is
+    /// part of the kernels' specialization.
+    pub fn put(&self, step: &StepPositions) -> Result<Tensor> {
+        let num_tokens = step.rows[0].len() as i64;
+        if num_tokens <= 0 || num_tokens > self.max_num_tokens {
+            return Err(Error::new(format!(
+                "{num_tokens} positions in a buffer of {}",
+                self.max_num_tokens
+            )));
+        }
+        let view = ops::narrow(&self.positions, 1, 0, num_tokens)?;
+        for (dim, row) in (0..).zip(&step.rows) {
+            ops::select(&view, 0, dim)?.write(row)?;
+        }
+        Ok(view)
+    }
+
+    /// The positions of a step of one request of text alone.
+    pub fn put_text(&self, first: i64, num_tokens: i64) -> Result<Tensor> {
+        let mut positions = StepPositions::default();
+        RequestPositions::text().extend(first, num_tokens, &mut positions);
+        self.put(&positions)
+    }
 }
 
 #[cfg(test)]
@@ -296,18 +308,20 @@ mod tests {
 
     #[test]
     fn a_step_has_positions_for_as_many_tokens_as_the_buffer() {
-        let tensor = |tokens| {
-            let mut step = StepPositions::default();
-            RequestPositions::text().extend(3, tokens, &mut step);
-            step.to_tensor(4, Device::Cpu)
-        };
-        for tokens in [1, 4] {
-            let tensor = tensor(tokens).unwrap();
+        let buffer = RopeBuffer::new(4, Device::Cpu).unwrap();
+        for tokens in [4, 1] {
+            let tensor = buffer.put_text(3, tokens).unwrap();
             assert_eq!(tensor.sizes().unwrap(), [3, tokens]);
             assert_eq!(tensor.strides().unwrap(), [5, 1]);
+            assert_eq!(
+                tensor.data_ptr().unwrap(),
+                buffer.positions.data_ptr().unwrap()
+            );
+            let row: Vec<i64> = (3..3 + tokens).collect();
+            assert_eq!(tensor.to_vec::<i64>().unwrap(), row.repeat(3));
         }
         for tokens in [0, 5, 6] {
-            assert!(tensor(tokens).is_err(), "{tokens}");
+            assert!(buffer.put_text(3, tokens).is_err(), "{tokens}");
         }
     }
 }

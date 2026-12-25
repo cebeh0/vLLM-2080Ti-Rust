@@ -14,9 +14,10 @@ use std::collections::BTreeMap;
 
 use vllm_loader::{Checkpoint, SafetensorsFile};
 use vllm_sys::triton::{TritonArg, TritonOptions};
-use vllm_sys::{DType, Error, Result, Tensor};
+use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use crate::runtime::{cdiv, grid_dim, Runtime};
+use crate::step_buffer::StepBuffer;
 use crate::weights::{PleWeights, CKPT};
 use crate::TextConfig;
 
@@ -266,21 +267,20 @@ impl<'w, 'c> NgramEmbedding<'w, 'c> {
         Ok(out)
     }
 
-    /// `stage_checkpoint_rows` and `staged_rows`: the step's float8_e4m3fn
-    /// embeddings `[tokens, ple_embed_dim]`, the module's output.
-    pub fn lookup(
-        &self,
-        rt: &Runtime,
-        input_ids: &Tensor,
-        query_start_loc: &Tensor,
-        ngram_context: &Tensor,
-    ) -> Result<Tensor> {
-        let ids = self.ids(rt, input_ids, query_start_loc, ngram_context)?;
+    /// The staging buffer of the module's rows for steps of up to
+    /// `max_num_tokens` tokens.
+    pub fn buffer(&self, max_num_tokens: i64, device: Device) -> Result<StepBuffer> {
+        StepBuffer::new(max_num_tokens * self.embed_dim, DType::F8E4M3, device)
+    }
+
+    /// `stage_checkpoint_rows` and `staged_rows`: the float8_e4m3fn
+    /// embeddings `[tokens, ple_embed_dim]` of the step's `ids`
+    /// ([`NgramEmbedding::ids`]) in `buffer`, the module's output. The host
+    /// waits for the ids.
+    pub fn stage(&self, rt: &Runtime, ids: &Tensor, buffer: &StepBuffer) -> Result<Tensor> {
         let tokens = ids.sizes()?[0];
-        // The host read waits for the ids (the copy synchronizes).
         let rows = self.table.read(&ids.to_vec::<i64>()?)?;
-        let embeddings =
-            Tensor::from_bytes(&rows, &[tokens, self.embed_dim], DType::F8E4M3, rt.device())?;
+        let embeddings = buffer.put_bytes(&rows, &[tokens, self.embed_dim])?;
         if rt.observing() {
             rt.observe(&self.name, &[&embeddings])?;
         }

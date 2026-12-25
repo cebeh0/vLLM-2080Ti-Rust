@@ -25,7 +25,7 @@ mod common;
 use std::path::Path;
 
 use serde_json::Value;
-use vllm_model::qsa::{KvCacheDtype, QsaMetadata, QsaRequest};
+use vllm_model::qsa::{KvCacheDtype, QsaBuffers, QsaMetadata, QsaRequest};
 use vllm_model::{TextConfig, TpRank};
 use vllm_runner::kv_cache::{GroupRole, KvLayout, KvPlan, KvSettings, MixerPlacement};
 use vllm_runner::route::{FP8_KV, SIM_TP4};
@@ -245,18 +245,21 @@ fn slot_mappings_match_the_reference_kernel() {
                 "TP{world} DCP{dcp} rank {tp_rank}, {}",
                 step["name"].as_str().unwrap()
             );
+            let query_len = int(&step["query_len"]);
+            let pages = layout.qsa_compressed_pages().unwrap();
+            let buffers =
+                QsaBuffers::new(1, query_len, layout.table_width, &pages, Device::Cpu).unwrap();
             let meta = QsaMetadata::new(
                 &[QsaRequest {
-                    query_len: int(&step["query_len"]),
+                    query_len,
                     num_computed_tokens: int(&step["num_computed_tokens"]),
                     blocks: &blocks,
                     ring_block,
                 }],
                 layout.qsa_layout().unwrap(),
                 layout.qsa_dims(),
-                &layout.qsa_compressed_pages().unwrap(),
-                layout.table_width,
-                Device::Cpu,
+                &pages,
+                &buffers,
             )
             .unwrap();
             assert_eq!(meta.dcp(), (layout.dcp_size, layout.dcp_rank), "{what}");

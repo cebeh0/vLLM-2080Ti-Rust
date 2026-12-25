@@ -44,6 +44,7 @@ use crate::linear::Linear;
 use crate::ops;
 use crate::pages::Pages;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
+use crate::step_buffer::StepSignature;
 use crate::weights::{GdnWeights, TpRank, PARAM_DTYPE};
 
 const CAUSAL_CONV1D_FWD: &str =
@@ -286,11 +287,6 @@ pub struct GdnRequest {
     pub num_computed_tokens: i64,
     /// Whether the request is still in its prompt (`is_prefilling`).
     pub is_prefilling: bool,
-    /// The request's state slot in this layer's KV-cache group: the first
-    /// entry of its block table there. Not read when the caller places the
-    /// state slots ([`GdnMetadata::with_state_indices`],
-    /// [`GdnMetadata::with_drafts`]).
-    pub state_index: i32,
 }
 
 impl GdnRequest {
@@ -486,24 +482,12 @@ fn check_requests(requests: &[GdnRequest]) -> Result<()> {
 }
 
 impl GdnMetadata {
-    /// The metadata of a step without speculative decoding, its state
-    /// indices in a new tensor.
-    pub fn new(requests: &[GdnRequest], device: Device) -> Result<Self> {
-        let indices: Vec<i32> = requests.iter().map(|r| r.state_index).collect();
-        let state_indices = Tensor::from_slice(&indices, &[indices.len() as i64], device)?;
-        Self::with_state_indices(requests, state_indices, device)
-    }
-
-    /// The metadata of a step without drafts whose state indices the caller
-    /// placed: `state_indices` is int32 `[requests]` in batch order, in
-    /// align mode a view of the aligned state-index buffer
-    /// (`mamba_aligned_state_indices`), whose offset is part of the
-    /// kernels' specialization.
-    pub fn with_state_indices(
-        requests: &[GdnRequest],
-        state_indices: Tensor,
-        device: Device,
-    ) -> Result<Self> {
+    /// The metadata of a step without drafts. `state_indices` is int32
+    /// `[requests]`: each request's state slot in this layer's KV-cache
+    /// group, the first entry of its block table there; in align mode a view
+    /// of the aligned state-index buffer (`mamba_aligned_state_indices`),
+    /// whose offset is part of the kernels' specialization.
+    pub fn new(requests: &[GdnRequest], state_indices: Tensor, device: Device) -> Result<Self> {
         check_requests(requests)?;
         let num_reqs = requests.len() as i64;
         if state_indices.sizes()? != [num_reqs] || state_indices.dtype()? != DType::I32 {
@@ -540,7 +524,7 @@ impl GdnMetadata {
         step.check("GDN", requests.len())?;
         let verify_rows = rows_of(step.verifies, true);
         if verify_rows.is_empty() {
-            return Self::with_state_indices(requests, step.first_slots()?, device);
+            return Self::new(requests, step.first_slots()?, device);
         }
         let query_lens: Vec<i64> = requests.iter().map(|r| r.query_len).collect();
         let slots = step.state_slots.sizes()?[1];
@@ -550,22 +534,24 @@ impl GdnMetadata {
                 query_lens[r]
             )));
         }
-        let starts = query_starts(verify_rows.iter().map(|&r| query_lens[r]))?;
-        let query_start_loc = Tensor::from_slice(&starts, &[starts.len() as i64], device)?;
         let num_tokens = query_lens.iter().sum();
         if verify_rows.len() == requests.len() {
+            // Nothing here is a new tensor: a graph of the step finds its
+            // metadata where the caller keeps it.
             return Ok(Self {
                 num_tokens,
                 batch: GdnBatch::Verify {
                     verify: VerifyMetadata {
                         state_slots: step.state_slots.shallow_clone()?,
-                        query_start_loc,
+                        query_start_loc: step.all_starts()?,
                         num_accepted: step.num_accepted.shallow_clone()?,
                     },
                     beside: None,
                 },
             });
         }
+        let starts = query_starts(verify_rows.iter().map(|&r| query_lens[r]))?;
+        let query_start_loc = Tensor::from_slice(&starts, &[starts.len() as i64], device)?;
         let other_rows = rows_of(step.verifies, false);
         let others: Vec<GdnRequest> = other_rows.iter().map(|&r| requests[r]).collect();
         // One tensor: the other requests' tokens, then those to verify
@@ -595,6 +581,23 @@ impl GdnMetadata {
 
     pub fn num_tokens(&self) -> i64 {
         self.num_tokens
+    }
+
+    /// Adds the metadata to the step's signature. False for a step with a
+    /// request that verifies no drafts: no graph runs it.
+    pub(crate) fn sign(&self, signature: &mut StepSignature) -> Result<bool> {
+        let GdnBatch::Verify {
+            verify,
+            beside: None,
+        } = &self.batch
+        else {
+            return Ok(false);
+        };
+        signature.number("GDN tokens", self.num_tokens);
+        signature.tensor("GDN state slots", &verify.state_slots)?;
+        signature.tensor("GDN query starts", &verify.query_start_loc)?;
+        signature.tensor("GDN accepted tokens", &verify.num_accepted)?;
+        Ok(true)
     }
 
     /// Whether the step has prefill requests (the core's prefill path).
@@ -1586,7 +1589,6 @@ mod tests {
             query_len,
             num_computed_tokens,
             is_prefilling,
-            state_index: 1,
         };
         assert!(r(28, 0, true).is_prefill());
         assert!(r(4096, 4096, true).is_prefill());
@@ -1602,7 +1604,6 @@ mod tests {
             query_len,
             num_computed_tokens,
             is_prefilling,
-            state_index: 1,
         };
         // multi-short step 2: one decode, two prompts.
         assert_eq!(

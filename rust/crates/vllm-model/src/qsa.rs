@@ -51,6 +51,7 @@ use crate::linear::{Linear, LinearWeight};
 use crate::ops;
 use crate::pages::Pages;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
+use crate::step_buffer::{StepBuffer, StepSignature};
 use crate::weights::{QsaWeights, TpRank, PARAM_DTYPE};
 
 const FUSED_QK_NORM_ROPE_GATE: &str =
@@ -652,6 +653,58 @@ pub struct QsaMetadata {
     visible_blocks: Tensor,
 }
 
+/// The buffers of the QSA metadata: the runner's block tables and slot
+/// mappings (`InputBuffers.block_tables`, `slot_mappings`) and those of
+/// `Qwen4ExpQSAMetadataBuilder`, which hold a step of
+/// `max_num_batched_tokens`.
+#[derive(Debug)]
+pub struct QsaBuffers {
+    /// Columns of the main group's block table, and of the indexer's page
+    /// table.
+    table_width: i64,
+    compressed_width: i64,
+    block_table: StepBuffer,
+    compressed_table: StepBuffer,
+    ring_block_table: StepBuffer,
+    query_start_loc: StepBuffer,
+    slot_mapping: StepBuffer,
+    token_to_req: StepBuffer,
+    logical_positions: StepBuffer,
+    ring_slots: StepBuffer,
+    compressed_slots: StepBuffer,
+    visible_blocks: StepBuffer,
+}
+
+impl QsaBuffers {
+    /// Room for steps of `max_num_reqs` requests and `max_num_tokens` tokens
+    /// with block tables of `block_table_width` columns.
+    pub fn new(
+        max_num_reqs: i64,
+        max_num_tokens: i64,
+        block_table_width: i64,
+        compressed: &CompressedPages,
+        device: Device,
+    ) -> Result<Self> {
+        let compressed_width = block_table_width * compressed.per_block;
+        let buffer = |len, dtype| StepBuffer::new(len, dtype, device);
+        let of_tokens = |dtype| buffer(max_num_tokens, dtype);
+        Ok(Self {
+            table_width: block_table_width,
+            compressed_width,
+            block_table: buffer(max_num_reqs * block_table_width, DType::I32)?,
+            compressed_table: buffer(max_num_reqs * compressed_width, DType::I32)?,
+            ring_block_table: buffer(max_num_reqs, DType::I32)?,
+            query_start_loc: buffer(max_num_reqs + 1, DType::I32)?,
+            slot_mapping: of_tokens(DType::I64)?,
+            token_to_req: of_tokens(DType::I32)?,
+            logical_positions: of_tokens(DType::I64)?,
+            ring_slots: of_tokens(DType::I64)?,
+            compressed_slots: of_tokens(DType::I64)?,
+            visible_blocks: of_tokens(DType::I32)?,
+        })
+    }
+}
+
 /// What speculative decoding changes in the QSA metadata of a step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QsaDrafts {
@@ -664,24 +717,16 @@ pub struct QsaDrafts {
 }
 
 impl QsaMetadata {
-    /// The metadata of a step without speculative decoding.
+    /// The metadata of a step without speculative decoding. Its tensors are
+    /// views of `buffers`.
     pub fn new(
         requests: &[QsaRequest<'_>],
         layout: &QsaCacheLayout,
         dims: &QsaDims,
         compressed: &CompressedPages,
-        block_table_width: i64,
-        device: Device,
+        buffers: &QsaBuffers,
     ) -> Result<Self> {
-        Self::build(
-            requests,
-            layout,
-            dims,
-            compressed,
-            block_table_width,
-            None,
-            device,
-        )
+        Self::build(requests, layout, dims, compressed, None, buffers)
     }
 
     /// The metadata of a step with speculative decoding.
@@ -690,19 +735,10 @@ impl QsaMetadata {
         layout: &QsaCacheLayout,
         dims: &QsaDims,
         compressed: &CompressedPages,
-        block_table_width: i64,
         drafts: QsaDrafts,
-        device: Device,
+        buffers: &QsaBuffers,
     ) -> Result<Self> {
-        Self::build(
-            requests,
-            layout,
-            dims,
-            compressed,
-            block_table_width,
-            Some(drafts),
-            device,
-        )
+        Self::build(requests, layout, dims, compressed, Some(drafts), buffers)
     }
 
     fn build(
@@ -710,15 +746,14 @@ impl QsaMetadata {
         layout: &QsaCacheLayout,
         dims: &QsaDims,
         compressed: &CompressedPages,
-        block_table_width: i64,
         drafts: Option<QsaDrafts>,
-        device: Device,
+        buffers: &QsaBuffers,
     ) -> Result<Self> {
         if requests.is_empty() {
             return Err(Error::new("QSA step without requests"));
         }
-        let width = usize::try_from(block_table_width)
-            .map_err(|_| Error::new(format!("block table width {block_table_width}")))?;
+        let width = usize::try_from(buffers.table_width)
+            .map_err(|_| Error::new(format!("block table width {}", buffers.table_width)))?;
         let (block_size, ring, ratio) = (layout.block_size, layout.ring_size, dims.compress_ratio);
         let num_reqs = requests.len() as i64;
         let mut tables = Vec::with_capacity(requests.len() * width);
@@ -815,23 +850,50 @@ impl QsaMetadata {
             num_decodes: num_decodes as i64,
             num_decode_tokens,
             decode_query_len,
-            block_table: Tensor::from_slice(&tables, &[num_reqs, block_table_width], device)?,
-            compressed_table: Tensor::from_slice(
-                &compressed_tables,
-                &[num_reqs, block_table_width * compressed.per_block],
-                device,
-            )?,
-            slot_mapping: Tensor::from_slice(&slots, &[n], device)?,
+            block_table: (buffers.block_table).put(&tables, &[num_reqs, buffers.table_width])?,
+            compressed_table: (buffers.compressed_table)
+                .put(&compressed_tables, &[num_reqs, buffers.compressed_width])?,
+            slot_mapping: buffers.slot_mapping.put(&slots, &[n])?,
             dcp_size: layout.dcp_size,
             dcp_rank: layout.dcp_rank,
-            token_to_req: Tensor::from_slice(&token_to_req, &[n], device)?,
-            query_start_loc: Tensor::from_slice(&query_start_loc, &[num_reqs + 1], device)?,
-            logical_positions: Tensor::from_slice(&logical, &[n], device)?,
-            ring_block_table: Tensor::from_slice(&ring_blocks, &[num_reqs, 1], device)?,
-            ring_slots: Tensor::from_slice(&ring_slots, &[n], device)?,
-            compressed_slots: Tensor::from_slice(&compressed_slots, &[n], device)?,
-            visible_blocks: Tensor::from_slice(&visible, &[n], device)?,
+            token_to_req: buffers.token_to_req.put(&token_to_req, &[n])?,
+            query_start_loc: (buffers.query_start_loc).put(&query_start_loc, &[num_reqs + 1])?,
+            logical_positions: buffers.logical_positions.put(&logical, &[n])?,
+            ring_block_table: (buffers.ring_block_table).put(&ring_blocks, &[num_reqs, 1])?,
+            ring_slots: buffers.ring_slots.put(&ring_slots, &[n])?,
+            compressed_slots: buffers.compressed_slots.put(&compressed_slots, &[n])?,
+            visible_blocks: buffers.visible_blocks.put(&visible, &[n])?,
         })
+    }
+
+    /// Adds the metadata to the step's signature. False for a step that is
+    /// not all decodes: no graph runs it. The longest request
+    /// (`max_seq_len`) is no part of it, since only the scores of a prefill
+    /// depend on it.
+    pub(crate) fn sign(&self, signature: &mut StepSignature) -> Result<bool> {
+        if !self.is_decode() {
+            return Ok(false);
+        }
+        signature.number("QSA tokens", self.num_tokens);
+        signature.number("QSA requests", self.num_decodes);
+        signature.number("QSA tokens per request", self.decode_query_len);
+        signature.number("QSA longest query", self.max_query_len);
+        signature.number("QSA longest decode", self.max_decode_query_len);
+        for (name, tensor) in [
+            ("QSA block table", &self.block_table),
+            ("QSA page table", &self.compressed_table),
+            ("QSA slots", &self.slot_mapping),
+            ("QSA requests of the tokens", &self.token_to_req),
+            ("QSA query starts", &self.query_start_loc),
+            ("QSA positions", &self.logical_positions),
+            ("QSA ring blocks", &self.ring_block_table),
+            ("QSA ring slots", &self.ring_slots),
+            ("QSA compressed slots", &self.compressed_slots),
+            ("QSA visible blocks", &self.visible_blocks),
+        ] {
+            signature.tensor(name, tensor)?;
+        }
+        Ok(true)
     }
 
     pub fn num_tokens(&self) -> i64 {

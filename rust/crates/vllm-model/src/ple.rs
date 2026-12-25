@@ -22,6 +22,7 @@ use crate::drafts::{gather_rows, query_starts, rows_of, tokens_of, DraftStep};
 use crate::ops;
 use crate::pages::Pages;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
+use crate::step_buffer::StepSignature;
 use crate::weights::{PleWeights, PARAM_DTYPE};
 use crate::TextConfig;
 
@@ -143,9 +144,6 @@ fn is_decode(query_len: i64, num_computed_tokens: i64) -> bool {
 pub struct PleRequest {
     pub query_len: i64,
     pub num_computed_tokens: i64,
-    /// The request's conv-state slot (its block in the PLE layer's group).
-    /// Not read by [`PleMetadata::with_drafts`].
-    pub state_index: i32,
 }
 
 /// The leading decodes of a batch in the short-conv builder's split
@@ -284,12 +282,20 @@ fn unverified_parts(
 
 impl PleMetadata {
     /// The metadata of a step without speculative decoding over its
-    /// requests in batch order.
-    pub fn new(requests: &[PleRequest], device: Device) -> Result<Self> {
+    /// requests in batch order, whose conv-state slots (their blocks in the
+    /// PLE layer's group) are `state_indices`, int32 `[requests]`.
+    pub fn new(requests: &[PleRequest], state_indices: &Tensor, device: Device) -> Result<Self> {
         check_requests(requests)?;
-        let indices: Vec<i32> = requests.iter().map(|r| r.state_index).collect();
-        let state_indices = Tensor::from_slice(&indices, &[indices.len() as i64], device)?;
-        Self::unverified(requests, &state_indices, device)
+        if state_indices.sizes()? != [requests.len() as i64] || state_indices.dtype()? != DType::I32
+        {
+            return Err(Error::new(format!(
+                "PLE state indices {:?} {:?} for {} requests",
+                state_indices.sizes()?,
+                state_indices.dtype()?,
+                requests.len()
+            )));
+        }
+        Self::unverified(requests, state_indices, device)
     }
 
     /// `_build_non_spec_metadata`: the leading decodes, then the prefills.
@@ -331,8 +337,7 @@ impl PleMetadata {
         let num_tokens = query_lens.iter().sum();
         let starts = query_starts(verify_rows.iter().map(|&r| query_lens[r]))?;
         let verified = i64::from(*starts.last().unwrap_or(&0));
-        let query_start_loc = Tensor::from_slice(&starts, &[starts.len() as i64], device)?;
-        let spec = |tokens, state_indices, num_accepted| ConvPart {
+        let spec = |tokens, state_indices, query_start_loc, num_accepted| ConvPart {
             mode: ConvMode::Spec,
             num_tokens: verified,
             tokens,
@@ -342,10 +347,12 @@ impl PleMetadata {
             has_initial_states: None,
         };
         if verify_rows.len() == requests.len() {
-            let num_accepted = step.num_accepted.shallow_clone()?;
+            // Nothing here is a new tensor: a graph of the step finds its
+            // metadata where the caller keeps it.
+            let (starts, num_accepted) = (step.all_starts()?, step.num_accepted.shallow_clone()?);
             return Ok(Self {
                 num_tokens,
-                parts: vec![spec(PartTokens::From(0), slots, num_accepted)],
+                parts: vec![spec(PartTokens::From(0), slots, starts, num_accepted)],
             });
         }
         // The other requests by length alone: a whole prompt of one token
@@ -362,6 +369,7 @@ impl PleMetadata {
         let mut parts = vec![spec(
             PartTokens::At(ops::slice(&order, 0, None, Some(verified))?),
             gather_rows(&slots, &verify_rows, device)?,
+            Tensor::from_slice(&starts, &[starts.len() as i64], device)?,
             gather_rows(step.num_accepted, &verify_rows, device)?,
         )];
         let of =
@@ -382,6 +390,27 @@ impl PleMetadata {
             device,
         )?);
         Ok(Self { num_tokens, parts })
+    }
+
+    /// Adds the metadata to the step's signature. False for a step with a
+    /// request that verifies no drafts: no graph runs it.
+    pub(crate) fn sign(&self, signature: &mut StepSignature) -> Result<bool> {
+        let [ConvPart {
+            mode: ConvMode::Spec,
+            tokens: PartTokens::From(0),
+            state_indices,
+            query_start_loc: Some(query_start_loc),
+            num_accepted: Some(num_accepted),
+            ..
+        }] = &self.parts[..]
+        else {
+            return Ok(false);
+        };
+        signature.number("PLE tokens", self.num_tokens);
+        signature.tensor("PLE state slots", state_indices)?;
+        signature.tensor("PLE query starts", query_start_loc)?;
+        signature.tensor("PLE accepted tokens", num_accepted)?;
+        Ok(true)
     }
 
     /// Whether the step has no prefills.
@@ -708,7 +737,6 @@ mod tests {
         let r = |query_len, num_computed_tokens| PleRequest {
             query_len,
             num_computed_tokens,
-            state_index: 4,
         };
         assert_eq!(leading_decodes(&[r(1, 34), r(28, 0), r(35, 0)]), 1);
         assert_eq!(

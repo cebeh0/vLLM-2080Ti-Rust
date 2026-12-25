@@ -120,6 +120,7 @@ fn profile_requests_spread_the_step_budget() {
             ngram_eos_token_id: 0,
             ngram_context_len: 0,
             mamba_align: route.mamba_align,
+            full_graphs: route.full_graphs,
             sampler: SamplerConfig {
                 max_num_reqs: route.max_num_seqs,
                 max_model_len: route.max_model_len as usize,
