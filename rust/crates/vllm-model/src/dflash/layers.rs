@@ -40,8 +40,9 @@ const BLOCK_M: i64 = 16;
 /// The query blocks up to which the backend splits K
 /// (`seq_threshold_3D = 128 // num_heads_kv`).
 const SPLIT_K_BLOCKS: i64 = 128;
-/// `MAX_3D_QUERY_LEN`-independent bounds of FP8 the kernels take as
-/// constants although no FP8 is computed.
+/// The query tokens per request up to which it does (`MAX_3D_QUERY_LEN`).
+const SPLIT_K_QUERY_LEN: i64 = 8;
+/// The bounds of FP8, which the kernels take although they compute none.
 const FP8_RANGE: (f64, f64) = (-448.0, 448.0);
 /// `TILE_SIZE` limit of the K/V write below compute capability 9.0.
 const MAX_WRITE_TILE: i64 = 512;
@@ -429,11 +430,13 @@ impl DraftAttention<'_> {
         if BLOCK_M % queries_per_kv != 0 {
             return Err(err(format!("{queries_per_kv} query heads per K/V head")));
         }
-        // Every request has as many query tokens. More query blocks than
-        // the threshold, or than the scratch has rows, and the reference
-        // takes the kernel's 2-D form, which no route is built with.
+        // Every request has as many query tokens. With more of them, more
+        // query blocks than the threshold, or more rows than the scratch,
+        // the reference takes the kernel's 2-D form, which no route is
+        // built with.
         let blocks = n * cdiv(rows / n, block_q);
         if blocks > SPLIT_K_BLOCKS / self.kv_heads
+            || rows / n > SPLIT_K_QUERY_LEN
             || batch.scratch.max.sizes()?[0] < rows
             || batch.block_table.sizes()?[0] != n
         {
