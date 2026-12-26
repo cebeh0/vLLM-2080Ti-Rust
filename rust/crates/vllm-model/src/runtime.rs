@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use vllm_sys::triton::{TritonArg, TritonCache, TritonOptions};
-use vllm_sys::{cuda, Device, Error, Event, EventOptions, Result, Stream, Tensor};
+use vllm_sys::{cuda, library, Device, Error, Event, EventOptions, Result, Stream, Tensor};
 
 /// Receives module outputs as the forward produces them, under the
 /// reference's module path (`language_model.model.layers.0.linear_attn`, as
@@ -192,6 +192,12 @@ pub(crate) fn load_once(loaded: &LoadOnce, load: fn() -> Result<PathBuf>) -> Res
         .get_or_init(|| load().map(drop).map_err(|e| e.message().to_owned()))
         .clone()
         .map_err(Error::new)
+}
+
+/// Loads the fork's kernels for mode `fast` once per process.
+pub(crate) fn load_sm75_fork() -> Result<()> {
+    static LOADED: LoadOnce = LoadOnce::new();
+    load_once(&LOADED, library::load_sm75_fork)
 }
 
 /// `triton.cdiv(a, b)`.

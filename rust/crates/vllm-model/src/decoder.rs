@@ -120,11 +120,12 @@ impl<'w> DecoderLayer<'w> {
         }
     }
 
-    /// Mode `fast`: the prefill ways of a QSA layer and, with several ranks
+    /// Mode `fast`: the prefill ways of the mixer and, with several ranks
     /// (`--enable-hc-sp`), partial outputs of the mixer and the MoE.
     pub(crate) fn tune_sm75(&mut self, prefill: &FastPrefill, several_ranks: bool) -> Result<()> {
-        if let Mixer::Qsa(qsa) = &mut self.mixer {
-            qsa.tune_sm75(prefill.shallow_clone()?);
+        match &mut self.mixer {
+            Mixer::Gdn(gdn) => gdn.tune_sm75()?,
+            Mixer::Qsa(qsa) => qsa.tune_sm75(prefill.shallow_clone()?),
         }
         if several_ranks {
             match &mut self.mixer {

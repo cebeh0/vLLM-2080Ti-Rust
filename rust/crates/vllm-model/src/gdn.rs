@@ -14,8 +14,9 @@
 //!   `gdn_prefill_backend` `flashqla_legacy`): `causal_conv1d_fn` over all
 //!   tokens; for the prefill requests `fused_post_conv_prep`,
 //!   `gather_initial_states`, the fork's legacy FlashQLA `gdn_forward` (one
-//!   prefill) or `gdn_forward_varlen`, `scatter_states`; for the leading
-//!   decode requests of a mixed batch `rearrange_mixed_qkv` and
+//!   prefill) or `gdn_forward_varlen` (in mode `fast` those of its tuned
+//!   kernel), `scatter_states`; for the leading decode requests of a mixed
+//!   batch `rearrange_mixed_qkv` and
 //!   `fused_sigmoid_gating_delta_rule_update`.
 //! - Core of a decode-only step (`_forward_core_decode_non_spec`, packed
 //!   recurrent decode): `causal_conv1d_update` in place, then
@@ -42,7 +43,9 @@ use crate::humming::DenseDispatch;
 use crate::linear::Linear;
 use crate::ops;
 use crate::pages::Pages;
-use crate::runtime::{cdiv, grid_dim, load_once, next_power_of_2, LoadOnce, Runtime};
+use crate::runtime::{
+    cdiv, grid_dim, load_once, load_sm75_fork, next_power_of_2, LoadOnce, Runtime,
+};
 use crate::step_buffer::StepSignature;
 use crate::weights::{GdnWeights, TpRank, PARAM_DTYPE};
 
@@ -65,9 +68,30 @@ const LAYER_NORM_FWD: &str =
 
 /// The legacy FlashQLA prefill of one request
 /// (`chunk_gated_delta_rule_fwd_legacy`) and of several
-/// (`chunk_gated_delta_rule_fwd_legacy_varlen`).
-const FLASHQLA_GDN_FORWARD: &str = "sm75_flashqla::gdn_forward";
-const FLASHQLA_GDN_FORWARD_VARLEN: &str = "sm75_flashqla::gdn_forward_varlen";
+/// (`chunk_gated_delta_rule_fwd_legacy_varlen`), with the extension that
+/// `_load_ext` of `vllm_sm75_flashqla` picks for them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PrefillOps {
+    one: &'static str,
+    several: &'static str,
+}
+
+/// `flash_qla_legacy_gdn`: the kernel with four state columns per half warp.
+const FLASHQLA_GDN: PrefillOps = PrefillOps {
+    one: "sm75_flashqla::gdn_forward",
+    several: "sm75_flashqla::gdn_forward_varlen",
+};
+/// `qwen4_sm75_gdn`: the one with a single column, for
+/// `VLLM_QWEN4_SM75_TUNING=1` (mode `fast`). It computes the same sums in the
+/// same order, faster.
+const TUNED_GDN: PrefillOps = PrefillOps {
+    one: "sm75_fork::gdn_forward",
+    several: "sm75_fork::gdn_forward_varlen",
+};
+
+/// What an observer of the [`Runtime`] sees when a layer prefilled by the
+/// kernel of `fast`.
+pub const TUNED_GDN_PREFILL: &str = "gdn.tuned_prefill";
 
 /// `PAD_SLOT_ID` and `NULL_BLOCK_ID` (`v1/attention/backends/utils.py`):
 /// padded conv programs and the null block of the block tables.
@@ -635,6 +659,7 @@ pub struct GdnLayer<'w> {
     scale: f64,
     /// Whether the forward sums its output over the ranks.
     reduce_results: bool,
+    prefill_ops: PrefillOps,
 }
 
 impl<'w> GdnLayer<'w> {
@@ -672,6 +697,7 @@ impl<'w> GdnLayer<'w> {
         }
         Ok(Self {
             reduce_results: true,
+            prefill_ops: FLASHQLA_GDN,
             name,
             w,
             in_proj_qkvz: Linear::new(&w.in_proj_qkvz, dense, rt)?,
@@ -703,6 +729,13 @@ impl<'w> GdnLayer<'w> {
     /// output and leaves the sum over the ranks to its caller.
     pub(crate) fn leave_partial(&mut self) {
         self.reduce_results = false;
+    }
+
+    /// Mode `fast`: prefills by the kernel of `VLLM_QWEN4_SM75_TUNING=1`.
+    pub(crate) fn tune_sm75(&mut self) -> Result<()> {
+        load_sm75_fork()?;
+        self.prefill_ops = TUNED_GDN;
+        Ok(())
     }
 
     /// `forward_cuda(hidden_states)`: `[rows, hidden]` in, the all-reduced
@@ -919,11 +952,11 @@ impl<'w> GdnLayer<'w> {
         ];
         // One prefill (cu_seqlens of two entries): the dense kernel.
         let results = if p.num_prefills == 1 {
-            ops::call_tensors(FLASHQLA_GDN_FORWARD, "", &common)?
+            ops::call_tensors(self.prefill_ops.one, "", &common)?
         } else {
             let mut args = common.to_vec();
             args.push(Arg::Tensor(&p.prefill_query_start_loc));
-            ops::call_tensors(FLASHQLA_GDN_FORWARD_VARLEN, "", &args)?
+            ops::call_tensors(self.prefill_ops.several, "", &args)?
         };
         let [output, final_state] = results.as_slice() else {
             return Err(Error::new(
@@ -931,6 +964,9 @@ impl<'w> GdnLayer<'w> {
             ));
         };
         self.observe(rt, "chunk_gated_delta_rule", &[output, final_state])?;
+        if rt.observing() && self.prefill_ops == TUNED_GDN {
+            rt.observe(TUNED_GDN_PREFILL, &[])?;
+        }
 
         scatter_states(rt, &state.ssm, final_state, &p.prefill_state_indices)?;
         // torch.cat([decode_out, prefill_out], dim=1) with leading decodes

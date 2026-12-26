@@ -144,7 +144,9 @@ target_compile_features(vllm_sm75_fork PRIVATE cxx_std_20)
 target_compile_options(vllm_sm75_fork PRIVATE -Wall -Wextra -Werror ${VLLM_TORCH_CXX_FLAGS})
 target_link_libraries(vllm_sm75_fork PRIVATE ${TORCH_LIBRARIES} CUDA::cudart)
 # Fails the link if the cut-down sources still reference Python.
-target_link_options(vllm_sm75_fork PRIVATE -Wl,--no-undefined)
+# gdn_checkpoints.cu asks the environment for the warps per block; the launcher
+# sets them for the reference, __wrap_getenv in sm75_fork_ops.cpp for the port.
+target_link_options(vllm_sm75_fork PRIVATE -Wl,--no-undefined -Wl,--wrap=getenv)
 set_target_properties(vllm_sm75_fork PROPERTIES INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib")
 install(TARGETS vllm_sm75_fork LIBRARY DESTINATION lib)
 

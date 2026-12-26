@@ -79,6 +79,7 @@ use vllm_core::{
     DraftMetricsLevel, ModelRunnerOutput, Scheduler, SchedulerOutput, SpecDecoding, StopParams,
 };
 use vllm_loader::Checkpoint;
+use vllm_model::gdn::TUNED_GDN_PREFILL;
 use vllm_model::model::{MixerCache, EMBED_TOKENS};
 use vllm_model::qsa_prefill::{CUBLAS_INDEXER, PAGED_WMMA, SHORT_PREFILL};
 use vllm_model::{ops, Runtime, TextConfig, TpRank};
@@ -516,6 +517,19 @@ fn sample_event(run: &str, scenario: &str, rank: usize, step: usize, kind: &str)
     event
 }
 
+/// Whether the extension for `VLLM_QWEN4_SM75_TUNING=1` computed the GDN
+/// prefills of a rank's step in the reference.
+fn recorded_tuned_gdn(run: &str, scenario: &str, rank: usize, step: usize) -> bool {
+    let path = common::tape_run_trace_dir(run)
+        .join("tape")
+        .join(scenario)
+        .join(format!("rank{rank}"))
+        .join(format!("step{step}.jsonl"));
+    // A step without modules, like one in a graph, has no such file.
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    text.contains("\"name\": \"qwen4_sm75_gdn.gdn_forward")
+}
+
 fn strings(v: &Json) -> Vec<String> {
     v.as_array()
         .unwrap_or_else(|| panic!("not a list: {v}"))
@@ -778,7 +792,7 @@ fn context_lengths(plan: &StepPlan) -> HashMap<String, i64> {
         .collect()
 }
 
-const WAYS_OF_FAST: [&str; 3] = [SHORT_PREFILL, PAGED_WMMA, CUBLAS_INDEXER];
+const WAYS_OF_FAST: [&str; 4] = [SHORT_PREFILL, PAGED_WMMA, CUBLAS_INDEXER, TUNED_GDN_PREFILL];
 
 /// The ways of `fast` that the QSA layers take in a step where a request has
 /// more tokens than one that decodes: a prompt alone up to 4,096 tokens has a
@@ -957,7 +971,7 @@ fn replay_tape(name: &str, run: DraftRun) {
             // Whether the modules of the target and of the draft model run in the
             // step as in the tape, one by one and on the same tokens.
             let compares = Rc::new(Cell::new((true, run.draft_dumps)));
-            // The ways of `fast` that the QSA layers took in the step.
+            // The ways of `fast` that the layers took in the step.
             let ways = Rc::new(RefCell::new(BTreeSet::new()));
             let (found, drafts) = setup.with_sized_runner(run.blocks, |runner, _| {
                 if runner.has_graphs() != run.route.has_graphs() {
@@ -1251,10 +1265,14 @@ fn replay_tape(name: &str, run: DraftRun) {
                             without_graph.insert("draft.model".to_owned());
                         }
                         let ways = std::mem::take(&mut *ways.borrow_mut());
-                        let expected = ways_of_fast(&step_plan, &run.route, &lengths, &decoding);
+                        let mut expected =
+                            ways_of_fast(&step_plan, &run.route, &lengths, &decoding);
+                        if recorded_tuned_gdn(run.tape, scenario, rank, k + 1) {
+                            expected.insert(TUNED_GDN_PREFILL.to_owned());
+                        }
                         if ways != expected {
                             problems.push(format!(
-                                "{what}: the QSA layers took {ways:?}, not {expected:?}"
+                                "{what}: the layers took {ways:?}, not {expected:?}"
                             ));
                         }
                         ways_taken.extend(ways);

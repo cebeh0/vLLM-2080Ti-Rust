@@ -13,11 +13,11 @@
 //!   like the Triton kernel does and leaves the same partial results.
 
 use vllm_sys::triton::{TritonArg, TritonOptions};
-use vllm_sys::{library, Arg, DType, Device, Error, Result, Stream, Tensor};
+use vllm_sys::{Arg, DType, Device, Error, Result, Stream, Tensor};
 
 use crate::ops;
 use crate::qsa::{KvCacheDtype, SparseAttention};
-use crate::runtime::{cdiv, grid_dim, load_once, next_power_of_2, LoadOnce, Runtime};
+use crate::runtime::{cdiv, grid_dim, load_sm75_fork, next_power_of_2, Runtime};
 
 const MASKED_SOFTMAX: &str = "vllm.models.qwen4_exp.nvidia.qsa_sm75_prefill._masked_softmax";
 const FILL_SELECTION_MASK: &str =
@@ -49,8 +49,7 @@ pub struct FastPrefill {
 impl FastPrefill {
     pub fn new(kv_dtype: KvCacheDtype, device: Device) -> Result<Self> {
         // The kernel of `launch_paged_wmma`.
-        static LOADED: LoadOnce = LoadOnce::new();
-        load_once(&LOADED, library::load_sm75_fork)?;
+        load_sm75_fork()?;
         Ok(Self {
             lut: byte_values(kv_dtype, device)?,
         })

@@ -18,6 +18,7 @@
 #include <torch/library.h>
 
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <vector>
@@ -43,6 +44,25 @@ void qsa_attn_wmma_launch(const at::Tensor& q, const at::Tensor& k_cache,
                           const at::Tensor& output, const at::Tensor& output_gate,
                           double softmax_scale, double output_scale, int64_t num_splits,
                           bool return_lse, const at::Tensor& lut);
+
+// The environment as the reference's launcher leaves it for this library
+// (tools/docker_runtime.sh, QWEN4_SM75_TUNING=1): two warps per block of the
+// GDN kernel unless the user exported another number; the kernel's own
+// default is eight. The linker sends the library's calls of getenv here
+// (--wrap): setenv would race with the threads of a server that read the
+// environment.
+extern "C" {
+char* __real_getenv(const char* name);
+
+__attribute__((visibility("hidden"))) char* __wrap_getenv(const char* name) {
+  static char warps[] = "2";
+  char* value = __real_getenv(name);
+  if (value == nullptr && std::strcmp(name, "VLLM_QWEN4_SM75_GDN_WARPS") == 0) {
+    return warps;
+  }
+  return value;
+}
+}
 
 namespace {
 
