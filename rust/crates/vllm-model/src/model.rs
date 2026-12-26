@@ -704,6 +704,15 @@ impl<'w, 'c> TextModel<'w, 'c> {
                 "embeddings of {tokens} rows, expected {rows}"
             )));
         }
+        // One mask for the routing of all layers.
+        let no_padding;
+        let padding = match step.padding {
+            Some(padding) => padding,
+            None => {
+                no_padding = ops::full(&[rows], 0.0, DType::Bool, embeds.device()?)?;
+                &no_padding
+            }
+        };
         let shared = (self.shares_rows)
             .then(|| SharedRows::of_step(tokens))
             .flatten();
@@ -736,7 +745,7 @@ impl<'w, 'c> TextModel<'w, 'c> {
                 ple_step,
                 wanted.then_some(&mut aux),
                 shared,
-                step.padding,
+                Some(padding),
                 &mut cores,
             )?;
         }
