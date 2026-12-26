@@ -9,7 +9,8 @@ that depends on when they arrive. So each group waits until requests that
 take every slot of the scheduler end:
   1. a prompt that fills one step and ends with its first token;
   2. while it runs, as many short prompts as there are slots. They start in
-     the next step and all end in the same one, AHEAD tokens later;
+     the next step and all end in the same one, AHEAD / slots tokens later:
+     the fewer slots, the sooner a token of each of them is there;
   3. in the meantime the chats of the group, in their order.
 From there on the scheduler decides, and the steps are the same in every run
 on the same route. The client fails if the slots come free less than MARGIN
@@ -48,7 +49,7 @@ import reference  # noqa: E402
 from image_set import QUIET, user  # noqa: E402
 
 FILLING = 2_000
-AHEAD = 480
+AHEAD = 1_920
 GAP = 0.15
 MARGIN = 0.5
 
@@ -107,7 +108,7 @@ def run_group(base: str, served: str, number: int, slots: int, chats: list) -> l
     threads = []
     # (what, its arguments, seconds until the next one)
     for target, args, gap in [(complete, (first, FILLING, 1), 0.1),
-                              *((complete, (first + i, 40, AHEAD), 0.01) for i in range(1, slots + 1)),
+                              *((complete, (first + i, 40, AHEAD // slots), 0.01) for i in range(1, slots + 1)),
                               *((one, (i,), GAP) for i in range(len(chats)))]:
         threads.append(threading.Thread(target=target, args=args))
         threads[-1].start()

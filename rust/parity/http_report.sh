@@ -18,14 +18,18 @@
 #   launcher checks  the lines of both runs that are not "ok" ("none": the
 #                    launcher has nothing to check there in this mode)
 #
+# A run that broke off is named first, with the steps it lacks: run_http.sh keeps
+# a /metrics page at the end of every step.
+#
 # Reference runs of different routes serve the passes only as long as they ran
 # the same prompts. image-groups has several requests in a step: there only runs
 # of the same route count.
 #
 # Usage: http_report.sh <run> <reference-run> [reference-run ...]
 #   Names below $RUSTPORT_BASE/parity (default base ~/rustport).
-# Exit status 0 when every comparison both runs have files for came out equal
-# (with several reference runs: spread.py instead of compare.py).
+# Exit status 0 when every run has all its steps and every comparison both runs
+# have files for came out equal (with several reference runs: spread.py instead of
+# compare.py).
 set -uo pipefail
 (( $# >= 2 )) || { echo "usage: $0 <run> <reference-run> [reference-run ...]" >&2; exit 64; }
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -53,6 +57,18 @@ same_route() {
     [[ ! -e $dir/$1 || $(route_of "$dir") != "$(route_of "$RUN")" ]] || same+=("$dir/$1")
   done
 }
+
+STEPS=(- pass-1 pass-2 answers launcher images-1 images-2 image-groups image-answers sampling)
+for dir in "$RUN" "${REFS[@]}"; do
+  steps=$(sed -n 's/^run=.* http .*steps=\([0-9]*\).*/\1/p' "$dir/env.txt")
+  route=$(route_of "$dir")
+  for (( i = 1; i < ${#STEPS[@]}; i++ )); do
+    [[ $steps == *$i* ]] || continue
+    # What run_http.sh leaves out: prefix caching, several requests at a time.
+    case $route:$i in nvfp4kv:[267] | fp8kv1x:7 | int4align:7) continue ;; esac
+    [[ -e $dir/metrics-${STEPS[i]}.txt ]] || { echo "${dir##*/} broke off: no ${STEPS[i]}"; RC=1; }
+  done
+done
 
 BUDGET=()
 [[ $(route_of "$RUN") != int4* ]] || BUDGET=(--budget 0)

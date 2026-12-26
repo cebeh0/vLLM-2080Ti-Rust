@@ -11,7 +11,7 @@ their top 20. With speculative decoding (Phase 6) the first step whose accepted
 or verified drafts differ is in the last column. Exit status 0 only when every
 prompt of the first file is in the second, with identical prompt and output
 token IDs, the same drafts in every step and logprob differences within
---tolerance (default 0: bitwise).
+--tolerance (default 0: bitwise). A first file without a prompt fails.
 
 Usage: compare.py A.jsonl B.jsonl [--tolerance X]
 """
@@ -65,7 +65,7 @@ def main() -> int:
     ap.add_argument("--tolerance", type=float, default=0.0)
     args = ap.parse_args()
     a, b = load(args.a), load(args.b)
-    ok = True
+    ok = bool(a)
     worst_all = 0.0
     n_tok = n_same = n_drafts = n_accepted = 0
     print(f"{'id':>22} {'prompt':>7} {'out':>9} {'first-diff':>10} {'max|dlogp|':>11} {'top20-set':>9} "
