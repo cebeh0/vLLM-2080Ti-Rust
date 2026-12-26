@@ -23,7 +23,10 @@
 #
 # Reference runs of different routes serve the passes only as long as they ran
 # the same prompts. image-groups has several requests in a step: there only runs
-# of the same route count.
+# of the same route count, and only those that ran the images before it if RUN did,
+# or left them out if RUN did. The last pictures of images-2 are still in the
+# encoder cache. Without them the vision tower takes a picture together with the
+# next one, and that changes the bits of both, in the reference as in the port.
 #
 # Usage: http_report.sh <run> <reference-run> [reference-run ...]
 #   Names below $RUSTPORT_BASE/parity (default base ~/rustport).
@@ -76,7 +79,16 @@ for pass in pass-1 pass-2 sampling images-1 images-2 image-groups; do
   [[ -e $RUN/$pass.jsonl ]] || continue
   if [[ $pass == image-groups ]]; then
     same_route "$pass.jsonl"
-    others=("${same[@]}")
+    others=()
+    for file in "${same[@]}"; do
+      if [[ -e ${file%/*}/images-2.jsonl && -e $RUN/images-2.jsonl ||
+            ! -e ${file%/*}/images-2.jsonl && ! -e $RUN/images-2.jsonl ]]; then
+        others+=("$file")
+      else
+        dir=${file%/*}
+        echo "image-groups of ${dir##*/} left out: other pictures in the encoder cache before it"
+      fi
+    done
   else
     others=()
     for dir in "${REFS[@]}"; do

@@ -21,6 +21,8 @@ and they join it.)
 With speculative decoding the short prompts end apart, each in the step its
 accepted drafts take it to. That step is the same in every run, too. They
 also end sooner: 160 tokens were not enough for the ten chats of a group.
+The bits also depend on the pictures the encoder cache holds before the first
+group: compare only runs that did the same before (http_report.sh sees to it).
 
 Groups:
   formats   ten chats with small pictures and different lengths: as many as
