@@ -24,8 +24,12 @@ const FILL_SELECTION_MASK: &str =
     "vllm.models.qwen4_exp.nvidia.qsa_sm75_prefill._fill_selection_mask";
 const UNPACK_NVFP4_ROWS: &str = "vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4._unpack_rows";
 
-/// What an observer of the [`Runtime`] sees when the fork's CUDA kernel ran.
+/// What an observer of the [`Runtime`] sees when a layer took a way of
+/// `fast`: the attention of [`short_prefill`], that of the fork's CUDA
+/// kernel, or the scores of cuBLAS.
+pub const SHORT_PREFILL: &str = "qsa.short_prefill";
 pub const PAGED_WMMA: &str = "qsa.paged_wmma";
+pub const CUBLAS_INDEXER: &str = "qsa.cublas_indexer";
 
 /// The longest context of the short prefill.
 const SHORT_CONTEXT: i64 = 4096;
@@ -210,6 +214,9 @@ pub fn short_prefill(
         ops::mul_(&answers, &gates)?;
         ops::copy_(&tile(out)?, &answers, false)?;
         start += len;
+    }
+    if rt.observing() {
+        rt.observe(SHORT_PREFILL, &[out])?;
     }
     Ok(())
 }

@@ -19,7 +19,8 @@
 //!   buffer sizes and reduction order. Inside a CUDA graph it reads its
 //!   inputs as [`GraphInputs`] says.
 //! - [`TpCommunicator`] is the all-reduce and all-gather dispatch of
-//!   `cuda_communicator.py` for these two backends.
+//!   `cuda_communicator.py` for these two backends and, in mode `fast`,
+//!   FlashInfer's all-reduce over PCIe IPC ([`crate::pcie_ipc`]).
 //! - [`GroupCommunicator`] is `CudaCommunicator` of a group other than `tp`,
 //!   such as the DCP groups of [`dcp_group_ranks`]: the reference gives such
 //!   groups PyNccl only (`cuda_communicator.py:57-63`).
@@ -30,7 +31,7 @@
 pub use crate::group::{run_ranks, test_args, ProcessGroup};
 
 use std::any::Any;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::fmt;
 use std::ptr::{self, NonNull};
 use std::rc::Rc;
@@ -40,6 +41,7 @@ use std::thread;
 use crate::error::{check, Error, Result};
 use crate::graph::GraphPool;
 use crate::op::{Arg, Operator, Value};
+use crate::pcie_ipc::PcieIpcAllReduce;
 use crate::stream::Stream;
 use crate::tensor::{DType, Device, Tensor};
 use crate::{cuda, ffi};
@@ -481,6 +483,54 @@ fn pointer_list(ptrs: &[u64]) -> Result<Vec<i64>> {
         .collect()
 }
 
+/// `create_shared_buffer`: every rank allocates `size` zeroed bytes on its
+/// device with a CUDA IPC handle (`allocate_shared_buffer_and_handle`).
+/// The ranks gather the handles (`dist.all_gather_object`), and each rank
+/// opens the others' (`open_mem_handle`). Returns the pointers in rank
+/// order: the rank's own and the mapped ones of its peers.
+pub(crate) fn create_shared_buffer(group: &ProcessGroup, size: i64) -> Result<Vec<u64>> {
+    let ops = custom_ar_ops()?;
+    let mut values = ops.allocate.call(&[Arg::Int(size)])?.into_iter();
+    let (ptr, handle) = match (values.next(), values.next(), values.next()) {
+        (Some(Value::Int(ptr)), Some(Value::Tensor(handle)), None) => (ptr, handle),
+        other => {
+            return Err(Error::new(format!(
+                "allocate_shared_buffer_and_handle returned {other:?}, \
+                 expected a pointer and a handle"
+            )))
+        }
+    };
+    let ptr = u64::try_from(ptr)
+        .map_err(|_| Error::new("allocate_shared_buffer_and_handle returned a negative pointer"))?;
+    // A uint8 CPU tensor of sizeof(cudaIpcMemHandle_t) bytes.
+    let handles = group.all_gather(&handle.to_vec::<u8>()?)?;
+    handles
+        .iter()
+        .enumerate()
+        .map(|(r, handle)| {
+            if r == group.rank() {
+                return Ok(ptr);
+            }
+            let len =
+                i64::try_from(handle.len()).map_err(|_| Error::new("IPC handle too large"))?;
+            let handle = Tensor::from_bytes(handle, &[len], DType::U8, Device::Cpu)?;
+            let mapped = single_int(
+                "open_mem_handle",
+                ops.open_mem_handle.call(&[Arg::Tensor(&handle)])?,
+            )?;
+            u64::try_from(mapped)
+                .map_err(|_| Error::new("open_mem_handle returned a negative pointer"))
+        })
+        .collect()
+}
+
+/// `free_shared_buffer`: frees this rank's buffer of [`create_shared_buffer`].
+pub(crate) fn free_shared_buffer(ptr: u64) -> Result<()> {
+    let ptr = i64::try_from(ptr).map_err(|_| Error::new("device pointer does not fit int"))?;
+    custom_ar_ops()?.free.call(&[Arg::Int(ptr)])?;
+    Ok(())
+}
+
 /// How a custom all-reduce that is captured into a graph reads its input.
 /// Both give the same sums; the graph's other work does not change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -571,11 +621,11 @@ impl CustomAllReduce {
         }
 
         let meta_size = single_int("meta_size", ops.meta_size.call(&[])?)?;
-        let meta_ptrs = Self::create_shared_buffer(ops, group, meta_size + CUSTOM_AR_MAX_SIZE)?;
+        let meta_ptrs = create_shared_buffer(group, meta_size + CUSTOM_AR_MAX_SIZE)?;
         let legacy_buffer_size = CUSTOM_AR_MAX_SIZE
             .max(CUSTOM_AG_MAX_SIZE)
             .max(CUSTOM_RS_MAX_SIZE);
-        let buffer_ptrs = Self::create_shared_buffer(ops, group, legacy_buffer_size)?;
+        let buffer_ptrs = create_shared_buffer(group, legacy_buffer_size)?;
         let rank_data = Tensor::empty(
             &[CUSTOM_AR_RANK_DATA_BYTES],
             DType::U8,
@@ -609,51 +659,6 @@ impl CustomAllReduce {
             Arg::IntList(&pointer_list(&this.buffer_ptrs)?),
         ])?;
         Ok(Some(this))
-    }
-
-    /// `create_shared_buffer`: every rank allocates `size` zeroed bytes on its
-    /// device with a CUDA IPC handle (`allocate_shared_buffer_and_handle`).
-    /// The ranks gather the handles (`dist.all_gather_object`), and each rank
-    /// opens the others' (`open_mem_handle`). Returns the pointers in rank
-    /// order: the rank's own and the mapped ones of its peers.
-    fn create_shared_buffer(
-        ops: &CustomArOps,
-        group: &ProcessGroup,
-        size: i64,
-    ) -> Result<Vec<u64>> {
-        let mut values = ops.allocate.call(&[Arg::Int(size)])?.into_iter();
-        let (ptr, handle) = match (values.next(), values.next(), values.next()) {
-            (Some(Value::Int(ptr)), Some(Value::Tensor(handle)), None) => (ptr, handle),
-            other => {
-                return Err(Error::new(format!(
-                    "allocate_shared_buffer_and_handle returned {other:?}, \
-                     expected a pointer and a handle"
-                )))
-            }
-        };
-        let ptr = u64::try_from(ptr).map_err(|_| {
-            Error::new("allocate_shared_buffer_and_handle returned a negative pointer")
-        })?;
-        // A uint8 CPU tensor of sizeof(cudaIpcMemHandle_t) bytes.
-        let handles = group.all_gather(&handle.to_vec::<u8>()?)?;
-        handles
-            .iter()
-            .enumerate()
-            .map(|(r, handle)| {
-                if r == group.rank() {
-                    return Ok(ptr);
-                }
-                let len =
-                    i64::try_from(handle.len()).map_err(|_| Error::new("IPC handle too large"))?;
-                let handle = Tensor::from_bytes(handle, &[len], DType::U8, Device::Cpu)?;
-                let mapped = single_int(
-                    "open_mem_handle",
-                    ops.open_mem_handle.call(&[Arg::Tensor(&handle)])?,
-                )?;
-                u64::try_from(mapped)
-                    .map_err(|_| Error::new("open_mem_handle returned a negative pointer"))
-            })
-            .collect()
     }
 
     pub fn fully_connected(&self) -> bool {
@@ -924,9 +929,7 @@ impl Drop for CustomAllReduce {
     fn drop(&mut self) {
         let _ = self.ops.dispose.call(&[Arg::Int(self.fa)]);
         for ptr in [self.meta_ptrs[self.rank], self.buffer_ptrs[self.rank]] {
-            if let Ok(ptr) = i64::try_from(ptr) {
-                let _ = self.ops.free.call(&[Arg::Int(ptr)]);
-            }
+            let _ = free_shared_buffer(ptr);
         }
     }
 }
@@ -1016,8 +1019,8 @@ impl Aten {
 // --- CudaCommunicator ------------------------------------------------------------
 
 /// Device communicator of one TP rank, as `CudaCommunicator` with the
-/// backends the reference uses on this hardware: PyNccl and the custom
-/// all-reduce.
+/// backends the reference uses on this hardware: PyNccl, the custom
+/// all-reduce and, once set up, FlashInfer's all-reduce over PCIe IPC.
 #[derive(Debug)]
 pub struct TpCommunicator {
     rank: usize,
@@ -1026,6 +1029,7 @@ pub struct TpCommunicator {
     // Shared with the pools of the graphs that use them.
     pynccl: Option<Rc<PyNccl>>,
     custom_ar: Option<Rc<CustomAllReduce>>,
+    pcie_ipc: OnceCell<Rc<PcieIpcAllReduce>>,
     /// Host collectives instead of NCCL and the custom all-reduce, in a
     /// test build only ([`TpCommunicator::new_simulated`]).
     #[cfg(feature = "sim-tp")]
@@ -1060,6 +1064,7 @@ impl TpCommunicator {
             device,
             pynccl,
             custom_ar,
+            pcie_ipc: OnceCell::new(),
             #[cfg(feature = "sim-tp")]
             simulated: None,
         })
@@ -1091,6 +1096,7 @@ impl TpCommunicator {
             device,
             pynccl: None,
             custom_ar: None,
+            pcie_ipc: OnceCell::new(),
             simulated: Some(crate::sim_tp::HostCollectives::new(group, device)?),
         })
     }
@@ -1115,6 +1121,31 @@ impl TpCommunicator {
         self.device
     }
 
+    /// `warmup_flashinfer_pcie_ipc_allreduce`: sets up the all-reduce over
+    /// PCIe IPC as the first backend, for FP16 tensors of `hidden` columns and
+    /// up to the largest of `rows`, the numbers of rows of the CUDA graphs.
+    /// The ranks measure how to launch it best for each of them. All ranks of
+    /// `group` call this together, once, before they capture graphs.
+    pub fn set_up_pcie_ipc(&self, group: &ProcessGroup, hidden: i64, rows: &[i64]) -> Result<()> {
+        if self.pcie_ipc.get().is_some() {
+            return Err(Error::new("the all-reduce over PCIe IPC is set up already"));
+        }
+        if self.pynccl.is_none() {
+            return Err(Error::new(
+                "the all-reduce over PCIe IPC needs ranks on GPUs of their own",
+            ));
+        }
+        let backend = PcieIpcAllReduce::new(group, self.device, hidden, rows)?;
+        self.pcie_ipc
+            .set(Rc::new(backend))
+            .map_err(|_| Error::new("the all-reduce over PCIe IPC is set up already"))
+    }
+
+    /// The all-reduce over PCIe IPC after [`TpCommunicator::set_up_pcie_ipc`].
+    pub fn pcie_ipc_all_reduce(&self) -> Option<&PcieIpcAllReduce> {
+        self.pcie_ipc.get().map(Rc::as_ref)
+    }
+
     /// The all-reduce backends in dispatch order, named as the reference logs
     /// them (`Using [...] all-reduce backends`).
     pub fn all_reduce_backends(&self) -> Vec<&'static str> {
@@ -1122,6 +1153,9 @@ impl TpCommunicator {
         #[cfg(feature = "sim-tp")]
         if self.simulated.is_some() {
             names.push("SIMULATED");
+        }
+        if self.pcie_ipc.get().is_some() {
+            names.push("FLASHINFER_PCIE_IPC");
         }
         if self.custom_ar.is_some() {
             names.push("CUSTOM");
@@ -1156,18 +1190,26 @@ impl TpCommunicator {
         if let Some(pynccl) = &self.pynccl {
             pool.keep(Rc::clone(pynccl) as Rc<dyn Any>);
         }
-        match &self.custom_ar {
+        let work = || match &self.custom_ar {
             Some(ca) => {
                 pool.keep(Rc::clone(ca) as Rc<dyn Any>);
                 ca.graph_capture(group, inputs, work)
+            }
+            None => work(),
+        };
+        match self.pcie_ipc.get() {
+            Some(pcie) => {
+                pool.keep(Rc::clone(pcie) as Rc<dyn Any>);
+                pcie.capture(work)
             }
             None => work(),
         }
     }
 
     /// `tensor_model_parallel_all_reduce`: the input itself for one rank,
-    /// else the custom all-reduce if it takes the input, else NCCL. Returns a
-    /// new tensor; runs on the current stream.
+    /// else the first of the backends that takes the input: PCIe IPC, the
+    /// custom all-reduce, NCCL. Returns a new tensor; runs on the current
+    /// stream.
     pub fn all_reduce(&self, input: &Tensor) -> Result<Tensor> {
         if self.world_size == 1 {
             return input.shallow_clone();
@@ -1175,6 +1217,11 @@ impl TpCommunicator {
         #[cfg(feature = "sim-tp")]
         if let Some(sim) = &self.simulated {
             return sim.all_reduce(input);
+        }
+        if let Some(pcie) = self.pcie_ipc.get() {
+            if pcie.takes(input)? {
+                return pcie.all_reduce(input);
+            }
         }
         if let Some(ca) = &self.custom_ar {
             if ca.should_custom_ar(input)? {

@@ -74,7 +74,7 @@ use vllm_core::{
 };
 use vllm_loader::Checkpoint;
 use vllm_model::model::MixerCache;
-use vllm_model::qsa_prefill::PAGED_WMMA;
+use vllm_model::qsa_prefill::{CUBLAS_INDEXER, PAGED_WMMA, SHORT_PREFILL};
 use vllm_model::{ops, Runtime, TextConfig, TpRank};
 use vllm_runner::align::{idx_mapping, AcceptedTokens, AlignStates};
 use vllm_runner::engine::{
@@ -667,6 +667,43 @@ fn graph_requests(plan: &StepPlan) -> Option<usize> {
     runs.then_some(plan.num_scheduled_tokens.len())
 }
 
+/// The tokens each scheduled request has behind it after the step.
+fn context_lengths(plan: &StepPlan) -> HashMap<String, i64> {
+    let new = plan.new.iter().map(|r| (&r.id, r.num_computed_tokens));
+    let cached = plan.cached.iter().map(|r| (&r.id, r.num_computed_tokens));
+    let computed: HashMap<&String, i64> = new.chain(cached).collect();
+    (plan.num_scheduled_tokens.iter())
+        .map(|(id, tokens)| (id.clone(), computed.get(id).copied().unwrap_or(0) + tokens))
+        .collect()
+}
+
+const WAYS_OF_FAST: [&str; 3] = [SHORT_PREFILL, PAGED_WMMA, CUBLAS_INDEXER];
+
+/// The ways of `fast` that the QSA layers take in a step where a request has
+/// more tokens than one that decodes: a prompt alone up to 4,096 tokens has a
+/// prefill of its own, other steps the fork's CUDA kernel. From 16,384 tokens
+/// on cuBLAS scores the blocks of a prompt.
+fn ways_of_fast(
+    plan: &StepPlan,
+    route: &Route,
+    lengths: &HashMap<String, i64>,
+    decoding: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut ways = BTreeSet::new();
+    if !route.sm75_tuning {
+        return ways;
+    }
+    let scheduled = &plan.num_scheduled_tokens;
+    if scheduled.iter().any(|&(_, rows)| rows > 1 + NUM_SPEC) {
+        let alone = matches!(&scheduled[..], [(id, rows)] if *rows > 32 && lengths[id] <= 4096);
+        ways.insert(if alone { SHORT_PREFILL } else { PAGED_WMMA }.to_owned());
+    }
+    if (scheduled.iter()).any(|(id, _)| !decoding.contains(id) && lengths[id] >= 16384) {
+        ways.insert(CUBLAS_INDEXER.to_owned());
+    }
+    ways
+}
+
 /// The kernels whose variant depends on whether the mode has full CUDA
 /// graphs, according to the recipes of the reference's routes
 /// (`kernels-aot/routes`): the reference launches one variant in `fast` and
@@ -815,7 +852,8 @@ fn replay_tape(name: &str, run: DraftRun) {
             // Whether the modules of the target and of the draft model run in the
             // step as in the tape, one by one and on the same tokens.
             let compares = Rc::new(Cell::new((true, run.draft_dumps)));
-            let wmma_layers = Rc::new(Cell::new(0));
+            // The ways of `fast` that the QSA layers took in the step.
+            let ways = Rc::new(RefCell::new(BTreeSet::new()));
             let (found, drafts) = setup.with_sized_runner(run.blocks, |runner, _| {
                 if runner.has_graphs() != run.route.full_graphs {
                     return Err(Error::new("the runner's graphs are not those of the route"));
@@ -830,7 +868,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                 // The models that ran module by module in the step.
                 let ran = Rc::new(RefCell::new(BTreeSet::new()));
                 let whole = Rc::clone(&ran);
-                let wmma = Rc::clone(&wmma_layers);
+                let taken_ways = Rc::clone(&ways);
                 runner
                     .runtime()
                     .set_observer(Some(Box::new(move |module, outputs| {
@@ -838,8 +876,8 @@ fn replay_tape(name: &str, run: DraftRun) {
                         if ["language_model.model", "draft.model"].contains(&module) {
                             whole.borrow_mut().insert(module.to_owned());
                         }
-                        if module == PAGED_WMMA {
-                            wmma.set(wmma.get() + 1);
+                        if WAYS_OF_FAST.contains(&module) {
+                            taken_ways.borrow_mut().insert(module.to_owned());
                         } else if !module.starts_with("draft.") {
                             if of_target {
                                 target.borrow_mut().observe(module, outputs);
@@ -860,6 +898,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                 let mut proposals = Vec::new();
                 let mut running: BTreeSet<String> = BTreeSet::new();
                 let mut graph_steps: BTreeMap<usize, usize> = BTreeMap::new();
+                let mut ways_taken = BTreeSet::new();
                 let mut taken = Vec::new();
                 for &scenario in run.scenarios {
                     own_selections.set(run.own_selections == Some(scenario));
@@ -1027,6 +1066,11 @@ fn replay_tape(name: &str, run: DraftRun) {
                         let computed: Vec<i64> = (accepted.iter())
                             .map(|a| runner.num_computed_tokens(&a.id).unwrap_or(0))
                             .collect();
+                        let lengths = context_lengths(&step_plan);
+                        let decoding: BTreeSet<String> = (requests.iter())
+                            .filter(|(_, played)| !played.tokens.is_empty())
+                            .map(|(id, _)| id.clone())
+                            .collect();
                         let rows = runner.step(&step_plan).map_err(|e| {
                             Error::new(format!("{what}: {e}, after\n{}", problems.join("\n")))
                         })?;
@@ -1073,6 +1117,14 @@ fn replay_tape(name: &str, run: DraftRun) {
                         if schedules && !skip_drafts && run.graphs == Graphs::None {
                             without_graph.insert("draft.model".to_owned());
                         }
+                        let ways = std::mem::take(&mut *ways.borrow_mut());
+                        let expected = ways_of_fast(&step_plan, &run.route, &lengths, &decoding);
+                        if ways != expected {
+                            problems.push(format!(
+                                "{what}: the QSA layers took {ways:?}, not {expected:?}"
+                            ));
+                        }
+                        ways_taken.extend(ways);
                         let ran = std::mem::take(&mut *ran.borrow_mut());
                         if ran != without_graph {
                             problems.push(format!(
@@ -1152,15 +1204,11 @@ fn replay_tape(name: &str, run: DraftRun) {
                         runner.graph_steps()
                     ));
                 }
-                eprintln!(
-                    "rank {rank}: attention of {} layers with the fork's CUDA kernel",
-                    wmma_layers.get()
-                );
-                if (wmma_layers.get() > 0) != run.route.sm75_tuning {
-                    problems.push(format!(
-                        "rank {rank}: the fork's CUDA kernel ran for {} layers",
-                        wmma_layers.get()
-                    ));
+                eprintln!("rank {rank}: ways of fast {ways_taken:?}");
+                let backends = runner.all_reduce_backends();
+                let by_pcie_ipc = backends.first() == Some(&"FLASHINFER_PCIE_IPC");
+                if by_pcie_ipc != run.route.sm75_tuning {
+                    problems.push(format!("rank {rank}: all-reduces by {backends:?}"));
                 }
                 problems.extend(variant_differences(
                     &format!("rank {rank}"),

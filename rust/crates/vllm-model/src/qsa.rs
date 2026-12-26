@@ -54,7 +54,7 @@ use crate::humming::DenseDispatch;
 use crate::linear::{Linear, LinearWeight};
 use crate::ops;
 use crate::pages::Pages;
-use crate::qsa_prefill::{self, FastPrefill, Splits};
+use crate::qsa_prefill::{self, FastPrefill, Splits, CUBLAS_INDEXER};
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::step_buffer::{StepBuffer, StepSignature};
 use crate::weights::{QsaWeights, TpRank, PARAM_DTYPE};
@@ -1292,6 +1292,9 @@ pub fn prefill_logits_cublas(
             }
             first_col = last_col;
         }
+    }
+    if rt.observing() {
+        rt.observe(CUBLAS_INDEXER, &[logits])?;
     }
     Ok(())
 }

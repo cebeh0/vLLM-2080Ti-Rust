@@ -28,6 +28,7 @@ pub mod cuda;
 pub mod dist;
 pub mod flashinfer;
 pub mod library;
+pub mod pcie_ipc;
 pub mod triton;
 pub mod tvm;
 

@@ -768,6 +768,11 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         self.rt
     }
 
+    /// [`TpCommunicator::all_reduce_backends`] of the rank.
+    pub fn all_reduce_backends(&self) -> Vec<&'static str> {
+        self.comm.all_reduce_backends()
+    }
+
     /// The rank's KV cache (for tests that plan the blocks themselves).
     pub fn kv_cache(&self) -> &KvCache {
         &self.kv
@@ -1285,6 +1290,21 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 });
             }
         }
+    }
+
+    /// Sets up the all-reduce over PCIe IPC for the steps the graphs are
+    /// captured for, unless a runner before this one has
+    /// ([`TpCommunicator::set_up_pcie_ipc`]). All ranks of `group` do so
+    /// together, before [`Runner::capture_graphs`].
+    pub fn set_up_pcie_ipc(&self, group: &ProcessGroup) -> Result<()> {
+        if self.comm.pcie_ipc_all_reduce().is_some() {
+            return Ok(());
+        }
+        let rows: Vec<i64> = (1..=self.config.sampler.max_num_reqs as i64)
+            .map(|n| n * (1 + self.num_spec_tokens()))
+            .collect();
+        self.comm
+            .set_up_pcie_ipc(group, self.model.hidden_size(), &rows)
     }
 
     /// Captures the full CUDA graphs of the mode (`capture_model`), one of

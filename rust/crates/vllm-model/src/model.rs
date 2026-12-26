@@ -310,6 +310,11 @@ pub struct TextModel<'w, 'c> {
 }
 
 impl<'w, 'c> TextModel<'w, 'c> {
+    /// The width of the hidden states.
+    pub fn hidden_size(&self) -> i64 {
+        self.hidden
+    }
+
     /// The model of rank `tp` over `weights`, loaded from `ckpt` (whose FP8
     /// n-gram tables stay on disk) with the Humming kernels of `dispatch`.
     pub fn new(

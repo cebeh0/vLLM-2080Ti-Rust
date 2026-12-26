@@ -452,6 +452,10 @@ impl RankSetup<'_> {
         let mut runner = Runner::new(on, kv, draft, config)?;
         let work = |runner: &mut Runner<'_, '_, '_>| {
             if full_graphs {
+                // As in the reference, only now: the KV cache has its size.
+                if self.route.sm75_tuning {
+                    runner.set_up_pcie_ipc(self.group)?;
+                }
                 runner.capture_graphs(self.group, GraphInputs::Registered)?;
             }
             f(runner, &sizing)
