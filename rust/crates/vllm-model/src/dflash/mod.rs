@@ -3,13 +3,18 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The DFlash2 draft model (`DFlash2Qwen3ForCausalLM`, `DFlash2Speculator`)
-//! on one tensor-parallel rank, run without CUDA graphs.
+//! on one tensor-parallel rank.
 //!
 //! After every step of the target the draft follows: the target's hidden
 //! states behind five of its layers become keys and values in the draft's
 //! own cache ([`DraftModel::store_context`]). Then one pass over eight
 //! tokens per request, the last sampled one and seven mask tokens, proposes
 //! the next seven tokens at once ([`DraftModel::propose`]).
+//!
+//! A mode with full CUDA graphs runs that pass in one, together with the
+//! context of as many tokens as a step has in which every request verifies
+//! its drafts ([`DraftModel::graph_pass`]). What else a step brings comes
+//! before the graph ([`DraftModel::prepare_graph`]).
 
 mod config;
 mod inputs;
@@ -24,13 +29,16 @@ pub use layers::{DraftAttention, DraftCache, DraftLayer};
 pub use sm75::Mlp;
 pub use weights::{ConvWeights, DraftLayerWeights, DraftWeights, SelectorWeights};
 
+use std::ops::Range;
+
 use vllm_sys::dist::TpCommunicator;
-use vllm_sys::{Error, Result, Tensor};
+use vllm_sys::{DType, Error, Result, Tensor};
 
 use crate::embedding::{vocab_parallel_embedding, VocabShard};
 use crate::ops;
 use crate::runtime::Runtime;
 use crate::weights::TpRank;
+use inputs::PAD_SLOT_ID;
 use layers::{rms_norm, rotary_embedding, AttentionBatch, KvScales, SplitKScratch};
 use selector::Selector;
 use sm75::ResidualNorm;
@@ -45,6 +53,14 @@ pub struct TargetHead<'w> {
     pub lm_head: &'w Tensor,
     pub vocab: VocabShard,
     pub vocab_size: i64,
+}
+
+/// The target's hidden states of `tokens` of the step, by layer.
+fn hidden_states(step: &TargetStep<'_>, tokens: Range<i64>) -> Result<Vec<Tensor>> {
+    step.aux_hidden_states
+        .iter()
+        .map(|h| ops::narrow(h, 0, tokens.start, tokens.end - tokens.start))
+        .collect()
 }
 
 /// The draft model of one rank with its buffers and K/V views.
@@ -62,6 +78,9 @@ pub struct DraftModel<'w> {
     inputs: DraftInputs,
     scales: KvScales,
     scratch: SplitKScratch,
+    /// `_aux_staging`: float16 `[tokens of a full step, hidden states]`, from
+    /// where a graph reads the target's hidden states. Only for graphs.
+    staging: Option<Tensor>,
 }
 
 impl<'w> DraftModel<'w> {
@@ -129,7 +148,29 @@ impl<'w> DraftModel<'w> {
             limits,
             kv_heads,
             layers,
+            staging: None,
         })
+    }
+
+    /// The draft model with the buffer its CUDA graphs read the target's
+    /// hidden states from.
+    pub fn for_graphs(mut self, rt: &Runtime) -> Result<Self> {
+        let sizes = [
+            self.graph_tokens(self.limits.max_num_reqs),
+            self.weights.fc.sizes()?[1],
+        ];
+        self.staging = Some(ops::full(&sizes, 0.0, DType::F16, rt.device())?);
+        Ok(self)
+    }
+
+    /// `_num_graph_context_tokens`: the context a graph for `num_reqs`
+    /// requests follows.
+    fn graph_tokens(&self, num_reqs: i64) -> i64 {
+        num_reqs * self.limits.query_len()
+    }
+
+    fn staging(&self) -> Result<&Tensor> {
+        (self.staging.as_ref()).ok_or_else(|| Error::new("DFlash2: a draft model without graphs"))
     }
 
     pub fn config(&self) -> &DraftConfig {
@@ -147,6 +188,11 @@ impl<'w> DraftModel<'w> {
     /// `propose` with no drafts asked for: only the context's keys and
     /// values follow the target.
     pub fn store_context(&self, rt: &Runtime, step: &TargetStep<'_>) -> Result<()> {
+        self.prepare(rt, step)?;
+        self.follow(rt, step, 0..step.total_tokens())
+    }
+
+    fn prepare(&self, rt: &Runtime, step: &TargetStep<'_>) -> Result<()> {
         let aux = self.config.target_layer_ids.len();
         if step.aux_hidden_states.len() != aux {
             return Err(Error::new(format!(
@@ -154,9 +200,16 @@ impl<'w> DraftModel<'w> {
                 step.aux_hidden_states.len()
             )));
         }
-        self.inputs.prepare(rt, step)?;
-        let hidden = self.combine_hidden_states(rt, step)?;
-        self.write_context(rt, &hidden)
+        self.inputs.prepare(rt, step)
+    }
+
+    /// The context's keys and values of `tokens` of the step.
+    fn follow(&self, rt: &Runtime, step: &TargetStep<'_>, tokens: Range<i64>) -> Result<()> {
+        let start = tokens.start;
+        let states = hidden_states(step, tokens)?;
+        let joined = ops::cat(&states.iter().collect::<Vec<_>>(), -1)?;
+        let hidden = self.combine_hidden_states(rt, &joined)?;
+        self.write_context(rt, &hidden, start)
     }
 
     /// `DFlashSpeculator.propose` run eagerly: follows the target's step and
@@ -170,37 +223,88 @@ impl<'w> DraftModel<'w> {
         step: &TargetStep<'_>,
     ) -> Result<Tensor> {
         self.store_context(rt, step)?;
-        let num_reqs = step.num_reqs()?;
-        let hidden = self.forward(rt, comm, step.block_table, num_reqs)?;
+        self.draft(rt, comm, step.block_table, step.num_reqs()?)
+    }
+
+    /// `_prepare_graph_replay`: what [`DraftModel::graph_pass`] for the
+    /// step's requests reads. The graph follows the first tokens of the step,
+    /// as many as a full step of its requests has; the others are followed
+    /// here.
+    pub fn prepare_graph(&self, rt: &Runtime, step: &TargetStep<'_>) -> Result<()> {
+        let staging = self.staging()?;
+        self.prepare(rt, step)?;
+        let tokens = step.total_tokens();
+        let in_graph = self.graph_tokens(step.num_reqs()?);
+        let staged = tokens.min(in_graph);
+        let states = hidden_states(step, 0..staged)?;
+        ops::cat_out(
+            &ops::narrow(staging, 0, 0, staged)?,
+            &states.iter().collect::<Vec<_>>(),
+            -1,
+        )?;
+        if tokens > in_graph {
+            return self.follow(rt, step, in_graph..tokens);
+        }
+        // The rows behind a shorter step keep the hidden states and the
+        // positions of an earlier one, but write no K/V.
+        let slots = &self.inputs.context_slots;
+        ops::fill_int_(
+            &ops::narrow(slots, 0, tokens, in_graph - tokens)?,
+            PAD_SLOT_ID,
+        )
+    }
+
+    /// `_prepare_graph_forward` and the draft pass, what a CUDA graph for
+    /// `num_reqs` requests holds. It reads what
+    /// [`DraftModel::prepare_graph`] left, and `block_table`, which must lie
+    /// where it lay when the graph was captured. The drafts are those of
+    /// [`DraftModel::propose`].
+    pub fn graph_pass(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        block_table: &Tensor,
+        num_reqs: i64,
+    ) -> Result<Tensor> {
+        if !(1..=self.limits.max_num_reqs).contains(&num_reqs) {
+            return Err(Error::new(format!(
+                "DFlash2: a graph for {num_reqs} requests with {:?}",
+                self.limits
+            )));
+        }
+        let staged = ops::narrow(self.staging()?, 0, 0, self.graph_tokens(num_reqs))?;
+        let hidden = self.combine_hidden_states(rt, &staged)?;
+        self.write_context(rt, &hidden, 0)?;
+        self.draft(rt, comm, block_table, num_reqs)
+    }
+
+    /// `_generate_draft`: the pass over the anchor and mask tokens and the
+    /// choice of the drafts.
+    fn draft(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        block_table: &Tensor,
+        num_reqs: i64,
+    ) -> Result<Tensor> {
+        let hidden = self.forward(rt, comm, block_table, num_reqs)?;
         self.selector
             .choose(rt, comm, &self.inputs, &hidden, num_reqs)
     }
 
-    /// `combine_hidden_states`: the target's hidden states of every token
-    /// side by side, projected to the draft's width.
-    fn combine_hidden_states(&self, rt: &Runtime, step: &TargetStep<'_>) -> Result<Tensor> {
-        let tokens = step.total_tokens();
-        let states = step
-            .aux_hidden_states
-            .iter()
-            .map(|h| ops::slice(h, 0, Some(0), Some(tokens)))
-            .collect::<Result<Vec<_>>>()?;
-        let joined = ops::cat(&states.iter().collect::<Vec<_>>(), -1)?;
-        if joined.sizes()?[0] != tokens {
-            return Err(Error::new(format!(
-                "DFlash2: hidden states {:?} for {tokens} tokens",
-                joined.sizes()?
-            )));
-        }
-        let hidden = ops::linear(&joined, &self.weights.fc)?;
+    /// `combine_hidden_states`: the target's hidden states of each token,
+    /// side by side in `joined`, projected to the draft's width.
+    fn combine_hidden_states(&self, rt: &Runtime, joined: &Tensor) -> Result<Tensor> {
+        let hidden = ops::linear(joined, &self.weights.fc)?;
         rt.observe("draft.fc", &[&hidden])?;
         rt.observe("draft.combine", &[&hidden])?;
         Ok(hidden)
     }
 
     /// `precompute_and_store_context_kv`: keys and values of every layer
-    /// from one projection, written to the layers' caches.
-    fn write_context(&self, rt: &Runtime, hidden: &Tensor) -> Result<()> {
+    /// from one projection, written to the layers' caches. `hidden` are the
+    /// step's tokens from `start` on.
+    fn write_context(&self, rt: &Runtime, hidden: &Tensor, start: i64) -> Result<()> {
         let tokens = hidden.sizes()?[0];
         let layers = self.weights.layers.len() as i64;
         let (heads, head_dim) = (self.kv_heads, self.config.head_dim);
@@ -214,7 +318,7 @@ impl<'w> DraftModel<'w> {
         rt.observe("draft.context.kv", &[&keys, &values])?;
         let keys = rms_norm(&keys, &self.weights.k_norms, self.config.rms_norm_eps)?;
         rt.observe("draft.context.k_norm", &[&keys])?;
-        let positions = ops::slice(&self.inputs.context_positions, 0, Some(0), Some(tokens))?;
+        let positions = ops::narrow(&self.inputs.context_positions, 0, start, tokens)?;
         rotary_embedding(
             &ops::repeat(&positions, &[layers])?,
             &ops::view(&keys, &[layers * tokens, -1])?,
@@ -223,7 +327,7 @@ impl<'w> DraftModel<'w> {
             &self.weights.rotary_cos_sin,
         )?;
         rt.observe("draft.context.k_rope", &[&keys])?;
-        let slots = ops::slice(&self.inputs.context_slots, 0, Some(0), Some(tokens))?;
+        let slots = ops::narrow(&self.inputs.context_slots, 0, start, tokens)?;
         for (l, layer) in (0..layers).zip(&self.layers) {
             layer.self_attn().cache().write(
                 rt,

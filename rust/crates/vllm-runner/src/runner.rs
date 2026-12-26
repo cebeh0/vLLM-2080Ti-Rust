@@ -72,7 +72,7 @@ use vllm_core::sched::check_stop;
 use vllm_core::{Request, RequestStatus};
 use vllm_model::dflash::{DraftModel, TargetStep};
 use vllm_model::input_batch::{BatchEntry, InputBatch, InputBuffers, StepResult};
-use vllm_model::model::{EmbedBuffers, ModelOutput, ModelStep, StepTokens, TextModel};
+use vllm_model::model::{EmbedBuffers, ModelOutput, ModelStep, StepEmbeds, StepTokens, TextModel};
 use vllm_model::ngram::ngram_context;
 use vllm_model::ops;
 use vllm_model::rope::{RopeBuffer, SlotPositions, StepPositions};
@@ -83,20 +83,26 @@ use vllm_model::sampler::{Logprobs, Sampler, SamplerConfig, SamplingParams};
 use vllm_model::step_buffer::{StepBuffer, StepSignature};
 use vllm_model::vision::VisionTower;
 use vllm_model::Runtime;
-use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
-use vllm_sys::{DType, Error, Result, Tensor};
+use vllm_sys::dist::{GraphInputs, GroupCommunicator, ProcessGroup, TpCommunicator};
+use vllm_sys::{cuda, DType, Error, GraphPool, Result, Stream, Tensor};
 
 use crate::align::{AcceptedTokens, AlignStates};
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
+use crate::graphs::{Capture, FullGraphs};
 use crate::images::{EncodeImage, Images, RequestImage, RequestImages};
 use crate::kv_cache::{KvCache, KvLayout};
 use crate::parity::FinishReason;
 use crate::sampled::{HostCopy, HostTokens};
-use crate::step_metadata::{MetadataBuffers, StepRequest};
+use crate::step_metadata::{MetadataBuffers, StepMetadata, StepRequest};
 use crate::stop::stop_params;
 
 /// The request id under which [`Runner::generate`] runs its request.
 const GENERATE_ID: &str = "generate";
+
+/// The prompt of the requests [`Runner::capture_graphs`] runs: short, and
+/// neither one token nor a multiple of 16, for which the Triton kernels have
+/// variants of their own.
+const CAPTURE_PROMPT_LEN: i64 = 17;
 
 /// The scheduler and sampler settings of the route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,8 +120,9 @@ pub struct RunnerConfig {
     pub mamba_align: bool,
     /// Whether the mode runs steps in full CUDA graphs
     /// (`cudagraph_mode.has_full_cudagraphs()`: `fast` and `aggressive`).
-    /// Such steps then get their inputs as the reference's graphs read them,
-    /// and the runner checks that they are always in the same place.
+    /// The steps then have the shapes of the reference's graphs, and those
+    /// that a graph can run get their inputs in the same place every time.
+    /// They run without graphs until [`Runner::capture_graphs`].
     pub full_graphs: bool,
     /// The sampler; its `max_num_reqs` is `max_num_seqs`, the runner's
     /// slots.
@@ -230,6 +237,24 @@ pub struct StepPlan {
     pub free_images: Vec<Arc<str>>,
 }
 
+impl StepPlan {
+    /// Schedules a new request of `len` tokens 0, its whole prompt.
+    fn add_blank(&mut self, id: &str, len: i64, params: SamplingParams, blocks: Vec<Vec<i32>>) {
+        self.new.push(NewRequest {
+            id: id.to_owned(),
+            prefill_token_ids: vec![0; len as usize],
+            prompt_len: len,
+            images: Vec::new(),
+            params,
+            block_ids: blocks,
+            num_computed_tokens: 0,
+            forced_output: None,
+            record: false,
+        });
+        self.num_scheduled_tokens.push((id.to_owned(), len));
+    }
+}
+
 /// The blocks a scheduler lists for zeroing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ZeroBlocks {
@@ -300,6 +325,30 @@ struct BatchRequest {
     query_len: i64,
     /// The last of them, if they are drafts.
     num_drafts: i64,
+}
+
+/// What a step's forward reads.
+#[derive(Debug)]
+struct StepInputs {
+    input: InputBatch,
+    positions: Tensor,
+    meta: StepMetadata,
+    embeds: StepEmbeds,
+    /// The number of requests of a step that a full CUDA graph can run.
+    graph_requests: Option<usize>,
+}
+
+impl StepInputs {
+    fn model_step<'a>(&'a self, dcp: Option<&'a GroupCommunicator>) -> ModelStep<'a> {
+        ModelStep {
+            embeds: &self.embeds,
+            positions: &self.positions,
+            gdn: &self.meta.gdn,
+            ple: self.meta.ple.as_ref(),
+            qsa: self.meta.qsa.as_ref(),
+            dcp,
+        }
+    }
 }
 
 /// A step between its forward and its sampling.
@@ -459,6 +508,9 @@ pub struct SlotCounters {
 /// The runner of one rank.
 #[derive(Debug)]
 pub struct Runner<'m, 'w, 'c> {
+    /// The captured graphs. First, so that they are gone before the buffers
+    /// they use.
+    graphs: Option<FullGraphs>,
     model: &'m TextModel<'w, 'c>,
     rt: &'m Runtime,
     comm: &'m TpCommunicator,
@@ -472,8 +524,9 @@ pub struct Runner<'m, 'w, 'c> {
     rope: RopeBuffer,
     embeds: EmbedBuffers,
     metadata: MetadataBuffers,
-    /// The first step of each number of requests that a full CUDA graph could
-    /// run, and how many there were.
+    /// Of each number of requests, the step its full CUDA graph was captured
+    /// in, or without graphs the first step one could run, and how many such
+    /// steps ran.
     graph_steps: RefCell<BTreeMap<usize, (StepSignature, usize)>>,
     /// The block pools [`Runner::generate`] allocates from.
     pools: BlockPools,
@@ -656,7 +709,12 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 )
             })
             .transpose()?;
+        let draft = match config.full_graphs {
+            true => draft.map(|d| d.for_graphs(rt)).transpose()?,
+            false => draft,
+        };
         Ok(Self {
+            graphs: None,
             align,
             draft,
             inputs: InputBuffers::new(
@@ -1043,10 +1101,11 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
     /// more than the forward's own peak, and a step with them must fit the
     /// pool the profile leaves.
     pub fn profile_run(&mut self, images: &[[usize; 3]]) -> Result<()> {
-        let lens = profile_request_lens(&self.config, self.kv.layout())?;
-        let ahead = self.kv.layout().num_lookahead_tokens();
-        let kinds = self.kv.group_kinds();
-        let mut held = Vec::with_capacity(lens.len());
+        let requests: Vec<(String, i64)> = (profile_request_lens(&self.config, self.kv.layout())?)
+            .into_iter()
+            .enumerate()
+            .map(|(i, len)| (format!("profile-run-{i}"), len))
+            .collect();
         let encode: Vec<EncodeImage> = images
             .iter()
             .enumerate()
@@ -1057,49 +1116,53 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 })
             })
             .collect::<Result<_>>()?;
-        let free_images = encode.iter().map(|e| e.identifier.clone()).collect();
-        let mut plan = StepPlan {
-            encode,
-            ..StepPlan::default()
-        };
-        let mut taken = Ok(());
-        for (i, &len) in lens.iter().enumerate() {
-            let id = format!("profile-run-{i}");
-            let mut blocks = RequestBlocks::new(&kinds);
-            if let Err(e) = blocks.grow(&mut self.pools, len + ahead) {
-                taken = Err(e);
-                held.push(blocks);
-                break;
+        let free_images: Vec<_> = encode.iter().map(|e| e.identifier.clone()).collect();
+        let ran = self.with_blocks(&requests, |runner, block_ids| {
+            let mut plan = StepPlan {
+                encode,
+                ..StepPlan::default()
+            };
+            for ((id, len), blocks) in requests.iter().zip(block_ids) {
+                let mut params = SamplingParams::default();
+                params.prompt_logprobs = Some(PROFILE_PROMPT_LOGPROBS);
+                plan.add_blank(id, *len, params, blocks);
             }
-            let block_ids = (0..kinds.len()).map(|g| blocks.group(g).to_vec()).collect();
-            held.push(blocks);
-            let mut params = SamplingParams::default();
-            params.prompt_logprobs = Some(PROFILE_PROMPT_LOGPROBS);
-            plan.new.push(NewRequest {
-                id: id.clone(),
-                prefill_token_ids: vec![0; len as usize],
-                prompt_len: len,
-                images: Vec::new(),
-                params,
-                block_ids,
-                num_computed_tokens: 0,
-                forced_output: None,
-                record: false,
-            });
-            plan.num_scheduled_tokens.push((id, len));
-        }
-        let ran = taken.and_then(|()| self.step(&plan).map(drop));
-        let finished = plan.new.iter().map(|r| r.id.clone()).collect();
-        let done = self.step(&StepPlan {
-            finished,
-            free_images,
-            ..StepPlan::default()
+            runner.step(&plan).map(drop)
         });
-        for mut blocks in held {
-            blocks.free(&mut self.pools);
+        self.images.free(&free_images);
+        ran
+    }
+
+    /// Runs `work` with blocks for `requests` of the given lengths and the
+    /// places behind their tokens, those of each request per group. The
+    /// requests `work` started are over afterwards, and the slots and blocks
+    /// are as before the first request. So are the positions in the slots: the
+    /// drafts behind a prompt of one token read what is left there.
+    fn with_blocks<T>(
+        &mut self,
+        requests: &[(String, i64)],
+        work: impl FnOnce(&mut Self, Vec<Vec<Vec<i32>>>) -> Result<T>,
+    ) -> Result<T> {
+        if !self.requests.is_empty() {
+            return Err(Error::new("a start-up run beside running requests"));
         }
-        ran?;
-        done.map(drop)
+        let ahead = self.kv.layout().num_lookahead_tokens();
+        let kinds = self.kv.group_kinds();
+        let result = (requests.iter())
+            .map(|(_, len)| {
+                let mut blocks = RequestBlocks::new(&kinds);
+                blocks.grow(&mut self.pools, len + ahead)?;
+                Ok((0..kinds.len()).map(|g| blocks.group(g).to_vec()).collect())
+            })
+            .collect::<Result<Vec<_>>>()
+            .and_then(|block_ids| work(self, block_ids));
+        for (id, _) in requests {
+            self.finish_request(id);
+        }
+        self.slots = Slots::new(self.config.sampler.max_num_reqs);
+        self.positions.fill(SlotPositions::default());
+        self.pools = self.kv.block_pools()?;
+        result
     }
 
     /// Generates until the engine's stop checks end the request; its slot
@@ -1215,8 +1278,163 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         }
     }
 
-    /// One step's forward over `batch`, the requests in batch order.
-    fn forward(&self, batch: Vec<BatchRequest>) -> Result<RunningStep> {
+    /// Captures the full CUDA graphs of the mode (`capture_model`), one of
+    /// the target and one of the draft model per number of requests. All
+    /// ranks of `group` do so together, before the first request.
+    ///
+    /// The reference captures with placeholders for requests. Here requests
+    /// of a few tokens run a step and stand before the next, which verifies
+    /// their drafts: the graphs see a step as every later one.
+    pub fn capture_graphs(&mut self, group: &ProcessGroup, inputs: GraphInputs) -> Result<()> {
+        if !self.config.full_graphs || self.draft.is_none() {
+            return Err(Error::new(
+                "full CUDA graphs are captured in a mode that has them, with a draft model",
+            ));
+        }
+        if self.dcp.is_some() {
+            return Err(Error::new(
+                "full CUDA graphs with decode context parallelism are not built",
+            ));
+        }
+        if self.graphs.is_some() || !self.requests.is_empty() {
+            return Err(Error::new(
+                "the graphs are captured once, before the first request",
+            ));
+        }
+        let graphs = self.with_drafted_requests(|runner, batch| {
+            cuda::without_expandable_segments(|| runner.capture(group, inputs, batch))
+        })?;
+        self.graphs = Some(graphs);
+        Ok(())
+    }
+
+    /// Runs the prompts of as many short requests as the runner takes and
+    /// then `work` with the step behind, which verifies their drafts.
+    fn with_drafted_requests<T>(
+        &mut self,
+        work: impl FnOnce(&Self, &[BatchRequest]) -> Result<T>,
+    ) -> Result<T> {
+        let verified = CAPTURE_PROMPT_LEN + 1 + self.num_spec_tokens();
+        let requests: Vec<(String, i64)> = (0..self.config.sampler.max_num_reqs)
+            .map(|i| (format!("graph-capture-{i}"), verified))
+            .collect();
+        self.with_blocks(&requests, |runner, block_ids| {
+            let mut plan = StepPlan::default();
+            for ((id, _), blocks) in requests.iter().zip(block_ids) {
+                let mut params = SamplingParams::default();
+                // No random numbers: the first request gets the ones it would
+                // get without graphs.
+                params.temperature = 0.0;
+                params.seed = Some(0);
+                plan.add_blank(id, CAPTURE_PROMPT_LEN, params, blocks);
+            }
+            runner.step(&plan)?;
+            let batch = runner.start(&runner.verifying_step(&requests))?;
+            work(runner, &batch)
+        })
+    }
+
+    /// The scheduler's plan of the step behind the prompts of `requests`.
+    fn verifying_step(&self, requests: &[(String, i64)]) -> StepPlan {
+        let num_spec = self.num_spec_tokens();
+        let of_each = |n: i64| requests.iter().map(|(id, _)| (id.clone(), n)).collect();
+        StepPlan {
+            cached: (requests.iter())
+                .map(|(id, _)| CachedRequest {
+                    id: id.clone(),
+                    num_computed_tokens: CAPTURE_PROMPT_LEN,
+                    new_block_ids: None,
+                })
+                .collect(),
+            num_scheduled_tokens: of_each(1 + num_spec),
+            num_draft_tokens: of_each(num_spec),
+            ..StepPlan::default()
+        }
+    }
+
+    /// Captures the graphs in the step `batch`, which verifies the drafts of
+    /// the running requests: those for fewer requests with the first of them.
+    fn capture(
+        &self,
+        group: &ProcessGroup,
+        inputs: GraphInputs,
+        batch: &[BatchRequest],
+    ) -> Result<FullGraphs> {
+        let draft = (self.draft.as_ref()).ok_or_else(|| Error::new("no draft model"))?;
+        let pool = GraphPool::new(Stream::from_pool(self.comm.device(), 0)?)?;
+        let mut capture = Capture::new(&pool);
+        self.comm.graph_capture(group, inputs, &pool, || {
+            for n in (1..=batch.len()).rev() {
+                let inputs = self.prepare(&batch[..n])?;
+                let step = inputs.model_step(self.dcp);
+                self.check_graph_step(n, &step)?;
+                let tokens = batch[..n].iter().map(|r| r.query_len).sum();
+                capture.target(tokens, || {
+                    (self.model).forward(self.rt, self.comm, self.kv.layer_caches(), &step)
+                })?;
+            }
+            for n in (1..=batch.len()).rev() {
+                let blocks = (batch[..n].iter())
+                    .map(|r| Ok(&self.state(&r.id)?.blocks[..]))
+                    .collect::<Result<Vec<_>>>()?;
+                let table = self.metadata.draft_table(&blocks)?;
+                capture.draft(|| draft.graph_pass(self.rt, self.comm, &table, n as i64))?;
+            }
+            Ok(())
+        })?;
+        for (_, steps) in self.graph_steps.borrow_mut().values_mut() {
+            *steps = 0;
+        }
+        Ok(capture.finish())
+    }
+
+    /// Whether the runner has graphs.
+    pub fn has_graphs(&self) -> bool {
+        self.graphs.is_some()
+    }
+
+    /// Drops the graphs; the steps run without them from now on, in the same
+    /// shapes.
+    pub fn release_graphs(&mut self) {
+        self.graphs = None;
+    }
+
+    /// Drops the target's graphs and keeps the draft model's: a target
+    /// without graphs can replay a recorded block selection.
+    pub fn release_target_graphs(&mut self) {
+        if let Some(graphs) = &mut self.graphs {
+            graphs.release_target();
+        }
+    }
+
+    /// The device memory that the graphs of the runner take
+    /// (`profile_cudagraph_memory`, which captures two of the target's and
+    /// extrapolates; this captures them all). They are gone again afterwards.
+    pub fn measure_graphs(&mut self, group: &ProcessGroup) -> Result<i64> {
+        // The device keeps memory for the kernels the prompts launch first.
+        // It is not the graphs': any request's prompt would take it.
+        self.with_drafted_requests(|_, _| Ok(()))?;
+        let before = self.free_memory()?;
+        // The other rank must not have memory open that this one frees here:
+        // copied inputs lie in buffers that stay.
+        self.capture_graphs(group, GraphInputs::Copied)?;
+        let held = before - self.free_memory()?;
+        self.release_graphs();
+        Ok(held)
+    }
+
+    /// The device's free memory, without what the allocators keep.
+    pub(crate) fn free_memory(&self) -> Result<i64> {
+        let device = self.comm.device();
+        cuda::synchronize(device)?;
+        cuda::empty_cache()?;
+        cuda::host_empty_cache()?;
+        Ok(cuda::mem_get_info(device)?.free_bytes)
+    }
+
+    /// Prepares a step of `batch`, the requests in batch order: everything
+    /// its forward reads.
+    fn prepare(&self, batch: &[BatchRequest]) -> Result<StepInputs> {
         let max_reqs = self.config.sampler.max_num_reqs;
         if batch.len() > max_reqs {
             return Err(Error::new(format!(
@@ -1226,7 +1444,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         }
         let mut requests = Vec::with_capacity(batch.len());
         let mut entries = Vec::with_capacity(batch.len());
-        for r in &batch {
+        for r in batch {
             let (id, query_len) = (&r.id, r.query_len);
             let state = self.state(id)?;
             let seq_len = state.num_computed_tokens + query_len;
@@ -1321,30 +1539,36 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             images: &images,
         };
         let embeds = (self.model).embed(self.rt, self.comm, &tokens, &self.embeds)?;
-        let step = ModelStep {
-            embeds: &embeds,
-            positions: &positions,
-            gdn: &meta.gdn,
-            ple: meta.ple.as_ref(),
-            qsa: meta.qsa.as_ref(),
-            dcp: self.dcp,
-        };
-        if let Some(requests) = self.metadata.graph_requests(&step_requests) {
+        Ok(StepInputs {
+            graph_requests: self.metadata.graph_requests(&step_requests),
+            input,
+            positions,
+            meta,
+            embeds,
+        })
+    }
+
+    /// One step's forward over `batch`, the requests in batch order.
+    fn forward(&self, batch: Vec<BatchRequest>) -> Result<RunningStep> {
+        let inputs = self.prepare(&batch)?;
+        let step = inputs.model_step(self.dcp);
+        if let Some(requests) = inputs.graph_requests {
             self.check_graph_step(requests, &step)?;
         }
-        let output = self
-            .model
-            .forward(self.rt, self.comm, self.kv.layer_caches(), &step)?;
+        let output = match (&self.graphs, inputs.graph_requests) {
+            (Some(graphs), Some(requests)) if graphs.has_target() => graphs.run_target(requests)?,
+            _ => (self.model).forward(self.rt, self.comm, self.kv.layer_caches(), &step)?,
+        };
         Ok(RunningStep {
             batch,
-            input,
+            input: inputs.input,
             output,
         })
     }
 
     /// The step looks to a full CUDA graph like every other of as many
-    /// `requests` that verify all drafts: a graph captured in one of them can
-    /// run it.
+    /// `requests` that verify all drafts: the graph captured in one of them
+    /// can run it.
     fn check_graph_step(&self, requests: usize, step: &ModelStep<'_>) -> Result<()> {
         let signature = step.signature()?.ok_or_else(|| {
             Error::new(format!(
@@ -1364,11 +1588,12 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         Ok(())
     }
 
-    /// With [`RunnerConfig::full_graphs`], how many steps full CUDA graphs
-    /// could have run, by their number of requests.
+    /// With [`RunnerConfig::full_graphs`], how many steps full CUDA graphs ran
+    /// or could have run, by their number of requests.
     pub fn graph_steps(&self) -> BTreeMap<usize, usize> {
         (self.graph_steps.borrow().iter())
             .map(|(&requests, &(_, steps))| (requests, steps))
+            .filter(|&(_, steps)| steps > 0)
             .collect()
     }
 
@@ -1497,6 +1722,12 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             draft.store_context(self.rt, &target)?;
             let sizes = [rows, self.num_spec_tokens()];
             ops::full(&sizes, -1.0, DType::I64, device)?
+        } else if self.config.full_graphs {
+            draft.prepare_graph(self.rt, &target)?;
+            match &self.graphs {
+                Some(graphs) => graphs.run_draft(step.batch.len())?,
+                None => draft.graph_pass(self.rt, self.comm, target.block_table, rows)?,
+            }
         } else {
             draft.propose(self.rt, self.comm, &target)?
         };

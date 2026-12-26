@@ -1290,8 +1290,8 @@ fn sizing_line(sizing: &KvSizing) -> String {
         None => format!("{:?}", sizing.plan),
         Some(p) => format!(
             "{:?}; rank's count {}: total {:.2} GiB, free after the communicators {:.2}, \
-             requested {:.2}, consumed {:.2}, peak headroom {:.2}, available {:.2} GiB, \
-             block {:.2} MiB",
+             requested {:.2}, consumed {:.2}, peak headroom {:.2}, graphs {:.3}, \
+             available {:.2} GiB, block {:.2} MiB",
             sizing.plan,
             p.num_blocks,
             p.total as f64 / GIB,
@@ -1299,6 +1299,7 @@ fn sizing_line(sizing: &KvSizing) -> String {
             p.requested as f64 / GIB,
             p.consumed as f64 / GIB,
             p.peak_headroom as f64 / GIB,
+            p.graphs as f64 / GIB,
             p.available as f64 / GIB,
             p.page_bytes as f64 / (1u64 << 20) as f64,
         ),
@@ -1315,7 +1316,7 @@ const IMAGES: ImageSettings = ImageSettings {
 
 #[test]
 fn ranks_measure_their_kv_blocks() {
-    measured_blocks("ranks_measure_their_kv_blocks", false);
+    measured_blocks("ranks_measure_their_kv_blocks", Profiled::Target);
 }
 
 /// With the draft model, whose steps run in the profile, too. The reference
@@ -1323,14 +1324,47 @@ fn ranks_measure_their_kv_blocks() {
 /// (docs/rust-port/BEFUND-PHASE6.md, section 4).
 #[test]
 fn ranks_measure_their_kv_blocks_beside_a_draft() {
-    measured_blocks("ranks_measure_their_kv_blocks_beside_a_draft", true);
+    measured_blocks(
+        "ranks_measure_their_kv_blocks_beside_a_draft",
+        Profiled::Draft,
+    );
 }
 
-fn measured_blocks(name: &str, with_draft: bool) {
+/// In mode `fast`, whose graphs take memory as well: the reference counts 520
+/// to 538 blocks.
+#[test]
+fn ranks_measure_their_kv_blocks_beside_graphs() {
+    measured_blocks(
+        "ranks_measure_their_kv_blocks_beside_graphs",
+        Profiled::Graphs,
+    );
+}
+
+/// What takes memory beside the KV cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Profiled {
+    /// The target model alone.
+    Target,
+    /// The draft model as well.
+    Draft,
+    /// Both with their full CUDA graphs.
+    Graphs,
+}
+
+fn measured_blocks(name: &str, what: Profiled) {
     let _gpus = support::gpus();
-    let routes = match with_draft {
-        false => [(FP8_KV, 0), (FP8_KV_2X, 0), (FP8_KV_3X, 0), (FP8_KV_4X, 0)],
-        true => [
+    let with_draft = what != Profiled::Target;
+    let routes = match what {
+        Profiled::Target => [(FP8_KV, 0), (FP8_KV_2X, 0), (FP8_KV_3X, 0), (FP8_KV_4X, 0)],
+        // First the route that has the fewest blocks to spare: what the
+        // kernels keep on the device is taken before the later ones measure.
+        Profiled::Graphs => [
+            (FP8_KV_2X, 537),
+            (FP8_KV_1X, 538),
+            (FP8_KV_3X, 536),
+            (FP8_KV_4X, 520),
+        ],
+        Profiled::Draft => [
             (FP8_KV_1X, 538),
             (FP8_KV_2X, 539),
             (FP8_KV_3X, 539),
@@ -1347,6 +1381,10 @@ fn measured_blocks(name: &str, with_draft: bool) {
         };
         let mut lines = Vec::new();
         for (route, with_drafts) in routes {
+            let route = Route {
+                full_graphs: what == Profiled::Graphs,
+                ..route
+            };
             let files = route_files(&route);
             let ckpt = Checkpoint::open(&files.model_dir)?;
             let config = TextConfig::from_checkpoint(&files.model_dir)?;
@@ -1363,7 +1401,13 @@ fn measured_blocks(name: &str, with_draft: bool) {
             let measured = KvBlockCount::Measured {
                 gpu_memory_utilization: GPU_UTIL,
             };
+            let start = Instant::now();
             let line = setup.with_sized_runner(measured, |runner, sizing| {
+                let started = start.elapsed();
+                // The graphs take what the profile kept free for them.
+                let graphs = sizing.profile.as_ref().map_or(0, |p| p.graphs);
+                assert_eq!(runner.has_graphs(), what == Profiled::Graphs);
+                assert_eq!(graphs > 0, what == Profiled::Graphs, "{graphs} bytes");
                 let KvPlan::Shared { num_blocks } = sizing.plan else {
                     return Err(Error::new("a measured pool that is not shared"));
                 };
@@ -1381,14 +1425,16 @@ fn measured_blocks(name: &str, with_draft: bool) {
                 let all_fit = layout.check_concurrency(sizing.plan).is_ok();
                 Ok(format!(
                     "{} rank {}: {num_blocks} blocks (reference {theirs}) for {} tokens, \
-                         {} x {} {}; {}",
+                         {} x {} {}; {}; {:.2} GiB free, ready after {:.1} s",
                     route.name,
                     group.rank(),
                     layout.capacity_tokens(sizing.plan)?,
                     route.max_num_seqs,
                     route.max_model_len,
                     if all_fit { "fit" } else { "do not fit" },
-                    sizing_line(sizing)
+                    sizing_line(sizing),
+                    cuda::mem_get_info(runner.runtime().device_index())?.free_bytes as f64 / GIB,
+                    started.as_secs_f64(),
                 ))
             })?;
             lines.push(line);

@@ -243,6 +243,43 @@ pub struct ModelOutput {
     pub aux_hidden_states: Vec<Tensor>,
 }
 
+impl ModelOutput {
+    /// All its tensors, by the same work on each.
+    fn each(&self, work: impl Fn(&Tensor) -> Result<Tensor>) -> Result<Self> {
+        Ok(Self {
+            hidden_states: work(&self.hidden_states)?,
+            aux_hidden_states: (self.aux_hidden_states.iter())
+                .map(work)
+                .collect::<Result<_>>()?,
+        })
+    }
+
+    /// Another handle on the same tensors.
+    pub fn shallow_clone(&self) -> Result<Self> {
+        self.each(Tensor::shallow_clone)
+    }
+
+    /// Tensors of the same shapes, uninitialized.
+    pub fn empty_like(&self) -> Result<Self> {
+        self.each(ops::empty_like)
+    }
+
+    /// The rows of the first `tokens` tokens: views.
+    pub fn first(&self, tokens: i64) -> Result<Self> {
+        self.each(|t| ops::narrow(t, 0, 0, tokens))
+    }
+
+    /// Copies `other`, of the same shapes, into these tensors.
+    pub fn copy_from(&self, other: &Self) -> Result<()> {
+        if self.aux_hidden_states.len() != other.aux_hidden_states.len() {
+            return Err(Error::new("outputs with different auxiliary states"));
+        }
+        ops::copy_(&self.hidden_states, &other.hidden_states, false)?;
+        (self.aux_hidden_states.iter().zip(&other.aux_hidden_states))
+            .try_for_each(|(to, from)| ops::copy_(to, from, false))
+    }
+}
+
 /// `Qwen4ExpModel` and the LM head on one rank. The hyper-connections hold
 /// handles on the weights; the other modules borrow them.
 #[derive(Debug)]

@@ -22,7 +22,7 @@ const NUM_PAD_PROGRAMS: i64 = 32;
 /// Tokens of a request one program handles.
 const TOKEN_BLOCK: i64 = 128;
 /// `PAD_SLOT_ID`: a token whose K/V are not written.
-const PAD_SLOT_ID: i64 = -1;
+pub(super) const PAD_SLOT_ID: i64 = -1;
 
 /// What the buffers and the kernel are sized for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

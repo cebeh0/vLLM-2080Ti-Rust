@@ -25,7 +25,9 @@ use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
 use vllm_model::vision::{VisionConfig, VisionTower, VisionWeights};
 use vllm_model::{ModelWeights, Runtime, TextConfig, TpRank};
 use vllm_sys::cuda::MemInfo;
-use vllm_sys::dist::{dcp_group_ranks, GroupCommunicator, ProcessGroup, TpCommunicator};
+use vllm_sys::dist::{
+    dcp_group_ranks, GraphInputs, GroupCommunicator, ProcessGroup, TpCommunicator,
+};
 use vllm_sys::{cuda, Device, Error, Result};
 
 use crate::images::ImageSettings;
@@ -62,6 +64,8 @@ pub struct MemoryProfile {
     /// `transient_peak_headroom`: the profile run's peak above what stayed
     /// allocated, less the profile run's own KV pool.
     pub peak_headroom: i64,
+    /// What the full CUDA graphs take (`cudagraph_memory_estimate`).
+    pub graphs: i64,
     /// `available_kv_cache_memory_bytes`.
     pub available: i64,
     /// Bytes of a block of a shared pool.
@@ -261,12 +265,27 @@ impl RankSetup<'_> {
         dcp: Option<&GroupCommunicator>,
         work: impl FnOnce() -> Result<R>,
     ) -> Result<R> {
-        let failure = match panic::catch_unwind(AssertUnwindSafe(work)) {
+        self.in_group_with(comm, dcp, &mut (), |()| work(), |()| ())
+    }
+
+    /// [`RankSetup::in_group`] for work on a `state` that outlives it and may
+    /// hold CUDA graphs with collectives. A communicator waits for these
+    /// before it is given up: `release` drops them after a failure.
+    fn in_group_with<S, R>(
+        &self,
+        comm: &TpCommunicator,
+        dcp: Option<&GroupCommunicator>,
+        state: &mut S,
+        work: impl FnOnce(&mut S) -> Result<R>,
+        release: impl FnOnce(&mut S),
+    ) -> Result<R> {
+        let failure = match panic::catch_unwind(AssertUnwindSafe(|| work(state))) {
             Ok(Ok(value)) => return Ok(value),
             Ok(Err(e)) => Ok(e),
             Err(payload) => Err(payload),
         };
         self.group.report_failure(failure.as_ref().ok());
+        release(state);
         comm.abort();
         if let Some(dcp) = dcp {
             dcp.abort();
@@ -386,6 +405,7 @@ impl RankSetup<'_> {
                 Some(init),
             ) => {
                 let inputs = MeasureInputs {
+                    group: self.group,
                     rank: on,
                     draft: draft.as_ref(),
                     layout: &layout,
@@ -425,8 +445,15 @@ impl RankSetup<'_> {
         let kv = KvCache::new(&rt, layout, plan)?;
         let sizing = KvSizing { plan, profile };
         let draft = draft.as_ref().map(|d| d.model(&rt, &kv)).transpose()?;
+        let full_graphs = config.full_graphs;
         let mut runner = Runner::new(on, kv, draft, config)?;
-        self.in_group(comm, dcp, || f(&mut runner, &sizing))
+        let work = |runner: &mut Runner<'_, '_, '_>| {
+            if full_graphs {
+                runner.capture_graphs(self.group, GraphInputs::Registered)?;
+            }
+            f(runner, &sizing)
+        };
+        self.in_group_with(comm, dcp, &mut runner, work, Runner::release_graphs)
     }
 }
 
@@ -472,6 +499,7 @@ pub fn aot_block_count(measured: usize) -> usize {
 
 /// What the memory profile runs on.
 struct MeasureInputs<'a, 'm, 'w, 'c> {
+    group: &'a ProcessGroup,
     rank: RankModel<'m, 'w, 'c>,
     draft: Option<&'w DraftParts<'w>>,
     layout: &'a KvLayout,
@@ -489,8 +517,8 @@ struct MeasureInputs<'a, 'm, 'w, 'c> {
 /// run's peak above what stayed allocated (`memory_profiling`). With a draft
 /// model the run also drafts. The
 /// profile pool's own bytes come off the peak: the pool the rank then gets
-/// takes their place. No CUDA graphs are captured (the routes run eager),
-/// so none are estimated.
+/// takes their place. In a mode with full CUDA graphs their memory comes off
+/// as well ([`Runner::measure_graphs`]).
 fn measure_kv_blocks(
     inputs: MeasureInputs<'_, '_, '_, '_>,
     init: MemInfo,
@@ -516,19 +544,29 @@ fn measure_kv_blocks(
         KvPlan::Compact => KvCache::new(rt, layout, inputs.plan)?,
     };
     let profile_kv = kv.bytes();
-    {
+    let (peak, graphs, captured) = {
         let draft = inputs.draft.map(|d| d.model(rt, &kv)).transpose()?;
         let mut runner = Runner::new(inputs.rank, kv, draft, inputs.config.clone())?;
         runner.profile_run(inputs.images)?;
-    }
+        let peak = cuda::memory_stats(device)?.allocated_peak_bytes;
+        let (mut graphs, mut captured) = (0, 0);
+        if inputs.config.full_graphs {
+            let before = runner.free_memory()?;
+            graphs = runner.measure_graphs(inputs.group)?;
+            captured = before - runner.free_memory()?;
+        }
+        (peak, graphs, captured)
+    };
     cuda::synchronize(device)?;
     cuda::empty_cache()?;
     let stats = cuda::memory_stats(device)?;
     let after = cuda::mem_get_info(device)?;
     let requested = (init.total_bytes as f64 * gpu_memory_utilization).ceil() as i64;
-    let consumed = init.free_bytes - after.free_bytes;
-    let peak_headroom = stats.allocated_peak_bytes - stats.allocated_bytes - profile_kv;
-    let available = requested - consumed - peak_headroom;
+    // As in the reference what the profile run left, not what the capture
+    // keeps beyond its graphs.
+    let consumed = init.free_bytes - after.free_bytes - captured;
+    let peak_headroom = peak - stats.allocated_bytes - profile_kv;
+    let available = requested - consumed - peak_headroom - graphs;
     let page_bytes = inputs.layout.page_bytes;
     let num_blocks = if available > 0 {
         usize::try_from(available / page_bytes)
@@ -542,6 +580,7 @@ fn measure_kv_blocks(
         requested,
         consumed,
         peak_headroom,
+        graphs,
         available,
         page_bytes,
         num_blocks,

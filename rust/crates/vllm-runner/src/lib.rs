@@ -9,6 +9,7 @@ pub mod align;
 pub mod blocks;
 pub mod engine;
 pub mod engine_parity;
+pub mod graphs;
 pub mod images;
 pub mod kv_cache;
 pub mod parity;

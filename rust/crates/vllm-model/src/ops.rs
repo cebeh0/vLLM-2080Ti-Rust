@@ -158,6 +158,11 @@ pub fn reshape(x: &Tensor, shape: &[i64]) -> Result<Tensor> {
     call_tensor("aten::reshape", "", &[Arg::Tensor(x), Arg::IntList(shape)])
 }
 
+/// `x.fill_(value)` with an int.
+pub fn fill_int_(x: &Tensor, value: i64) -> Result<()> {
+    call_tensor("aten::fill_", "Scalar", &[Arg::Tensor(x), Arg::Int(value)]).map(drop)
+}
+
 /// `x.zero_()`.
 pub fn zero_(x: &Tensor) -> Result<()> {
     call_tensor("aten::zero_", "", &[Arg::Tensor(x)]).map(drop)
@@ -374,6 +379,15 @@ pub fn repeat(x: &Tensor, repeats: &[i64]) -> Result<Tensor> {
 /// `torch.cat(tensors, dim)`.
 pub fn cat(tensors: &[&Tensor], dim: i64) -> Result<Tensor> {
     call_tensor("aten::cat", "", &[Arg::TensorList(tensors), Arg::Int(dim)])
+}
+
+/// `torch.cat(tensors, dim, out=out)`, with `out` of the result's shape.
+pub fn cat_out(out: &Tensor, tensors: &[&Tensor], dim: i64) -> Result<()> {
+    call_void(
+        "aten::cat",
+        "out",
+        &[Arg::TensorList(tensors), Arg::Int(dim), Arg::Tensor(out)],
+    )
 }
 
 /// `torch.stack(tensors, dim)`.
