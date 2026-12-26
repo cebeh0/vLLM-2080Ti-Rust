@@ -79,6 +79,30 @@ impl HostCollectives {
         Ok(sum)
     }
 
+    /// This rank's share of the rows of [`Self::all_reduce`]: what
+    /// `ncclReduceScatter` writes.
+    pub(crate) fn reduce_scatter_dim0(&self, input: &Tensor) -> Result<Tensor> {
+        let mut sizes = input.sizes()?;
+        let world = self.group.world_size();
+        let rows = sizes.first().copied().unwrap_or(0);
+        let shares = i64::try_from(world).unwrap_or(0);
+        if shares == 0 || rows % shares != 0 {
+            return Err(crate::error::Error::new(format!(
+                "reduce_scatter of {sizes:?} over {world} ranks"
+            )));
+        }
+        sizes[0] = rows / shares;
+        let sum = self.all_reduce(input)?.to_bytes()?;
+        let share = sum.len() / world;
+        let start = share * self.group.rank();
+        Tensor::from_bytes(
+            &sum[start..start + share],
+            &sizes,
+            input.dtype()?,
+            Device::Cuda(self.device),
+        )
+    }
+
     /// The ranks' parts of `input` (contiguous) stacked along dimension 0
     /// into a new tensor of `output_size` on this rank's device: what
     /// `ncclAllGather` writes.

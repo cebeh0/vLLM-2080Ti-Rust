@@ -7,14 +7,15 @@ Runs the TP communication of the reference image in its own process model:
 one worker process per GPU, init_distributed_environment and
 initialize_model_parallel(2) as the engine does. The all-reduce environment
 is that of the parity server. Each worker then calls
-tensor_model_parallel_all_reduce and tensor_model_parallel_all_gather on
-seeded inputs.
+tensor_model_parallel_all_reduce, tensor_model_parallel_all_gather and the
+sp_all_gather and sp_reduce_scatter of a long prefill (mode fast,
+models/common/ops/sequence_parallel.py) on seeded inputs.
 
 For every case and rank, writes the input and the result as raw little-endian
 files. manifest.json records them together with the all-reduce backends that
 the TP group logs ("Using [...] all-reduce backends"), the custom all-reduce's
-fully_connected and max_size, the NCCL version, and for each all-reduce whether
-the custom all-reduce took the input.
+fully_connected and max_size, the NCCL version, and for each all-reduce,
+sp_all_gather and sp_reduce_scatter whether the custom kernels took the input.
 
 Test-time only; the Rust runtime does not use Python.
 Usage: python3 tp_comm_reference.py <output-dir>
@@ -55,6 +56,29 @@ ALL_GATHER = [
     ("ag_logits_t4", (4, VOCAB_SHARD), torch.float16, -1),
     ("ag_f32_dim1", (2, 3, 8), torch.float32, 1),
     ("ag_f16_dim0", (3, 16), torch.float16, 0),
+]
+# (name, shape, dtype). The custom all-gather takes at most 2 MiB per rank, the
+# custom reduce-scatter 16 MiB; the shares must be multiples of 16 bytes, in
+# fp16 or fp32. The rest goes to NCCL.
+SP_ALL_GATHER = [
+    ("spg_f16_t65", (65, HIDDEN), torch.float16),
+    ("spg_f16_t512", (512, HIDDEN), torch.float16),
+    ("spg_f16_t513", (513, HIDDEN), torch.float16),
+    ("spg_f16_t2048", (2048, HIDDEN), torch.float16),
+    ("spg_f16_hc", (100, 4 * HIDDEN), torch.float16),
+    ("spg_f16_odd", (3, 5), torch.float16),
+    ("spg_f32_t7", (7, 64), torch.float32),
+]
+# Rows that do not divide over the ranks get zero rows. Not in bfloat16, which
+# the models do not use: the image has no such reduce-scatter kernel for SM75,
+# and launching it fails.
+SP_REDUCE_SCATTER = [
+    ("sprs_f16_t129", (129, HIDDEN), torch.float16),
+    ("sprs_f16_t1000", (1000, HIDDEN), torch.float16),
+    ("sprs_f16_t4096", (4096, HIDDEN), torch.float16),
+    ("sprs_f16_t4098", (4098, HIDDEN), torch.float16),
+    ("sprs_f16_odd", (6, 5), torch.float16),
+    ("sprs_f32_t12", (12, 64), torch.float32),
 ]
 
 # tools/docker_runtime.sh sets VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 only
@@ -99,6 +123,7 @@ def worker(rank: int, out: Path, init_method: str) -> None:
         tensor_model_parallel_all_gather,
         tensor_model_parallel_all_reduce,
     )
+    from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 
     log = BackendLog()
     # Outside vLLM's entrypoints its loggers stay at Python's default level
@@ -144,6 +169,24 @@ def worker(rank: int, out: Path, init_method: str) -> None:
                 "input": save(out, f"r{rank}_{name}_in.bin", x),
                 "output": save(out, f"r{rank}_{name}_out.bin", y),
             })
+        sp_cases = [("sp_all_gather", *c) for c in SP_ALL_GATHER]
+        sp_cases += [("sp_reduce_scatter", *c) for c in SP_REDUCE_SCATTER]
+        for j, (kind, name, shape, dtype) in enumerate(sp_cases):
+            x = seeded(100 + j, rank, shape, dtype).cuda()
+            if kind == "sp_all_gather":
+                y, custom = sp_all_gather(x), ca.custom_all_gather(x)
+            else:
+                y = sp_reduce_scatter(x)
+                pad = (0, 0, 0, -shape[0] % WORLD_SIZE)
+                custom = ca.custom_reduce_scatter(torch.nn.functional.pad(x, pad))
+            torch.cuda.synchronize()
+            cases.append({
+                "name": name,
+                "kind": kind,
+                "custom": custom is not None,
+                "input": save(out, f"r{rank}_{name}_in.bin", x),
+                "output": save(out, f"r{rank}_{name}_out.bin", y),
+            })
 
         report = {
             "rank": rank,
@@ -178,7 +221,7 @@ def main() -> None:
     for n, first in enumerate(reports[0]["cases"]):
         per_rank = [r["cases"][n] for r in reports]
         assert all(c["name"] == first["name"] for c in per_rank)
-        if first["kind"] == "all_reduce":
+        if "custom" in first:
             assert all(c["custom"] == first["custom"] for c in per_rank), first["name"]
         case = {k: v for k, v in first.items() if k not in ("input", "output")}
         case["inputs"] = [c["input"] for c in per_rank]

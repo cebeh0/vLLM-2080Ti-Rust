@@ -7,10 +7,11 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use vllm_sys::triton::{TritonArg, TritonCache, TritonOptions};
-use vllm_sys::{cuda, Device, Result, Tensor};
+use vllm_sys::{cuda, Device, Error, Result, Tensor};
 
 /// Receives module outputs as the forward produces them, under the
 /// reference's module path (`language_model.model.layers.0.linear_attn`, as
@@ -76,7 +77,7 @@ impl Runtime {
         let mut slot = self
             .topk_replay
             .try_borrow_mut()
-            .map_err(|_| vllm_sys::Error::new("the top-k replay ran the forward"))?;
+            .map_err(|_| Error::new("the top-k replay ran the forward"))?;
         match slot.as_mut() {
             Some(replay) => replay(visible_blocks, block_indices),
             None => Ok(false),
@@ -100,7 +101,7 @@ impl Runtime {
         let mut slot = self
             .observer
             .try_borrow_mut()
-            .map_err(|_| vllm_sys::Error::new("the observer ran the forward"))?;
+            .map_err(|_| Error::new("the observer ran the forward"))?;
         match slot.as_mut() {
             Some(observer) => observer(module, outputs),
             None => Ok(()),
@@ -169,7 +170,18 @@ impl Runtime {
 
 /// A grid dimension from a Python int; launch dimensions are 32-bit.
 pub fn grid_dim(n: i64) -> Result<u32> {
-    u32::try_from(n).map_err(|_| vllm_sys::Error::new(format!("grid dimension {n} out of range")))
+    u32::try_from(n).map_err(|_| Error::new(format!("grid dimension {n} out of range")))
+}
+
+/// How the load of a library of operators ended.
+pub(crate) type LoadOnce = OnceLock<std::result::Result<(), String>>;
+
+/// Loads a library of operators, unless the process has.
+pub(crate) fn load_once(loaded: &LoadOnce, load: fn() -> Result<PathBuf>) -> Result<()> {
+    loaded
+        .get_or_init(|| load().map(drop).map_err(|e| e.message().to_owned()))
+        .clone()
+        .map_err(Error::new)
 }
 
 /// `triton.cdiv(a, b)`.

@@ -31,8 +31,6 @@
 //! The conv and SSM states live in the KV-cache pages (`GdnState`); a step's
 //! metadata (`GdnMetadata`) follows `GDNAttentionMetadataBuilder.build`.
 
-use std::sync::OnceLock;
-
 use vllm_sys::dist::TpCommunicator;
 use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{library, Arg, DType, Device, Error, Result, Tensor};
@@ -43,7 +41,7 @@ use crate::humming::DenseDispatch;
 use crate::linear::Linear;
 use crate::ops;
 use crate::pages::Pages;
-use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
+use crate::runtime::{cdiv, grid_dim, load_once, next_power_of_2, LoadOnce, Runtime};
 use crate::step_buffer::StepSignature;
 use crate::weights::{GdnWeights, TpRank, PARAM_DTYPE};
 
@@ -124,15 +122,8 @@ fn require_dtype(x: &Tensor, dtype: DType, what: &str) -> Result<()> {
 
 /// Loads the fork's legacy FlashQLA library once per process.
 fn load_flashqla() -> Result<()> {
-    static LOADED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
-    LOADED
-        .get_or_init(|| {
-            library::load_sm75_flashqla()
-                .map(drop)
-                .map_err(|e| e.message().to_owned())
-        })
-        .clone()
-        .map_err(Error::new)
+    static LOADED: LoadOnce = LoadOnce::new();
+    load_once(&LOADED, library::load_sm75_flashqla)
 }
 
 /// The sizes of one rank's GDN layer.
@@ -640,6 +631,8 @@ pub struct GdnLayer<'w> {
     gate_activation: String,
     /// `head_k_dim ** -0.5`.
     scale: f64,
+    /// Whether the forward sums its output over the ranks.
+    reduce_results: bool,
 }
 
 impl<'w> GdnLayer<'w> {
@@ -676,6 +669,7 @@ impl<'w> GdnLayer<'w> {
             )));
         }
         Ok(Self {
+            reduce_results: true,
             name,
             w,
             in_proj_qkvz: Linear::new(&w.in_proj_qkvz, dense, rt)?,
@@ -701,6 +695,12 @@ impl<'w> GdnLayer<'w> {
         } else {
             rt.observe(&format!("{}.{part}", self.name), outputs)
         }
+    }
+
+    /// `reduce_results=False`: the forward returns this rank's part of the
+    /// output and leaves the sum over the ranks to its caller.
+    pub(crate) fn leave_partial(&mut self) {
+        self.reduce_results = false;
     }
 
     /// `forward_cuda(hidden_states)`: `[tokens, hidden]` in, the all-reduced
@@ -788,7 +788,11 @@ impl<'w> GdnLayer<'w> {
         let normed = self.gated_norm(rt, &core, &z)?;
         self.observe(rt, "norm", &[&normed])?;
         let partial = self.out_proj.forward(&ops::flatten(&normed, -2, -1)?)?;
-        let out = comm.all_reduce(&partial)?;
+        let out = if self.reduce_results {
+            comm.all_reduce(&partial)?
+        } else {
+            partial
+        };
         self.observe(rt, "out_proj", &[&out])?;
         self.observe(rt, "", &[&out])?;
         Ok(out)

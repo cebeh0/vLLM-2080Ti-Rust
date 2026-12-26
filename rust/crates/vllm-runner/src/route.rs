@@ -38,6 +38,12 @@ pub struct Route {
     /// [`crate::runner::RunnerConfig::full_graphs`]). Off here: the routes
     /// are those of mode `safe`.
     pub full_graphs: bool,
+    /// Whether prefills take the ways of mode `fast` (`QWEN4_SM75_TUNING=1`
+    /// and `--enable-hc-sp`, [`TextModel::with_sm75_tuning`]). Off here for
+    /// the same reason.
+    ///
+    /// [`TextModel::with_sm75_tuning`]: vllm_model::model::TextModel::with_sm75_tuning
+    pub sm75_tuning: bool,
 }
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`: fp8 KV,
@@ -54,6 +60,7 @@ pub const FP8_KV: Route = Route {
     max_num_seqs: 1,
     mamba_align: false,
     full_graphs: false,
+    sm75_tuning: false,
 };
 
 /// The profile of [`FP8_KV`] with prefix caching in mode `align`, as the
@@ -83,6 +90,7 @@ pub const NVFP4_KV: Route = Route {
     max_num_seqs: 1,
     mamba_align: false,
     full_graphs: false,
+    sm75_tuning: false,
 };
 
 /// `2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image` on
@@ -103,6 +111,7 @@ pub const INT4: Route = Route {
     max_num_seqs: 1,
     mamba_align: false,
     full_graphs: false,
+    sm75_tuning: false,
 };
 
 /// [`INT4`] with prefix caching in mode `align`, as the launcher sets it.
@@ -133,6 +142,7 @@ pub const SIM_TP4: Route = Route {
     max_num_seqs: 1,
     mamba_align: false,
     full_graphs: false,
+    sm75_tuning: false,
 };
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image`: up to
@@ -152,6 +162,7 @@ pub const FP8_KV_4X: Route = Route {
     max_num_seqs: 4,
     mamba_align: true,
     full_graphs: false,
+    sm75_tuning: false,
 };
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image`: as
@@ -169,6 +180,7 @@ pub const FP8_KV_3X: Route = Route {
     max_num_seqs: 3,
     mamba_align: true,
     full_graphs: false,
+    sm75_tuning: false,
 };
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image`: as
@@ -186,6 +198,7 @@ pub const FP8_KV_2X: Route = Route {
     max_num_seqs: 2,
     mamba_align: true,
     full_graphs: false,
+    sm75_tuning: false,
 };
 
 pub const ROUTES: [Route; 9] = [

@@ -351,8 +351,11 @@ impl RankSetup<'_> {
         let aux_layers = self
             .draft
             .map_or_else(Vec::new, |draft| draft.config.aux_hidden_state_ids());
-        let model = TextModel::new(self.config, tp, &weights, self.ckpt, &dispatch, &rt)?
+        let mut model = TextModel::new(self.config, tp, &weights, self.ckpt, &dispatch, &rt)?
             .with_aux_layers(&aux_layers)?;
+        if self.route.sm75_tuning {
+            model = model.with_sm75_tuning(self.route.kv_cache_dtype, tp.world, device)?;
+        }
         let draft = self
             .draft
             .map(|draft| -> Result<DraftParts<'_>> {

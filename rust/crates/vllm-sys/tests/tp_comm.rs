@@ -6,17 +6,20 @@
 //! with the TP group of the reference image, which also runs one worker
 //! process per GPU (`tests/golden/tp_comm_reference.py`). The two must use the
 //! same backends, send each input to the same backend and produce bitwise
-//! equal results. Needs two GPUs with peer access, like the parity reference.
+//! equal results, also for the all-gather and the reduce-scatter of a long
+//! prefill in mode `fast` (`sp_all_gather`, `sp_reduce_scatter`). Needs two
+//! GPUs with peer access, like the parity reference.
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use common::{read_manifest, run_golden_script, scratch_dir, tensor_bytes, tensor_from_file};
 use serde_json::Value as Json;
 use vllm_sys::dist::{self, run_ranks, test_args, ProcessGroup, TpCommunicator};
-use vllm_sys::{cuda, library, Device, Stream};
+use vllm_sys::{cuda, library, Device, Stream, Tensor};
 
 const WORLD_SIZE: usize = 2;
 const DEVICES: [i32; WORLD_SIZE] = [0, 1];
@@ -62,6 +65,7 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> (Vec<String>, 
         format!("max_size {}", ca.max_size()),
     );
     let (mut custom_cases, mut nccl_cases) = (0, 0);
+    let mut sp_cases: BTreeMap<(String, bool), usize> = BTreeMap::new();
     for case in manifest["cases"].as_array().unwrap() {
         let name = case["name"].as_str().unwrap();
         let input = tensor_from_file(dir, &case["inputs"][rank], Device::Cuda(device));
@@ -82,6 +86,27 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> (Vec<String>, 
             "all_gather" => comm
                 .all_gather(&input, case["dim"].as_i64().unwrap())
                 .unwrap(),
+            kind @ ("sp_all_gather" | "sp_reduce_scatter") => {
+                // `sp_reduce_scatter` pads the rows with zeros; the port's
+                // caller does (`vllm_model::sequence_parallel`).
+                let missing = input.sizes().unwrap()[0] % WORLD_SIZE as i64;
+                let input = match (kind, missing) {
+                    ("sp_all_gather", _) | (_, 0) => input,
+                    _ => with_zero_row(&input),
+                };
+                let (custom, output) = if kind == "sp_all_gather" {
+                    (ca.all_gather(&input), comm.sp_all_gather(&input))
+                } else {
+                    (ca.reduce_scatter(&input), comm.sp_reduce_scatter(&input))
+                };
+                let custom = custom.unwrap().is_some();
+                check(
+                    custom == case["custom"].as_bool().unwrap(),
+                    format!("{name}: chose another backend"),
+                );
+                *sp_cases.entry((kind.to_owned(), custom)).or_insert(0) += 1;
+                output.unwrap()
+            }
             other => panic!("{name}: unknown kind {other}"),
         };
         cuda::synchronize(device).unwrap();
@@ -110,7 +135,25 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> (Vec<String>, 
             format!("{name}: output differs from the reference (first differing byte {first:?})"),
         );
     }
+    for kind in ["sp_all_gather", "sp_reduce_scatter"] {
+        for custom in [true, false] {
+            if !sp_cases.contains_key(&(kind.to_owned(), custom)) {
+                problems.push(format!("rank {rank}: no {kind} with custom {custom}"));
+            }
+        }
+    }
     (problems, custom_cases, nccl_cases)
+}
+
+/// `input` with one zero row below it.
+fn with_zero_row(input: &Tensor) -> Tensor {
+    let mut sizes = input.sizes().unwrap();
+    let row = tensor_bytes(input).len() / sizes[0] as usize;
+    let mut bytes = tensor_bytes(input);
+    bytes.resize(bytes.len() + row, 0);
+    sizes[0] += 1;
+    let (dtype, device) = (input.dtype().unwrap(), input.device().unwrap());
+    Tensor::from_bytes(&bytes, &sizes, dtype, device).unwrap()
 }
 
 #[test]

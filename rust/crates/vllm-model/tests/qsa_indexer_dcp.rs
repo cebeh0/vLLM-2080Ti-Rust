@@ -248,6 +248,7 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> (Vec<String>, 
             query_start_loc: &query_start_loc,
             max_query_len: int(&case["max_query_len"]),
             max_seq_len: int(&case["max_seq_len"]),
+            tiles: None,
         };
         let decode = case["decode"].as_bool().unwrap();
 

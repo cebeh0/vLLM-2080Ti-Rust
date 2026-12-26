@@ -642,3 +642,139 @@ pub fn full(sizes: &[i64], value: f64, dtype: DType, device: Device) -> Result<T
         ],
     )
 }
+
+/// `torch.zeros(sizes, dtype=, device=)` (`aten::zeros`).
+pub fn zeros(sizes: &[i64], dtype: DType, device: Device) -> Result<Tensor> {
+    call_tensor(
+        "aten::zeros",
+        "",
+        &[
+            Arg::IntList(sizes),
+            Arg::ScalarType(dtype),
+            Arg::None,
+            Arg::Device(device),
+            Arg::None,
+        ],
+    )
+}
+
+/// `torch.nn.functional.pad(x, pad)`: zeros around the last dimensions,
+/// `pad` from the last dimension on, before and after.
+pub fn pad(x: &Tensor, pad: &[i64]) -> Result<Tensor> {
+    call_tensor(
+        "aten::pad",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::IntList(pad),
+            Arg::Str("constant"),
+            Arg::None,
+        ],
+    )
+}
+
+/// `torch.mm(x, other, out_dtype=dtype)` (`aten::mm.dtype`).
+pub fn mm_out_dtype(x: &Tensor, other: &Tensor, dtype: DType) -> Result<Tensor> {
+    call_tensor(
+        "aten::mm",
+        "dtype",
+        &[Arg::Tensor(x), Arg::Tensor(other), Arg::ScalarType(dtype)],
+    )
+}
+
+/// `x.sum(dim=dim)`.
+pub fn sum(x: &Tensor, dim: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::sum",
+        "dim_IntList",
+        &[
+            Arg::Tensor(x),
+            Arg::IntList(&[dim]),
+            Arg::Bool(false),
+            Arg::None,
+        ],
+    )
+}
+
+/// `x // other` for a Python int (`aten::floor_divide.Scalar`).
+pub fn floor_divide(x: &Tensor, other: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::floor_divide",
+        "Scalar",
+        &[Arg::Tensor(x), Arg::Int(other)],
+    )
+}
+
+/// `x % other` for a Python int (`aten::remainder.Scalar`).
+pub fn remainder(x: &Tensor, other: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::remainder",
+        "Scalar",
+        &[Arg::Tensor(x), Arg::Int(other)],
+    )
+}
+
+/// `x.clamp(min, max)` for Python ints.
+pub fn clamp(x: &Tensor, min: i64, max: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::clamp",
+        "",
+        &[Arg::Tensor(x), Arg::Int(min), Arg::Int(max)],
+    )
+}
+
+/// `x.clamp_min_(min)` for a Python int.
+pub fn clamp_min_(x: &Tensor, min: i64) -> Result<()> {
+    call_void("aten::clamp_min_", "", &[Arg::Tensor(x), Arg::Int(min)])
+}
+
+/// `x >= other` for a Python int.
+pub fn ge(x: &Tensor, other: i64) -> Result<Tensor> {
+    call_tensor("aten::ge", "Scalar", &[Arg::Tensor(x), Arg::Int(other)])
+}
+
+/// `x < other` for a Python int.
+pub fn lt(x: &Tensor, other: i64) -> Result<Tensor> {
+    call_tensor("aten::lt", "Scalar", &[Arg::Tensor(x), Arg::Int(other)])
+}
+
+/// `x & other` for bool tensors.
+pub fn logical_and(x: &Tensor, other: &Tensor) -> Result<Tensor> {
+    call_tensor(
+        "aten::logical_and",
+        "",
+        &[Arg::Tensor(x), Arg::Tensor(other)],
+    )
+}
+
+/// `~x` for a bool tensor.
+pub fn logical_not(x: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::logical_not", "", &[Arg::Tensor(x)])
+}
+
+/// `x.masked_fill_(mask, value)` for a Python int.
+pub fn masked_fill_(x: &Tensor, mask: &Tensor, value: i64) -> Result<()> {
+    call_void(
+        "aten::masked_fill_",
+        "Scalar",
+        &[Arg::Tensor(x), Arg::Tensor(mask), Arg::Int(value)],
+    )
+}
+
+/// `x.mul_(other)` for a tensor.
+pub fn mul_(x: &Tensor, other: &Tensor) -> Result<()> {
+    call_void(
+        "aten::mul_",
+        "Tensor",
+        &[Arg::Tensor(x), Arg::Tensor(other)],
+    )
+}
+
+/// `x.mul_(other)` for a Python number.
+pub fn mul_scalar_(x: &Tensor, other: f64) -> Result<()> {
+    call_void(
+        "aten::mul_",
+        "Scalar",
+        &[Arg::Tensor(x), Arg::Double(other)],
+    )
+}

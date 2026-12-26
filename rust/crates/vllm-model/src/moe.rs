@@ -143,6 +143,8 @@ pub struct MoeBlock<'w> {
     /// `create_humming_locks`: zeros, one tensor per layer for the life of
     /// the model (used by stream-K kernels, which leave them zero).
     locks: Tensor,
+    /// Whether the forward sums its output over the ranks.
+    reduce_results: bool,
 }
 
 impl<'w> MoeBlock<'w> {
@@ -161,6 +163,7 @@ impl<'w> MoeBlock<'w> {
             rt.device(),
         )?;
         Ok(Self {
+            reduce_results: true,
             name,
             dims: MoeDims::new(config, tp)?,
             w,
@@ -442,6 +445,12 @@ impl<'w> MoeBlock<'w> {
         Ok(output)
     }
 
+    /// `reduce_results=False`: the forward returns this rank's part of the
+    /// output and leaves the sum over the ranks to its caller.
+    pub(crate) fn leave_partial(&mut self) {
+        self.reduce_results = false;
+    }
+
     /// `Qwen3NextSparseMoeBlock.forward` without sequence parallelism:
     /// `[tokens, hidden]` in, the all-reduced `[tokens, hidden]` out.
     pub fn forward(&self, rt: &Runtime, comm: &TpCommunicator, x: &Tensor) -> Result<Tensor> {
@@ -457,8 +466,14 @@ impl<'w> MoeBlock<'w> {
         let logits = self.router_logits(rt, x)?;
         let routing = self.select_experts(&logits)?;
         let routed = self.routed_experts(rt, x, &routing)?;
-        // shared_output + fused_output, then the all-reduce of the block.
-        let out = comm.all_reduce(&ops::add(&shared, &routed)?)?;
+        // shared_output + fused_output, then the all-reduce of the block
+        // (without it: `skip_final_all_reduce`).
+        let partial = ops::add(&shared, &routed)?;
+        let out = if self.reduce_results {
+            comm.all_reduce(&partial)?
+        } else {
+            partial
+        };
         self.observe(rt, "experts", &[&out])?;
         self.observe(rt, "", &[&out])?;
         Ok(out)

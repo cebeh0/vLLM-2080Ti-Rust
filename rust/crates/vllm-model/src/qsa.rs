@@ -23,9 +23,13 @@
 //! The kernel configurations are those the reference selects on SM75
 //! (`_select_config`, `_prefill_logits`, `_decode_kernel_launch`). Not part
 //! of this path: the fused prepare (`use_fused_qsa_prepare`, bf16 only on
-//! SM75) and the environment switches of mode
-//! `fast` (`VLLM_QWEN4_SM75_TUNING`, `VLLM_SM75_QSA_ATTN_CUDA`,
-//! `VLLM_SM75_QSA_INDEXER_CUBLAS`), which the parity route leaves unset.
+//! SM75).
+//!
+//! The environment switches of mode `fast` (`VLLM_QWEN4_SM75_TUNING`,
+//! `VLLM_SM75_QSA_ATTN_CUDA`, `VLLM_SM75_QSA_INDEXER_CUBLAS`) come with
+//! [`QsaLayer::tune_sm75`]: a prefill then takes the ways of
+//! [`crate::qsa_prefill`], and with long contexts cuBLAS scores its queries
+//! ([`prefill_logits_cublas`]).
 //!
 //! With decode context parallelism a block of the main group spans
 //! `block_size * dcp_size` tokens. Every rank writes its share of their K/V
@@ -42,7 +46,7 @@ use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::flashinfer::{self, FlashInferModule, SM75_ENABLE_PDL};
 use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::tvm::{TvmArg, TvmFunction};
-use vllm_sys::{Arg, DType, Device, Error, Result, Tensor};
+use vllm_sys::{Arg, DType, Device, Error, Result, Stream, Tensor};
 
 use crate::config::TextConfig;
 use crate::dcp;
@@ -50,6 +54,7 @@ use crate::humming::DenseDispatch;
 use crate::linear::{Linear, LinearWeight};
 use crate::ops;
 use crate::pages::Pages;
+use crate::qsa_prefill::{self, FastPrefill, Splits};
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::step_buffer::{StepBuffer, StepSignature};
 use crate::weights::{QsaWeights, TpRank, PARAM_DTYPE};
@@ -85,6 +90,14 @@ const RING_POSITION_AXES: i64 = 3;
 const RING_POSITION_HALVES: i64 = RING_POSITION_AXES * 4;
 /// The indexer's `tune_sm75`: set on SM75, the only target of the port.
 const TUNE_SM75: bool = true;
+/// The scores' workspace budget with `QWEN4_SM75_TUNING`.
+const TUNED_MAX_LOGITS_BYTES: i64 = 32 * 1024 * 1024;
+/// From this context on, the TP ranks share out a prefill's query rows, and
+/// cuBLAS scores them in mode `fast`.
+const LONG_CONTEXT: i64 = 16384;
+/// `_prefill_logits_cublas`: the query rows and compressed columns of a tile.
+const CUBLAS_ROWS: i64 = 256;
+const CUBLAS_COLUMNS: i64 = 4096;
 
 /// The storage of the QSA main K/V cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -651,6 +664,10 @@ pub struct QsaMetadata {
     compressed_slots: Tensor,
     /// int32 `[n]`: compressed keys a token's query may see.
     visible_blocks: Tensor,
+    /// `query_start_loc` and `visible_blocks` on the host, which cuts the
+    /// cuBLAS tiles by them.
+    query_starts: Vec<i32>,
+    visible: Vec<i32>,
 }
 
 /// The buffers of the QSA metadata: the runner's block tables and slot
@@ -863,6 +880,8 @@ impl QsaMetadata {
             ring_slots: buffers.ring_slots.put(&ring_slots, &[n])?,
             compressed_slots: buffers.compressed_slots.put(&compressed_slots, &[n])?,
             visible_blocks: buffers.visible_blocks.put(&visible, &[n])?,
+            query_starts: query_start_loc,
+            visible,
         })
     }
 
@@ -898,6 +917,16 @@ impl QsaMetadata {
 
     pub fn num_tokens(&self) -> i64 {
         self.num_tokens
+    }
+
+    /// The prefill requests' rows on the host; they follow the decodes.
+    fn prefill_tiles(&self) -> PrefillTiles<'_> {
+        let of =
+            |all: &'_ [i32], start: i64| usize::try_from(start).map_or(0, |s| s.min(all.len()));
+        PrefillTiles {
+            query_starts: &self.query_starts[of(&self.query_starts, self.num_decodes)..],
+            visible: &self.visible[of(&self.visible, self.num_decode_tokens)..],
+        }
     }
 
     /// Whether all requests of the step are decodes.
@@ -974,11 +1003,14 @@ pub fn sparse_attention_config(
 /// `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` in bytes, as `tools/docker_runtime.sh`
 /// sets it for the model in mode `safe`: 32 MB with TP2
 /// (`MODEL_FAMILY=qwen4_moe` and `TP_SIZE=2`), else unset, which leaves the
-/// default of `envs.py`, 512 MB (TP4). Mode `fast` sets 32 MB through
-/// `QWEN4_SM75_TUNING` on every TP size (Phase 6).
+/// default of `envs.py`, 512 MB (TP4). Mode `fast` sets
+/// [`TUNED_MAX_LOGITS_BYTES`] on every TP size.
 pub fn sparse_indexer_max_logits_bytes(tp_world: usize) -> i64 {
-    let mb = if tp_world == 2 { 32 } else { 512 };
-    mb * 1024 * 1024
+    if tp_world == 2 {
+        TUNED_MAX_LOGITS_BYTES
+    } else {
+        512 * 1024 * 1024
+    }
 }
 
 /// `_decode_tiles_per_program(num_requests, columns)`.
@@ -1125,6 +1157,18 @@ pub struct PrefillRows<'a> {
     pub query_start_loc: &'a Tensor,
     pub max_query_len: i64,
     pub max_seq_len: i64,
+    /// Mode `fast`: what [`prefill_logits_cublas`] cuts its tiles by. It
+    /// scores long contexts then, else the Triton kernel does.
+    pub tiles: Option<PrefillTiles<'a>>,
+}
+
+/// The query rows of a prefill as the host knows them.
+#[derive(Debug, Clone, Copy)]
+pub struct PrefillTiles<'a> {
+    /// `query_start_loc`, not rebased.
+    pub query_starts: &'a [i32],
+    /// `visible_blocks` of the prefill's rows.
+    pub visible: &'a [i32],
 }
 
 /// `_prefill_logits` (Triton): the scores of the query rows
@@ -1186,6 +1230,72 @@ pub fn prefill_logits(
     )
 }
 
+/// `_prefill_logits_cublas`: the scores of [`prefill_logits`] from
+/// `torch.mm` over tiles of the compressed keys, which are gathered from
+/// their pages. Columns no row of a tile sees are left as they are.
+pub fn prefill_logits_cublas(
+    rt: &Runtime,
+    keys: &IndexerKeys<'_>,
+    tiles: &PrefillTiles<'_>,
+    start: i64,
+    logits: &Tensor,
+) -> Result<()> {
+    let q = keys.q;
+    let (heads, head_dim) = (size(q, 1)?, size(q, 2)?);
+    let page_size = size(keys.k_cache, 1)?;
+    let (num_queries, logits_width) = (size(logits, 0)?, size(logits, 1)?);
+    let compressed = ops::select(keys.k_cache, 2, 0)?;
+    let base = i64::from(tiles.query_starts.first().copied().unwrap_or(0));
+    for (request, bounds) in (0i64..).zip(tiles.query_starts.windows(2)) {
+        let first_row = (i64::from(bounds[0]) - base).max(start);
+        let end_row = (i64::from(bounds[1]) - base).min(start + num_queries);
+        if first_row >= end_row {
+            continue;
+        }
+        let mut row_tiles = Vec::new();
+        let mut first = first_row;
+        while first < end_row {
+            let last = (first + CUBLAS_ROWS).min(end_row);
+            let limit = usize::try_from(first)
+                .ok()
+                .zip(usize::try_from(last).ok())
+                .and_then(|(first, last)| tiles.visible.get(first..last))
+                .and_then(|visible| visible.iter().max())
+                .ok_or_else(|| Error::new(format!("no visible blocks of rows {first}..{last}")))?;
+            row_tiles.push((first, last, i64::from(*limit)));
+            first = last;
+        }
+        let seen = row_tiles.iter().map(|&(_, _, limit)| limit).max();
+        let max_columns = logits_width.min(seen.unwrap_or(0));
+        let table = ops::select(keys.page_table, 0, request)?;
+        let mut first_col = 0;
+        while first_col < max_columns {
+            let last_col = (first_col + CUBLAS_COLUMNS).min(max_columns);
+            let columns = ops::arange_start_step(first_col, last_col, 1, DType::I64, rt.device())?;
+            let pages = ops::index(&table, &[Some(&ops::floor_divide(&columns, page_size)?)])?;
+            let in_page = ops::remainder(&columns, page_size)?;
+            let tile_keys = ops::index(&compressed, &[Some(&pages), Some(&in_page)])?;
+            let tile_keys = ops::transpose(&tile_keys, 0, 1)?;
+            for &(first, last, limit) in &row_tiles {
+                if limit <= first_col {
+                    continue;
+                }
+                let rows = last - first;
+                let queries = ops::reshape(&ops::narrow(q, 0, first, rows)?, &[-1, head_dim])?;
+                // fp32 through the ReLU, as in the Triton indexer.
+                let scores = ops::mm_out_dtype(&queries, &tile_keys, DType::F32)?;
+                ops::clamp_min_(&scores, 0)?;
+                let reduced = ops::sum(&ops::view(&scores, &[rows, heads, -1])?, 1)?;
+                let to = ops::narrow(logits, 0, first - start, rows)?;
+                let to = ops::narrow(&to, 1, first_col, last_col - first_col)?;
+                ops::copy_(&to, &reduced, false)?;
+            }
+            first_col = last_col;
+        }
+    }
+    Ok(())
+}
+
 /// The query rows `qsa_select_paged_prefill` scores on this rank: with long
 /// contexts (`tune_sm75`, at least 1 024 rows in multiples of 64, a context
 /// of at least 16 384) each of 2 or 4 TP ranks scores its share of the rows
@@ -1202,7 +1312,7 @@ pub fn prefill_shard(
         && (dims.index_heads, dims.index_head_dim) == (4, 128)
         && rows >= 1024
         && rows % 64 == 0
-        && max_seq_len >= 16384
+        && max_seq_len >= LONG_CONTEXT
         && matches!(world, 2 | 4);
     if sharded {
         let shard_rows = rows / world;
@@ -1240,6 +1350,16 @@ pub fn select_paged_prefill(
         comm.rank(),
         comm.world_size(),
     );
+    let tiles = match rows.tiles {
+        Some(tiles)
+            if (dims.index_heads, dims.index_head_dim) == (4, 128)
+                && rows.max_seq_len >= LONG_CONTEXT
+                && !Stream::current(rt.device_index())?.is_capturing()? =>
+        {
+            Some(tiles)
+        }
+        _ => None,
+    };
     let mut start = shard_start;
     while start < shard_end {
         let end = (start + rows_per_chunk).min(shard_end);
@@ -1247,7 +1367,10 @@ pub fn select_paged_prefill(
             &ops::slice(&workspace, 0, Some(0), Some((end - start) * logits_width))?,
             &[end - start, logits_width],
         )?;
-        prefill_logits(rt, dims, keys, rows, start, &logits)?;
+        match &tiles {
+            Some(tiles) => prefill_logits_cublas(rt, keys, tiles, start, &logits)?,
+            None => prefill_logits(rt, dims, keys, rows, start, &logits)?,
+        }
         select_top_blocks(
             rt,
             &logits,
@@ -1426,6 +1549,10 @@ pub struct QsaLayer<'w> {
     v_scale: f64,
     /// `_dcp_combine_ctx`: the DCP correction's kept kernel variant.
     dcp_ctx: dcp::CpTritonContext,
+    /// Mode `fast` ([`QsaLayer::tune_sm75`]).
+    fast: Option<FastPrefill>,
+    /// Whether the forward sums its output over the ranks.
+    reduce_results: bool,
 }
 
 impl<'w> QsaLayer<'w> {
@@ -1480,7 +1607,22 @@ impl<'w> QsaLayer<'w> {
             w,
             cos_sin_cache,
             dcp_ctx: dcp::CpTritonContext::default(),
+            fast: None,
+            reduce_results: true,
         })
+    }
+
+    /// `VLLM_QWEN4_SM75_TUNING`, `VLLM_SM75_QSA_ATTN_CUDA` and
+    /// `VLLM_SM75_QSA_INDEXER_CUBLAS`: prefills run the ways of mode `fast`.
+    pub(crate) fn tune_sm75(&mut self, prefill: FastPrefill) {
+        self.dims.max_logits_bytes = TUNED_MAX_LOGITS_BYTES;
+        self.fast = Some(prefill);
+    }
+
+    /// `reduce_results=False`: the forward returns this rank's part of the
+    /// output and leaves the sum over the ranks to its caller.
+    pub(crate) fn leave_partial(&mut self) {
+        self.reduce_results = false;
     }
 
     pub fn dims(&self) -> &QsaDims {
@@ -1578,7 +1720,11 @@ impl<'w> QsaLayer<'w> {
 
         let flat = ops::view(&attn_output, &[n, -1])?;
         let partial = self.o_proj.forward(&flat)?;
-        let out = comm.all_reduce(&partial)?;
+        let out = if self.reduce_results {
+            comm.all_reduce(&partial)?
+        } else {
+            partial
+        };
         self.observe(rt, "o_proj", &[&out])?;
         self.observe(rt, "", &[&out])?;
         Ok(out)
@@ -1836,6 +1982,7 @@ impl<'w> QsaLayer<'w> {
                 query_start_loc: &rows_of(&meta.query_start_loc, decodes, None)?,
                 max_query_len: meta.max_query_len,
                 max_seq_len: meta.max_seq_len,
+                tiles: self.fast.as_ref().map(|_| meta.prefill_tiles()),
             };
             select_paged_prefill(
                 rt,
@@ -1944,11 +2091,18 @@ impl<'w> QsaLayer<'w> {
             use_prefill_config: meta.max_query_len > meta.max_decode_query_len,
             k_scale: self.k_scale,
             v_scale: self.v_scale,
+            fast: self.fast.as_ref(),
         };
         // Qwen4ExpQSAImpl.forward: the DCP path with a DCP group of more
         // than one rank.
         match (meta.dcp(), dcp) {
-            ((1, _), None) => sparse_paged_attention_gated(rt, &attention, out, gate),
+            ((1, _), None) => {
+                let context = meta.max_seq_len;
+                if self.fast.is_some() && qsa_prefill::is_short_prefill(&attention, context)? {
+                    return qsa_prefill::short_prefill(rt, &attention, context, out, gate);
+                }
+                sparse_paged_attention_gated(rt, &attention, out, gate)
+            }
             ((size, rank), Some(group))
                 if size > 1
                     && i64::try_from(group.world_size()).ok() == Some(size)
@@ -1997,6 +2151,8 @@ pub struct SparseAttention<'a> {
     /// `_k_scale_float` and `_v_scale_float` (unused for nvfp4).
     pub k_scale: f64,
     pub v_scale: f64,
+    /// `VLLM_SM75_QSA_ATTN_CUDA`: a prefill takes the fork's CUDA kernel.
+    pub fast: Option<&'a FastPrefill>,
 }
 
 /// `qsa_sparse_paged_attention(..., out, output_gate=gate)`: the gated
@@ -2085,59 +2241,75 @@ fn sparse_paged_attention(
         );
         (&partials.0, &partials.1)
     };
-    rt.triton_with(
-        SPARSE_SPLITK,
-        [grid_dim(n)?, grid_dim(kv_heads)?, grid_dim(num_splits)?],
-        &[
-            TritonArg::Tensor(q),
-            TritonArg::Tensor(k_cache),
-            TritonArg::Tensor(v_cache),
-            TritonArg::Tensor(selected),
-            TritonArg::Tensor(table),
-            TritonArg::Tensor(token_to_req),
-            TritonArg::Tensor(partial_output),
-            TritonArg::Tensor(partial_lse),
-            TritonArg::Tensor(out),
-            TritonArg::Float(softmax_scale),
-            TritonArg::Float(output_scale),
-            TritonArg::Tensor(gate_view),
-            TritonArg::Int(stride(q, 0)?),
-            TritonArg::Int(stride(q, 1)?),
-            TritonArg::Int(stride(k_cache, 0)?),
-            TritonArg::Int(stride(k_cache, 1)?),
-            TritonArg::Int(stride(k_cache, 2)?),
-            TritonArg::Int(stride(v_cache, 0)?),
-            TritonArg::Int(stride(v_cache, 1)?),
-            TritonArg::Int(stride(v_cache, 2)?),
-            TritonArg::Int(stride(selected, 0)?),
-            TritonArg::Int(stride(table, 0)?),
-            TritonArg::Int(stride(out, 0)?),
-            TritonArg::Int(stride(out, 1)?),
-            TritonArg::Int(stride(gate_view, 0)?),
-            TritonArg::Int(stride(gate_view, 1)?),
-            TritonArg::Int(n),
-            TritonArg::Int(size(k_cache, 0)?),
-            TritonArg::Int(size(table, 0)?),
-            TritonArg::Int(selection_width),
-            TritonArg::Int(size(k_cache, 1)?),
-            TritonArg::Int(size(table, 1)?),
-            TritonArg::Int(group_size),
-            TritonArg::Int(head_dim),
-            TritonArg::Int(heads),
-            TritonArg::Int(num_splits),
-            // RETURN_LSE
-            TritonArg::Bool(return_lse),
-            TritonArg::Int(num_tiles),
-            TritonArg::Int(next_power_of_2(group_size)),
-            TritonArg::Int(block_n),
-            // NVFP4
-            TritonArg::Bool(nvfp4),
-        ],
-        TritonOptions {
-            num_warps,
-            num_stages: 2,
-        },
-    )?;
+    let splits = Splits {
+        partial_output,
+        partial_lse,
+        out,
+        gate: gate_view,
+        softmax_scale,
+        output_scale,
+        num_splits,
+        return_lse,
+    };
+    let launched = match a.fast {
+        Some(fast) => qsa_prefill::launch_paged_wmma(rt, fast, a, &splits)?,
+        None => false,
+    };
+    if !launched {
+        rt.triton_with(
+            SPARSE_SPLITK,
+            [grid_dim(n)?, grid_dim(kv_heads)?, grid_dim(num_splits)?],
+            &[
+                TritonArg::Tensor(q),
+                TritonArg::Tensor(k_cache),
+                TritonArg::Tensor(v_cache),
+                TritonArg::Tensor(selected),
+                TritonArg::Tensor(table),
+                TritonArg::Tensor(token_to_req),
+                TritonArg::Tensor(partial_output),
+                TritonArg::Tensor(partial_lse),
+                TritonArg::Tensor(out),
+                TritonArg::Float(softmax_scale),
+                TritonArg::Float(output_scale),
+                TritonArg::Tensor(gate_view),
+                TritonArg::Int(stride(q, 0)?),
+                TritonArg::Int(stride(q, 1)?),
+                TritonArg::Int(stride(k_cache, 0)?),
+                TritonArg::Int(stride(k_cache, 1)?),
+                TritonArg::Int(stride(k_cache, 2)?),
+                TritonArg::Int(stride(v_cache, 0)?),
+                TritonArg::Int(stride(v_cache, 1)?),
+                TritonArg::Int(stride(v_cache, 2)?),
+                TritonArg::Int(stride(selected, 0)?),
+                TritonArg::Int(stride(table, 0)?),
+                TritonArg::Int(stride(out, 0)?),
+                TritonArg::Int(stride(out, 1)?),
+                TritonArg::Int(stride(gate_view, 0)?),
+                TritonArg::Int(stride(gate_view, 1)?),
+                TritonArg::Int(n),
+                TritonArg::Int(size(k_cache, 0)?),
+                TritonArg::Int(size(table, 0)?),
+                TritonArg::Int(selection_width),
+                TritonArg::Int(size(k_cache, 1)?),
+                TritonArg::Int(size(table, 1)?),
+                TritonArg::Int(group_size),
+                TritonArg::Int(head_dim),
+                TritonArg::Int(heads),
+                TritonArg::Int(num_splits),
+                // RETURN_LSE
+                TritonArg::Bool(return_lse),
+                TritonArg::Int(num_tiles),
+                TritonArg::Int(next_power_of_2(group_size)),
+                TritonArg::Int(block_n),
+                // NVFP4
+                TritonArg::Bool(nvfp4),
+            ],
+            TritonOptions {
+                num_warps,
+                num_stages: 2,
+            },
+        )?;
+    }
     if num_splits == 1 {
         return Ok(());
     }

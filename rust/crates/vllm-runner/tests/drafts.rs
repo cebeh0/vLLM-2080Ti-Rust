@@ -38,6 +38,13 @@
 //!   `tests/dflash.rs`, which gives the draft model the recorded steps, with
 //!   several requests on fp8kv4x and with one on fp8kv1x and nvfp4kv.
 //!
+//! Runs in mode `fast` (Phase 6, Baustein 12): `p6-b12-tape`,
+//! `p6-b12-tape-1x`, `p6-b12-tape-nvfp4kv`. The port captures its CUDA graphs
+//! like the reference and runs the same steps in them, where neither side
+//! sees module outputs. The prefills take the ways of `fast` with the state's
+//! rows shared out over the ranks; fast-short and fast-alone dumped every
+//! module of them.
+//!
 //! Past the indexer budget the reference selects blocks
 //! nondeterministically, so the runner gets each step's recorded selections
 //! and must use them all. spec-medium stays within the budget and was
@@ -67,6 +74,7 @@ use vllm_core::{
 };
 use vllm_loader::Checkpoint;
 use vllm_model::model::MixerCache;
+use vllm_model::qsa_prefill::PAGED_WMMA;
 use vllm_model::{ops, Runtime, TextConfig, TpRank};
 use vllm_runner::align::{idx_mapping, AcceptedTokens, AlignStates};
 use vllm_runner::engine::{
@@ -124,8 +132,8 @@ struct DraftRun {
     own_selections: Option<&'static str>,
     /// Whether the run dumped the draft model too.
     draft_dumps: bool,
-    /// What runs in the full CUDA graphs of the route. [`Graphs::Both`] adds
-    /// passes with fewer graphs, all in the same shapes.
+    /// What runs in the full CUDA graphs of the route. With `tape_drafts`
+    /// [`Graphs::Both`] adds passes with fewer graphs, all in the same shapes.
     graphs: Graphs,
     /// The scenarios for the target's graphs: their contexts stay within the
     /// indexer's budget. Above it the selection of the blocks is not
@@ -233,6 +241,45 @@ const DRAFTED_ALONE_NVFP4: DraftRun = DraftRun {
     ..DRAFTED_ALONE
 };
 
+/// `route` in mode `fast`.
+const fn fast(route: Route) -> Route {
+    Route {
+        full_graphs: true,
+        sm75_tuning: true,
+        ..route
+    }
+}
+
+const FAST: DraftRun = DraftRun {
+    tape: "p6-b12-tape",
+    route: fast(FP8_KV_4X),
+    blocks: SHARED_BLOCKS,
+    scenarios: &["fast-short", "spec-short", "fast-medium"],
+    full_dumps: Some("fast-short"),
+    own_selections: None,
+    draft_dumps: false,
+    graphs: Graphs::Both,
+    in_budget: &["fast-short", "spec-short", "fast-medium"],
+    tape_drafts: false,
+};
+
+const FAST_ALONE: DraftRun = DraftRun {
+    tape: "p6-b12-tape-1x",
+    route: fast(FP8_KV_1X),
+    blocks: KvBlockCount::Fixed(510),
+    scenarios: &["fast-alone", "fast-long"],
+    full_dumps: Some("fast-alone"),
+    in_budget: &["fast-alone", "fast-long"],
+    ..FAST
+};
+
+const FAST_ALONE_NVFP4: DraftRun = DraftRun {
+    tape: "p6-b12-tape-nvfp4kv",
+    route: fast(NVFP4_KV),
+    blocks: KvBlockCount::Route,
+    ..FAST_ALONE
+};
+
 /// The tape runs in the full CUDA graphs of mode `fast`. The modes run the
 /// same kernels in the target except for the PLE's: its results stay those of
 /// the tape.
@@ -268,6 +315,30 @@ fn runner_proposes_the_drafts_of_one_request_in_graphs() {
     replay_tape(
         "runner_proposes_the_drafts_of_one_request_in_graphs",
         DRAFTED_ALONE_IN_GRAPHS,
+    );
+}
+
+#[test]
+fn fast_steps_of_several_requests_match_the_reference_bitwise() {
+    replay_tape(
+        "fast_steps_of_several_requests_match_the_reference_bitwise",
+        FAST,
+    );
+}
+
+#[test]
+fn fast_steps_of_one_request_match_the_reference_bitwise() {
+    replay_tape(
+        "fast_steps_of_one_request_match_the_reference_bitwise",
+        FAST_ALONE,
+    );
+}
+
+#[test]
+fn fast_steps_over_nvfp4_kv_match_the_reference_bitwise() {
+    replay_tape(
+        "fast_steps_over_nvfp4_kv_match_the_reference_bitwise",
+        FAST_ALONE_NVFP4,
     );
 }
 
@@ -721,6 +792,8 @@ fn replay_tape(name: &str, run: DraftRun) {
         let mut problems = Vec::new();
         let mut proposed_in = Vec::new();
         let passes: &[Graphs] = match run.graphs {
+            // A tape of a mode with graphs is the reference for them.
+            Graphs::Both if !run.tape_drafts => &[Graphs::Both],
             Graphs::Both if run.in_budget.is_empty() => &[Graphs::Draft, Graphs::None],
             Graphs::Both => &[Graphs::Both, Graphs::Draft, Graphs::None],
             _ => &[Graphs::None],
@@ -742,6 +815,7 @@ fn replay_tape(name: &str, run: DraftRun) {
             // Whether the modules of the target and of the draft model run in the
             // step as in the tape, one by one and on the same tokens.
             let compares = Rc::new(Cell::new((true, run.draft_dumps)));
+            let wmma_layers = Rc::new(Cell::new(0));
             let (found, drafts) = setup.with_sized_runner(run.blocks, |runner, _| {
                 if runner.has_graphs() != run.route.full_graphs {
                     return Err(Error::new("the runner's graphs are not those of the route"));
@@ -756,6 +830,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                 // The models that ran module by module in the step.
                 let ran = Rc::new(RefCell::new(BTreeSet::new()));
                 let whole = Rc::clone(&ran);
+                let wmma = Rc::clone(&wmma_layers);
                 runner
                     .runtime()
                     .set_observer(Some(Box::new(move |module, outputs| {
@@ -763,7 +838,9 @@ fn replay_tape(name: &str, run: DraftRun) {
                         if ["language_model.model", "draft.model"].contains(&module) {
                             whole.borrow_mut().insert(module.to_owned());
                         }
-                        if !module.starts_with("draft.") {
+                        if module == PAGED_WMMA {
+                            wmma.set(wmma.get() + 1);
+                        } else if !module.starts_with("draft.") {
                             if of_target {
                                 target.borrow_mut().observe(module, outputs);
                             }
@@ -1045,7 +1122,10 @@ fn replay_tape(name: &str, run: DraftRun) {
                             ));
                         }
                     }
-                    if requests.len() != records.len() || kept == 0 || digests == 0 {
+                    if requests.len() != records.len()
+                        || (proposed > 0 && kept == 0)
+                        || digests == 0
+                    {
                         problems.push(format!(
                         "{scenario}: {} of {} requests, {kept} accepted drafts, {digests} states",
                         requests.len(),
@@ -1070,6 +1150,16 @@ fn replay_tape(name: &str, run: DraftRun) {
                     problems.push(format!(
                         "rank {rank}: steps for graphs {:?}, in the tape {graph_steps:?}",
                         runner.graph_steps()
+                    ));
+                }
+                eprintln!(
+                    "rank {rank}: attention of {} layers with the fork's CUDA kernel",
+                    wmma_layers.get()
+                );
+                if (wmma_layers.get() > 0) != run.route.sm75_tuning {
+                    problems.push(format!(
+                        "rank {rank}: the fork's CUDA kernel ran for {} layers",
+                        wmma_layers.get()
                     ));
                 }
                 problems.extend(variant_differences(

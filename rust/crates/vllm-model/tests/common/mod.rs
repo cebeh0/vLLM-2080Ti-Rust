@@ -164,6 +164,11 @@ pub fn golden_run_dir(run: &str) -> PathBuf {
     Path::new(&golden).join(run).join("out")
 }
 
+/// `manifest.json` of a golden run's output directory.
+pub fn golden_manifest(dir: &Path) -> Json {
+    serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap()
+}
+
 /// The weight manifest of rank `rank` written by `kernels-aot/golden/
 /// tp_weights.py` in golden run `run` (same format as the tape's).
 pub fn golden_weight_manifest(run: &str, rank: usize) -> BTreeMap<String, ManifestEntry> {

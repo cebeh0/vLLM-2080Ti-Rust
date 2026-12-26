@@ -32,8 +32,10 @@ use crate::moe::MoeBlock;
 use crate::ngram::{NgramEmbedding, NgramTable};
 use crate::ops;
 use crate::ple::{PleLayer, PleMetadata, PleState};
-use crate::qsa::{QsaCache, QsaLayer, QsaMetadata};
+use crate::qsa::{KvCacheDtype, QsaCache, QsaLayer, QsaMetadata};
+use crate::qsa_prefill::FastPrefill;
 use crate::runtime::Runtime;
+use crate::sequence_parallel::SharedRows;
 use crate::step_buffer::{StepBuffer, StepSignature};
 use crate::weights::{MixerWeights, ModelWeights, TpRank, PARAM_DTYPE};
 
@@ -55,6 +57,7 @@ pub fn final_mix(
     mixer: &GatedResidual,
     state: HcState,
     aux: &[Tensor],
+    shared: Option<(SharedRows, &TpCommunicator)>,
 ) -> Result<Tensor> {
     let Some(pending) = state.pending else {
         return Err(Error::new(
@@ -67,12 +70,16 @@ pub fn final_mix(
         &pending.block_output,
         pending.injection.as_ref(),
     )?;
+    let sampled = match shared {
+        Some((rows, comm)) => rows.gather(comm, &mixed.block_input)?,
+        None => mixed.block_input,
+    };
     if rt.observing() {
-        let mut outputs = vec![&mixed.block_input];
+        let mut outputs = vec![&sampled];
         outputs.extend(aux);
         rt.observe(TEXT_MODEL, &outputs)?;
     }
-    Ok(mixed.block_input)
+    Ok(sampled)
 }
 
 /// `compute_logits(hidden_states[logits_indices])`: the logits `[rows,
@@ -297,6 +304,9 @@ pub struct TextModel<'w, 'c> {
     /// `aux_hidden_state_layers`: the layers whose mixer input the forward
     /// returns, sorted.
     aux_layers: Vec<usize>,
+    /// `--enable-hc-sp` with several ranks: they share out the rows of the
+    /// multi-stream state in a long prefill.
+    shares_rows: bool,
 }
 
 impl<'w, 'c> TextModel<'w, 'c> {
@@ -392,7 +402,25 @@ impl<'w, 'c> TextModel<'w, 'c> {
             final_mixer: hc(FINAL_MIXER.to_owned(), &weights.final_mixer, false)?,
             lm_head: &weights.lm_head,
             aux_layers: Vec::new(),
+            shares_rows: false,
         })
+    }
+
+    /// The prefill ways of mode `fast` (`QWEN4_SM75_TUNING=1` and
+    /// `--enable-hc-sp`), for a model on `world` ranks over a cache of
+    /// `kv_dtype`. Decode steps compute what they compute without it.
+    pub fn with_sm75_tuning(
+        mut self,
+        kv_dtype: KvCacheDtype,
+        world: usize,
+        device: Device,
+    ) -> Result<Self> {
+        let prefill = FastPrefill::new(kv_dtype, device)?;
+        self.shares_rows = world > 1;
+        for layer in &mut self.layers {
+            layer.tune_sm75(&prefill, self.shares_rows)?;
+        }
+        Ok(self)
     }
 
     /// `set_aux_hidden_state_layers`: the forward also returns the mixer
@@ -533,7 +561,15 @@ impl<'w, 'c> TextModel<'w, 'c> {
                 self.layers.len()
             )));
         }
-        let mut hc_state = HcState::new(ops::repeat(&step.embeds.embeds, &[1, self.hc_count])?);
+        let embeds = &step.embeds.embeds;
+        let tokens = embeds.sizes()?.first().copied().unwrap_or(0);
+        let shared = (self.shares_rows)
+            .then(|| SharedRows::of_step(tokens))
+            .flatten();
+        let mut hc_state = HcState::new(match shared {
+            Some(rows) => ops::repeat(&rows.shard(comm, embeds)?, &[1, self.hc_count])?,
+            None => ops::repeat(embeds, &[1, self.hc_count])?,
+        });
         let mut aux = Vec::with_capacity(self.aux_layers.len());
         for (l, ((layer, cache), embeddings)) in self
             .layers
@@ -591,10 +627,17 @@ impl<'w, 'c> TextModel<'w, 'c> {
                 mixer_step,
                 ple_step,
                 wanted.then_some(&mut aux),
+                shared,
             )?;
         }
         Ok(ModelOutput {
-            hidden_states: final_mix(rt, &self.final_mixer, hc_state, &aux)?,
+            hidden_states: final_mix(
+                rt,
+                &self.final_mixer,
+                hc_state,
+                &aux,
+                shared.map(|rows| (rows, comm)),
+            )?,
             aux_hidden_states: aux,
         })
     }

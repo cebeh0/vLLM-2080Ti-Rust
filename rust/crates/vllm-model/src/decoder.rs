@@ -9,8 +9,9 @@
 //! layer's mix, so a layer passes on its state with the pending block output
 //! and injection. The input of a layer's mixer is what DFlash reads of the
 //! layer (`dflash_aux_states`); the text model keeps it for the layers the
-//! draft names. The route runs without HC or MoE sequence parallelism,
-//! deepstack embeddings and the looped core.
+//! draft names. In mode `fast` the ranks share out the state's rows in a
+//! long prefill ([`crate::sequence_parallel`]). The routes run without MoE
+//! sequence parallelism, deepstack embeddings and the looped core.
 
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{Error, Result, Tensor};
@@ -20,7 +21,9 @@ use crate::hc::GatedResidual;
 use crate::moe::MoeBlock;
 use crate::ple::{PleLayer, PleMetadata, PleState};
 use crate::qsa::{QsaCache, QsaLayer, QsaMetadata};
+use crate::qsa_prefill::FastPrefill;
 use crate::runtime::Runtime;
+use crate::sequence_parallel::SharedRows;
 
 /// The multi-stream state between layers: `(hidden_states, block_output,
 /// injection)` of the reference, the last two not yet combined.
@@ -91,6 +94,9 @@ pub struct DecoderLayer<'w> {
     ple: Option<PleLayer<'w>>,
     mixer: Mixer<'w>,
     moe: MoeBlock<'w>,
+    /// `use_hc_sequence_parallel`: the mixer and the MoE return partial
+    /// outputs, which the layer sums over the ranks.
+    sums_partials: bool,
 }
 
 impl<'w> DecoderLayer<'w> {
@@ -109,6 +115,39 @@ impl<'w> DecoderLayer<'w> {
             ple,
             mixer,
             moe,
+            sums_partials: false,
+        }
+    }
+
+    /// Mode `fast`: the prefill ways of a QSA layer and, with several ranks
+    /// (`--enable-hc-sp`), partial outputs of the mixer and the MoE.
+    pub(crate) fn tune_sm75(&mut self, prefill: &FastPrefill, several_ranks: bool) -> Result<()> {
+        if let Mixer::Qsa(qsa) = &mut self.mixer {
+            qsa.tune_sm75(prefill.shallow_clone()?);
+        }
+        if several_ranks {
+            match &mut self.mixer {
+                Mixer::Gdn(gdn) => gdn.leave_partial(),
+                Mixer::Qsa(qsa) => qsa.leave_partial(),
+            }
+            self.moe.leave_partial();
+            self.sums_partials = true;
+        }
+        Ok(())
+    }
+
+    /// The sum over the ranks of a mixer's or the MoE's output, or of it
+    /// this rank's share of the rows.
+    fn sum(
+        &self,
+        comm: &TpCommunicator,
+        output: Tensor,
+        shared: Option<SharedRows>,
+    ) -> Result<Tensor> {
+        match shared {
+            Some(rows) => rows.reduce_scatter(comm, &output),
+            None if self.sums_partials => comm.all_reduce(&output),
+            None => Ok(output),
         }
     }
 
@@ -126,7 +165,9 @@ impl<'w> DecoderLayer<'w> {
 
     /// The layer's forward. Returns the new state with this layer's MoE
     /// output pending, and appends the mixer's input `[tokens, hidden]` to
-    /// `aux`, if given.
+    /// `aux`, if given. With `shared` the state holds this rank's share of
+    /// the rows (only in a layer that sums partial outputs).
+    #[allow(clippy::too_many_arguments)]
     pub fn forward(
         &self,
         rt: &Runtime,
@@ -135,7 +176,14 @@ impl<'w> DecoderLayer<'w> {
         mixer_step: MixerStep<'_>,
         ple_step: Option<PleStep<'_>>,
         aux: Option<&mut Vec<Tensor>>,
+        shared: Option<SharedRows>,
     ) -> Result<HcState> {
+        if shared.is_some() && !self.sums_partials {
+            return Err(Error::new(format!(
+                "{}: a share of the rows, but complete outputs",
+                self.name
+            )));
+        }
         let HcState {
             mut hidden_states,
             mut pending,
@@ -152,8 +200,14 @@ impl<'w> DecoderLayer<'w> {
                         p.injection.as_ref(),
                     )?;
                 }
+                if let Some(rows) = shared {
+                    hidden_states = rows.gather(comm, &hidden_states)?;
+                }
                 hidden_states =
                     ple.forward(rt, &hidden_states, step.embeddings, step.state, step.meta)?;
+                if let Some(rows) = shared {
+                    hidden_states = rows.shard(comm, &hidden_states)?;
+                }
             }
             (None, None) => {}
             (Some(_), None) => {
@@ -164,7 +218,7 @@ impl<'w> DecoderLayer<'w> {
             }
             (None, Some(_)) => return Err(Error::new(format!("{} has no PLE layer", self.name))),
         }
-        let mixed = match &pending {
+        let mut mixed = match &pending {
             Some(p) => self.attn_hc.combine_and_mix(
                 rt,
                 &hidden_states,
@@ -173,6 +227,9 @@ impl<'w> DecoderLayer<'w> {
             )?,
             None => self.attn_hc.mix(rt, hidden_states)?,
         };
+        if let Some(rows) = shared {
+            mixed.block_input = rows.gather(comm, &mixed.block_input)?;
+        }
         if let Some(aux) = aux {
             aux.push(mixed.block_input.shallow_clone()?);
         }
@@ -196,13 +253,18 @@ impl<'w> DecoderLayer<'w> {
                 )))
             }
         };
-        let mlp_mixed = self.mlp_hc.combine_and_mix(
+        let attn_out = self.sum(comm, attn_out, shared)?;
+        let mut mlp_mixed = self.mlp_hc.combine_and_mix(
             rt,
             &mixed.hidden_states,
             &attn_out,
             mixed.injection.as_ref(),
         )?;
+        if let Some(rows) = shared {
+            mlp_mixed.block_input = rows.gather(comm, &mlp_mixed.block_input)?;
+        }
         let mlp_out = self.moe.forward(rt, comm, &mlp_mixed.block_input)?;
+        let mlp_out = self.sum(comm, mlp_out, shared)?;
         if rt.observing() {
             let mut outputs = vec![&mlp_mixed.hidden_states, &mlp_out];
             outputs.extend(mlp_mixed.injection.as_ref());

@@ -85,7 +85,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Vec
                 injection: Some(view),
             }),
         };
-        let sample = final_mix(&rt, &mixer, state, &[]).unwrap();
+        let sample = final_mix(&rt, &mixer, state, &[], None).unwrap();
         // The model runner's logits indices: the request's last token.
         let indices = Tensor::from_slice(&[tokens - 1], &[1], device).unwrap();
         compute_logits(&rt, &comm, &lm_head, &sample, &indices, config.vocab_size).unwrap();

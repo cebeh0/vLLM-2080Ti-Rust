@@ -103,6 +103,20 @@ of spec-blocks, for the runner that drafts by itself:
   draft-alone    for a route of one request: a short prompt, then one of 4600
                  tokens.
 
+Mode fast (Phase 6, block 12: RUSTPORT_REF_MODE=fast). Steps in a CUDA graph
+record no module output and no block selections, only the plan, the drafts, the
+tokens and the states. Prompts beyond the indexer budget therefore end with
+their first token:
+  fast-short     flags dv and the block selections: a prompt of 151 tokens
+                 alone, whose 151 rows do not divide over two ranks; two of
+                 100 and 90 tokens beside its decodes; then one of 60, a step
+                 of too few tokens to share out the rows.
+  fast-alone     the same for a route of one request: 151, then 60 tokens.
+  fast-medium    the flags of spec-blocks: prompts of 1500 and 2200 tokens
+                 beside a decoding request, then one of 4000 alone.
+  fast-long      the flags of spec-blocks: a prompt of 19900 tokens alone, for
+                 the scores of the indexer in long contexts.
+
 Every request asks for logprobs 5 with token ids. Output: one line per
 request with the scenario, name, prompt token ids, request parameters,
 output token ids, top logprobs, finish reason and times.
@@ -274,6 +288,40 @@ SCENARIOS = {
         "requests": [
             ("a", "short-sky-blue", None, 24, GREEDY, None, False),
             ("b", "raw-repeat-9k", 4600, 24, GREEDY, ("end", "a"), False),
+        ],
+    },
+}
+ALL_MODULES = {"dump": True, "values": True, "dump_topk": True, "states": True}
+SCENARIOS |= {
+    "fast-short": {
+        "control": ALL_MODULES,
+        "requests": [
+            ("a", "medium-*", 151, 60, GREEDY, None, True),
+            ("b", "medium-*", 100, 10, GREEDY, ("tokens", "a", 4), False),
+            ("c", "medium-*", 90, 10, GREEDY, ("tokens", "a", 4), False),
+            ("d", "medium-*", 60, 10, GREEDY, ("end", "b"), False),
+        ],
+    },
+    "fast-alone": {
+        "control": ALL_MODULES,
+        "requests": [
+            ("a", "medium-*", 151, 24, GREEDY, None, False),
+            ("b", "medium-*", 60, 24, GREEDY, ("end", "a"), False),
+        ],
+    },
+    "fast-medium": {
+        "control": SPEC_LONG,
+        "requests": [
+            ("a", "short-planets", None, 100, GREEDY, None, True),
+            ("b", "medium-*", 1500, 10, GREEDY, ("tokens", "a", 4), False),
+            ("c", "long-4k", 2200, 1, GREEDY, ("tokens", "a", 4), False),
+            ("d", "long-6k", 4000, 1, GREEDY, ("end", "a"), False),
+        ],
+    },
+    "fast-long": {
+        "control": SPEC_LONG,
+        "requests": [
+            ("a", [("long-12k", 11000), ("raw-repeat-9k", 8900)], None, 1, GREEDY, None, False),
         ],
     },
 }

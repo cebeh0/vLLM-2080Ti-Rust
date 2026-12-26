@@ -426,6 +426,8 @@ struct CustomArOps {
     init: Operator,
     register_buffer: Operator,
     all_reduce: Operator,
+    all_gather: Operator,
+    reduce_scatter: Operator,
     graph_buffer_ipc_meta: Operator,
     register_graph_buffers: Operator,
     dispose: Operator,
@@ -445,6 +447,8 @@ fn custom_ar_ops() -> Result<&'static CustomArOps> {
         init: find("init_custom_ar")?,
         register_buffer: find("register_buffer")?,
         all_reduce: find("all_reduce")?,
+        all_gather: find("custom_all_gather")?,
+        reduce_scatter: find("custom_reduce_scatter")?,
         graph_buffer_ipc_meta: find("get_graph_buffer_ipc_meta")?,
         register_graph_buffers: find("register_graph_buffers")?,
         dispose: find("dispose")?,
@@ -738,6 +742,79 @@ impl CustomAllReduce {
         if recorded.is_some() {
             self.unregistered.borrow_mut().push(source);
         }
+        Ok(output)
+    }
+
+    /// The size of `input` in bytes if the all-gather and reduce-scatter
+    /// kernels take its dtype and place in memory.
+    fn shard_bytes(&self, input: &Tensor) -> Result<Option<i64>> {
+        let dtype = input.dtype()?;
+        // World size 16 needs MNNVL. BF16, which the models do not use, goes
+        // to NCCL: the image lacks its reduce-scatter kernel for SM 7.5.
+        if self.world_size == 16
+            || !self.fully_connected
+            || !matches!(dtype, DType::F32 | DType::F16)
+            || !input.is_weak_contiguous()?
+        {
+            return Ok(None);
+        }
+        Ok(Some(input.numel()? * size_of_dtype(dtype)?).filter(|&bytes| bytes > 0))
+    }
+
+    /// `CustomAllreduce.custom_all_gather(inp)`: the ranks' `inp` stacked
+    /// along dimension 0 in a new tensor, or `None` for an input the
+    /// reference leaves to NCCL (`should_custom_all_gather`). Runs on the
+    /// current stream.
+    pub fn all_gather(&self, input: &Tensor) -> Result<Option<Tensor>> {
+        let Some(bytes) = self.shard_bytes(input)? else {
+            return Ok(None);
+        };
+        if bytes > CUSTOM_AG_MAX_SIZE || bytes % 16 != 0 {
+            return Ok(None);
+        }
+        let mut sizes = input.sizes()?;
+        sizes[0] *= i64::try_from(self.world_size).map_err(|_| Error::new("world size"))?;
+        self.staged(&self.ops.all_gather, input, &sizes, CUSTOM_AG_MAX_SIZE)
+            .map(Some)
+    }
+
+    /// `CustomAllreduce.custom_reduce_scatter(inp)`: this rank's share of the
+    /// rows of the sum over the ranks in a new tensor, or `None` for an input
+    /// the reference leaves to NCCL (`_select_reduce_scatter_backend`). Runs
+    /// on the current stream.
+    pub fn reduce_scatter(&self, input: &Tensor) -> Result<Option<Tensor>> {
+        let world = i64::try_from(self.world_size).map_err(|_| Error::new("world size"))?;
+        let mut sizes = input.sizes()?;
+        let Some(bytes) = self.shard_bytes(input)? else {
+            return Ok(None);
+        };
+        if sizes[0] % world != 0 || (bytes / world) % 16 != 0 || bytes > CUSTOM_RS_MAX_SIZE {
+            return Ok(None);
+        }
+        sizes[0] /= world;
+        self.staged(&self.ops.reduce_scatter, input, &sizes, CUSTOM_RS_MAX_SIZE)
+            .map(Some)
+    }
+
+    /// `op(ptr, inp, out, buffer_ptrs[rank], max_size)` into a new tensor of
+    /// `sizes`: the kernel reads the input from this rank's pre-registered
+    /// buffer. Only a prefill gathers and scatters, and no graph runs one.
+    fn staged(&self, op: &Operator, input: &Tensor, sizes: &[i64], max: i64) -> Result<Tensor> {
+        if Stream::current(self.device)?.is_capturing()? {
+            return Err(Error::new(
+                "an all-gather or reduce-scatter cannot be captured into a graph",
+            ));
+        }
+        let output = Tensor::empty(sizes, input.dtype()?, input.device()?)?;
+        let buffer = i64::try_from(self.buffer_ptrs[self.rank])
+            .map_err(|_| Error::new("device pointer does not fit int"))?;
+        op.call(&[
+            Arg::Int(self.fa),
+            Arg::Tensor(input),
+            Arg::Tensor(&output),
+            Arg::Int(buffer),
+            Arg::Int(max),
+        ])?;
         Ok(output)
     }
 
@@ -1120,6 +1197,40 @@ impl TpCommunicator {
             });
         }
         nccl_all_gather(self.pynccl()?, self.world_size, input, dim)
+    }
+
+    /// `sp_all_gather(x)` (`models/common/ops/sequence_parallel.py`): the
+    /// ranks' rows stacked in rank order, by the custom kernel if it takes
+    /// the input, else by NCCL.
+    pub fn sp_all_gather(&self, input: &Tensor) -> Result<Tensor> {
+        if self.world_size == 1 {
+            return input.shallow_clone();
+        }
+        if let Some(ca) = &self.custom_ar {
+            if let Some(output) = ca.all_gather(&aten()?.contiguous(input)?)? {
+                return Ok(output);
+            }
+        }
+        self.all_gather(input, 0)
+    }
+
+    /// `sp_reduce_scatter(x)` for rows that divide over the ranks: this
+    /// rank's share of the rows of the sum over the ranks, by the custom
+    /// kernel if it takes the input, else by NCCL.
+    pub fn sp_reduce_scatter(&self, input: &Tensor) -> Result<Tensor> {
+        if self.world_size == 1 {
+            return input.shallow_clone();
+        }
+        #[cfg(feature = "sim-tp")]
+        if let Some(sim) = &self.simulated {
+            return sim.reduce_scatter_dim0(input);
+        }
+        if let Some(ca) = &self.custom_ar {
+            if let Some(output) = ca.reduce_scatter(&aten()?.contiguous(input)?)? {
+                return Ok(output);
+            }
+        }
+        nccl_reduce_scatter(self.pynccl()?, self.world_size, input, 0)
     }
 
     fn pynccl(&self) -> Result<&PyNccl> {

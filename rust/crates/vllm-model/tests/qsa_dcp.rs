@@ -196,6 +196,7 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> Vec<String> {
                 block_table: &block_table,
                 token_to_req: &token_to_req,
                 use_prefill_config: case["use_prefill_config"].as_bool().unwrap(),
+                fast: None,
                 k_scale,
                 v_scale,
             },
