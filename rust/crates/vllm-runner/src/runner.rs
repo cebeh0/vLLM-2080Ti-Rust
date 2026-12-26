@@ -104,6 +104,15 @@ const GENERATE_ID: &str = "generate";
 /// variants of their own.
 const CAPTURE_PROMPT_LEN: i64 = 17;
 
+/// The parameters of a start-up request. It draws no random numbers: the first
+/// request gets the ones it would get without the start-up run.
+fn unseen_params() -> SamplingParams {
+    let mut params = SamplingParams::default();
+    params.temperature = 0.0;
+    params.seed = Some(0);
+    params
+}
+
 /// The scheduler and sampler settings of the route.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunnerConfig {
@@ -1321,12 +1330,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         self.with_blocks(&requests, |runner, block_ids| {
             let mut plan = StepPlan::default();
             for ((id, _), blocks) in requests.iter().zip(block_ids) {
-                let mut params = SamplingParams::default();
-                // No random numbers: the first request gets the ones it would
-                // get without graphs.
-                params.temperature = 0.0;
-                params.seed = Some(0);
-                plan.add_blank(id, CAPTURE_PROMPT_LEN, params, blocks);
+                plan.add_blank(id, CAPTURE_PROMPT_LEN, unseen_params(), blocks);
             }
             runner.step(&plan)?;
             let batch = runner.start(&runner.verifying_step(&requests))?;
@@ -1893,6 +1897,12 @@ mod tests {
         // very-long-64k: the last two chunks.
         assert_eq!(schedule(64_029, 57_344, 4096), 4096);
         assert_eq!(schedule(64_029, 61_440, 4096), 2589);
+    }
+
+    #[test]
+    fn a_start_up_request_draws_no_random_numbers() {
+        assert!(!SamplingParams::default().is_greedy());
+        assert!(unseen_params().is_greedy());
     }
 
     #[test]

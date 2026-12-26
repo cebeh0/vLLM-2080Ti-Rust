@@ -1418,6 +1418,14 @@ fn measured_blocks(name: &str, what: Profiled) {
                     KvPlan::Compact => return Err(Error::new("a route without a shared pool")),
                 };
                 assert_eq!(runner.kv_cache().plan(), sizing.plan);
+                if let Some(p) = &sizing.profile {
+                    let beside = p.consumed + p.peak_headroom + p.graphs;
+                    assert_eq!(p.available, p.requested - beside);
+                }
+                // The graphs cost the port no block that the reference has.
+                if what == Profiled::Graphs {
+                    assert!(num_blocks >= theirs, "{num_blocks} of {theirs} blocks");
+                }
                 // The profile's step fits beside the pool it left.
                 runner.profile_run(&IMAGES.profile(&route)?)?;
                 assert_eq!(runner.num_embedded_images(), 0);
