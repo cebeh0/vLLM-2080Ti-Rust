@@ -417,3 +417,14 @@ fn what_is_missing_is_refused() {
         assert!(inbox.try_command().is_none());
     }
 }
+
+/// With `--disable-log-stats` the page is there, without the engine's numbers.
+#[test]
+fn without_statistics_the_metrics_page_is_empty() {
+    let mut config = config_of("launcher", &lines("serve-launcher.jsonl", 2501)[0]);
+    config.log_stats = false;
+    let (service, _inbox) = start(config, &route());
+    let case = json!({"path": "/metrics", "body": "", "sent_headers": []});
+    let page = Exchange::new(&service, "GET", &case);
+    assert_eq!((page.status, page.text().as_str()), (200, ""));
+}

@@ -22,7 +22,8 @@ equals none and the recordings differ among themselves too, the answer is
 and the fields of one of them, with values of the same types.
 
 Of the metrics it compares the counters all pages have, but for *_created; a
-counter the reference recordings do not agree on is only shown.
+counter the reference recordings do not agree on is only shown. Servers started
+with --disable-log-stats have no counters: then no page may have any.
 
 Usage: http_compare.py A.jsonl REF.jsonl [REF.jsonl ...]
        http_compare.py --metrics A.txt REF.txt [REF.txt ...]
@@ -185,6 +186,9 @@ def counters(path: str) -> dict[str, float]:
 
 def metrics(path: str, ref_paths: list[str]) -> int:
     a, refs = counters(path), [counters(p) for p in ref_paths]
+    if not a and not any(refs):
+        print("counters: none on any side")
+        return 0
     common = [s for s in a if all(s in ref for ref in refs)]
     different = 0
     for series in common:

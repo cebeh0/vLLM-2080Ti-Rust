@@ -15,7 +15,8 @@
 #   answers, image-answers
 #                    http_compare.py against the reference runs of its route
 #   metrics          the counters of /metrics after every step, likewise
-#   launcher checks  the lines of both runs that are not "ok"
+#   launcher checks  the lines of both runs that are not "ok" ("none": the
+#                    launcher has nothing to check there in this mode)
 #
 # Reference runs of different routes serve the passes only as long as they ran
 # the same prompts. image-groups has several requests in a step: there only runs
@@ -92,6 +93,7 @@ for dir in "$RUN" "$REF"; do
   checks=$dir/launcher-checks.txt
   [[ -e $checks ]] || continue
   echo "== launcher checks of ${dir##*/}: $(grep -c '^ok' "$checks") ok"
-  if grep -v '^ok' "$checks"; then RC=1; fi
+  grep '^none' "$checks"
+  if grep -v '^ok\|^none' "$checks"; then RC=1; fi
 done
 exit "$RC"

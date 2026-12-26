@@ -234,11 +234,15 @@ async fn route(service: &Arc<Service>, request: Request) -> Response {
         Route::Version => respond(200, JSON, format!(r#"{{"version":"{VERSION}"}}"#)),
         // The reference counts only with `--enable-server-load-tracking`.
         Route::Load => respond(200, JSON, r#"{"server_load":0}"#.to_owned()),
-        Route::Metrics => respond(
-            200,
-            "text/plain; version=0.0.4; charset=utf-8",
-            service.frontend.metrics.render(),
-        ),
+        Route::Metrics => {
+            // Without statistics the reference's page has none of these either.
+            let page = if service.config.log_stats {
+                service.frontend.metrics.render()
+            } else {
+                String::new()
+            };
+            respond(200, "text/plain; version=0.0.4; charset=utf-8", page)
+        }
         Route::Completions | Route::Chat | Route::Tokenize | Route::Detokenize => {
             match answer(service, route, request).await {
                 Ok(Reply::Json(body)) => respond(200, JSON, body),

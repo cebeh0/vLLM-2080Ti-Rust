@@ -42,6 +42,8 @@ pub struct ServerConfig {
     /// The engine decodes with drafts, which some sampling parameters do not
     /// go with.
     pub speculative_decoding: bool,
+    /// Without `--disable-log-stats`: `/metrics` has the engine's numbers.
+    pub log_stats: bool,
     pub allowed_origins: Vec<String>,
     /// `--api-key`; without one everybody may ask.
     pub api_keys: Vec<String>,

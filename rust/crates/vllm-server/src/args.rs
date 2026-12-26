@@ -26,7 +26,7 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--default-chat-template-kwargs JSON] [--limit-mm-per-prompt JSON]
     [--mm-processor-kwargs JSON] [--skip-mm-profiling] [--allowed-media-domains DOMAIN...]
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
-    [--allow-tight-kv]
+    [--disable-log-stats] [--allow-tight-kv]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
 The mode is MODE of the launcher, safe by default; the others need a speculative config.
@@ -77,6 +77,8 @@ pub struct ServerArgs {
     pub kv_memory: KvMemory,
     pub long_prefill_token_threshold: usize,
     pub draft: Option<DraftArgs>,
+    /// `--disable-log-stats`.
+    pub disable_log_stats: bool,
     /// The server starts even if its KV cache cannot hold every request at
     /// full length.
     pub allow_tight_kv: bool,
@@ -154,6 +156,7 @@ struct Given {
     long_prefill_token_threshold: usize,
     spec: Option<SpecConfig>,
     draft_metrics: DraftMetricsLevel,
+    disable_log_stats: bool,
     allow_tight_kv: bool,
     reasoning_parser: bool,
     tool_parser: bool,
@@ -173,6 +176,7 @@ impl Given {
             "--enable-auto-tool-choice" => self.auto_tool_choice = true,
             "--enable-prompt-tokens-details" => self.prompt_tokens_details = true,
             "--skip-mm-profiling" => self.skip_mm_profiling = true,
+            "--disable-log-stats" => self.disable_log_stats = true,
             "--allow-tight-kv" => self.allow_tight_kv = true,
             _ => return false,
         }
@@ -317,6 +321,7 @@ impl Given {
             },
             long_prefill_token_threshold: self.long_prefill_token_threshold,
             draft,
+            disable_log_stats: self.disable_log_stats,
             allow_tight_kv: self.allow_tight_kv,
             parsers: ParserConfig {
                 reasoning: self.reasoning_parser,
@@ -495,7 +500,7 @@ mod tests {
         assert_eq!(args.kv_memory, KvMemory::Utilization(0.92));
         assert_eq!(args.long_prefill_token_threshold, 0);
         assert_eq!(args.draft, None);
-        assert!(!args.allow_tight_kv);
+        assert!(!args.disable_log_stats && !args.allow_tight_kv);
         assert!(args.api_keys.is_empty());
         assert!(!args.parsers.reasoning && !args.parsers.tools);
         assert!(args.parsers.strict_tools);
@@ -575,7 +580,7 @@ mod tests {
                       \"draft_sample_method\":\"greedy\"}";
         let line = format!(
             "{DIRS} --speculative-config {config} --per-request-spec-decode-metrics detailed \
-             --allow-tight-kv"
+             --disable-log-stats --allow-tight-kv"
         );
         let args = parse(&line, &[]).unwrap();
         let expected = DraftArgs {
@@ -584,7 +589,7 @@ mod tests {
             metrics: DraftMetricsLevel::Detailed,
         };
         assert_eq!(args.draft, Some(expected));
-        assert!(args.allow_tight_kv);
+        assert!(args.disable_log_stats && args.allow_tight_kv);
         for (from, to) in [
             ("dflash", "mtp"),
             (":7", ":5"),

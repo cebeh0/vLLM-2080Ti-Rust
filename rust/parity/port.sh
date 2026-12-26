@@ -63,6 +63,8 @@ start_port() {
     (( MAX_NUM_SEQS <= 1 )) || draft+=(--long-prefill-token-threshold 2560)
     export RUSTPORT_MODEL_DIR_DRAFT=$DRAFT_MODEL
   fi
+  # apply_mode of the launcher.
+  [[ ${RUSTPORT_REF_MODE:-safe} == safe ]] || draft+=(--disable-log-stats)
   echo "port kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}")" >>"$out/env.txt"
   # exec in port_cargo keeps the PID that of cargo-in-reference.sh, which
   # becomes docker run and hands SIGTERM on to the server.

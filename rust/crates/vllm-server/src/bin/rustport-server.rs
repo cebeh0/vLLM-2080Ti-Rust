@@ -190,6 +190,7 @@ fn serve(
         default_chat_template_kwargs: args.default_chat_template_kwargs.clone(),
         enable_prompt_tokens_details: args.enable_prompt_tokens_details,
         speculative_decoding: args.draft.is_some(),
+        log_stats: !args.disable_log_stats,
         allowed_origins: args.allowed_origins.clone(),
         api_keys: args.api_keys.clone(),
         media: front.media,
