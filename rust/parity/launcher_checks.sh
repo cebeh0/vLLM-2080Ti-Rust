@@ -15,6 +15,8 @@
 # launcher_checks <out-dir>: needs FORK, IMAGE, MODEL, SERVED, MAX_MODEL_LEN and
 # PROFILE of server.sh. Writes <out-dir>/launcher-checks.log. The tokens per
 # second in it are what the launcher prints, not a benchmark of these runs.
+# RUSTPORT_PROMPT_STAMP takes the place of the launcher's time stamp, which
+# starts every prompt of its test.
 LAUNCHER_CHECKS=(
   normalize_bool config_key_has_explicit_value current_prefix_cache_label
   kv_cache_usage_ratio_from_metrics smoke_test
@@ -65,7 +67,7 @@ launcher_checks() (
   MODEL_VARIANT=""
   MODEL_FAMILY=$(sed -n 's/^MODEL_FAMILY=//p' "$FORK/profiles/$PROFILE")
   KV_CACHE_DTYPE=$(sed -n 's/^KV_CACHE_DTYPE=//p' "$FORK/profiles/$PROFILE")
-  LOG_DIR=$out STAMP=$(date +%Y%m%d-%H%M%S)
+  LOG_DIR=$out STAMP=${RUSTPORT_PROMPT_STAMP:-$(date +%Y%m%d-%H%M%S)}
   check() {
     if [[ $1 == 0 ]]; then echo "ok      $2"; else echo "FAILED  $2"; failed=1; fi
   }

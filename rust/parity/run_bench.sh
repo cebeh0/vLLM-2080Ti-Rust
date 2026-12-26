@@ -19,6 +19,10 @@
 # unless RUSTPORT_REF_DRAFT=1. The launcher's SM75 tuning of mode fast needs the
 # draft model. As shipped: RUSTPORT_REF_MODE=fast RUSTPORT_REF_DRAFT=1.
 #
+# How many drafts the target accepts depends on the text of the prompt, up to
+# 2.5 % of the decode at 32K. So give the runs that are compared the same
+# RUSTPORT_BENCH_ROUND, and their prompts are the same.
+#
 # Usage: run_bench.sh <reference|port> <run-name> [--lanes]
 # Environment:
 #   RUSTPORT_BASE       default ~/rustport; results go to its bench/<run-name>
@@ -32,6 +36,10 @@
 #                       cache (cold_cache.py): bench.json then has the time of
 #                       a cold start. The first requests still read from disk,
 #                       so take the other numbers from other runs
+#   RUSTPORT_BENCH_ROUND
+#                       a number up to 99: the prompts of the launcher's test
+#                       and of bench_client.py depend on it alone, not on the
+#                       time and the run's name
 #   RP_POWER_LIMIT_W    the agreed power limit per GPU (default 260); a run
 #                       under another one fails
 set -euo pipefail
@@ -39,6 +47,14 @@ SIDE=$1 RUN=$2 LANES=${3:-}
 [[ $SIDE == reference || $SIDE == port ]] || { echo "reference or port, not $SIDE" >&2; exit 64; }
 [[ -z $LANES || $LANES == --lanes ]] || { echo "--lanes, not $LANES" >&2; exit 64; }
 export RUSTPORT_ROUTE=${RUSTPORT_ROUTE:-fp8kv1x}
+PROMPTS=$RUN
+if [[ -n ${RUSTPORT_BENCH_ROUND:-} ]]; then
+  [[ $RUSTPORT_BENCH_ROUND =~ ^[0-9]{1,2}$ ]] || { echo "no round: $RUSTPORT_BENCH_ROUND" >&2; exit 64; }
+  PROMPTS=round-$RUSTPORT_BENCH_ROUND
+  # The launcher's stamp has this form.
+  RUSTPORT_PROMPT_STAMP=$(printf '20260101-0000%02d' "$((10#$RUSTPORT_BENCH_ROUND))")
+  export RUSTPORT_PROMPT_STAMP
+fi
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=server.sh
 source "$HERE/server.sh"
@@ -70,7 +86,7 @@ done < <(nvidia-smi --query-gpu=index,power.limit --format=csv,noheader,nounits)
 [[ $SIDE != port ]] || (port_cargo build --release -p vllm-server --bin rustport-server)
 
 mkdir -p "$OUT"
-write_env "$OUT" "run=$RUN bench side=$SIDE mode=$MODE draft=${RUSTPORT_REF_DRAFT:-0} cold=${RUSTPORT_COLD:-0}"
+write_env "$OUT" "run=$RUN bench side=$SIDE mode=$MODE draft=${RUSTPORT_REF_DRAFT:-0} cold=${RUSTPORT_COLD:-0} prompts=$PROMPTS"
 if [[ ${RUSTPORT_COLD:-0} == 1 ]]; then
   # The image's own files as root, the way the reference reads them.
   docker run --rm --mount "type=bind,source=$HERE,target=/rp-parity,readonly" --entrypoint python3 "$IMAGE" \
@@ -111,7 +127,7 @@ if [[ -n $LANES ]]; then
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
     --mount "type=bind,source=$OUT,target=$OUT" \
     --entrypoint python3 "$IMAGE" /rp-bench/bench_client.py \
-    --run "$RUN" --mode "$MODE" --model-dir "$MODEL" --served-name "$SERVED" \
+    --run "$PROMPTS" --mode "$MODE" --model-dir "$MODEL" --served-name "$SERVED" \
     --images 6 --out "$OUT/requests.jsonl" 2>&1 | tee "$OUT/client.log" || RC=$?
   if (( MAX_NUM_SEQS > 1 )); then
     docker run --rm --network host --pid host --user "$(id -u):$(id -g)" -e HOME=/tmp \
