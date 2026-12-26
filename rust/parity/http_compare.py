@@ -23,7 +23,7 @@ and the fields of one of them, with values of the same types.
 
 Of the metrics it compares the counters all pages have, but for *_created; a
 counter the reference recordings do not agree on is only shown. Servers started
-with --disable-log-stats have no counters: then no page may have any.
+with --disable-log-stats have none of the engine: then no page may have any.
 
 Usage: http_compare.py A.jsonl REF.jsonl [REF.jsonl ...]
        http_compare.py --metrics A.txt REF.txt [REF.txt ...]
@@ -32,6 +32,12 @@ Exit status 0 when every answer or counter is equal or unsteady.
 import json
 import re
 import sys
+
+# The families --disable-log-stats takes from the page. The reference keeps a
+# few counters of its API server, which the port does not have.
+OF_THE_ENGINE = re.compile(
+    r"vllm:(prefix_cache|num_preemptions|prompt_tokens|generation_tokens|request_success|spec_decode)_"
+)
 
 MASKS = [
     (re.compile(r'"created":( ?)\d{10}'), r'"created":\g<1>0'),
@@ -186,8 +192,8 @@ def counters(path: str) -> dict[str, float]:
 
 def metrics(path: str, ref_paths: list[str]) -> int:
     a, refs = counters(path), [counters(p) for p in ref_paths]
-    if not a and not any(refs):
-        print("counters: none on any side")
+    if not any(OF_THE_ENGINE.match(series) for page in [a, *refs] for series in page):
+        print("counters: none of the engine on any side")
         return 0
     common = [s for s in a if all(s in ref for ref in refs)]
     different = 0
