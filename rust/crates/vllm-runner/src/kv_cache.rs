@@ -1031,7 +1031,7 @@ impl BlockZeroer {
             return Ok(());
         }
         let ids: Vec<i64> = blocks.iter().map(|&b| i64::from(b)).collect();
-        let ids = Tensor::from_slice(&ids, &[ids.len() as i64], rt.device())?;
+        let ids = Tensor::from_slice_async(&ids, &[ids.len() as i64], rt.device())?;
         rt.triton(
             ZERO_KERNEL,
             [

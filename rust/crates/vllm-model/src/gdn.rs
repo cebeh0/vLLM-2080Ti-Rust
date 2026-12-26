@@ -411,12 +411,13 @@ impl PrefillMetadata {
     ) -> Result<Self> {
         let num_reqs = requests.len() as i64;
         let qsl = query_starts(requests.iter().map(|r| r.query_len))?;
-        let query_start_loc = Tensor::from_slice(&qsl, &[num_reqs + 1], device)?;
+        let query_start_loc = Tensor::from_slice_async(&qsl, &[num_reqs + 1], device)?;
         let has_initial: Vec<u8> = requests
             .iter()
             .map(|r| u8::from(r.num_computed_tokens > 0))
             .collect();
-        let has_initial_state = Tensor::from_bytes(&has_initial, &[num_reqs], DType::Bool, device)?;
+        let has_initial_state =
+            Tensor::from_bytes_async(&has_initial, &[num_reqs], DType::Bool, device)?;
         let query_lens: Vec<i64> = requests.iter().map(|r| r.query_len).collect();
         let (batch_ptr, offsets, programs) = conv_programs(&query_lens)?;
         let len = batch_ptr.len() as i64;
@@ -426,7 +427,7 @@ impl PrefillMetadata {
                 let rebased: Vec<i32> = qsl[num_decodes..].iter().map(|&q| q - first).collect();
                 let from = Some(num_decodes as i64);
                 (
-                    Tensor::from_slice(&rebased, &[rebased.len() as i64], device)?,
+                    Tensor::from_slice_async(&rebased, &[rebased.len() as i64], device)?,
                     ops::slice(&state_indices, 0, from, None)?,
                     ops::slice(&has_initial_state, 0, from, None)?,
                 )
@@ -442,8 +443,8 @@ impl PrefillMetadata {
             state_indices,
             query_start_loc,
             has_initial_state,
-            batch_ptr: Tensor::from_slice(&batch_ptr, &[len], device)?,
-            token_chunk_offset_ptr: Tensor::from_slice(&offsets, &[len], device)?,
+            batch_ptr: Tensor::from_slice_async(&batch_ptr, &[len], device)?,
+            token_chunk_offset_ptr: Tensor::from_slice_async(&offsets, &[len], device)?,
             conv_programs: programs,
             num_prefills: num_reqs - num_decodes as i64,
             prefill_query_start_loc,
@@ -543,7 +544,7 @@ impl GdnMetadata {
             });
         }
         let starts = query_starts(verify_rows.iter().map(|&r| query_lens[r]))?;
-        let query_start_loc = Tensor::from_slice(&starts, &[starts.len() as i64], device)?;
+        let query_start_loc = Tensor::from_slice_async(&starts, &[starts.len() as i64], device)?;
         let other_rows = rows_of(step.verifies, false);
         let others: Vec<GdnRequest> = other_rows.iter().map(|&r| requests[r]).collect();
         // One tensor: the other requests' tokens, then those to verify
@@ -551,7 +552,7 @@ impl GdnMetadata {
         let mut order = tokens_of(&other_rows, &query_lens);
         let split = order.len() as i64;
         order.extend(tokens_of(&verify_rows, &query_lens));
-        let order = Tensor::from_slice(&order, &[order.len() as i64], device)?;
+        let order = Tensor::from_slice_async(&order, &[order.len() as i64], device)?;
         let other_slots = gather_rows(&step.first_slots()?, &other_rows, device)?;
         Ok(Self {
             num_tokens,

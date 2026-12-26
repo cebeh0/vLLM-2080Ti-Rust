@@ -117,7 +117,7 @@ impl DraftStep<'_> {
 /// `x[rows]` for host-known rows.
 pub(crate) fn gather_rows(x: &Tensor, rows: &[usize], device: Device) -> Result<Tensor> {
     let rows: Vec<i64> = rows.iter().map(|&r| r as i64).collect();
-    let rows = Tensor::from_slice(&rows, &[rows.len() as i64], device)?;
+    let rows = Tensor::from_slice_async(&rows, &[rows.len() as i64], device)?;
     ops::index(x, &[Some(&rows)])
 }
 

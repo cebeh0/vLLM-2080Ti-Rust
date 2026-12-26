@@ -52,6 +52,14 @@ fn writes_keep_their_place_among_the_kernels() {
             panic!("expected one tensor");
         };
         seen.push((values, copied.shallow_clone().unwrap()));
+        // A new tensor, too, whose memory another one of the round had.
+        let values: Vec<i64> = (0..1024).map(|i| round * 20_000 + i).collect();
+        let new = Tensor::from_slice_async(&values, &[4, 256], device).unwrap();
+        let [Value::Tensor(copied)] = &copy.call(&[Arg::Tensor(&new), Arg::None]).unwrap()[..]
+        else {
+            panic!("expected one tensor");
+        };
+        seen.push((values, copied.shallow_clone().unwrap()));
     }
     assert!(!slept.query().unwrap(), "a write waited for the device");
     for (values, copied) in &seen {

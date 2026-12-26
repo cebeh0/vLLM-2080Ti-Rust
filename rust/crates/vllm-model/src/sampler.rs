@@ -116,14 +116,14 @@ impl StepRows {
                 i32::try_from(t).map_err(|_| Error::new(format!("token id {t} out of range")))
             })
             .collect::<Result<Vec<i32>>>()?;
-        let idx_mapping = Tensor::from_slice(&idx, &[rows], device)?;
+        let idx_mapping = Tensor::from_slice_async(&idx, &[rows], device)?;
         Ok(Self {
             slots,
             expanded_idx_mapping: idx_mapping.shallow_clone()?,
             idx_mapping,
             expanded_local_pos: ops::full(&[rows], 0.0, DType::I32, device)?,
-            pos: Tensor::from_slice(positions, &[rows], device)?,
-            input_ids: Tensor::from_slice(&ids, &[rows], device)?,
+            pos: Tensor::from_slice_async(positions, &[rows], device)?,
+            input_ids: Tensor::from_slice_async(&ids, &[rows], device)?,
         })
     }
 }

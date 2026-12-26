@@ -31,7 +31,7 @@ impl<T: Element> SlotValues<T> {
     /// `copy_to_uva()`: a fresh device copy of the host values, so that
     /// kernels queued before still read the previous one.
     pub fn upload(&mut self) -> Result<()> {
-        self.gpu = Tensor::from_slice(&self.host, &[len_i64(self.host.len())?], self.device)?;
+        self.gpu = Tensor::from_slice_async(&self.host, &[len_i64(self.host.len())?], self.device)?;
         Ok(())
     }
 
@@ -84,9 +84,7 @@ impl<T: Element> SlotRows<T> {
                 continue;
             }
             let n = len_i64(values.len())?;
-            let src = Tensor::from_slice(&values, &[n], self.gpu.device()?)?;
-            let dst = ops::narrow(&ops::select(&self.gpu, 0, row)?, 0, start, n)?;
-            ops::copy_(&dst, &src, false)?;
+            ops::narrow(&ops::select(&self.gpu, 0, row)?, 0, start, n)?.write(&values)?;
         }
         Ok(())
     }
@@ -102,5 +100,5 @@ pub fn len_i64(n: usize) -> Result<i64> {
 
 /// `async_tensor_h2d(values, dtype=int64)`.
 pub fn int64_tensor(values: &[i64], device: Device) -> Result<Tensor> {
-    Tensor::from_slice(values, &[len_i64(values.len())?], device)
+    Tensor::from_slice_async(values, &[len_i64(values.len())?], device)
 }

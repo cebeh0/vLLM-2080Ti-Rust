@@ -122,11 +122,7 @@ impl RequestTokens {
                 (&self.total_len, total),
                 (&self.num_computed_tokens, computed),
             ] {
-                ops::copy_(
-                    &ops::narrow(lens, 0, len_i64(slot)?, 1)?,
-                    &Tensor::from_slice(&[value], &[1], self.device)?,
-                    false,
-                )?;
+                ops::narrow(lens, 0, len_i64(slot)?, 1)?.write(&[value])?;
             }
         }
         self.all_token_ids.apply()

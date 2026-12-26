@@ -79,7 +79,7 @@ use vllm_core::{
     DraftMetricsLevel, ModelRunnerOutput, Scheduler, SchedulerOutput, SpecDecoding, StopParams,
 };
 use vllm_loader::Checkpoint;
-use vllm_model::model::MixerCache;
+use vllm_model::model::{MixerCache, EMBED_TOKENS};
 use vllm_model::qsa_prefill::{CUBLAS_INDEXER, PAGED_WMMA, SHORT_PREFILL};
 use vllm_model::{ops, Runtime, TextConfig, TpRank};
 use vllm_runner::align::{idx_mapping, AcceptedTokens, AlignStates};
@@ -93,13 +93,19 @@ use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_4X, NVFP4_KV};
 use vllm_runner::runner::{CachedRequest, NewRequest, Runner, SampledRow, StepPlan, ZeroBlocks};
 use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
-use vllm_sys::{Arg, DType, Device, Error, Result, Tensor, Value};
+use vllm_sys::{
+    cuda, Arg, DType, Device, Error, Event, EventOptions, Result, Stream, Tensor, Value,
+};
 
 use support::draft::DraftDumps;
 use support::tape::{block_lists, ints, param_differences, records, tape_steps};
 use support::{replay_next, route_files, step_selections, Position, DEVICES, WORLD};
 
 const NUM_SPEC: i64 = DFLASH_DRAFTS;
+
+/// Clock cycles to keep a device busy before a step, about 40 ms: far longer
+/// than the host takes to the embeddings of the step.
+const BUSY_CYCLES: i64 = 60_000_000;
 
 /// The K/V of the draft model Qwen4-35B-A3B-Dflash2 on one of two ranks,
 /// with two steps in flight (the goldens of `tests/kv_draft.rs`).
@@ -968,9 +974,19 @@ fn replay_tape(name: &str, run: DraftRun) {
                 let ran = Rc::new(RefCell::new(BTreeSet::new()));
                 let whole = Rc::clone(&ran);
                 let taken_ways = Rc::clone(&ways);
+                // What the device had to do before the step, and whether the host
+                // waited for it before it had launched the embeddings.
+                let before: Rc<RefCell<Option<Event>>> = Rc::default();
+                let waited = Rc::new(Cell::new(false));
+                let (busy, waits) = (Rc::clone(&before), Rc::clone(&waited));
                 runner
                     .runtime()
                     .set_observer(Some(Box::new(move |module, outputs| {
+                        if module == EMBED_TOKENS {
+                            if let Some(event) = busy.borrow_mut().take() {
+                                waits.set(event.query()?);
+                            }
+                        }
                         let (of_target, of_draft) = compared.get();
                         if ["language_model.model", "draft.model"].contains(&module) {
                             whole.borrow_mut().insert(module.to_owned());
@@ -1000,6 +1016,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                 let mut broken_steps: BTreeMap<i64, usize> = BTreeMap::new();
                 let mut ways_taken = BTreeSet::new();
                 let mut taken = Vec::new();
+                let mut first_step = true;
                 for &scenario in run.scenarios {
                     own_selections.set(run.own_selections == Some(scenario));
                     let records = records(run.tape, scenario);
@@ -1177,9 +1194,17 @@ fn replay_tape(name: &str, run: DraftRun) {
                             .filter(|(_, played)| !played.tokens.is_empty())
                             .map(|(id, _)| id.clone())
                             .collect();
+                        cuda::sleep(BUSY_CYCLES)?;
+                        let stream = Stream::current(DEVICES[rank])?;
+                        *before.borrow_mut() = Some(stream.record_event(EventOptions::default())?);
                         let rows = runner.step(&step_plan).map_err(|e| {
                             Error::new(format!("{what}: {e}, after\n{}", problems.join("\n")))
                         })?;
+                        // The first step may load its kernels.
+                        let loads = std::mem::replace(&mut first_step, false);
+                        if waited.take() && !loads {
+                            problems.push(format!("{what}: waited for the step before"));
+                        }
                         if rows.len() != accepted.len() {
                             problems.push(format!(
                                 "{what}: {} rows for {} requests",

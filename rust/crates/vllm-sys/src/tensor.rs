@@ -299,6 +299,28 @@ impl Tensor {
         check(status)
     }
 
+    /// [`Tensor::from_slice`] that does not wait for the device
+    /// (`async_tensor_h2d`): the values arrive behind the work of the current
+    /// stream so far, as with [`Tensor::write`]. What a step brings along
+    /// goes this way, since the work of the step before may still run.
+    pub fn from_slice_async<T: Element>(data: &[T], sizes: &[i64], device: Device) -> Result<Self> {
+        let t = Self::empty(sizes, T::DTYPE, device)?;
+        t.write(data)?;
+        Ok(t)
+    }
+
+    /// [`Tensor::from_bytes`] as [`Tensor::from_slice_async`].
+    pub fn from_bytes_async(
+        bytes: &[u8],
+        sizes: &[i64],
+        dtype: DType,
+        device: Device,
+    ) -> Result<Self> {
+        let t = Self::empty(sizes, dtype, device)?;
+        t.write_bytes(bytes)?;
+        Ok(t)
+    }
+
     /// Copies the bytes of the tensor (in row-major order) to the host,
     /// whatever its dtype.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {

@@ -235,7 +235,7 @@ fn has_initial(requests: &[PleRequest], device: Device) -> Result<Tensor> {
         .iter()
         .map(|r| u8::from(r.num_computed_tokens > 0))
         .collect();
-    Tensor::from_bytes(&flags, &[flags.len() as i64], DType::Bool, device)
+    Tensor::from_bytes_async(&flags, &[flags.len() as i64], DType::Bool, device)
 }
 
 /// The parts of the one-token requests `decodes` and the prefills
@@ -273,7 +273,11 @@ fn unverified_parts(
             num_tokens,
             tokens: tokens(num_decodes, num_decodes + num_tokens)?,
             state_indices: ops::slice(state_indices, 0, Some(num_decodes), None)?,
-            query_start_loc: Some(Tensor::from_slice(&starts, &[starts.len() as i64], device)?),
+            query_start_loc: Some(Tensor::from_slice_async(
+                &starts,
+                &[starts.len() as i64],
+                device,
+            )?),
             num_accepted: None,
             has_initial_states: Some(has_initial(prefills, device)?),
         });
@@ -365,12 +369,12 @@ impl PleMetadata {
         let mut order = tokens_of(&verify_rows, &query_lens);
         order.extend(tokens_of(&decode_rows, &query_lens));
         order.extend(tokens_of(&prefill_rows, &query_lens));
-        let order = Tensor::from_slice(&order, &[order.len() as i64], device)?;
+        let order = Tensor::from_slice_async(&order, &[order.len() as i64], device)?;
         let others = ops::slice(&order, 0, Some(verified), None)?;
         let mut parts = vec![spec(
             PartTokens::At(ops::slice(&order, 0, None, Some(verified))?),
             gather_rows(&slots, &verify_rows, device)?,
-            Tensor::from_slice(&starts, &[starts.len() as i64], device)?,
+            Tensor::from_slice_async(&starts, &[starts.len() as i64], device)?,
             gather_rows(step.num_accepted, &verify_rows, device)?,
         )];
         let of =

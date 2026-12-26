@@ -86,17 +86,11 @@ pub fn idx_mapping(slots: &[usize], device: Device) -> Result<Tensor> {
         .iter()
         .map(|&s| to_i64(s, "slot"))
         .collect::<Result<Vec<_>>>()?;
-    Tensor::from_slice(&slots, &[to_i64(slots.len(), "requests")?], device)
+    Tensor::from_slice_async(&slots, &[to_i64(slots.len(), "requests")?], device)
 }
 
 fn write_slot(buffer: &Tensor, slot: usize, value: i32) -> Result<()> {
-    let device = buffer.device()?;
-    let at = to_i64(slot, "slot")?;
-    ops::copy_(
-        &ops::narrow(buffer, 0, at, 1)?,
-        &Tensor::from_slice(&[value], &[1], device)?,
-        false,
-    )
+    ops::narrow(buffer, 0, to_i64(slot, "slot")?, 1)?.write(&[value])
 }
 
 /// `num_accepted_tokens_gpu`: per slot how many tokens the request's last
@@ -439,12 +433,7 @@ impl AlignStates {
             if row == 0 {
                 continue;
             }
-            let device = table.device()?;
-            ops::copy_(
-                &ops::narrow(&ops::narrow(table, 0, at, 1)?, 1, 0, row)?,
-                &Tensor::from_slice(ids, &[1, row], device)?,
-                false,
-            )?;
+            ops::narrow(&ops::narrow(table, 0, at, 1)?, 1, 0, row)?.write(ids)?;
         }
         Ok(())
     }
