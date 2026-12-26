@@ -183,7 +183,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 
 **Teil B – `fast`**
 
-10. **Schritt mit festen Adressen:** Eingaben und Metadaten in feste Puffer, N-Gramm-Zeilen und Einbettung vor den Forward. Ohne Graphen gebaut und gegen Teil A bitgleich geprüft.
+10. **Schritt mit festen Adressen:** Eingaben und Metadaten in feste Puffer, N-Gramm-Zeilen und Einbettung vor den Forward. Ohne Graphen gebaut und gegen Teil A bitgleich geprüft. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §16.
 11. **Volle Graphen** für Ziel und Draft: Aufwärmen, Aufnahme je Anfragezahl, Auswahl je Schritt, Teilung des Kontextschritts wie in §2.5, Graph-Speicher in der Blockzahl.
 12. **Prefill-Wege:** kurzer Prefill für FP8- und NVFP4-KV, WMMA-Attention, cuBLAS-Indexer mit Teilung über die Ränge, HC-Sequenzparallelität. Goldens je Weg.
 13. **All-Reduce über PCIe-IPC** samt Tuning beim Start.
@@ -235,7 +235,7 @@ Der Nutzer hat am 2026-12-23 alle sieben Fragen wie vorgeschlagen entschieden:
 - **Zu 4:** TP4 mit DCP2 ist Teil E nach der Abnahme für zwei Karten. Ob er gebaut wird, entscheidet der Nutzer dann.
 - **Zu 5:** Port und Referenz werden am selben Tag abwechselnd gemessen, je mindestens drei Läufe. Das Durchsatzziel ist erreicht, wenn der Median des Ports höchstens 1 % unter dem der Referenz liegt, je Route in `fast`.
 - **Zu 6:** Für INT4 sind `GPU_UTIL` 0,95 in den Paritätsläufen und die Streuung der Referenz als Kriterium bei jeder Länge bestätigt. Damit entfällt der Vorbehalt aus Phase 3 und 5.
-- **Zu 7:** Branch `rust-port/phase6-spec-decode`, ab `1b3e5a207e`, dem Abschluss von Phase 5 (`1cbbbc9f99`) plus diesem Planentwurf. Jeder Baustein startet auf ausdrücklichen Wunsch.
+- **Zu 7:** Branch `rust-port/phase6-spec-decode`, ab `1b3e5a207e`, dem Abschluss von Phase 5 (`1cbbbc9f99`) plus diesem Planentwurf. Jeder Baustein startet auf ausdrücklichen Wunsch. Seit dem 2026-12-26 laufen die Bausteine auf Wunsch ohne diese Rückfrage weiter; der Leistungstest (Baustein 18) und Teil E brauchen weiter eine eigene Freigabe.
 
 Am 2026-12-24 kamen nach Baustein 1 zwei Entscheidungen dazu, beide wie vorgeschlagen. Vorschläge und Alternativen stehen in [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §7.
 

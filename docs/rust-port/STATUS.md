@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-25, Phase 6 nach Baustein 9 (Parität in `safe`). Neu ist, dass alle sechs Profile für zwei Karten im Modus `safe` auch mit DFlash2 gegen die Referenz gemessen sind ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §15). Die ausgelieferte Einstellung, `fast` mit DFlash2, fehlt noch. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-26, Phase 6 nach Baustein 10 (Schritt mit festen Adressen). Seit Baustein 9 sind alle sechs Profile für zwei Karten im Modus `safe` auch mit DFlash2 gegen die Referenz gemessen ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §15). Die ausgelieferte Einstellung, `fast` mit DFlash2, fehlt noch. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 
@@ -28,7 +28,7 @@ Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 4
 
 Es fehlen noch:
 
-- **Phase 6:** die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen, und die Geschwindigkeit mit DFlash2. In `safe` ist die Parität mit DFlash2 gemessen ([BEFUND-PHASE6](BEFUND-PHASE6.md) §15). Die Kernel für die übrigen Modi sind für alle zugelassenen Kombinationen auf zwei Karten erfasst und gebaut (§5), der Port nutzt sie noch nicht. CUDA-Graphen kann der Port aufnehmen und abspielen, bisher nur in einer Probe ohne das Modell (§8);
+- **Phase 6:** die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen, und die Geschwindigkeit mit DFlash2. In `safe` ist die Parität mit DFlash2 gemessen ([BEFUND-PHASE6](BEFUND-PHASE6.md) §15). Die Kernel für die übrigen Modi sind für alle zugelassenen Kombinationen auf zwei Karten erfasst und gebaut (§5), der Port nutzt sie noch nicht. CUDA-Graphen kann der Port aufnehmen und abspielen, bisher nur in einer Probe ohne das Modell (§8). Der Schritt des Modells läuft seit Baustein 10 mit festen Adressen, wie ein Graph sie braucht (§16);
 - **Phase 7:** der Launcher, der `profiles/` liest.
 
 ## Geschwindigkeit

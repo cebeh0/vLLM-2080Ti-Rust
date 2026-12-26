@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-25. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-26. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15, Baustein 10 (Schritt mit festen Adressen) in §16. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -753,3 +753,75 @@ Am 2026-12-25 auf ki-rig: 233 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`
 - Geschwindigkeit mit Drafts (Baustein 18).
 - 2×524K, 3×300K, INT4 und NVFP4-KV mit Drafts über HTTP sind nur mit Prompts bis 2 048 Token geprüft, ohne Bilder. Die Engine ist auf 2×524K und 3×300K auch darüber verglichen.
 - Verdrängung mit Drafts ist nur auf 4×262K gelaufen.
+
+## 16. Schritt mit festen Adressen (Baustein 10)
+
+**Ergebnis:** Alles, was ein Schritt dem Zielmodell mitgibt, liegt jetzt vor dem Forward in Puffern, die so lange leben wie der Runner. Prüfen alle Anfragen eines Schritts ihre sieben Drafts, liest der Forward nur noch von dort, bei gleicher Anfragezahl immer an denselben Adressen. Das braucht Baustein 11 für die vollen Graphen. Graphen laufen noch keine. Gerechnet wird dasselbe wie vorher: Bis 2 048 Token sind Token, Logprobs und Drafts in `safe` weiter bitgleich zur Referenz.
+
+### 16.1 Was neu ist
+
+- **Feste Puffer** (`vllm-model/src/step_buffer.rs`, `vllm-runner/src/step_metadata.rs`) für Positionen, Zustandsplätze von GDN und PLE, angenommene Token, die Blocktabellen von QSA und Draft-Modell, die übrigen Metadaten der QSA, Token-Einbettung und N-Gramm-Zeilen. Vorher entstanden diese Tensoren in jedem Schritt neu.
+- **Schreiben ohne Warten** (`Tensor::write`): Die Werte gehen über gepinnten Speicher hinter die Arbeit, die schon in der Warteschlange der Karte steht. Während einer Graph-Aufnahme ist das ein Fehler, denn der Graph würde bei jeder Wiedergabe die alten Werte kopieren.
+- **Einbettung und N-Gramm-Zeilen vor dem Forward** (`TextModel::embed`), in der Reihenfolge der Referenz: Metadaten, Zustandskopien an Blockgrenzen, Metadaten der Attention, Einbettung mit Bildern, N-Gramm-Zeilen. Der Host wartet dabei einmal auf die N-Gramm-Nummern, weil er ihre Zeilen von der Platte liest. Danach braucht der Forward den Host nicht mehr.
+- **Kontrolle im Runner:** Mit `full_graphs` vergleicht er jeden Schritt, den ein Graph ausführen könnte, mit dem ersten derselben Anfragezahl: Adresse, Typ, Form und Schrittweite jedes Tensors, dazu die Zahlen, die der Host einsetzt. Weicht etwas ab, bricht er ab. Alle Routen haben `full_graphs` noch aus; bisher schalten es nur die Tests ein.
+
+**Eine Kernel-Variante ist in den Modi mit vollen Graphen anders.** Die Referenz kopiert dort die Zustandsplätze der PLE-Faltung in einen dichten Puffer, statt jede achte Stelle einer Tabelle zu lesen. Triton übersetzt `_ple_conv_kernel` und `_ple_conv_writeback_kernel` dafür eigens. Der Port macht es mit `full_graphs` genauso. Die Kernel dafür liegen in den Rezepten aller sechs Routen vor (§5). In Schritten, in denen auch nur eine Anfrage keine Drafts prüft, bleibt es bei der Tabelle.
+
+### 16.2 Goldens
+
+Der Runner spielt die Aufnahmen aus Baustein 5 und 8 nach, alle in der bisherigen Einstellung und drei davon zusätzlich mit `full_graphs`. Token, Logprobs, Drafts, Zustände und Ausgaben des Draft-Modells sind in beiden Einstellungen in jedem Schritt bitgleich zur Referenz in `safe`.
+
+| Aufnahme mit `full_graphs` | Schritte für Graphen mit 1 / 2 / 3 / 4 Anfragen |
+|---|---|
+| `spec-short`, `-medium`, `-blocks`, `-prefix` (4×262K) | 26 / 11 / 5 / 12 |
+| `draft-alone` (1×1M) | 8 / – / – / – |
+| `spec-alone`, `spec-alone-long` (NVFP4-KV) | 16 / – / – / – |
+
+Die Zahl der Schritte für Graphen zählt der Test selbst aus dem Plan und vergleicht sie mit der des Runners. Außerdem prüft jeder Lauf mit Aufnahmen, dass genau die PLE-Varianten des jeweiligen Modus liefen.
+
+### 16.3 Vergleich mit Teil A
+
+Dieselben Referenzläufe wie in §15, alles in `safe` mit DFlash2.
+
+**Engine,** nur kurze Anfragen, ohne Eingriff: Auf 4×262K, 3×300K und 2×524K sind Schedule und Drafts in jedem Schritt gleich und je 43 von 43 verglichenen Anfragen bitgleich, mit denselben Zahlen wie in §15.1.
+
+**Server:**
+
+| Route | Prompts bis 2 048 | darüber | Sampling mit Seed | Einzelanfragen | Bild-Chats bis 2 048 | darüber |
+|---|---|---|---|---|---|---|
+| 1×1M | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61 gleich | 37/37 bitgleich | 20 in der Streuung |
+| 4×262K | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61 gleich | 37/37 bitgleich | 20 in der Streuung |
+| 3×300K | 32/32 bitgleich | – | 25/25 bitgleich | 61/61 gleich | – | – |
+| 2×524K | 32/32 bitgleich | – | 25/25 bitgleich | 61/61 gleich | – | – |
+| NVFP4-KV 1×208K | 32/32 bitgleich | – | 25/25 bitgleich | 61/61 gleich | – | – |
+| INT4 1×420K | 32 in der Streuung | – | 25 in der Streuung | siehe unten | – | – |
+
+- Auf 1×1M und 4×262K sind auch die 27 Einzelanfragen mit Bildern gleich, auf 4×262K dazu 32/32 Bild-Chats mit mehreren zugleich; fünf liegen über 2 048 Token und stehen bei 3 von 5 am weitesten ab, erwartet sind 2,5.
+- Oberhalb von 2 048 Token steht der Port in keinem Schritt auffällig oft am weitesten ab. Der kleinste p-Wert ist 0,15 (4×262K, Bilder: 16 von 20, erwartet 13,3).
+- **INT4** wiederholt sich auch in der Referenz nicht, es gilt ihre Streuung bei jeder Länge. Bei den Prompts steht der Port in 15 von 32 Fällen am weitesten ab (erwartet 16, p = 0,70), beim Sampling mit Seed in 11 von 25 (p = 0,79). Von den Einzelanfragen sind 36 gleich, 21 schwanken schon zwischen den Referenzläufen, und vier weichen ab: `chat-logprobs-15`, `tool`, `tool-thinking-stream` und `tool-two-stream`. In Teil A waren es zwei. `tool` und `tool-two` liefen deshalb auf beiden Seiten je 30-mal. Der Werkzeugaufruf ist jedes Mal gleich, nur ein einleitender Satz davor kommt manchmal hinzu: bei `tool` in 1 von 30 Läufen des Ports und 3 von 30 der Referenz, bei `tool-two` in 1 von 30 und 0 von 30. Bei so wenigen Fällen unterscheiden sich die Seiten nicht erkennbar. `chat-logprobs-15` habe ich nicht wiederholt.
+
+### 16.4 Was dabei auffiel
+
+1. **Der Port misst zwei bis drei KV-Blöcke weniger:** auf 1×1M, 2×524K und 3×300K 554 statt 556 (`--gpu-memory-utilization 0.95`, Bildeinstellungen des Profils). Auf 4×262K sind es 552 statt 555. Die Puffer für die Einbettung (16 MiB) und die N-Gramm-Zeilen (8 MiB) sind jetzt dauernd belegt; die Einbettung hält auch die Referenz so. Welche Routen starten, ändert sich nicht: 499, 542 und 522 Blöcke sind nötig, und 4×262K lehnt der Port weiter ab (§14.3).
+2. **Ein Schreibzugriff schlug zuerst fehl.** Die Operatoren laufen im Inferenz-Modus von libtorch; ihre Ausgaben darf man nur dort überschreiben. Die Tests auf der CPU und einer Karte hatten nur neu angelegte Tensoren beschrieben. Der Fall steht jetzt im Test.
+
+### 16.5 Eingebaute Fehler
+
+22 Fehler, jeder einzeln eingebaut, dazu die unveränderten Quellen als Gegenprobe. **Alle fallen auf,** drei davon erst mit schärferen Tests. Zwölf sucht die CPU-Suite, drei ein Test auf einer Karte, sieben die Aufnahmen auf beiden Karten.
+
+| Zuerst nicht bemerkt | fällt jetzt auf in |
+|---|---|
+| Die Prüfung auf feste Plätze übergeht die Schrittweiten eines Tensors | dem erweiterten Unit-Test |
+| Die Einbettung liegt in einem eigenen Tensor statt im festen Puffer | der Kontrolle im Runner. Der Allokator gab vorher in jedem Schritt zufällig dieselbe Adresse zurück; der Test belegt jetzt die freien Plätze |
+| Alle Zustandsgruppen teilen sich einen Puffer | einem neuen Test, der die Plätze je Gruppe prüft |
+
+### 16.6 Prüfung
+
+Am 2026-12-26 auf ki-rig: 246 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 186 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber.
+
+**Noch offen** (Baustein 11, wenn nicht anders genannt):
+
+- Der Port nimmt noch keinen Graphen des Modells auf.
+- Das Draft-Modell bekommt nur seine Blocktabelle aus einem festen Puffer. Seine übrigen Eingaben, darunter die ersten acht Zeilen Kontext je Anfrage, folgen mit der Teilung des Kontextschritts.
+- `full_graphs` ist mit Aufnahmen aus `safe` geprüft, auf 4×262K, 1×1M und NVFP4-KV. Gegen die Referenz in `fast` folgt der Vergleich in Baustein 15.
+- Geschwindigkeit ist nicht gemessen (Baustein 18).
