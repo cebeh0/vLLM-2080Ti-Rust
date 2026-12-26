@@ -216,11 +216,16 @@ impl RopeBuffer {
                 self.max_num_tokens
             )));
         }
-        let view = ops::narrow(&self.positions, 1, 0, num_tokens)?;
+        let view = self.front(num_tokens)?;
         for (dim, row) in (0..).zip(&step.rows) {
             ops::select(&view, 0, dim)?.write(row)?;
         }
         Ok(view)
+    }
+
+    /// The int64 `[3, rows]` view of the buffer, with what was written there.
+    pub fn front(&self, rows: i64) -> Result<Tensor> {
+        ops::narrow(&self.positions, 1, 0, rows)
     }
 
     /// The positions of a step of one request of text alone.

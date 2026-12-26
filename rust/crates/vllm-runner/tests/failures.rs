@@ -24,7 +24,7 @@ use vllm_model::sampler::SamplingParams;
 use vllm_model::TextConfig;
 use vllm_runner::blocks::RequestBlocks;
 use vllm_runner::rank::{DraftSetup, RankSetup, DFLASH_DRAFTS};
-use vllm_runner::route::{Route, FP8_KV, FP8_KV_1X};
+use vllm_runner::route::{Mode, FP8_KV, FP8_KV_1X};
 use vllm_runner::runner::{CachedRequest, NewRequest, Runner, StepPlan};
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
@@ -81,10 +81,8 @@ fn verify_drafts(runner: &mut Runner<'_, '_, '_>, id: &str, computed: i64) -> Re
 fn fail_in_graphs(group: &ProcessGroup, failing: usize) -> Result<()> {
     const PROMPT: i64 = 17;
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
-    let route = Route {
-        full_graphs: true,
-        ..FP8_KV_1X
-    };
+    // With every kind of graph in the pool.
+    let route = FP8_KV_1X.in_mode(Mode::Aggressive, true)?;
     let files = route_files(&route);
     let ckpt = Checkpoint::open(&files.model_dir)?;
     let config = TextConfig::from_checkpoint(&files.model_dir)?;

@@ -141,6 +141,7 @@ impl Buffers {
         let step = ModelStep {
             embeds: &embeds,
             positions: &positions,
+            padding: None,
             gdn: &meta.gdn,
             ple: meta.ple.as_ref(),
             qsa: meta.qsa.as_ref(),

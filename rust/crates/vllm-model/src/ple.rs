@@ -18,6 +18,7 @@
 use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{DType, Device, Error, Result, Tensor};
 
+use crate::cores::{rows_of_tokens, Core, Cores, PleCore};
 use crate::drafts::{gather_rows, query_starts, rows_of, tokens_of, DraftStep};
 use crate::ops;
 use crate::pages::Pages;
@@ -455,25 +456,28 @@ impl<'w> PleLayer<'w> {
     }
 
     /// `forward(hidden_states, ...)` from the looked-up FP8 embeddings
-    /// `[tokens, ple_embed_dim]`: returns the new multi-stream state
-    /// `[tokens, hc_count * hidden]` and updates the request's conv state.
-    pub fn forward(
+    /// `[rows, ple_embed_dim]`: returns the new multi-stream state
+    /// `[rows, hc_count * hidden]`, with the step's tokens first, and updates
+    /// the requests' conv state.
+    pub(crate) fn forward(
         &self,
         rt: &Runtime,
         hidden_states: &Tensor,
         embeddings: &Tensor,
         state: &PleState,
         meta: &PleMetadata,
+        cores: &mut Cores<'_>,
     ) -> Result<Tensor> {
         let channels = self.dims.channels();
         let sizes = hidden_states.sizes()?;
-        if sizes != [meta.num_tokens, channels] || !hidden_states.is_contiguous()? {
+        let rows = sizes.first().copied().unwrap_or(0);
+        if rows < meta.num_tokens || sizes != [rows, channels] || !hidden_states.is_contiguous()? {
             return Err(Error::new(format!(
-                "{}: state {sizes:?}, expected contiguous [{}, {channels}]",
+                "{}: state {sizes:?}, expected contiguous [>= {}, {channels}]",
                 self.name, meta.num_tokens
             )));
         }
-        if embeddings.sizes()? != [meta.num_tokens, self.dims.embed_dim]
+        if embeddings.sizes()? != [rows, self.dims.embed_dim]
             || embeddings.dtype()? != DType::F8E4M3
         {
             return Err(Error::new(format!(
@@ -498,7 +502,17 @@ impl<'w> PleLayer<'w> {
             ));
         };
         let (gated, conv_input) = self.gate(rt, key, value, hidden_states)?;
-        self.short_conv(rt, &conv_input, &gated, hidden_states, state, meta)?;
+        let inputs = || {
+            Ok(PleCore {
+                inputs: conv_input.shallow_clone()?,
+                residual: gated.shallow_clone()?,
+                outer_residual: hidden_states.shallow_clone()?,
+            })
+        };
+        cores.run(
+            || inputs().map(Core::Ple),
+            || self.run_core(rt, &inputs()?, state, meta),
+        )?;
         self.observe(rt, "", &[&gated])?;
         Ok(gated)
     }
@@ -548,15 +562,17 @@ impl<'w> PleLayer<'w> {
     /// both residual additions fused: `residual += silu(conv(inputs)) +
     /// outer_residual`, once per part of the step. In decode mode the conv
     /// kernel updates the state too, else the writeback kernel does.
-    fn short_conv(
+    pub(crate) fn run_core(
         &self,
         rt: &Runtime,
-        inputs: &Tensor,
-        residual: &Tensor,
-        outer_residual: &Tensor,
+        core: &PleCore,
         state: &PleState,
         meta: &PleMetadata,
     ) -> Result<()> {
+        let of_tokens = |t: &Tensor| rows_of_tokens(t, 0, meta.num_tokens);
+        let inputs = &of_tokens(&core.inputs)?;
+        let residual = &of_tokens(&core.residual)?;
+        let outer_residual = &of_tokens(&core.outer_residual)?;
         // conv1d.weight.squeeze(1).to(dtype)
         let weights = ops::to_dtype(&ops::squeeze_dim(&self.w.conv1d, 1)?, PARAM_DTYPE)?;
         for part in &meta.parts {

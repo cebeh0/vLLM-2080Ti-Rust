@@ -266,6 +266,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
         let inputs = ModelStep {
             embeds: &embeds,
             positions: &positions,
+            padding: None,
             gdn: &gdn_meta,
             ple: Some(&ple_meta),
             qsa: Some(&qsa_meta),

@@ -219,6 +219,12 @@ extern "C" {
     pub(crate) fn vs_graph_capture_end(g: *mut VsGraph) -> i32;
     pub(crate) fn vs_graph_capture_abandon(g: *mut VsGraph) -> i32;
     pub(crate) fn vs_graph_replay(g: *mut VsGraph) -> i32;
+    pub(crate) fn vs_graph_alias(
+        g: *const VsGraph,
+        pool: VsMempool,
+        t: *const VsTensor,
+        out: *mut *mut VsTensor,
+    ) -> i32;
 
     pub(crate) fn vs_event_new(enable_timing: i32, blocking: i32, out: *mut *mut VsEvent) -> i32;
     pub(crate) fn vs_event_free(e: *mut VsEvent);

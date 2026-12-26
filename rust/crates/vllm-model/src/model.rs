@@ -22,6 +22,7 @@ use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use crate::config::TextConfig;
+use crate::cores::{Core, CoreRecorder, Cores};
 use crate::decoder::{DecoderLayer, HcState, Mixer, MixerStep, PleStep};
 use crate::dflash::TargetHead;
 use crate::embedding::{vocab_parallel_embedding, VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
@@ -180,6 +181,25 @@ pub struct EmbedBuffers {
     ngrams: Vec<Option<StepBuffer>>,
 }
 
+impl EmbedBuffers {
+    /// The first `rows` rows, those of `step` in front: what is behind them
+    /// is of earlier steps.
+    pub fn with_rows(&self, step: &StepEmbeds, rows: i64) -> Result<StepEmbeds> {
+        let front = |buffer: &StepBuffer, of_step: &Tensor| match of_step.sizes()?[..] {
+            [tokens, width] if tokens <= rows => buffer.front(&[rows, width]),
+            ref sizes => Err(Error::new(format!("{rows} rows for embeddings {sizes:?}"))),
+        };
+        let ngrams = (self.ngrams.iter().zip(&step.ngrams)).map(|pair| match pair {
+            (Some(buffer), Some(of_step)) => front(buffer, of_step).map(Some),
+            _ => Ok(None),
+        });
+        Ok(StepEmbeds {
+            embeds: front(&self.embeds, &step.embeds)?,
+            ngrams: ngrams.collect::<Result<_>>()?,
+        })
+    }
+}
+
 /// What the forward reads of a step's tokens: views of [`EmbedBuffers`].
 #[derive(Debug)]
 pub struct StepEmbeds {
@@ -194,8 +214,11 @@ pub struct StepEmbeds {
 #[derive(Debug, Clone, Copy)]
 pub struct ModelStep<'a> {
     pub embeds: &'a StepEmbeds,
-    /// The int64 `[3, tokens]` view of the rope position buffer.
+    /// The int64 `[3, rows]` view of the rope position buffer.
     pub positions: &'a Tensor,
+    /// `is_padding`: bool `[rows]`, true for the rows of the embeddings and
+    /// the positions behind the step's tokens. None if there are no such rows.
+    pub padding: Option<&'a Tensor>,
     /// The metadata of each GDN KV-cache group.
     pub gdn: &'a [GdnMetadata],
     /// The metadata of the PLE group, for a model with PLE layers.
@@ -207,17 +230,37 @@ pub struct ModelStep<'a> {
 }
 
 impl ModelStep<'_> {
+    /// The step's tokens, as its metadata have them.
+    fn num_tokens(&self) -> Option<i64> {
+        (self.gdn.first().map(GdnMetadata::num_tokens)).or(self.qsa.map(QsaMetadata::num_tokens))
+    }
+
+    /// What the graphs around the cores keep of the step: they take the rest
+    /// of it anew each time ([`TextModel::run_core`]).
+    pub fn piece_signature(&self) -> Result<StepSignature> {
+        let mut signature = StepSignature::default();
+        self.sign_rows(&mut signature)?;
+        if let Some(padding) = self.padding {
+            signature.tensor("padding", padding)?;
+        }
+        Ok(signature)
+    }
+
+    fn sign_rows(&self, signature: &mut StepSignature) -> Result<()> {
+        signature.tensor("embeddings", &self.embeds.embeds)?;
+        for rows in self.embeds.ngrams.iter().flatten() {
+            signature.tensor("n-gram rows", rows)?;
+        }
+        signature.tensor("positions", self.positions)
+    }
+
     /// What a CUDA graph of the step's forward would keep of the step. None
     /// if a request of the step does not verify drafts: then the forward
     /// makes tensors of its own from what the host knows of the step.
     pub fn signature(&self) -> Result<Option<StepSignature>> {
         let mut signature = StepSignature::default();
-        signature.tensor("embeddings", &self.embeds.embeds)?;
-        for rows in self.embeds.ngrams.iter().flatten() {
-            signature.tensor("n-gram rows", rows)?;
-        }
-        signature.tensor("positions", self.positions)?;
-        let mut verifies = true;
+        self.sign_rows(&mut signature)?;
+        let mut verifies = self.padding.is_none();
         for gdn in self.gdn {
             verifies &= gdn.sign(&mut signature)?;
         }
@@ -285,6 +328,41 @@ impl ModelOutput {
         (self.aux_hidden_states.iter().zip(&other.aux_hidden_states))
             .try_for_each(|(to, from)| ops::copy_(to, from, false))
     }
+}
+
+/// What the mixer and the PLE of `layer` take of `step`; `embeddings` are the
+/// n-gram rows of the layer.
+fn inputs_of<'a>(
+    layer: &DecoderLayer<'_>,
+    cache: &'a LayerCache,
+    step: &ModelStep<'a>,
+    embeddings: Option<&'a Tensor>,
+) -> Result<(MixerStep<'a>, Option<PleStep<'a>>)> {
+    let missing = |what: &str| Error::new(format!("{}: {what}", layer.name()));
+    let mixer = match &cache.mixer {
+        MixerCache::Gdn { state, group } => MixerStep::Gdn {
+            state,
+            meta: (step.gdn.get(*group))
+                .ok_or_else(|| missing(&format!("no metadata for GDN group {group}")))?,
+        },
+        MixerCache::Qsa(cache) => MixerStep::Qsa {
+            cache,
+            meta: step.qsa.ok_or_else(|| missing("no QSA metadata"))?,
+            positions: step.positions,
+            dcp: step.dcp,
+        },
+    };
+    let ple = match (embeddings, &cache.ple) {
+        (Some(embeddings), Some(state)) => Some(PleStep {
+            embeddings,
+            state,
+            meta: step.ple.ok_or_else(|| missing("no PLE metadata"))?,
+        }),
+        (None, None) => None,
+        (Some(_), None) => return Err(missing("no PLE state in the layer's cache")),
+        (None, Some(_)) => return Err(missing("a PLE state for a layer without PLE")),
+    };
+    Ok((mixer, ple))
 }
 
 /// `Qwen4ExpModel` and the LM head on one rank. The hyper-connections hold
@@ -552,6 +630,55 @@ impl<'w, 'c> TextModel<'w, 'c> {
         caches: &[LayerCache],
         step: &ModelStep<'_>,
     ) -> Result<ModelOutput> {
+        self.run(rt, comm, caches, step, None)
+    }
+
+    /// The forward without its cores, for the graphs around them: `recorder`
+    /// gets each in the order in which [`TextModel::run_core`] has to run
+    /// them between the graphs.
+    pub fn forward_in_pieces(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        caches: &[LayerCache],
+        step: &ModelStep<'_>,
+        recorder: &mut dyn CoreRecorder,
+    ) -> Result<ModelOutput> {
+        if self.shares_rows {
+            return Err(Error::new(
+                "the ranks share out the rows of a long step, which graphs with padded rows cannot",
+            ));
+        }
+        self.run(rt, comm, caches, step, Some(recorder))
+    }
+
+    /// Runs the core of layer `layer` that [`TextModel::forward_in_pieces`]
+    /// left out, for the requests of `step`.
+    pub fn run_core(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        caches: &[LayerCache],
+        step: &ModelStep<'_>,
+        layer: usize,
+        core: &Core,
+    ) -> Result<()> {
+        let (Some(of_layer), Some(cache)) = (self.layers.get(layer), caches.get(layer)) else {
+            return Err(Error::new(format!("a core of layer {layer}")));
+        };
+        let embeddings = step.embeds.ngrams.get(layer).and_then(Option::as_ref);
+        let (mixer_step, ple_step) = inputs_of(of_layer, cache, step, embeddings)?;
+        of_layer.run_core(rt, comm, core, mixer_step, ple_step)
+    }
+
+    fn run(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        caches: &[LayerCache],
+        step: &ModelStep<'_>,
+        mut recorder: Option<&mut dyn CoreRecorder>,
+    ) -> Result<ModelOutput> {
         if caches.len() != self.layers.len() {
             return Err(Error::new(format!(
                 "{} layer caches for {} layers",
@@ -568,6 +695,15 @@ impl<'w, 'c> TextModel<'w, 'c> {
         }
         let embeds = &step.embeds.embeds;
         let tokens = embeds.sizes()?.first().copied().unwrap_or(0);
+        let rows = match step.padding {
+            Some(padding) => padding.numel()?,
+            None => step.num_tokens().unwrap_or(tokens),
+        };
+        if rows != tokens {
+            return Err(Error::new(format!(
+                "embeddings of {tokens} rows, expected {rows}"
+            )));
+        }
         let shared = (self.shares_rows)
             .then(|| SharedRows::of_step(tokens))
             .flatten();
@@ -583,46 +719,13 @@ impl<'w, 'c> TextModel<'w, 'c> {
             .zip(&step.embeds.ngrams)
             .enumerate()
         {
-            let mixer_step = match &cache.mixer {
-                MixerCache::Gdn { state, group } => MixerStep::Gdn {
-                    state,
-                    meta: step.gdn.get(*group).ok_or_else(|| {
-                        Error::new(format!(
-                            "{}: no metadata for GDN group {group}",
-                            layer.name()
-                        ))
-                    })?,
+            let (mixer_step, ple_step) = inputs_of(layer, cache, step, embeddings.as_ref())?;
+            let mut cores = Cores {
+                layer: l,
+                recorder: match &mut recorder {
+                    Some(recorder) => Some(&mut **recorder),
+                    None => None,
                 },
-                MixerCache::Qsa(cache) => MixerStep::Qsa {
-                    cache,
-                    meta: step
-                        .qsa
-                        .ok_or_else(|| Error::new(format!("{}: no QSA metadata", layer.name())))?,
-                    positions: step.positions,
-                    dcp: step.dcp,
-                },
-            };
-            let ple_step = match (embeddings, &cache.ple) {
-                (Some(embeddings), Some(state)) => Some(PleStep {
-                    embeddings,
-                    state,
-                    meta: step
-                        .ple
-                        .ok_or_else(|| Error::new(format!("{}: no PLE metadata", layer.name())))?,
-                }),
-                (None, None) => None,
-                (Some(_), None) => {
-                    return Err(Error::new(format!(
-                        "{}: no PLE state in the layer's cache",
-                        layer.name()
-                    )))
-                }
-                (None, Some(_)) => {
-                    return Err(Error::new(format!(
-                        "{}: a PLE state for a layer without PLE",
-                        layer.name()
-                    )))
-                }
             };
             let wanted = self.aux_layers.binary_search(&l).is_ok();
             hc_state = layer.forward(
@@ -633,6 +736,8 @@ impl<'w, 'c> TextModel<'w, 'c> {
                 ple_step,
                 wanted.then_some(&mut aux),
                 shared,
+                step.padding,
+                &mut cores,
             )?;
         }
         Ok(ModelOutput {

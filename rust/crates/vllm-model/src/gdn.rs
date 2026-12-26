@@ -36,6 +36,7 @@ use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{library, Arg, DType, Device, Error, Result, Tensor};
 
 use crate::config::TextConfig;
+use crate::cores::{rows_of_tokens, Core, Cores, GdnCore};
 use crate::drafts::{gather_rows, query_starts, rows_of, tokens_of, DraftStep};
 use crate::humming::DenseDispatch;
 use crate::linear::Linear;
@@ -703,18 +704,20 @@ impl<'w> GdnLayer<'w> {
         self.reduce_results = false;
     }
 
-    /// `forward_cuda(hidden_states)`: `[tokens, hidden]` in, the all-reduced
-    /// `[tokens, hidden]` out. Updates the requests' states in `state`.
-    pub fn forward(
+    /// `forward_cuda(hidden_states)`: `[rows, hidden]` in, the all-reduced
+    /// `[rows, hidden]` out, both with the step's tokens first. Updates the
+    /// requests' states in `state`.
+    pub(crate) fn forward(
         &self,
         rt: &Runtime,
         comm: &TpCommunicator,
         hidden: &Tensor,
         state: &GdnState,
         meta: &GdnMetadata,
+        cores: &mut Cores<'_>,
     ) -> Result<Tensor> {
         let [n, _] = sizes_of::<2>(hidden, "GDN input")?;
-        if n != meta.num_tokens {
+        if n < meta.num_tokens {
             return Err(Error::new(format!(
                 "GDN input of {n} tokens, metadata of {}",
                 meta.num_tokens
@@ -742,6 +745,44 @@ impl<'w> GdnLayer<'w> {
             hidden.dtype()?,
             rt.device(),
         )?;
+        let inputs = || {
+            Ok(GdnCore {
+                mixed_qkv: mixed_qkv.shallow_clone()?,
+                b: b.shallow_clone()?,
+                a: a.shallow_clone()?,
+                output: core.shallow_clone()?,
+            })
+        };
+        cores.run(
+            || inputs().map(Core::Gdn),
+            || self.run_core(rt, &inputs()?, state, meta),
+        )?;
+
+        let normed = self.gated_norm(rt, &core, &z)?;
+        self.observe(rt, "norm", &[&normed])?;
+        let partial = self.out_proj.forward(&ops::flatten(&normed, -2, -1)?)?;
+        let out = if self.reduce_results {
+            comm.all_reduce(&partial)?
+        } else {
+            partial
+        };
+        self.observe(rt, "out_proj", &[&out])?;
+        self.observe(rt, "", &[&out])?;
+        Ok(out)
+    }
+
+    /// `qwen_gdn_attention_core(mixed_qkv, b, a, core_attn_out)`: the
+    /// convolution and the recurrence of the step's tokens.
+    pub(crate) fn run_core(
+        &self,
+        rt: &Runtime,
+        core: &GdnCore,
+        state: &GdnState,
+        meta: &GdnMetadata,
+    ) -> Result<()> {
+        let rows = |t: &Tensor| rows_of_tokens(t, 0, meta.num_tokens);
+        let (mixed_qkv, b, a) = (&rows(&core.mixed_qkv)?, &rows(&core.b)?, &rows(&core.a)?);
+        let core = rows(&core.output)?;
         match &meta.batch {
             GdnBatch::Prefill(p) => {
                 let out = self.prefill_core(rt, mixed_qkv, b, a, state, p)?;
@@ -784,18 +825,7 @@ impl<'w> GdnLayer<'w> {
                 }
             }
         }
-
-        let normed = self.gated_norm(rt, &core, &z)?;
-        self.observe(rt, "norm", &[&normed])?;
-        let partial = self.out_proj.forward(&ops::flatten(&normed, -2, -1)?)?;
-        let out = if self.reduce_results {
-            comm.all_reduce(&partial)?
-        } else {
-            partial
-        };
-        self.observe(rt, "out_proj", &[&out])?;
-        self.observe(rt, "", &[&out])?;
-        Ok(out)
+        Ok(())
     }
 
     /// `conv1d.weight.view(channels, width)`.

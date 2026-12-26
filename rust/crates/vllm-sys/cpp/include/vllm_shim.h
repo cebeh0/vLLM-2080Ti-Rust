@@ -357,6 +357,10 @@ int32_t vs_graph_capture_end(vs_graph* g);
 int32_t vs_graph_capture_abandon(vs_graph* g);
 // CUDAGraph::replay(): launches the graph on the current stream.
 int32_t vs_graph_replay(vs_graph* g);
+// weak_ref_tensor(t): a tensor on the memory of t, which lies in the pool of g, that does not
+// keep the memory from being used again in later captures of the pool. It keeps g, and so the
+// pool, alive.
+int32_t vs_graph_alias(const vs_graph* g, vs_mempool pool, const vs_tensor* t, vs_tensor** out);
 
 // Argument / return stack.
 int32_t vs_stack_new(vs_stack** out);

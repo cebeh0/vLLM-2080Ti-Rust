@@ -106,6 +106,109 @@ impl Step {
     }
 }
 
+/// The same with a gap after every layer, as the reference captures the graphs
+/// it breaks: what runs there reads and writes the pool, but also a tensor that
+/// is another one with every run.
+struct BrokenStep {
+    /// Each graph with what the gap after it reads and writes.
+    pieces: Vec<(Graph, Option<[Tensor; 2]>)>,
+    input: Tensor,
+    output: Tensor,
+}
+
+/// What a gap does: `out = x * 0.5 + y * 1.25`, in memory of its own first.
+fn fill_gap(model: &GraphModel, x: &Tensor, y: &Tensor, out: &Tensor) -> Result<()> {
+    model.copy(out, &add(&model.add, x, y)?)
+}
+
+impl BrokenStep {
+    fn eager(
+        model: &GraphModel,
+        comm: Option<&TpCommunicator>,
+        input: &Tensor,
+        other: &Tensor,
+    ) -> Result<Tensor> {
+        model.forward_with_gaps(comm, input, &mut |x| {
+            let out = Tensor::empty(&x.sizes()?, DType::F32, x.device()?)?;
+            fill_gap(model, x, other, &out)?;
+            Ok(Some(out))
+        })
+    }
+
+    fn capture(
+        model: &GraphModel,
+        comm: Option<&TpCommunicator>,
+        rows: i64,
+        pool: &GraphPool,
+    ) -> Result<Self> {
+        let input = model.input(rows, 0)?;
+        let output = {
+            let _current = pool.stream().guard()?;
+            let warm = Self::eager(model, comm, &input, &model.half(&input)?)?;
+            let output = Tensor::empty(&warm.sizes()?, DType::F16, warm.device()?)?;
+            model.copy(&output, &warm)?;
+            output
+        };
+        let mut pieces = Vec::new();
+        let mut recording = pool.pieces()?;
+        recording.begin()?;
+        let result = model.forward_with_gaps(comm, &input, &mut |x| {
+            let out = Tensor::empty(&x.sizes()?, DType::F32, x.device()?)?;
+            let graph = recording.end()?;
+            assert!(!pool.stream().is_capturing()?);
+            let gap = [graph.alias(x)?, graph.alias(&out)?];
+            pieces.push((graph, Some(gap)));
+            recording.begin()?;
+            Ok(Some(out))
+        })?;
+        model.copy(&output, &result)?;
+        pieces.push((recording.end()?, None));
+        Ok(Self {
+            pieces,
+            input,
+            output,
+        })
+    }
+
+    fn run(&self, model: &GraphModel, input: &Tensor, other: &Tensor) -> Result<Vec<u8>> {
+        model.copy(&self.input, input)?;
+        for (graph, gap) in &self.pieces {
+            graph.replay()?;
+            if let Some([x, out]) = gap {
+                fill_gap(model, x, other, out)?;
+            }
+        }
+        Ok(tensor_bytes(&self.output))
+    }
+}
+
+/// [`compare`] for graphs with gaps.
+fn compare_broken(
+    model: &GraphModel,
+    comm: Option<&TpCommunicator>,
+    capture: impl FnOnce(&GraphPool) -> Result<[BrokenStep; 2]>,
+    device: i32,
+) -> Result<()> {
+    let mut runs = Vec::new();
+    for seed in 1..=3 {
+        for (i, rows) in [2 * ROWS, ROWS].into_iter().enumerate() {
+            let input = model.input(rows, seed)?;
+            let other = model.half(&model.input(rows, 10 + seed)?)?;
+            let output = BrokenStep::eager(model, comm, &input, &other)?;
+            common::assert_finite("eager", "output", &output);
+            let output = tensor_bytes(&output);
+            runs.push((i, input, other, output));
+        }
+    }
+    let steps = capture(&new_pool(device)?)?;
+    for (i, input, other, expected) in &runs {
+        let replayed = steps[*i].run(model, input, other)?;
+        assert!(replayed == *expected, "size {i}");
+    }
+    assert!(runs[0].3 != runs[2].3 && runs[1].3 != runs[3].3);
+    cuda::synchronize(device)
+}
+
 fn new_pool(device: i32) -> Result<GraphPool> {
     GraphPool::new(Stream::from_pool(device, 0)?)
 }
@@ -169,7 +272,15 @@ fn graphs_on_one_gpu() {
     let Some((case, dir)) = this_case() else {
         return run_cases(
             ONE_GPU,
-            &["equal", "expandable", "failures", "cold", "memory"],
+            &[
+                "equal",
+                "expandable",
+                "failures",
+                "cold",
+                "memory",
+                "broken",
+                "broken-memory",
+            ],
         );
     };
     match case.as_str() {
@@ -181,6 +292,8 @@ fn graphs_on_one_gpu() {
         "failures" => failed_captures_leave_nothing_behind(&dir).unwrap(),
         "cold" => kernel_loaded_during_a_capture(&dir).unwrap(),
         "memory" => pool_memory_comes_back(&dir).unwrap(),
+        "broken" => broken_replay_equals_eager(&dir).unwrap(),
+        "broken-memory" => broken_graphs_share_the_pool(&dir).unwrap(),
         other => panic!("unknown case {other}"),
     }
 }
@@ -198,6 +311,72 @@ fn replay_equals_eager(dir: &Path) -> Result<()> {
         },
         0,
     )
+}
+
+fn broken_replay_equals_eager(dir: &Path) -> Result<()> {
+    let model = GraphModel::new(0, 0, 6, dir)?;
+    compare_broken(
+        &model,
+        None,
+        |pool| {
+            Ok([
+                BrokenStep::capture(&model, None, 2 * ROWS, pool)?,
+                BrokenStep::capture(&model, None, ROWS, pool)?,
+            ])
+        },
+        0,
+    )
+}
+
+/// What the gaps read and write does not keep the pool's memory from the
+/// next graphs, but the pool itself. Only tensors of the pool can be had so.
+fn broken_graphs_share_the_pool(dir: &Path) -> Result<()> {
+    let model = GraphModel::new(0, 0, 6, dir)?;
+    let reserved = || -> Result<i64> {
+        cuda::synchronize(0)?;
+        cuda::empty_cache()?;
+        Ok(cuda::memory_stats(0)?.reserved_bytes)
+    };
+    let input = model.input(ROWS, 1)?;
+    let other = model.half(&input)?;
+    let expected = tensor_bytes(&BrokenStep::eager(&model, None, &input, &other)?);
+    let before = reserved()?;
+
+    let pool = new_pool(0)?;
+    let first = BrokenStep::capture(&model, None, 2 * ROWS, &pool)?;
+    assert_eq!(first.pieces.len(), 7);
+    let with_one = reserved()?;
+    assert!(with_one > before, "{with_one}, {before}");
+    let second = BrokenStep::capture(&model, None, ROWS, &pool)?;
+    assert_eq!(reserved()?, with_one, "the smaller graphs need no more");
+
+    let graph = &second.pieces[0].0;
+    for outside in [&input, &Tensor::empty(&[4], DType::F32, Device::Cpu)?] {
+        let error = graph.alias(outside).err().unwrap().to_string();
+        assert!(error.contains("pool"), "{error}");
+    }
+
+    // A capture that is given up, and calls in the wrong order.
+    let mut recording = pool.pieces()?;
+    assert!(recording.end().is_err());
+    recording.begin()?;
+    assert!(recording.begin().is_err());
+    assert!(pool.stream().is_capturing()?);
+    drop(recording);
+    assert!(!pool.stream().is_capturing()?);
+    assert_eq!(Stream::current(0)?, Stream::default_for(0)?);
+    assert!(second.run(&model, &input, &other)? == expected);
+
+    let left = second.pieces[0].1.as_ref().unwrap()[0].shallow_clone()?;
+    drop((first, second, pool));
+    assert!(
+        reserved()? > before,
+        "the pool is gone under a tensor on it"
+    );
+    tensor_bytes(&left);
+    drop(left);
+    assert_eq!(reserved()?, before);
+    Ok(())
 }
 
 /// The error of a capture that must fail.
@@ -390,6 +569,16 @@ fn graphs_on_two_ranks() {
             return refused_then_copied(group, &comm, &model, &capture);
         }
         compare(&model, Some(&comm), |pool| capture(inputs, pool), device)?;
+        let broken = |pool: &GraphPool| {
+            comm.graph_capture(group, inputs, pool, || {
+                Ok([
+                    BrokenStep::capture(&model, Some(&comm), 2 * ROWS, pool)?,
+                    BrokenStep::capture(&model, Some(&comm), ROWS, pool)?,
+                ])
+            })
+        };
+        let captures = |pool: &GraphPool| cuda::without_expandable_segments(|| broken(pool));
+        compare_broken(&model, Some(&comm), captures, device)?;
         kernel_loaded_by_one_rank(group, &comm, &model, inputs, &dir)?;
         graphs_outlive_the_communicator(group, comm, &model, inputs)
     })

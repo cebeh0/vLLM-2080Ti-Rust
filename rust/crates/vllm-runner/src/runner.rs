@@ -88,7 +88,7 @@ use vllm_sys::{cuda, DType, Error, GraphPool, Result, Stream, Tensor};
 
 use crate::align::{AcceptedTokens, AlignStates};
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
-use crate::graphs::{Capture, FullGraphs};
+use crate::graphs::{Capture, Graphs};
 use crate::images::{EncodeImage, Images, RequestImage, RequestImages};
 use crate::kv_cache::{KvCache, KvLayout};
 use crate::parity::FinishReason;
@@ -133,9 +133,42 @@ pub struct RunnerConfig {
     /// that a graph can run get their inputs in the same place every time.
     /// They run without graphs until [`Runner::capture_graphs`].
     pub full_graphs: bool,
+    /// Whether the mode runs the other steps of up to
+    /// [`RunnerConfig::broken_graph_rows`] tokens in broken graphs
+    /// (`cudagraph_mode.has_piecewise_cudagraphs()`: `normal` and
+    /// `aggressive`). Such a step then has the rows of its graph, also
+    /// without graphs.
+    pub broken_graphs: bool,
     /// The sampler; its `max_num_reqs` is `max_num_seqs`, the runner's
     /// slots.
     pub sampler: SamplerConfig,
+}
+
+impl RunnerConfig {
+    /// Whether the mode has CUDA graphs at all.
+    pub fn has_graphs(&self) -> bool {
+        self.full_graphs || self.broken_graphs
+    }
+
+    /// The rows of the broken graphs, the fewest first; none in a mode without
+    /// them.
+    pub fn broken_graph_rows(&self) -> Vec<i64> {
+        if !self.broken_graphs {
+            return Vec::new();
+        }
+        let step = self.sampler.max_num_reqs as i64 * (1 + self.sampler.num_spec_tokens as i64);
+        capture_sizes(step, self.max_num_batched_tokens)
+    }
+}
+
+/// `cudagraph_capture_sizes` by default: up to two steps of `step` tokens, all
+/// requests with all their drafts.
+fn capture_sizes(step: i64, max_num_batched_tokens: i64) -> Vec<i64> {
+    let most = (2 * step).min(512).min(max_num_batched_tokens);
+    ([1, 2, 4].into_iter().chain((8..256).step_by(8)))
+        .chain((256..=512).step_by(16))
+        .take_while(|&rows| rows <= most)
+        .collect()
 }
 
 /// One sampled position as the port's sampler saw it.
@@ -343,8 +376,21 @@ struct StepInputs {
     positions: Tensor,
     meta: StepMetadata,
     embeds: StepEmbeds,
-    /// The number of requests of a step that a full CUDA graph can run.
-    graph_requests: Option<usize>,
+    /// `is_padding` of a step for a broken graph.
+    padding: Option<Tensor>,
+    /// The step's tokens.
+    num_tokens: i64,
+    /// The CUDA graph that can run the step.
+    graph: Option<StepGraph>,
+}
+
+/// Which CUDA graph runs a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StepGraph {
+    /// A full one of so many requests, which all verify their drafts.
+    Full(usize),
+    /// A broken one of so many rows.
+    Broken(i64),
 }
 
 impl StepInputs {
@@ -352,6 +398,7 @@ impl StepInputs {
         ModelStep {
             embeds: &self.embeds,
             positions: &self.positions,
+            padding: self.padding.as_ref(),
             gdn: &self.meta.gdn,
             ple: self.meta.ple.as_ref(),
             qsa: self.meta.qsa.as_ref(),
@@ -519,7 +566,7 @@ pub struct SlotCounters {
 pub struct Runner<'m, 'w, 'c> {
     /// The captured graphs. First, so that they are gone before the buffers
     /// they use.
-    graphs: Option<FullGraphs>,
+    graphs: Option<Graphs>,
     model: &'m TextModel<'w, 'c>,
     rt: &'m Runtime,
     comm: &'m TpCommunicator,
@@ -533,10 +580,13 @@ pub struct Runner<'m, 'w, 'c> {
     rope: RopeBuffer,
     embeds: EmbedBuffers,
     metadata: MetadataBuffers,
-    /// Of each number of requests, the step its full CUDA graph was captured
-    /// in, or without graphs the first step one could run, and how many such
-    /// steps ran.
-    graph_steps: RefCell<BTreeMap<usize, (StepSignature, usize)>>,
+    /// [`RunnerConfig::broken_graph_rows`].
+    broken_rows: Vec<i64>,
+    /// `is_padding` for a step in a broken graph.
+    padding: StepBuffer,
+    /// Of each graph the step it was captured in, or without graphs the first
+    /// step it could run, and how many such steps ran.
+    graph_steps: RefCell<BTreeMap<StepGraph, (StepSignature, usize)>>,
     /// The block pools [`Runner::generate`] allocates from.
     pools: BlockPools,
     sampler: Sampler,
@@ -718,6 +768,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 )
             })
             .transpose()?;
+        let broken_rows = config.broken_graph_rows();
         let draft = match config.full_graphs {
             true => draft.map(|d| d.for_graphs(rt)).transpose()?,
             false => draft,
@@ -746,6 +797,12 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 config.full_graphs,
                 rt.device(),
             )?,
+            padding: StepBuffer::new(
+                broken_rows.last().copied().unwrap_or(0),
+                DType::Bool,
+                rt.device(),
+            )?,
+            broken_rows,
             graph_steps: RefCell::default(),
             accepted: AcceptedTokens::new(config.sampler.max_num_reqs, rt.device())?,
             positions: vec![SlotPositions::default(); config.sampler.max_num_reqs],
@@ -1307,22 +1364,24 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             .set_up_pcie_ipc(group, self.model.hidden_size(), &rows)
     }
 
-    /// Captures the full CUDA graphs of the mode (`capture_model`), one of
-    /// the target and one of the draft model per number of requests. All
-    /// ranks of `group` do so together, before the first request.
+    /// Captures the CUDA graphs of the mode (`capture_model`): the broken ones
+    /// of the target, then its full ones and those of the draft model, one per
+    /// number of requests. All ranks of `group` do so together, before the
+    /// first request.
     ///
-    /// The reference captures with placeholders for requests. Here requests
-    /// of a few tokens run a step and stand before the next, which verifies
-    /// their drafts: the graphs see a step as every later one.
+    /// The reference captures with placeholders for requests. Here the broken
+    /// graphs see the first tokens of a prompt. For the full ones requests of
+    /// a few tokens run a step and stand before the next, which verifies their
+    /// drafts: the graphs see a step as every later one.
     pub fn capture_graphs(&mut self, group: &ProcessGroup, inputs: GraphInputs) -> Result<()> {
-        if !self.config.full_graphs || self.draft.is_none() {
+        if !self.config.has_graphs() || self.draft.is_none() {
             return Err(Error::new(
-                "full CUDA graphs are captured in a mode that has them, with a draft model",
+                "CUDA graphs are captured in a mode that has them, with a draft model",
             ));
         }
         if self.dcp.is_some() {
             return Err(Error::new(
-                "full CUDA graphs with decode context parallelism are not built",
+                "CUDA graphs with decode context parallelism are not built",
             ));
         }
         if self.graphs.is_some() || !self.requests.is_empty() {
@@ -1330,11 +1389,59 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 "the graphs are captured once, before the first request",
             ));
         }
-        let graphs = self.with_drafted_requests(|runner, batch| {
-            cuda::without_expandable_segments(|| runner.capture(group, inputs, batch))
+        let pool = GraphPool::new(Stream::from_pool(self.comm.device(), 0)?)?;
+        let mut capture = Capture::new(&pool);
+        let comm = self.comm;
+        comm.graph_capture(group, inputs, &pool, || {
+            if self.config.broken_graphs {
+                self.capture_broken(&mut capture)?;
+            }
+            if self.config.full_graphs {
+                self.with_drafted_requests(|runner, batch| {
+                    cuda::without_expandable_segments(|| runner.capture_full(&mut capture, batch))
+                })?;
+            }
+            Ok(())
         })?;
-        self.graphs = Some(graphs);
+        for (_, steps) in self.graph_steps.borrow_mut().values_mut() {
+            *steps = 0;
+        }
+        self.graphs = Some(capture.finish());
         Ok(())
+    }
+
+    /// Captures the broken graphs in steps over the first tokens of one
+    /// prompt, the one with the most rows first.
+    fn capture_broken(&mut self, capture: &mut Capture<'_>) -> Result<()> {
+        let longest = self.broken_rows.last().copied().unwrap_or(0);
+        let request = ("graph-capture".to_owned(), longest + 1);
+        self.with_blocks(std::slice::from_ref(&request), |runner, block_ids| {
+            let (id, len) = &request;
+            let mut plan = StepPlan::default();
+            for blocks in block_ids {
+                plan.add_blank(id, *len, unseen_params(), blocks);
+            }
+            runner.start(&plan)?;
+            for &rows in runner.broken_rows.iter().rev() {
+                let inputs = runner.prepare(&[BatchRequest {
+                    id: id.clone(),
+                    query_len: rows,
+                    num_drafts: 0,
+                }])?;
+                let step = inputs.model_step(runner.dcp);
+                runner.check_graph_step(StepGraph::Broken(rows), &step)?;
+                let (model, rt, comm) = (runner.model, runner.rt, runner.comm);
+                let caches = runner.kv.layer_caches();
+                cuda::without_expandable_segments(|| {
+                    capture.broken(
+                        rows,
+                        || model.forward(rt, comm, caches, &step),
+                        |recorder| model.forward_in_pieces(rt, comm, caches, &step, recorder),
+                    )
+                })?;
+            }
+            Ok(())
+        })
     }
 
     /// Runs the prompts of as many short requests as the runner takes and
@@ -1376,40 +1483,27 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         }
     }
 
-    /// Captures the graphs in the step `batch`, which verifies the drafts of
-    /// the running requests: those for fewer requests with the first of them.
-    fn capture(
-        &self,
-        group: &ProcessGroup,
-        inputs: GraphInputs,
-        batch: &[BatchRequest],
-    ) -> Result<FullGraphs> {
+    /// Captures the full graphs in the step `batch`, which verifies the drafts
+    /// of the running requests: those for fewer requests with the first of
+    /// them.
+    fn capture_full(&self, capture: &mut Capture<'_>, batch: &[BatchRequest]) -> Result<()> {
         let draft = (self.draft.as_ref()).ok_or_else(|| Error::new("no draft model"))?;
-        let pool = GraphPool::new(Stream::from_pool(self.comm.device(), 0)?)?;
-        let mut capture = Capture::new(&pool);
-        self.comm.graph_capture(group, inputs, &pool, || {
-            for n in (1..=batch.len()).rev() {
-                let inputs = self.prepare(&batch[..n])?;
-                let step = inputs.model_step(self.dcp);
-                self.check_graph_step(n, &step)?;
-                let tokens = batch[..n].iter().map(|r| r.query_len).sum();
-                capture.target(tokens, || {
-                    (self.model).forward(self.rt, self.comm, self.kv.layer_caches(), &step)
-                })?;
-            }
-            for n in (1..=batch.len()).rev() {
-                let blocks = (batch[..n].iter())
-                    .map(|r| Ok(&self.state(&r.id)?.blocks[..]))
-                    .collect::<Result<Vec<_>>>()?;
-                let table = self.metadata.draft_table(&blocks)?;
-                capture.draft(|| draft.graph_pass(self.rt, self.comm, &table, n as i64))?;
-            }
-            Ok(())
-        })?;
-        for (_, steps) in self.graph_steps.borrow_mut().values_mut() {
-            *steps = 0;
+        for n in (1..=batch.len()).rev() {
+            let inputs = self.prepare(&batch[..n])?;
+            let step = inputs.model_step(self.dcp);
+            self.check_graph_step(StepGraph::Full(n), &step)?;
+            capture.target(inputs.num_tokens, || {
+                (self.model).forward(self.rt, self.comm, self.kv.layer_caches(), &step)
+            })?;
         }
-        Ok(capture.finish())
+        for n in (1..=batch.len()).rev() {
+            let blocks = (batch[..n].iter())
+                .map(|r| Ok(&self.state(&r.id)?.blocks[..]))
+                .collect::<Result<Vec<_>>>()?;
+            let table = self.metadata.draft_table(&blocks)?;
+            capture.draft(|| draft.graph_pass(self.rt, self.comm, &table, n as i64))?;
+        }
+        Ok(())
     }
 
     /// Whether the runner has graphs.
@@ -1423,8 +1517,9 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         self.graphs = None;
     }
 
-    /// Drops the target's graphs and keeps the draft model's: a target
-    /// without graphs can replay a recorded block selection.
+    /// Drops the target's full graphs and keeps the others: a target without
+    /// them can replay a recorded block selection. A broken graph can, too:
+    /// the selection belongs to a core.
     pub fn release_target_graphs(&mut self) {
         if let Some(graphs) = &mut self.graphs {
             graphs.release_target();
@@ -1563,10 +1658,32 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             images: &images,
         };
         let embeds = (self.model).embed(self.rt, self.comm, &tokens, &self.embeds)?;
+        let graph = match self.metadata.graph_requests(&step_requests) {
+            Some(requests) => Some(StepGraph::Full(requests)),
+            None => (self.broken_rows.iter().find(|&&rows| rows >= num_tokens))
+                .map(|&rows| StepGraph::Broken(rows)),
+        };
+        let (embeds, positions, padding) = match graph {
+            Some(StepGraph::Broken(rows)) => {
+                // What earlier steps left behind the tokens stands for no
+                // token: the MoE leaves these rows out, and no other row
+                // reads them.
+                let is_padding: Vec<u8> =
+                    (0..rows).map(|row| u8::from(row >= num_tokens)).collect();
+                (
+                    self.embeds.with_rows(&embeds, rows)?,
+                    self.rope.front(rows)?,
+                    Some(self.padding.put_bytes(&is_padding, &[rows])?),
+                )
+            }
+            _ => (embeds, positions, None),
+        };
         Ok(StepInputs {
-            graph_requests: self.metadata.graph_requests(&step_requests),
+            graph,
             input,
             positions,
+            padding,
+            num_tokens,
             meta,
             embeds,
         })
@@ -1576,12 +1693,23 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
     fn forward(&self, batch: Vec<BatchRequest>) -> Result<RunningStep> {
         let inputs = self.prepare(&batch)?;
         let step = inputs.model_step(self.dcp);
-        if let Some(requests) = inputs.graph_requests {
-            self.check_graph_step(requests, &step)?;
+        if let Some(graph) = inputs.graph {
+            self.check_graph_step(graph, &step)?;
         }
-        let output = match (&self.graphs, inputs.graph_requests) {
-            (Some(graphs), Some(requests)) if graphs.has_target() => graphs.run_target(requests)?,
-            _ => (self.model).forward(self.rt, self.comm, self.kv.layer_caches(), &step)?,
+        let caches = self.kv.layer_caches();
+        let output = match (&self.graphs, inputs.graph) {
+            (Some(graphs), Some(StepGraph::Full(requests))) if graphs.has_target() => {
+                graphs.run_target(requests)?
+            }
+            (Some(graphs), Some(StepGraph::Broken(rows))) => graphs
+                .run_broken(rows, |layer, core| {
+                    (self.model).run_core(self.rt, self.comm, caches, &step, layer, core)
+                })?,
+            _ => (self.model).forward(self.rt, self.comm, caches, &step)?,
+        };
+        let output = match inputs.graph {
+            Some(StepGraph::Broken(_)) => output.first(inputs.num_tokens)?,
+            _ => output,
         };
         Ok(RunningStep {
             batch,
@@ -1590,21 +1718,23 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         })
     }
 
-    /// The step looks to a full CUDA graph like every other of as many
-    /// `requests` that verify all drafts: the graph captured in one of them
-    /// can run it.
-    fn check_graph_step(&self, requests: usize, step: &ModelStep<'_>) -> Result<()> {
-        let signature = step.signature()?.ok_or_else(|| {
-            Error::new(format!(
-                "a step of {requests} requests that all verify drafts has metadata of its own"
-            ))
-        })?;
+    /// The step looks to `graph` like every other it is for: captured in one
+    /// of them, it can run the step.
+    fn check_graph_step(&self, graph: StepGraph, step: &ModelStep<'_>) -> Result<()> {
+        let signature = match graph {
+            StepGraph::Full(requests) => step.signature()?.ok_or_else(|| {
+                Error::new(format!(
+                    "a step of {requests} requests that all verify drafts has metadata of its own"
+                ))
+            })?,
+            StepGraph::Broken(_) => step.piece_signature()?,
+        };
         let mut seen = self.graph_steps.borrow_mut();
-        let (first, steps) = seen.entry(requests).or_insert((signature.clone(), 0));
+        let (first, steps) = seen.entry(graph).or_insert((signature.clone(), 0));
         let differences = first.differences(&signature);
         if !differences.is_empty() {
             return Err(Error::new(format!(
-                "a graph for {requests} requests cannot run the step: {}",
+                "the graph {graph:?} cannot run the step: {}",
                 differences.join("; ")
             )));
         }
@@ -1615,9 +1745,26 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
     /// With [`RunnerConfig::full_graphs`], how many steps full CUDA graphs ran
     /// or could have run, by their number of requests.
     pub fn graph_steps(&self) -> BTreeMap<usize, usize> {
+        self.steps_in(|graph| match graph {
+            StepGraph::Full(requests) => Some(requests),
+            StepGraph::Broken(_) => None,
+        })
+    }
+
+    /// With [`RunnerConfig::broken_graphs`], how many steps broken graphs ran
+    /// or could have run, by their number of rows.
+    pub fn broken_graph_steps(&self) -> BTreeMap<i64, usize> {
+        self.steps_in(|graph| match graph {
+            StepGraph::Full(_) => None,
+            StepGraph::Broken(rows) => Some(rows),
+        })
+    }
+
+    /// The number of steps in the graphs that `key` names.
+    fn steps_in<K: Ord>(&self, key: impl Fn(StepGraph) -> Option<K>) -> BTreeMap<K, usize> {
         (self.graph_steps.borrow().iter())
-            .map(|(&requests, &(_, steps))| (requests, steps))
-            .filter(|&(_, steps)| steps > 0)
+            .filter(|(_, &(_, steps))| steps > 0)
+            .filter_map(|(&graph, &(_, steps))| Some((key(graph)?, steps)))
             .collect()
     }
 
@@ -1917,6 +2064,22 @@ mod tests {
         // very-long-64k: the last two chunks.
         assert_eq!(schedule(64_029, 57_344, 4096), 4096);
         assert_eq!(schedule(64_029, 61_440, 4096), 2589);
+    }
+
+    #[test]
+    fn broken_graphs_cover_two_steps() {
+        // Of one and of four requests with seven drafts: the 5 and 11 graphs
+        // that the reference captures.
+        assert_eq!(capture_sizes(8, 4096), [1, 2, 4, 8, 16]);
+        let sizes = capture_sizes(32, 4096);
+        assert_eq!(sizes[..5], [1, 2, 4, 8, 16]);
+        assert_eq!((sizes.len(), sizes.last()), (11, Some(&64)));
+        assert_eq!(
+            capture_sizes(200, 4096)[33..],
+            [248, 256, 272, 288, 304, 320, 336, 352, 368, 384, 400]
+        );
+        assert_eq!(capture_sizes(400, 4096).last(), Some(&512));
+        assert_eq!(capture_sizes(8, 10), [1, 2, 4, 8]);
     }
 
     #[test]

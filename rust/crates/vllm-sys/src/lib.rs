@@ -33,7 +33,7 @@ pub mod triton;
 pub mod tvm;
 
 pub use error::{Error, Result};
-pub use graph::{Graph, GraphPool};
+pub use graph::{Graph, GraphPool, Pieces};
 pub use op::{Arg, Operator, Value};
 pub use stream::{Event, EventOptions, Stream, StreamGuard};
 pub use tensor::{DType, Device, Element, Tensor};

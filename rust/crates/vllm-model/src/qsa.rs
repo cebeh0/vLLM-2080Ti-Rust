@@ -49,6 +49,7 @@ use vllm_sys::tvm::{TvmArg, TvmFunction};
 use vllm_sys::{Arg, DType, Device, Error, Result, Stream, Tensor};
 
 use crate::config::TextConfig;
+use crate::cores::{rows_of_tokens, Core, Cores, QsaCore};
 use crate::dcp;
 use crate::humming::DenseDispatch;
 use crate::linear::{Linear, LinearWeight};
@@ -1668,11 +1669,12 @@ impl<'w> QsaLayer<'w> {
     }
 
     /// `Qwen4ExpQSAAttention.forward(positions, hidden_states)`: fp16
-    /// `[n, hidden]`, reduced over the ranks. `positions` is the int64
-    /// `[3, n]` view of the rope position buffer. With DCP (`meta.dcp()`)
-    /// `dcp` is this rank's DCP group.
+    /// `[n, hidden]`, reduced over the ranks, with the step's tokens in the
+    /// first rows. `positions` is the int64 `[3, n]` view of the rope
+    /// position buffer. With DCP (`meta.dcp()`) `dcp` is this rank's DCP
+    /// group.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward(
+    pub(crate) fn forward(
         &self,
         rt: &Runtime,
         comm: &TpCommunicator,
@@ -1681,15 +1683,17 @@ impl<'w> QsaLayer<'w> {
         positions: &Tensor,
         cache: &QsaCache,
         meta: &QsaMetadata,
+        cores: &mut Cores<'_>,
     ) -> Result<Tensor> {
         let d = &self.dims;
-        let n = meta.num_tokens;
-        if hidden.sizes()? != [n, d.hidden] || positions.sizes()? != [3, n] {
+        let n = size(hidden, 0)?;
+        if n < meta.num_tokens || hidden.sizes()? != [n, d.hidden] || positions.sizes()? != [3, n] {
             return Err(Error::new(format!(
-                "{}: hidden {:?} and positions {:?} for {n} tokens",
+                "{}: hidden {:?} and positions {:?} for {} tokens",
                 self.name,
                 hidden.sizes()?,
-                positions.sizes()?
+                positions.sizes()?,
+                meta.num_tokens
             )));
         }
         let qkv = self.qkv_proj.forward(hidden)?;
@@ -1714,12 +1718,20 @@ impl<'w> QsaLayer<'w> {
         let (query, key, value, gate) = self.project_qkv_gate(rt, &qkv_main, positions)?;
         let attn_output = ops::new_empty(&qkv, &[n, d.heads, d.head_dim])?;
 
-        // _run_qsa: the indexer, the K/V write, the sparse attention.
-        let selected = self.indexer(rt, comm, &projected_qk, positions, cache, meta)?;
-        self.observe(rt, "indexer", &[&selected])?;
-        self.write_kv(rt, &key, &value, cache, &meta.slot_mapping)?;
-        ops::call_void("aten::zero_", "", &[Arg::Tensor(&attn_output)])?;
-        self.sparse_attention(rt, dcp, &query, cache, &selected, meta, &attn_output, &gate)?;
+        let inputs = || {
+            Ok(QsaCore {
+                projected_qk: projected_qk.shallow_clone()?,
+                query: query.shallow_clone()?,
+                key: key.shallow_clone()?,
+                value: value.shallow_clone()?,
+                gate: gate.shallow_clone()?,
+                output: attn_output.shallow_clone()?,
+            })
+        };
+        cores.run(
+            || inputs().map(Core::Qsa),
+            || self.run_core(rt, comm, dcp, &inputs()?, positions, cache, meta),
+        )?;
 
         let flat = ops::view(&attn_output, &[n, -1])?;
         let partial = self.o_proj.forward(&flat)?;
@@ -1731,6 +1743,32 @@ impl<'w> QsaLayer<'w> {
         self.observe(rt, "o_proj", &[&out])?;
         self.observe(rt, "", &[&out])?;
         Ok(out)
+    }
+
+    /// `_run_qsa`: the indexer, the K/V write and the sparse attention of the
+    /// step's tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_core(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        dcp: Option<&GroupCommunicator>,
+        core: &QsaCore,
+        positions: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+    ) -> Result<()> {
+        let rows = |t: &Tensor| rows_of_tokens(t, 0, meta.num_tokens);
+        let positions = rows_of_tokens(positions, 1, meta.num_tokens)?;
+        let projected_qk = rows(&core.projected_qk)?;
+        let selected = self.indexer(rt, comm, &projected_qk, &positions, cache, meta)?;
+        self.observe(rt, "indexer", &[&selected])?;
+        let (key, value) = (rows(&core.key)?, rows(&core.value)?);
+        self.write_kv(rt, &key, &value, cache, &meta.slot_mapping)?;
+        ops::call_void("aten::zero_", "", &[Arg::Tensor(&core.output)])?;
+        let (query, gate) = (rows(&core.query)?, rows(&core.gate)?);
+        let output = rows(&core.output)?;
+        self.sparse_attention(rt, dcp, &query, cache, &selected, meta, &output, &gate)
     }
 
     /// `do_kv_cache_update`: K and V (`[n, kv_heads, head_dim]`) into

@@ -41,7 +41,7 @@ LAUNCH=$(sed -n 's/^engine launch=//p' "$SRC/env.txt")
 DRAFT=()
 case ${LAUNCH:=safe draft=0} in
   "safe draft=0") ;;
-  "safe draft=1" | "fast draft=1") DRAFT=(--draft-model-dir "$DRAFT_MODEL") ;;
+  "safe draft=1" | "fast draft=1" | "normal draft=1" | "aggressive draft=1") DRAFT=(--draft-model-dir "$DRAFT_MODEL") ;;
   *) echo "the port has no mode $LAUNCH" >&2; exit 1 ;;
 esac
 MODE=${LAUNCH% draft=*}

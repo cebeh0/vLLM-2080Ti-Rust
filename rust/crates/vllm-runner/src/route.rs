@@ -16,7 +16,7 @@ use vllm_sys::{Error, Result};
 
 use crate::kv_cache::{KvPlan, KvSettings};
 
-/// `MODE` of the reference's launcher, as far as the port has them.
+/// `MODE` of the reference's launcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Mode {
     /// No CUDA graphs.
@@ -25,15 +25,23 @@ pub enum Mode {
     /// Full CUDA graphs for the steps that verify drafts, and the ways of
     /// `QWEN4_SM75_TUNING=1` for the prefill and the all-reduce.
     Fast,
+    /// Broken CUDA graphs for the steps with few tokens; the draft model runs
+    /// without.
+    Normal,
+    /// Full CUDA graphs for the steps that verify drafts, broken ones for the
+    /// others with few tokens.
+    Aggressive,
 }
 
 impl Mode {
-    pub const ALL: [Self; 2] = [Self::Safe, Self::Fast];
+    pub const ALL: [Self; 4] = [Self::Safe, Self::Fast, Self::Normal, Self::Aggressive];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Safe => "safe",
             Self::Fast => "fast",
+            Self::Normal => "normal",
+            Self::Aggressive => "aggressive",
         }
     }
 
@@ -69,6 +77,9 @@ pub struct Route {
     /// [`crate::runner::RunnerConfig::full_graphs`]). Off here: the routes
     /// are those of mode `safe`.
     pub full_graphs: bool,
+    /// Whether the mode runs broken CUDA graphs (`normal` and `aggressive`,
+    /// [`crate::runner::RunnerConfig::broken_graphs`]). Off here, too.
+    pub broken_graphs: bool,
     /// Whether prefills take the ways of mode `fast` (`QWEN4_SM75_TUNING=1`
     /// and `--enable-hc-sp`, [`TextModel::with_sm75_tuning`]). Off here for
     /// the same reason.
@@ -91,6 +102,7 @@ pub const FP8_KV: Route = Route {
     max_num_seqs: 1,
     mamba_align: false,
     full_graphs: false,
+    broken_graphs: false,
     sm75_tuning: false,
 };
 
@@ -121,6 +133,7 @@ pub const NVFP4_KV: Route = Route {
     max_num_seqs: 1,
     mamba_align: false,
     full_graphs: false,
+    broken_graphs: false,
     sm75_tuning: false,
 };
 
@@ -142,6 +155,7 @@ pub const INT4: Route = Route {
     max_num_seqs: 1,
     mamba_align: false,
     full_graphs: false,
+    broken_graphs: false,
     sm75_tuning: false,
 };
 
@@ -173,6 +187,7 @@ pub const SIM_TP4: Route = Route {
     max_num_seqs: 1,
     mamba_align: false,
     full_graphs: false,
+    broken_graphs: false,
     sm75_tuning: false,
 };
 
@@ -193,6 +208,7 @@ pub const FP8_KV_4X: Route = Route {
     max_num_seqs: 4,
     mamba_align: true,
     full_graphs: false,
+    broken_graphs: false,
     sm75_tuning: false,
 };
 
@@ -211,6 +227,7 @@ pub const FP8_KV_3X: Route = Route {
     max_num_seqs: 3,
     mamba_align: true,
     full_graphs: false,
+    broken_graphs: false,
     sm75_tuning: false,
 };
 
@@ -229,6 +246,7 @@ pub const FP8_KV_2X: Route = Route {
     max_num_seqs: 2,
     mamba_align: true,
     full_graphs: false,
+    broken_graphs: false,
     sm75_tuning: false,
 };
 
@@ -262,31 +280,42 @@ impl Route {
     }
 
     /// The route in `mode`, with a draft model or without. The launcher runs
-    /// `fast` without one too, but then without its tuning, which is not
-    /// ported.
+    /// the modes with graphs without one too, with other graphs and in `fast`
+    /// without its tuning, which is not ported.
     pub fn in_mode(self, mode: Mode, drafts: bool) -> Result<Self> {
-        let fast = mode == Mode::Fast;
-        if fast && !drafts {
-            return Err(Error::new("mode fast needs a draft model"));
-        }
-        if fast && self.dcp_size > 1 {
+        if mode != Mode::Safe && !drafts {
             return Err(Error::new(format!(
-                "route {}: mode fast with decode context parallelism is not ported",
-                self.name
+                "mode {} needs a draft model",
+                mode.name()
+            )));
+        }
+        if mode != Mode::Safe && self.dcp_size > 1 {
+            return Err(Error::new(format!(
+                "route {}: mode {} with decode context parallelism is not ported",
+                self.name,
+                mode.name()
             )));
         }
         Ok(Self {
-            full_graphs: fast,
-            sm75_tuning: fast,
+            full_graphs: matches!(mode, Mode::Fast | Mode::Aggressive),
+            broken_graphs: matches!(mode, Mode::Normal | Mode::Aggressive),
+            sm75_tuning: mode == Mode::Fast,
             ..self
         })
     }
 
+    /// Whether the mode has CUDA graphs at all.
+    pub const fn has_graphs(&self) -> bool {
+        self.full_graphs || self.broken_graphs
+    }
+
     /// The mode [`Route::in_mode`] gave the route.
     pub fn mode(&self) -> Mode {
-        match self.full_graphs {
-            true => Mode::Fast,
-            false => Mode::Safe,
+        match (self.full_graphs, self.broken_graphs) {
+            (false, false) => Mode::Safe,
+            (true, false) => Mode::Fast,
+            (false, true) => Mode::Normal,
+            (true, true) => Mode::Aggressive,
         }
     }
 
@@ -330,13 +359,21 @@ mod tests {
             for drafts in [false, true] {
                 assert_eq!(route.in_mode(Mode::Safe, drafts).unwrap(), route);
             }
-            assert!(route.in_mode(Mode::Fast, false).is_err());
         }
-        let fast = FP8_KV_4X.in_mode(Mode::Fast, true).unwrap();
-        assert!(fast.full_graphs && fast.sm75_tuning);
-        assert_eq!((fast.mode(), FP8_KV_4X.mode()), (Mode::Fast, Mode::Safe));
-        assert_eq!(fast.in_mode(Mode::Safe, true).unwrap(), FP8_KV_4X);
-        assert!(SIM_TP4.in_mode(Mode::Fast, true).is_err());
+        // (full graphs, broken graphs, tuning)
+        for (mode, expected) in [
+            (Mode::Fast, (true, false, true)),
+            (Mode::Normal, (false, true, false)),
+            (Mode::Aggressive, (true, true, false)),
+        ] {
+            let route = FP8_KV_4X.in_mode(mode, true).unwrap();
+            let sets = (route.full_graphs, route.broken_graphs, route.sm75_tuning);
+            assert_eq!(sets, expected, "{mode:?}");
+            assert_eq!(route.mode(), mode);
+            assert_eq!(route.in_mode(Mode::Safe, true).unwrap(), FP8_KV_4X);
+            assert!(FP8_KV_4X.in_mode(mode, false).is_err());
+            assert!(SIM_TP4.in_mode(mode, true).is_err());
+        }
     }
 
     #[test]

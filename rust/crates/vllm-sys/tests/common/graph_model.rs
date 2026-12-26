@@ -27,7 +27,7 @@ const NO_SHIFT: i64 = 1 << 40;
 pub struct GraphModel {
     device: i32,
     layers: usize,
-    add: TritonKernel,
+    pub add: TritonKernel,
     weights: Vec<Tensor>,
     mm: Operator,
     to: Operator,
@@ -118,7 +118,7 @@ impl GraphModel {
         Ok(())
     }
 
-    fn half(&self, x: &Tensor) -> Result<Tensor> {
+    pub fn half(&self, x: &Tensor) -> Result<Tensor> {
         Ok(tensor(self.to.call(&[
             Arg::Tensor(x),
             Arg::ScalarType(DType::F16),
@@ -131,6 +131,18 @@ impl GraphModel {
     /// FP16, `[rows, ranks * WIDTH]`. Without a communicator there is no
     /// collective.
     pub fn forward(&self, comm: Option<&TpCommunicator>, x: &Tensor) -> Result<Tensor> {
+        self.forward_with_gaps(comm, x, &mut |_| Ok(None))
+    }
+
+    /// The forward with something else after every layer: `gap` takes the
+    /// layer's result and returns what the next one works on, if it is not
+    /// that.
+    pub fn forward_with_gaps(
+        &self,
+        comm: Option<&TpCommunicator>,
+        x: &Tensor,
+        gap: &mut dyn FnMut(&Tensor) -> Result<Option<Tensor>>,
+    ) -> Result<Tensor> {
         let mut x = x.shallow_clone()?;
         for layer in 0..self.layers {
             let weight = &self.weights[layer % self.weights.len()];
@@ -143,6 +155,9 @@ impl GraphModel {
                 None => y,
             };
             x = add(&self.add, &x, &y)?;
+            if let Some(next) = gap(&x)? {
+                x = next;
+            }
         }
         let x = self.half(&x)?;
         match comm {

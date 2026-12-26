@@ -45,6 +45,12 @@
 //! rows shared out over the ranks; fast-short and fast-alone dumped every
 //! module of them.
 //!
+//! Runs in the modes with broken graphs (Phase 6, Baustein 16):
+//! `p6-b16-tape-normal`, `p6-b16-tape-aggressive` and with one request
+//! `p6-b16-tape-normal-1x`, `p6-b16-tape-aggressive-1x`. A step of up to
+//! twice the tokens of a full step has the rows of its graph there. In
+//! `normal` the port also runs the steps without graphs, in the same shapes.
+//!
 //! Past the indexer budget the reference selects blocks
 //! nondeterministically, so the runner gets each step's recorded selections
 //! and must use them all. spec-medium stays within the budget and was
@@ -110,11 +116,12 @@ fn spec_kv(route: &Route) -> SpecKv {
     }
 }
 
-/// Which models run in full CUDA graphs.
+/// Which models run in CUDA graphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Graphs {
     None,
     Draft,
+    /// All that the route's mode has.
     Both,
 }
 
@@ -132,7 +139,7 @@ struct DraftRun {
     own_selections: Option<&'static str>,
     /// Whether the run dumped the draft model too.
     draft_dumps: bool,
-    /// What runs in the full CUDA graphs of the route. With `tape_drafts`
+    /// What runs in the CUDA graphs of the route. With `tape_drafts`
     /// [`Graphs::Both`] adds passes with fewer graphs, all in the same shapes.
     graphs: Graphs,
     /// The scenarios for the target's graphs: their contexts stay within the
@@ -144,6 +151,13 @@ struct DraftRun {
     /// without them in one: its keys and values, and with them now and then a
     /// draft, differ from those of a tape of a mode without graphs.
     tape_drafts: bool,
+}
+
+impl DraftRun {
+    /// Whether the tape's mode has graphs, too.
+    fn tape_has_graphs(&self) -> bool {
+        self.route.has_graphs() && !self.tape_drafts
+    }
 }
 
 const SHARED_BLOCKS: KvBlockCount = KvBlockCount::Fixed(399);
@@ -280,6 +294,41 @@ const FAST_ALONE_NVFP4: DraftRun = DraftRun {
     ..FAST_ALONE
 };
 
+/// `route` in mode `normal`, or with full graphs in `aggressive`.
+const fn broken(route: Route, full_graphs: bool) -> Route {
+    Route {
+        full_graphs,
+        broken_graphs: true,
+        ..route
+    }
+}
+
+const NORMAL: DraftRun = DraftRun {
+    tape: "p6-b16-tape-normal",
+    route: broken(FP8_KV_4X, false),
+    ..FAST
+};
+
+const NORMAL_ALONE: DraftRun = DraftRun {
+    tape: "p6-b16-tape-normal-1x",
+    route: broken(FP8_KV_1X, false),
+    scenarios: &["fast-alone", "spec-alone"],
+    in_budget: &["fast-alone", "spec-alone"],
+    ..FAST_ALONE
+};
+
+const AGGRESSIVE: DraftRun = DraftRun {
+    tape: "p6-b16-tape-aggressive",
+    route: broken(FP8_KV_4X, true),
+    ..FAST
+};
+
+const AGGRESSIVE_ALONE: DraftRun = DraftRun {
+    tape: "p6-b16-tape-aggressive-1x",
+    route: broken(FP8_KV_1X, true),
+    ..NORMAL_ALONE
+};
+
 /// The tape runs in the full CUDA graphs of mode `fast`. The modes run the
 /// same kernels in the target except for the PLE's: its results stay those of
 /// the tape.
@@ -339,6 +388,38 @@ fn fast_steps_over_nvfp4_kv_match_the_reference_bitwise() {
     replay_tape(
         "fast_steps_over_nvfp4_kv_match_the_reference_bitwise",
         FAST_ALONE_NVFP4,
+    );
+}
+
+#[test]
+fn normal_steps_of_several_requests_match_the_reference_bitwise() {
+    replay_tape(
+        "normal_steps_of_several_requests_match_the_reference_bitwise",
+        NORMAL,
+    );
+}
+
+#[test]
+fn normal_steps_of_one_request_match_the_reference_bitwise() {
+    replay_tape(
+        "normal_steps_of_one_request_match_the_reference_bitwise",
+        NORMAL_ALONE,
+    );
+}
+
+#[test]
+fn aggressive_steps_of_several_requests_match_the_reference_bitwise() {
+    replay_tape(
+        "aggressive_steps_of_several_requests_match_the_reference_bitwise",
+        AGGRESSIVE,
+    );
+}
+
+#[test]
+fn aggressive_steps_of_one_request_match_the_reference_bitwise() {
+    replay_tape(
+        "aggressive_steps_of_one_request_match_the_reference_bitwise",
+        AGGRESSIVE_ALONE,
     );
 }
 
@@ -667,6 +748,20 @@ fn graph_requests(plan: &StepPlan) -> Option<usize> {
     runs.then_some(plan.num_scheduled_tokens.len())
 }
 
+/// The rows of the smallest broken graph for the step: up to two steps of all
+/// requests with all their drafts.
+fn broken_graph_rows(plan: &StepPlan, route: &Route) -> Option<i64> {
+    let tokens: i64 = plan.num_scheduled_tokens.iter().map(|(_, n)| n).sum();
+    let most = 2 * route.max_num_seqs as i64 * (1 + NUM_SPEC);
+    let rows = match tokens {
+        0 => return None,
+        1..=2 => tokens,
+        3..=4 => 4,
+        _ => (tokens + 7) / 8 * 8,
+    };
+    (route.broken_graphs && rows <= most).then_some(rows)
+}
+
 /// The tokens each scheduled request has behind it after the step.
 fn context_lengths(plan: &StepPlan) -> HashMap<String, i64> {
     let new = plan.new.iter().map(|r| (&r.id, r.num_computed_tokens));
@@ -829,7 +924,11 @@ fn replay_tape(name: &str, run: DraftRun) {
         let mut problems = Vec::new();
         let mut proposed_in = Vec::new();
         let passes: &[Graphs] = match run.graphs {
-            // A tape of a mode with graphs is the reference for them.
+            // A tape of a mode with graphs is the reference for them. The
+            // draft model's change its drafts, the target's nothing.
+            Graphs::Both if !run.tape_drafts && !run.route.full_graphs => {
+                &[Graphs::Both, Graphs::None]
+            }
             Graphs::Both if !run.tape_drafts => &[Graphs::Both],
             Graphs::Both if run.in_budget.is_empty() => &[Graphs::Draft, Graphs::None],
             Graphs::Both => &[Graphs::Both, Graphs::Draft, Graphs::None],
@@ -855,7 +954,7 @@ fn replay_tape(name: &str, run: DraftRun) {
             // The ways of `fast` that the QSA layers took in the step.
             let ways = Rc::new(RefCell::new(BTreeSet::new()));
             let (found, drafts) = setup.with_sized_runner(run.blocks, |runner, _| {
-                if runner.has_graphs() != run.route.full_graphs {
+                if runner.has_graphs() != run.route.has_graphs() {
                     return Err(Error::new("the runner's graphs are not those of the route"));
                 }
                 match run.graphs {
@@ -898,6 +997,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                 let mut proposals = Vec::new();
                 let mut running: BTreeSet<String> = BTreeSet::new();
                 let mut graph_steps: BTreeMap<usize, usize> = BTreeMap::new();
+                let mut broken_steps: BTreeMap<i64, usize> = BTreeMap::new();
                 let mut ways_taken = BTreeSet::new();
                 let mut taken = Vec::new();
                 for &scenario in run.scenarios {
@@ -1040,17 +1140,23 @@ fn replay_tape(name: &str, run: DraftRun) {
                                 }
                             }
                         }
-                        let for_graph = graph_requests(&step_plan);
-                        if let Some(requests) = for_graph {
+                        let full = graph_requests(&step_plan).filter(|_| run.route.full_graphs);
+                        let broken =
+                            broken_graph_rows(&step_plan, &run.route).filter(|_| full.is_none());
+                        if let Some(requests) = full {
                             *graph_steps.entry(requests).or_default() += 1;
-                            if run.route.full_graphs {
-                                taken.push(take_free_places(runner.runtime().device())?);
-                            }
                         }
-                        // A graph runs without the host.
-                        let in_graph = run.graphs == Graphs::Both && for_graph.is_some();
+                        if let Some(rows) = broken {
+                            *broken_steps.entry(rows).or_default() += 1;
+                        }
+                        let for_graph = full.is_some() || broken.is_some();
+                        if for_graph {
+                            taken.push(take_free_places(runner.runtime().device())?);
+                        }
+                        // A graph runs without the modules' code.
+                        let in_graph = run.graphs == Graphs::Both && for_graph;
                         let (of_target, of_draft) = (
-                            !in_graph,
+                            !in_graph && !(run.tape_has_graphs() && for_graph),
                             run.draft_dumps && run.graphs == Graphs::None && !run.tape_drafts,
                         );
                         compares.set((of_target, of_draft));
@@ -1058,7 +1164,7 @@ fn replay_tape(name: &str, run: DraftRun) {
                             position.borrow_mut().begin(scenario, k + 1);
                         }
                         let mut recorded = step_selections(run.tape, scenario, rank, k + 1);
-                        if in_graph {
+                        if in_graph && full.is_some() {
                             recorded.clear();
                         }
                         let count = recorded.len();
@@ -1109,12 +1215,14 @@ fn replay_tape(name: &str, run: DraftRun) {
                             drafted.borrow_mut().end(&["draft.propose"]);
                             problems.append(&mut drafted.borrow_mut().problems);
                         }
-                        // A graph runs without the modules' code.
                         let mut without_graph = BTreeSet::new();
                         if schedules && !in_graph {
                             without_graph.insert("language_model.model".to_owned());
                         }
-                        if schedules && !skip_drafts && run.graphs == Graphs::None {
+                        if schedules
+                            && !skip_drafts
+                            && (run.graphs == Graphs::None || !run.route.full_graphs)
+                        {
                             without_graph.insert("draft.model".to_owned());
                         }
                         let ways = std::mem::take(&mut *ways.borrow_mut());
@@ -1192,16 +1300,21 @@ fn replay_tape(name: &str, run: DraftRun) {
                 }
                 runner.runtime().set_observer(None);
                 runner.runtime().set_topk_replay(None);
-                eprintln!("rank {rank}: steps for graphs by requests {graph_steps:?}");
-                if !run.route.full_graphs {
-                    graph_steps.clear();
-                } else if graph_steps.is_empty() {
-                    problems.push(format!("rank {rank}: no step for a graph"));
+                let expected = (graph_steps, broken_steps);
+                eprintln!("rank {rank}: steps for full graphs and for broken ones {expected:?}");
+                // A request alone fills the full graph in every step behind its
+                // prompt.
+                let broken = run.route.broken_graphs
+                    && !(run.route.full_graphs && run.route.max_num_seqs == 1);
+                if (!expected.0.is_empty(), !expected.1.is_empty())
+                    != (run.route.full_graphs, broken)
+                {
+                    problems.push(format!("rank {rank}: not all kinds of steps for graphs"));
                 }
-                if runner.graph_steps() != graph_steps {
+                let steps = (runner.graph_steps(), runner.broken_graph_steps());
+                if steps != expected {
                     problems.push(format!(
-                        "rank {rank}: steps for graphs {:?}, in the tape {graph_steps:?}",
-                        runner.graph_steps()
+                        "rank {rank}: steps for graphs {steps:?}, in the tape {expected:?}"
                     ));
                 }
                 eprintln!("rank {rank}: ways of fast {ways_taken:?}");
@@ -1220,7 +1333,8 @@ fn replay_tape(name: &str, run: DraftRun) {
             problems.extend(found);
             proposed_in.push(drafts);
         }
-        if let Some((eager, in_graphs)) = proposed_in.split_last() {
+        // Drafts that the tape does not give are compared between the passes.
+        if let (true, Some((eager, in_graphs))) = (run.tape_drafts, proposed_in.split_last()) {
             if !in_graphs.is_empty() && eager.is_empty() {
                 problems.push(format!("rank {rank}: no drafts"));
             }

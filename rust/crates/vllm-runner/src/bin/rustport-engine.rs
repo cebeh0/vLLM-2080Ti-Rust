@@ -26,7 +26,7 @@
 //! One process per rank, as in `rustport-parity`.
 //!
 //! Usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x
-//!            [--mode safe|fast] [--topk] [--draft-model-dir DIR] [--model-dir DIR]
+//!            [--mode safe|fast|normal|aggressive] [--topk] [--draft-model-dir DIR] [--model-dir DIR]
 //!            [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
 //!
 //! The directories default as in `rustport-parity`.
@@ -61,7 +61,7 @@ use vllm_sys::{Error, Result};
 
 const USAGE: &str =
     "usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x \
-[--mode safe|fast] [--topk] [--draft-model-dir DIR] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
+[--mode safe|fast|normal|aggressive] [--topk] [--draft-model-dir DIR] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
 [--devices 0,1]";
 
 #[derive(Debug)]

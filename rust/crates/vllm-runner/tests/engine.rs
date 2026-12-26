@@ -35,6 +35,8 @@
 //! (`scripts/cargo-in-reference.sh` provides both); the tests named
 //! `ranks_*` need the GPUs.
 
+#[path = "../../vllm-sys/tests/common/again.rs"]
+mod again;
 #[path = "../../vllm-model/tests/common/mod.rs"]
 mod common;
 #[path = "../../vllm-core/tests/common/mod.rs"]
@@ -43,8 +45,9 @@ mod support;
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
+use again::{case, run_case};
 use golden::sched::{
     context, finished_status, out_token, outputs_json, plan_json,
     scheduler_config as golden_scheduler_config, state_json, Spec, Tally, GROUP_POOL_ROUTES,
@@ -69,7 +72,9 @@ use vllm_runner::images::ImageSettings;
 use vllm_runner::kv_cache::{KvLayout, KvPlan, KvSettings};
 use vllm_runner::plan::RankMessage;
 use vllm_runner::rank::{DraftSetup, KvBlockCount, KvSizing, RankSetup, DFLASH_DRAFTS};
-use vllm_runner::route::{Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV};
+use vllm_runner::route::{
+    Mode, Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV,
+};
 use vllm_runner::runner::{
     profile_request_lens, profile_run_blocks, PromptLogprobs, RunnerConfig, SampledRow, StepPlan,
 };
@@ -121,6 +126,7 @@ fn profile_requests_spread_the_step_budget() {
             ngram_context_len: 0,
             mamba_align: route.mamba_align,
             full_graphs: route.full_graphs,
+            broken_graphs: route.broken_graphs,
             sampler: SamplerConfig {
                 max_num_reqs: route.max_num_seqs,
                 max_model_len: route.max_model_len as usize,
@@ -1336,7 +1342,25 @@ fn ranks_measure_their_kv_blocks_beside_a_draft() {
 fn ranks_measure_their_kv_blocks_beside_graphs() {
     measured_blocks(
         "ranks_measure_their_kv_blocks_beside_graphs",
-        Profiled::Graphs,
+        Profiled::Graphs(Mode::Fast),
+    );
+}
+
+/// The reference counts 499 to 527 blocks in mode `normal`.
+#[test]
+fn ranks_measure_their_kv_blocks_beside_broken_graphs() {
+    measured_blocks(
+        "ranks_measure_their_kv_blocks_beside_broken_graphs",
+        Profiled::Graphs(Mode::Normal),
+    );
+}
+
+/// The reference counts 492 to 520 blocks in mode `aggressive`.
+#[test]
+fn ranks_measure_their_kv_blocks_beside_all_graphs() {
+    measured_blocks(
+        "ranks_measure_their_kv_blocks_beside_all_graphs",
+        Profiled::Graphs(Mode::Aggressive),
     );
 }
 
@@ -1347,29 +1371,48 @@ enum Profiled {
     Target,
     /// The draft model as well.
     Draft,
-    /// Both with their full CUDA graphs.
-    Graphs,
+    /// Both with the CUDA graphs of the mode.
+    Graphs(Mode),
 }
 
+/// Every route is measured in processes of its own, as a server does it: what
+/// the kernels of a route keep on the device stays until the process ends.
 fn measured_blocks(name: &str, what: Profiled) {
-    let _gpus = support::gpus();
     let with_draft = what != Profiled::Target;
+    let mode = match what {
+        Profiled::Graphs(mode) => mode,
+        _ => Mode::Safe,
+    };
+    let beside_draft = |blocks: [usize; 4]| {
+        let [on_1x, on_2x, on_3x, on_4x] = blocks;
+        [
+            (FP8_KV_1X, on_1x),
+            (FP8_KV_2X, on_2x),
+            (FP8_KV_3X, on_3x),
+            (FP8_KV_4X, on_4x),
+        ]
+    };
     let routes = match what {
         Profiled::Target => [(FP8_KV, 0), (FP8_KV_2X, 0), (FP8_KV_3X, 0), (FP8_KV_4X, 0)],
-        // First the route that has the fewest blocks to spare: what the
-        // kernels keep on the device is taken before the later ones measure.
-        Profiled::Graphs => [
-            (FP8_KV_2X, 537),
-            (FP8_KV_1X, 538),
-            (FP8_KV_3X, 536),
-            (FP8_KV_4X, 520),
-        ],
-        Profiled::Draft => [
-            (FP8_KV_1X, 538),
-            (FP8_KV_2X, 539),
-            (FP8_KV_3X, 539),
-            (FP8_KV_4X, 538),
-        ],
+        Profiled::Draft => beside_draft([538, 539, 539, 538]),
+        Profiled::Graphs(Mode::Normal) => beside_draft([527, 508, 505, 499]),
+        Profiled::Graphs(Mode::Aggressive) => beside_draft([520, 500, 496, 492]),
+        Profiled::Graphs(_) => beside_draft([538, 537, 536, 520]),
+    };
+    let Some(measured_route) = case() else {
+        let _gpus = support::gpus();
+        for (route, _) in routes {
+            let ended = run_case(name, route.name, Duration::from_secs(120));
+            eprint!("{}", ended.stderr);
+            assert!(
+                ended.status.is_some_and(|s| s.success()),
+                "{}: {:?} after {:?}",
+                route.name,
+                ended.status,
+                ended.took
+            );
+        }
+        return;
     };
     let lines = run_ranks(WORLD, &test_args(name), |group| {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
@@ -1381,10 +1424,10 @@ fn measured_blocks(name: &str, what: Profiled) {
         };
         let mut lines = Vec::new();
         for (route, with_drafts) in routes {
-            let route = Route {
-                full_graphs: what == Profiled::Graphs,
-                ..route
-            };
+            if route.name != measured_route {
+                continue;
+            }
+            let route = route.in_mode(mode, with_draft)?;
             let files = route_files(&route);
             let ckpt = Checkpoint::open(&files.model_dir)?;
             let config = TextConfig::from_checkpoint(&files.model_dir)?;
@@ -1406,8 +1449,8 @@ fn measured_blocks(name: &str, what: Profiled) {
                 let started = start.elapsed();
                 // The graphs take what the profile kept free for them.
                 let graphs = sizing.profile.as_ref().map_or(0, |p| p.graphs);
-                assert_eq!(runner.has_graphs(), what == Profiled::Graphs);
-                assert_eq!(graphs > 0, what == Profiled::Graphs, "{graphs} bytes");
+                assert_eq!(runner.has_graphs(), mode != Mode::Safe);
+                assert_eq!(graphs > 0, mode != Mode::Safe, "{graphs} bytes");
                 let KvPlan::Shared { num_blocks } = sizing.plan else {
                     return Err(Error::new("a measured pool that is not shared"));
                 };
@@ -1423,7 +1466,7 @@ fn measured_blocks(name: &str, what: Profiled) {
                     assert_eq!(p.available, p.requested - beside);
                 }
                 // The graphs cost the port no block that the reference has.
-                if what == Profiled::Graphs {
+                if mode != Mode::Safe {
                     assert!(num_blocks >= theirs, "{num_blocks} of {theirs} blocks");
                 }
                 // The profile's step fits beside the pool it left.

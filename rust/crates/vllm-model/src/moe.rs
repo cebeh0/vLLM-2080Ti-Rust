@@ -13,6 +13,7 @@ use vllm_sys::dist::TpCommunicator;
 use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{Arg, DType, Error, Result, Tensor};
 
+use crate::cores::rows_of_tokens;
 use crate::humming::{LauncherTable, MoeDispatch};
 use crate::ops;
 use crate::quant::ExpertFormat;
@@ -214,14 +215,17 @@ impl<'w> MoeBlock<'w> {
     /// `fused_topk` (`_moe_C::topk_softmax`), no correction bias. The
     /// padding mask is `forward_context.is_padding[:tokens]`, false for
     /// every token the runner schedules.
-    pub fn select_experts(&self, logits: &Tensor) -> Result<Routing> {
+    pub fn select_experts(&self, logits: &Tensor, padding: Option<&Tensor>) -> Result<Routing> {
         let tokens = logits.sizes()?[0];
         let device = logits.device()?;
         let shape = [tokens, self.dims.top_k];
         let weights = ops::empty(&shape, DType::F32, device)?;
         let ids = ops::empty(&shape, DType::I32, device)?;
         let token_expert_indices = ops::empty(&shape, DType::I32, device)?;
-        let is_padding = ops::full(&[tokens], 0.0, DType::Bool, device)?;
+        let is_padding = match padding {
+            Some(padding) => rows_of_tokens(padding, 0, tokens)?,
+            None => ops::full(&[tokens], 0.0, DType::Bool, device)?,
+        };
         ops::call_void(
             "_moe_C::topk_softmax",
             "",
@@ -453,7 +457,13 @@ impl<'w> MoeBlock<'w> {
 
     /// `Qwen3NextSparseMoeBlock.forward` without sequence parallelism:
     /// `[tokens, hidden]` in, the all-reduced `[tokens, hidden]` out.
-    pub fn forward(&self, rt: &Runtime, comm: &TpCommunicator, x: &Tensor) -> Result<Tensor> {
+    pub fn forward(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        x: &Tensor,
+        padding: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let sizes = x.sizes()?;
         if sizes.len() != 2 || sizes[1] != self.dims.hidden {
             return Err(Error::new(format!(
@@ -464,7 +474,7 @@ impl<'w> MoeBlock<'w> {
         // MoERunner._forward_impl: shared expert, router, routed experts.
         let shared = self.shared_expert(rt, x)?;
         let logits = self.router_logits(rt, x)?;
-        let routing = self.select_experts(&logits)?;
+        let routing = self.select_experts(&logits, padding)?;
         let routed = self.routed_experts(rt, x, &routing)?;
         // shared_output + fused_output, then the all-reduce of the block
         // (without it: `skip_final_all_reduce`).

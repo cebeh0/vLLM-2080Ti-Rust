@@ -16,6 +16,7 @@
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::{Error, Result, Tensor};
 
+use crate::cores::{Core, Cores};
 use crate::gdn::{GdnLayer, GdnMetadata, GdnState};
 use crate::hc::GatedResidual;
 use crate::moe::MoeBlock;
@@ -163,12 +164,58 @@ impl<'w> DecoderLayer<'w> {
         &self.mixer
     }
 
+    fn other_mixer(&self) -> Error {
+        Error::new(format!(
+            "{}: the step's mixer inputs are for the other mixer",
+            self.name
+        ))
+    }
+
+    /// Runs a core that a forward left to a recorder.
+    pub(crate) fn run_core(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        core: &Core,
+        mixer_step: MixerStep<'_>,
+        ple_step: Option<PleStep<'_>>,
+    ) -> Result<()> {
+        match core {
+            Core::Ple(core) => match (&self.ple, ple_step) {
+                (Some(ple), Some(step)) => ple.run_core(rt, core, step.state, step.meta),
+                _ => Err(Error::new(format!(
+                    "{}: a PLE core without a PLE step",
+                    self.name
+                ))),
+            },
+            Core::Gdn(core) => match (&self.mixer, mixer_step) {
+                (Mixer::Gdn(gdn), MixerStep::Gdn { state, meta }) => {
+                    gdn.run_core(rt, core, state, meta)
+                }
+                _ => Err(self.other_mixer()),
+            },
+            Core::Qsa(core) => match (&self.mixer, mixer_step) {
+                (
+                    Mixer::Qsa(qsa),
+                    MixerStep::Qsa {
+                        cache,
+                        meta,
+                        positions,
+                        dcp,
+                    },
+                ) => qsa.run_core(rt, comm, dcp, core, positions, cache, meta),
+                _ => Err(self.other_mixer()),
+            },
+        }
+    }
+
     /// The layer's forward. Returns the new state with this layer's MoE
     /// output pending, and appends the mixer's input `[tokens, hidden]` to
     /// `aux`, if given. With `shared` the state holds this rank's share of
-    /// the rows (only in a layer that sums partial outputs).
+    /// the rows (only in a layer that sums partial outputs). `padding` marks
+    /// the rows that are no tokens of the step.
     #[allow(clippy::too_many_arguments)]
-    pub fn forward(
+    pub(crate) fn forward(
         &self,
         rt: &Runtime,
         comm: &TpCommunicator,
@@ -177,6 +224,8 @@ impl<'w> DecoderLayer<'w> {
         ple_step: Option<PleStep<'_>>,
         aux: Option<&mut Vec<Tensor>>,
         shared: Option<SharedRows>,
+        padding: Option<&Tensor>,
+        cores: &mut Cores<'_>,
     ) -> Result<HcState> {
         if shared.is_some() && !self.sums_partials {
             return Err(Error::new(format!(
@@ -203,8 +252,14 @@ impl<'w> DecoderLayer<'w> {
                 if let Some(rows) = shared {
                     hidden_states = rows.gather(comm, &hidden_states)?;
                 }
-                hidden_states =
-                    ple.forward(rt, &hidden_states, step.embeddings, step.state, step.meta)?;
+                hidden_states = ple.forward(
+                    rt,
+                    &hidden_states,
+                    step.embeddings,
+                    step.state,
+                    step.meta,
+                    cores,
+                )?;
                 if let Some(rows) = shared {
                     hidden_states = rows.shard(comm, &hidden_states)?;
                 }
@@ -235,7 +290,7 @@ impl<'w> DecoderLayer<'w> {
         }
         let attn_out = match (&self.mixer, mixer_step) {
             (Mixer::Gdn(gdn), MixerStep::Gdn { state, meta }) => {
-                gdn.forward(rt, comm, &mixed.block_input, state, meta)?
+                gdn.forward(rt, comm, &mixed.block_input, state, meta, cores)?
             }
             (
                 Mixer::Qsa(qsa),
@@ -245,12 +300,18 @@ impl<'w> DecoderLayer<'w> {
                     positions,
                     dcp,
                 },
-            ) => qsa.forward(rt, comm, dcp, &mixed.block_input, positions, cache, meta)?,
+            ) => qsa.forward(
+                rt,
+                comm,
+                dcp,
+                &mixed.block_input,
+                positions,
+                cache,
+                meta,
+                cores,
+            )?,
             (Mixer::Gdn(_), MixerStep::Qsa { .. }) | (Mixer::Qsa(_), MixerStep::Gdn { .. }) => {
-                return Err(Error::new(format!(
-                    "{}: the step's mixer inputs are for the other mixer",
-                    self.name
-                )))
+                return Err(self.other_mixer())
             }
         };
         let attn_out = self.sum(comm, attn_out, shared)?;
@@ -263,7 +324,9 @@ impl<'w> DecoderLayer<'w> {
         if let Some(rows) = shared {
             mlp_mixed.block_input = rows.gather(comm, &mlp_mixed.block_input)?;
         }
-        let mlp_out = self.moe.forward(rt, comm, &mlp_mixed.block_input)?;
+        let mlp_out = self
+            .moe
+            .forward(rt, comm, &mlp_mixed.block_input, padding)?;
         let mlp_out = self.sum(comm, mlp_out, shared)?;
         if rt.observing() {
             let mut outputs = vec![&mlp_mixed.hidden_states, &mlp_out];

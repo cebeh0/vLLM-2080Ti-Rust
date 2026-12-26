@@ -42,6 +42,7 @@
 #include <bit>
 #include <cstring>
 #include <exception>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -93,7 +94,8 @@ struct vs_stream_guard {
 };
 
 struct vs_graph {
-  at::cuda::CUDAGraph g;
+  // Shared with the tensors of vs_graph_alias.
+  std::shared_ptr<at::cuda::CUDAGraph> g = std::make_shared<at::cuda::CUDAGraph>();
 };
 
 struct vs_module {
@@ -804,29 +806,47 @@ void vs_graph_free(vs_graph* g) { delete g; }
 int32_t vs_graph_capture_begin(vs_graph* g, vs_mempool pool) {
   return guarded([&] {
     require(g != nullptr, "graph is null");
-    g->g.capture_begin({pool.first, pool.second}, cudaStreamCaptureModeGlobal);
+    g->g->capture_begin({pool.first, pool.second}, cudaStreamCaptureModeGlobal);
   });
 }
 
 int32_t vs_graph_capture_end(vs_graph* g) {
   return guarded([&] {
     require(g != nullptr, "graph is null");
-    g->g.capture_end();
+    g->g->capture_end();
   });
 }
 
 int32_t vs_graph_capture_abandon(vs_graph* g) {
   return guarded([&] {
     require(g != nullptr, "graph is null");
-    g->g.capture_end_pre();
+    g->g->capture_end_pre();
   });
 }
 
 int32_t vs_graph_replay(vs_graph* g) {
   return guarded([&] {
     require(g != nullptr, "graph is null");
-    require(g->g.has_graph_exec(), "the graph has no finished capture");
-    g->g.replay();
+    require(g->g->has_graph_exec(), "the graph has no finished capture");
+    g->g->replay();
+  });
+}
+
+int32_t vs_graph_alias(const vs_graph* g, vs_mempool pool, const vs_tensor* t, vs_tensor** out) {
+  return guarded([&] {
+    require(g != nullptr && t != nullptr && out != nullptr, "null argument");
+    require(g->g->has_graph_exec(), "the graph has no finished capture");
+    const c10::MempoolId_t id{pool.first, pool.second};
+    const auto address = reinterpret_cast<uintptr_t>(t->t.storage().data());
+    const auto in_pool = [&](const auto& segment) {
+      return segment.owner_private_pool_id == id && address >= segment.address &&
+             address < segment.address + segment.total_size;
+    };
+    const auto segments = c10::cuda::CUDACachingAllocator::snapshot(id, false).segments;
+    require(t->t.is_cuda() && std::any_of(segments.begin(), segments.end(), in_pool),
+            "the tensor does not lie in the graph's pool");
+    *out = new vs_tensor{at::from_blob(t->t.data_ptr(), t->t.sizes(), t->t.strides(),
+                                       [keep = g->g](void*) {}, t->t.options())};
   });
 }
 

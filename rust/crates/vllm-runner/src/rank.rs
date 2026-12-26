@@ -64,7 +64,7 @@ pub struct MemoryProfile {
     /// `transient_peak_headroom`: the profile run's peak above what stayed
     /// allocated, less the profile run's own KV pool.
     pub peak_headroom: i64,
-    /// What the full CUDA graphs take (`cudagraph_memory_estimate`).
+    /// What the CUDA graphs take (`cudagraph_memory_estimate`).
     pub graphs: i64,
     /// `available_kv_cache_memory_bytes`.
     pub available: i64,
@@ -182,6 +182,7 @@ impl RankSetup<'_> {
                 .map_err(|_| vllm_sys::Error::new("ngram_size 0"))?,
             mamba_align: self.route.mamba_align,
             full_graphs: self.route.full_graphs,
+            broken_graphs: self.route.broken_graphs,
             // A slot per sequence; the route's sampler; the reasoning parser
             // of the launcher is qwen4.
             sampler: SamplerConfig {
@@ -448,10 +449,10 @@ impl RankSetup<'_> {
         let kv = KvCache::new(&rt, layout, plan)?;
         let sizing = KvSizing { plan, profile };
         let draft = draft.as_ref().map(|d| d.model(&rt, &kv)).transpose()?;
-        let full_graphs = config.full_graphs;
+        let graphs = config.has_graphs();
         let mut runner = Runner::new(on, kv, draft, config)?;
         let work = |runner: &mut Runner<'_, '_, '_>| {
-            if full_graphs {
+            if graphs {
                 // As in the reference, only now: the KV cache has its size.
                 if self.route.sm75_tuning {
                     runner.set_up_pcie_ipc(self.group)?;
@@ -524,7 +525,7 @@ struct MeasureInputs<'a, 'm, 'w, 'c> {
 /// run's peak above what stayed allocated (`memory_profiling`). With a draft
 /// model the run also drafts. The
 /// profile pool's own bytes come off the peak: the pool the rank then gets
-/// takes their place. In a mode with full CUDA graphs their memory comes off
+/// takes their place. In a mode with CUDA graphs their memory comes off
 /// as well ([`Runner::measure_graphs`]).
 fn measure_kv_blocks(
     inputs: MeasureInputs<'_, '_, '_, '_>,
@@ -557,7 +558,7 @@ fn measure_kv_blocks(
         runner.profile_run(inputs.images)?;
         let peak = cuda::memory_stats(device)?.allocated_peak_bytes;
         let (mut graphs, mut captured) = (0, 0);
-        if inputs.config.full_graphs {
+        if inputs.config.has_graphs() {
             let before = runner.free_memory()?;
             graphs = runner.measure_graphs(inputs.group)?;
             captured = before - runner.free_memory()?;

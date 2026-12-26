@@ -17,7 +17,7 @@ use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{loads, Dict, Value};
 use vllm_text::MediaLimits;
 
-pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast]
+pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|normal|aggressive]
     [--model DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
     [--host ADDRESS] [--port 8000] [--served-model-name NAME...] [--api-key KEY...]
     [--allowed-origins JSON] [--gpu-memory-utilization 0.92 | --kv-cache-memory-bytes N]
@@ -29,7 +29,7 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast]
     [--allow-tight-kv]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
-The mode is MODE of the launcher, safe by default; fast needs a speculative config.
+The mode is MODE of the launcher, safe by default; the others need a speculative config.
 The speculative config is the launcher's for DFlash2, {\"method\":\"dflash\",\"model\":DIR,
 \"num_speculative_tokens\":7,...}; the kernels must be those of the route with drafts.
 A route with more than one request at a time starts only if the KV cache holds all of them at
@@ -545,13 +545,21 @@ mod tests {
     fn a_mode_sets_the_graphs_of_the_route() {
         let draft =
             r#"--speculative-config {"method":"dflash","model":"/d","num_speculative_tokens":7}"#;
-        let args = parse(&format!("{DIRS} --mode fast {draft}"), &[]).unwrap();
-        assert!(args.route.full_graphs && args.route.sm75_tuning);
-        for mode in ["", "--mode safe"] {
-            let args = parse(&format!("{DIRS} {mode} {draft}"), &[]).unwrap();
-            assert!(!args.route.full_graphs && !args.route.sm75_tuning);
+        for (option, mode) in [
+            ("", Mode::Safe),
+            ("--mode safe", Mode::Safe),
+            ("--mode fast", Mode::Fast),
+            ("--mode normal", Mode::Normal),
+            ("--mode aggressive", Mode::Aggressive),
+        ] {
+            let args = parse(&format!("{DIRS} {option} {draft}"), &[]).unwrap();
+            assert_eq!(args.route.mode(), mode, "{option}");
         }
-        for (mode, error) in [("fast", "needs a draft model"), ("turbo", "unknown mode")] {
+        for (mode, error) in [
+            ("fast", "needs a draft model"),
+            ("normal", "needs a draft model"),
+            ("turbo", "unknown mode"),
+        ] {
             let refused = parse(&format!("{DIRS} --mode {mode}"), &[]).unwrap_err();
             assert!(refused.contains(error), "{refused}");
         }

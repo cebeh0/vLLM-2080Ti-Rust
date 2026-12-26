@@ -15,6 +15,10 @@
 //! from outside must live as long as the graph; [`GraphPool::capture`] keeps
 //! those it is given.
 //!
+//! Work that no graph can hold, since the host decides anew each time or the
+//! kernels depend on more than addresses, splits a capture in [`Pieces`]: it
+//! runs between the replays of two graphs, on what the first left in the pool.
+//!
 //! All ranks of a group capture and replay in the same order, since a graph
 //! holds their collectives. Captures with collectives run inside
 //! [`crate::dist::TpCommunicator::graph_capture`].
@@ -27,7 +31,7 @@ use std::rc::Rc;
 use std::thread;
 
 use crate::error::{check, Error, Result};
-use crate::stream::Stream;
+use crate::stream::{Stream, StreamGuard};
 use crate::tensor::Tensor;
 use crate::{cuda, ffi};
 
@@ -138,46 +142,31 @@ impl GraphPool {
         external: &[&Tensor],
         record: impl FnOnce() -> Result<T>,
     ) -> Result<(Graph, T)> {
-        /// Ends the capture if `record` failed or panicked.
-        struct Recording {
-            graph: NonNull<ffi::VsGraph>,
-            finished: bool,
-        }
-        impl Drop for Recording {
-            fn drop(&mut self) {
-                if !self.finished {
-                    // SAFETY: the pool keeps the graph handle live. An error
-                    // adds nothing to the one that brought us here.
-                    unsafe { ffi::vs_graph_capture_abandon(self.graph.as_ptr()) };
-                }
-            }
-        }
-
         let external = external
             .iter()
             .map(|tensor| tensor.shallow_clone())
             .collect::<Result<_>>()?;
+        let mut pieces = self.pieces()?;
+        pieces.begin()?;
+        let value = record()?;
+        let mut graph = pieces.end()?;
+        graph.external = external;
+        Ok((graph, value))
+    }
+
+    /// Starts captures that follow each other with other work in between, on
+    /// the conditions of [`GraphPool::capture`]. This waits for the device and
+    /// gives the allocators' unused memory back, once for all of them. Until
+    /// the [`Pieces`] are dropped the pool's stream is the current one.
+    pub fn pieces(&self) -> Result<Pieces<'_>> {
         cuda::synchronize(self.shared.stream.device())?;
         cuda::empty_cache()?;
         cuda::host_empty_cache()?;
-        let graph = self.new_graph()?;
-        let _current = self.shared.stream.guard()?;
-        // SAFETY: the graph handle is live; the pool id is a value of the shim.
-        check(unsafe { ffi::vs_graph_capture_begin(graph.as_ptr(), self.shared.raw) })?;
-        let mut recording = Recording {
-            graph,
-            finished: false,
-        };
-        let value = record()?;
-        recording.finished = true;
-        // SAFETY: the graph handle is live and records on the current stream.
-        check(unsafe { ffi::vs_graph_capture_end(graph.as_ptr()) })?;
-        let graph = Graph {
-            ptr: graph,
-            external,
-            _pool: Rc::clone(&self.shared),
-        };
-        Ok((graph, value))
+        Ok(Pieces {
+            pool: self,
+            recording: None,
+            _current: self.shared.stream.guard()?,
+        })
     }
 
     /// An empty graph, owned by the pool.
@@ -191,13 +180,70 @@ impl GraphPool {
     }
 }
 
+/// The graphs of one piece of work with gaps ([`GraphPool::pieces`]): what is
+/// launched between [`Pieces::begin`] and [`Pieces::end`] is recorded, the
+/// rest runs as usual. Dropped while it records, as after an error of the
+/// recorded work, it gives that capture up.
+pub struct Pieces<'p> {
+    pool: &'p GraphPool,
+    /// The graph that records.
+    recording: Option<NonNull<ffi::VsGraph>>,
+    _current: StreamGuard,
+}
+
+impl Pieces<'_> {
+    /// Starts to record the next graph.
+    pub fn begin(&mut self) -> Result<()> {
+        if self.recording.is_some() {
+            return Err(Error::new("a graph is being recorded already"));
+        }
+        let graph = self.pool.new_graph()?;
+        // SAFETY: the graph handle is live; the pool id is a value of the shim.
+        check(unsafe { ffi::vs_graph_capture_begin(graph.as_ptr(), self.pool.shared.raw) })?;
+        self.recording = Some(graph);
+        Ok(())
+    }
+
+    /// Ends the recording. What the graph leaves for the work after it is
+    /// reached through [`Graph::alias`].
+    pub fn end(&mut self) -> Result<Graph> {
+        let graph = (self.recording.take()).ok_or_else(|| Error::new("no graph is recorded"))?;
+        // SAFETY: the graph handle is live and records on the current stream.
+        check(unsafe { ffi::vs_graph_capture_end(graph.as_ptr()) })?;
+        Ok(Graph {
+            ptr: graph,
+            external: Vec::new(),
+            pool: Rc::clone(&self.pool.shared),
+        })
+    }
+}
+
+impl Drop for Pieces<'_> {
+    fn drop(&mut self) {
+        if let Some(graph) = self.recording.take() {
+            // SAFETY: the pool keeps the graph handle live. An error adds
+            // nothing to the one that brought us here.
+            unsafe { ffi::vs_graph_capture_abandon(graph.as_ptr()) };
+        }
+    }
+}
+
+impl fmt::Debug for Pieces<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Pieces")
+            .field("pool", self.pool)
+            .field("recording", &self.recording.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A captured graph, ready for [`Graph::replay`]. Its share of the pool is
 /// freed with the pool, not when it is dropped.
 pub struct Graph {
     ptr: NonNull<ffi::VsGraph>,
     /// Tensors from outside the pool that the graph reads or writes.
     external: Vec<Tensor>,
-    _pool: Rc<PoolShared>,
+    pool: Rc<PoolShared>,
 }
 
 impl Graph {
@@ -207,6 +253,21 @@ impl Graph {
         // SAFETY: the pool keeps the graph handle live; the shim refuses a
         // graph without a finished capture.
         check(unsafe { ffi::vs_graph_replay(self.ptr.as_ptr()) })
+    }
+
+    /// `weak_ref_tensor(tensor)`: a tensor on the memory of `tensor`, which
+    /// was created while a graph of this pool was recorded. It keeps the pool,
+    /// but does not take the memory: once `tensor` itself is gone, later
+    /// captures of the pool use it again. So what it holds is that of the last
+    /// graph replayed up to where `tensor` was dropped.
+    pub fn alias(&self, tensor: &Tensor) -> Result<Tensor> {
+        let mut raw = ptr::null_mut();
+        // SAFETY: the graph handle and the tensor are live, the pool id is a
+        // value of the shim and raw a valid out-pointer.
+        check(unsafe {
+            ffi::vs_graph_alias(self.ptr.as_ptr(), self.pool.raw, tensor.as_ptr(), &mut raw)
+        })?;
+        Tensor::from_raw(raw)
     }
 }
 
