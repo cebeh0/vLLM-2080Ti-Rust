@@ -26,6 +26,10 @@ import profile_request as pr  # noqa: E402
 
 CLK = os.sysconf("SC_CLK_TCK")
 REPEAT_TEXT = " 1 2 3 4"
+# Both servers plan a step ahead: when a request ends, one more step of it still
+# runs, up to 18 ms in mode aggressive. A request sent at once waits for it, and
+# how long depends on what the client does in between. So let the server idle.
+IDLE_S = 0.3
 
 
 def server_pids() -> list[tuple[int, str]]:
@@ -146,6 +150,7 @@ class Client:
         return self._run(label, "chat/completions", payload, n, 128, None)
 
     def _run(self, label, endpoint, payload, prompt_tokens, gen_tokens, expected) -> dict:
+        time.sleep(IDLE_S)
         cpu0 = cpu_times(self.pids)
         wall0 = time.perf_counter()
         res = pr.stream_request(f"{self.base}/v1", payload, endpoint, self.args.read_timeout)
