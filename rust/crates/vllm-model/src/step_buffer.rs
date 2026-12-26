@@ -62,6 +62,18 @@ impl StepBuffer {
         Ok(view)
     }
 
+    /// [`StepBuffer::put_bytes`] of bytes that `fill` computes in place
+    /// ([`Tensor::write_with`]).
+    pub fn put_with(
+        &self,
+        sizes: &[i64],
+        fill: impl FnOnce(&mut [u8]) -> Result<()>,
+    ) -> Result<Tensor> {
+        let view = self.front(sizes)?;
+        view.write_with(fill)?;
+        Ok(view)
+    }
+
     /// [`StepBuffer::put`] of values that a kernel computed.
     pub fn put_tensor(&self, values: &Tensor) -> Result<Tensor> {
         let view = self.front(&values.sizes()?)?;

@@ -16,7 +16,7 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use vllm_sys::{DType, Error, Result};
+use vllm_sys::{file, DType, Error, Result};
 
 /// Largest header the reader accepts (the format itself allows 100 MB).
 const MAX_HEADER: u64 = 100 << 20;
@@ -210,6 +210,17 @@ impl SafetensorsFile {
                 "{}: read of {} bytes at {offset}: {e}",
                 self.path.display(),
                 dst.len()
+            ))
+        })
+    }
+
+    /// Announces a read of `len` bytes at absolute file offset `offset`: what
+    /// is not in the page cache starts to come from the disk.
+    pub fn will_need(&self, offset: u64, len: u64) -> Result<()> {
+        file::will_need(&self.file, offset, len).map_err(|e| {
+            Error::new(format!(
+                "{}: posix_fadvise of {len} bytes at {offset}: {e}",
+                self.path.display()
             ))
         })
     }

@@ -257,6 +257,13 @@ extern "C" {
         out: *mut *mut VsTensor,
     ) -> i32;
     pub(crate) fn vs_tensor_write(t: *const VsTensor, data: *const c_void, nbytes: usize) -> i32;
+    pub(crate) fn vs_tensor_staging(
+        t: *const VsTensor,
+        out: *mut *mut VsTensor,
+        data: *mut *mut c_void,
+        nbytes: *mut usize,
+    ) -> i32;
+    pub(crate) fn vs_tensor_write_staged(t: *const VsTensor, staging: *const VsTensor) -> i32;
     pub(crate) fn vs_tensor_to_host(t: *const VsTensor, dst: *mut c_void, nbytes: usize) -> i32;
     pub(crate) fn vs_tensor_share(t: *const VsTensor, out: *mut *mut VsTensor) -> i32;
     pub(crate) fn vs_tensor_free(t: *mut VsTensor);

@@ -52,6 +52,19 @@ fn writes_keep_their_place_among_the_kernels() {
             panic!("expected one tensor");
         };
         seen.push((values, copied.shallow_clone().unwrap()));
+        // Computed in the pinned memory itself.
+        let values: Vec<i64> = (0..1024).map(|i| round * 30_000 + i).collect();
+        t.write_with(|bytes| {
+            for (value, bytes) in values.iter().zip(bytes.chunks_exact_mut(8)) {
+                bytes.copy_from_slice(&value.to_ne_bytes());
+            }
+            Ok(())
+        })
+        .unwrap();
+        let [Value::Tensor(copied)] = &copy.call(&[Arg::Tensor(&t), Arg::None]).unwrap()[..] else {
+            panic!("expected one tensor");
+        };
+        seen.push((values, copied.shallow_clone().unwrap()));
         // A new tensor, too, whose memory another one of the round had.
         let values: Vec<i64> = (0..1024).map(|i| round * 20_000 + i).collect();
         let new = Tensor::from_slice_async(&values, &[4, 256], device).unwrap();

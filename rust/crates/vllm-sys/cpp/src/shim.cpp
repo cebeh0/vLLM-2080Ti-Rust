@@ -281,6 +281,28 @@ bool is_capturing(cudaStream_t stream) {
   return status != cudaStreamCaptureStatusNone;
 }
 
+// Host memory for the values of a contiguous tensor, pinned if the tensor is
+// on a GPU.
+at::Tensor staging_of(const at::Tensor& dst) {
+  require(dst.is_contiguous(), "tensor is not contiguous");
+  c10::InferenceMode mode;
+  return at::empty(dst.sizes(), dst.options().device(c10::kCPU).pinned_memory(!dst.is_cpu()));
+}
+
+// Copies src, from staging_of, to dst without waiting for the device.
+void write_staged(const at::Tensor& dst, const at::Tensor& src) {
+  // A graph would copy from the pinned block again with every replay.
+  require(dst.is_cpu() || !is_capturing(c10::cuda::getCurrentCUDAStream(dst.device().index())),
+          "host data written while a graph is captured");
+  // The operators run in inference mode, and only there their outputs may
+  // be written to.
+  c10::InferenceMode mode;
+  // Once src is dropped, the pinned block goes back to its allocator, which
+  // hands it out again only after the copy has run (copy_ records an event on
+  // it).
+  dst.copy_(src, /*non_blocking=*/true);
+}
+
 std::atomic<uint64_t> g_driver_memory_retries{0};
 
 // Runs a driver call that may need device memory of its own: a kernel's local
@@ -932,25 +954,34 @@ int32_t vs_tensor_write(const vs_tensor* t, const void* data, size_t nbytes) {
   return guarded([&] {
     require(t != nullptr, "tensor is null");
     const auto& dst = t->t;
-    require(dst.is_contiguous(), "tensor is not contiguous");
     require(static_cast<size_t>(dst.nbytes()) == nbytes, "byte length does not match tensor");
+    const auto src = staging_of(dst);
     if (nbytes == 0) return;
     require(data != nullptr, "data is null");
-    if (dst.is_cpu()) {
-      std::memcpy(dst.data_ptr(), data, nbytes);
-      return;
-    }
-    // A graph would copy from the pinned block again with every replay.
-    require(!is_capturing(c10::cuda::getCurrentCUDAStream(dst.device().index())),
-            "host data written while a graph is captured");
-    // The operators run in inference mode, and only there their outputs may
-    // be written to.
-    c10::InferenceMode mode;
-    // The pinned block goes back to its allocator here, which hands it out
-    // again only after the copy has run (copy_ records an event on it).
-    auto src = at::empty(dst.sizes(), dst.options().device(c10::kCPU).pinned_memory(true));
     std::memcpy(src.data_ptr(), data, nbytes);
-    dst.copy_(src, /*non_blocking=*/true);
+    write_staged(dst, src);
+  });
+}
+
+int32_t vs_tensor_staging(const vs_tensor* t, vs_tensor** out, void** data, size_t* nbytes) {
+  return guarded([&] {
+    require(t != nullptr && out != nullptr && data != nullptr && nbytes != nullptr,
+            "null argument");
+    auto staging = staging_of(t->t);
+    *data = staging.data_ptr();
+    *nbytes = static_cast<size_t>(staging.nbytes());
+    *out = new vs_tensor{std::move(staging)};
+  });
+}
+
+int32_t vs_tensor_write_staged(const vs_tensor* t, const vs_tensor* staging) {
+  return guarded([&] {
+    require(t != nullptr && staging != nullptr, "null argument");
+    require(staging->t.is_cpu() && staging->t.sizes() == t->t.sizes() &&
+                staging->t.dtype() == t->t.dtype(),
+            "the staging memory is that of another tensor");
+    if (t->t.numel() == 0) return;
+    write_staged(t->t, staging->t);
   });
 }
 

@@ -6,6 +6,7 @@ use std::fmt;
 use std::mem::size_of_val;
 use std::os::raw::c_void;
 use std::ptr::{self, NonNull};
+use std::slice;
 
 use crate::error::{check, Error, Result};
 use crate::ffi;
@@ -297,6 +298,26 @@ impl Tensor {
             ffi::vs_tensor_write(self.as_ptr(), bytes.as_ptr().cast::<c_void>(), bytes.len())
         };
         check(status)
+    }
+
+    /// [`Tensor::write_bytes`] of bytes that `fill` puts into the memory from
+    /// which they are copied. It starts with any values, so `fill` has to
+    /// write all of it.
+    pub fn write_with(&self, fill: impl FnOnce(&mut [u8]) -> Result<()>) -> Result<()> {
+        let (mut raw, mut data, mut nbytes) = (ptr::null_mut(), ptr::null_mut(), 0);
+        // SAFETY: self.as_ptr() is a live handle; the others are valid
+        // out-pointers.
+        check(unsafe { ffi::vs_tensor_staging(self.as_ptr(), &mut raw, &mut data, &mut nbytes) })?;
+        let staging = Self::from_raw(raw)?;
+        if nbytes > 0 {
+            // SAFETY: data points to nbytes bytes of staging, which outlives
+            // the slice and has no other handle. They are memory that the
+            // CUDA driver or the C library mapped for libtorch: bytes with
+            // some value, although nothing has written them for this tensor.
+            fill(unsafe { slice::from_raw_parts_mut(data.cast::<u8>(), nbytes) })?;
+        }
+        // SAFETY: both handles are live; the shim checks that staging fits.
+        check(unsafe { ffi::vs_tensor_write_staged(self.as_ptr(), staging.as_ptr()) })
     }
 
     /// [`Tensor::from_slice`] that does not wait for the device

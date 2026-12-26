@@ -26,6 +26,7 @@ mod tensor;
 pub mod cubin;
 pub mod cuda;
 pub mod dist;
+pub mod file;
 pub mod flashinfer;
 pub mod library;
 pub mod pcie_ipc;

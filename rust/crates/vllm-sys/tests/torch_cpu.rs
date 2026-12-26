@@ -5,7 +5,7 @@
 //! libtorch on the host: tensors and boxed aten calls through the dispatcher.
 
 use half::f16;
-use vllm_sys::{Arg, DType, Device, Operator, Tensor, Value};
+use vllm_sys::{Arg, DType, Device, Error, Operator, Tensor, Value};
 
 fn single_tensor(values: Vec<Value>) -> Tensor {
     let mut it = values.into_iter();
@@ -70,6 +70,16 @@ fn write_replaces_the_values_of_a_contiguous_tensor() {
     assert!(t.write(&[0i32; 5]).is_err());
     assert!(t.write(&[0f32; 6]).is_err());
     assert!(t.write_bytes(&[0; 25]).is_err());
+    t.write_with(|bytes| {
+        assert_eq!(bytes.len(), 24);
+        bytes.fill(2);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(t.to_vec::<i32>().unwrap(), [0x0202_0202; 6]);
+    // An error of the filling leaves the tensor as it is.
+    assert!(t.write_with(|_| Err(Error::new("no data"))).is_err());
+    assert_eq!(t.to_vec::<i32>().unwrap(), [0x0202_0202; 6]);
     // A view with gaps between its rows.
     let transposed = Operator::find("aten::transpose", "int")
         .unwrap()

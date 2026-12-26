@@ -10,7 +10,9 @@
 //! checkpoint shards and staged to the device. The table itself is never
 //! loaded.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::{BuildHasherDefault, Hasher};
+use std::ops::Range;
 
 use vllm_loader::{Checkpoint, SafetensorsFile};
 use vllm_sys::triton::{TritonArg, TritonOptions};
@@ -25,6 +27,8 @@ use crate::TextConfig;
 const NGRAM_IDS: &str = "vllm.models.qwen4_exp.common.ops.ple._ple_ngram_ids_kernel";
 /// `_ple_ngram_ids`'s token block.
 const IDS_BLOCK_T: i64 = 8;
+/// `mmap.PAGESIZE`.
+const PAGE: u64 = 4096;
 /// `current_platform.is_arch_support_pdl()` is false on SM75.
 const LAUNCH_PDL: bool = false;
 
@@ -138,32 +142,116 @@ impl<'c> NgramTable<'c> {
         })
     }
 
-    /// `stage_rows` on the host: the rows of `ids`, in order, read once per
-    /// distinct id.
-    pub fn read(&self, ids: &[i64]) -> Result<Vec<u8>> {
-        let mut distinct: BTreeMap<i64, Vec<u8>> = ids.iter().map(|&id| (id, Vec::new())).collect();
-        if let (Some((&first, _)), Some((&last, _))) =
-            (distinct.first_key_value(), distinct.last_key_value())
-        {
-            if first < 0 || last >= self.rows {
+    /// `stage_rows` on the host: the rows of `ids`, in order, in `out`. Each
+    /// row is read once, however often its id occurs.
+    pub fn read(&self, ids: &[i64], out: &mut [u8]) -> Result<()> {
+        let size = self.row_bytes;
+        if out.len() != ids.len() * size {
+            return Err(Error::new(format!(
+                "{} bytes for {} PLE rows of {size}",
+                out.len(),
+                ids.len()
+            )));
+        }
+        // Where the row of an id occurs first: there it is read, and from
+        // there copied.
+        let mut first: HashMap<i64, usize, BuildHasherDefault<IdHasher>> =
+            HashMap::with_capacity_and_hasher(ids.len(), BuildHasherDefault::default());
+        let mut distinct = Vec::new();
+        let places: Vec<usize> = (ids.iter().enumerate())
+            .map(|(i, &id)| {
+                *first.entry(id).or_insert_with(|| {
+                    distinct.push((id, i));
+                    i
+                })
+            })
+            .collect();
+        distinct.sort_unstable();
+        if let (Some(&(lowest, _)), Some(&(highest, _))) = (distinct.first(), distinct.last()) {
+            if lowest < 0 || highest >= self.rows {
                 return Err(Error::new(format!(
                     "PLE id out of range for {} rows",
                     self.rows
                 )));
             }
         }
-        for (&id, row) in &mut distinct {
-            let shard = id / self.shard_size;
-            let local = (id - shard * self.shard_size) as u64;
-            let (file, base) = self.shards[shard as usize];
-            row.resize(self.row_bytes, 0);
-            file.read_at(base + local * self.row_bytes as u64, row)?;
+        let rows: Vec<RowRead> = (distinct.iter())
+            .map(|&(id, place)| {
+                let shard = (id / self.shard_size) as usize;
+                let local = (id % self.shard_size) as u64;
+                RowRead {
+                    shard,
+                    offset: self.shards[shard].1 + local * size as u64,
+                    place,
+                }
+            })
+            .collect();
+        // Every read is announced before the first one: the rows that are not
+        // in the page cache come from the disk side by side.
+        for (shard, pages) in page_runs(&rows, size as u64) {
+            let (file, _) = self.shards[shard];
+            file.will_need(pages.start * PAGE, (pages.end - pages.start) * PAGE)?;
         }
-        let mut out = Vec::with_capacity(ids.len() * self.row_bytes);
-        for id in ids {
-            out.extend_from_slice(&distinct[id]);
+        for row in &rows {
+            let (file, _) = self.shards[row.shard];
+            file.read_at(row.offset, &mut out[row.place * size..][..size])?;
         }
-        Ok(out)
+        for (i, &place) in places.iter().enumerate() {
+            if place != i {
+                out.copy_within(place * size..(place + 1) * size, i * size);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A row of the table: where it lies and which place of the step it is for.
+#[derive(Debug, Clone, Copy)]
+struct RowRead {
+    shard: usize,
+    /// In the shard's file.
+    offset: u64,
+    place: usize,
+}
+
+/// The pages of the rows, sorted by shard and offset, in runs without gaps.
+fn page_runs(rows: &[RowRead], row_bytes: u64) -> Vec<(usize, Range<u64>)> {
+    let mut runs: Vec<(usize, Range<u64>)> = Vec::new();
+    for row in rows {
+        let first = row.offset / PAGE;
+        let end = (row.offset + row_bytes).div_ceil(PAGE);
+        match runs.last_mut() {
+            Some((shard, pages)) if *shard == row.shard && first <= pages.end => pages.end = end,
+            _ => runs.push((row.shard, first..end)),
+        }
+    }
+    runs
+}
+
+/// Spreads the ids of rows over the places of a hash map: a multiplication, as
+/// there are 16 ids for every token of a prompt and nobody chooses them to
+/// collide.
+#[derive(Debug, Default)]
+struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        let mixed = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.0 = mixed ^ (mixed >> 32);
+    }
+
+    fn write_i64(&mut self, n: i64) {
+        self.write_u64(n as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
     }
 }
 
@@ -282,8 +370,10 @@ impl<'w, 'c> NgramEmbedding<'w, 'c> {
         let tokens = ids.sizes()?[0];
         let ids = ops::to_host(ids)?;
         rt.launched()?.synchronize()?;
-        let rows = self.table.read(&ids.to_vec::<i64>()?)?;
-        let embeddings = buffer.put_bytes(&rows, &[tokens, self.embed_dim])?;
+        let ids = ids.to_vec::<i64>()?;
+        let embeddings = buffer.put_with(&[tokens, self.embed_dim], |rows| {
+            self.table.read(&ids, rows)
+        })?;
         if rt.observing() {
             rt.observe(&self.name, &[&embeddings])?;
         }
@@ -310,5 +400,79 @@ mod tests {
         );
         assert_eq!(ngram_context(&prompt, 4, 2, eos).unwrap(), [198, 248_068]);
         assert!(ngram_context(&prompt, 5, 2, eos).is_err());
+    }
+
+    #[test]
+    fn rows_come_from_the_shards_in_the_order_of_the_ids() {
+        const ROW: usize = 160;
+        const SHARD: usize = 100;
+        let dir = std::env::temp_dir().join(format!("vllm-model-ngram-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Three shards, the last one shorter: byte b of row r is r + b.
+        let row = |r: usize| (0..ROW).map(move |b| (r + b) as u8);
+        let lens = [SHARD, SHARD, 57];
+        let files: Vec<SafetensorsFile> = (lens.iter().enumerate())
+            .map(|(shard, &len)| {
+                let header = format!(
+                    r#"{{"w":{{"dtype":"F8_E4M3","shape":[{len},{ROW}],"data_offsets":[0,{}]}}}}"#,
+                    len * ROW
+                );
+                let mut bytes = (header.len() as u64).to_le_bytes().to_vec();
+                bytes.extend_from_slice(header.as_bytes());
+                bytes.extend((shard * SHARD..shard * SHARD + len).flat_map(row));
+                let path = dir.join(format!("{shard}.safetensors"));
+                std::fs::write(&path, bytes).unwrap();
+                SafetensorsFile::open(&path).unwrap()
+            })
+            .collect();
+        let table = NgramTable {
+            shards: (files.iter())
+                .map(|file| (file, file.info("w").unwrap().offset))
+                .collect(),
+            shard_size: SHARD as i64,
+            rows: 257,
+            row_bytes: ROW,
+        };
+        for ids in [
+            vec![],
+            vec![256],
+            vec![256, 0, 99, 100, 0, 0, 199, 200, 99, 256],
+            (0..5000).map(|i| i * 7919 % 257).collect::<Vec<i64>>(),
+        ] {
+            // What the memory held before must not matter.
+            let mut out = vec![0xa5; ids.len() * ROW];
+            table.read(&ids, &mut out).unwrap();
+            let expected: Vec<u8> = ids.iter().flat_map(|&id| row(id as usize)).collect();
+            assert!(out == expected, "{} ids", ids.len());
+        }
+        assert!(table.read(&[3, 257], &mut [0; 2 * ROW]).is_err());
+        assert!(table.read(&[-1], &mut [0; ROW]).is_err());
+        assert!(table.read(&[3], &mut [0; ROW - 1]).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn page_runs_join_pages_without_a_gap() {
+        let at = |shard, offset| RowRead {
+            shard,
+            offset,
+            place: 0,
+        };
+        let rows = [
+            at(0, 100),
+            at(0, 4000),
+            at(0, 12_288),
+            at(0, 20_480),
+            at(1, 24_576),
+        ];
+        // The second row reaches into page 1, page 3 follows after a gap, as
+        // does page 5; page 6 of another shard is a run of its own.
+        assert_eq!(
+            page_runs(&rows, 160),
+            [(0, 0..2), (0, 3..4), (0, 5..6), (1, 6..7)]
+        );
+        assert_eq!(page_runs(&rows[..1], 4096), [(0, 0..2)]);
+        assert_eq!(page_runs(&[at(0, 0), at(0, 4096)], 160), [(0, 0..2)]);
+        assert!(page_runs(&[], 160).is_empty());
     }
 }

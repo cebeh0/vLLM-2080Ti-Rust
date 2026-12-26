@@ -177,6 +177,11 @@ int32_t vs_tensor_from_host(const void* data, size_t nbytes,
 // waiting for the device: the data goes to pinned memory first and from
 // there behind the work of the current stream. Not while a graph is captured.
 int32_t vs_tensor_write(const vs_tensor* t, const void* data, size_t nbytes);
+// The same in two steps, for a caller that computes the data in place: the
+// pinned memory (nbytes at data, uninitialized) and, once it is filled, the copy.
+int32_t vs_tensor_staging(const vs_tensor* t, vs_tensor** out, void** data,
+                          size_t* nbytes);
+int32_t vs_tensor_write_staged(const vs_tensor* t, const vs_tensor* staging);
 // Copies a tensor of exactly nbytes (in row-major order) into host memory.
 int32_t vs_tensor_to_host(const vs_tensor* t, void* dst, size_t nbytes);
 // New handle to the same storage (shared, reference counted).
