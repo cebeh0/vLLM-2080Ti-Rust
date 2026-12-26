@@ -15,17 +15,18 @@
 //! With `--topk` every rank takes the reference's recorded QSA block
 //! selections instead of its own (`trace/topk/rank<r>.bin`, deviation A6):
 //! then nothing in the forward is left to chance, and every request of any
-//! length must match bit for bit.
+//! length must match bit for bit. A full CUDA graph selects for itself, so the
+//! target runs without them then.
 //!
 //! With `--draft-model-dir` the engine decodes speculatively with the DFlash2
-//! draft model there, as the run must have done (Phase 6, `safe`). A request
+//! draft model there, as the run must have done (Phase 6). A request
 //! that samples without a seed then gets the tokens the reference drew: with
 //! others it would accept other drafts, and every later step would differ.
 //!
 //! One process per rank, as in `rustport-parity`.
 //!
 //! Usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x
-//!            [--topk] [--draft-model-dir DIR] [--model-dir DIR]
+//!            [--mode safe|fast] [--topk] [--draft-model-dir DIR] [--model-dir DIR]
 //!            [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
 //!
 //! The directories default as in `rustport-parity`.
@@ -52,7 +53,7 @@ use vllm_runner::engine_parity::{
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup, RouteFiles, DFLASH_DRAFTS};
 use vllm_runner::request::RouteSampling;
-use vllm_runner::route::{dflash_long_prefill_token_threshold, Route};
+use vllm_runner::route::{dflash_long_prefill_token_threshold, Mode, Route};
 use vllm_runner::runner::Runner;
 use vllm_sys::dist::{run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
@@ -60,7 +61,7 @@ use vllm_sys::{Error, Result};
 
 const USAGE: &str =
     "usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x \
-[--topk] [--draft-model-dir DIR] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
+[--mode safe|fast] [--topk] [--draft-model-dir DIR] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
 [--devices 0,1]";
 
 #[derive(Debug)]
@@ -81,6 +82,7 @@ fn parse_args() -> Result<Args> {
     let mut triton_aot = env_dir("RUSTPORT_TRITON_AOT");
     let mut humming_aot = env_dir("RUSTPORT_HUMMING_AOT");
     let mut devices = vec![0, 1];
+    let mut mode = Mode::default();
     let mut topk = false;
     let mut draft_model_dir = None;
     let mut args = std::env::args().skip(1);
@@ -93,6 +95,7 @@ fn parse_args() -> Result<Args> {
             "--run" => run = Some(PathBuf::from(value()?)),
             "--out" => out = Some(PathBuf::from(value()?)),
             "--route" => route = Some(Route::named(&value()?)?),
+            "--mode" => mode = Mode::named(&value()?)?,
             "--topk" => topk = true,
             "--draft-model-dir" => draft_model_dir = Some(PathBuf::from(value()?)),
             "--model-dir" => model_dir = Some(PathBuf::from(value()?)),
@@ -124,7 +127,9 @@ fn parse_args() -> Result<Args> {
             humming_aot: need(humming_aot, "--humming-aot (or RUSTPORT_HUMMING_AOT)")?,
         },
         devices,
-        route: route.ok_or_else(|| Error::new(format!("--route is required\n{USAGE}")))?,
+        route: route
+            .ok_or_else(|| Error::new(format!("--route is required\n{USAGE}")))?
+            .in_mode(mode, draft_model_dir.is_some())?,
         topk,
         draft_model_dir,
     })
@@ -323,6 +328,7 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
     let blocks = KvBlockCount::Fixed(tape.config.num_blocks);
     setup.with_sized_runner(blocks, |runner, _| {
         if let Some(selections) = &selections {
+            runner.release_target_graphs();
             let source = Rc::clone(selections);
             runner
                 .runtime()

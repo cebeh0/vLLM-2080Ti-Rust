@@ -12,12 +12,12 @@ use std::path::PathBuf;
 use vllm_core::DraftMetricsLevel;
 use vllm_media::load::Settings;
 use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS};
-use vllm_runner::route::Route;
+use vllm_runner::route::{Mode, Route};
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{loads, Dict, Value};
 use vllm_text::MediaLimits;
 
-pub const USAGE: &str = "usage: rustport-server --route ROUTE
+pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast]
     [--model DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
     [--host ADDRESS] [--port 8000] [--served-model-name NAME...] [--api-key KEY...]
     [--allowed-origins JSON] [--gpu-memory-utilization 0.92 | --kv-cache-memory-bytes N]
@@ -29,6 +29,7 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE
     [--allow-tight-kv]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
+The mode is MODE of the launcher, safe by default; fast needs a speculative config.
 The speculative config is the launcher's for DFlash2, {\"method\":\"dflash\",\"model\":DIR,
 \"num_speculative_tokens\":7,...}; the kernels must be those of the route with drafts.
 A route with more than one request at a time starts only if the KV cache holds all of them at
@@ -138,6 +139,7 @@ impl ServerArgs {
 #[derive(Debug, Default)]
 struct Given {
     route: Option<Route>,
+    mode: Mode,
     model: Option<String>,
     triton_aot: Option<String>,
     humming_aot: Option<String>,
@@ -184,6 +186,7 @@ impl Given {
         };
         match flag {
             "--route" => self.route = Some(Route::named(&first()?).map_err(|e| e.to_string())?),
+            "--mode" => self.mode = Mode::named(&first()?).map_err(|e| e.to_string())?,
             "--model" => self.model = Some(first()?),
             "--triton-aot" => self.triton_aot = Some(first()?),
             "--humming-aot" => self.humming_aot = Some(first()?),
@@ -253,7 +256,9 @@ impl Given {
         };
         let route = self
             .route
-            .ok_or_else(|| format!("--route is required\n{USAGE}"))?;
+            .ok_or_else(|| format!("--route is required\n{USAGE}"))?
+            .in_mode(self.mode, self.spec.is_some())
+            .map_err(|e| format!("{e} (--speculative-config)"))?;
         if self.auto_tool_choice && !self.tool_parser {
             return Err("--enable-auto-tool-choice requires --tool-call-parser".into());
         }
@@ -534,6 +539,22 @@ mod tests {
         let size = &args.mm_processor_kwargs["size"];
         assert_eq!(size["longest_edge"], 1_048_576);
         assert_eq!(args.allowed_media_domains, ["a.test", "b.test"]);
+    }
+
+    #[test]
+    fn a_mode_sets_the_graphs_of_the_route() {
+        let draft =
+            r#"--speculative-config {"method":"dflash","model":"/d","num_speculative_tokens":7}"#;
+        let args = parse(&format!("{DIRS} --mode fast {draft}"), &[]).unwrap();
+        assert!(args.route.full_graphs && args.route.sm75_tuning);
+        for mode in ["", "--mode safe"] {
+            let args = parse(&format!("{DIRS} {mode} {draft}"), &[]).unwrap();
+            assert!(!args.route.full_graphs && !args.route.sm75_tuning);
+        }
+        for (mode, error) in [("fast", "needs a draft model"), ("turbo", "unknown mode")] {
+            let refused = parse(&format!("{DIRS} --mode {mode}"), &[]).unwrap_err();
+            assert!(refused.contains(error), "{refused}");
+        }
     }
 
     #[test]

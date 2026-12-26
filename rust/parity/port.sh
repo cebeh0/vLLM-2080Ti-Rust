@@ -5,7 +5,8 @@
 # Starts and stops the port's rustport-server on a route of routes.sh, sourced
 # by run_http.sh and run_bench.sh after server.sh. Needs HERE, BASE, ROUTE,
 # MODEL, SERVED and MAX_NUM_SEQS. RUSTPORT_SERVER_AOT names other kernels than aot_dir's.
-# RUSTPORT_REF_DRAFT=1 gives the port the draft model of server.sh, too.
+# RUSTPORT_REF_DRAFT=1 gives the port the draft model of server.sh, too, and
+# RUSTPORT_REF_MODE its mode.
 
 # What the launcher gives the reference for images (profiles with text and
 # images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
@@ -66,7 +67,8 @@ start_port() {
   # exec in port_cargo keeps the PID that of cargo-in-reference.sh, which
   # becomes docker run and hands SIGTERM on to the server.
   port_cargo run --release -p vllm-server --bin rustport-server -- \
-    --route "$ROUTE" --model "$MODEL" --served-model-name "$SERVED" \
+    --route "$ROUTE" --mode "${RUSTPORT_REF_MODE:-safe}" \
+    --model "$MODEL" --served-model-name "$SERVED" \
     --host 127.0.0.1 --port 8000 --reasoning-parser qwen4 \
     --tool-call-parser qwen4 --enable-auto-tool-choice --enable-prompt-tokens-details \
     "${draft[@]}" "$@" "${IMAGE_ARGS[@]}" >"$out/port.log" 2>&1 </dev/null &

@@ -6,7 +6,8 @@
 //! (`rust/parity/routes.sh`: the route's profile in mode `safe` without
 //! speculative decoding; the routes of Phases 2 to 4 also without prefix
 //! caching, of which `fp8kv1x` and `int4align` are the launcher's
-//! versions). The values come from the profiles, from what the launcher and
+//! versions). [`Route::in_mode`] makes them those of another mode. The
+//! values come from the profiles, from what the launcher and
 //! `tools/docker_runtime.sh` of the reference make of them, and from the
 //! reference's server logs.
 
@@ -14,6 +15,36 @@ use vllm_model::qsa::KvCacheDtype;
 use vllm_sys::{Error, Result};
 
 use crate::kv_cache::{KvPlan, KvSettings};
+
+/// `MODE` of the reference's launcher, as far as the port has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// No CUDA graphs.
+    #[default]
+    Safe,
+    /// Full CUDA graphs for the steps that verify drafts, and the ways of
+    /// `QWEN4_SM75_TUNING=1` for the prefill and the all-reduce.
+    Fast,
+}
+
+impl Mode {
+    pub const ALL: [Self; 2] = [Self::Safe, Self::Fast];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Safe => "safe",
+            Self::Fast => "fast",
+        }
+    }
+
+    pub fn named(name: &str) -> Result<Self> {
+        let found = Self::ALL.into_iter().find(|mode| mode.name() == name);
+        found.ok_or_else(|| {
+            let names = Self::ALL.map(Self::name).join(", ");
+            Error::new(format!("unknown mode {name:?}, known: {names}"))
+        })
+    }
+}
 
 /// The parameters of one route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,6 +261,35 @@ impl Route {
         }
     }
 
+    /// The route in `mode`, with a draft model or without. The launcher runs
+    /// `fast` without one too, but then without its tuning, which is not
+    /// ported.
+    pub fn in_mode(self, mode: Mode, drafts: bool) -> Result<Self> {
+        let fast = mode == Mode::Fast;
+        if fast && !drafts {
+            return Err(Error::new("mode fast needs a draft model"));
+        }
+        if fast && self.dcp_size > 1 {
+            return Err(Error::new(format!(
+                "route {}: mode fast with decode context parallelism is not ported",
+                self.name
+            )));
+        }
+        Ok(Self {
+            full_graphs: fast,
+            sm75_tuning: fast,
+            ..self
+        })
+    }
+
+    /// The mode [`Route::in_mode`] gave the route.
+    pub fn mode(&self) -> Mode {
+        match self.full_graphs {
+            true => Mode::Fast,
+            false => Mode::Safe,
+        }
+    }
+
     /// The route of a `RUSTPORT_ROUTE` name.
     pub fn named(name: &str) -> Result<Self> {
         ROUTES.into_iter().find(|r| r.name == name).ok_or_else(|| {
@@ -258,6 +318,25 @@ mod tests {
         assert_eq!(Route::named("fp8kv3x").unwrap(), FP8_KV_3X);
         assert_eq!(Route::named("fp8kv2x").unwrap(), FP8_KV_2X);
         assert!(Route::named("fp8").is_err());
+    }
+
+    #[test]
+    fn modes_set_the_graphs_and_the_tuning() {
+        for mode in Mode::ALL {
+            assert_eq!(Mode::named(mode.name()).unwrap(), mode);
+        }
+        assert!(Mode::named("turbo").is_err());
+        for route in ROUTES {
+            for drafts in [false, true] {
+                assert_eq!(route.in_mode(Mode::Safe, drafts).unwrap(), route);
+            }
+            assert!(route.in_mode(Mode::Fast, false).is_err());
+        }
+        let fast = FP8_KV_4X.in_mode(Mode::Fast, true).unwrap();
+        assert!(fast.full_graphs && fast.sm75_tuning);
+        assert_eq!((fast.mode(), FP8_KV_4X.mode()), (Mode::Fast, Mode::Safe));
+        assert_eq!(fast.in_mode(Mode::Safe, true).unwrap(), FP8_KV_4X);
+        assert!(SIM_TP4.in_mode(Mode::Fast, true).is_err());
     }
 
     #[test]

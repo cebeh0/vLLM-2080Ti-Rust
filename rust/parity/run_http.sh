@@ -42,7 +42,7 @@
 #                     them at full length: the port starts with
 #                     --allow-tight-kv, the reference needs
 #                     RUSTPORT_ALLOW_TIGHT_KV=1 (allow_tight_kv.sh).
-# RUSTPORT_REF_MODE   the launcher's mode (default safe), the reference's only
+# RUSTPORT_REF_MODE   the launcher's mode on both sides (default safe)
 # RUSTPORT_DEPTH      "short" keeps steps 1 and 5 to the prompts whose context
 #                     stays within the QSA indexer budget of 2,048 tokens, up to
 #                     which the runs must agree bitwise ("kurz" in

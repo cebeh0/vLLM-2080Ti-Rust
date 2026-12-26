@@ -169,9 +169,10 @@ fn serve(
     };
     front.media.encoder_cache_size = settings.encoder_cache_size;
     println!(
-        "route {}: {} requests of up to {} tokens, {blocks} per rank for {} tokens, prefix \
-         caching {}, {drafts}, {images}",
+        "route {} in mode {}: {} requests of up to {} tokens, {blocks} per rank for {} tokens, \
+         prefix caching {}, {drafts}, {images}",
         route.name,
+        route.mode().name(),
         route.max_num_seqs,
         route.max_model_len,
         layout.capacity_tokens(sizing.plan)?,

@@ -13,7 +13,8 @@
 #   --topk  take the run's recorded QSA block selections (deviation A6); every
 #           request must then be equal, not only those within the indexer budget
 #
-# A run with speculative decoding (Phase 6) gets the draft model of server.sh.
+# The port runs in the mode of the run. A run with speculative decoding (Phase 6)
+# gets the draft model of server.sh.
 # With several requests at a time it can only be equal with --topk or if all of
 # its requests stay within the indexer budget (BEFUND-PHASE6.md section 3.4).
 #
@@ -38,11 +39,12 @@ esac
 # Runs before Phase 6 have no such line: safe, without drafts.
 LAUNCH=$(sed -n 's/^engine launch=//p' "$SRC/env.txt")
 DRAFT=()
-case ${LAUNCH:-safe draft=0} in
+case ${LAUNCH:=safe draft=0} in
   "safe draft=0") ;;
-  "safe draft=1") DRAFT=(--draft-model-dir "$DRAFT_MODEL") ;;
-  *) echo "the port has no mode ${LAUNCH% draft=*}" >&2; exit 1 ;;
+  "safe draft=1" | "fast draft=1") DRAFT=(--draft-model-dir "$DRAFT_MODEL") ;;
+  *) echo "the port has no mode $LAUNCH" >&2; exit 1 ;;
 esac
+MODE=${LAUNCH% draft=*}
 export RUSTPORT_MODEL_DIR_DRAFT=$DRAFT_MODEL
 export RUSTPORT_AOT_MULTI=${RUSTPORT_AOT_MULTI:-$BASE/aot}
 export RUSTPORT_TRITON_AOT=$RUSTPORT_AOT_MULTI/route-$SIZE/triton
@@ -63,7 +65,7 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 RC=0
 scripts/cargo-in-reference.sh run --release -p vllm-runner --bin rustport-engine -- \
-  --run "$SRC" --out "$WORK" --route "$ROUTE" "${DRAFT[@]}" ${TOPK:+"$TOPK"} >"$OUT/port.log" 2>&1 || RC=$?
+  --run "$SRC" --out "$WORK" --route "$ROUTE" --mode "$MODE" "${DRAFT[@]}" ${TOPK:+"$TOPK"} >"$OUT/port.log" 2>&1 || RC=$?
 cp -r "$WORK"/. "$OUT/"
 rm -rf "$WORK"
 echo "port status $RC: $OUT"
