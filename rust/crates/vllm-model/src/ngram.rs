@@ -16,6 +16,7 @@ use vllm_loader::{Checkpoint, SafetensorsFile};
 use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{DType, Device, Error, Result, Tensor};
 
+use crate::ops;
 use crate::runtime::{cdiv, grid_dim, Runtime};
 use crate::step_buffer::StepBuffer;
 use crate::weights::{PleWeights, CKPT};
@@ -279,6 +280,8 @@ impl<'w, 'c> NgramEmbedding<'w, 'c> {
     /// waits for the ids.
     pub fn stage(&self, rt: &Runtime, ids: &Tensor, buffer: &StepBuffer) -> Result<Tensor> {
         let tokens = ids.sizes()?[0];
+        let ids = ops::to_host(ids)?;
+        rt.launched()?.synchronize()?;
         let rows = self.table.read(&ids.to_vec::<i64>()?)?;
         let embeddings = buffer.put_bytes(&rows, &[tokens, self.embed_dim])?;
         if rt.observing() {

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use vllm_sys::triton::{TritonArg, TritonCache, TritonOptions};
-use vllm_sys::{cuda, Device, Error, Result, Tensor};
+use vllm_sys::{cuda, Device, Error, Event, EventOptions, Result, Stream, Tensor};
 
 /// Receives module outputs as the forward produces them, under the
 /// reference's module path (`language_model.model.layers.0.linear_attn`, as
@@ -114,6 +114,16 @@ impl Runtime {
 
     pub fn device(&self) -> Device {
         Device::Cuda(self.device)
+    }
+
+    /// An event behind everything launched so far on the current stream. Its
+    /// [`Event::synchronize`] puts the thread to sleep: libtorch's own waits,
+    /// such as that of [`Tensor::to_vec`], keep a CPU core busy.
+    pub fn launched(&self) -> Result<Event> {
+        Stream::current(self.device)?.record_event(EventOptions {
+            blocking: true,
+            ..EventOptions::default()
+        })
     }
 
     /// `current_platform.num_compute_units(device)`: the SM count, which

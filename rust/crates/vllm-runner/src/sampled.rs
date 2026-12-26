@@ -16,7 +16,7 @@
 use vllm_model::ops;
 use vllm_model::sampler::Logprobs;
 use vllm_model::Runtime;
-use vllm_sys::{Device, Error, Event, EventOptions, Result, Stream, Tensor};
+use vllm_sys::{Error, Event, Result, Tensor};
 
 use crate::sample::served_entries;
 
@@ -47,15 +47,8 @@ impl HostCopy {
         let logprobs = logprobs
             .map(|l| Ok((ops::to_host(&l.token_ids)?, ops::to_host(&l.logprobs)?)))
             .transpose()?;
-        let Device::Cuda(device) = rt.device() else {
-            return Err(Error::new("a step off the GPU"));
-        };
-        let copied = Stream::current(device)?.record_event(EventOptions {
-            blocking: true,
-            ..EventOptions::default()
-        })?;
         Ok(Self {
-            copied,
+            copied: rt.launched()?,
             sampled,
             num_sampled,
             logprobs,
