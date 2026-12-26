@@ -188,7 +188,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 12. **Prefill-Wege:** kurzer Prefill für FP8- und NVFP4-KV, WMMA-Attention, cuBLAS-Indexer mit Teilung über die Ränge, HC-Sequenzparallelität. Goldens je Weg. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §18.
 13. **All-Reduce über PCIe-IPC** samt Tuning beim Start. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §19.
 14. **Warten ohne Dauerlast:** blockierende Events statt Spinnen; Latenz und CPU je Token vorher und nachher. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §20.
-15. **Parität in `fast`** auf allen sechs Routen nach §4.
+15. **Parität in `fast`** auf allen sechs Routen nach §4. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §21.
 
 **Teil C – `normal` und `aggressive`**
 

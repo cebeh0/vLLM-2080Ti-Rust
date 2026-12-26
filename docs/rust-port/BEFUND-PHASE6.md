@@ -823,7 +823,7 @@ Am 2026-12-26 auf ki-rig: 246 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`
 
 - Der Port nimmt noch keinen Graphen des Modells auf.
 - Das Draft-Modell bekommt nur seine Blocktabelle aus einem festen Puffer. Seine übrigen Eingaben, darunter die ersten acht Zeilen Kontext je Anfrage, folgen mit der Teilung des Kontextschritts.
-- `full_graphs` ist mit Aufnahmen aus `safe` geprüft, auf 4×262K, 1×1M und NVFP4-KV. Gegen die Referenz in `fast` folgt der Vergleich in Baustein 15.
+- `full_graphs` ist mit Aufnahmen aus `safe` geprüft, auf 4×262K, 1×1M und NVFP4-KV. Gegen die Referenz in `fast` steht der Vergleich in §21.
 - Geschwindigkeit ist nicht gemessen (Baustein 18).
 
 ## 17. Volle Graphen (Baustein 11)
@@ -855,7 +855,7 @@ Der Test verlangt außerdem, dass in den Schritten mit Graph kein Modul des Mode
 ### 17.3 Was dabei auffiel
 
 1. **Nach einem Prefill schlägt der Draft in `fast` manchmal etwas anderes vor als in `safe`.** Das kommt vom geteilten Kontextschritt: FP16-Produkte hängen von der Zahl der Zeilen ab. Ohne Graph, aber mit derselben Teilung kommen im Port genau dieselben Drafts heraus wie im Graphen. Bei der Referenz ist es ebenso (§3). Aufnahmen aus `safe` taugen deshalb nicht als Vorlage für die Drafts von `fast`. Die Tests geben dem Ziel die Drafts der Aufnahme vor; die Drafts selbst vergleicht Baustein 12 mit Aufnahmen aus `fast`.
-2. **Über 2 048 Token Kontext lässt sich ein Ziel-Graph nicht bitgenau gegen eine Aufnahme prüfen.** Dort schwankt die Blockauswahl des QSA-Indexers (Abweichung A6), und in einen Graphen kann der Port keine aufgezeichnete Auswahl einspielen. Mit eigener Auswahl weicht `spec-alone-long` ohne Graph genauso ab wie mit. Für diese Längen gilt die Streuung (Baustein 15).
+2. **Über 2 048 Token Kontext lässt sich ein Ziel-Graph nicht bitgenau gegen eine Aufnahme prüfen.** Dort schwankt die Blockauswahl des QSA-Indexers (Abweichung A6), und in einen Graphen kann der Port keine aufgezeichnete Auswahl einspielen. Mit eigener Auswahl weicht `spec-alone-long` ohne Graph genauso ab wie mit. Für diese Längen gilt die Streuung (§21.2).
 3. **Die Probeanfragen der Aufnahme hinterließen ihre Positionen in den Plätzen.** Eine Anfrage mit nur einem Token Prompt bekommt sofort sieben Platzhalter als Drafts; deren Positionen liest die Referenz hinter dem Prompt, wo nach dem Start Nullen stehen. Im Port standen dort die Positionen der Probeanfragen, und die sieben Zeilen rechneten anders. Der Port leert die Plätze jetzt nach der Aufnahme.
 4. **Ein Abbruch von Rang 0 hing.** Der neue Ausfalltest lässt einen Rang zwischen zwei Graphen scheitern. Rang 0 meldete den Fehler, beendete sich aber nicht: `ncclCommAbort` wartet auf die Graphen, die den Kommunikator benutzen, und die gab der Port erst danach frei. Mit der umgekehrten Reihenfolge endet die Gruppe nach 18,5 s, das Laden des Modells eingerechnet.
 5. **Der Port zählte zuerst 0,2 GiB zu viel für die Graphen.** So viel Speicher behält der Treiber für Kernel, die der kurze Prefill der Probeanfragen als erster startet. Jede normale Anfrage würde ihn genauso belegen. Die Referenz zählt ihn nicht mit, weil ihre Aufnahme keinen Prefill rechnet. Der Port misst die Graphen jetzt erst hinter diesem Prefill.
@@ -998,7 +998,104 @@ Zeitmarken im Schritt zeigten, dass der Host in `fast` 2,4 ms vor den Eingaben d
 
 ## 21. Parität in `fast` (Baustein 15)
 
-Die Läufe laufen noch.
+**Ergebnis:** In `fast` mit DFlash2, also so, wie der Launcher die Profile ausliefert, hält der Port die Parität auf allen sechs Routen für zwei Karten. Bis 2 048 Token sind Token, Logprobs und die angenommenen Drafts jedes Schritts bitgleich. Darüber gilt dasselbe, wenn der Port die Blockauswahl der Referenz nachspielt; ohne Nachspielen liegt er in ihrer Streuung. INT4 wird wie bisher bei jeder Länge an der Streuung gemessen.
+
+Beide Seiten liefen mit CUDA-Graphen, allen Prefill-Wegen aus §18 und dem All-Reduce über PCIe-IPC. Eine Ausnahme: Spielt der Port die Blockauswahl nach, rechnet er den Decode des Zielmodells ohne Graph, in denselben Formen (§17); der Draft behält seinen. Mit allen Graphen liefen die kurzen Lasten aus §21.1 und alles über HTTP. Blockzahl und Startprüfung sind wie in §15 festgelegt. Die Geschwindigkeit ist damit nicht gemessen.
+
+### 21.1 Engine gegen Engine
+
+Aufbau und Lasten wie in §15.1, beide Seiten in `fast` mit DFlash2:
+
+| Route | Last | Schritte | angenommene / geprüfte Drafts | Anfragen bitgleich bis 2 048 | darüber |
+|---|---|---:|---:|---:|---:|
+| 4×262K | alle Anfragen, mit Blockauswahl | 1 353 | 9 650 / 32 130 | 43/43 | 39/39 |
+| 3×300K | alle Anfragen, mit Blockauswahl | 1 697 | 9 787 / 31 318 | 43/43 | 39/39 |
+| 2×524K | alle Anfragen, mit Blockauswahl | 2 545 | 9 741 / 32 662 | 43/43 | 39/39 |
+| 1×1M | ohne lange Prompt-Logprobs, mit Blockauswahl | 4 954 | 9 633 / 31 962 | 42/42 | 37/37 |
+| 4×262K | nur kurze, ohne Eingriff | 894 | 6 882 / 22 764 | 43/43 | – |
+| 3×300K | nur kurze, ohne Eingriff | 1 115 | 6 937 / 22 358 | 43/43 | – |
+| 2×524K | nur kurze, ohne Eingriff | 1 687 | 7 003 / 22 764 | 43/43 | – |
+| 4×262K | Verdrängung, 235 Blöcke, mit Blockauswahl | 440 | 2 072 / 5 481 | 5/5 | 6/6 |
+
+- **Schedule und Drafts sind in jedem Schritt aller acht Läufe gleich.** In den drei Läufen mit allen Anfragen und auf 1×1M kamen je 99 072 Token aus dem Präfix-Cache. Im Lauf mit Verdrängung verlor zweimal eine Anfrage ihre Blöcke und setzte später fort.
+- **Zwei Anfragen ohne Seed** je Lauf mit allen Anfragen und auf 1×1M zählen in der Tabelle nicht mit. Sie bekommen wie in §15.1 die Token der Referenz vorgegeben.
+- 4×262K mit allen Anfragen lief zweimal: vor und nach der Änderung aus §20.3, beide Male gleich.
+
+### 21.2 Server gegen Server
+
+Voller Satz auf allen Routen, eine Anfrage zur Zeit, ohne Eingriff:
+
+| Route | Prompts bis 2 048 | darüber | Sampling mit Seed | Einzelanfragen, ohne / mit Bildern | Chats mit Bildern bis 2 048 | darüber | mehrere Chats mit Bildern zugleich |
+|---|---|---|---|---|---|---|---|
+| 1×1M | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | 20 in der Streuung | – |
+| 4×262K | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | 20 in der Streuung | 32/32 bitgleich |
+| 3×300K | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | 20 in der Streuung | 32/32 bitgleich |
+| 2×524K | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | 20 in der Streuung | 32/32 bitgleich |
+| NVFP4-KV 1×208K | 32/32 bitgleich | 17 in der Streuung | 25/25 bitgleich | 61/61, 27/27 gleich | 40/40 bitgleich | 12 in der Streuung | – |
+| INT4 1×420K | 50 in der Streuung, alle Längen | | 25 in der Streuung | siehe unten | 57 in der Streuung, alle Längen | | – |
+
+- **Aus dem Präfix-Cache** laufen auf den FP8-KV-Routen 17 Prompts und 19 Bild-Chats ein zweites Mal, alle über 2 048 Token. Auch sie liegen in der Streuung.
+- **Mehrere Bild-Chats zugleich** (je 37): Fünf liegen über 2 048 Token. Am weitesten steht der Port auf 2×524K bei einem davon, auf 3×300K bei vier, auf 4×262K bei drei und in einem zweiten Lauf (§21.3, Punkt 5) bei vier; erwartet sind 2,5 / 2,5 / 3,3 / 2,5, p = 0,97 / 0,19 / 0,79 / 0,19.
+- **`/metrics`:** Der Launcher schaltet die Statistik in `fast` ab, dann zeigt die Referenz keine Zähler der Engine. Der Port macht das jetzt genauso (§21.3).
+
+**Streuung** (`spread.py`; Aufbau wie in §15.2). Auf 2×524K und 3×300K zählen die drei Referenzläufe von 4×262K mit, denn mit einer Anfrage zur Zeit rechnen die drei Routen dasselbe:
+
+| Route, Schritt | Port am weitesten | erwartet | p | angenommene Drafts Port | Referenz |
+|---|---:|---:|---:|---:|---:|
+| 1×1M, Prompts | 7 von 18 | 9,0 | 0,88 | 32,1 % | 30,3 / 31,7 / 31,6 % |
+| 1×1M, Prompts aus dem Cache | 10 von 17 | 11,3 | 0,83 | 30,5 % | 30,2 / 30,6 % |
+| 1×1M, Bilder | 12 von 20 | 13,3 | 0,81 | 22,8 % | 22,4 / 22,1 % |
+| 1×1M, Bilder aus dem Cache | 9 von 19 | 12,7 | 0,98 | 21,9 % | 21,7 / 22,1 % |
+| 4×262K, Prompts | 3 von 18 | 9,0 | > 0,99 | 31,5 % | 31,6 / 31,1 / 32,6 % |
+| 4×262K, Prompts aus dem Cache | 7 von 17 | 11,3 | 0,99 | 30,8 % | 29,9 / 32,7 % |
+| 4×262K, Bilder | 10 von 20 | 13,3 | 0,96 | 22,8 % | 24,0 / 22,2 % |
+| 4×262K, Bilder aus dem Cache | 8 von 19 | 12,7 | 0,99 | 22,9 % | 22,4 / 21,4 % |
+| 3×300K, Prompts | 5 von 18 | 7,2 | 0,91 | 32,3 % | 30,7 / 31,6 / 31,1 / 32,6 % |
+| 3×300K, Prompts aus dem Cache | 8 von 17 | 8,5 | 0,69 | 31,0 % | 30,5 / 29,9 / 32,7 % |
+| 3×300K, Bilder | 7 von 20 | 10,0 | 0,94 | 22,3 % | 22,8 / 24,0 / 22,2 % |
+| 3×300K, Bilder aus dem Cache | 8 von 19 | 9,5 | 0,82 | 22,7 % | 22,4 / 22,4 / 21,4 % |
+| 2×524K, Prompts | 4 von 18 | 7,2 | 0,97 | 32,3 % | 32,5 / 31,6 / 31,1 / 32,6 % |
+| 2×524K, Prompts aus dem Cache | 3 von 17 | 8,5 | > 0,99 | 32,3 % | 31,3 / 29,9 / 32,7 % |
+| 2×524K, Bilder | 10 von 20 | 10,0 | 0,59 | 22,9 % | 24,1 / 24,0 / 22,2 % |
+| 2×524K, Bilder aus dem Cache | 9 von 19 | 9,5 | 0,68 | 23,4 % | 22,1 / 22,4 / 21,4 % |
+| NVFP4-KV, Prompts | 7 von 17 | 8,5 | 0,83 | 31,9 % | 32,8 / 32,3 / 29,9 % |
+| NVFP4-KV, Bilder | 5 von 12 | 8,0 | 0,98 | 20,0 % | 21,2 / 20,0 % |
+| INT4, Prompts | 21 von 50 | 25,0 | 0,90 | 32,9 % | 32,9 / 31,9 / 31,5 % |
+| INT4, Prompts aus dem Cache | 9 von 17 | 8,5 | 0,50 | 30,7 % | 32,1 / 30,4 / 31,9 % |
+| INT4, Sampling | 16 von 25 | 12,5 | 0,12 | 23,7 % | 24,3 / 23,9 / 24,6 % |
+| INT4, Bilder | 36 von 57 | 28,5 | 0,03 | 23,8 % | 25,0 / 24,1 / 25,0 % |
+| INT4, Bilder aus dem Cache | 7 von 19 | 9,5 | 0,92 | 21,6 % | 22,7 / 23,5 / 23,0 % |
+
+Zwei Auffälligkeiten habe ich nachgeprüft:
+
+- **Auf den NVFP4-Routen steht der Port seltener am weitesten ab als erwartet.** Das Kriterium verlangt nur das Gegenteil. Trotzdem die Frage, ob er anders streut: `permutation.py` stellt die drei Läufe des Ports auf 2×524K, 3×300K und 4×262K den vier oder fünf der Referenz gegenüber und vergleicht mit allen anderen Aufteilungen derselben Läufe. Zwischen den Seiten liegen die Läufe so weit auseinander wie innerhalb: Der Anteil der Aufteilungen mit mindestens so großem Abstand ist 0,63 bei Prompts, 1,00 bei Prompts aus dem Cache, 0,71 bei Bildern und 0,14 bei Bildern aus dem Cache.
+- **INT4, Bilder (p = 0,03).** Unter 23 Zeilen ist etwa eine solche zu erwarten. Zur Klärung liefen die Bild-Chats noch viermal im Port und dreimal in der Referenz. Der erste Lauf des Ports zählt im Test nicht mit, denn er hat die Prüfung ausgelöst. Nach der ersten Hälfte dieser Läufe stand es 0,13; mit nur zwei Läufen des Ports sagt das wenig. Vor der zweiten Hälfte habe ich deshalb festgelegt, was zählt: die vier neuen Läufe gegen alle sechs der Referenz, mittlerer Abstand, Grenze 0,05. Ergebnis: 0,19, beim größten Abstand 0,47. Der Port ist nicht von der Referenz zu unterscheiden.
+
+**INT4, Einzelanfragen:** Der Port stimmt mit den drei Referenzläufen in 31 bis 35 von 61 Antworten überein, die Referenzläufe untereinander in 31 bis 35. Mit Bildern sind es 13 bis 16 von 27 gegen 11 bis 14. Vier Antworten ohne Bilder und eine mit weichen von allen drei Aufnahmen ab, eine weitere verteilt denselben Text anders auf die Ereignisse. Stellt man jeden der vier Läufe den drei anderen gegenüber, sieht es für alle ähnlich aus: Der Port weicht ohne Bilder in 4 Antworten von allen anderen ab, die Referenzläufe in je 3; mit Bildern der Port in einer, die Referenzläufe in 0 bis 2.
+
+### 21.3 Was dabei auffiel
+
+1. **`--disable-log-stats` fehlte.** Der Launcher setzt den Schalter in allen Modi außer `safe`. Der Server des Ports kennt ihn jetzt und zeigt dann wie die Referenz keine Zähler der Engine. Der Lauf auf 1×1M war älter; bei ihm stehen die Zähler nur auf der Seite des Ports.
+2. **Der Schritt wartete auf den vorigen Draft.** Das fand sich beim Messen der CPU-Zeit und steht in §20.3. Es betraf nur die Zeit, nicht die Ergebnisse.
+3. **Auf 2×524K und 3×300K wurden die Slots zu früh frei.** `image_groups.py` hält sie besetzt, bis alle Chats einer Gruppe eingereiht sind. Mit zwei oder drei Slots war `fast` dafür zu schnell, auf beiden Seiten: Drei Läufe brachen in diesem Schritt ab. Die Füllanfragen bekommen jetzt umso mehr Token, je weniger Slots es gibt. Die fehlenden Schritte liefen danach auf beiden Seiten nach.
+4. **Der Bericht zeigte abgebrochene Läufe als bestanden.** Er verglich null Prompts und meldete „PASS“. Jetzt nennt er jeden fehlenden Schritt und fällt durch.
+5. **Mehrere Bild-Chats zugleich hängen am Vorlauf.** Liegt ein Bild aus dem Schritt davor noch im Encoder-Cache, rechnet der Bild-Encoder das nächste allein statt zusammen mit ihm, und die Bits beider ändern sich. Auf 4×262K zerfallen die Referenzläufe deshalb in zwei Klassen: mit den Bild-Chats davor und ohne. Innerhalb einer Klasse sind sie bitgleich, zwischen ihnen weichen 12 von 32 Chats ab. Der Port verhält sich genauso: Mit den Bild-Chats davor ist er gleich der einen Klasse, ohne sie gleich der anderen, je 32/32. Der Bericht vergleicht diese Gruppen jetzt nur noch bei gleichem Vorlauf.
+
+### 21.4 Werkzeuge
+
+- `http_report.sh` nennt fehlende Schritte und lässt bei Bildgruppen Läufe mit anderem Vorlauf aus; `compare.py` lehnt eine leere Aufzeichnung ab.
+- `permutation.py` ist neu: ein Permutationstest über mehrere Läufe beider Seiten, mit dem Abstand aus `spread.py`.
+- `image_groups.py` richtet die Länge der Füllanfragen nach der Zahl der Slots.
+
+### 21.5 Prüfung
+
+Am 2026-12-26 auf ki-rig: 188 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber. Der ganze Satz der 275 GPU-Tests lief zuletzt nach Baustein 16 (§22.6). Seither hat sich im Rust-Code nur der Server geändert (`--disable-log-stats`).
+
+**Noch offen:**
+
+- Geschwindigkeit mit Drafts (Baustein 18).
+- 4×262K und 2×524K startet die Referenz mit DFlash2 auf diesem Rechner nur mit abgeschalteter Startprüfung (§4). Die Parität dort gilt für 399 Blöcke, nicht für volle Kontexte in allen Slots.
+- Verdrängung mit Drafts ist nur auf 4×262K gelaufen.
 
 ## 22. Unterbrochene Graphen (Baustein 16)
 
