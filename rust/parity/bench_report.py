@@ -1,14 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Markdown tables of the runs of run_bench.sh (Phase 5, building block 15).
+"""Markdown tables of the runs of run_bench.sh (Phase 5, building block 15;
+Phase 6, building block 18).
 
 Runs of the same route, side, mode and draft setting count as repeats: their
 samples are pooled. A cell shows the median and, with several samples, the
-range. A failed request, a text that does not continue the prompt's pattern or
-a run without the launcher's four samples ends the report with an error. An
-answer that does not name the shapes of the test card is only noted: that is up
-to the model and the size its route gives pictures.
+range. Where port and reference ran the same setting, a line under the launcher's
+test gives the port's median over the reference's. Runs with a cold start
+(RUSTPORT_COLD=1) only count for the time of the start. A failed request, a
+text that does not continue the prompt's pattern or a run without the
+launcher's four samples ends the report with an error. An answer that does not
+name the shapes of the test card is only noted: that is up to the model and the
+size its route gives pictures.
 
 Usage: bench_report.py <run-dir>...
 """
@@ -23,6 +27,7 @@ LAUNCHER = re.compile(r"(Sample \d/3\.\.\.|32K/512:) prefill ([\d.]+) tok/s, dec
 KV_REFERENCE = re.compile(r"Available KV cache memory: ([\d.]+) GiB")
 KV_PORT = re.compile(r"(\d+) blocks of (\d+) bytes per rank")
 KV_PORT_GROUPS = re.compile(r"blocks per KV-cache group in (\d+) bytes per rank")
+PARALLEL = (("filler", "4 096 / 128, Muster"), ("chat", "kurze Chats / 256"))
 LANES = (
     ("4k", "4 096 / 128"),
     ("32k", "32 768 / 512"),
@@ -71,6 +76,9 @@ def read_run(path: Path) -> dict:
             if not rec.get("image_card_correct", True):
                 print(f"{path}: {rec['label']}: {rec['content_sample']!r}", file=sys.stderr)
             run["requests"].append(rec)
+    run["parallel"] = []
+    if (path / "parallel.jsonl").exists():
+        run["parallel"] = [json.loads(line) for line in (path / "parallel.jsonl").read_text().splitlines()]
     memory, power, clock, heat = {}, [], [], []
     for line in (path / "gpu.csv").read_text().splitlines():
         parts = [p.strip() for p in line.split(",")]
@@ -90,9 +98,28 @@ def read_run(path: Path) -> dict:
 
 def name_of(key: tuple) -> str:
     _, side, mode, draft = key
-    if side == "port":
+    # The port's runs of Phase 5 name no mode: safe was the only one.
+    if side == "port" and mode == "port":
         return "Port"
-    return f"Referenz `{mode}`" + (" mit DFlash2" if draft else "")
+    return f"{'Port' if side == 'port' else 'Referenz'} `{mode}`" + (" mit DFlash2" if draft else "")
+
+
+def against_reference(groups: dict[tuple, list[dict]]) -> None:
+    """The port's medians over the reference's in the launcher's test."""
+    lines = []
+    for (route, side, mode, draft), runs in groups.items():
+        reference = groups.get((route, "reference", mode, draft))
+        if side != "port" or not reference:
+            continue
+        parts = []
+        for name, part, i in (("4K Prefill", slice(0, 3), 0), ("4K Decode", slice(0, 3), 1),
+                              ("32K Prefill", slice(3, 4), 0), ("32K Decode", slice(3, 4), 1)):
+            ours, theirs = (statistics.median(s[i] for run in rs for s in run["launcher"][part])
+                            for rs in (runs, reference))
+            parts.append(f"{name} {100 * (ours / theirs - 1):+.1f} %")
+        lines.append(f"- {route} `{mode}`{' mit DFlash2' if draft else ''}, Port gegen Referenz: {', '.join(parts)}")
+    if lines:
+        print("\n".join(lines) + "\n")
 
 
 def table(head: list[str], rows: list[list[str]]) -> None:
@@ -105,10 +132,12 @@ def table(head: list[str], rows: list[list[str]]) -> None:
 
 def main() -> None:
     groups: dict[tuple, list[dict]] = {}
+    cold: dict[tuple, list[dict]] = {}
     for arg in sys.argv[1:]:
         run = read_run(Path(arg))
-        groups.setdefault((run["route"], run["side"], run["mode"], run["draft"]), []).append(run)
-    if not groups:
+        into = cold if run.get("cold") else groups
+        into.setdefault((run["route"], run["side"], run["mode"], run["draft"]), []).append(run)
+    if not groups and not cold:
         raise SystemExit(__doc__)
 
     print("Leistungstest des Launchers (tok/s):\n")
@@ -124,6 +153,12 @@ def main() -> None:
             for key, runs in groups.items()
         ],
     )
+    against_reference(groups)
+    if cold:
+        print("Kalter Start (s):\n")
+        table(["Route", "Seite", "Läufe", "Start bis /health"],
+              [[key[0], name_of(key), str(len(runs)), cell([run["health_s"] for run in runs], 1)]
+               for key, runs in cold.items()])
     print("Start und Speicher:\n")
     table(
         ["Route", "Seite", "Start bis /health (s)", "KV-Cache je Karte (GiB)", "VRAM-Spitze (MiB)", "RSS (MiB)",
@@ -174,6 +209,32 @@ def main() -> None:
         table(
             ["Route", "Prompt / Ausgabe", "Seite", "n", "TTFT (ms)", "Prefill (tok/s)", "Decode (tok/s)",
              "Server-CPU je Token (ms)"],
+            rows,
+        )
+    rows = []
+    for lane, title in PARALLEL:
+        for key, runs in groups.items():
+            recs = [r for run in runs for r in run["parallel"] if r["lane"] == lane]
+            if not recs:
+                continue
+            rows.append(
+                [
+                    key[0],
+                    title,
+                    name_of(key),
+                    str(recs[0]["slots"]),
+                    str(len(recs)),
+                    cell([r["output_tok_s"] for r in recs], 1),
+                    cell([1000 * t for r in recs for t in r["ttft_s"]], 0),
+                    cell([t for r in recs for t in r["decode_tok_s"] if t], 1),
+                    cell([1000 * r["server_cpu_s"] / r["output_tokens"] for r in recs if r["server_cpu_s"]], 1),
+                ]
+            )
+    if rows:
+        print("Mehrere Anfragen zugleich:\n")
+        table(
+            ["Route", "Prompt / Ausgabe", "Seite", "zugleich", "n", "Ausgabe gesamt (tok/s)", "TTFT (ms)",
+             "Decode je Anfrage (tok/s)", "Server-CPU je Token (ms)"],
             rows,
         )
 
