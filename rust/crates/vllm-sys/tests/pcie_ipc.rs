@@ -11,6 +11,7 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{
@@ -26,6 +27,8 @@ use vllm_sys::{cuda, library, Device, Error, GraphPool, Result, Stream, Tensor};
 const WORLD_SIZE: usize = 2;
 const DEVICES: [i32; WORLD_SIZE] = [0, 1];
 const HIDDEN: i64 = 2048;
+/// Clock cycles to keep a stream busy: more than 0.1 s at up to 2 GHz.
+const BUSY_CYCLES: i64 = 200_000_000;
 
 fn ints(list: &Json) -> Vec<i64> {
     let list = list.as_array().unwrap();
@@ -150,6 +153,23 @@ fn graphs_give_the_bits_of_an_eager_run() {
             assert!(comm.pcie_ipc_all_reduce().unwrap().takes(input)?);
             assert!(tensor_bytes(&chain(&comm, input)?) == *expected, "run {n}");
         }
+        // From another stream an all-reduce waits for the one before it.
+        let side = Stream::from_pool(device, 0)?;
+        let held = {
+            let _current = side.guard()?;
+            cuda::sleep(BUSY_CYCLES)?;
+            comm.all_reduce(&runs[0].1)?
+        };
+        let next = comm.all_reduce(&runs[2].1)?;
+        thread::sleep(Duration::from_millis(20));
+        assert!(!side.query()?, "the device was not busy for long enough");
+        assert!(!Stream::current(device)?.query()?, "overtook the last one");
+        cuda::synchronize(device)?;
+        for (sum, run) in [(&held, &runs[0]), (&next, &runs[2])] {
+            let expected = comm.all_reduce(&run.1)?;
+            assert!(tensor_bytes(sum) == tensor_bytes(&expected), "two streams");
+        }
+
         let pool = GraphPool::new(Stream::from_pool(device, 0)?)?;
         let graphs = comm.graph_capture(group, GraphInputs::Registered, &pool, || {
             rows.iter()

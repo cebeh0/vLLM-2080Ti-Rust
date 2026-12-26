@@ -23,7 +23,9 @@ mod common;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{read_manifest, run_golden_script, scratch_dir, tensor_bytes, tensor_from_file};
+use common::{
+    read_manifest, run_golden_script, scratch_dir, tensor_bytes, tensor_from_file, with_zero_row,
+};
 use half::f16;
 use serde_json::Value as Json;
 use vllm_sys::dist::{
@@ -72,6 +74,12 @@ fn tp2_rank(group: &ProcessGroup, devices: &[i32], manifest: &Json, dir: &Path) 
             "all_gather" => comm
                 .all_gather(&input, case["dim"].as_i64().unwrap())
                 .unwrap(),
+            "sp_all_gather" => comm.sp_all_gather(&input).unwrap(),
+            // The reference pads the rows with zeros, the port's caller does.
+            "sp_reduce_scatter" => match input.sizes().unwrap()[0] % devices.len() as i64 {
+                0 => comm.sp_reduce_scatter(&input).unwrap(),
+                _ => comm.sp_reduce_scatter(&with_zero_row(&input)).unwrap(),
+            },
             other => panic!("{name}: unknown kind {other}"),
         };
         cuda::synchronize(device).unwrap();

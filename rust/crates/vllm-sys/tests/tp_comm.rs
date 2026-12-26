@@ -16,10 +16,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use common::{read_manifest, run_golden_script, scratch_dir, tensor_bytes, tensor_from_file};
+use common::{
+    read_manifest, run_golden_script, scratch_dir, tensor_bytes, tensor_from_file, with_zero_row,
+};
 use serde_json::Value as Json;
 use vllm_sys::dist::{self, run_ranks, test_args, ProcessGroup, TpCommunicator};
-use vllm_sys::{cuda, library, Device, Stream, Tensor};
+use vllm_sys::{cuda, library, Device, Stream};
 
 const WORLD_SIZE: usize = 2;
 const DEVICES: [i32; WORLD_SIZE] = [0, 1];
@@ -143,17 +145,6 @@ fn run_rank(group: &ProcessGroup, manifest: &Json, dir: &Path) -> (Vec<String>, 
         }
     }
     (problems, custom_cases, nccl_cases)
-}
-
-/// `input` with one zero row below it.
-fn with_zero_row(input: &Tensor) -> Tensor {
-    let mut sizes = input.sizes().unwrap();
-    let row = tensor_bytes(input).len() / sizes[0] as usize;
-    let mut bytes = tensor_bytes(input);
-    bytes.resize(bytes.len() + row, 0);
-    sizes[0] += 1;
-    let (dtype, device) = (input.dtype().unwrap(), input.device().unwrap());
-    Tensor::from_bytes(&bytes, &sizes, dtype, device).unwrap()
 }
 
 #[test]

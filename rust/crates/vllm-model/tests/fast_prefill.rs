@@ -66,7 +66,16 @@ fn check_attention(
     let name = case["name"].as_str().unwrap();
     let device = Device::Cuda(0);
     let get = |key: &str| golden_tensor(dir, &case["tensors"][key], device);
-    let pages = get("pages");
+    let mut pages = get("pages");
+    let short = case["short"].as_bool().unwrap();
+    if short {
+        // A block of NaNs behind the others. An invalid page of the table is
+        // clamped to it, and nothing of it may reach the output.
+        let mut sizes = pages.sizes().unwrap();
+        sizes[0] = 1;
+        let nans = ops::full(&sizes, 255.0, DType::U8, device).unwrap();
+        pages = ops::cat(&[&pages, &nans], 0).unwrap();
+    }
     let half = pages.sizes().unwrap()[3] / 2;
     let (k_cache, v_cache) = (
         ops::narrow(&pages, 3, 0, half).unwrap(),
@@ -102,7 +111,6 @@ fn check_attention(
     let output = ops::zeros(&q.sizes().unwrap(), DType::F16, device).unwrap();
     let gate = get("output_gate");
     let context = int(&case["context_length"]);
-    let short = case["short"].as_bool().unwrap();
     let mut problems = Vec::new();
     if short {
         if !is_short_prefill(&a, context).unwrap() {

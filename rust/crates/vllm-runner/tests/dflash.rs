@@ -33,7 +33,8 @@ mod common;
 mod support;
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -242,13 +243,58 @@ fn with_draft_model<R>(
             num_drafts: NUM_SPEC,
         },
         caches,
-    )?;
+    )?
+    .for_graphs(&rt)?;
     f(
         &rt,
         &comm,
         &model,
         kv.layout().table_width_of(group_id) as i64,
     )
+}
+
+/// The graph of the draft model follows eight tokens of each request. In a
+/// step with fewer, the rows behind them still hold tokens of the step before,
+/// whose places in the KV cache may belong to others by now: they must not be
+/// written again.
+#[test]
+fn a_graph_writes_no_rows_behind_a_short_step() {
+    let name = "a_graph_writes_no_rows_behind_a_short_step";
+    let _gpus = support::gpus();
+    run_ranks(WORLD, &test_args(name), |group| {
+        load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+        let rank = group.rank();
+        with_draft_model(group, &SEVERAL, |rt, _, model, table_width| {
+            let mut dumps = DraftDumps::default();
+            let slots_of = |step: &TargetStep<'_>, rows: Range<usize>| -> Result<Vec<i64>> {
+                model.prepare_graph(rt, step)?;
+                Ok(model.inputs().context_slots.to_vec::<i64>()?[rows].to_vec())
+            };
+            // Steps whose last tokens a shorter one leaves behind its own.
+            let mut left = 0;
+            for k in recorded_steps(SEVERAL.tape, "draft-short", rank) {
+                let step = format!("step{k}.sample");
+                dumps.begin(
+                    format!("rank {rank} step{k}"),
+                    common::StepDumps::open_in(SEVERAL.tape, "draft-short", rank, &step),
+                );
+                let mut recorded = Recorded::read(&dumps, model, table_width, rt.device())?;
+                if recorded.num_tokens.iter().any(|&n| n != NUM_SPEC + 1) {
+                    continue;
+                }
+                let tokens = recorded.step().total_tokens() as usize;
+                let behind = tokens - 3..tokens;
+                let whole = slots_of(&recorded.step(), behind.clone())?;
+                left += usize::from(whole.iter().all(|&slot| slot >= 0));
+                recorded.shorten(3)?;
+                let short = slots_of(&recorded.step(), behind)?;
+                assert_eq!(short, [-1; 3], "step{k}, before {whole:?}");
+            }
+            assert!(left > 0, "no step stored its last tokens");
+            Ok(())
+        })
+    })
+    .unwrap();
 }
 
 /// What the replay met, to check that the run covers what it is for.
@@ -329,6 +375,104 @@ fn with_width(table: &Tensor, width: i64) -> Result<Tensor> {
     ops::cat(&[table, &rest], 1)
 }
 
+/// A recorded step of the target.
+struct Recorded {
+    num_tokens: Vec<i64>,
+    aux_hidden_states: Vec<Tensor>,
+    /// The other inputs, by the names of the dump.
+    given: HashMap<&'static str, Tensor>,
+}
+
+impl Recorded {
+    fn read(
+        dumps: &DraftDumps,
+        model: &DraftModel<'_>,
+        table_width: i64,
+        device: Device,
+    ) -> Result<Self> {
+        let (inputs, hidden) = (dumps.file("draft.inputs"), dumps.file("draft.combine"));
+        let read = |key: &str| common::dump_tensor(&inputs, &format!("in.{key}"), device);
+        let width = model.config().hidden_size;
+        let joined = common::dump_tensor(&hidden, "in.hidden_states", device);
+        let aux = model.config().target_layer_ids.len() as i64;
+        let aux_hidden_states = (0..aux)
+            .map(|i| ops::contiguous(&ops::narrow(&joined, 1, i * width, width)?))
+            .collect::<Result<Vec<_>>>()?;
+        let num_tokens = read("num_scheduled_tokens")
+            .to_vec::<i32>()?
+            .into_iter()
+            .map(i64::from)
+            .collect();
+        let mut given: HashMap<_, _> = [
+            "positions",
+            "query_start_loc",
+            "idx_mapping",
+            "num_sampled",
+            "num_rejected",
+            "last_sampled",
+            "next_prefill_tokens",
+            "temperature",
+            "seeds",
+        ]
+        .into_iter()
+        .map(|key| (key, read(key)))
+        .collect();
+        given.insert(
+            "block_table",
+            with_width(&read("block_table"), table_width)?,
+        );
+        Ok(Self {
+            num_tokens,
+            aux_hidden_states,
+            given,
+        })
+    }
+
+    /// Takes `n` tokens from the last request, as if it had come with fewer
+    /// drafts and kept none of them.
+    fn shorten(&mut self, n: i64) -> Result<()> {
+        let last = self.num_tokens.len() - 1;
+        self.num_tokens[last] -= n;
+        let (total, of_last) = (self.num_tokens.iter().sum(), self.num_tokens[last]);
+        let first = |t: &Tensor| ops::contiguous(&ops::narrow(t, 0, 0, total)?);
+        for hidden in &mut self.aux_hidden_states {
+            *hidden = first(hidden)?;
+        }
+        let positions = first(&self.given["positions"])?;
+        self.given.insert("positions", positions);
+        let as_i32 = |v: i64| i32::try_from(v).unwrap();
+        let starts = &self.given["query_start_loc"];
+        let mut values = starts.to_vec::<i32>()?;
+        for start in &mut values {
+            *start = (*start).min(as_i32(total));
+        }
+        starts.write(&values)?;
+        for (key, value) in [("num_sampled", 1), ("num_rejected", as_i32(of_last) - 1)] {
+            let mut counts = self.given[key].to_vec::<i32>()?;
+            counts[last] = value;
+            self.given[key].write(&counts)?;
+        }
+        Ok(())
+    }
+
+    fn step(&self) -> TargetStep<'_> {
+        TargetStep {
+            num_tokens: &self.num_tokens,
+            aux_hidden_states: &self.aux_hidden_states,
+            positions: &self.given["positions"],
+            query_start_loc: &self.given["query_start_loc"],
+            idx_mapping: &self.given["idx_mapping"],
+            num_sampled: &self.given["num_sampled"],
+            num_rejected: &self.given["num_rejected"],
+            last_sampled: &self.given["last_sampled"],
+            next_prefill_tokens: &self.given["next_prefill_tokens"],
+            temperature: &self.given["temperature"],
+            seeds: &self.given["seeds"],
+            block_table: &self.given["block_table"],
+        }
+    }
+}
+
 /// Gives the draft model a recorded step of the target and compares what it
 /// does.
 fn replay_step(
@@ -339,56 +483,30 @@ fn replay_step(
     dumps: &RefCell<DraftDumps>,
     covered: &mut Covered,
 ) -> Result<()> {
-    let (inputs, hidden, drafts) = {
+    let (recorded, drafts) = {
         let dumps = dumps.borrow();
-        let hidden = dumps.file("draft.combine");
-        (dumps.file("draft.inputs"), hidden, dumps.has("draft.model"))
+        let recorded = Recorded::read(&dumps, model, table_width, rt.device())?;
+        (recorded, dumps.has("draft.model"))
     };
-    let device = rt.device();
-    let given = |key: &str| common::dump_tensor(&inputs, &format!("in.{key}"), device);
-    let width = model.config().hidden_size;
-    let joined = common::dump_tensor(&hidden, "in.hidden_states", device);
-    let aux = model.config().target_layer_ids.len() as i64;
-    let aux_hidden_states = (0..aux)
-        .map(|i| ops::contiguous(&ops::narrow(&joined, 1, i * width, width)?))
-        .collect::<Result<Vec<_>>>()?;
-    let num_tokens: Vec<i64> = given("num_scheduled_tokens")
-        .to_vec::<i32>()?
-        .into_iter()
-        .map(i64::from)
-        .collect();
-    let (num_sampled, num_rejected) = (given("num_sampled"), given("num_rejected"));
-    let block_table = with_width(&given("block_table"), table_width)?;
+    let step = recorded.step();
+    let num_tokens = step.num_tokens;
 
-    let sampled = num_sampled.to_vec::<i32>()?;
+    let sampled = step.num_sampled.to_vec::<i32>()?;
     covered.steps += 1;
     covered.most_requests = covered.most_requests.max(num_tokens.len());
     covered.in_prompt += sampled.iter().filter(|&&n| n == 0).count();
-    for (i, &rejected) in num_rejected.to_vec::<i32>()?.iter().enumerate() {
+    for (i, &rejected) in step.num_rejected.to_vec::<i32>()?.iter().enumerate() {
         if num_tokens[i] == NUM_SPEC + 1 {
             covered.rejected.insert(rejected);
         }
     }
-    covered.behind_window += block_table
+    covered.behind_window += step
+        .block_table
         .to_vec::<i32>()?
         .chunks(table_width as usize)
         .filter(|row| row[0] == 0 && row.iter().any(|&b| b != 0))
         .count();
 
-    let step = TargetStep {
-        num_tokens: &num_tokens,
-        aux_hidden_states: &aux_hidden_states,
-        positions: &given("positions"),
-        query_start_loc: &given("query_start_loc"),
-        idx_mapping: &given("idx_mapping"),
-        num_sampled: &num_sampled,
-        num_rejected: &num_rejected,
-        last_sampled: &given("last_sampled"),
-        next_prefill_tokens: &given("next_prefill_tokens"),
-        temperature: &given("temperature"),
-        seeds: &given("seeds"),
-        block_table: &block_table,
-    };
     if drafts {
         let tokens = model.propose(rt, comm, &step)?;
         dumps.borrow_mut().observe("draft.propose", &[&tokens]);

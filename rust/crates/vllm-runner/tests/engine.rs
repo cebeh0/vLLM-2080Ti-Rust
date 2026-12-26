@@ -1375,6 +1375,9 @@ enum Profiled {
     Graphs(Mode),
 }
 
+/// The GiB that the graphs of a route take at most (measured: up to 0.33).
+const MOST_FOR_GRAPHS: f64 = 0.35;
+
 /// Every route is measured in processes of its own, as a server does it: what
 /// the kernels of a route keep on the device stays until the process ends.
 fn measured_blocks(name: &str, what: Profiled) {
@@ -1451,6 +1454,11 @@ fn measured_blocks(name: &str, what: Profiled) {
                 let graphs = sizing.profile.as_ref().map_or(0, |p| p.graphs);
                 assert_eq!(runner.has_graphs(), mode != Mode::Safe);
                 assert_eq!(graphs > 0, mode != Mode::Safe, "{graphs} bytes");
+                // All graphs of a rank share their memory. Of graphs that keep
+                // what their steps handed on, those of four requests take
+                // 0.44 GiB instead of 0.24.
+                let in_gib = graphs as f64 / GIB;
+                assert!(in_gib <= MOST_FOR_GRAPHS, "{in_gib:.3} GiB for graphs");
                 let KvPlan::Shared { num_blocks } = sizing.plan else {
                     return Err(Error::new("a measured pool that is not shared"));
                 };

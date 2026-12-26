@@ -171,6 +171,11 @@ fn capture_sizes(step: i64, max_num_batched_tokens: i64) -> Vec<i64> {
         .collect()
 }
 
+/// `is_padding`: which of `rows` rows no token of the step takes.
+fn padding_mask(num_tokens: i64, rows: i64) -> Vec<u8> {
+    (0..rows).map(|row| u8::from(row >= num_tokens)).collect()
+}
+
 /// One sampled position as the port's sampler saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepRecord {
@@ -1668,12 +1673,13 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 // What earlier steps left behind the tokens stands for no
                 // token: the MoE leaves these rows out, and no other row
                 // reads them.
-                let is_padding: Vec<u8> =
-                    (0..rows).map(|row| u8::from(row >= num_tokens)).collect();
                 (
                     self.embeds.with_rows(&embeds, rows)?,
                     self.rope.front(rows)?,
-                    Some(self.padding.put_bytes(&is_padding, &[rows])?),
+                    Some(
+                        self.padding
+                            .put_bytes(&padding_mask(num_tokens, rows), &[rows])?,
+                    ),
                 )
             }
             _ => (embeds, positions, None),
@@ -2064,6 +2070,14 @@ mod tests {
         // very-long-64k: the last two chunks.
         assert_eq!(schedule(64_029, 57_344, 4096), 4096);
         assert_eq!(schedule(64_029, 61_440, 4096), 2589);
+    }
+
+    /// The outputs of a step do not show a wrong mask: every row is computed
+    /// by itself, also by the experts.
+    #[test]
+    fn rows_behind_the_tokens_are_padding() {
+        assert_eq!(padding_mask(5, 8), [0, 0, 0, 0, 0, 1, 1, 1]);
+        assert_eq!(padding_mask(8, 8), [0; 8]);
     }
 
     #[test]

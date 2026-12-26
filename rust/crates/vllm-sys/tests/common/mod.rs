@@ -270,6 +270,17 @@ pub fn tensor_bytes(t: &Tensor) -> Vec<u8> {
     }
 }
 
+/// `input` with one zero row below it.
+pub fn with_zero_row(input: &Tensor) -> Tensor {
+    let mut sizes = input.sizes().unwrap();
+    let row = tensor_bytes(input).len() / sizes[0] as usize;
+    let mut bytes = tensor_bytes(input);
+    bytes.resize(bytes.len() + row, 0);
+    sizes[0] += 1;
+    let (dtype, device) = (input.dtype().unwrap(), input.device().unwrap());
+    Tensor::from_bytes(&bytes, &sizes, dtype, device).unwrap()
+}
+
 /// Golden data are only meaningful if the reference computed real values:
 /// no NaN and no +Inf. -Inf is allowed: it is the log-sum-exp of an empty
 /// split (QSA with NUM_SPLITS > 1 and fewer tiles than splits) and the value
