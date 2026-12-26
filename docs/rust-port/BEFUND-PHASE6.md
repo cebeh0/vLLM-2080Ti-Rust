@@ -1253,7 +1253,7 @@ Zwei Stellen habe ich mit weiteren Läufen nachgeprüft. Was als bestanden gilt,
 
 ### 23.4 Prüfung
 
-Der Rust-Code ist seit der Prüfung in §21.5 unverändert; dort bestanden am selben Tag 188 Tests ohne GPU, `clippy -D warnings` und `fmt --check`. Alle Läufe dieses Abschnitts stammen vom 2026-12-26 und endeten ohne Fehler.
+Der Rust-Code ist seit der Prüfung in §21.5 unverändert; dort bestanden am selben Tag 188 Tests ohne GPU, `clippy -D warnings` und `fmt --check`. Alle Läufe dieses Abschnitts stammen vom 2026-12-26 und endeten ohne Fehler. Danach lief auf demselben Stand der ganze Satz der GPU-Tests in einem Durchgang: 275 bestanden, keiner übersprungen.
 
 **Noch offen:**
 
