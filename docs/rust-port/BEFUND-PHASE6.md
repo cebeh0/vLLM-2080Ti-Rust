@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-26. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15, Baustein 10 (Schritt mit festen Adressen) in §16, Baustein 11 (volle Graphen) in §17. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-26. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15, Baustein 10 (Schritt mit festen Adressen) in §16, Baustein 11 (volle Graphen) in §17, Baustein 12 (Prefill-Wege von `fast`) in §18, Baustein 13 (All-Reduce über PCIe-IPC) in §19, Baustein 14 (Warten ohne Dauerlast) in §20, Baustein 15 (Parität in `fast`) in §21, Baustein 16 (unterbrochene Graphen) in §22. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -862,7 +862,7 @@ Der Test verlangt außerdem, dass in den Schritten mit Graph kein Modul des Mode
 
 ### 17.4 Speicher und Blockzahl
 
-Gemessen beim Start mit `GPU_UTIL` 0,95 und den Bildeinstellungen des Profils, ohne die Prefill-Wege aus Baustein 12. Die Werte der Referenz stammen aus §4.
+Gemessen beim Start mit `GPU_UTIL` 0,95 und den Bildeinstellungen des Profils, ohne die Prefill-Wege aus Baustein 12. Die Werte der Referenz stammen aus §4. Die heute gültigen Blockzahlen aller Modi stehen in §22.4.
 
 | Route | nötige Blöcke | Port in `fast` | Referenz in `fast` | für Graphen reserviert, Port / Referenz |
 |---|---|---|---|---|
@@ -893,4 +893,182 @@ Am 2026-12-26 auf ki-rig: 249 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`
 
 - Die Prefill-Wege von `fast` (Baustein 12) und der All-Reduce über PCIe-IPC (Baustein 13).
 - Drafts und Blockauswahl gegen die Referenz in `fast` (Baustein 12 und 15).
+- Geschwindigkeit ist nicht gemessen (Baustein 18).
+
+## 18. Prefill-Wege von `fast` (Baustein 12)
+
+**Ergebnis:** Der Port rechnet Prefills in `fast` auf denselben Wegen wie die Referenz: kurzer Prefill, WMMA-Kernel des Forks, Indexer über cuBLAS und Sequenzparallelität der Hyper-Connections. Aufnahmen der Referenz aus `fast` sind auf 4×262K, 1×1M und NVFP4-KV bitgleich nachgespielt, einschließlich der Drafts.
+
+### 18.1 Was neu ist
+
+| Weg | Bedingung in der Referenz | im Port |
+|---|---|---|
+| Kurzer Prefill: dichte Scores aus `torch.mm`, auf die gewählten Token maskiert | ein Prefill allein im Schritt, mehr als 32 Zeilen, Kontext bis 4 096 Token | `vllm-model/src/qsa_prefill.rs`, `short_prefill` |
+| WMMA-Kernel des Forks (`qsa_attn_wmma_launch`) | jeder andere Schritt, in dem eine Anfrage mehr als 8 Token bringt | `launch_paged_wmma` |
+| Blockbewertung des Indexers über cuBLAS, geteilt über die Ränge | Prefill mit einem Kontext ab 16 384 Token, nicht im Graphen | `qsa.rs`, `prefill_logits_cublas` |
+| Sequenzparallelität (`--enable-hc-sp`): Jeder Rang hält nur seinen Anteil der Hyper-Connection-Zeilen | Schritt mit mehr als 128 Token | `sequence_parallel.rs`, `SharedRows` |
+
+- Der Launcher schaltet diese Wege nur in `fast` ein (`QWEN4_SM75_TUNING=1`, `--enable-hc-sp`). In `normal` und `aggressive` gibt es sie nicht. Der Port hält das je Route in `Route::sm75_tuning` fest.
+- Das gilt für alle sechs Routen, auch für INT4 und NVFP4-KV (`launcher.sh` der Referenz, v0.3.5-post8, Zeilen 5309 bis 5333). [INVENTORY.md](INVENTORY.md) nannte die beiden nicht und ist ergänzt.
+- Das Draft-Modell nutzt die Sequenzparallelität auch in der Referenz nicht.
+- Der WMMA-Kernel ist die Bibliothek aus dem Referenz-Image, über FFI aufgerufen. Neu geschrieben ist kein Kernel.
+
+### 18.2 Prüfung
+
+- **Einzelne Funktionen** (`vllm-model/tests/fast_prefill.rs`, Golden `p6-fast-prefill`): kurzer Prefill und WMMA-Kernel mit 1 bis 64 Teilen in beiden KV-Formaten, cuBLAS-Bewertung ganz und in den Anteilen eines Rangs, die Tabelle der Bytewerte. Alles bitgleich.
+- **Kollektive** (`vllm-sys/tests/tp_comm.rs`): Reduce-Scatter und All-Gather der Sequenzparallelität gegen die Referenz.
+- **Ganze Schritte** (`vllm-runner/tests/drafts.rs`, `fast_steps_of_…`): Aufnahmen der Referenz aus `fast` auf 4×262K, 1×1M und NVFP4-KV. Der Port spielt sie mit Graphen nach und vergleicht Token, Logprobs, Zustände, Drafts und Annahmen. Der Test prüft zu jedem Schritt auch, welche der drei QSA-Wege gelaufen sind.
+
+### 18.3 Was dabei auffiel
+
+1. **Der WMMA-Kernel war zuerst nicht registriert.** Seine Bibliothek lädt im Port jetzt der erste Prefill in `fast`, einmal je Prozess.
+2. **Die Tabelle der NVFP4-Bytewerte muss auf der CPU entstehen,** wie in der Referenz. Eine GPU wandelt NaN in andere Bits um.
+3. **BF16 im Reduce-Scatter gibt es auf SM 7.5 nicht.** Das Modul `_C_custom_ar` des Images hat dafür keinen Kernel. Die Route braucht nur FP16 und FP32; mehr nimmt auch der Port nicht an.
+4. **Ein Prozess je Route für die Speichermessung.** Der Speichertest maß bisher vier Routen nacheinander im selben Prozess. Was die Kernel einer Route auf der Karte belegen, bleibt aber bis zum Prozessende liegen, und der zweite Aufbau von PCIe-IPC scheitert ganz (§19.3). Jede Route läuft jetzt in eigenen Prozessen, wie im Server. Die gültigen Blockzahlen aller Modi stehen in §22.4; die Tabelle in §17.4 ist der Stand vor den Prefill-Wegen.
+
+### 18.4 Eingebaute Fehler
+
+Zwölf Fehler, jeder einzeln eingebaut, dazu die unveränderten Quellen als Gegenprobe. Zehn fielen sofort auf: vertauschte Anteile der Ränge, verschobene Grenzen der vier Wege, ein nicht gestarteter WMMA-Kernel, eine zu kleine Kachel und stehen gebliebene negative Werte bei cuBLAS, die auf der GPU gewandelte Bytetabelle, ein Draft, der den Kontext hinter dem Graphen übergeht. Zwei zuerst nicht:
+
+| Zuerst nicht bemerkt | fällt jetzt auf in |
+|---|---|
+| Der kurze Prefill liest ungültige Seiten | dem Einzeltest. Ungültige Seiten zeigen auf den letzten Block des Pools, und der enthielt im Golden harmlose Werte; der Test hängt jetzt einen Block aus NaN an |
+| Hinter einem kürzeren Schritt behält der Graph des Drafts die Plätze des vorigen | einem neuen Test mit gekürzten Schritten. In den Aufnahmen kommt kein solcher Schritt vor, bei dem es Folgen hätte |
+
+## 19. All-Reduce über PCIe-IPC (Baustein 13)
+
+**Ergebnis:** In `fast` läuft der All-Reduce der FP16-Zustände über FlashInfers PCIe-IPC-Kernel, im Graphen und in Schritten mit wenigen Zeilen ohne Graph. Die Summen sind bitgleich zu denen der Referenz.
+
+### 19.1 Was neu ist
+
+- **`vllm_sys::pcie_ipc`:** Jeder Rang hält einen Puffer, den der andere über CUDA-IPC eingeblendet hat. Der Kernel schreibt die eigenen Werte in den Puffer der Gegenseite, wartet auf deren Werte im eigenen und addiert. Der Kernel stammt unverändert aus FlashInfer 0.7.3 im Referenz-Image.
+- **Reihenfolge der Backends** wie in der Referenz: PCIe-IPC, dann Custom-All-Reduce, dann NCCL. PCIe-IPC nimmt nur zweidimensionale FP16-Tensoren mit der Breite des Modells, bis zur Zeilenzahl des größten Graphen.
+- **Tuning beim Start:** Raster und Blockgröße des Kernels ändern nur die Zeit, nicht das Ergebnis. Die Referenz misst sie je Zeilenzahl der Graphen, der Port ebenso. Die gewählten Werte schwanken in der Referenz von Lauf zu Lauf; der Port misst deshalb bei jedem Start neu und legt keine Datei an. Für die vier Größen von 4×262K dauert das 0,19 s.
+- **Nur zwei Ränge.** Die Varianten für vier und acht GPUs samt Blick auf die PCIe-Topologie fehlen; sie gehören zu Teil E.
+- Der abgeleitete Code nennt FlashInfer (Apache-2.0) im Kopf.
+
+### 19.2 Prüfung
+
+- `vllm-sys/tests/pcie_ipc.rs`: Summen gegen die Referenzrechnung, mit und ohne Graph, dazu die Grenzen (Breite, Typ, Größe), an denen das Backend ablehnt.
+- Die Aufnahmen aus `fast` (§18.2) laufen über dieses Backend. Der Test verlangt, dass es in `fast` an erster Stelle steht und sonst nicht vorkommt.
+- Vorzeichen von Nullen können anders ausfallen als beim Custom-All-Reduce. In der Referenz ist es ebenso.
+
+### 19.3 Grenze: einmal je Prozess
+
+Die Einblendung des fremden Puffers bleibt bis zum Prozessende bestehen, denn `_C_custom_ar` hat keinen Aufruf, der sie schließt. Baut derselbe Prozess den Weg ein zweites Mal auf, scheitert er mit „resource already mapped“. In der Referenz ist es ebenso. Ein Server baut ihn einmal beim Start auf; betroffen war nur ein Test (§18.3).
+
+### 19.4 Eingebaute Fehler
+
+Drei Fehler, jeder einzeln eingebaut. Ohne den neuen Weg und mit zu großen Tensoren fallen die Tests sofort auf. Der dritte zuerst nicht: Ein All-Reduce, der nicht auf den vorigen wartet, blieb unbemerkt, weil der Test nur einen Strom benutzte. Er startet jetzt zwei All-Reduces auf verschiedenen Strömen und prüft, dass der zweite wartet.
+
+## 20. Warten ohne Dauerlast (Baustein 14)
+
+**Ergebnis:** In `fast` braucht der Port 1,29 ms CPU je Token, die Referenz unter derselben Last 18,11 ms, also rund ein Vierzehntel. Das Ziel aus dem Plan, höchstens die Hälfte, ist für diese Last erreicht. Die Schritte dauern gleich lang (Median 17,57 gegen 17,60 ms).
+
+### 20.1 Messung
+
+`rust/parity/cpu_profile.py` schickt eine Anfrage als Strom an einen laufenden Server und liest vorher und nachher die CPU-Zeit jedes Threads aus `/proc`. Gemessen am 2026-12-26 auf ki-rig: 1×1M, NVFP4 mit FP8-KV, DFlash2, eine Anfrage mit 512 Token Ausgabe, Median aus drei Läufen, Port und Referenz direkt nacheinander. In `fast` braucht die Anfrage auf beiden Seiten 172 Schritte, also rund drei Token je Schritt.
+
+| | CPU je Token | CPU je Schritt | belegte Kerne | Median je Schritt |
+|---|---|---|---|---|
+| Referenz `fast` | 18,11 ms | 53,6 ms | 3,05 | 17,60 ms |
+| Port `fast` | 1,29 ms | 3,8 ms | 0,22 | 17,57 ms |
+| Port `fast` vor der Änderung aus §20.3 | 2,55 ms | 7,6 ms | 0,42 | 17,71 ms |
+| Port `safe` | 15,47 ms | 49,2 ms | 1,94 | 25,27 ms |
+
+- **Referenz:** Engine und beide Worker warten aktiv und belegen je einen Kern. Je Token ist das umso teurer, je weniger Drafts angenommen werden. Die 7,04 ms aus [BASELINE.md](BASELINE.md) gelten für eine Last mit rund acht Token je Schritt.
+- **Port `safe`:** Ohne Graphen startet jeder Rang alle Kernel einzeln und belegt damit einen ganzen Kern. Daran ändert anderes Warten nichts.
+- Das ist kein Leistungstest. Durchsatz und die Zielwerte bei der Last aus BASELINE.md misst Baustein 18.
+
+### 20.2 Wo der Port wartet
+
+| Stelle | Art |
+|---|---|
+| Token und Logprobs eines Schritts (`HostCopy`) | blockierendes Event, seit Phase 5 |
+| Rang 1 auf den Plan von Rang 0 | blockierendes Lesen vom Socket, seit Phase 5 |
+| N-Gramm-Ids vor dem Lesen der PLE-Zeilen | **neu:** Kopie in gepinnten Speicher und blockierendes Event (`Runtime::launched`) statt der wartenden Kopie von libtorch |
+
+### 20.3 Gefunden: Der Schritt wartete auf den vorigen Draft
+
+Zeitmarken im Schritt zeigten, dass der Host in `fast` 2,4 ms vor den Eingaben des nächsten Schritts stand, so lange, wie der Draft auf der GPU rechnet. Der Port kopierte die Werte der Sampling-Parameter blockierend (`SlotValues::upload`), und libtorch wartet dabei aktiv. Die Referenz schreibt sie ohne Warten in gemappten Speicher.
+
+- **Folge:** Erst nach dem Draft bereitete der Host den nächsten Schritt vor. Die GPU stand 0,45 ms leer, bis die N-Gramm-Ids kamen.
+- **Behoben:** Was ein Schritt vom Host mitbringt, geht jetzt über `Tensor::from_slice_async` und `Tensor::write`, also über gepinnten Speicher und ohne Warten. Die Lücke schrumpft auf 0,11 ms, die CPU-Zeit je Schritt halbiert sich.
+- **Test:** `vllm-runner/tests/drafts.rs` hält die GPU vor jedem Schritt etwa 40 ms beschäftigt und verlangt, dass der Host die Einbettung trotzdem vorher startet. Mit der alten Kopie fällt er im zweiten Schritt auf.
+
+## 21. Parität in `fast` (Baustein 15)
+
+Die Läufe laufen noch.
+
+## 22. Unterbrochene Graphen (Baustein 16)
+
+**Ergebnis:** Der Port nimmt die unterbrochenen Graphen von `normal` und `aggressive` auf und spielt sie ab: 42 Teilgraphen je Größe, dazwischen laufen GDN, QSA und die Faltung der N-Gramm-Schicht ohne Graph. Aufnahmen der Referenz aus beiden Modi sind bitgleich nachgespielt, auch aufgefüllte Schritte.
+
+### 22.1 Welcher Schritt in welchem Graphen läuft
+
+| Schritt | `normal` | `aggressive` |
+|---|---|---|
+| alle Anfragen prüfen ihre sieben Drafts | unterbrochener Graph | voller Graph |
+| anderer Schritt mit bis zu 16 Token je möglicher Anfrage | unterbrochener Graph | unterbrochener Graph |
+| längerer Schritt | ohne Graph | ohne Graph |
+| Draft-Modell | ohne Graph | voller Graph |
+
+- **Größen** wie in der Referenz (`_set_cudagraph_sizes`): 1, 2, 4, dann in Achterschritten bis 16 Token je möglicher Anfrage, also 5 Graphen auf 1×1M und 11 auf 4×262K. Ein Schritt nimmt den kleinsten, der reicht, und füllt auf.
+- **Auffüllen:** In den Zeilen hinter dem Schritt bleibt stehen, was frühere Schritte dort hinterlassen haben. Die MoE-Schichten lassen sie über die Maske `is_padding` aus, die Kerne an den Bruchstellen sehen nur die echten Zeilen, und die Ausgabe wird auf sie gekürzt. In allen anderen Schichten rechnet jede Zeile für sich.
+
+### 22.2 Was neu ist
+
+- **Kerne** (`vllm-model/src/cores.rs`): Was an den Bruchstellen läuft, ist im Port ein eigener Schritt, der seine Eingaben von festen Adressen liest und seine Ausgabe dorthin schreibt. Ohne Graph läuft derselbe Code.
+- **Aufnahme in Teilen** (`DecoderModel::forward_in_pieces`, `vllm_sys::GraphPool::pieces`): Der Pool behält den Speicher über alle Teile hinweg. Was ein Teil an den nächsten Kern oder Teil weitergibt, bleibt als Alias ohne Besitz erreichbar, wie `weak_ref_tensors` in der Referenz.
+- **Reihenfolge der Aufnahme** wie in der Referenz: erst die unterbrochenen Graphen vom größten zum kleinsten, dann die vollen, dann der Draft, alle in einem Pool.
+- **Speicher:** Die Messung aus §17.1 zählt die unterbrochenen Graphen mit.
+- `rustport-server` und `rustport-engine` nehmen `--mode normal` und `--mode aggressive`.
+
+### 22.3 Prüfung
+
+- **Graphen in Teilen** (`vllm-sys/tests/cuda_graph.rs`): Aufnahme mit Bruchstellen und Abspielen gegen dieselbe Rechnung ohne Graph.
+- **Ganze Schritte** (`vllm-runner/tests/drafts.rs`): Aufnahmen der Referenz aus beiden Modi auf 4×262K und 1×1M, nachgespielt mit Graphen und ohne. Token, Logprobs, Zustände, Drafts und Annahmen sind bitgleich. Der Test hält auch fest, welcher Schritt in welchem Graphen lief:
+
+| Aufnahme | Schritte in unterbrochenen Graphen, nach Größe |
+|---|---|
+| `normal`, 4×262K | 8: 35, 16: 18, 24: 7, 32: 4, 40: 1, 48: 1, 56: 1 |
+| `normal`, 1×1M | 8: 33 |
+| `aggressive`, 1×1M | keine; 32 Schritte im vollen Graphen |
+
+- **Ausfall** (`vllm-runner/tests/failures.rs`): Scheitert ein Rang zwischen zwei Graphen, enden beide.
+
+### 22.4 Speicher und Blockzahl in allen Modi
+
+Mit DFlash2, `GPU_UTIL` 0,95 und den Bildeinstellungen des Profils, jede Route in eigenen Prozessen gemessen (`vllm-runner/tests/engine.rs`). Port / Referenz (§4):
+
+| Route | nötig | `safe` | `fast` | `normal` | `aggressive` |
+|---|---|---|---|---|---|
+| 1×1M | 499 | 554 / 538 | 548 / 538 | 543 / 527 | 542 / 520 |
+| 2×524K | 542 | 554 / 539 | 546 / 537 | 540 / 508 | 537 / 500 |
+| 3×300K | 522 | 554 / 539 | 545 / 536 | 537 / 505 | 533 / 496 |
+| 4×262K | 628 | 552 / 538 | 525 / 520 | 533 / 499 | 527 / 492 |
+
+- **2×524K** startet im Port in `safe` und `fast`; in `normal` fehlen 2 Blöcke, in `aggressive` 5. Die Referenz startet die Route in keinem Modus.
+- **3×300K** startet im Port in allen Modi, in der Referenz nur in `safe` und `fast`.
+- **4×262K** startet auf beiden Seiten in keinem Modus.
+- Für die Graphen gehen 0,08 bis 0,33 GiB ab. Nach dem Start sind je Karte 0,47 bis 0,72 GiB frei. Der Start dauert 18 bis 20 s.
+
+### 22.5 Eingebaute Fehler
+
+Sechs Fehler, jeder einzeln eingebaut. Vier fielen sofort auf: ein zu großer Graph, falsche Positionen, ein fehlender letzter Teil, übergangene volle Graphen in `aggressive`. Zwei zuerst nicht:
+
+| Zuerst nicht bemerkt | fällt jetzt auf in |
+|---|---|
+| Keine Zeile gilt als aufgefüllt | einem neuen Unit-Test der Maske. Die Ausgabe der echten Zeilen ändert sich nicht, denn jede rechnet für sich |
+| Die Eingaben der Kerne bleiben während der Aufnahme belegt | der Speichermessung, die jetzt eine Obergrenze von 0,35 GiB für die Graphen verlangt. Der Fehler kostet nur Speicher: auf 4×262K in `normal` 0,44 statt 0,24 GiB |
+
+### 22.6 Prüfung
+
+Am 2026-12-26 auf ki-rig, für die Bausteine 12 bis 14 und 16 zusammen: 275 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 187 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber.
+
+Im ganzen Lauf bestanden zuerst 274 der 275 GPU-Tests. Der Test der simulierten TP-Gruppe (`vllm-sys/tests/sim_tp.rs`) kannte die Fälle der Sequenzparallelität nicht, die Baustein 12 der Referenzrechnung hinzugefügt hat. Er prüft sie jetzt mit und besteht; dafür liefen danach die vier Testprogramme der Kollektive noch einmal, nicht der ganze Satz.
+
+**Noch offen:**
+
+- Parität in `normal` und `aggressive` (Baustein 17).
 - Geschwindigkeit ist nicht gemessen (Baustein 18).

@@ -40,7 +40,7 @@ Quellen:
 |---|---|---|---|
 | `safe` | `--enforce-eager` | keine | – |
 | `normal` | `{"cudagraph_mode":"PIECEWISE"}` | `PIECEWISE` | `--disable-log-stats` |
-| `fast` (Standard) | `{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}` | `FULL_DECODE_ONLY` | `--enable-hc-sp`, `--disable-log-stats`; Launcher setzt `QWEN4_SM75_TUNING=1` (Bedingungen in `launcher.sh`: `MODE=fast`, TP2 ohne DCP, `modelopt_mixed`, FP8-KV, DFlash, SM75) → Env `VLLM_QWEN4_SM75_TUNING=1`, `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`, `VLLM_QWEN4_SM75_GDN_WARPS=2`, `VLLM_SM75_QSA_INDEXER_CUBLAS=1`, `VLLM_SM75_QSA_ATTN_CUDA=1` |
+| `fast` (Standard) | `{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}` | `FULL_DECODE_ONLY` | `--enable-hc-sp`, `--disable-log-stats`; Launcher setzt `QWEN4_SM75_TUNING=1` (Bedingungen in `launcher.sh`: `MODE=fast`, TP2 ohne DCP, `modelopt_mixed` oder das INT4-Profil mit `compressed-tensors`, FP8- oder NVFP4-KV, DFlash, SM75) → Env `VLLM_QWEN4_SM75_TUNING=1`, `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1`, `VLLM_QWEN4_SM75_GDN_WARPS=2`, `VLLM_SM75_QSA_INDEXER_CUBLAS=1`, `VLLM_SM75_QSA_ATTN_CUDA=1` |
 | `aggressive` | keine Graph-/Kompilierungsargumente | `FULL_AND_PIECEWISE` (Upstream-Standard) | `--disable-log-stats` |
 
 **torch.compile läuft in keinem Modus.** Die Engine-Konfiguration meldet in `fast`, `normal` und `aggressive` `CompilationMode.NONE`. `safe` ist eager.

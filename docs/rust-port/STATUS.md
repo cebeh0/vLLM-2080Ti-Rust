@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-26, Phase 6 nach Baustein 11 (volle Graphen). Seit Baustein 9 sind alle sechs Profile für zwei Karten im Modus `safe` auch mit DFlash2 gegen die Referenz gemessen ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §15). Die ausgelieferte Einstellung, `fast` mit DFlash2, fehlt noch. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-26, Phase 6 nach den Bausteinen 12 bis 14 und 16 (Prefill-Wege und All-Reduce von `fast`, Warten ohne Dauerlast, unterbrochene Graphen). Seit Baustein 9 sind alle sechs Profile für zwei Karten im Modus `safe` auch mit DFlash2 gegen die Referenz gemessen ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §15). Die ausgelieferte Einstellung, `fast` mit DFlash2, ist gebaut; die Paritätsläufe dazu laufen noch. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 
@@ -15,7 +15,7 @@ Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der R
 
 ## Was allen Profilen noch fehlt
 
-Kein Profil läuft heute so, wie die Referenz es ausliefert: Es fehlt der Modus `fast`. Gemessen ist der Port in `safe`, ohne und mit DFlash2. Für die sechs Profile für zwei Karten läuft er dort über den HTTP-Server `rustport-server`, mit Text und Bildern und mit denselben Anfragen wie an die Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §17 und §20).
+Kein Profil läuft heute so, wie die Referenz es ausliefert: Der Port kann den Modus `fast`, seine Parität ist aber noch nicht nachgewiesen. Gemessen ist der Port in `safe`, ohne und mit DFlash2. Für die sechs Profile für zwei Karten läuft er dort über den HTTP-Server `rustport-server`, mit Text und Bildern und mit denselben Anfragen wie an die Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §17 und §20).
 
 Was der Server kann:
 
@@ -28,7 +28,7 @@ Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 4
 
 Es fehlen noch:
 
-- **Phase 6:** die Modi `fast`, `normal` und `aggressive`, CUDA-Graphen, und die Geschwindigkeit mit DFlash2. In `safe` ist die Parität mit DFlash2 gemessen ([BEFUND-PHASE6](BEFUND-PHASE6.md) §15). Die Kernel für die übrigen Modi sind für alle zugelassenen Kombinationen auf zwei Karten erfasst und gebaut (§5), der Port nutzt sie noch nicht. Ziel und Draft laufen seit Baustein 11 auch in vollen CUDA-Graphen, bitgleich mit derselben Rechnung ohne Graph (§17). Im Server lässt sich das noch nicht einschalten, weil `fast` noch die Prefill-Wege und der All-Reduce über PCIe-IPC fehlen;
+- **Phase 6:** die Parität in den Modi `fast`, `normal` und `aggressive` und die Geschwindigkeit mit DFlash2. In `safe` ist die Parität mit DFlash2 gemessen ([BEFUND-PHASE6](BEFUND-PHASE6.md) §15). Alle vier Modi sind gebaut und im Server mit `--mode` wählbar; Aufnahmen der Referenz aus `fast` (4×262K, 1×1M, NVFP4-KV), `normal` und `aggressive` (4×262K, 1×1M) spielt der Port bitgleich nach (§18, §22);
 - **Phase 7:** der Launcher, der `profiles/` liest.
 
 ## Geschwindigkeit
@@ -57,13 +57,13 @@ Das ausgelieferte 1×1M-Profil (`fast` mit DFlash2) erreicht mit der Referenz am
 
 Die drei Profile mit mehreren Anfragen rechnen mit denselben Gewichten und demselben KV wie das 1×1M-Profil. Ein Schritt mit mehreren Anfragen braucht aber andere Kernel-Spezialisierungen und den Scheduler. Beides ist seit Phase 5, Baustein 6 geprüft. Alle Paritätsläufe über HTTP haben auf beiden Seiten eine feste Blockzahl: 550 ohne DFlash2, 399 mit, auf 1×1M 510.
 
-**So wie ausgeliefert, mit DFlash2, startet die Referenz diese drei Profile auf dem Prüfrechner nur zum Teil:** Der KV-Cache fasst dort nicht alle Anfragen in voller Länge, und der Launcher bricht ab. Es starten nur 3×300K in `fast` und `safe`; 2×524K und 4×262K starten in keinem Modus ([BEFUND-PHASE6](BEFUND-PHASE6.md) §4). Der Port prüft genauso, mit seiner eigenen Blockzahl (entschieden am 2026-12-24, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). In `safe` startet er mit DFlash2 auf 2×524K und 3×300K und lehnt 4×262K ab ([BEFUND-PHASE6](BEFUND-PHASE6.md) §14.3).
+**So wie ausgeliefert, mit DFlash2, startet die Referenz diese drei Profile auf dem Prüfrechner nur zum Teil:** Der KV-Cache fasst dort nicht alle Anfragen in voller Länge, und der Launcher bricht ab. Es starten nur 3×300K in `fast` und `safe`; 2×524K und 4×262K starten in keinem Modus ([BEFUND-PHASE6](BEFUND-PHASE6.md) §4). Der Port prüft genauso, mit seiner eigenen Blockzahl (entschieden am 2026-12-24, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). Mit DFlash2 startet er auf 2×524K in `safe` und `fast`, auf 3×300K in allen vier Modi, und lehnt 4×262K in jedem Modus ab ([BEFUND-PHASE6](BEFUND-PHASE6.md) §22.4).
 
 ## 2 × T10 (TP2)
 
 | Profil | Gewichte / KV | Anfragen × Kontext | Stand | Profilbezogen offen | Belege |
 |---|---|---|---|---|---|
-| `nvfp4/dflash2-nvfp4kv-1x208K-text-image` | NVFP4 / NVFP4 | 1 × 208 896 | **Parität gemessen in `safe` ohne Spec-Decode auf 2 × 2080 Ti**; diese Einstellung lässt der Launcher der Referenz nicht zu. 49 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 17/17 in der Streuung; über HTTP dasselbe Ergebnis, 56 Einzelanfragen gleich. Mit Bildern: 52 Chats, bis 2 048 Token 40/40 bitgleich, darüber in der Streuung; 27 Einzelanfragen gleich. **Auf 2 × T10 nicht validiert**. **Mit DFlash2** (kurzer Satz, ohne Bilder): über HTTP 32/32 Prompts bis 2 048 Token bitgleich samt Drafts, Sampling mit Seed 25/25, 61 Einzelanfragen gleich | Lauf auf 2 × T10; der Kurz-Prefill und der WMMA-Weg für NVFP4-KV, die es nur in `fast` gibt (Phase 6) | [BEFUND-PHASE3](BEFUND-PHASE3.md) Baustein 9, §8, [BEFUND-PHASE5](BEFUND-PHASE5.md) §17, §20, [BEFUND-PHASE6](BEFUND-PHASE6.md) §15 |
+| `nvfp4/dflash2-nvfp4kv-1x208K-text-image` | NVFP4 / NVFP4 | 1 × 208 896 | **Parität gemessen in `safe` ohne Spec-Decode auf 2 × 2080 Ti**; diese Einstellung lässt der Launcher der Referenz nicht zu. 49 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 17/17 in der Streuung; über HTTP dasselbe Ergebnis, 56 Einzelanfragen gleich. Mit Bildern: 52 Chats, bis 2 048 Token 40/40 bitgleich, darüber in der Streuung; 27 Einzelanfragen gleich. **Auf 2 × T10 nicht validiert**. **Mit DFlash2** (kurzer Satz, ohne Bilder): über HTTP 32/32 Prompts bis 2 048 Token bitgleich samt Drafts, Sampling mit Seed 25/25, 61 Einzelanfragen gleich | Lauf auf 2 × T10 | [BEFUND-PHASE3](BEFUND-PHASE3.md) Baustein 9, §8, [BEFUND-PHASE5](BEFUND-PHASE5.md) §17, §20, [BEFUND-PHASE6](BEFUND-PHASE6.md) §15 |
 | `int4/dflash2-fp8kv-1x420K-text-image` | INT4 W4A16 / FP8 | 1 × 420 000 | **Parität auf 2 × 2080 Ti gemessen**, nach dem Kriterium für INT4: Der Port liegt bei jeder Kontextlänge in der Streuung der Referenz, die sich selbst nicht reproduziert (gemessen mit `GPU_UTIL` 0,95 statt 0,9685); über HTTP mit Präfix-Caching dasselbe Ergebnis, ebenso mit 57 Bild-Chats. **Auf 2 × T10 nicht validiert**. **Mit DFlash2** (kurzer Satz, ohne Bilder): 32 Prompts und 25 mit Sampling in der Streuung von drei Referenzläufen | Lauf auf 2 × T10 | [BEFUND-PHASE3](BEFUND-PHASE3.md) Baustein 10, §8, [BEFUND-PHASE5](BEFUND-PHASE5.md) §17, §20, [BEFUND-PHASE6](BEFUND-PHASE6.md) §15 |
 
 ## 4 × T10 (TP4, DCP2)

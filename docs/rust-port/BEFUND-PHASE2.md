@@ -518,7 +518,7 @@ Der Nutzer hat Phase 2 am 2026-12-20 abgeschlossen. Grundlage ist der Stand von 
 | Lader für die Gewichte der Route, gleiche Umformung wie die Referenz | erfüllt: Gewichte beider Ränge bitgleich zum Manifest | `vllm-model/tests/weights.rs` |
 | Qwen4-Forward: GDN, QSA, HC, MoE/Humming, PLE/Engram mit `disk_offload` | erfüllt: ganzes Textmodell bitgleich zu den Modul-Dumps in Prefill und Decode | `vllm-model/tests/model.rs`, Abschnitt 3 |
 | Draft vorerst ohne | wie geplant nicht portiert | Phase 6 |
-| TP2 über Custom-AR, FlashInfer-PCIe-IPC und NCCL wie in der Referenz | Custom-AR und NCCL erfüllt: gleiche Backends, gleiche Wahl je Eingabe, bitgleich. PCIe-IPC ist auf der Paritätsroute nicht aktiv (Abschnitt 4) und deshalb nicht angeschlossen | `vllm-sys/tests/tp_comm.rs` |
+| TP2 über Custom-AR, FlashInfer-PCIe-IPC und NCCL wie in der Referenz | Custom-AR und NCCL erfüllt: gleiche Backends, gleiche Wahl je Eingabe, bitgleich. PCIe-IPC ist auf der Paritätsroute nicht aktiv (Abschnitt 4) und deshalb hier nicht angeschlossen; seit Phase 6 ist es das ([BEFUND-PHASE6](BEFUND-PHASE6.md) §19) | `vllm-sys/tests/tp_comm.rs` |
 | Bis 2 048 Token: Token exakt, Logits in der FP16-Toleranz | erfüllt, sogar bitgleich: 32 von 32 Prompts, mit Threads (`p2-rust-a`) und mit Prozessen (`p2-rust-b`) | Abschnitte 6 und 7 |
 | Darüber: Wiedergabetest je Modul mit der aufgezeichneten Blockauswahl | **Abweichung:** Der Wiedergabetest vergleicht das Endergebnis statt jedes Moduls; Token und Top-20-Logprobs von medium-04 und raw-repeat-9k sind auf beiden Rängen bitgleich. Einen Tape-Lauf mit Modul-Dumps über dem Budget gibt es nicht. Der Nutzer hat entschieden, ihn nicht nachzuholen | `vllm-runner/tests/replay.rs`, Abschnitt 6 |
 | Darüber: Ende-zu-Ende nicht weiter abweichend als Referenz gegen Referenz | erfüllt: 18 von 18 Prompts innerhalb der Streuung, in beiden Läufen | `rust/parity/spread.py`, Abschnitte 6 und 7 |
@@ -528,7 +528,7 @@ Der Nutzer hat Phase 2 am 2026-12-20 abgeschlossen. Grundlage ist der Stand von 
 
 ### Übertrag in spätere Phasen
 
-- **FlashInfer-PCIe-IPC als All-Reduce-Backend.** Das AOT-Modul `pcie_ipc_comm` lädt seit Phase 1, ist aber nicht an `TpCommunicator` angeschlossen. Es kommt mit der ersten Route, die `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC` setzt (flash-next-Routen, einige TP4-Profile).
+- **FlashInfer-PCIe-IPC als All-Reduce-Backend.** Das AOT-Modul `pcie_ipc_comm` lädt seit Phase 1, ist aber nicht an `TpCommunicator` angeschlossen. **Seit Phase 6, Baustein 13 erledigt** ([BEFUND-PHASE6](BEFUND-PHASE6.md) §19). Es kommt mit der ersten Route, die `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC` setzt (flash-next-Routen, einige TP4-Profile).
 - **Humming-Dispatch-Tabellen** gibt es nur für den Modus `parity`. Die anderen Modi brauchen eigene Tabellen (Phase 6).
 - **Auf der Route aus, deshalb nicht portiert:** der fusionierte Prepare (nur bf16), DCP (Phase 4) und die Schalter des Modus `fast` (Phase 6).
 - **DFlash2-Draft:** Phase 6.
