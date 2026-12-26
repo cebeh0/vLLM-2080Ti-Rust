@@ -17,6 +17,10 @@ use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use crate::safetensors::{SafetensorsFile, TensorInfo};
 
+/// Bytes of one announcement. Linux reads no more for one than the larger of
+/// the device's read-ahead (128 KiB by default) and its best request size.
+const ANNOUNCED: u64 = 128 << 10;
+
 /// Tensor bytes on the host, row-major, with dtype and shape.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostTensor {
@@ -216,6 +220,26 @@ impl Checkpoint {
         Ok((file, file.info(name)?))
     }
 
+    /// Announces reads of all tensors whose name `wanted` picks
+    /// ([`SafetensorsFile::will_need`]). It returns once the disk has taken
+    /// all of the reads, which for more than a few MiB is about when it has
+    /// done them.
+    pub fn will_need(&self, wanted: impl Fn(&str) -> bool) -> Result<()> {
+        let mut places = Vec::new();
+        for (name, &file) in &self.index {
+            if wanted(name) {
+                let info = self.files[file].info(name)?;
+                places.push((file, info.offset, info.offset + info.len));
+            }
+        }
+        for (file, start, end) in joined(places) {
+            for offset in (start..end).step_by(ANNOUNCED as usize) {
+                self.files[file].will_need(offset, ANNOUNCED.min(end - offset))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn read(&self, name: &str) -> Result<HostTensor> {
         let (file, info) = self.info(name)?;
         let mut bytes = vec![0u8; info.len as usize];
@@ -245,6 +269,19 @@ impl Checkpoint {
             bytes,
         })
     }
+}
+
+/// Byte ranges (file, start, end) in order, neighbours in a file as one.
+fn joined(mut places: Vec<(usize, u64, u64)>) -> Vec<(usize, u64, u64)> {
+    places.sort_unstable();
+    places.dedup_by(|next, last| {
+        let joins = next.0 == last.0 && next.1 == last.2;
+        if joins {
+            last.2 = next.2;
+        }
+        joins
+    });
+    places
 }
 
 fn files_name(files: &[SafetensorsFile], i: usize) -> String {
@@ -281,6 +318,13 @@ mod tests {
         assert_eq!(cols.bytes, [3, 7, 11, 15, 19, 23]);
         assert!(t.narrow(1, 2, 2).is_err());
         assert!(t.narrow(3, 0, 1).is_err());
+    }
+
+    #[test]
+    fn neighbours_in_a_file_join() {
+        let places = vec![(1, 0, 8), (0, 24, 32), (0, 8, 16), (0, 16, 20), (0, 0, 8)];
+        assert_eq!(joined(places), [(0, 0, 20), (0, 24, 32), (1, 0, 8)]);
+        assert!(joined(Vec::new()).is_empty());
     }
 
     #[test]

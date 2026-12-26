@@ -34,6 +34,9 @@
 //! the port has no copy of that checkpoint, so the names are not checked
 //! against it (status "nicht validiert", BEFUND-PHASE3.md, Baustein 11).
 
+use std::sync::mpsc;
+use std::thread;
+
 use vllm_loader::{Checkpoint, HostTensor};
 use vllm_sys::{DType, Device, Error, Result, Tensor};
 
@@ -55,6 +58,8 @@ pub const PARAM_DTYPE: DType = DType::F16;
 pub(crate) const CKPT: &str = "model.language_model.";
 /// Prefix of the reference's runtime names of the text model.
 const RUNTIME: &str = "language_model.model.";
+/// So many layers may be in the page cache before the loader takes them.
+const LAYERS_AHEAD: usize = 2;
 
 /// `mrope_positions_factor`: 4 only with multimodal pruning, which the
 /// route does not enable.
@@ -495,9 +500,35 @@ impl ModelWeights {
         repack: &WeightRepack,
     ) -> Result<Self> {
         let loader = WeightLoader::new(ckpt, config, tp, device)?;
-        let layers = (0..config.layer_types.len())
-            .map(|l| loader.layer(l, repack))
-            .collect::<Result<Vec<_>>>()?;
+        // Reads of one small tensor after the other leave a cold disk at
+        // half its speed: a thread of its own announces a layer's.
+        let layers = thread::scope(|scope| {
+            let (announced, next) = mpsc::sync_channel(LAYERS_AHEAD);
+            let announcer = scope.spawn(move || -> Result<()> {
+                for l in 0..config.layer_types.len() {
+                    let p = format!("{CKPT}layers.{l}.");
+                    let table = format!("{p}ple.ple_embedding.ngram_embedding.shard_");
+                    ckpt.will_need(|name| name.starts_with(&p) && !name.starts_with(&table))?;
+                    if announced.send(()).is_err() {
+                        break; // the loader gave up
+                    }
+                }
+                Ok(())
+            });
+            let layers = (0..config.layer_types.len())
+                .map(|l| {
+                    // The announcer's own error takes the place of this one.
+                    next.recv()
+                        .map_err(|_| Error::new("the reads of a layer are not announced"))?;
+                    loader.layer(l, repack)
+                })
+                .collect::<Result<Vec<_>>>();
+            drop(next);
+            match announcer.join() {
+                Ok(announced) => announced.and(layers),
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        })?;
         let has_qsa = layers
             .iter()
             .any(|l| matches!(l.mixer, MixerWeights::Qsa(_)));
