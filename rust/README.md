@@ -107,14 +107,14 @@ bash run_bench.sh reference bench-ref --lanes
 python3 -I bench_report.py ~/rustport/bench/bench-*
 ```
 
-- `run_http.sh` fährt ohne weitere Angabe vier Schritte: Prompts mit Text, noch einmal aus dem Präfix-Cache, Einzelanfragen und die Startprüfungen des Launchers. `http_report.sh` nennt einen Lauf, dem Schritte fehlen. Liegen von beiden Seiten mehrere Läufe vor, prüft `permutation.py`, ob sie sich oberhalb von 2 048 Token unterscheiden. Ein drittes Argument wählt die Schritte; `5678` sind die mit Bildern, `9` ist Sampling mit Seed. `RUSTPORT_DEPTH=short` lässt alle Prompts über 2 048 Token weg.
+- `run_http.sh` fährt ohne weitere Angabe vier Schritte: Prompts mit Text, noch einmal aus dem Präfix-Cache, Einzelanfragen und die Startprüfungen des Launchers. `http_report.sh` nennt einen Lauf, dem Schritte fehlen. Liegen von beiden Seiten mehrere Läufe vor, prüft `permutation.py`, ob sie sich oberhalb von 2 048 Token unterscheiden, mit `--answers` dasselbe für die Einzelanfragen. Ein drittes Argument wählt die Schritte; `5678` sind die mit Bildern, `9` ist Sampling mit Seed. `RUSTPORT_DEPTH=short` lässt alle Prompts über 2 048 Token weg.
 - `RUSTPORT_REF_DRAFT=1` lässt `run_http.sh` auf beiden Seiten mit DFlash2 laufen. Der Port startet dabei immer mit `--allow-tight-kv`; die Referenz braucht mit mehreren Anfragen `RUSTPORT_ALLOW_TIGHT_KV=1`. Verglichen werden dann auch die angenommenen Drafts jedes Schritts. `RUSTPORT_REF_MODE` setzt den Modus beider Seiten.
 - `run_engine.sh` und `run_engine_port.sh` vergleichen die Engine ohne HTTP: Der Port nimmt jede Anfrage an derselben Stelle auf wie die Referenz, und Schedule, Drafts, Token und Logprobs müssen gleich sein. Über 2 048 Token geht das nur mit der aufgezeichneten Blockauswahl (`RUSTPORT_TOPK=1` beim Aufnehmen, `--topk` beim Port).
 - `run_bench.sh` fährt den Leistungstest des Launchers, mit `--lanes` auch die Lasten aus Phase 0. Es verlangt 260 W je Karte (`RP_POWER_LIMIT_W`). `RUSTPORT_REF_MODE` setzt den Modus beider Seiten (Standard `safe`), `RUSTPORT_REF_DRAFT=1` lässt DFlash2 an. Auf Routen mit mehreren Anfragen misst `--lanes` auch den Durchsatz mit allen Slots belegt (`bench_parallel.py`). `RUSTPORT_COLD=1` nimmt vorher alle Dateien beider Seiten aus dem Seiten-Cache (`cold_cache.py`) und misst so den kalten Start.
 - `load_time.sh` misst, wie lange `rustport-server` samt libtorch zum Laden braucht, ohne GPU.
 - `cpu_profile.py` misst an einem laufenden Server die CPU-Zeit jedes Threads je Schritt und je Token.
 
-Ergebnisse stehen in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §17, §20 und §21, mit DFlash2 in [`BEFUND-PHASE6.md`](../docs/rust-port/BEFUND-PHASE6.md) §15 und §21.
+Ergebnisse stehen in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §17, §20 und §21, mit DFlash2 in [`BEFUND-PHASE6.md`](../docs/rust-port/BEFUND-PHASE6.md) §15, §21 und §23.
 
 ## Daten der Tests
 

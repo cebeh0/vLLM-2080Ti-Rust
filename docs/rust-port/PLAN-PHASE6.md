@@ -193,7 +193,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 **Teil C – `normal` und `aggressive`**
 
 16. **Unterbrochene Graphen:** Segmente mit Bruchstellen an GDN, QSA und PLE-Faltung, Auffüllen auf die Aufnahmegröße. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §22.
-17. **Parität in `normal` und `aggressive`** nach §4.
+17. **Parität in `normal` und `aggressive`** nach §4. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §23.
 
 **Teil D – Abschluss für zwei Karten**
 

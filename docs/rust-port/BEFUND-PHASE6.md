@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-26. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15, Baustein 10 (Schritt mit festen Adressen) in §16, Baustein 11 (volle Graphen) in §17, Baustein 12 (Prefill-Wege von `fast`) in §18, Baustein 13 (All-Reduce über PCIe-IPC) in §19, Baustein 14 (Warten ohne Dauerlast) in §20, Baustein 15 (Parität in `fast`) in §21, Baustein 16 (unterbrochene Graphen) in §22. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-26. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15, Baustein 10 (Schritt mit festen Adressen) in §16, Baustein 11 (volle Graphen) in §17, Baustein 12 (Prefill-Wege von `fast`) in §18, Baustein 13 (All-Reduce über PCIe-IPC) in §19, Baustein 14 (Warten ohne Dauerlast) in §20, Baustein 15 (Parität in `fast`) in §21, Baustein 16 (unterbrochene Graphen) in §22, Baustein 17 (Parität in `normal` und `aggressive`) in §23. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -1071,7 +1071,7 @@ Zwei Auffälligkeiten habe ich nachgeprüft:
 - **Auf den NVFP4-Routen steht der Port seltener am weitesten ab als erwartet.** Das Kriterium verlangt nur das Gegenteil. Trotzdem die Frage, ob er anders streut: `permutation.py` stellt die drei Läufe des Ports auf 2×524K, 3×300K und 4×262K den vier oder fünf der Referenz gegenüber und vergleicht mit allen anderen Aufteilungen derselben Läufe. Zwischen den Seiten liegen die Läufe so weit auseinander wie innerhalb: Der Anteil der Aufteilungen mit mindestens so großem Abstand ist 0,63 bei Prompts, 1,00 bei Prompts aus dem Cache, 0,71 bei Bildern und 0,14 bei Bildern aus dem Cache.
 - **INT4, Bilder (p = 0,03).** Unter 23 Zeilen ist etwa eine solche zu erwarten. Zur Klärung liefen die Bild-Chats noch viermal im Port und dreimal in der Referenz. Der erste Lauf des Ports zählt im Test nicht mit, denn er hat die Prüfung ausgelöst. Nach der ersten Hälfte dieser Läufe stand es 0,13; mit nur zwei Läufen des Ports sagt das wenig. Vor der zweiten Hälfte habe ich deshalb festgelegt, was zählt: die vier neuen Läufe gegen alle sechs der Referenz, mittlerer Abstand, Grenze 0,05. Ergebnis: 0,19, beim größten Abstand 0,47. Der Port ist nicht von der Referenz zu unterscheiden.
 
-**INT4, Einzelanfragen:** Der Port stimmt mit den drei Referenzläufen in 31 bis 35 von 61 Antworten überein, die Referenzläufe untereinander in 31 bis 35. Mit Bildern sind es 13 bis 16 von 27 gegen 11 bis 14. Vier Antworten ohne Bilder und eine mit weichen von allen drei Aufnahmen ab, eine weitere verteilt denselben Text anders auf die Ereignisse. Stellt man jeden der vier Läufe den drei anderen gegenüber, sieht es für alle ähnlich aus: Der Port weicht ohne Bilder in 4 Antworten von allen anderen ab, die Referenzläufe in je 3; mit Bildern der Port in einer, die Referenzläufe in 0 bis 2.
+**INT4, Einzelanfragen:** Der Port stimmt mit den drei Referenzläufen in 31 bis 35 von 61 Antworten überein, die Referenzläufe untereinander in 31 bis 35. Mit Bildern sind es 13 bis 16 von 27 gegen 11 bis 14. Vier Antworten ohne Bilder und eine mit nennt der Bericht abweichend, eine weitere verteilt denselben Text anders auf die Ereignisse. Abweichend heißt: Die drei Aufnahmen sind sich einig und der Port nicht, oder seine Antwort hat eine andere Form als alle drei. Stellt man jeden der vier Läufe den drei anderen gegenüber, sieht es für alle ähnlich aus: Ohne Bilder sind beim Port 4 Antworten abweichend, bei den Referenzläufen je 3; mit Bildern beim Port eine, bei den Referenzläufen 0 bis 2.
 
 ### 21.3 Was dabei auffiel
 
@@ -1165,7 +1165,99 @@ Am 2026-12-26 auf ki-rig, für die Bausteine 12 bis 14 und 16 zusammen: 275 GPU-
 
 Im ganzen Lauf bestanden zuerst 274 der 275 GPU-Tests. Der Test der simulierten TP-Gruppe (`vllm-sys/tests/sim_tp.rs`) kannte die Fälle der Sequenzparallelität nicht, die Baustein 12 der Referenzrechnung hinzugefügt hat. Er prüft sie jetzt mit und besteht; dafür liefen danach die vier Testprogramme der Kollektive noch einmal, nicht der ganze Satz.
 
+**Noch offen:** Geschwindigkeit ist nicht gemessen (Baustein 18). Die Parität in beiden Modi steht in §23.
+
+## 23. Parität in `normal` und `aggressive` (Baustein 17)
+
+**Ergebnis:** Auch in `normal` und `aggressive` mit DFlash2 hält der Port die Parität, auf allen fünf Routen, die diese Modi zulassen. NVFP4-KV läuft nur in `fast`. Bis 2 048 Token sind Token, Logprobs und die angenommenen Drafts jedes Schritts bitgleich. Darüber gilt dasselbe, wenn der Port die Blockauswahl der Referenz nachspielt; ohne Nachspielen liegt er in ihrer Streuung. INT4 wird bei jeder Länge an der Streuung gemessen.
+
+Die Tiefe folgt der Tabelle in [PLAN-PHASE6.md](PLAN-PHASE6.md) §4: der volle Satz auf 1×1M und 4×262K, der kurze (Prompts bis 2 048 Token, ohne Bilder) auf 2×524K, 3×300K und INT4. Beide Seiten liefen mit den Graphen ihres Modus (§22.1). Beim Nachspielen der Blockauswahl bleiben die unterbrochenen Graphen in Betrieb, denn die Auswahl fällt an einer Bruchstelle. Nur die vollen Graphen des Zielmodells in `aggressive` entfallen dann wie in §21. Blockzahl und Startprüfung sind wie in §15 festgelegt. Die Geschwindigkeit ist damit nicht gemessen.
+
+### 23.1 Engine gegen Engine
+
+| Modus | Route | Last | Schritte | angenommene / geprüfte Drafts | Anfragen bitgleich bis 2 048 | darüber |
+|---|---|---|---:|---:|---:|---:|
+| `normal` | 4×262K | alle Anfragen, mit Blockauswahl | 1 331 | 9 708 / 31 514 | 43/43 | 39/39 |
+| `normal` | 1×1M | ohne lange Prompt-Logprobs, mit Blockauswahl | 4 888 | 9 766 / 31 500 | 42/42 | 37/37 |
+| `normal` | 4×262K | nur kurze, ohne Eingriff | 903 | 6 799 / 22 771 | 43/43 | – |
+| `normal` | 3×300K | nur kurze, ohne Eingriff | 1 133 | 6 989 / 22 414 | 43/43 | – |
+| `normal` | 2×524K | nur kurze, ohne Eingriff | 1 676 | 7 034 / 22 505 | 43/43 | – |
+| `normal` | 4×262K | Verdrängung, 235 Blöcke, mit Blockauswahl | 452 | 2 059 / 5 341 | 5/5 | 6/6 |
+| `aggressive` | 4×262K | alle Anfragen, mit Blockauswahl | 1 327 | 9 671 / 31 542 | 43/43 | 39/39 |
+| `aggressive` | 1×1M | ohne lange Prompt-Logprobs, mit Blockauswahl | 4 919 | 9 728 / 31 717 | 42/42 | 37/37 |
+| `aggressive` | 4×262K | nur kurze, ohne Eingriff | 913 | 6 804 / 22 568 | 43/43 | – |
+| `aggressive` | 3×300K | nur kurze, ohne Eingriff | 1 124 | 7 006 / 22 491 | 43/43 | – |
+| `aggressive` | 2×524K | nur kurze, ohne Eingriff | 1 675 | 7 008 / 22 540 | 43/43 | – |
+| `aggressive` | 4×262K | Verdrängung, 235 Blöcke, mit Blockauswahl | 449 | 2 049 / 5 586 | 5/5 | 6/6 |
+
+- **Schedule und Drafts sind in jedem Schritt aller zwölf Läufe gleich.** In den Läufen mit allen Anfragen und auf 1×1M kamen je 99 072 Token aus dem Präfix-Cache. In den Läufen mit Verdrängung verlor in `normal` vier Mal eine Anfrage ihre Blöcke und setzte später fort, in `aggressive` zwei Mal. Die Tabelle in PLAN-PHASE6 §4 verlangt diese Läufe nicht; sie kamen dazu, weil sie in beiden Modi noch fehlten.
+- **Zwei Anfragen ohne Seed** je Lauf mit allen Anfragen und auf 1×1M zählen in der Tabelle nicht mit. Sie bekommen wie in §15.1 die Token der Referenz vorgegeben.
+
+### 23.2 Server gegen Server
+
+Eine Anfrage zur Zeit, ohne Eingriff. Beide Modi haben dasselbe Ergebnis:
+
+| Route | Satz | Prompts bis 2 048 | darüber | Sampling mit Seed | Einzelanfragen, ohne / mit Bildern | Chats mit Bildern bis 2 048 | darüber | mehrere Chats mit Bildern zugleich |
+|---|---|---|---|---|---|---|---|---|
+| 1×1M | voll | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | 20 in der Streuung | – |
+| 4×262K | voll | 32/32 bitgleich | 18 in der Streuung | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | 20 in der Streuung | 32/32 bitgleich |
+| 3×300K | kurz | 32/32 bitgleich | – | 25/25 bitgleich | 61/61 gleich | – | – | – |
+| 2×524K | kurz | 32/32 bitgleich | – | 25/25 bitgleich | 61/61 gleich | – | – | – |
+| INT4 1×420K | kurz | 32 in der Streuung | – | 25 in der Streuung | siehe unten | – | – | – |
+
+- **Aus dem Präfix-Cache** laufen auf 1×1M und 4×262K 17 Prompts und 19 Bild-Chats ein zweites Mal, alle über 2 048 Token. Auch sie liegen in der Streuung.
+- **Mehrere Bild-Chats zugleich** auf 4×262K (je 37, davon fünf über 2 048 Token) liefen mit und ohne die Bild-Chats davor (§21.3, Punkt 5), verglichen jeweils mit den Referenzläufen gleicher Vorgeschichte: jedes Mal 32/32 bitgleich. Bei den fünf langen steht der Port in `normal` bei 5 und 1 am weitesten ab (erwartet 3,3 und 2,5, p = 0,13 und 0,97), in `aggressive` bei 5 und 2 (p = 0,13 und 0,81).
+- **Startprüfungen des Launchers:** Seine unveränderten Skripte bestehen auf 1×1M und 4×262K in beiden Modi gegen den Port.
+- **`/metrics`** zeigt wie in `fast` auf keiner Seite Zähler der Engine.
+
+**Streuung** (`spread.py`; Aufbau wie in §15.2):
+
+| Modus | Route, Schritt | Port am weitesten | erwartet | p | angenommene Drafts Port | Referenz |
+|---|---|---:|---:|---:|---:|---:|
+| `normal` | 1×1M, Prompts | 10 von 18 | 9,0 | 0,41 | 32,0 % | 30,7 / 31,3 / 32,1 % |
+| `normal` | 1×1M, Prompts aus dem Cache | 11 von 17 | 11,3 | 0,67 | 31,1 % | 30,1 / 31,4 % |
+| `normal` | 1×1M, Bilder | 14 von 20 | 13,3 | 0,48 | 21,4 % | 20,9 / 22,4 % |
+| `normal` | 1×1M, Bilder aus dem Cache | 14 von 19 | 12,7 | 0,35 | 22,3 % | 20,1 / 22,4 % |
+| `normal` | 4×262K, Prompts | 8 von 18 | 9,0 | 0,76 | 33,8 % | 33,0 / 30,3 / 31,4 % |
+| `normal` | 4×262K, Prompts aus dem Cache | 11 von 17 | 11,3 | 0,67 | 30,5 % | 30,8 / 32,8 % |
+| `normal` | 4×262K, Bilder | 16 von 20 | 13,3 | 0,15 | 22,6 % | 22,2 / 22,3 % |
+| `normal` | 4×262K, Bilder aus dem Cache | 16 von 19 | 12,7 | 0,08 | 20,6 % | 22,2 / 22,0 % |
+| `normal` | INT4, Prompts | 17 von 32 | 16,0 | 0,43 | 32,3 % | 32,3 / 31,6 / 31,6 % |
+| `normal` | INT4, Sampling | 12 von 25 | 12,5 | 0,66 | 23,2 % | 24,4 / 23,7 / 23,3 % |
+| `aggressive` | 1×1M, Prompts | 5 von 18 | 9,0 | 0,99 | 32,2 % | 31,9 / 31,9 / 31,0 % |
+| `aggressive` | 1×1M, Prompts aus dem Cache | 11 von 17 | 11,3 | 0,67 | 32,1 % | 32,0 / 31,5 % |
+| `aggressive` | 1×1M, Bilder | 9 von 20 | 13,3 | 0,99 | 23,2 % | 21,4 / 22,4 % |
+| `aggressive` | 1×1M, Bilder aus dem Cache | 15 von 19 | 12,7 | 0,19 | 22,5 % | 24,2 / 22,2 % |
+| `aggressive` | 4×262K, Prompts | 6 von 18 | 9,0 | 0,95 | 31,9 % | 31,8 / 31,3 / 32,8 % |
+| `aggressive` | 4×262K, Prompts aus dem Cache | 10 von 17 | 11,3 | 0,83 | 30,6 % | 31,8 / 32,6 % |
+| `aggressive` | 4×262K, Bilder | 14 von 20 | 13,3 | 0,48 | 21,2 % | 23,1 / 23,0 % |
+| `aggressive` | 4×262K, Bilder aus dem Cache | 11 von 19 | 12,7 | 0,85 | 23,1 % | 22,6 / 22,5 % |
+| `aggressive` | INT4, Prompts | 15 von 32 | 16,0 | 0,70 | 31,9 % | 30,6 / 30,4 / 30,2 % |
+| `aggressive` | INT4, Sampling | 7 von 25 | 12,5 | 0,99 | 22,9 % | 25,3 / 23,3 / 25,5 % |
+
+Zwei Stellen habe ich mit weiteren Läufen nachgeprüft. Was als bestanden gilt, stand vorher fest: der mittlere Abstand im Permutationstest (`permutation.py`), Grenze 0,05 bei den Einzelanfragen und 0,025 je Schritt bei den Bildern. Der Lauf des Ports, der die Prüfung ausgelöst hat, zählt jeweils nicht mit.
+
+| Prüfung | Läufe Port / Referenz | Abstand im Port | in der Referenz | zwischen beiden | p |
+|---|---|---:|---:|---:|---:|
+| `aggressive`, INT4, Einzelanfragen (Anteil verschiedener Antworten) | 4 / 6 | 0,432 | 0,437 | 0,429 | 0,85 |
+| `normal`, 4×262K, Bilder | 4 / 4 | 1,65 | 1,68 | 1,68 | 0,37 |
+| `normal`, 4×262K, Bilder aus dem Cache | 4 / 4 | 1,71 | 1,70 | 1,76 | 0,20 |
+
+- **INT4, Einzelanfragen in `aggressive`:** Stellt man jeden der ersten vier Läufe den drei anderen gegenüber, nennt `http_compare.py` beim Port 5 von 61 Antworten abweichend, bei den Referenzläufen 3, 0 und 1. Abweichend heißt: Die drei anderen sind sich einig und dieser Lauf nicht, oder seine Antwort hat eine andere Form als alle drei. Mit den neuen Läufen verschwindet der Unterschied: Port und Referenz sind voneinander so weit entfernt wie die Referenzläufe untereinander.
+- **INT4, Einzelanfragen in `normal`:** Hier ist beim Port eine Antwort abweichend, bei den Referenzläufen sind es 6, 0 und 1. Bei dieser einen, `chat-stream`, kam das Ende des Textes in einem eigenen Schritt; das letzte Ereignis trägt dann keinen Text mehr.
+- **4×262K, Bilder in `normal`:** Der Port stand in beiden Schritten bei 16 Chats am weitesten ab (p = 0,15 und 0,08). Der mittlere Abstand bestätigt das nicht. Die zweite Kennzahl von `permutation.py`, bei wie vielen Chats das am weitesten entfernte Paar aus einem Lauf des Ports und einem der Referenz besteht, ist bei den Bildern aus dem Cache auffällig: 16 von 19, Anteil 0,029. Mit dem ersten Lauf des Ports dazu sind es 12 von 19, Anteil 0,35. Ich werte das als Zufall: Es ist eine von sechs Kennzahlen dieser drei Prüfungen, und die mittleren Abstände liegen fast gleichauf.
+
+### 23.3 Werkzeuge
+
+`permutation.py` vergleicht mit `--answers` auch die Einzelanfragen mehrerer Läufe. Der Abstand zweier Antworten ist dann 1, wenn `http_compare.py` sie verschieden nennt, sonst 0.
+
+### 23.4 Prüfung
+
+Der Rust-Code ist seit der Prüfung in §21.5 unverändert; dort bestanden am selben Tag 188 Tests ohne GPU, `clippy -D warnings` und `fmt --check`. Alle Läufe dieses Abschnitts stammen vom 2026-12-26 und endeten ohne Fehler.
+
 **Noch offen:**
 
-- Parität in `normal` und `aggressive` (Baustein 17).
-- Geschwindigkeit ist nicht gemessen (Baustein 18).
+- Geschwindigkeit mit Drafts (Baustein 18).
+- 2×524K, 3×300K und INT4 liefen in diesen Modi nur mit dem kurzen Satz und ohne Bilder.
+- 2×524K, 3×300K und 4×262K startet die Referenz in diesen Modi auf diesem Rechner nur mit abgeschalteter Startprüfung (§4). Die Parität dort gilt für 399 Blöcke, nicht für volle Kontexte in allen Slots.
+- Verdrängung mit Drafts ist nur auf 4×262K gelaufen.

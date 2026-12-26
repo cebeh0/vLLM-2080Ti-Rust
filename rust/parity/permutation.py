@@ -17,14 +17,19 @@ splits: 1/35 for three runs against four.
 
 Usage: permutation.py --port FILE.jsonl [FILE.jsonl ...]
                       --reference FILE.jsonl [FILE.jsonl ...] [--above 2048]
-  --above  only prompts with more tokens of context than this (default 2048, the
-           QSA indexer budget; 0 for INT4, which repeats itself at no length)
+  --above    only prompts with more tokens of context than this (default 2048,
+             the QSA indexer budget; 0 for INT4, which repeats itself at no
+             length)
+  --answers  the files hold single answers (http_answers.py,
+             http_image_answers.py): the distance is 1 if http_compare.py calls
+             two answers different, else 0
 """
 import argparse
 import itertools
 import sys
 
 sys.path.insert(0, __file__.replace("\\", "/").rsplit("/", 1)[0])
+import http_compare  # noqa: E402
 from spread import load, logprob_dist0, unseeded  # noqa: E402
 
 
@@ -33,17 +38,25 @@ def main() -> int:
     ap.add_argument("--port", nargs="+", required=True)
     ap.add_argument("--reference", nargs="+", required=True)
     ap.add_argument("--above", type=int, default=2048)
+    ap.add_argument("--answers", action="store_true")
     a = ap.parse_args()
-    runs = [load(path) for path in a.port + a.reference]
+    runs = [(http_compare.load if a.answers else load)(path) for path in a.port + a.reference]
     if len(runs) < 3:
         ap.error("need at least three runs")
     if any(run.keys() != runs[0].keys() for run in runs):
         ap.error("the runs hold different prompts")
-    ids = [i for i, r in runs[0].items()
-           if len(r["prompt_token_ids"]) + len(r["output_token_ids"]) > a.above and not unseeded(r)]
+    if a.answers:
+        ids = list(runs[0])
+    else:
+        ids = [i for i, r in runs[0].items()
+               if len(r["prompt_token_ids"]) + len(r["output_token_ids"]) > a.above and not unseeded(r)]
     if not ids:
         ap.error("no prompt that long")
-    pairs = {(i, j): [logprob_dist0(runs[i][k], runs[j][k]) for k in ids]
+
+    def distance(x: dict, y: dict) -> float:
+        return float(http_compare.compare(x, y)[0] == "differs") if a.answers else logprob_dist0(x, y)
+
+    pairs = {(i, j): [distance(runs[i][k], runs[j][k]) for k in ids]
              for i, j in itertools.combinations(range(len(runs)), 2)}
 
     def of_split(group: set[int]) -> tuple[float, int]:
