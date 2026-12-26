@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-26. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15, Baustein 10 (Schritt mit festen Adressen) in §16. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-26. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15, Baustein 10 (Schritt mit festen Adressen) in §16, Baustein 11 (volle Graphen) in §17. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -205,7 +205,7 @@ Wie in Phase 5 bekommen Port und Referenz dieselbe Blockzahl über `--kv-cache-m
 - **Geprüft mit 399:** 3×300K und 2×524K in `fast` mit demselben Lastsatz, je 84 von 84 Anfragen beantwortet, keine Verdrängung (1 721 und 2 546 Schritte).
 - `run_engine.sh` nimmt mit DFlash2 jetzt 399 als Vorgabe. Die Skripte für HTTP und Bilder rechnen noch mit Blöcken zu 2 112 Token; das ändert Baustein 9.
 
-Ob der Port in `fast` neben seinen Graphen auf 510 Blöcke kommt, ist nicht gemessen. Das zeigt sich in Baustein 11.
+Der Port kommt in `fast` neben seinen Graphen auf 1×1M auf 559 Blöcke, also weit über 510 (Baustein 11, §17.4).
 
 ## 7. Entscheidungen des Nutzers
 
@@ -824,4 +824,73 @@ Am 2026-12-26 auf ki-rig: 246 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`
 - Der Port nimmt noch keinen Graphen des Modells auf.
 - Das Draft-Modell bekommt nur seine Blocktabelle aus einem festen Puffer. Seine übrigen Eingaben, darunter die ersten acht Zeilen Kontext je Anfrage, folgen mit der Teilung des Kontextschritts.
 - `full_graphs` ist mit Aufnahmen aus `safe` geprüft, auf 4×262K, 1×1M und NVFP4-KV. Gegen die Referenz in `fast` folgt der Vergleich in Baustein 15.
+- Geschwindigkeit ist nicht gemessen (Baustein 18).
+
+## 17. Volle Graphen (Baustein 11)
+
+**Ergebnis:** Ziel und Draft laufen in vollen CUDA-Graphen, einem je Anfragezahl. Die Wiedergabe ist bitgleich mit derselben Rechnung ohne Graph, auf 4×262K mit ein bis vier Anfragen, auf 1×1M und auf NVFP4-KV. Der Modus `fast` ist damit noch nicht fertig: Es fehlen seine Prefill-Wege (Baustein 12) und der All-Reduce über PCIe-IPC (Baustein 13).
+
+### 17.1 Was neu ist
+
+- **Aufnahme beim Start** (`Runner::capture_graphs`, `vllm-runner/src/graphs.rs`): je Anfragezahl ein Graph für das Ziel und einer für den Draft, die größten zuerst, alle in einem Pool aus einfachen Segmenten, die Eingaben des All-Reduce direkt gelesen (§8.3). Die Referenz nimmt mit Platzhaltern auf. Der Port lässt dafür Anfragen mit 17 Token rechnen und nimmt den Schritt danach auf, der ihre Drafts prüft. Der Graph sieht so genau das, was jeder spätere Schritt mitbringt, und die Kontrolle aus §16.1 vergleicht jeden späteren Schritt mit ihm.
+- **Auswahl je Schritt:** Prüfen alle Anfragen ihre sieben Drafts, läuft das Ziel im Graphen, sonst ohne. Der Draft läuft immer in seinem Graphen.
+- **Geteilter Kontextschritt** (`DraftModel::prepare_graph`, `graph_pass`): Der Draft-Graph rechnet den Kontext der ersten 8 Token je Anfrage. Was ein Prefill darüber hinaus bringt, rechnet der Port vorher ohne Graph, wie die Referenz. Zeilen, die ein kürzerer Schritt nicht füllt, schreiben keine K/V.
+- **Speicher in der Blockzahl** (`Runner::measure_graphs`): Vor der Größe des KV-Cache nimmt der Port alle Graphen einmal auf, misst ihren Speicher und gibt sie wieder frei. Die Referenz nimmt zwei auf und rechnet hoch.
+- **Abbruch mit Graphen** (`RankSetup::in_group_with`): Scheitert Rang 0, gibt er erst die Graphen frei und dann die Kommunikatoren.
+
+### 17.2 Prüfung gegen die Aufnahmen
+
+Der Runner spielt die Aufnahmen aus Baustein 5 und 8 dreimal nach: Ziel und Draft im Graphen, nur der Draft im Graphen, beide ohne Graph. Token, Logprobs, Zustände und angenommene Drafts sind in jedem Durchgang bitgleich zur Referenz. Vorgeschlagene Drafts und die K/V, die der Draft schreibt, sind in allen Durchgängen gleich.
+
+| Aufnahme | Ziel im Graphen | Schritte für Graphen mit 1 / 2 / 3 / 4 Anfragen |
+|---|---|---|
+| `spec-short`, `spec-medium` (4×262K) | ja | 7 / 7 / – / 6 |
+| dieselben und `spec-blocks`, `spec-prefix` (4×262K) | nein, nur der Draft | 26 / 11 / 5 / 12 |
+| `draft-alone` (1×1M) | nein, nur der Draft | 8 / – / – / – |
+| `spec-alone` (NVFP4-KV) | ja | 7 / – / – / – |
+| `spec-alone`, `spec-alone-long` (NVFP4-KV) | nein, nur der Draft | 16 / – / – / – |
+
+Der Test verlangt außerdem, dass in den Schritten mit Graph kein Modul des Modells einzeln läuft.
+
+### 17.3 Was dabei auffiel
+
+1. **Nach einem Prefill schlägt der Draft in `fast` manchmal etwas anderes vor als in `safe`.** Das kommt vom geteilten Kontextschritt: FP16-Produkte hängen von der Zahl der Zeilen ab. Ohne Graph, aber mit derselben Teilung kommen im Port genau dieselben Drafts heraus wie im Graphen. Bei der Referenz ist es ebenso (§3). Aufnahmen aus `safe` taugen deshalb nicht als Vorlage für die Drafts von `fast`. Die Tests geben dem Ziel die Drafts der Aufnahme vor; die Drafts selbst vergleicht Baustein 12 mit Aufnahmen aus `fast`.
+2. **Über 2 048 Token Kontext lässt sich ein Ziel-Graph nicht bitgenau gegen eine Aufnahme prüfen.** Dort schwankt die Blockauswahl des QSA-Indexers (Abweichung A6), und in einen Graphen kann der Port keine aufgezeichnete Auswahl einspielen. Mit eigener Auswahl weicht `spec-alone-long` ohne Graph genauso ab wie mit. Für diese Längen gilt die Streuung (Baustein 15).
+3. **Die Probeanfragen der Aufnahme hinterließen ihre Positionen in den Plätzen.** Eine Anfrage mit nur einem Token Prompt bekommt sofort sieben Platzhalter als Drafts; deren Positionen liest die Referenz hinter dem Prompt, wo nach dem Start Nullen stehen. Im Port standen dort die Positionen der Probeanfragen, und die sieben Zeilen rechneten anders. Der Port leert die Plätze jetzt nach der Aufnahme.
+4. **Ein Abbruch von Rang 0 hing.** Der neue Ausfalltest lässt einen Rang zwischen zwei Graphen scheitern. Rang 0 meldete den Fehler, beendete sich aber nicht: `ncclCommAbort` wartet auf die Graphen, die den Kommunikator benutzen, und die gab der Port erst danach frei. Mit der umgekehrten Reihenfolge endet die Gruppe nach 18,5 s, das Laden des Modells eingerechnet.
+5. **Der Port zählte zuerst 0,2 GiB zu viel für die Graphen.** So viel Speicher behält der Treiber für Kernel, die der kurze Prefill der Probeanfragen als erster startet. Jede normale Anfrage würde ihn genauso belegen. Die Referenz zählt ihn nicht mit, weil ihre Aufnahme keinen Prefill rechnet. Der Port misst die Graphen jetzt erst hinter diesem Prefill.
+
+### 17.4 Speicher und Blockzahl
+
+Gemessen beim Start mit `GPU_UTIL` 0,95 und den Bildeinstellungen des Profils, ohne die Prefill-Wege aus Baustein 12. Die Werte der Referenz stammen aus §4.
+
+| Route | nötige Blöcke | Port in `fast` | Referenz in `fast` | für Graphen reserviert, Port / Referenz |
+|---|---|---|---|---|
+| 1×1M | 499 | 559 | 538 | 0,04 / 0,12 GiB |
+| 2×524K | 542 | 546 | 537 | 0,10 / 0,14 GiB |
+| 3×300K | 522 | 558 | 536 | 0,06 / 0,15 GiB |
+| 4×262K | 628 | 557 | 520 | 0,07 / 0,35 GiB |
+
+- **2×524K startet im Port auch in `fast`,** mit vier Blöcken Reserve. Die Referenz lehnt den Start ab.
+- **4×262K lehnt auch der Port ab,** wie in `safe`: Es fehlen 71 Blöcke.
+- Der Port misst alle Graphen, die Referenz zwei und rechnet hoch. Daher der große Abstand bei vier Anfragen.
+- Nach dem Start sind je Karte noch 0,23 bis 0,49 GiB frei. Der Start dauert mit zweifacher Aufnahme 17 bis 19 s.
+
+### 17.5 Eingebaute Fehler
+
+Zwölf Fehler, jeder einzeln eingebaut, dazu die unveränderten Quellen als Gegenprobe. Zehn fielen sofort auf: vertauschte Graphen, fehlende Ausgaben und Zustände, liegen gebliebene Positionen, falsch gezählter Speicher, ein Ziel ohne Graphen, ein Abbruch in falscher Reihenfolge. Zwei zuerst nicht:
+
+| Zuerst nicht bemerkt | fällt jetzt auf in |
+|---|---|
+| Die Probeanfragen behalten ihre Plätze | der Aufnahme mit mehreren Anfragen. Mit nur einer Anfrage gibt es auch nur einen Platz, dort bleibt der Fehler ohne Folgen |
+| Die Probeanfragen ziehen Zufallszahlen | einem neuen Unit-Test. Betroffen wären nur Anfragen ohne Seed, und die vergleicht kein Paritätslauf |
+
+### 17.6 Prüfung
+
+Am 2026-12-26 auf ki-rig: 249 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`) und 186 Tests ohne GPU bestanden, keiner übersprungen, `clippy -D warnings` und `fmt --check` sauber.
+
+**Noch offen:**
+
+- Die Prefill-Wege von `fast` (Baustein 12) und der All-Reduce über PCIe-IPC (Baustein 13).
+- Drafts und Blockauswahl gegen die Referenz in `fast` (Baustein 12 und 15).
 - Geschwindigkeit ist nicht gemessen (Baustein 18).

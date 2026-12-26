@@ -184,7 +184,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 **Teil B – `fast`**
 
 10. **Schritt mit festen Adressen:** Eingaben und Metadaten in feste Puffer, N-Gramm-Zeilen und Einbettung vor den Forward. Ohne Graphen gebaut und gegen Teil A bitgleich geprüft. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §16.
-11. **Volle Graphen** für Ziel und Draft: Aufwärmen, Aufnahme je Anfragezahl, Auswahl je Schritt, Teilung des Kontextschritts wie in §2.5, Graph-Speicher in der Blockzahl.
+11. **Volle Graphen** für Ziel und Draft: Aufwärmen, Aufnahme je Anfragezahl, Auswahl je Schritt, Teilung des Kontextschritts wie in §2.5, Graph-Speicher in der Blockzahl. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §17.
 12. **Prefill-Wege:** kurzer Prefill für FP8- und NVFP4-KV, WMMA-Attention, cuBLAS-Indexer mit Teilung über die Ränge, HC-Sequenzparallelität. Goldens je Weg.
 13. **All-Reduce über PCIe-IPC** samt Tuning beim Start.
 14. **Warten ohne Dauerlast:** blockierende Events statt Spinnen; Latenz und CPU je Token vorher und nachher.
