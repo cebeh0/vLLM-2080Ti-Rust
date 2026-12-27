@@ -147,6 +147,37 @@ Agreed on 2026-12-27 as a building block of its own, after the acceptance of Pha
 - The sensors are read only while a page is open. A measurement has to show that this does not cost throughput.
 - `/metrics` stays as in the reference, so the sensor values are not in it. Long-term history and alerts are not part of this; Prometheus can read `/metrics`.
 
+### Later – new GPU kernels
+
+Agreed on 2026-12-27 as a phase of its own, after the basic version of Muse Glimmer 1.5 30B. Not started; it gets its own plan. Until then the rule of the assignment applies: the kernels stay those of the reference.
+
+**What is to be expected for Qwen4** (1×1M in `fast`, computed from the trace `r2-trace-fast` of Phase 0, not measured with new kernels):
+
+| Step | Decode, estimate | Decode, bound | Answers |
+|---|---:|---:|---|
+| New kernels, same weights | 1.15–1.3× | 2.2× | close, no longer bitwise equal |
+| In addition the remaining FP16 weights in 4 bit | 1.5–1.8× | about 4× | change; quality has to be checked, needs a new checkpoint |
+| Only the LM head in 4 bit | about 1.08× | – | change slightly |
+
+The bound counts only the reading of the FP16 weights at the card's 616 GB/s and today's time of the experts. For the prefill the rough estimate is 1.2–1.5×, at best about 2×.
+
+**Where a decode step of 18.7 ms goes** (8 tokens, one rank):
+
+| Part | Time | Remark |
+|---|---:|---|
+| FP16 matrices through cuBLAS | 8.1 ms | 3.57 GB of weights; the LM head reaches 531 GB/s, small matrices 200 to 370 GB/s |
+| Small kernels (glue of the hyperconnections, copies, GDN, QSA) | 5.1 ms | about 2 200 kernels per step in total, many of 2 to 3 µs; fusing them is the main lever without changing weights |
+| Experts (Humming) | 2.7 ms | |
+| Gaps between kernels inside the graphs | 1.4 ms | |
+
+The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25 % of the kernel time, the FP16 matrices 24 %, GDN 16 % and the experts 14 %.
+
+**Conditions:**
+
+- Every kernel needs the user's approval before it is written.
+- With new kernels the bitwise comparison with the reference is lost. The phase needs another criterion first, for example the spread of the reference plus a quality test.
+- The first step is a new trace of the port itself, for Muse as well. For the INT4 variant of Muse the fork has a proposal with a new attention kernel ([weicj/vLLM-2080Ti-Definitive#345](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/345)); its author reports 111 instead of 18 tokens/s at 132K context on 2 × 2080 Ti. This is not checked here.
+
 ## Questions for approval
 
 1. Tensor layer (a): libtorch 2.14.0+cu130 via our own C ABI layer, no tch-rs, no cudarc.
