@@ -137,6 +137,16 @@ Plan approved on 2026-12-27, with all proposals: [PLAN-PHASE7.md](PLAN-PHASE7.md
 - Launcher with `MODEL_DIR`, `PROFILE`, `MODE`, `GPU_DEVICES`, `TP_SIZE`, `NON_INTERACTIVE`. Reads `profiles/` unchanged.
 - Documentation in English only (decided on 2026-12-27; the port has no Simplified Chinese versions). Benchmark numbers with model, KV, MTP, context and method.
 
+### After Phase 7 – status page
+
+Agreed on 2026-12-27 as a building block of its own, after the acceptance of Phase 7. Not started. The reference's server has no such page; it is an addition of the port.
+
+- One page of the server at `/dashboard`, on the server's port: no further service, nothing loaded from the internet. On by default, `DASHBOARD=0` turns it off.
+- **Per card:** temperature, fan, power and power limit, clocks, load, memory, reason for throttling, all from NVML. **Machine:** CPU load, RAM, and the CPU temperature if it can be read in the container. **Server:** tokens per second, running and waiting requests, KV cache usage, prefix cache hits, acceptance rate of the draft model.
+- Display only: no control of limits or fans, no text of requests or answers. Reachable like the API: only locally without the LAN setting, and with an API key the data needs the key.
+- The sensors are read only while a page is open. A measurement has to show that this does not cost throughput.
+- `/metrics` stays as in the reference, so the sensor values are not in it. Long-term history and alerts are not part of this; Prometheus can read `/metrics`.
+
 ## Questions for approval
 
 1. Tensor layer (a): libtorch 2.14.0+cu130 via our own C ABI layer, no tch-rs, no cudarc.
