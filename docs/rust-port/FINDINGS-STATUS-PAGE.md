@@ -22,7 +22,7 @@ The page `/dashboard` of the server, a building block of its own after Phase 7. 
 
 ## 3. Checks
 
-- **Tests:** the sensors of both cards, page and data with and without key, the switch in server and launcher, and the counters over whole requests including the prefix cache. The tests of `vllm-core`, `vllm-runner`, `vllm-server` and `vllm-launcher` are green, those of `vllm-runner` on the cards.
+- **Tests:** the sensors of both cards, page and data with and without key, the switch in server and launcher, and the counters over whole requests including the prefix cache. All 507 tests of the workspace are green, those that need the cards on the cards; format and clippy likewise.
 - **In the runtime image, started with the launcher:** six chats of 3 000 tokens. Generated tokens, prompt tokens and cached tokens on the page equal the sums of the `usage` fields plus the launcher's test chat. Temperature, fan, power, clock, load and memory equal those of `nvidia-smi` read at the same moment.
 - **In the browser:** light and dark, wide and 390 pixels wide, tooltip with mouse and keyboard, table, wrong and right key, a server that goes away.
 - **Not checked:** a display of throttling on the real cards, since none occurred. It was seen with made-up data only.
