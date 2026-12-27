@@ -198,7 +198,7 @@ Depth per route and mode (decision on question 3):
 **Part D – completion for two cards**
 
 18. **Benchmark and host targets** at 260 W, only after approval. In addition the quantities not measured so far: cold start, load time of libtorch, throughput with several requests at once. **Done on 2026-12-27**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §24. One target is still open, the first token after an image outside `fast` (§24.4).
-19. **Documentation, status and acceptance** per profile and mode.
+19. **Documentation, status and acceptance** per profile and mode. **Done on 2026-12-27**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §25, but for the open target of building block 18.
 
 **Part E – TP4 with DCP2** (after acceptance for two cards, only at the user's request; decision on question 4)
 

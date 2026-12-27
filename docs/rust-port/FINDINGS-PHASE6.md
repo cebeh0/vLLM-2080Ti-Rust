@@ -3,7 +3,7 @@
 Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 based on upstream vLLM. License: Apache-2.0.
 
-As of: 2026-12-27. Building block 1 (inventory) is in §1 to §7, building block 2 (probe on the graphs) in §8, building block 3 (KV layout and block manager) in §9, building block 4 (scheduler) in §10, building block 5 (target model with eight tokens per request) in §11, building block 6 (draft model) in §12, building block 7 (rejection sampler) in §13, building block 8 (runner, engine and frontend) in §14, building block 9 (parity in `safe`) in §15, building block 10 (step with fixed addresses) in §16, building block 11 (full graphs) in §17, building block 12 (prefill paths of `fast`) in §18, building block 13 (all-reduce over PCIe IPC) in §19, building block 14 (waiting without continuous load) in §20, building block 15 (parity in `fast`) in §21, building block 16 (interrupted graphs) in §22, building block 17 (parity in `normal` and `aggressive`) in §23, building block 18 (benchmark and host targets) in §24. Plan and decisions are in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+As of: 2026-12-27. Building block 1 (inventory) is in §1 to §7, building block 2 (probe on the graphs) in §8, building block 3 (KV layout and block manager) in §9, building block 4 (scheduler) in §10, building block 5 (target model with eight tokens per request) in §11, building block 6 (draft model) in §12, building block 7 (rejection sampler) in §13, building block 8 (runner, engine and frontend) in §14, building block 9 (parity in `safe`) in §15, building block 10 (step with fixed addresses) in §16, building block 11 (full graphs) in §17, building block 12 (prefill paths of `fast`) in §18, building block 13 (all-reduce over PCIe IPC) in §19, building block 14 (waiting without continuous load) in §20, building block 15 (parity in `fast`) in §21, building block 16 (interrupted graphs) in §22, building block 17 (parity in `normal` and `aggressive`) in §23, building block 18 (benchmark and host targets) in §24, building block 19 (documentation, status and acceptance) in §25. Plan and decisions are in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Line references of the plan (building block 1)
 
@@ -1465,3 +1465,53 @@ With INT4, 2 of 61 single requests differ from all three recordings, with images
 - The first token after an image in `normal`, `aggressive` and `safe` (§24.4). Whether 0.81 to 0.82 is enough is for the user to decide.
 - The other five routes are not measured in `normal`, `aggressive` and `safe`.
 - For the launcher (Phase 7): it and the container must pass an externally set `VLLM_QWEN4_SM75_GDN_WARPS` on to the server, as `tools/docker_runtime.sh` does.
+
+## 25. Documentation, status and acceptance (building block 19)
+
+This section sets the criteria from [PLAN-PHASE6](PLAN-PHASE6.md) §7 against the evidence, for the six routes on two cards. [STATUS.md](STATUS.md) names the state per profile and mode.
+
+### 25.1 Criteria
+
+| Criterion | Result | Evidence |
+|---|---|---|
+| `cargo clippy -- -D warnings`, `cargo fmt --check`, `cargo test` | met: 189 tests without a GPU and 278 with GPUs passed, none skipped; the GPU part in the state before this building block | §24.9, §25.4 |
+| No `todo!`, `unimplemented!` or stub | met: no hits in `rust/crates` | search on 2026-12-27 |
+| Block manager and scheduler: sequences of steps equal to the goldens, with acceptances, rejections, preemption and prefix hits | met | §9.3, §10.2 |
+| Parity per mode, depth according to PLAN-PHASE6 §4: up to 2 048 tokens equal tokens, logprobs bitwise equal, equal acceptances per step; above that replay and spread | met on the five routes with NVFP4 weights, in every mode the profile allows | §15 `safe`, §21 `fast`, §23 `normal` and `aggressive` |
+| INT4: within the spread of the reference at every length | met in all four modes | §15, §21, §23 |
+| Several requests at once: a whole run exact with the replayed block selection, plus a short one without intervention | met for 2×524K, 3×300K and 4×262K, on 4×262K also with preemption | §15.1, §21.1, §23.1 |
+| Graph against eager in the port: bitwise equal with equal shapes | met | §8.2, §17, §22.3 |
+| HTTP: answers equal except for IDs, timestamps and measured values; `profile_request.py` passes unchanged | met; with INT4 single texts differ, as they do between runs of the reference | §15.2, §21.2, §23.2 |
+| Host targets | reached in `fast` on all six routes. **Open:** the first token after an image in `normal`, `aggressive` and `safe`, 0.81 to 0.82 instead of 0.8. The first token after 4 096 tokens of text is 1 ms behind in `normal` and `aggressive` (1.001), which I rate as on par | §24.4, §24.7 |
+| The server rejects combinations without a recipe at startup, likewise a KV cache that is too small | met, the first half since this building block (§25.2) | §14.3, §22.4, §25.2 |
+
+### 25.2 What stood out
+
+**NVFP4 KV in `normal` and `aggressive`.** The reference's launcher allows NVFP4 KV only in `fast`, so there is neither a recording nor a precompiled kernel for these two modes. The port's server accepted them anyway and would have failed only at the first missing variant. It now ends at startup with "route nvfp4kv: no kernels for mode normal; with NVFP4 KV the reference runs in fast only". It still accepts `safe`, unlike the launcher: this combination has kernels and is checked against the reference (§15).
+
+### 25.3 Language
+
+On 2026-12-27 the user decided that the project is in English. The documents under `docs/rust-port/`, the READMEs of the port and the output of `bench_report.py` and `triton/analyze.py` are translated; the port has no Simplified Chinese versions. `BEFUND-PHASE<n>.md` is now `FINDINGS-PHASE<n>.md`, `PHASENPLAN.md` is `PHASE-PLAN.md`. A script compared headings, tables, lists, code, links and every number with the German text; the last German version is in the commit before the translation. Commit messages up to `aa78d7db64` stay German, as do German prompts in the test data, because the recordings depend on them.
+
+### 25.4 Checks
+
+On 2026-12-27 on ki-rig, in the state of this building block:
+
+- 189 tests without a GPU and the 95 library tests of `vllm-model` and `vllm-runner` passed, none skipped. `clippy -D warnings` and `fmt --check` clean.
+- The start check of §25.2 also with the real program: with `--route nvfp4kv` and `--mode normal` or `aggressive`, `rustport-server` ends with the message and exit code 2.
+- The GPU tests and parity runs of §24.9 were not repeated. Since then the Rust code has changed only in this start check and in comments.
+
+### 25.5 What remains open
+
+**Decisions of the user:**
+
+1. **First token after an image** in `normal`, `aggressive` and `safe`: 99 ms instead of 97 to 98 (§24.4). With the same kernels there is hardly more to be had.
+2. **Part E:** TP4 with DCP2. On ki-rig it could only be checked in simulation.
+
+**Phase 7:** the launcher that reads `profiles/` and passes the environment variables on (§24.9).
+
+**Hardware:** nothing is validated on 2 × T10 and 4 × T10.
+
+**Not measured:** preemption with drafts except on 4×262K, speed in `normal`, `aggressive` and `safe` except on 1×1M.
+
+The branch `rust-port/phase6-spec-decode` is not pushed.

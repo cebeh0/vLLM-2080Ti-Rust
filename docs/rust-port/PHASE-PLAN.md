@@ -118,7 +118,7 @@ Plan approved on 2026-12-21, with all proposals: [PLAN-PHASE5.md](PLAN-PHASE5.md
 
 ### Phase 6 – spec decode, CUDA graphs, start modes
 
-Plan approved on 2026-12-23, with all proposals: [PLAN-PHASE6.md](PLAN-PHASE6.md). Part A (DFlash2 in `safe`), part B (`fast`), part C (`normal`, `aggressive`), part D (wrap-up for two cards), part E (TP4 with DCP2, only at the user's request). Findings: [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), part A (building blocks 1 to 9) and building blocks 10 to 14 and 16 are done.
+Plan approved on 2026-12-23, with all proposals: [PLAN-PHASE6.md](PLAN-PHASE6.md). Part A (DFlash2 in `safe`), part B (`fast`), part C (`normal`, `aggressive`), part D (wrap-up for two cards), part E (TP4 with DCP2, only at the user's request). Findings: [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), building blocks 1 to 19 are done; acceptance in section 25. Part E is not started.
 
 - DFlash2 (n=7), graphs via `at::cuda::CUDAGraph`:
   - `fast`: FULL_DECODE_ONLY

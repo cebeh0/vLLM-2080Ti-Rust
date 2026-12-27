@@ -3,7 +3,7 @@
 
 # State of the Rust port per profile
 
-As of: 2026-12-27, Phase 6 after building blocks 1 to 18. All six profiles for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
+As of: 2026-12-27, Phase 6 after building blocks 1 to 19. All six profiles for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
 
 The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). Other model families are not part of the task. The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
 
