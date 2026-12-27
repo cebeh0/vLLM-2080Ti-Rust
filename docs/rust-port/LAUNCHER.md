@@ -38,6 +38,21 @@ rust/target/release/rustport-launcher --stop
 
 **With `VLLM_API_KEY`** the test chat sends the key. It is handed to Docker by name, so it is neither in the command line nor in the log. `docker inspect` shows it to everybody who may use Docker.
 
+## The status page
+
+`http://127.0.0.1:PORT/dashboard` shows what the server and the machine do. It is an addition of the port; `DASHBOARD=0` starts the server without it.
+
+- **Server:** tokens per second of decode and prefill, running and waiting requests, use of the KV cache, the share of the prompts that came from the prefix cache, the share of the draft tokens that were accepted.
+- **Cards:** temperature, fan, power and its limit, load, memory, clocks, and what holds a card back (power limit, temperature, power supply, hardware).
+- **Machine:** CPU load, CPU temperature where the kernel shows it, RAM.
+- **History:** charts and a table over 1, 5 or 15 minutes. It begins when the page is opened and stays in the page.
+
+**Tokens per second** count the time in which the engine works, not the pauses between requests. For the prefill it is the time of the steps that read a prompt. The numbers are those of all requests together.
+
+**Who can see it:** whoever reaches the server, so with `SERVICE_SCOPE=local` this machine only. With an API key the page asks for the key and keeps it in the browser tab until that is closed; without it, the page is empty. It shows no text of requests or answers and changes nothing.
+
+The sensors are read only while a page is open, at most twice a second for all pages together.
+
 ## How settings are given
 
 - **Order:** an option goes before the environment, the environment before the profile, the profile before the default.
@@ -110,6 +125,7 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `MAMBA_CACHE_MODE` | `align` with FP8 KV; another value is refused | as the profile needs it | option |
 | `ENABLE_PROMPT_TOKENS_DETAILS` | cached tokens in the usage | `1` | option |
 | `DISABLE_LOG_STATS` | `1`: no lines with statistics in the log | `1`, in `safe` `0` | option |
+| `DASHBOARD` | `0`: without the status page at `/dashboard`; not in the reference | `1` | option |
 | `ENFORCE_EAGER` | `1` in `safe`, else `0`; another value is refused | as the mode has it | option |
 | `LOG_DIR` | the directory of the logs | `run-logs/` next to `profiles/` | option |
 | `START_TIMEOUT` | seconds until the server has to answer | `900` | option |

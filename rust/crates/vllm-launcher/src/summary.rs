@@ -120,6 +120,7 @@ impl Settings {
                 "API CORS origins",
                 or(&self.allowed_origins, "vLLM default"),
             ),
+            ("Status page", on(self.dashboard, "/dashboard", "disabled")),
             ("Variables handed on", or(&variables.join(", "), "none")),
         ];
         let mut text = String::from("Launch summary:\n");

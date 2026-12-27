@@ -146,6 +146,9 @@ pub fn start(
             println!("Smoke response: {answer}");
             println!("Log: {}", log.display());
             println!("Local API: http://127.0.0.1:{}/v1", settings.port);
+            if settings.dashboard {
+                println!("Status page: http://127.0.0.1:{}/dashboard", settings.port);
+            }
             if settings.lan {
                 let addresses = says("hostname", &["-I"]).unwrap_or_default();
                 let first = addresses.split_whitespace().next();

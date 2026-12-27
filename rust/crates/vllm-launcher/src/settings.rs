@@ -64,6 +64,8 @@ pub struct Settings {
     pub long_prefill_token_threshold: String,
     pub prompt_tokens_details: bool,
     pub disable_log_stats: bool,
+    /// `DASHBOARD`: the server's status page.
+    pub dashboard: bool,
     pub reasoning_parser: bool,
     pub tool_parser: bool,
     pub auto_tool_choice: bool,
@@ -308,6 +310,7 @@ impl Settings {
             });
         let prompt_tokens_details = values.on("ENABLE_PROMPT_TOKENS_DETAILS", true);
         let disable_log_stats = values.on_exactly("DISABLE_LOG_STATS", mode != "safe");
+        let dashboard = values.on("DASHBOARD", true);
         let log_dir = values.directory("LOG_DIR");
         // `show_logs`; after a failure the reference always shows 120.
         let log_tail_lines = values.number(
@@ -354,6 +357,7 @@ impl Settings {
                 },
                 prompt_tokens_details,
                 disable_log_stats,
+                dashboard,
                 reasoning_parser,
                 tool_parser,
                 auto_tool_choice,
@@ -446,6 +450,7 @@ impl Settings {
             (self.prompt_tokens_details, "--enable-prompt-tokens-details"),
             (self.skip_mm_profiling, "--skip-mm-profiling"),
             (self.disable_log_stats, "--disable-log-stats"),
+            (!self.dashboard, "--disable-dashboard"),
         ];
         args.extend(
             switches

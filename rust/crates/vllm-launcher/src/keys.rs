@@ -179,6 +179,8 @@ pub const KEYS: &[Key] = &[
     key("ENABLE_PROMPT_TOKENS_DETAILS", Used).switch().option(),
     key("ENFORCE_EAGER", Used).switch().option(),
     key("DISABLE_LOG_STATS", Used).switch().option(),
+    // Not in the reference.
+    key("DASHBOARD", Used).switch().option(),
     key("CUSTOM_ALL_REDUCE_MODE", Only("auto", NCCL)).option(),
     key("MM_IMAGE_LIMIT", Used).option(),
     key("MM_LIMIT_JSON", Used).option(),

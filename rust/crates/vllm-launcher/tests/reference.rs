@@ -623,6 +623,25 @@ fn beside_the_recording() {
     let settings = derive("2ti", &model, &["--ple-placement", "ssd"], &[]).unwrap();
     assert!(!settings.place_table(Some(60 << 30)).table_in_ram);
 
+    // The status page is the port's own: on unless somebody says otherwise.
+    for (more, env, on) in [
+        (&[][..], &[][..], true),
+        (&["--dashboard", "0"], &[], false),
+        (&["--set", "DASHBOARD=0"], &[], false),
+        (&[], &[("DASHBOARD", "0")], false),
+        (&["--dashboard"], &[("DASHBOARD", "0")], true),
+    ] {
+        let settings = derive("2ti", &model, more, env).unwrap();
+        let args = settings.server_args();
+        let off = args.iter().any(|arg| arg == "--disable-dashboard");
+        assert_eq!((settings.dashboard, off), (on, !on), "{more:?} {env:?}");
+        let word = if on { "/dashboard" } else { "disabled" };
+        let line = format!("  {:<21} {word}\n", "Status page:");
+        assert!(settings.summary().contains(&line));
+    }
+    let problems = derive("2ti", &model, &["--dashboard", "maybe"], &[]).unwrap_err();
+    assert!(problems[0].contains("DASHBOARD=maybe"), "{problems:?}");
+
     // Directories are the same in the container.
     let here = std::env::current_dir().unwrap();
     let up = "../".repeat(here.components().count() - 1);
