@@ -300,11 +300,14 @@ tiles.kv.box.insertBefore(kvMeter, tiles.kv.box.lastChild);
 
 function drawTiles() {
   const engine = last.engine;
-  const before = (value) => (known(value) ? "idle, last " + speed(value) : "no request yet");
   const working = engine.running + engine.waiting > 0;
-  tiles.decode.set(speed(speeds.decode), working ? "while the engine works" : before(latest.decode));
+  // The page may be younger than the last request.
+  const before = (value, average) => (known(value) ? "last " + speed(value)
+    : average > 0 ? speed(average) + " on average since the start" : "no request yet");
+  tiles.decode.set(speed(speeds.decode), working ? "while the engine works"
+    : before(latest.decode, share(engine.generation_tokens, engine.busy_seconds)));
   tiles.prefill.set(speed(speeds.prefill), working && speeds.prefill > 0 ? "reading a prompt"
-    : known(latest.prefill) ? "last " + speed(latest.prefill) : "no prompt yet");
+    : before(latest.prefill, share(engine.prefill_tokens, engine.prefill_seconds)));
   tiles.requests.set(number(engine.running), number(engine.waiting) + " waiting"
     + (engine.preemptions ? ", " + number(engine.preemptions) + " preempted so far" : ""));
   tiles.kv.set(percent(engine.kv_cache_usage, 1), "requests up to " + number(last.max_model_len) + " tokens");
@@ -570,9 +573,10 @@ function hover(chart) {
   for (const line of chart.lines ? chart.lines() : []) rows.push(el("p", {}, line.text));
   chart.pointer.replaceChildren(...marks);
   chart.tip.replaceChildren(...rows);
-  const left = chart.svg.offsetLeft + at;
+  // Beside the pointer, on the side that has room.
+  const left = chart.svg.getBoundingClientRect().left - chart.figure.getBoundingClientRect().left + at;
   const room = chart.tip.offsetWidth + 14;
-  chart.tip.style.left = (at + room > width ? left - room : left + 14) + "px";
+  chart.tip.style.left = Math.max(0, at + room > width ? left - room : left + 14) + "px";
 }
 
 // --- The table ---------------------------------------------------------------
