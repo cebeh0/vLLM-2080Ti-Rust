@@ -296,9 +296,19 @@ impl Route {
                 mode.name()
             )));
         }
+        // The launcher runs NVFP4 KV in `fast` only, so no capture of the
+        // modes with broken graphs exists and their kernels are not built.
+        let broken_graphs = matches!(mode, Mode::Normal | Mode::Aggressive);
+        if broken_graphs && self.kv_cache_dtype == KvCacheDtype::Nvfp4 {
+            return Err(Error::new(format!(
+                "route {}: no kernels for mode {}; with NVFP4 KV the reference runs in fast only",
+                self.name,
+                mode.name()
+            )));
+        }
         Ok(Self {
             full_graphs: matches!(mode, Mode::Fast | Mode::Aggressive),
-            broken_graphs: matches!(mode, Mode::Normal | Mode::Aggressive),
+            broken_graphs,
             sm75_tuning: mode == Mode::Fast,
             ..self
         })
@@ -373,6 +383,10 @@ mod tests {
             assert_eq!(route.in_mode(Mode::Safe, true).unwrap(), FP8_KV_4X);
             assert!(FP8_KV_4X.in_mode(mode, false).is_err());
             assert!(SIM_TP4.in_mode(mode, true).is_err());
+            // The combinations with a recipe: every mode with FP8 KV, `safe`
+            // and `fast` with NVFP4 KV.
+            assert!(INT4_ALIGN.in_mode(mode, true).is_ok());
+            assert_eq!(NVFP4_KV.in_mode(mode, true).is_ok(), mode == Mode::Fast);
         }
     }
 

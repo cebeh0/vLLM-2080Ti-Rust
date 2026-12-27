@@ -262,7 +262,10 @@ impl Given {
             .route
             .ok_or_else(|| format!("--route is required\n{USAGE}"))?
             .in_mode(self.mode, self.spec.is_some())
-            .map_err(|e| format!("{e} (--speculative-config)"))?;
+            .map_err(|e| match self.spec {
+                Some(_) => e.to_string(),
+                None => format!("{e} (--speculative-config)"),
+            })?;
         if self.auto_tool_choice && !self.tool_parser {
             return Err("--enable-auto-tool-choice requires --tool-call-parser".into());
         }
@@ -567,6 +570,15 @@ mod tests {
         ] {
             let refused = parse(&format!("{DIRS} --mode {mode}"), &[]).unwrap_err();
             assert!(refused.contains(error), "{refused}");
+        }
+        // Without a recipe the server ends here, not at the first kernel.
+        for mode in ["normal", "aggressive"] {
+            let line = format!("{DIRS} --route nvfp4kv --mode {mode} {draft}");
+            let refused = parse(&line, &[]).unwrap_err();
+            assert!(
+                refused.starts_with("route nvfp4kv: no kernels"),
+                "{refused}"
+            );
         }
     }
 
