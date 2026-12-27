@@ -88,3 +88,43 @@ The test translates the reference's command line into the port's, flag by flag. 
 - `fast`, `normal` and `aggressive` without a draft model are refused; without one the port has `safe` only.
 - **Cards without direct access to each other are refused in every mode.** The server has a way through NCCL, but no machine was at hand to run it, so there is no evidence that it works.
 - `TP_SIZE=4` and the profiles for four cards are refused (part E of Phase 6).
+
+## 7. What the server loads
+
+`ldd` does not show what is opened only at run time (risk 1 of the plan). So I started the server in the reference image with the launcher's arguments, sent requests that take different paths (short and longer than 2 048 tokens, greedy, sampled with and without a seed, penalties, a prefix hit, an image, streaming) and read `/proc/PID/maps` of both ranks. Runs: 1×1M in `fast`, `normal` and `safe`, INT4 and NVFP4 KV in `fast`.
+
+- **40 libraries of the reference image, 3.20 GB,** and 7 that the port builds itself. The plan had 32 with 2.9 GB, from `ldd`. The set is the same in all five runs.
+- Opened only at run time are ten: the two of vLLM, the Humming launcher, `libcudnn_graph`, `libz`, the InfiniBand libraries (`libibverbs`, `libmlx5`, two of `libnl`) and the loader itself. The port's own kernel libraries come on top.
+- From the driver come `libcuda`, `libnvidia-ml` and `libnvidia-ptxjitcompiler`. The NVIDIA runtime puts them into the container.
+- `libcudart` is there twice in the reference image, with the same content.
+- `libpython` is not among them.
+
+## 8. The image
+
+`rust/image/build.sh` builds the server, packs three archives with `collect.py` (in the reference image, whose Python is used for the build only) and unpacks them into an empty image.
+
+| Layer | Content | Size |
+|---|---|---|
+| libraries | the 40 files of `libraries.txt`, certificates, `nsswitch.conf`, `ld.so.conf`, `debian_version` | 3.20 GB |
+| kernels | six routes, 111 587 files, of which 26 115 differ | 0.64 GB |
+| server | the program, its 7 libraries, 279 license texts, `SHA256SUMS`, `KERNELS` | 0.10 GB |
+
+- **Kernels are stored once.** Files with the same content are hard links. That makes 1.88 GB into 0.64 GB, and the server finds them as before.
+- **The size is 3.9 GB instead of 36.3 GB.** Docker reports 6.4 GB, because its store on ki-rig keeps the compressed layers beside the unpacked ones.
+- **`libraries.txt` names every library with its SHA-256.** The packer takes these and no others, and stops if a file has changed.
+- **The same input gives the same archives.** A second build reused all three layers. The first took just under 4 minutes, the second 1.5, most of it copying the archives to Docker.
+- **Paths at run time:** `RUSTPORT_LIBRARIES` names the directory of the libraries, `RUSTPORT_KERNELS` that of the kernels, in which the server looks for `ROUTE/triton` and `ROUTE/humming`. Without them everything is as before. The check of the SHA-256 before loading is unchanged.
+- **`ldconfig` is not needed in the image** (risk 2 of the plan): the NVIDIA runtime brings its own from the host. The certificates and `nsswitch.conf` are copied.
+- The license texts are those of the Rust crates, the Python and Debian packages the files come from, and this repository.
+
+## 9. Checks of the image
+
+**Start from the image on ki-rig**, with the launcher's arguments, as an ordinary user and with the model mounted read-only: 1×1M in `fast` and `normal`, 3×300K, INT4 and NVFP4 KV in `fast`. All start, answer all requests of §7 and end with status 0 on SIGTERM.
+
+- `check.py container`: both processes have loaded only files of the image, with the SHA-256 of the build, and the three of the driver.
+- `check.py image`: every file is as noted, there is no Python, and the server is the only program (`libc.so.6` can be started, too; it prints its version).
+- The answers on 1×1M up to 2 048 tokens are the same as from the reference image. This is no parity run; that is building block 6.
+- An image URL over `https` works (certificate accepted, name found). `example.com` answered with a page, which the server refuses as no image. An unknown name gives an error that says so.
+- The tests of `vllm-sys` for the kernel libraries (15, on a card), those of `vllm-server` and `vllm-launcher`, clippy and fmt are green.
+
+**Faults that I put in on purpose were all found:** a wrong SHA-256 in `libraries.txt` (the build stops); a changed kernel list, Python, a shell and a further file in the image; another library in place of one of the port's (the server ends and names it); a changed system library in the running container.

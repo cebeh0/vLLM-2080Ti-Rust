@@ -6,10 +6,15 @@
 //!
 //! Only libraries whose SHA-256 matches a known binary are loaded: loading
 //! runs the library's static initializers, which for the libraries below only
-//! register operators. The reference image is read-only, so the file cannot
-//! change between hashing and loading.
+//! register operators. The images are read-only, so the file cannot change
+//! between hashing and loading.
+//!
+//! In the build tree the libraries lie where the reference image and this
+//! crate's build have them. The port's own image has all of them in one
+//! directory and names it in [`LIBRARIES_VARIABLE`]; the SHA-256 are the same.
 
-use std::ffi::CString;
+use std::env;
+use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -22,6 +27,11 @@ use crate::ffi;
 
 /// `site-packages` directory of the reference image.
 pub const DEFAULT_SITE_PACKAGES: &str = "/usr/local/lib/python3.12/dist-packages";
+
+/// Environment variable with the directory of all kernel libraries: those of
+/// the reference image below it as below `site-packages`, those that this
+/// crate builds directly in it.
+pub const LIBRARIES_VARIABLE: &str = "RUSTPORT_LIBRARIES";
 
 /// Prebuilt kernel library of the reference image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +110,30 @@ pub const SM75_FLASHQLA_LIBRARY: &str = env!("VLLM_SM75_FLASHQLA_LIBRARY");
 /// SHA-256 of [`SM75_FLASHQLA_LIBRARY`], taken when it was built.
 pub const SM75_FLASHQLA_SHA256: &str = env!("VLLM_SM75_FLASHQLA_SHA256");
 
+/// [`LIBRARIES_VARIABLE`]; set to nothing it counts as not set.
+fn library_dir() -> Option<OsString> {
+    env::var_os(LIBRARIES_VARIABLE).filter(|dir| !dir.is_empty())
+}
+
+/// Where the libraries of the reference image are in this environment, for
+/// [`load_reference_libraries`].
+pub fn reference_dir() -> PathBuf {
+    library_dir().map_or_else(|| DEFAULT_SITE_PACKAGES.into(), PathBuf::from)
+}
+
+/// Where a library that this crate built at `built` is in this environment.
+pub(crate) fn built_library(built: &str) -> PathBuf {
+    located(built, library_dir())
+}
+
+fn located(built: &str, dir: Option<OsString>) -> PathBuf {
+    let built = Path::new(built);
+    match (dir, built.file_name()) {
+        (Some(dir), Some(name)) => Path::new(&dir).join(name),
+        _ => built.to_owned(),
+    }
+}
+
 /// Lower-case hex SHA-256 of a file.
 pub fn sha256_file(path: &Path) -> Result<String> {
     let io_error = |e: io::Error| Error::new(format!("{}: {e}", path.display()));
@@ -153,14 +187,40 @@ pub fn load_fork_image_libraries(site_packages: &Path) -> Result<Vec<PathBuf>> {
     load_all(site_packages, &FORK_IMAGE_LIBRARIES)
 }
 
-/// Loads [`SM75_FORK_LIBRARY`] after checking [`SM75_FORK_SHA256`].
+/// Loads [`SM75_FORK_LIBRARY`], or the copy of it in [`LIBRARIES_VARIABLE`],
+/// after checking [`SM75_FORK_SHA256`].
 pub fn load_sm75_fork() -> Result<PathBuf> {
-    let path = PathBuf::from(SM75_FORK_LIBRARY);
+    let path = built_library(SM75_FORK_LIBRARY);
     load_verified(&path, SM75_FORK_SHA256).map(|()| path)
 }
 
-/// Loads [`SM75_FLASHQLA_LIBRARY`] after checking [`SM75_FLASHQLA_SHA256`].
+/// Loads [`SM75_FLASHQLA_LIBRARY`], or the copy of it in
+/// [`LIBRARIES_VARIABLE`], after checking [`SM75_FLASHQLA_SHA256`].
 pub fn load_sm75_flashqla() -> Result<PathBuf> {
-    let path = PathBuf::from(SM75_FLASHQLA_LIBRARY);
+    let path = built_library(SM75_FLASHQLA_LIBRARY);
     load_verified(&path, SM75_FLASHQLA_SHA256).map(|()| path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_replaces_the_one_of_the_build() {
+        let built = "/build/out/lib/libvllm_sm75_fork.so";
+        assert_eq!(located(built, None), Path::new(built));
+        assert_eq!(
+            located(built, Some("/opt/lib".into())),
+            Path::new("/opt/lib/libvllm_sm75_fork.so")
+        );
+    }
+
+    #[test]
+    fn another_file_is_not_loaded() {
+        let file = env::temp_dir().join(format!("vllm-sys-library-{}.so", std::process::id()));
+        std::fs::write(&file, "not the library").unwrap();
+        let error = load_verified(&file, SM75_FORK_SHA256).unwrap_err();
+        std::fs::remove_file(&file).unwrap();
+        assert!(error.to_string().contains("differs from the expected"));
+    }
 }

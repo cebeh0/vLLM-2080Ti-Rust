@@ -77,7 +77,7 @@ fn flashinfer_kernels_are_identical_to_the_reference_jit_build() {
             sha256,
             "{name}: reference module"
         );
-        let ours = extract_cubins(module.library(), &scratch_dir(&format!("fi-ours-{name}")));
+        let ours = extract_cubins(&module.library(), &scratch_dir(&format!("fi-ours-{name}")));
         let theirs = extract_cubins(&reference, &scratch_dir(&format!("fi-ref-{name}")));
         assert!(
             !theirs.is_empty(),

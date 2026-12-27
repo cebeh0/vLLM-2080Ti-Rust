@@ -56,7 +56,7 @@ use vllm_runner::request::RouteSampling;
 use vllm_runner::route::{dflash_long_prefill_token_threshold, Mode, Route};
 use vllm_runner::runner::Runner;
 use vllm_sys::dist::{run_ranks, ProcessGroup};
-use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{Error, Result};
 
 const USAGE: &str =
@@ -301,7 +301,7 @@ fn drive(
 
 /// One rank's part of [`run`].
 fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
-    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+    load_reference_libraries(&reference_dir())?;
     let trace = args.run.join("trace");
     let tape = ScheduleTape::read(&ScheduleTape::find(&trace.join("schedule"))?)?;
     let selections = if args.topk {

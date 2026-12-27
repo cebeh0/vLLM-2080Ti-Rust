@@ -25,7 +25,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::error::{Error, Result};
-use crate::library::sha256_file;
+use crate::library::{built_library, sha256_file};
 use crate::tvm::TvmModule;
 
 /// One FlashInfer module built by this crate.
@@ -50,9 +50,10 @@ impl FlashInferModule {
         }
     }
 
-    /// Path of the library built by `build.rs`.
-    pub fn library(self) -> &'static Path {
-        Path::new(match self {
+    /// Path of the library built by `build.rs`, or of its copy in
+    /// [`crate::library::LIBRARIES_VARIABLE`].
+    pub fn library(self) -> PathBuf {
+        built_library(match self {
             Self::Norm => env!("VLLM_FLASHINFER_NORM_LIBRARY"),
             Self::Sampling => env!("VLLM_FLASHINFER_SAMPLING_LIBRARY"),
             Self::Topk => env!("VLLM_FLASHINFER_TOPK_LIBRARY"),
@@ -82,7 +83,7 @@ impl FlashInferModule {
 /// Loads `module` after checking its SHA-256 against the build.
 pub fn load(module: FlashInferModule) -> Result<TvmModule> {
     let path = module.library();
-    let actual = sha256_file(path)?;
+    let actual = sha256_file(&path)?;
     if actual != module.sha256() {
         return Err(Error::new(format!(
             "{}: SHA-256 {actual} differs from the build's {}",
@@ -90,7 +91,7 @@ pub fn load(module: FlashInferModule) -> Result<TvmModule> {
             module.sha256()
         )));
     }
-    TvmModule::load(path)
+    TvmModule::load(&path)
 }
 
 /// `enable_pdl` for FlashInfer kernels on SM75. FlashInfer's Python wrappers

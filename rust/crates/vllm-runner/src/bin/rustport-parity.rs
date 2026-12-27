@@ -52,7 +52,7 @@ use vllm_runner::rank::{RankSetup, RouteFiles};
 use vllm_runner::route::{Route, FP8_KV};
 use vllm_runner::runner::GenerateRequest;
 use vllm_sys::dist::{run_ranks, ProcessGroup};
-use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{Error, Result};
 
 #[derive(Debug)]
@@ -220,7 +220,7 @@ fn run() -> Result<()> {
 
 /// One rank's part of [`run`].
 fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
-    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+    load_reference_libraries(&reference_dir())?;
     let mut requests = read_requests(&args.requests)?;
     if !args.only.is_empty() {
         requests.retain(|r| args.only.contains(&r.id));

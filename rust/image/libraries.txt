@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# The libraries that rustport-server maps on the six routes, apart from its own
+# and those of the NVIDIA driver, which the container gets from the host. Read
+# from /proc/PID/maps of both ranks with text, sampling, images and drafts
+# (docs/rust-port/FINDINGS-PHASE7.md, section 7). collect.py takes these files and
+# no others and stops if one of them has another SHA-256.
+#
+# SHA-256, path in the reference image vllm-2080ti:0.3.5-post8-vllm0.34.0, path in the runtime image
+5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a /usr/lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libc.so.6
+4dbcca3c01ca84d092b5b7b2610f5835b55fc70a0288dd9d766b40ac9386e2d9 /usr/lib/x86_64-linux-gnu/libdl.so.2 /usr/lib/x86_64-linux-gnu/libdl.so.2
+d93224d2b0dab4247598be683adca02f5cf00586f99c187579cd7e92058fb7cb /usr/lib/x86_64-linux-gnu/libgcc_s.so.1 /usr/lib/x86_64-linux-gnu/libgcc_s.so.1
+249242c3ba29d72b7a9be560b768bf43fc5924c8a166f4e3bbb224bd81ade3ab /usr/lib/x86_64-linux-gnu/libibverbs.so.1.14.50.0 /usr/lib/x86_64-linux-gnu/libibverbs.so.1
+5dcc4d25466e29ca390ed6fabb371c69b65dff6fa4e91c34561057a020d6994a /usr/lib/x86_64-linux-gnu/libm.so.6 /usr/lib/x86_64-linux-gnu/libm.so.6
+61afce27090a889326a3a7eb5df44e003712503dbf31eb876fd3666578d2cfe6 /usr/lib/x86_64-linux-gnu/libmlx5.so.1.24.50.0 /usr/lib/x86_64-linux-gnu/libmlx5.so.1
+afcb69e2ef0b46c2ce7b7483848332fa9462776d33163f64209acf01f86eddd7 /usr/lib/x86_64-linux-gnu/libnl-3.so.200.26.0 /usr/lib/x86_64-linux-gnu/libnl-3.so.200
+088b0021d638306f5541e7baab06a0182b07db0a280e19b3b40c746f729b3773 /usr/lib/x86_64-linux-gnu/libnl-route-3.so.200.26.0 /usr/lib/x86_64-linux-gnu/libnl-route-3.so.200
+cd34f895c9d2aa669d5d2654bed6b71210fc9003c3a1e96bb5311a40feb86039 /usr/lib/x86_64-linux-gnu/libpthread.so.0 /usr/lib/x86_64-linux-gnu/libpthread.so.0
+5a00236da5864e8d1123d74e616713110708d6e3e604188f4f256dab4c6941d4 /usr/lib/x86_64-linux-gnu/librt.so.1 /usr/lib/x86_64-linux-gnu/librt.so.1
+1fd75fe70354a416d75aef22bcae68c47bd25d20e2d0568c30b1a9838cf62f11 /usr/lib/x86_64-linux-gnu/libstdc++.so.6.0.33 /usr/lib/x86_64-linux-gnu/libstdc++.so.6
+0cf9051e58789348d681a984d8e6d96334610093289b783539764a3d611921d3 /usr/lib/x86_64-linux-gnu/libutil.so.1 /usr/lib/x86_64-linux-gnu/libutil.so.1
+f61677c7bdb7c2aa2a243ea781bfd16afcb361cede7b4ef76127a9d8eb9a5242 /usr/lib/x86_64-linux-gnu/libz.so.1.3 /usr/lib/x86_64-linux-gnu/libz.so.1
+e9dd1cdc61649b4b4962a92c5ca8dcc8e1195b44167a39b417d4d7808fafcd7c /usr/local/lib/python3.12/dist-packages/humming/_native/x86_64/libhumming_launcher.so /opt/rustport/lib/humming/_native/x86_64/libhumming_launcher.so
+d8bcc0e6cc3d0b78875b32d04f13887b23e042aaaad4f5b2e399e18237d59234 /usr/local/lib/python3.12/dist-packages/torch/lib/libc10.so /opt/rustport/lib/libc10.so
+82c0926b881dc5626b9f1b28bacccbf098a71321305098fda8f1248c4c0175e5 /usr/local/lib/python3.12/dist-packages/torch/lib/libc10_cuda.so /opt/rustport/lib/libc10_cuda.so
+25cde432108543626df85d887c730bf2cab96803ca16f9654e4abc8d2b45833e /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libcublas.so.13 /opt/rustport/lib/libcublas.so.13
+1489aeb75d55ee55782798343ac66f57771d561cc1fe1e0491568deefa0e6515 /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libcublasLt.so.13 /opt/rustport/lib/libcublasLt.so.13
+96c42e418cec19054186b9429c321603cc190bf26a18104e19408117a2a817b0 /usr/local/cuda-13.0/targets/x86_64-linux/lib/libcudart.so.13.0.96 /opt/rustport/lib/libcudart.so.13
+0f43113ec6b171f93236560541f3b95104fed2516b19000a0e7047a5cc12f8ee /usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib/libcudnn.so.9 /opt/rustport/lib/libcudnn.so.9
+2e8a0e4e66c0c8f9dc273c486698614c0561832626fadf76a8a37b94d0e2f895 /usr/local/lib/python3.12/dist-packages/nvidia/cudnn/lib/libcudnn_graph.so.9 /opt/rustport/lib/libcudnn_graph.so.9
+0933f68bb7e3bf90f86d70bc87cd2f69027f7757e89e5de5e19ec33a53fd8d3a /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libcufft.so.12 /opt/rustport/lib/libcufft.so.12
+1ecaf17d38957a41473a7fc8f29d569579e2a9079a26c4d9b89d8da330051483 /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libcufile.so.0 /opt/rustport/lib/libcufile.so.0
+e2f9ed861fe27c492b8bb52b5e3220ef5120f3edcda36312e96b7fd8a186be3e /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libcupti.so.13 /opt/rustport/lib/libcupti.so.13
+b53732a66b302b11926e00f762e2c2ba67058347ff93cf4ae709de45e93e06da /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libcurand.so.10 /opt/rustport/lib/libcurand.so.10
+09339f848f60bb1111a61ee0fe91ed0c25132b7ff63298244d7ac14e61b58466 /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libcusparse.so.12 /opt/rustport/lib/libcusparse.so.12
+e2bcea98434bdfc6399b5e0d1db14178079df62f9527c183c835a7ae196d5685 /usr/local/lib/python3.12/dist-packages/nvidia/cusparselt/lib/libcusparseLt.so.0 /opt/rustport/lib/libcusparseLt.so.0
+061688b54658fde866d0e5d83f10ac56aaa9b6493d436d2247bdd961bd62c204 /usr/local/lib/python3.12/dist-packages/torch/lib/libgomp.so.1 /opt/rustport/lib/libgomp.so.1
+78103983bb558aef7277a0c05a9a5963e619a69f6e77ece3c449fb045a3368d4 /usr/local/lib/python3.12/dist-packages/nvidia/nccl/lib/libnccl.so.2 /opt/rustport/lib/libnccl.so.2
+0ba4a7e2c0819291ce928513755f4931dd69c77c63fb77677d14dc1360f28601 /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libnvJitLink.so.13 /opt/rustport/lib/libnvJitLink.so.13
+a49e67e8e74590f1e98de55c39c6287efd3f59e3c3797464d7bbe0fe01349b11 /usr/local/lib/python3.12/dist-packages/nvidia/cu13/lib/libnvrtc.so.13 /opt/rustport/lib/libnvrtc.so.13
+c43004bb93053aa70603a204fe0c9052bdd29f38822d3048599183f8d5930d8f /usr/local/lib/python3.12/dist-packages/nvidia/nvshmem/lib/libnvshmem_host.so.3 /opt/rustport/lib/libnvshmem_host.so.3
+745bf5b70c96b7bc369292449f2dec3284f435e99c0ada242bbfc7e6ade88872 /usr/local/lib/python3.12/dist-packages/torch/lib/libtorch.so /opt/rustport/lib/libtorch.so
+7939d5f727123dd5536aefd0eb634544c888eedfa21f00f9d336df07de9872ed /usr/local/lib/python3.12/dist-packages/torch/lib/libtorch_cpu.so /opt/rustport/lib/libtorch_cpu.so
+9ed4b912d08ae0a59c1638e9077b6d8f0439d7bd680e4a1a274441d42dd7b3f9 /usr/local/lib/python3.12/dist-packages/torch/lib/libtorch_cuda.so /opt/rustport/lib/libtorch_cuda.so
+8b8ed94db2dad8b51e4ea8a638e1343f6a336efab33ced373f6a920473487433 /usr/local/lib/python3.12/dist-packages/torch/lib/libtorch_nvshmem.so /opt/rustport/lib/libtorch_nvshmem.so
+8cb7bdda84545ad7eb5294198bb02fe16930e47e4c3c6de67ab87cad19f6bb7e /usr/local/lib/python3.12/dist-packages/tvm_ffi/lib/libtvm_ffi.so /opt/rustport/lib/libtvm_ffi.so
+8d7cc7c9878ef4ec34969e64cab50f34e34bd18ee4633ff8b228127581f84612 /usr/local/lib/python3.12/dist-packages/vllm/_C_stable_libtorch.abi3.so /opt/rustport/lib/vllm/_C_stable_libtorch.abi3.so
+7fd13f505ffae06035bbdc17f79f7b82582c4e712eff87f274ff262540696d4e /usr/local/lib/python3.12/dist-packages/vllm/_moe_C_stable_libtorch.abi3.so /opt/rustport/lib/vllm/_moe_C_stable_libtorch.abi3.so

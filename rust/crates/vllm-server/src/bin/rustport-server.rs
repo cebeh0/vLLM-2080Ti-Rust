@@ -10,7 +10,6 @@
 //! server.
 
 use std::ffi::OsString;
-use std::path::Path;
 use std::process::ExitCode;
 
 use sha2::{Digest, Sha256};
@@ -31,7 +30,7 @@ use vllm_runner::runner::Runner;
 use vllm_server::args::{KvMemory, ServerArgs, USAGE};
 use vllm_server::{image_processor, run, Frontend, MediaConfig, ServerConfig, Service, VERSION};
 use vllm_sys::dist::{run_ranks, ProcessGroup};
-use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{cuda, Error, Result};
 
 /// `system_fingerprint`: the reference's form, with a hash of what the port
@@ -222,7 +221,7 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
         leave_signals_to_rank_0().map_err(|e| Error::new(format!("signals: {e}")))?;
         None
     };
-    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
+    load_reference_libraries(&reference_dir())?;
     // More blocks and more room than the reference has without them on
     // 2 x 2080 Ti (docs/rust-port/FINDINGS-PHASE5.md, section 23).
     let expandable = cuda::default_to_expandable_segments()?;

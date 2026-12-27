@@ -34,10 +34,12 @@ The speculative config is the launcher's for DFlash2, {\"method\":\"dflash\",\"m
 \"num_speculative_tokens\":7,...}; the kernels must be those of the route with drafts.
 A route with more than one request at a time starts only if the KV cache holds all of them at
 full length, unless --allow-tight-kv is given.
-The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT,
-the key to VLLM_API_KEY. The limits for loading images are the reference's variables
-(VLLM_IMAGE_FETCH_TIMEOUT, VLLM_MAX_IMAGE_PIXELS and so on). Unless PYTORCH_ALLOC_CONF or
-PYTORCH_CUDA_ALLOC_CONF says otherwise, the GPU memory is in expandable segments.";
+The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT.
+Without the last two, RUSTPORT_KERNELS names the kernels of all routes; those of this one are
+in ROUTE/triton and ROUTE/humming below it. The key defaults to VLLM_API_KEY. The limits for
+loading images are the reference's variables (VLLM_IMAGE_FETCH_TIMEOUT, VLLM_MAX_IMAGE_PIXELS
+and so on). Unless PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF says otherwise, the GPU
+memory is in expandable segments.";
 
 /// The parser of the route's model, for reasoning and for tools.
 const PARSER: &str = "qwen4";
@@ -270,8 +272,20 @@ impl Given {
             return Err("--enable-auto-tool-choice requires --tool-call-parser".into());
         }
         let model = need(self.model, "--model", "RUSTPORT_MODEL_DIR")?;
-        let triton_aot = need(self.triton_aot, "--triton-aot", "RUSTPORT_TRITON_AOT")?;
-        let humming_aot = need(self.humming_aot, "--humming-aot", "RUSTPORT_HUMMING_AOT")?;
+        let kernels = env("RUSTPORT_KERNELS").filter(|dir| !dir.is_empty());
+        let of_route = |part: &str| {
+            let dir = kernels.as_ref()?;
+            Some(format!("{dir}/{}/{part}", route.name))
+        };
+        let kernels_in = |value: Option<String>, part: &str| {
+            let name = format!("RUSTPORT_{}_AOT", part.to_uppercase());
+            let value = value.or_else(|| env(&name)).or_else(|| of_route(part));
+            value.ok_or_else(|| {
+                format!("--{part}-aot (or {name}, or RUSTPORT_KERNELS) is required\n{USAGE}")
+            })
+        };
+        let triton_aot = kernels_in(self.triton_aot, "triton")?;
+        let humming_aot = kernels_in(self.humming_aot, "humming")?;
         let mut served_model_names = self.served_model_names;
         if served_model_names.is_empty() {
             served_model_names.push(model.clone());
@@ -641,8 +655,29 @@ mod tests {
         assert_eq!(args.media_loading.tries, 1);
         assert!(parse(DIRS, &[("VLLM_MAX_IMAGE_PIXELS", "x")]).is_err());
         assert!(parse("--route fp8kv", &env[1..]).is_err());
+        assert!(parse("--route fp8kv", &env[..2]).is_err());
         let no_key = [("VLLM_API_KEY", "")];
         assert!(parse(DIRS, &no_key).unwrap().api_keys.is_empty());
+    }
+
+    #[test]
+    fn the_kernels_of_all_routes_in_one_directory() {
+        let env = [
+            ("RUSTPORT_MODEL_DIR", "/m"),
+            ("RUSTPORT_KERNELS", "/k"),
+            ("RUSTPORT_HUMMING_AOT", "/h"),
+        ];
+        let files = parse("--route fp8kv3x", &env[..2]).unwrap().files;
+        assert_eq!(files.triton_aot, PathBuf::from("/k/fp8kv3x/triton"));
+        assert_eq!(files.humming_aot, PathBuf::from("/k/fp8kv3x/humming"));
+        // A directory for one of the two goes before it, given either way.
+        let files = parse("--route nvfp4kv --triton-aot /t", &env)
+            .unwrap()
+            .files;
+        assert_eq!(files.triton_aot, PathBuf::from("/t"));
+        assert_eq!(files.humming_aot, PathBuf::from("/h"));
+        let nothing = [("RUSTPORT_MODEL_DIR", "/m"), ("RUSTPORT_KERNELS", "")];
+        assert!(parse("--route fp8kv3x", &nothing).is_err());
     }
 
     #[test]
