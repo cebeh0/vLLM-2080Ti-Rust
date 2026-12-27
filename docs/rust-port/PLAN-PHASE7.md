@@ -8,7 +8,9 @@ As of: 2026-12-27. The user approved the plan with all six proposals on 2026-12-
 - the server's command line (`rust/crates/vllm-server/src/args.rs`) and its route table (`rust/crates/vllm-runner/src/route.rs`);
 - the libraries, kernels and images on ki-rig, read without a GPU.
 
-The line references come from my own reading. Building block 1 checks them. Whatever is only inferred is marked "inferred".
+The line references come from my own reading; building block 1 checked them. Whatever is only inferred is marked "inferred".
+
+**State:** building blocks 1 and 2 are finished ([FINDINGS-PHASE7.md](FINDINGS-PHASE7.md)), the settings are described in [LAUNCHER.md](LAUNCHER.md).
 
 ## 1. Scope
 

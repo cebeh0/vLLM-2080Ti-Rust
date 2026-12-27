@@ -1,0 +1,729 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! Replays the launches of `kernels-aot/golden/launcher.sh` (run
+//! `p7-launcher`): what the reference's launcher makes of the same options,
+//! environment, profile and cards.
+//!
+//! The reference's command line is translated into the port's. Where that
+//! works, both have to agree; where it does not, the port has to refuse the
+//! launch. [`STRICTER`] has the launches the port refuses all the same.
+//!
+//! Needs `RUSTPORT_GOLDEN_DIR` and the checkpoints
+//! (`scripts/cargo-in-reference.sh` mounts them where the goldens saw them).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+
+use serde_json::{json, Value};
+use vllm_launcher::keys::{Rule, KEYS};
+use vllm_launcher::routes::{Route, ROUTES};
+use vllm_launcher::{Cards, Options, Settings};
+use vllm_server::args::ServerArgs;
+
+/// Launches the reference starts and the port refuses, although their
+/// command line would translate: by the start of the case's name, with a
+/// part of the port's message.
+const STRICTER: &[(&str, &str)] = &[
+    // No effect in the reference; the port says so instead of dropping it.
+    ("set/*/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
+    ("export/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
+    ("set/*/REASONING_MODE/on", "REASONING_MODE=on"),
+    ("export/REASONING_MODE/on", "REASONING_MODE=on"),
+    ("option/REASONING_MODE", "REASONING_MODE=on"),
+    ("option/KV_CACHE_MIB", "KV_CACHE_MIB=4096"),
+    (
+        "line/set-unknown",
+        "NO_SUCH_KEY: the launcher has no such setting",
+    ),
+    (
+        "set/*/VLLM_LOGGING_LEVEL/",
+        "VLLM_LOGGING_LEVEL: the launcher has no such setting",
+    ),
+    (
+        "unset/VLLM_LOGGING_LEVEL",
+        "VLLM_LOGGING_LEVEL: the launcher has no such setting",
+    ),
+    (
+        "unset-export/VLLM_LOGGING_LEVEL",
+        "VLLM_LOGGING_LEVEL: the launcher has no such setting",
+    ),
+    // The reference overwrites these two if they come from the environment.
+    ("export/LANGUAGE_MODEL_ONLY/1", "LANGUAGE_MODEL_ONLY=1"),
+    ("export/MTP_K/3", "MTP_K=3"),
+    (
+        "set/*/CUDA_DEVICE_ORDER/",
+        "CUDA_DEVICE_ORDER=FASTEST_FIRST",
+    ),
+    (
+        "export/CUDA_DEVICE_ORDER/",
+        "CUDA_DEVICE_ORDER=FASTEST_FIRST",
+    ),
+    (
+        "option/CUDA_DEVICE_ORDER",
+        "CUDA_DEVICE_ORDER=FASTEST_FIRST",
+    ),
+    ("set/1x/MODEL_VARIANT/", "MODEL_VARIANT"),
+    ("set/4x/MODEL_VARIANT/", "MODEL_VARIANT"),
+    ("set/kv/MODEL_VARIANT/", "MODEL_VARIANT"),
+    ("export/MODEL_VARIANT/", "MODEL_VARIANT"),
+    ("unset/MODEL_VARIANT", "MODEL_VARIANT is not given"),
+    ("unset-export/MODEL_VARIANT", "MODEL_VARIANT is not given"),
+    // Values no server starts with, or that mean something else than they say.
+    ("set/*/PORT/", "PORT="),
+    ("export/PORT/", "PORT="),
+    ("set/*/SERVICE_SCOPE/wan", "SERVICE_SCOPE=wan"),
+    ("export/SERVICE_SCOPE/wan", "SERVICE_SCOPE=wan"),
+    (
+        "set/*/API_ALLOWED_ORIGINS/nonsense",
+        "API_ALLOWED_ORIGINS=nonsense",
+    ),
+    (
+        "export/API_ALLOWED_ORIGINS/nonsense",
+        "API_ALLOWED_ORIGINS=nonsense",
+    ),
+    ("set/*/GPU_UTIL/1.5", "GPU_UTIL=1.5"),
+    ("set/*/GPU_UTIL/high", "GPU_UTIL=high"),
+    ("export/GPU_UTIL/1.5", "GPU_UTIL=1.5"),
+    ("export/GPU_UTIL/high", "GPU_UTIL=high"),
+    ("set/*/SPECULATIVE_TOKENS/", "SPECULATIVE_TOKENS="),
+    ("export/SPECULATIVE_TOKENS/", "SPECULATIVE_TOKENS="),
+    ("set/*/SKIP_MM_PROFILING/true", "SKIP_MM_PROFILING=true"),
+    ("export/SKIP_MM_PROFILING/true", "SKIP_MM_PROFILING=true"),
+    (
+        "both/images-limit-json",
+        "MM_IMAGE_LIMIT=3: MM_LIMIT_JSON is given, too",
+    ),
+    // With NVFP4 KV the reference overwrites these.
+    ("set/kv/MM_PROCESSOR_KWARGS/", "MM_PROCESSOR_KWARGS="),
+    ("set/kv/SKIP_MM_PROFILING/", "SKIP_MM_PROFILING="),
+    // Checkpoints the server fails with later.
+    ("model/", "MODEL_DIR="),
+    ("draft/", "SPECULATIVE_MODEL="),
+];
+
+/// Launches the port runs in another way than the reference, which drops the
+/// tuning of `fast` over the blanks and commas in `GPU_DEVICES`.
+const TUNED_ALL_THE_SAME: &[&str] = &["gpus/0, 1", "gpus/0,1,", "gpus-only/0, 1", "gpus-only/0,1,"];
+
+fn golden() -> PathBuf {
+    let base = std::env::var_os("RUSTPORT_GOLDEN_DIR");
+    let base = base.expect("RUSTPORT_GOLDEN_DIR (run through scripts/cargo-in-reference.sh)");
+    PathBuf::from(base).join("p7-launcher/out")
+}
+
+fn text(value: &Value) -> &str {
+    value.as_str().unwrap()
+}
+
+fn texts(value: &Value) -> Vec<String> {
+    let list = value.as_array().unwrap();
+    list.iter().map(|v| text(v).to_owned()).collect()
+}
+
+/// The answers of nvidia-smi for a set of cards.
+fn cards(set: &Value) -> Cards {
+    let names = texts(&set[0]);
+    let list = names.iter().enumerate().map(|(i, card)| {
+        let (name, capability) = card.split_once('|').unwrap();
+        format!("{i}, GPU-00000000-0000-0000-0000-00000000000{i}, {capability}, {name}\n")
+    });
+    let row = |i: usize| {
+        let cell = |j: usize| if i == j { "X" } else { text(&set[2]) };
+        let cells: Vec<&str> = (0..names.len()).map(cell).collect();
+        format!("GPU{i}\t{}\n", cells.join("\t"))
+    };
+    let table: String = (0..names.len()).map(row).collect();
+    Cards::parse(&list.collect::<String>(), &[table.clone(), table]).unwrap()
+}
+
+fn options(case: &Value) -> Result<Options, String> {
+    let env = case["env"].as_object().unwrap().iter();
+    let env: Vec<_> = env.map(|(k, v)| (k.clone(), text(v).to_owned())).collect();
+    Options::parse(texts(&case["args"]), env)
+}
+
+fn derive(case: &Value, sets: &Value) -> Result<Settings, Vec<String>> {
+    let options = options(case).map_err(|problem| vec![problem])?;
+    Settings::derive(&options, &golden(), &cards(&sets[text(&case["cards"])]))
+}
+
+/// Flags with their values.
+fn flags(args: &[String]) -> BTreeMap<String, String> {
+    let mut flags = BTreeMap::new();
+    let mut args = args.iter().peekable();
+    while let Some(flag) = args.next() {
+        assert!(flag.starts_with("--"), "{flag}");
+        if let Some((flag, name)) = flag.split_once("=--") {
+            flags.insert(flag.to_owned(), format!("--{name}"));
+            continue;
+        }
+        // A served name may look like a flag.
+        let has_value = flag == "--served-model-name";
+        let value = args.next_if(|next| has_value || !next.starts_with("--"));
+        let value = value.cloned().unwrap_or_default();
+        assert!(flags.insert(flag.clone(), value).is_none(), "{flag} twice");
+    }
+    flags
+}
+
+/// The variables of `docker create --env`.
+fn environment(docker: &[String]) -> BTreeMap<String, Option<String>> {
+    let given = docker.windows(2).filter(|pair| pair[0] == "--env");
+    let given = given.map(|pair| match pair[1].split_once('=') {
+        Some((name, value)) => (name.to_owned(), Some(value.to_owned())),
+        None => (pair[1].clone(), None),
+    });
+    given.collect()
+}
+
+/// What the port's launcher should make of a launch of the reference's:
+/// the server's flags and the names of the variables it hands on. `Err`: the
+/// port has no way to run it.
+type Launch = (BTreeMap<String, String>, BTreeSet<String>);
+
+fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
+    let mut flags = flags(&texts(&case["server"]));
+    let docker = texts(&case["docker"]);
+    let mut env = environment(&docker);
+    let mode = text(&case["settings"]["MODE"]).to_owned();
+    if !["safe", "normal", "fast", "aggressive"].contains(&mode.as_str()) {
+        return Err(format!("mode {mode}"));
+    }
+    let fast = mode == "fast";
+
+    // What the port does without being told; a flag without a value is "".
+    let mut fixed = vec![
+        ("--dtype", "half"),
+        ("--tensor-parallel-size", "2"),
+        ("--generation-config", "auto"),
+        ("--enable-chunked-prefill", ""),
+        ("--trust-remote-code", ""),
+        ("--kernel-config.enable_jit_warmup=false", ""),
+        ("--no-enable-extensible-kv-cache", ""),
+        ("--kv-cache-dtype", "fp8"),
+    ];
+    match mode.as_str() {
+        "safe" => fixed.push(("--enforce-eager", "")),
+        "normal" => fixed.push(("--compilation-config", r#"{"cudagraph_mode":"PIECEWISE"}"#)),
+        "fast" => {
+            let graphs = r#"{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}"#;
+            fixed.push(("--compilation-config", graphs));
+            if !tuned_all_the_same {
+                fixed.push(("--enable-hc-sp", ""));
+            }
+        }
+        _ => {}
+    }
+    let nvfp4_kv = env.remove("VLLM_QWEN4_NVFP4_KV").is_some();
+    if nvfp4_kv {
+        fixed.push(("--no-enable-prefix-caching", ""));
+    } else {
+        fixed.push(("--enable-prefix-caching", ""));
+        fixed.push(("--mamba-cache-mode", "align"));
+    }
+    let mut take = |flag: &str| flags.remove(flag);
+    for (flag, wanted) in fixed {
+        let value = take(flag).ok_or_else(|| format!("no {flag}"))?;
+        if value != wanted {
+            return Err(format!("{flag} {value}"));
+        }
+    }
+    if take("--pipeline-parallel-size").is_some_and(|size| size != "1") {
+        return Err("pipeline parallelism".into());
+    }
+    let config = take("--additional-config").unwrap_or_default();
+    if config != r#"{"gdn_prefill_backend":"flashqla_legacy"}"# {
+        return Err(format!("--additional-config {config}"));
+    }
+    // The rows are the same from the file and from memory.
+    let engram = take("--engram-config").ok_or("not Qwen4-35B-A3B")?;
+    let engram: Value = serde_json::from_str(&engram).unwrap();
+    let file = json!({"disk_offload": true});
+    let memory = json!({"cpu_offload": true, "disk_offload": false});
+    assert!(engram == file || engram == memory);
+    if engram == memory && case["settings"]["PLE_PLACEMENT"] == "ram" {
+        return Err("PLE_PLACEMENT=ram".into());
+    }
+
+    let route: Vec<Option<String>> = [
+        "--quantization",
+        "--max-model-len",
+        "--max-num-batched-tokens",
+        "--max-num-seqs",
+    ]
+    .map(&mut take)
+    .into();
+    let is_it = |route_of: &&Route| {
+        let own = [
+            route_of.quantization.to_owned(),
+            route_of.max_model_len.to_string(),
+            route_of.max_batched_tokens.to_string(),
+            route_of.max_num_seqs.to_string(),
+        ];
+        own.iter().eq(route.iter().flatten()) && route_of.has_nvfp4_kv() == nvfp4_kv
+    };
+    let route = ROUTES.iter().find(is_it).ok_or(format!("{route:?}"))?;
+
+    if let Some(config) = flags.get_mut("--speculative-config") {
+        let mut given: Value = serde_json::from_str(config).unwrap();
+        let ranks = given
+            .as_object_mut()
+            .unwrap()
+            .shift_remove("draft_tensor_parallel_size");
+        if ranks.is_some_and(|ranks| ranks != 2) {
+            return Err("a draft model on one card".into());
+        }
+        *config = given.to_string();
+        let model = given["model"].as_str().unwrap_or_default();
+        let own = format!(
+            r#"{{"method":"dflash","num_speculative_tokens":7,"model":"{model}","attention_backend":"TRITON_ATTN","kv_cache_dtype":"float16","draft_sample_method":"greedy"}}"#
+        );
+        if *config != own {
+            return Err(format!("--speculative-config {config}"));
+        }
+    } else if mode != "safe" {
+        return Err(format!("{mode} without drafts"));
+    }
+
+    // Every other flag the server has to know.
+    const SAME: [&str; 17] = [
+        "--host",
+        "--port",
+        "--model",
+        "--served-model-name",
+        "--gpu-memory-utilization",
+        "--allowed-origins",
+        "--long-prefill-token-threshold",
+        "--reasoning-parser",
+        "--default-chat-template-kwargs",
+        "--tool-call-parser",
+        "--enable-auto-tool-choice",
+        "--limit-mm-per-prompt",
+        "--mm-processor-kwargs",
+        "--per-request-spec-decode-metrics",
+        "--speculative-config",
+        "--enable-prompt-tokens-details",
+        "--disable-log-stats",
+    ];
+    for (flag, value) in &flags {
+        let known = SAME.contains(&flag.as_str()) || flag == "--skip-mm-profiling";
+        let is_parser = matches!(flag.as_str(), "--reasoning-parser" | "--tool-call-parser");
+        let bad_level = flag == "--per-request-spec-decode-metrics"
+            && !["summary", "detailed"].contains(&value.as_str());
+        if !known || (is_parser && value != "qwen4") || bad_level {
+            return Err(format!("{flag} {value}"));
+        }
+    }
+    flags.insert("--route".into(), route.name.into());
+    flags.insert("--mode".into(), mode);
+
+    // The variables docker_runtime.sh sets for route and mode.
+    let mut own = vec![
+        ("VLLM_SM75_PREFER_HUMMING", "1"),
+        ("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "32"),
+        ("VLLM_KV_CACHE_LAYOUT", "BLNHC"),
+    ];
+    if nvfp4_kv {
+        own.extend([
+            ("VLLM_QWEN_AUDIT_COMPACT_KV", "1"),
+            ("VLLM_USE_V2_MODEL_RUNNER", "1"),
+            ("VLLM_USE_FLASHINFER_SAMPLER", "0"),
+        ]);
+    }
+    if fast && !tuned_all_the_same {
+        own.extend([
+            ("VLLM_QWEN4_SM75_TUNING", "1"),
+            ("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "1"),
+            ("VLLM_SM75_QSA_INDEXER_CUBLAS", "1"),
+            ("VLLM_SM75_QSA_ATTN_CUDA", "1"),
+        ]);
+        if env.get("VLLM_QWEN4_SM75_GDN_WARPS") == Some(&Some("2".into())) {
+            env.remove("VLLM_QWEN4_SM75_GDN_WARPS");
+        }
+    }
+    let settings = &case["settings"];
+    for (name, wanted) in own {
+        // An exported variable goes by name; the case has its value.
+        let value = match env.remove(name) {
+            Some(Some(value)) => value,
+            Some(None) => settings[name]
+                .as_str()
+                .or(case["env"][name].as_str())
+                .map(str::to_owned)
+                .or_else(|| from_set(case, name))
+                .unwrap_or_default(),
+            None => return Err(format!("no {name}")),
+        };
+        if value != wanted {
+            return Err(format!("{name}={value}"));
+        }
+    }
+    let mut handed_on = BTreeSet::new();
+    for (name, value) in env {
+        let is_own = [
+            "HOME",
+            "XDG_CACHE_HOME",
+            "PYTHONUNBUFFERED",
+            "CUDA_DEVICE_ORDER",
+        ];
+        if name.starts_with("HF_") || name.ends_with("CACHE_DIR") || is_own.contains(&name.as_str())
+        {
+            continue;
+        }
+        match (name.as_str(), value.as_deref()) {
+            ("VLLM_CACHE_ROOT" | "FLASHINFER_WORKSPACE_BASE", _) => {}
+            // Compared with the cards.
+            ("CUDA_VISIBLE_DEVICES", _) => {}
+            ("NCCL_P2P_DISABLE", Some("0")) => {}
+            ("NCCL_P2P_DISABLE", _) => return Err("no direct access".into()),
+            // Outside fast it changes nothing for this model on two cards.
+            ("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", Some("1")) => {}
+            ("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", _) => return Err("no IPC".into()),
+            _ => {
+                handed_on.insert(name);
+            }
+        }
+    }
+    Ok((flags, handed_on))
+}
+
+/// The value of `--set NAME=...` or `--name ...` in a case.
+fn from_set(case: &Value, name: &str) -> Option<String> {
+    let args = texts(&case["args"]);
+    let flag = format!("--{}", name.to_lowercase().replace('_', "-"));
+    let mut values = args.iter().enumerate().filter_map(|(at, arg)| {
+        let set = arg
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('='));
+        let inline = arg
+            .strip_prefix(&flag)
+            .and_then(|rest| rest.strip_prefix('='));
+        let next = (*arg == flag).then(|| args.get(at + 1).map(String::as_str))?;
+        set.or(inline).or(next).map(str::to_owned)
+    });
+    values.next()
+}
+
+fn matches(pattern: &str, name: &str) -> bool {
+    match pattern.split_once('*') {
+        None => name.starts_with(pattern),
+        Some((before, after)) => {
+            let rest = name.strip_prefix(before);
+            let rest = rest.and_then(|rest| rest.split_once('/'));
+            rest.is_some_and(|(_, rest)| format!("/{rest}").starts_with(after))
+        }
+    }
+}
+
+fn read(file: &str) -> String {
+    let path = golden().join(file);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+#[test]
+fn launches() {
+    let sets: Value = serde_json::from_str(&read("cards.json")).unwrap();
+    let (mut same, mut refused, mut stricter) = (0, 0, 0);
+    let mut used = BTreeSet::new();
+    let mut wrong = Vec::new();
+    for line in read("cases.jsonl").lines() {
+        let case: Value = serde_json::from_str(line).unwrap();
+        let name = text(&case["name"]);
+        let port = derive(&case, &sets);
+        let tuned = TUNED_ALL_THE_SAME.contains(&name);
+        let reference = match case["exit"].as_i64() {
+            Some(0) => translate(&case, tuned),
+            _ => Err(text(&case["stderr"]).to_owned()),
+        };
+        match (port, reference) {
+            (Ok(port), Ok((flags_, handed_on))) => {
+                let own = flags(&port.server_args());
+                if own != flags_ {
+                    wrong.push(format!("{name}: port {own:?}\n    reference {flags_:?}"));
+                }
+                let kernels = ["--triton-aot", "/t", "--humming-aot", "/h"].map(str::to_owned);
+                let server =
+                    ServerArgs::parse(port.server_args().into_iter().chain(kernels), |name| {
+                        let mut given = port.environment.iter();
+                        Some(given.find(|(own, _)| *own == name)?.1.clone())
+                    });
+                match server {
+                    Ok(server) => {
+                        assert_eq!(server.served_model_names.concat(), port.served_name);
+                        assert_eq!(server.model, port.model_dir.to_str().unwrap());
+                        assert_eq!(server.draft.is_some(), port.draft.is_some());
+                    }
+                    Err(why) => wrong.push(format!("{name}: the server does not take this: {why}")),
+                }
+                let names = port.environment.iter().map(|(name, _)| (*name).to_owned());
+                let unknown = options(&case).unwrap().unknown_variables;
+                let names: BTreeSet<String> = names.chain(unknown).collect();
+                if names != handed_on {
+                    wrong.push(format!(
+                        "{name}: port hands on {names:?}, reference {handed_on:?}"
+                    ));
+                }
+                let uuids: Vec<&str> = port.cards.iter().map(|card| card.uuid.as_str()).collect();
+                let env = environment(&texts(&case["docker"]));
+                assert_eq!(env["CUDA_VISIBLE_DEVICES"], Some(uuids.join(",")), "{name}");
+                wrong.extend(summary(name, &port, text(&case["summary"])));
+                same += 1;
+            }
+            (Err(problems), Err(why)) => {
+                let mut parts = name.split('/');
+                let setting = match parts.next() {
+                    Some("set") => parts.nth(1),
+                    Some("export" | "unset" | "unset-export") => parts.next(),
+                    _ => None,
+                };
+                let says =
+                    |problem: &String| setting.map_or(!problem.is_empty(), |s| problem.contains(s));
+                if !problems.iter().any(says) {
+                    wrong.push(format!(
+                        "{name}: the port's message lacks the setting: {problems:?}"
+                    ));
+                }
+                println!("both refuse {name}: {problems:?} | {}", why.trim());
+                refused += 1;
+            }
+            (Err(problems), Ok(_)) => {
+                let known = STRICTER.iter().enumerate().find(|(_, (pattern, part))| {
+                    matches(pattern, name) && problems.iter().all(|problem| problem.contains(part))
+                });
+                match known {
+                    Some((at, _)) => {
+                        used.insert(at);
+                        stricter += 1;
+                    }
+                    None => wrong.push(format!("{name}: the port refuses: {problems:?}")),
+                }
+            }
+            (Ok(_), Err(why)) => {
+                wrong.push(format!("{name}: the port starts, the reference: {why}"))
+            }
+        }
+    }
+    println!("{same} the same, {refused} refused by both, {stricter} by the port only");
+    for (at, (pattern, _)) in STRICTER.iter().enumerate() {
+        if !used.contains(&at) {
+            wrong.push(format!("{pattern} is in STRICTER for nothing"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} wrong:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The lines both summaries have.
+fn summary(name: &str, port: &Settings, reference: &str) -> Vec<String> {
+    let lines = |text: &str| -> BTreeMap<String, String> {
+        let lines = text.lines().filter_map(|line| line.trim().split_once(':'));
+        lines
+            .map(|(label, value)| (label.to_owned(), value.trim().to_owned()))
+            .collect()
+    };
+    let own = lines(&port.summary());
+    let reference = lines(reference);
+    let mut wrong = Vec::new();
+    for (label, value) in own {
+        let Some(other) = reference.get(&label) else {
+            continue;
+        };
+        let parser = |line: &str| {
+            let (what, parser) = line.split_once(" / parser=").unwrap_or((line, "off"));
+            let off = ["none", "disabled", "disable"].contains(&parser);
+            (what.to_owned(), if off { "off" } else { parser }.to_owned())
+        };
+        let same = match label.as_str() {
+            "Reasoning default" | "Tool calling" => parser(other) == parser(&value),
+            // The reference names a draft model it does not load.
+            "Draft model" if port.draft.is_none() => true,
+            // Named by the port, too: what auto means.
+            "PLE placement" => other.split(' ').next() == value.split(' ').next(),
+            "GPU devices" => other.replace(' ', "").trim_end_matches(',') == value,
+            _ => *other == value,
+        };
+        if !same {
+            wrong.push(format!(
+                "{name}: {label}: port {value:?}, reference {other:?}"
+            ));
+        }
+    }
+    wrong
+}
+
+/// What the recording has no case for.
+#[test]
+fn beside_the_recording() {
+    let sets: Value = serde_json::from_str(&read("cards.json")).unwrap();
+    let model = std::env::var("RUSTPORT_MODEL_DIR").expect("RUSTPORT_MODEL_DIR");
+    let draft = std::env::var("RUSTPORT_MODEL_DIR_DRAFT").expect("RUSTPORT_MODEL_DIR_DRAFT");
+    let derive_on = |sets: &Value, set: &str, model: &str, more: &[&str], env: &[(&str, &str)]| {
+        let args = ["--model-dir", model, "--speculative-model", &draft];
+        let args = args
+            .iter()
+            .chain(&["--profile", ROUTES[0].profile])
+            .chain(more);
+        let env = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
+        let options = Options::parse(args.map(|arg| (*arg).to_owned()), env).unwrap();
+        Settings::derive(&options, &golden(), &cards(&sets[set]))
+    };
+    let derive = |set: &str, model: &str, more: &[&str], env: &[(&str, &str)]| {
+        derive_on(&sets, set, model, more, env)
+    };
+
+    // The API key goes to the server and is shown nowhere.
+    let settings = derive("2ti", &model, &[], &[("VLLM_API_KEY", "secret")]).unwrap();
+    assert_eq!(
+        settings.environment,
+        [("VLLM_API_KEY", "secret".to_owned())]
+    );
+    let summary = settings.summary();
+    assert!(
+        summary.contains("VLLM_API_KEY") && !summary.contains("secret"),
+        "{summary}"
+    );
+    assert!(!settings.server_args().concat().contains("secret"));
+
+    // Directories are the same in the container.
+    let here = std::env::current_dir().unwrap();
+    let up = "../".repeat(here.components().count() - 1);
+    let settings = derive("2ti", &format!("{up}{}", &model[1..]), &[], &[]).unwrap();
+    assert!(settings.model_dir.is_absolute() && settings.model_dir.is_dir());
+
+    // Not only fast needs the direct access.
+    for mode in vllm_launcher::settings::MODES {
+        let problems = derive("2ti-nop2p", &model, &["--mode", mode], &[]).unwrap_err();
+        assert!(problems[0].contains("no direct access"), "{problems:?}");
+    }
+
+    // The first two 2080 Ti, wherever they are.
+    let mut three = json!([["NVIDIA GeForce RTX 3090|8.6"], "PHB", "OK"]);
+    let name = json!("NVIDIA GeForce RTX 2080 Ti|7.5");
+    three[0]
+        .as_array_mut()
+        .unwrap()
+        .extend([name.clone(), name.clone(), name]);
+    let three = json!({ "3090+3ti": three });
+    let settings = derive_on(&three, "3090+3ti", &model, &[], &[]).unwrap();
+    let devices: Vec<u32> = settings.cards.iter().map(|card| card.index).collect();
+    assert_eq!(devices, [1, 2]);
+    let problems = derive("2ti", &model, &["--gpu-devices", "0,0"], &[]).unwrap_err();
+    assert!(problems[0].contains("twice"), "{problems:?}");
+
+    // All that is wrong is said at once.
+    let more = ["--port", "0", "--mode", "turbo", "--gpu-util", "2"];
+    let problems = derive("2ti", &model, &more, &[]).unwrap_err();
+    let problems: Vec<&str> = problems
+        .iter()
+        .filter_map(|p| p.split('=').next())
+        .collect();
+    assert_eq!(problems, ["MODE", "PORT", "GPU_UTIL"]);
+}
+
+/// Every profile the fork ships leads to its route or is refused.
+#[test]
+fn profiles() {
+    let own = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../profiles");
+    let model = PathBuf::from(std::env::var_os("RUSTPORT_MODEL_DIR").expect("RUSTPORT_MODEL_DIR"));
+    let int4 = std::env::var("RUSTPORT_MODEL_DIR_INT4").expect("RUSTPORT_MODEL_DIR_INT4");
+    let draft = std::env::var("RUSTPORT_MODEL_DIR_DRAFT").expect("RUSTPORT_MODEL_DIR_DRAFT");
+    let sets: Value = serde_json::from_str(&read("cards.json")).unwrap();
+    let cards = cards(&sets["2ti"]);
+    for (dir, count) in [(golden().join("profiles"), 76), (own, 82)] {
+        let mut files = Vec::new();
+        let mut dirs = vec![dir.clone()];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "env") {
+                    files.push(path);
+                }
+            }
+        }
+        assert_eq!(files.len(), count, "{}", dir.display());
+        let mut found = BTreeSet::new();
+        for file in files {
+            let name = file.strip_prefix(&dir).unwrap().to_str().unwrap();
+            let model = if name.contains("/int4/") {
+                &int4
+            } else {
+                model.to_str().unwrap()
+            };
+            let args = [
+                ["--profile-dir", dir.to_str().unwrap()],
+                ["--profile", name],
+                ["--model-dir", model],
+                ["--speculative-model", &draft],
+            ];
+            let args = args.concat().into_iter().map(str::to_owned);
+            let options = Options::parse(args, []).unwrap();
+            match Settings::derive(&options, &golden(), &cards) {
+                Ok(settings) => {
+                    assert_eq!(settings.route.profile, name);
+                    found.insert(settings.route.name);
+                }
+                Err(problems) => println!("{name}: {}", problems[0].lines().next().unwrap()),
+            }
+        }
+        assert_eq!(found.len(), ROUTES.len(), "{found:?}");
+    }
+}
+
+/// The lists of settings in the documentation are the program's.
+#[test]
+fn documented() {
+    let file =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../docs/rust-port/LAUNCHER.md");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let list = |title: &str| -> BTreeSet<String> {
+        let (_, rest) = text.split_once(&format!("### {title}\n")).expect(title);
+        let rows = rest.split("\n#").next().unwrap().lines();
+        let rows = rows.filter_map(|row| row.strip_prefix("| `")?.split_once('|'));
+        let rows = rows.map(|(name, rest)| {
+            let value = rest.split('|').next().unwrap().trim();
+            match title {
+                "Only one value" => format!(
+                    "{}={}",
+                    name.trim_end_matches("` "),
+                    value.trim_matches('`')
+                ),
+                _ => name.trim_end_matches("` ").to_owned(),
+            }
+        });
+        rows.collect()
+    };
+    let own = |title: &str| -> BTreeSet<String> {
+        let keys = KEYS.iter().filter_map(|key| match (title, key.rule) {
+            ("Used", Rule::Used) | ("Handed to the server", Rule::Passed) => Some(key.name.into()),
+            ("Only one value", Rule::Only(value, _)) => Some(format!("{}={value}", key.name)),
+            ("Refused", Rule::Refused(_)) => Some(key.name.into()),
+            _ => None,
+        });
+        keys.collect()
+    };
+    for title in ["Used", "Handed to the server", "Only one value", "Refused"] {
+        assert_eq!(list(title), own(title), "{title}");
+    }
+}
+
+/// The launcher's table is the server's.
+#[test]
+fn routes() {
+    for route in ROUTES {
+        let server = vllm_runner::route::Route::named(route.name).unwrap();
+        assert_eq!(server.max_model_len, route.max_model_len);
+        assert_eq!(server.max_num_batched_tokens, route.max_batched_tokens);
+        assert_eq!(server.max_num_seqs, route.max_num_seqs);
+        assert_eq!(server.mamba_align, !route.has_nvfp4_kv());
+        let kv = format!("{:?}", server.kv_cache_dtype).to_lowercase();
+        assert_eq!(kv, route.kv_cache_dtype);
+    }
+}

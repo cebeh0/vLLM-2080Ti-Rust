@@ -26,7 +26,7 @@ What the server can do:
 
 It rejects beam search and everything that would have to enforce a grammar with HTTP 400 (§16.5), likewise videos and other image formats (§18.5).
 
-Still missing is the launcher that reads `profiles/` (**Phase 7**, plan in [PLAN-PHASE7.md](PLAN-PHASE7.md)). The port reads the rows of the N-gram table from the file (`PLE_PLACEMENT=ssd`); it cannot hold the table in RAM (`ram`) yet.
+The launcher that reads `profiles/` is in the making (**Phase 7**, plan in [PLAN-PHASE7.md](PLAN-PHASE7.md)): it derives and shows the settings ([LAUNCHER.md](LAUNCHER.md)), but does not start the server yet. The port reads the rows of the N-gram table from the file (`PLE_PLACEMENT=ssd`); it cannot hold the table in RAM (`ram`) yet.
 
 ## Speed
 

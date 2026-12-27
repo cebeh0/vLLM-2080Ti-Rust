@@ -132,7 +132,7 @@ Plan approved on 2026-12-23, with all proposals: [PLAN-PHASE6.md](PLAN-PHASE6.md
 
 ### Phase 7 – launcher, profiles, documentation
 
-Plan approved on 2026-12-27, with all proposals: [PLAN-PHASE7.md](PLAN-PHASE7.md).
+Plan approved on 2026-12-27, with all proposals: [PLAN-PHASE7.md](PLAN-PHASE7.md). Findings: [FINDINGS-PHASE7.md](FINDINGS-PHASE7.md).
 
 - Launcher with `MODEL_DIR`, `PROFILE`, `MODE`, `GPU_DEVICES`, `TP_SIZE`, `NON_INTERACTIVE`. Reads `profiles/` unchanged.
 - Documentation in English only (decided on 2026-12-27; the port has no Simplified Chinese versions). Benchmark numbers with model, KV, MTP, context and method.

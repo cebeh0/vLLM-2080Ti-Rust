@@ -705,6 +705,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vllm-launcher"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "vllm-runner",
+]
+
+[[package]]
 name = "vllm-loader"
 version = "0.1.0"
 dependencies = [

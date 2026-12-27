@@ -1,0 +1,760 @@
+// SPDX-License-Identifier: Apache-2.0
+// Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+// based on upstream vLLM (github.com/vllm-project/vllm).
+
+//! From the given settings and the profile to those of the server
+//! (`prepare_runtime_defaults`, `apply_mode`, `build_args` and what they
+//! call).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde_json::{json, Value};
+
+use crate::cards::{Card, Cards};
+use crate::checkpoint::{self, Checkpoint};
+use crate::keys::{Rule, KEYS};
+use crate::options::{on_or_off, Given, Options};
+use crate::profile;
+use crate::routes::{Route, ROUTES};
+
+/// `MODE`, with the names the server has for it.
+pub const MODES: [&str; 4] = ["safe", "normal", "fast", "aggressive"];
+
+/// The parser of the model, for reasoning and for tools.
+const PARSER: &str = "qwen4";
+
+/// Tokens the draft model proposes.
+const DRAFTS: &str = "7";
+
+/// `docker_runtime.sh` of the reference admits SM75 only.
+const COMPUTE_CAPABILITY: &str = "7.5";
+
+/// Images are scaled to this with NVFP4 KV, so that the memory suffices.
+const NVFP4_KV_IMAGES: &str = r#"{"size":{"shortest_edge":50176,"longest_edge":50176}}"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub model_dir: PathBuf,
+    /// `--per-request-spec-decode-metrics`; empty: none.
+    pub metrics: String,
+}
+
+/// Everything a launch needs to know. Texts are as they were given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub route: &'static Route,
+    /// The profile as it was named; empty: none.
+    pub profile: String,
+    pub mode: &'static str,
+    pub model_dir: PathBuf,
+    pub served_name: String,
+    pub draft: Option<Draft>,
+    /// The two cards, in the order of the ranks.
+    pub cards: Vec<Card>,
+    /// Whether other machines are answered (`SERVICE_SCOPE=lan`).
+    pub lan: bool,
+    pub port: u16,
+    /// JSON; empty: the server's default.
+    pub allowed_origins: String,
+    pub gpu_util: String,
+    /// Empty: the server's default, no threshold.
+    pub long_prefill_token_threshold: String,
+    pub prompt_tokens_details: bool,
+    pub disable_log_stats: bool,
+    pub reasoning_parser: bool,
+    pub tool_parser: bool,
+    pub auto_tool_choice: bool,
+    /// JSON; empty: none.
+    pub chat_template_kwargs: String,
+    /// JSON; empty: the server's default.
+    pub media_limits: String,
+    /// JSON; empty: the checkpoint's.
+    pub processor_kwargs: String,
+    pub skip_mm_profiling: bool,
+    /// `PLE_PLACEMENT` as it was given.
+    pub ple_placement: String,
+    /// Variables for the server's environment.
+    pub environment: Vec<(&'static str, String)>,
+    pub start_timeout: u64,
+    pub log_dir: PathBuf,
+    /// What the user should know and is no error.
+    pub notes: Vec<String>,
+}
+
+/// The given settings over the profile's.
+struct Values<'a> {
+    options: &'a Options,
+    profile: BTreeMap<&'static str, String>,
+    problems: Vec<String>,
+}
+
+impl Values<'_> {
+    /// The value in force; an empty one counts as a value only if an option
+    /// gave it.
+    fn get(&self, name: &str) -> Option<&str> {
+        match self.options.given.get(name) {
+            Some(Given::Value(value)) => Some(value),
+            Some(Given::EmptyVariable | Given::TakenBack) => None,
+            None => self.profile.get(name).map(String::as_str),
+        }
+    }
+
+    /// The value in force, `None` if it is empty.
+    fn text(&self, name: &str) -> Option<&str> {
+        self.get(name).filter(|value| !value.is_empty())
+    }
+
+    /// Whether an option or the environment gave a value (also an empty one).
+    fn is_given(&self, name: &str) -> bool {
+        self.options.value(name).is_some()
+    }
+
+    fn problem(&mut self, name: &str, why: &str) {
+        let value = self.get(name).unwrap_or_default();
+        self.problems.push(format!("{name}={value}: {why}"));
+    }
+
+    /// A switch the reference reads with `normalize_bool`.
+    fn on(&mut self, name: &str, default: bool) -> bool {
+        match self.text(name).map(on_or_off) {
+            None => default,
+            Some(Some(on)) => on,
+            Some(None) => {
+                self.problem(name, "neither 1 nor 0");
+                default
+            }
+        }
+    }
+
+    /// A switch the reference compares with 1: it takes `true` for off.
+    fn on_exactly(&mut self, name: &str, default: bool) -> bool {
+        match self.get(name) {
+            None => default,
+            Some("1") => true,
+            Some("0" | "") => false,
+            Some(_) => {
+                self.problem(name, "neither 1 nor 0");
+                default
+            }
+        }
+    }
+
+    /// The number in force; not one that `fits`: a problem.
+    fn number<T: FromStr + Copy>(
+        &mut self,
+        name: &str,
+        default: T,
+        wanted: &str,
+        fits: impl Fn(T) -> bool,
+    ) -> T {
+        match self.text(name).map(str::parse) {
+            None => default,
+            Some(Ok(number)) if fits(number) => number,
+            Some(_) => {
+                self.problem(name, wanted);
+                default
+            }
+        }
+    }
+
+    /// The directory in force, from the root: the container has it there.
+    fn directory(&self, name: &str) -> Option<PathBuf> {
+        let dir = Path::new(self.text(name)?);
+        Some(std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned()))
+    }
+
+    /// The text in force; not one that `fits`: a problem.
+    fn checked(&mut self, name: &str, wanted: &str, fits: impl Fn(&str) -> bool) -> String {
+        let value = self.text(name).unwrap_or_default().to_owned();
+        if !value.is_empty() && !fits(&value) {
+            self.problem(name, wanted);
+        }
+        value
+    }
+}
+
+fn is_json_object(text: &str) -> bool {
+    matches!(serde_json::from_str(text), Ok(Value::Object(_)))
+}
+
+fn is_count(text: &str) -> bool {
+    text.parse::<u64>().is_ok_and(|n| n > 0) && !text.starts_with(['0', '+'])
+}
+
+impl Settings {
+    /// Derives the settings, or says everything that is wrong with them.
+    /// `home` is the directory with `profiles/`.
+    pub fn derive(options: &Options, home: &Path, cards: &Cards) -> Result<Self, Vec<String>> {
+        let one = |problem: String| vec![problem];
+        let given = |name: &str| options.value(name).filter(|value| !value.is_empty());
+
+        let profile_dir = given("PROFILE_DIR").map_or_else(|| home.join("profiles"), PathBuf::from);
+        let (name, file) = match (given("PROFILE_FILE"), given("PROFILE")) {
+            (Some(file), _) => {
+                let path = PathBuf::from(file);
+                if !path.is_file() {
+                    return Err(one(format!("Profile not found: {file}")));
+                }
+                (file.to_owned(), Some(path))
+            }
+            (None, Some(name)) => {
+                let file = profile::resolve(&profile_dir, name).map_err(one)?;
+                (name.to_owned(), Some(file))
+            }
+            (None, None) => (String::new(), None),
+        };
+        let profile = match file {
+            Some(file) => profile::read(&file).map_err(one)?,
+            None => BTreeMap::new(),
+        };
+        let mut values = Values {
+            options,
+            profile,
+            problems: Vec::new(),
+        };
+
+        // Another model: nothing else the profile says matters then.
+        if let Some(family) = values.text("MODEL_FAMILY") {
+            if family != checkpoint::FAMILY {
+                values.problem(
+                    "MODEL_FAMILY",
+                    "the port runs Qwen4-35B-A3B (qwen4_moe) only",
+                );
+                return Err(values.problems);
+            }
+        }
+        let model_dir = values.directory("MODEL_DIR");
+        let checkpoint = model_dir.as_deref().and_then(|dir| values.checkpoint(dir));
+        if model_dir.is_none() {
+            let missing = "MODEL_DIR is required: the directory of the checkpoint";
+            values.problems.push(missing.into());
+        }
+        // Nothing chosen yet: that says more than all the values missing.
+        let mut of_route = ROUTES[0].values().into_iter();
+        if name.is_empty() && of_route.all(|(name, _)| values.text(name).is_none()) {
+            let known = ROUTES
+                .map(|route| format!("\n  {}", route.profile))
+                .concat();
+            values
+                .problems
+                .push(format!("PROFILE is required, one of{known}"));
+            return Err(values.problems);
+        }
+        let cards = values.cards(cards);
+        let route = values.route(checkpoint.as_ref());
+        values.rules();
+
+        let mode = values.mode();
+        let draft = values.draft();
+        values.mode_fits(mode, draft.is_some(), route);
+        values.prefix_caching(route);
+        let nvfp4_kv = route.is_some_and(Route::has_nvfp4_kv);
+        let (media_limits, processor_kwargs, skip_mm_profiling) = values.images(nvfp4_kv);
+        let (reasoning_parser, tool_parser, auto_tool_choice) = values.parsers();
+        let ple_placement = values.checked("PLE_PLACEMENT", "auto, ssd or ram", |value| {
+            matches!(value, "auto" | "ssd" | "ram")
+        });
+        if ple_placement == "ram" {
+            values.problem(
+                "PLE_PLACEMENT",
+                "the port reads the N-gram table from the file (ssd)",
+            );
+        }
+
+        let port = values.number("PORT", 8000, "not a port", |port| port > 0);
+        let scope = values.checked("SERVICE_SCOPE", "local or lan", |value| {
+            matches!(value, "local" | "lan")
+        });
+        let allowed_origins = values.checked(
+            "API_ALLOWED_ORIGINS",
+            "not a JSON array of texts",
+            |value| serde_json::from_str::<Vec<String>>(value).is_ok(),
+        );
+        let gpu_util = values.checked("GPU_UTIL", "more than 0 and at most 1", |value| {
+            value
+                .parse()
+                .is_ok_and(|share: f64| share > 0.0 && share <= 1.0)
+        });
+        let threshold = values.checked("LONG_PREFILL_TOKEN_THRESHOLD", "not a number", |value| {
+            value.parse::<u32>().is_ok()
+        });
+        let several = route.is_some_and(|route| route.max_num_seqs > 1);
+        let by_default = !values.is_given("LONG_PREFILL_TOKEN_THRESHOLD");
+        let chat_template_kwargs = values.checked(
+            "DEFAULT_CHAT_TEMPLATE_KWARGS",
+            "not a JSON object",
+            is_json_object,
+        );
+        let start_timeout =
+            values.number("START_TIMEOUT", 900, "not a number of seconds", |s: u64| {
+                s > 0
+            });
+        let prompt_tokens_details = values.on("ENABLE_PROMPT_TOKENS_DETAILS", true);
+        let disable_log_stats = values.on_exactly("DISABLE_LOG_STATS", mode != "safe");
+        let log_dir = values.directory("LOG_DIR");
+
+        let mut notes = Vec::new();
+        if draft.is_none() && values.text("SPECULATIVE_MODEL").is_some() {
+            notes.push("SPECULATIVE_MODEL is not used: SPECULATIVE_METHOD is off".into());
+        }
+        if ple_placement != "ssd" {
+            notes.push(
+                "PLE_PLACEMENT=auto means ssd: the N-gram table is read from the file".into(),
+            );
+        }
+        for name in &options.unknown_variables {
+            notes.push(format!("{name} has no effect: the port does not read it"));
+        }
+
+        let served_name = values.text("SERVED_NAME").map(str::to_owned);
+        let served_name = served_name.or_else(|| {
+            let name = model_dir.as_deref()?.file_name()?;
+            Some(name.to_string_lossy().into_owned())
+        });
+        let environment = values.environment();
+        let or = |text: String, default: &str| match text.as_str() {
+            "" => default.to_owned(),
+            _ => text,
+        };
+        match (route, model_dir) {
+            (Some(route), Some(model_dir)) if values.problems.is_empty() => Ok(Self {
+                route,
+                profile: name,
+                mode,
+                served_name: served_name.unwrap_or_default(),
+                lan: scope == "lan",
+                port,
+                allowed_origins,
+                // `default_gpu_util`.
+                gpu_util: or(gpu_util, "0.90"),
+                // `apply_speculative_runtime_defaults`.
+                long_prefill_token_threshold: match threshold.as_str() {
+                    "" if draft.is_some() && several && by_default => "2560".into(),
+                    _ => threshold,
+                },
+                prompt_tokens_details,
+                disable_log_stats,
+                reasoning_parser,
+                tool_parser,
+                auto_tool_choice,
+                chat_template_kwargs,
+                media_limits,
+                processor_kwargs,
+                skip_mm_profiling,
+                ple_placement: or(ple_placement, "auto"),
+                environment,
+                start_timeout,
+                log_dir: log_dir.unwrap_or_else(|| home.join("run-logs")),
+                notes,
+                model_dir,
+                draft,
+                cards,
+            }),
+            _ => Err(values.problems),
+        }
+    }
+
+    /// The arguments of `rustport-server` without the directories of the
+    /// kernels, which the container knows.
+    pub fn server_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = Vec::new();
+        let mut give = |flag: &str, value: &str| {
+            if value.starts_with("--") {
+                args.push(format!("{flag}={value}"));
+            } else if !value.is_empty() {
+                args.extend([flag.to_owned(), value.to_owned()]);
+            }
+        };
+        give("--route", self.route.name);
+        give("--mode", self.mode);
+        give("--host", if self.lan { "0.0.0.0" } else { "127.0.0.1" });
+        give("--port", &self.port.to_string());
+        give("--model", &self.model_dir.to_string_lossy());
+        give("--served-model-name", &self.served_name);
+        give("--gpu-memory-utilization", &self.gpu_util);
+        give("--allowed-origins", &self.allowed_origins);
+        give(
+            "--long-prefill-token-threshold",
+            &self.long_prefill_token_threshold,
+        );
+        if self.reasoning_parser {
+            give("--reasoning-parser", PARSER);
+        }
+        give("--default-chat-template-kwargs", &self.chat_template_kwargs);
+        if self.tool_parser {
+            give("--tool-call-parser", PARSER);
+        }
+        give("--limit-mm-per-prompt", &self.media_limits);
+        give("--mm-processor-kwargs", &self.processor_kwargs);
+        if let Some(draft) = &self.draft {
+            give("--per-request-spec-decode-metrics", &draft.metrics);
+            give("--speculative-config", &draft.config());
+        }
+        let switches = [
+            (self.auto_tool_choice, "--enable-auto-tool-choice"),
+            (self.prompt_tokens_details, "--enable-prompt-tokens-details"),
+            (self.skip_mm_profiling, "--skip-mm-profiling"),
+            (self.disable_log_stats, "--disable-log-stats"),
+        ];
+        args.extend(
+            switches
+                .into_iter()
+                .filter(|(on, _)| *on)
+                .map(|(_, flag)| flag.to_owned()),
+        );
+        args
+    }
+}
+
+impl Draft {
+    /// `build_generated_speculative_config`.
+    pub fn config(&self) -> String {
+        json!({
+            "method": "dflash",
+            "num_speculative_tokens": 7,
+            "model": self.model_dir.to_string_lossy(),
+            "attention_backend": "TRITON_ATTN",
+            "kv_cache_dtype": "float16",
+            "draft_sample_method": "greedy",
+        })
+        .to_string()
+    }
+}
+
+impl Values<'_> {
+    /// The checkpoint's kind, if it is one of the port's model.
+    fn checkpoint(&mut self, dir: &Path) -> Option<Checkpoint> {
+        if !dir.is_dir() {
+            self.problem("MODEL_DIR", "no such directory");
+            return None;
+        }
+        match Checkpoint::read(dir) {
+            Ok(checkpoint) if checkpoint.family == checkpoint::FAMILY => Some(checkpoint),
+            Ok(checkpoint) => {
+                let why = format!(
+                    "a checkpoint of {}; the port runs Qwen4-35B-A3B (qwen4_moe) only",
+                    checkpoint.family
+                );
+                self.problem("MODEL_DIR", &why);
+                None
+            }
+            Err(why) => {
+                self.problem("MODEL_DIR", &why);
+                None
+            }
+        }
+    }
+
+    /// `GPU_DEVICES` and `TP_SIZE`.
+    fn cards(&mut self, machine: &Cards) -> Vec<Card> {
+        // `detect_default_gpu_devices`: the first two 2080 Ti.
+        let named = |card: &&Card| {
+            let name = card.name.to_lowercase().replace(' ', "");
+            name.contains("2080ti")
+        };
+        let found: Vec<String> = machine
+            .cards
+            .iter()
+            .filter(named)
+            .take(2)
+            .map(|card| card.index.to_string())
+            .collect();
+        let devices = match self.text("GPU_DEVICES") {
+            Some(devices) => devices.to_owned(),
+            None if found.len() == 2 => found.join(","),
+            None => self.text("CUDA_VISIBLE_DEVICES").unwrap_or("0,1").into(),
+        };
+        let parts = devices.split(',').map(str::trim);
+        let parts: Vec<&str> = parts.filter(|part| !part.is_empty()).collect();
+        let fail = |values: &mut Self, why: String| {
+            values
+                .problems
+                .push(format!("GPU_DEVICES={devices}: {why}"));
+            Vec::new()
+        };
+
+        let size = self.text("TP_SIZE").map(str::to_owned);
+        if size.as_ref().is_some_and(|size| size != "2") {
+            self.problem("TP_SIZE", "the port runs on two cards (2)");
+            return Vec::new();
+        }
+        if parts.len() != 2 {
+            let count = parts.len();
+            return fail(self, format!("the port runs on two cards, not on {count}"));
+        }
+        let mut cards: Vec<Card> = Vec::new();
+        for part in parts {
+            let card = part.parse().ok().and_then(|index| machine.get(index));
+            let Some(card) = card else {
+                return fail(self, format!("nvidia-smi shows no card {part}"));
+            };
+            if card.compute_capability != COMPUTE_CAPABILITY {
+                let has = &card.compute_capability;
+                let why = format!(
+                    "{} has compute capability {has}; the kernels are built for {COMPUTE_CAPABILITY}",
+                    card.name
+                );
+                return fail(self, why);
+            }
+            if cards.contains(card) {
+                return fail(self, format!("card {part} is there twice"));
+            }
+            cards.push(card.clone());
+        }
+        // Without it the reference goes through shared memory.
+        if !machine.connected(cards[0].index, cards[1].index) {
+            let why = "nvidia-smi topo -p2p shows no direct access between the cards, and the port has not been run without";
+            return fail(self, why.into());
+        }
+        cards
+    }
+
+    /// The route with the values in force.
+    fn route(&mut self, checkpoint: Option<&Checkpoint>) -> Option<&'static Route> {
+        let of_checkpoint = checkpoint
+            .map(|c| c.quantization.clone())
+            .unwrap_or_default();
+        let quantization = self
+            .text("QUANTIZATION")
+            .unwrap_or(&of_checkpoint)
+            .to_owned();
+        let value = |name: &str| match name {
+            "QUANTIZATION" => quantization.clone(),
+            "MAX_BATCHED_TOKENS" => self.text(name).unwrap_or("2048").to_owned(),
+            "MAX_NUM_SEQS" => self.text(name).unwrap_or("1").to_owned(),
+            _ => self.text(name).unwrap_or_default().to_owned(),
+        };
+        let fits = |route: &&Route| {
+            let mut values = route.values().into_iter();
+            values.all(|(name, wanted)| value(name) == wanted)
+        };
+        let Some(route) = ROUTES.iter().find(fits) else {
+            let values = ROUTES[0]
+                .values()
+                .map(|(name, _)| match value(name).as_str() {
+                    "" => format!("{name} is not given"),
+                    value => format!("{name}={value}"),
+                });
+            let known = ROUTES.map(|route| {
+                let values = route.values().map(|(_, value)| value).join(" ");
+                format!("\n  {values}  {}", route.profile)
+            });
+            self.problems.push(format!(
+                "{}: the port has no kernels for this; it has them for (in this order){}",
+                values.join(", "),
+                known.concat()
+            ));
+            return None;
+        };
+        if checkpoint.is_some() && of_checkpoint != route.quantization {
+            let has = match of_checkpoint.as_str() {
+                "" => "another format",
+                format => format,
+            };
+            let why = format!(
+                "its weights are {has}, the profile's {}",
+                route.quantization
+            );
+            self.problem("MODEL_DIR", &why);
+        }
+        Some(route)
+    }
+
+    /// The settings with one value or none.
+    fn rules(&mut self) {
+        for key in KEYS {
+            let Some(value) = self.text(key.name) else {
+                continue;
+            };
+            match key.rule {
+                Rule::Only(only, why) if value != only => {
+                    self.problem(key.name, &format!("{why} ({only})"));
+                }
+                Rule::Refused(why) => self.problem(key.name, why),
+                _ => {}
+            }
+        }
+    }
+
+    /// `normalize_mode`. The reference says that another value is wrong and
+    /// goes on with it.
+    fn mode(&mut self) -> &'static str {
+        let mode = match self.text("MODE") {
+            None => "fast",
+            Some("stable") => "safe",
+            Some("speed") => "normal",
+            Some(mode) => mode,
+        };
+        match MODES.into_iter().find(|known| *known == mode) {
+            Some(mode) => mode,
+            None => {
+                self.problem("MODE", "safe, normal, fast or aggressive");
+                "fast"
+            }
+        }
+    }
+
+    /// `SPECULATIVE_...`, without a draft model `None`.
+    fn draft(&mut self) -> Option<Draft> {
+        let method = self.text("SPECULATIVE_METHOD").unwrap_or_default();
+        match method.to_lowercase().as_str() {
+            "" | "none" | "off" | "disabled" => return None,
+            "dflash" | "dflash2" => {}
+            _ => {
+                self.problem("SPECULATIVE_METHOD", "dflash or none");
+                return None;
+            }
+        }
+        self.checked("SPECULATIVE_TOKENS", "the port drafts 7 tokens", |tokens| {
+            tokens == DRAFTS
+        });
+        self.checked(
+            "SPECULATIVE_DRAFT_SAMPLE_METHOD",
+            "the port drafts greedily (greedy)",
+            |method| method.eq_ignore_ascii_case("greedy"),
+        );
+        let metrics = match self.get("PER_REQUEST_SPEC_DECODE_METRICS") {
+            None => "detailed".to_owned(),
+            Some(_) => self.checked(
+                "PER_REQUEST_SPEC_DECODE_METRICS",
+                "none, summary or detailed",
+                |level| matches!(level, "none" | "summary" | "detailed"),
+            ),
+        };
+        let Some(dir) = self.directory("SPECULATIVE_MODEL") else {
+            let missing = "SPECULATIVE_MODEL is required: the directory of the DFlash2 draft model";
+            self.problems.push(missing.into());
+            return None;
+        };
+        let why = match (dir.is_dir(), checkpoint::is_dflash2(&dir)) {
+            (false, _) => Some("no such directory; the port downloads nothing".to_owned()),
+            (true, Err(why)) => Some(why),
+            (true, Ok(false)) => Some("not a DFlash2 draft model".to_owned()),
+            (true, Ok(true)) => None,
+        };
+        if let Some(why) = why {
+            self.problem("SPECULATIVE_MODEL", &why);
+        }
+        Some(Draft {
+            model_dir: dir,
+            metrics: if metrics == "none" {
+                String::new()
+            } else {
+                metrics
+            },
+        })
+    }
+
+    /// What a mode needs, and `ENFORCE_EAGER`, which follows from it.
+    fn mode_fits(&mut self, mode: &str, drafts: bool, route: Option<&Route>) {
+        if mode != "safe" && !drafts && self.problems.is_empty() {
+            self.problems.push(format!(
+                "MODE={mode} needs drafts (SPECULATIVE_METHOD=dflash); without them the port runs in safe"
+            ));
+        }
+        if route.is_some_and(Route::has_nvfp4_kv) && (mode != "fast" || !drafts) {
+            self.problems.push(format!(
+                "KV_CACHE_DTYPE=nvfp4: only with MODE=fast and drafts, as in the reference (MODE={mode})"
+            ));
+        }
+        let eager = mode == "safe";
+        if self.on_exactly("ENFORCE_EAGER", eager) != eager {
+            self.problem("ENFORCE_EAGER", &format!("MODE={mode} decides this"));
+        }
+    }
+
+    /// `apply_prefix_cache_defaults`: on for FP8 KV, off for NVFP4 KV.
+    fn prefix_caching(&mut self, route: Option<&Route>) {
+        let Some(route) = route else {
+            return;
+        };
+        let nvfp4_kv = route.has_nvfp4_kv();
+        let off = self.on("DISABLE_PREFIX_CACHING", nvfp4_kv);
+        if off != nvfp4_kv {
+            self.problem("DISABLE_PREFIX_CACHING", "KV_CACHE_DTYPE decides this");
+        }
+        // Given as empty it leaves the choice to vLLM, which is on.
+        let left_open = self.get("ENABLE_PREFIX_CACHING") == Some("");
+        let on = self.on("ENABLE_PREFIX_CACHING", !nvfp4_kv) || left_open;
+        if on == nvfp4_kv {
+            self.problem("ENABLE_PREFIX_CACHING", "KV_CACHE_DTYPE decides this");
+        }
+        let only = if nvfp4_kv { "" } else { "align" };
+        let mode = self.get("MAMBA_CACHE_MODE");
+        if mode.is_some_and(|mode| mode != only) {
+            self.problem("MAMBA_CACHE_MODE", "prefix caching decides this");
+        }
+    }
+
+    /// `normalize_message_type_defaults`: the limits per prompt, the scaling
+    /// and whether the memory profile leaves the vision tower out.
+    fn images(&mut self, nvfp4_kv: bool) -> (String, String, bool) {
+        if self.get("MESSAGE_TYPE") != Some("text+image") {
+            // Without a value it is text-only.
+            self.problem("MESSAGE_TYPE", "the routes take text+image");
+        }
+        let count = self.checked("MM_IMAGE_LIMIT", "not a positive number", is_count);
+        let given = self.is_given("MM_LIMIT_JSON");
+        let limits = self.checked("MM_LIMIT_JSON", "not a JSON object", is_json_object);
+        if given && !count.is_empty() {
+            self.problem("MM_IMAGE_LIMIT", "MM_LIMIT_JSON is given, too");
+        }
+        let limits = match (given, count.as_str()) {
+            (true, _) => limits,
+            (false, "") => format!(
+                r#"{{"image":{},"video":0,"audio":0}}"#,
+                if nvfp4_kv { 4 } else { 64 }
+            ),
+            (false, count) => format!(r#"{{"image":{count},"video":0,"audio":0}}"#),
+        };
+        let mut kwargs = self.checked("MM_PROCESSOR_KWARGS", "not a JSON object", is_json_object);
+        let skip = self.on_exactly("SKIP_MM_PROFILING", nvfp4_kv);
+        if nvfp4_kv {
+            // The reference sets both, whatever was given.
+            if !kwargs.is_empty() && kwargs != NVFP4_KV_IMAGES {
+                self.problem("MM_PROCESSOR_KWARGS", "fixed with KV_CACHE_DTYPE=nvfp4");
+            }
+            if !skip {
+                self.problem("SKIP_MM_PROFILING", "fixed with KV_CACHE_DTYPE=nvfp4");
+            }
+            kwargs = NVFP4_KV_IMAGES.into();
+        }
+        (limits, kwargs, skip)
+    }
+
+    /// `REASONING_PARSER`, `TOOL_CALL_PARSER`, `ENABLE_AUTO_TOOL_CHOICE`.
+    fn parsers(&mut self) -> (bool, bool, bool) {
+        let reasoning = match self.get("REASONING_PARSER") {
+            None | Some(PARSER) => true,
+            Some("" | "off" | "none" | "disabled" | "disable") => false,
+            Some(_) => {
+                self.problem("REASONING_PARSER", "qwen4 or off");
+                false
+            }
+        };
+        let auto = self.on("ENABLE_AUTO_TOOL_CHOICE", false);
+        let tools = match self.get("TOOL_CALL_PARSER") {
+            None => auto,
+            Some(PARSER) => true,
+            Some("") if !auto => false,
+            Some(_) => {
+                self.problem("TOOL_CALL_PARSER", "qwen4");
+                false
+            }
+        };
+        (reasoning, tools, auto)
+    }
+
+    fn environment(&self) -> Vec<(&'static str, String)> {
+        let passed = KEYS.iter().filter(|key| key.rule == Rule::Passed);
+        let value = |name: &str| match self.options.given.get(name) {
+            Some(Given::EmptyVariable) => Some(""),
+            _ => self.get(name),
+        };
+        passed
+            .filter_map(|key| Some((key.name, value(key.name)?.to_owned())))
+            .collect()
+    }
+}

@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+
+[package]
+name = "vllm-launcher"
+description = "Launcher of the port (launcher.sh of the reference): reads profiles/, settings from options and the environment, and derives the server's command line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+# Runs on the host, so nothing here may link libtorch or the driver.
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+# The route table is compared with the server's, and the server has to take
+# the arguments.
+vllm-runner = { path = "../vllm-runner" }
+vllm-server = { path = "../vllm-server" }
+
+[[bin]]
+name = "rustport-launcher"
+path = "src/main.rs"
+
+[lints]
+workspace = true
