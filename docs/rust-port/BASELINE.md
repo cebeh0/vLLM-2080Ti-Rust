@@ -92,7 +92,7 @@ Die Spitzen der Worker entstehen beim Start. Das Laden der Gewichte und das Prof
 | `r4-trace-aggressive` | warm | ja | 176,8 s |
 | `r5-trace-normal` | warm | ja | 173,3 s |
 
-Ein kalter Start ohne Trace ist noch nicht gemessen (Abschnitt 6).
+Ein kalter Start ohne Trace ist am 2026-12-27 nachgemessen: 381, 335 und 332 s, mit 64 GB RAM ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §24.5).
 
 Ablauf in `r1`, Zeiten ab Containerstart:
 
@@ -166,7 +166,7 @@ VRAM-Spitze in den Trace-Läufen (mit Profiler): 21 396–21 470 MiB, also bis 9
 
 RSS ist gemessen (Abschnitt 2, Lauf `r6-baseline-fast-rss`).
 
-Noch zu messen, sobald GPU-Zeit frei ist (bei 260 W und gestopptem `llama-swap`):
+Nachgemessen in Phase 6, Baustein 18 ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §24), inzwischen mit 64 GB RAM:
 - **Kalter Start ohne Python-Trace** (leerer Triton- und FlashInfer-Cache).
 - **Bildlast mit mehreren Wiederholungen**, weil n = 1 je Lauf um 30 % schwankt.
 

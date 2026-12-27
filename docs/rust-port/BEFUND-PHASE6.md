@@ -3,7 +3,7 @@
 Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 basierend auf Upstream-vLLM. Lizenz: Apache-2.0.
 
-Stand: 2026-12-26. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15, Baustein 10 (Schritt mit festen Adressen) in §16, Baustein 11 (volle Graphen) in §17, Baustein 12 (Prefill-Wege von `fast`) in §18, Baustein 13 (All-Reduce über PCIe-IPC) in §19, Baustein 14 (Warten ohne Dauerlast) in §20, Baustein 15 (Parität in `fast`) in §21, Baustein 16 (unterbrochene Graphen) in §22, Baustein 17 (Parität in `normal` und `aggressive`) in §23. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
+Stand: 2026-12-27. Baustein 1 (Inventur) steht in §1 bis §7, Baustein 2 (Probe zu den Graphen) in §8, Baustein 3 (KV-Layout und Block-Manager) in §9, Baustein 4 (Scheduler) in §10, Baustein 5 (Zielmodell mit acht Token je Anfrage) in §11, Baustein 6 (Draft-Modell) in §12, Baustein 7 (Rejection-Sampler) in §13, Baustein 8 (Runner, Engine und Frontend) in §14, Baustein 9 (Parität in `safe`) in §15, Baustein 10 (Schritt mit festen Adressen) in §16, Baustein 11 (volle Graphen) in §17, Baustein 12 (Prefill-Wege von `fast`) in §18, Baustein 13 (All-Reduce über PCIe-IPC) in §19, Baustein 14 (Warten ohne Dauerlast) in §20, Baustein 15 (Parität in `fast`) in §21, Baustein 16 (unterbrochene Graphen) in §22, Baustein 17 (Parität in `normal` und `aggressive`) in §23, Baustein 18 (Leistungstest und Host-Zielwerte) in §24. Plan und Entscheidungen stehen in [PLAN-PHASE6.md](PLAN-PHASE6.md).
 
 ## 1. Zeilenangaben des Plans (Baustein 1)
 
@@ -508,7 +508,7 @@ Noch offen:
 - Eigene Aufnahmen des Draft-Modells gibt es für 4×262K, 1×1M und NVFP4-KV. Die übrigen Routen folgen mit den Paritätsläufen in Baustein 9.
 - Bilder neben Drafts sind nicht geprüft, sie folgen ebenfalls in Baustein 9.
 - Der Port lässt einen selbst gemessenen KV-Pool mit Draft-Modell weiter nicht zu (Baustein 8).
-- Zum Durchsatz sagt dieser Baustein nichts. Gemessen wird in Baustein 18.
+- Zum Durchsatz sagt dieser Baustein nichts. Gemessen ist er in §24.
 
 ## 13. Rejection-Sampler (Baustein 7)
 
@@ -654,7 +654,7 @@ HTTP-Vergleich über `run_http.sh`, beide Seiten in `safe` mit DFlash2 und feste
 - Bilder zusammen mit Drafts.
 - Verdrängen und Fortsetzen einer Anfrage mit Drafts. Der Scheduler ist dafür gegen die Referenz geprüft (§10), der Runner noch nicht.
 - Erzwungene Ausgabe mit Drafts. INT4 braucht sie für sein Streuungskriterium. Der Runner kann sie, `rustport-engine` übergibt noch keine Drafts.
-- Durchsatz mit Drafts ist nicht gemessen (Baustein 18).
+- Durchsatz mit Drafts. Gemessen in §24.
 
 ## 15. Parität in `safe` (Baustein 9)
 
@@ -750,7 +750,7 @@ Am 2026-12-25 auf ki-rig: 233 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`
 
 **Noch offen:**
 
-- Geschwindigkeit mit Drafts (Baustein 18).
+- Geschwindigkeit mit Drafts. Gemessen in §24.
 - 2×524K, 3×300K, INT4 und NVFP4-KV mit Drafts über HTTP sind nur mit Prompts bis 2 048 Token geprüft, ohne Bilder. Die Engine ist auf 2×524K und 3×300K auch darüber verglichen.
 - Verdrängung mit Drafts ist nur auf 4×262K gelaufen.
 
@@ -824,7 +824,7 @@ Am 2026-12-26 auf ki-rig: 246 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`
 - Der Port nimmt noch keinen Graphen des Modells auf.
 - Das Draft-Modell bekommt nur seine Blocktabelle aus einem festen Puffer. Seine übrigen Eingaben, darunter die ersten acht Zeilen Kontext je Anfrage, folgen mit der Teilung des Kontextschritts.
 - `full_graphs` ist mit Aufnahmen aus `safe` geprüft, auf 4×262K, 1×1M und NVFP4-KV. Gegen die Referenz in `fast` steht der Vergleich in §21.
-- Geschwindigkeit ist nicht gemessen (Baustein 18).
+- Geschwindigkeit. Gemessen in §24.
 
 ## 17. Volle Graphen (Baustein 11)
 
@@ -893,7 +893,7 @@ Am 2026-12-26 auf ki-rig: 249 GPU-Tests (`vllm-sys`, `vllm-model`, `vllm-runner`
 
 - Die Prefill-Wege von `fast` (Baustein 12) und der All-Reduce über PCIe-IPC (Baustein 13).
 - Drafts und Blockauswahl gegen die Referenz in `fast` (Baustein 12 und 15).
-- Geschwindigkeit ist nicht gemessen (Baustein 18).
+- Geschwindigkeit. Gemessen in §24.
 
 ## 18. Prefill-Wege von `fast` (Baustein 12)
 
@@ -978,7 +978,7 @@ Drei Fehler, jeder einzeln eingebaut. Ohne den neuen Weg und mit zu großen Tens
 
 - **Referenz:** Engine und beide Worker warten aktiv und belegen je einen Kern. Je Token ist das umso teurer, je weniger Drafts angenommen werden. Die 7,04 ms aus [BASELINE.md](BASELINE.md) gelten für eine Last mit rund acht Token je Schritt.
 - **Port `safe`:** Ohne Graphen startet jeder Rang alle Kernel einzeln und belegt damit einen ganzen Kern. Daran ändert anderes Warten nichts.
-- Das ist kein Leistungstest. Durchsatz und die Zielwerte bei der Last aus BASELINE.md misst Baustein 18.
+- Das ist kein Leistungstest. Durchsatz und die Zielwerte bei der Last aus BASELINE.md stehen in §24.
 
 ### 20.2 Wo der Port wartet
 
@@ -1093,7 +1093,7 @@ Am 2026-12-26 auf ki-rig: 188 Tests ohne GPU bestanden, keiner übersprungen, `c
 
 **Noch offen:**
 
-- Geschwindigkeit mit Drafts (Baustein 18).
+- Geschwindigkeit mit Drafts. Gemessen in §24.
 - 4×262K und 2×524K startet die Referenz mit DFlash2 auf diesem Rechner nur mit abgeschalteter Startprüfung (§4). Die Parität dort gilt für 399 Blöcke, nicht für volle Kontexte in allen Slots.
 - Verdrängung mit Drafts ist nur auf 4×262K gelaufen.
 
@@ -1165,7 +1165,7 @@ Am 2026-12-26 auf ki-rig, für die Bausteine 12 bis 14 und 16 zusammen: 275 GPU-
 
 Im ganzen Lauf bestanden zuerst 274 der 275 GPU-Tests. Der Test der simulierten TP-Gruppe (`vllm-sys/tests/sim_tp.rs`) kannte die Fälle der Sequenzparallelität nicht, die Baustein 12 der Referenzrechnung hinzugefügt hat. Er prüft sie jetzt mit und besteht; dafür liefen danach die vier Testprogramme der Kollektive noch einmal, nicht der ganze Satz.
 
-**Noch offen:** Geschwindigkeit ist nicht gemessen (Baustein 18). Die Parität in beiden Modi steht in §23.
+**Noch offen:** nichts aus diesem Baustein. Die Parität in beiden Modi steht in §23, die Geschwindigkeit in §24.
 
 ## 23. Parität in `normal` und `aggressive` (Baustein 17)
 
@@ -1257,7 +1257,211 @@ Der Rust-Code ist seit der Prüfung in §21.5 unverändert; dort bestanden am se
 
 **Noch offen:**
 
-- Geschwindigkeit mit Drafts (Baustein 18).
+- Geschwindigkeit mit Drafts. Gemessen in §24.
 - 2×524K, 3×300K und INT4 liefen in diesen Modi nur mit dem kurzen Satz und ohne Bilder.
 - 2×524K, 3×300K und 4×262K startet die Referenz in diesen Modi auf diesem Rechner nur mit abgeschalteter Startprüfung (§4). Die Parität dort gilt für 399 Blöcke, nicht für volle Kontexte in allen Slots.
 - Verdrängung mit Drafts ist nur auf 4×262K gelaufen.
+
+
+## 24. Leistungstest und Host-Zielwerte (Baustein 18)
+
+**Ergebnis:** In der ausgelieferten Einstellung `fast` mit DFlash2 erreicht der Port auf allen sechs Routen alle Zielwerte: Prefill und Decode gleichauf mit der Referenz (−0,7 bis +1,2 %), das erste Token nach einem Bild nach 61 bis 68 % ihrer Zeit, ein Vierzehntel der Server-CPU, ein Viertel der Startzeit. In `normal`, `aggressive` und `safe` verfehlt er auf 1×1M ein Ziel knapp: Das erste Token nach einem Bild braucht 0,81 bis 0,82 der Referenzzeit statt höchstens 0,8 (§24.4).
+
+### 24.1 Messaufbau
+
+- **Hardware:** 2 × RTX 2080 Ti 22 GB, 260 W je Karte (freigegeben am 2026-12-26, vor jedem Lauf geprüft), 64 GB RAM, Ryzen 5 5600X, sonst keine Last. Unter Last höchstens 80 °C, 227 bis 257 W und 1 830 bis 1 905 MHz.
+- **Einstellung:** die Profile mit DFlash2 (sieben Token) und Präfix-Caching, `GPU_UTIL` wie im Profil, bei INT4 0,95. Jede Seite bestimmt ihre Blockzahl selbst. Routen, deren KV-Cache nicht alle Anfragen in voller Länge fasst, starten ohne diese Prüfung (§4).
+- **Neun Runden, abwechselnd**, je Runde ein Lauf beider Seiten; die Reihenfolge wechselt von Runde zu Runde. `fast` auf allen sechs Routen, die drei übrigen Modi auf 1×1M. Die Runden 1 bis 3 (Stand 3d3dc4963b) und 4 bis 6 (6d4ef2dffe) haben zwei der Mängel aus §24.2 gezeigt, die Runden 7 bis 9 laufen auf dem endgültigen Stand (aa78d7db64, 2026-12-27).
+- **Welche Runden zählen**, stand vor den Runden 7 bis 9 fest: für den Leistungstest des Launchers der Median der Runden 4 bis 9, für alles andere nur 7 bis 9.
+- **Lasten:** der Leistungstest des Launchers (3 × 4 096/128, 1 × 32 768/512) und der Client aus Phase 0 wie in [BEFUND-PHASE5](BEFUND-PHASE5.md) §21.1. Neu ist `bench_parallel.py`: Auf Routen mit mehreren Anfragen sind alle Slots zugleich belegt.
+- **Kalter Start:** [BASELINE.md](BASELINE.md) versteht darunter einen leeren Triton- und FlashInfer-Cache, also einen Start, bei dem die Referenz ihre Kernel neu übersetzt. Dazu kommt hier ein zweiter Fall: `cold_cache.py` nimmt vorher die Dateien des Images, des Checkpoints und der Kernel aus dem Seiten-Cache, sodass alles von der Platte kommt.
+
+**Gleiche Prompts für beide Seiten.** Mit DFlash2 hängt der Decode vom Text ab, denn der bestimmt, wie viele Drafts das Ziel annimmt. Bei 32 768/512 sind das 64 bis 67 Schritte, und jeder macht 1,5 % aus. Der Launcher schreibt die Uhrzeit in seine Prompts, der Client den Namen des Laufs. Beide Seiten hatten dadurch verschiedene Texte. `RUSTPORT_BENCH_ROUND` legt die Prompts jetzt je Runde fest.
+
+**Pause vor jeder Anfrage.** Nach dem letzten Token rechnen beide Seiten noch einen Schritt, der schon eingeplant war. Der Client schickte die nächste Anfrage sofort, und sie wartete auf diesen Rest. Den Port traf das mit rund 14 ms, die Referenz mit 4 ms, weil der Client bei ihr länger braucht, um die CPU-Zeit ihrer sechs Prozesse zu lesen. Bei Bildern in `aggressive` hieß das 114 gegen 124 ms statt 100 gegen 120 ms. Der Client wartet jetzt vor jeder Anfrage 0,3 s.
+
+### 24.2 Was die Messung gezeigt hat
+
+Vier Stellen im Port kosteten Zeit. An allen bleiben die Ergebnisse bitgleich, deshalb haben die Paritätsläufe sie nicht gezeigt.
+
+**Der falsche GDN-Kernel im Prefill von `fast`.** Die erste Messung ergab auf 1×1M 6,2 % weniger Prefill bei 4 096 Token und 5,7 % weniger bei 32 768. Ein Vergleich aller Kernel mit den Traces aus Phase 0 führte zum Prefill von GDN: Die Referenz nimmt mit `VLLM_QWEN4_SM75_TUNING=1` eine zweite Fassung aus der Fork-Bibliothek. [INVENTORY.md](INVENTORY.md) nennt beide Fassungen, der Port nahm immer die erste. Er wählt sie jetzt wie die Referenz, samt `VLLM_QWEN4_SM75_GDN_WARPS=2`, dem Wert des Launchers. `vllm-runner/tests/drafts.rs` vergleicht die gewählte Fassung in jedem Schritt mit dem Mitschnitt; mit dem alten Kernel schlägt der Test fehl.
+
+Die Variable wirkt in der Referenz an acht Stellen: `model.py` (zwei), `qsa.py` (fünf, zusammen drei Wege) und im GDN-Prefill. Eine neunte in `fused_sigmoid_gating.py` greift nur bei TP4. Mit der Korrektur sind alle acht abgedeckt. Derselbe Vergleich für `normal`, `aggressive` und `safe` ergab keine weiteren Unterschiede.
+
+**Eine Auffüllmaske je MoE-Schicht.** Der Port baute die Maske der aufgefüllten Zeilen in jeder Schicht neu, die Referenz einmal je Schritt. Jetzt macht es der Port auch so.
+
+**Das Lesen der N-Gramm-Tabelle.** Die Tabelle bleibt auf der Platte. Jeder Schritt liest seine Zeilen aus dem Checkpoint, 16 je Token zu 128 Byte, und solange steht die GPU. Der Leistungstest zeigt davon wenig: Seine Prompts wiederholen einen kurzen Text und brauchen nur wenige verschiedene Zeilen. `run_texts.sh` misst deshalb auch echte Texte (§24.6). Zwei Schritte haben das Lesen beschleunigt:
+
+- *Von der Platte:* Der Port las die Zeilen einzeln nacheinander, und jeder Zugriff wartete für sich. Die Referenz kündigt vorher alle Seiten an (`posix_fadvise`). Mit echten Texten kam das erste Token bei kaltem Seiten-Cache nach 3,8 bis 5,8 s, in der Referenz nach 0,9 bis 1,5 s (acht Texte mit 2 263 bis 5 332 Token, je ein Lauf). Der Port macht es jetzt ebenso und liest gleich in den Speicher, aus dem die Zeilen auf die GPU gehen.
+- *Aus dem Seiten-Cache:* Auch dort kosten 65 536 verschiedene Zeilen, also 4 096 Token ohne Wiederholung, mit einem Thread rund 100 ms. Bis zu vier Threads teilen sich jetzt die Zeilen eines Schritts, und was im Seiten-Cache liegt, braucht nur noch einen Systemaufruf statt zwei (`preadv2` mit `RWF_NOWAIT`). Rechnen beide Ränge zugleich, sind es 27 ms.
+
+**Das Laden der Gewichte.** Bei kaltem Seiten-Cache las der Port die Gewichte Tensor für Tensor, und die Platte lieferte rund 300 MB/s. Ein eigener Thread kündigt jetzt die nächsten zwei Schichten an, und sie liefert rund 545 MB/s, nahe an der Grenze von SATA. Der Start sank von 87 auf 58 s. Am warmen Start ändert das nichts.
+
+**Bewusst nicht übernommen: der zweite CUDA-Stream.** Die Referenz rechnet den Shared Expert bis 256 Zeilen auf einem eigenen Stream (`VLLM_SHARED_EXPERTS_STREAM_TOKEN_THRESHOLD`). Im Port brachte das 0 bis 0,7 % beim Decode (4 096/128: 415,7 statt 412,9 Token/s; 32 768/512: 403,3 statt 403,4; 128/2 048: 441,8 statt 440,9; je drei Läufe mit denselben Prompts) und kostete 24 MiB. Die GPU rechnet dann kürzer, wartet aber länger auf den Host. Der Port bleibt bei einem Stream.
+
+### 24.3 Durchsatz
+
+Leistungstest des Launchers in Token/s, Median der Runden 4 bis 9. Ohne Angabe ist der Modus `fast`:
+
+| Route | Seite | Prefill 4 096 | Decode 128 | Prefill 32 768 | Decode 512 |
+|---|---|---:|---:|---:|---:|
+| 1×1M | Port | 6 185 | 411,5 | 5 638 | 403,8 |
+|  | Referenz | 6 198 | 412,1 | 5 600 | 405,3 |
+| | Abstand | −0,2 % | −0,1 % | +0,7 % | −0,4 % |
+| 2×524K | Port | 6 196 | 415,4 | 5 623 | 409,1 |
+|  | Referenz | 6 158 | 415,7 | 5 605 | 410,6 |
+| | Abstand | +0,6 % | −0,1 % | +0,3 % | −0,4 % |
+| 3×300K | Port | 6 160 | 416,2 | 5 604 | 412,4 |
+|  | Referenz | 6 198 | 417,0 | 5 600 | 413,6 |
+| | Abstand | −0,6 % | −0,2 % | +0,1 % | −0,3 % |
+| 4×262K | Port | 6 228 | 416,4 | 5 611 | 412,6 |
+|  | Referenz | 6 171 | 417,0 | 5 597 | 413,8 |
+| | Abstand | +0,9 % | −0,2 % | +0,2 % | −0,3 % |
+| INT4 1×420K | Port | 6 080 | 459,4 | 5 535 | 454,5 |
+|  | Referenz | 6 006 | 460,0 | 5 508 | 455,1 |
+| | Abstand | +1,2 % | −0,1 % | +0,5 % | −0,1 % |
+| NVFP4-KV 1×208K | Port | 6 232 | 399,4 | 5 989 | 388,8 |
+|  | Referenz | 6 184 | 400,4 | 5 974 | 391,4 |
+| | Abstand | +0,8 % | −0,3 % | +0,3 % | −0,7 % |
+| 1×1M `normal` | Port | 3 426 | 405,6 | 3 347 | 397,8 |
+|  | Referenz | 3 437 | 296,3 | 3 364 | 301,6 |
+| | Abstand | −0,3 % | +36,9 % | −0,5 % | +31,9 % |
+| 1×1M `aggressive` | Port | 3 435 | 404,3 | 3 348 | 397,0 |
+|  | Referenz | 3 440 | 407,3 | 3 360 | 396,4 |
+| | Abstand | −0,1 % | −0,7 % | −0,3 % | +0,2 % |
+| 1×1M `safe` | Port | 3 420 | 307,9 | 3 357 | 314,1 |
+|  | Referenz | 3 439 | 91,8 | 3 360 | 91,8 |
+| | Abstand | −0,6 % | +235,2 % | −0,1 % | +241,9 % |
+
+- **Ziel** (höchstens 1 % unter der Referenz vom selben Tag, [PLAN-PHASE6](PLAN-PHASE6.md) §9): auf allen sechs Routen in `fast` erreicht, ebenso auf 1×1M in den drei übrigen Modi. Über alle neun Runden gerechnet ändert sich daran nichts; der größte Rückstand ist dann 0,7 % (`aggressive`, Decode bei 4 096).
+- **Streuung:** Drei Läufe reichen für eine Grenze von 1 % nicht immer. Aus nur drei Runden gerechnet lagen einzelne Werte bis zu 2,0 % unter der Referenz: der Decode bei 32 768/512 auf 2×524K in den Runden 1 bis 3, auf 3×300K und INT4 in 4 bis 6, der Prefill bei 4 096 auf 1×1M `normal` in 1 bis 3, auf 1×1M `safe` in 4 bis 6 und auf 3×300K in 7 bis 9. In den übrigen Runden kehrte keiner davon wieder. Beim Decode ist die Ursache bekannt: Über 2 048 Token wählt `persistent_topk` nicht immer dieselben Blöcke, und ein Schritt mehr oder weniger macht 1,5 % aus.
+- **`normal` und `safe`:** Hier ist der Decode des Ports ein Drittel schneller und mehr als dreimal so schnell. Die Referenz startet in diesen Modi alle oder einen Teil der Kernel einzeln aus Python und wartet dabei auf den Host.
+
+**Mehrere Anfragen zugleich** (`bench_parallel.py`, alle Slots belegt, Runden 7 bis 9, Port / Referenz). Der Durchsatz zählt die erzeugten Token aller Anfragen über die ganze Dauer:
+
+| Route | Anfragen zugleich | 4 096/128 (Token/s) | erstes Token (ms) | kurze Chats, 256 Token (Token/s) | erstes Token (ms) | CPU je Token (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| 2×524K | 2 | 150,3 / 147,5 (+1,9 %) | 1 171 / 1 170 | 272,9 / 253,2 (+7,8 %) | 70 / 136 | 1,0 / 12,0 |
+| 3×300K | 3 | 153,5 / 152,8 (+0,5 %) | 1 421 / 1 422 | 334,5 / 306,9 (+9,0 %) | 79 / 144 | 0,8 / 9,9 |
+| 4×262K | 4 | 149,2 / 148,4 (+0,5 %) | 1 429 / 1 434 | 378,6 / 341,5 (+10,9 %) | 91 / 156 | 0,7 / 8,9 |
+
+### 24.4 Zeit bis zum ersten Token
+
+Median in ms vom Client, Port / Referenz, dahinter das Verhältnis. Runden 7 bis 9:
+
+| Route | 128 Token | 4 096 Token | 32 768 Token | Bild 448 × 224 |
+|---|---:|---:|---:|---:|
+| 1×1M | 36 / 97 | 618 / 622 (0,993) | 5 786 / 5 804 | 85 / 126 (0,678) |
+| 2×524K | 35 / 96 | 618 / 622 (0,994) | 5 807 / 5 808 | 85 / 126 (0,672) |
+| 3×300K | 36 / 94 | 618 / 623 (0,992) | 5 806 / 5 818 | 85 / 126 (0,676) |
+| 4×262K | 36 / 93 | 619 / 620 (0,998) | 5 812 / 5 816 | 85 / 126 (0,673) |
+| INT4 1×420K | 40 / 103 | 629 / 630 (0,999) | 5 880 / 5 894 | 89 / 133 (0,664) |
+| NVFP4-KV 1×208K | 36 / 93 | 610 / 612 (0,997) | 5 454 / 5 464 | 76 / 125 (0,607) |
+| 1×1M `normal` | 39 / 97 | 1 144 / 1 144 (1,001) | 9 750 / 9 747 | 99 / 122 (0,812) |
+| 1×1M `aggressive` | 39 / 88 | 1 145 / 1 144 (1,001) | 9 756 / 9 751 | 99 / 121 (0,821) |
+| 1×1M `safe` | 39 / 95 | 1 144 / 1 145 (0,999) | 9 740 / 9 766 | 99 / 122 (0,812) |
+
+- **Text mit 4 096 Token** (Ziel: nicht langsamer): in `fast` auf allen Routen erreicht. In `normal` und `aggressive` liegt der Port 1 ms hinter der Referenz, bei rund 1 145 ms. Die Mediane der einzelnen Läufe reichen im Port von 1 141 bis 1 147 ms und in der Referenz von 1 142 bis 1 146 ms. Ich werte das als gleichauf.
+- **Bild** (Ziel: höchstens 0,8 der Referenz): in `fast` auf allen Routen deutlich erreicht. **In `normal`, `aggressive` und `safe` knapp verfehlt:** 99 ms, erlaubt wären 97 bis 98.
+
+**Warum in diesen drei Modi nicht mehr drin ist.** Ein Trace in `aggressive` zeigt, wohin die Zeit geht: Rund 95 ms rechnet die GPU, zuerst den Vision-Turm (13 ms), dann den Prefill der 391 Token. Es sind dieselben Kernel wie in der Referenz. In `fast` ist nur der Prefill kürzer, weil dort andere Kernel laufen. Beim Host bleiben wenige Millisekunden. Das parallele Lesen der N-Gramm-Zeilen (§24.2) hat 2 ms davon geholt. Die Zeilen schon während des Vision-Turms zu lesen, brächte nach dem Trace noch rund 0,5 ms und würde die Reihenfolge im Schritt ändern. Das habe ich gelassen.
+
+### 24.5 CPU, Start und Speicher
+
+Median der Runden 7 bis 9, Port / Referenz:
+
+| Route | CPU je Token bei 128/2 048 (ms) | CPU je Token bei 4 096/128 (ms) | Start bis `/health` (s) | KV-Cache (Token) | VRAM-Spitze je Karte (MiB) | RSS aller Prozesse (MiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| 1×1M | 0,5 / 7,1 | 8,2 / 22,0 | 20 / 80 | 1 151 542 / 1 130 528 | 20 873 / 21 375 | 3 734 / 9 380 |
+| 2×524K | 0,5 / 7,1 | 8,2 / 22,0 | 20 / 80 | 1 056 314 / 1 038 902 | 21 031 / 21 703 | 3 772 / 9 386 |
+| 3×300K | 0,5 / 7,1 | 8,2 / 21,9 | 20 / 80 | 939 655 / 924 137 | 21 027 / 21 709 | 3 806 / 9 398 |
+| 4×262K | 0,5 / 7,1 | 8,2 / 21,9 | 20 / 80 | 876 596 / 868 247 | 21 011 / 21 883 | 3 831 / 9 440 |
+| INT4 1×420K | 0,5 / 6,4 | 8,4 / 21,5 | 17 / 90 | 1 256 283 / 1 256 283 | 20 851 / 21 405 | 3 770 / 9 413 |
+| NVFP4-KV 1×208K | 0,5 / 7,3 | 8,3 / 22,0 | 19 / 76 | 208 896 / 208 896 | 14 947 / 15 821 | 3 685 / 8 710 |
+| 1×1M `normal` | 2,4 / 10,3 | 11,2 / 37,0 | 20 / 80 | 1 141 035 / 1 107 413 | 21 195 / 21 433 | 3 420 / 9 178 |
+| 1×1M `aggressive` | 0,5 / 7,2 | 8,5 / 34,3 | 20 / 80 | 1 138 934 / 1 092 704 | 21 171 / 21 431 | 3 457 / 9 164 |
+| 1×1M `safe` | 6,1 / 33,3 | 15,0 / 59,9 | 19 / 76 | 1 164 150 / 1 130 528 | 21 215 / 21 463 | 3 265 / 9 050 |
+
+- **CPU je Token** (Ziel: höchstens die Hälfte): in jedem Modus erreicht, in `fast` ein Vierzehntel.
+- **KV-Cache** (Ziel: nicht weniger) und **Speicher** (Ziel: nicht mehr): auf allen Routen erreicht. Bei INT4 und NVFP4-KV sind es gleich viele Token.
+- **Start mit warmem Cache** (Ziel: höchstens 0,8): rund ein Viertel der Referenz.
+- **Start mit leerem Triton- und FlashInfer-Cache** (Ziel: gleich dem warmen Wert): erreicht, denn der Port übersetzt beim Start nichts. Die Referenz braucht dann 381, 335 und 332 s (drei Läufe auf 1×1M in `fast`); damit ist auch der Wert aus Phase 0 ohne Python-Trace nachgemessen.
+- **Start mit kaltem Seiten-Cache** (kein Zielwert, 1×1M in `fast`): Port 57,7, 57,7, 57,6 und 57,6 s, Referenz 137,4 s im Median aus drei Läufen. Fast die ganze Zeit liest die Platte, eine SATA-SSD.
+- **libtorch laden** (`load_time.sh`): `rustport-server` mit einem Argument, das er sofort ablehnt, braucht 0,30 s, mit kaltem Seiten-Cache 2,57 s.
+
+### 24.6 Echte Texte
+
+`run_texts.sh` schickt acht Dateien aus diesem Repository als Prompt, zuerst direkt nachdem der Checkpoint den Seiten-Cache verlassen hat und danach noch einmal. Zeit bis zum ersten Token auf 1×1M in `fast`, Median aus drei Läufen in ms, Port / Referenz:
+
+| Text | Token | kalter Seiten-Cache | warmer |
+|---|---:|---:|---:|
+| `README.md` | 4 959 | 1 266 / 1 440 | 842 / 926 |
+| `README.zh-CN.md` | 6 650 | 1 684 / 1 752 | 1 139 / 1 253 |
+| `PHASENPLAN.md` | 3 917 | 1 173 / 1 236 | 637 / 735 |
+| `CHANGELOG.md` | 4 201 | 1 150 / 1 180 | 701 / 786 |
+| `LICENSE` | 2 333 | 732 / 834 | 371 / 491 |
+| `launcher.sh` | 3 985 | 1 037 / 1 086 | 646 / 719 |
+| `profile_request.py` | 2 863 | 848 / 891 | 463 / 528 |
+| `gdn.rs` | 3 665 | 1 048 / 1 098 | 596 / 675 |
+
+Der Port ist bei jedem Text schneller, kalt um 3 bis 12 % und warm um 9 bis 24 %. Das bestätigt nebenbei die Vermutung aus [BEFUND-PHASE5](BEFUND-PHASE5.md) §23.7: Neue Texte dauern beim ersten Mal länger, weil ihre N-Gramm-Zeilen von der Platte kommen.
+
+### 24.7 Zielwerte im Überblick
+
+| Größe | Ziel | `fast`, sechs Routen | 1×1M in `normal`, `aggressive`, `safe` |
+|---|---|---|---|
+| Prefill und Decode | ≥ Referenz, bis 1 % darunter | erreicht | erreicht |
+| erstes Token, Text 4 096 | ≤ Referenz | erreicht (0,992 bis 0,999) | gleichauf (0,999 bis 1,001) |
+| erstes Token, Bild | ≤ 0,8 | erreicht (0,61 bis 0,68) | **verfehlt (0,81 bis 0,82)** |
+| Server-CPU je Token | ≤ 0,5 | erreicht (0,07 bis 0,08) | erreicht (0,07 bis 0,23) |
+| Start, warmer Cache | ≤ 0,8 | erreicht (0,19 bis 0,25) | erreicht (0,25) |
+| Start, leerer Kernel-Cache | gleich dem warmen Wert | erreicht | erreicht |
+| KV-Kapazität | ≥ Referenz | erreicht (1,00 bis 1,02) | erreicht (1,03 bis 1,04) |
+| VRAM-Spitze | ≤ Referenz | erreicht (0,95 bis 0,98) | erreicht (0,99) |
+| RSS | ≤ Referenz | erreicht (0,40 bis 0,42) | erreicht (0,36 bis 0,38) |
+
+### 24.8 Werkzeuge
+
+- `run_bench.sh`: `RUSTPORT_BENCH_ROUND` legt die Prompts fest, `RUSTPORT_COLD=1` misst den Start mit kaltem Seiten-Cache (`cold_cache.py`), `--lanes` auf Routen mit mehreren Anfragen auch den Durchsatz mit allen Slots (`bench_parallel.py`).
+- `run_texts.sh` und `text_ttft.py`: Zeit bis zum ersten Token mit echten Texten.
+- `bench_report.py` stellt beide Seiten den Zielwerten gegenüber und vergleicht den KV-Cache in Token.
+
+### 24.9 Prüfung
+
+Am 2026-12-27 auf ki-rig, auf dem Stand `aa78d7db64`, mit dem auch die Runden 7 bis 9 gemessen sind:
+
+- **Tests:** 189 ohne GPU und 278 mit GPU bestanden, keiner übersprungen. `clippy -D warnings` und `fmt --check` sauber.
+- **Engine gegen Engine**, verglichen mit den Aufnahmen aus §21.1 und §23.1. Schedule und Drafts sind in jedem Schritt gleich:
+
+| Lauf | Anfragen | bis 2 048 Token bitgleich | darüber, mit nachgespielter Blockauswahl |
+|---|---:|---:|---:|
+| 1×1M `fast` | 81 | 42/42 | 37/37 |
+| 4×262K `fast` | 84 | 43/43 | 39/39 |
+| 4×262K `fast`, mit zwei Verdrängungen | 11 | 5/5 | 6/6 |
+| 4×262K `normal` | 84 | 43/43 | 39/39 |
+| 4×262K `aggressive` | 84 | 43/43 | 39/39 |
+
+Je zwei Anfragen ohne Seed fehlen in den Zahlen der Läufe mit 81 und 84 Anfragen. Sie sind gleich, bis sich die Token trennen.
+
+- **Server gegen Server** in `fast`, verglichen mit den Referenzläufen aus §21.2:
+
+| Route | Prompts bis 2 048 | Sampling mit Seed | Einzelanfragen, ohne / mit Bildern | Chats mit Bildern bis 2 048 | mehrere Chats mit Bildern zugleich |
+|---|---|---|---|---|---|
+| 1×1M | 32/32 bitgleich | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | – |
+| 2×524K | 32/32 bitgleich | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | 32/32 bitgleich |
+| 3×300K | 32/32 bitgleich | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | 32/32 bitgleich |
+| 4×262K | 32/32 bitgleich | 25/25 bitgleich | 61/61, 27/27 gleich | 37/37 bitgleich | 32/32 bitgleich |
+| NVFP4-KV 1×208K | 32/32 bitgleich | 25/25 bitgleich | 61/61, 27/27 gleich | 40/40 bitgleich | – |
+| INT4 1×420K | in der Streuung | in der Streuung | siehe unten | in der Streuung | – |
+
+Darüber, und bei INT4 bei jeder Länge, liegt der Port in der Streuung (`spread.py`): Bei einer Anfrage zur Zeit liegt p in jedem Schritt zwischen 0,58 und 0,99.
+
+**Mehrere Bild-Chats zugleich über 2 048 Token.** Es sind fünf je Route. Am weitesten steht der Port auf 2×524K bei einem, auf 3×300K bei vier, auf 4×262K bei zweien; erwartet sind 2,5 / 2,5 / 3,3, p = 0,97 / 0,19 / 0,96. Auf 2×524K und 3×300K liefen diese Chats dafür noch einmal allein, weil auch die Aufnahmen der Referenz ohne die Bild-Chats davor entstanden (§21.3, Punkt 5). Vier von fünf waren es auf 3×300K schon in §21.2. Deshalb kamen dort zwei Läufe des Ports und einer der Referenz dazu, mit vorher festgelegtem Kriterium: Verschieden sind die Seiten bei p unter 0,05. Mit vier gegen vier Läufen gibt `permutation.py` p = 0,26 für den mittleren und 0,80 für den größten Abstand. Die Seiten lassen sich also nicht unterscheiden. Bei fünf Chats findet der Test allerdings nur grobe Abweichungen.
+
+Bei INT4 weichen 2 von 61 Einzelanfragen von allen drei Aufnahmen ab, mit Bildern eine von 27. Stellt man die Referenzläufe genauso den übrigen gegenüber, sind es 1, 1 und 5, mit Bildern 0, 2 und 1.
+
+**Noch offen:**
+
+- Das erste Token nach einem Bild in `normal`, `aggressive` und `safe` (§24.4). Ob 0,81 bis 0,82 genügt, entscheidet der Nutzer.
+- Die übrigen fünf Routen sind in `normal`, `aggressive` und `safe` nicht gemessen.
+- Für den Launcher (Phase 7): Er und der Container müssen ein von außen gesetztes `VLLM_QWEN4_SM75_GDN_WARPS` an den Server weiterreichen, wie es `tools/docker_runtime.sh` tut.

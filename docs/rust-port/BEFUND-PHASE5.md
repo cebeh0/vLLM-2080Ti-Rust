@@ -1929,7 +1929,7 @@ Keine Anfrage schlug fehl. Auf der NVFP4-KV-Route enthielt die Last höchstens v
 | 3 | ein | 7,4 s | 15,5 s | 1,8 s |
 | 4 | aus | 7,5 s | 15,6 s | 1,8 s |
 
-Vermutlich kommen beim ersten Mal die Zeilen der N-Gramm-Tabellen von der Platte (`ngram.rs`) und danach aus dem Seiten-Cache (erschlossen). Das ist eine Funktionslast und kein Benchmark; den Leistungstest enthält §23.9.
+Vermutlich kommen beim ersten Mal die Zeilen der N-Gramm-Tabellen von der Platte (`ngram.rs`) und danach aus dem Seiten-Cache (erschlossen; in Phase 6 mit echten Texten bestätigt, [BEFUND-PHASE6](BEFUND-PHASE6.md) §24.6). Das ist eine Funktionslast und kein Benchmark; den Leistungstest enthält §23.9.
 
 ### 23.8 Regression
 
@@ -1993,7 +1993,7 @@ Der Nutzer hat Phase 5 am 2026-12-23 abgeschlossen.
 
 1. **INT4** ([BEFUND-PHASE3](BEFUND-PHASE3.md) §8): `GPU_UTIL` 0,95 statt 0,9685 in den Paritätsläufen und die Streuung der Referenz als Kriterium auch unter 2 048 Token. Beides war beim Abschluss nicht entschieden. Entschieden am 2026-12-23: bestätigt ([PLAN-PHASE6](PLAN-PHASE6.md) §9, Frage 6).
 2. **Prefill auf INT4** mit erweiterbaren Segmenten: Die Ursache des kleinen Nachteils ist nicht untersucht (§23.9).
-3. **Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich und ein kalter Start (§21).
+3. **Nicht gemessen:** Durchsatz mit mehreren Anfragen zugleich und ein kalter Start (§21). Beides steht seit Phase 6 in [BEFUND-PHASE6](BEFUND-PHASE6.md) §24.
 4. **Hardware:** Auf 2 × T10 und 4 × T10 ist nichts validiert.
 
 Was in die Phasen 6 und 7 und zum Lauf auf 4 × T10 übergeht, steht in §22.2. Der Branch `rust-port/phase5-server` ist nicht gepusht.

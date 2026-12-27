@@ -197,7 +197,7 @@ Tiefe je Route und Modus (Entscheidung zu Frage 3):
 
 **Teil D – Abschluss für zwei Karten**
 
-18. **Leistungstest und Host-Zielwerte** bei 260 W, nur nach Freigabe. Dazu die bisher nicht gemessenen Größen: kalter Start, Ladezeit von libtorch, Durchsatz mit mehreren Anfragen zugleich.
+18. **Leistungstest und Host-Zielwerte** bei 260 W, nur nach Freigabe. Dazu die bisher nicht gemessenen Größen: kalter Start, Ladezeit von libtorch, Durchsatz mit mehreren Anfragen zugleich. **Erledigt am 2026-12-27**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §24. Offen ist ein Zielwert, das erste Token nach einem Bild außerhalb von `fast` (§24.4).
 19. **Doku, Status und Abnahme** je Profil und Modus.
 
 **Teil E – TP4 mit DCP2** (nach der Abnahme für zwei Karten, nur auf eigenen Wunsch; Entscheidung zu Frage 4)

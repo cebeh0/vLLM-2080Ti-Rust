@@ -115,7 +115,7 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 - `load_time.sh` misst, wie lange `rustport-server` samt libtorch zum Laden braucht, ohne GPU.
 - `cpu_profile.py` misst an einem laufenden Server die CPU-Zeit jedes Threads je Schritt und je Token.
 
-Ergebnisse stehen in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §17, §20 und §21, mit DFlash2 in [`BEFUND-PHASE6.md`](../docs/rust-port/BEFUND-PHASE6.md) §15, §21 und §23.
+Ergebnisse stehen in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §17, §20 und §21, mit DFlash2 in [`BEFUND-PHASE6.md`](../docs/rust-port/BEFUND-PHASE6.md) §15, §21, §23 und §24.
 
 ## Daten der Tests
 

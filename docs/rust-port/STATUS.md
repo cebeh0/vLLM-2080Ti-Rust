@@ -3,7 +3,7 @@
 
 # Stand des Rust-Ports je Profil
 
-Stand: 2026-12-26, Phase 6 nach den Bausteinen 1 bis 17. Alle sechs Profile für zwei Karten sind mit DFlash2 gegen die Referenz gemessen, in `safe` und in der ausgelieferten Einstellung `fast` ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §15 und §21), dazu in `normal` und `aggressive`, wo das Profil sie zulässt (§23). Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+Stand: 2026-12-27, Phase 6 nach den Bausteinen 1 bis 18. Alle sechs Profile für zwei Karten sind mit DFlash2 gegen die Referenz gemessen, in `safe` und in der ausgelieferten Einstellung `fast` ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §15 und §21), dazu in `normal` und `aggressive`, wo das Profil sie zulässt (§23). Die Geschwindigkeit steht in §24. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
 
 Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
 
@@ -15,36 +15,36 @@ Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der R
 
 ## Was allen Profilen noch fehlt
 
-Die sechs Profile für zwei Karten halten die Parität auch in der ausgelieferten Einstellung, `fast` mit DFlash2. Gemessen ist das auf 2 × 2080 Ti mit fester Blockzahl; ihre Geschwindigkeit in dieser Einstellung fehlt noch. Der Port läuft über den HTTP-Server `rustport-server`, mit Text und Bildern und mit denselben Anfragen wie an die Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §17 und §20).
+Die sechs Profile für zwei Karten halten die Parität auch in der ausgelieferten Einstellung, `fast` mit DFlash2. Gemessen ist das auf 2 × 2080 Ti mit fester Blockzahl. In dieser Einstellung sind sie dort so schnell wie die Referenz. Der Port läuft über den HTTP-Server `rustport-server`, mit Text und Bildern und mit denselben Anfragen wie an die Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §17 und §20).
 
 Was der Server kann:
 
 - `/v1/completions` und `/v1/chat/completions`, ganz und als Strom, mit Denk- und Werkzeug-Parser, dazu `/tokenize` und `/metrics` ([BEFUND-PHASE5](BEFUND-PHASE5.md) §13 bis §16);
 - mehrere Anfragen zugleich und Präfix-Caching, wie das Profil und der Launcher es einstellen (§9 bis §12);
 - Bilder in PNG, JPEG, WebP, GIF und BMP, als `data:`-URL oder über `http` und `https` (§18, §19);
-- mindestens so viele KV-Blöcke wie die Referenz auf den vier FP8-KV-Routen, auf 1×1M 679 statt 668. Dafür schaltet er erweiterbare Segmente im Speicher-Allokator ein, die die Referenz auf zwei Karten nicht nutzt (§23.7).
+- mindestens so viele KV-Blöcke wie die Referenz auf den vier FP8-KV-Routen, auf 1×1M 679 statt 668; mit DFlash2 auf allen sechs Routen ([BEFUND-PHASE6](BEFUND-PHASE6.md) §24.5). Dafür schaltet er erweiterbare Segmente im Speicher-Allokator ein, die die Referenz auf zwei Karten nicht nutzt (§23.7).
 
 Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 400 ab (§16.5), ebenso Videos und andere Bildformate (§18.5).
 
-Es fehlen noch:
-
-- **Phase 6:** die Geschwindigkeit mit DFlash2, in allen Modi;
-- **Phase 7:** der Launcher, der `profiles/` liest.
+Es fehlt noch der Launcher, der `profiles/` liest (**Phase 7**).
 
 ## Geschwindigkeit
 
-Leistungstest des Launchers auf 2 × 2080 Ti bei 260 W, eine Anfrage zugleich, Median in Token/s als Prefill / Decode bei 4 096/128 ([BEFUND-PHASE5](BEFUND-PHASE5.md) §21, dort auch 32 768/512, Latenz, Start und Speicher). Port und `safe` rechnen dieselbe Einstellung; `fast` ohne Draft zeigt, was die CUDA-Graphen bringen. Die Werte des Ports stammen aus Läufen ohne erweiterbare Segmente. Mit ihnen, der heutigen Voreinstellung des Servers, ist die Geschwindigkeit im direkten Vergleich gleich, nur der Prefill auf INT4 bei 4 096 Token rund 1,5 % niedriger (§23.9).
+Leistungstest des Launchers auf 2 × 2080 Ti bei 260 W, eine Anfrage zugleich, mit DFlash2 wie ausgeliefert, `GPU_UTIL` wie im Profil (INT4 0,95 statt 0,9685). Median aus sechs Läufen je Seite, abwechselnd gemessen, in Token/s als Prefill / Decode ([BEFUND-PHASE6](BEFUND-PHASE6.md) §24, dort auch Latenz, mehrere Anfragen zugleich, Start und Speicher):
 
-| Route | Port | Referenz `safe` ohne Draft | Referenz `fast` ohne Draft |
-|---|---|---|---|
-| NVFP4, FP8-KV 1×1M | 3 428 / 50,9 | 3 433 / 13,3 | 3 409 / 87,4 |
-| NVFP4, FP8-KV 2×524K | 3 418 / 50,7 | 3 417 / 13,2 | 3 382 / 88,1 |
-| NVFP4, FP8-KV 3×300K | 3 442 / 50,2 | 3 389 / 13,4 | 3 433 / 88,2 |
-| NVFP4, FP8-KV 4×262K | 3 446 / 51,0 | 3 405 / 13,4 | 3 404 / 88,3 |
-| INT4, FP8-KV 1×420K (T10-Profil, auf 2080 Ti gemessen) | 3 385 / 49,7 | 3 422 / 12,6 | 3 376 / 100,4 |
-| NVFP4, NVFP4-KV 1×208K (T10-Profil, auf 2080 Ti gemessen) | 835 / 50,4 | 832 / 13,5 | 833 / 86,9 |
+| Route | Modus | 4 096/128 Port | Referenz | 32 768/512 Port | Referenz |
+|---|---|---|---|---|---|
+| NVFP4, FP8-KV 1×1M | `fast` | 6 185 / 411,5 | 6 198 / 412,1 | 5 638 / 403,8 | 5 600 / 405,3 |
+| NVFP4, FP8-KV 2×524K | `fast` | 6 196 / 415,4 | 6 158 / 415,7 | 5 623 / 409,1 | 5 605 / 410,6 |
+| NVFP4, FP8-KV 3×300K | `fast` | 6 160 / 416,2 | 6 198 / 417,0 | 5 604 / 412,4 | 5 600 / 413,6 |
+| NVFP4, FP8-KV 4×262K | `fast` | 6 228 / 416,4 | 6 171 / 417,0 | 5 611 / 412,6 | 5 597 / 413,8 |
+| INT4, FP8-KV 1×420K (T10-Profil, auf 2080 Ti gemessen) | `fast` | 6 080 / 459,4 | 6 006 / 460,0 | 5 535 / 454,5 | 5 508 / 455,1 |
+| NVFP4, NVFP4-KV 1×208K (T10-Profil, auf 2080 Ti gemessen) | `fast` | 6 232 / 399,4 | 6 184 / 400,4 | 5 989 / 388,8 | 5 974 / 391,4 |
+| NVFP4, FP8-KV 1×1M | `normal` | 3 426 / 405,6 | 3 437 / 296,3 | 3 347 / 397,8 | 3 364 / 301,6 |
+| | `aggressive` | 3 435 / 404,3 | 3 440 / 407,3 | 3 348 / 397,0 | 3 360 / 396,4 |
+| | `safe` | 3 420 / 307,9 | 3 439 / 91,8 | 3 357 / 314,1 | 3 360 / 91,8 |
 
-Das ausgelieferte 1×1M-Profil (`fast` mit DFlash2) erreicht mit der Referenz am selben Tag 6 144 / 412,7. Die Host-Zielwerte aus [PHASENPLAN.md](PHASENPLAN.md) weist Phase 6 nach.
+In `fast` erreicht der Port auf allen sechs Routen alle Host-Zielwerte aus [PHASENPLAN.md](PHASENPLAN.md). In `normal`, `aggressive` und `safe`, gemessen auf 1×1M, fehlt einer knapp: Das erste Token nach einem Bild braucht 0,81 bis 0,82 der Referenzzeit, Ziel sind 0,8. Ohne DFlash2 stehen die Werte in [BEFUND-PHASE5](BEFUND-PHASE5.md) §21; sie sind aus Phase 5 und nicht neu gemessen.
 
 ## 2 × RTX 2080 Ti (TP2)
 

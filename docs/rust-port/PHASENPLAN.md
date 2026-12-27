@@ -25,7 +25,7 @@ nicht zulässt, ist die Abweichung begründet und als Freigabefrage markiert.
 
 Grundlage ist die Referenz `fast` auf `ki-rig` bei 260 W (Lauf `r1-baseline-fast`). Die Ziele gelten je Route und Modus. Für den Durchsatz ist der Maßstab seit dem 2026-12-23 die Referenz vom selben Tag, abwechselnd gemessen, mit höchstens 1 % Abstand im Median ([PLAN-PHASE6.md](PLAN-PHASE6.md) §9, Frage 5).
 
-`ki-rig` bleibt bei 16 GB RAM (15 GiB nutzbar, Entscheidung vom 2026-12-19). Die Zahlen unten gelten deshalb für diese Hardware. Offen ist noch der kalte Start ohne Trace. Er wird nachgemessen, sobald GPU-Zeit frei ist.
+`ki-rig` bleibt bei 16 GB RAM (15 GiB nutzbar, Entscheidung vom 2026-12-19). Die Zahlen unten gelten deshalb für diese Hardware. Nachtrag vom 2026-12-27: Seit dem 2026-12-19 abends sind es 64 GB. Port und Referenz sind darauf neu gemessen, auch der kalte Start ohne Trace, und der Vergleich mit den Zielen steht in [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §24.
 
 | Größe | Referenz | Ziel |
 |---|---|---|
