@@ -503,8 +503,12 @@ struct NvmlUtilization {
   unsigned int memory;
 };
 
+// nvmlMemory_v2_t. Unlike the first version it counts what the driver keeps
+// for itself apart from what is used, as nvidia-smi does.
 struct NvmlMemory {
+  unsigned int version;
   unsigned long long total;
+  unsigned long long reserved;
   unsigned long long free;
   unsigned long long used;
 };
@@ -540,7 +544,7 @@ const NvmlSensors& nvml_sensors() {
     find("nvmlDeviceGetClockInfo", s.clock);
     find("nvmlDeviceGetMaxClockInfo", s.max_clock);
     find("nvmlDeviceGetUtilizationRates", s.utilization);
-    find("nvmlDeviceGetMemoryInfo", s.memory);
+    find("nvmlDeviceGetMemoryInfo_v2", s.memory);
     find("nvmlDeviceGetCurrentClocksThrottleReasons", s.throttle_reasons);
     return s;
   }();
@@ -846,6 +850,7 @@ int32_t vs_nvml_card(int32_t physical, vs_nvml_sensors* out) {
         api.utilization != nullptr && api.utilization(card, &load) == kNvmlSuccess;
     s.load = has_load ? static_cast<int64_t>(load.gpu) : -1;
     NvmlMemory memory{};
+    memory.version = sizeof(NvmlMemory) | (2U << 24U);
     const bool has_memory = api.memory != nullptr && api.memory(card, &memory) == kNvmlSuccess;
     s.memory_used = has_memory ? static_cast<int64_t>(memory.used) : -1;
     s.memory_total = has_memory ? static_cast<int64_t>(memory.total) : -1;
