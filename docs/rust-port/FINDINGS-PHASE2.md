@@ -311,7 +311,7 @@ This gives 68 recordings: forward and sampling per step and rank.
 
 The three long prompts are above 2 048 tokens. Their differences stay within the spread of the reference (section 1, up to 1.48).
 
-Two errors of the hook had to be fixed beforehand (commit 59a4a4b1e6):
+Two errors of the hook had to be fixed beforehand (commit e4515af26c):
 - **Recursion:** the dispatch mode called custom ops with the mode active again and intercepted them itself without end.
 - **Fake kernels:** the registry of the Python kernels took the fake implementations, which `_register_fake` also enters via `Library.impl`. As a result `vllm::moe_forward_shared` and `vllm::all_reduce` ran only as `empty_like`.
 
@@ -487,7 +487,7 @@ This has no influence on the computed results. A hang changes no values, the res
 
 ### Decision and implementation
 
-On 2026-12-20 the user chose way A: one process per rank. Implemented in commit a6343c0bcc:
+On 2026-12-20 the user chose way A: one process per rank. Implemented in commit 430d0b36e2:
 - **Start of the ranks.** `vllm_sys::dist::run_ranks` (`vllm-sys/src/group.rs`) makes the calling process rank 0. It starts the other ranks as copies of its own program: a program with the same arguments, a test only with this test (`test_args`).
 - **Host exchange.** The ranks meet over a Unix socket in the temporary directory. `ProcessGroup` exchanges host bytes blockingly via rank 0 and replaces `ThreadGroup`. It stands in the place of the Gloo group of the reference.
 - **Failure cases.**
@@ -509,7 +509,7 @@ Check on ki-rig:
 
 ## 8. Closing Phase 2
 
-The user closed Phase 2 on 2026-12-20. The basis is the state of commit a6343c0bcc.
+The user closed Phase 2 on 2026-12-20. The basis is the state of commit 430d0b36e2.
 
 ### Criteria from the phase plan
 

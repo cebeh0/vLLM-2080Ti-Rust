@@ -1271,7 +1271,7 @@ The Rust code is unchanged since the checks in §21.5; there, on the same day, 1
 
 - **Hardware:** 2 × RTX 2080 Ti 22 GB, 260 W per card (approved on 2026-12-26, checked before every run), 64 GB RAM, Ryzen 5 5600X, no other load. Under load at most 80 °C, 227 to 257 W and 1 830 to 1 905 MHz.
 - **Setting:** the profiles with DFlash2 (seven tokens) and prefix caching, `GPU_UTIL` as in the profile, for INT4 0.95. Each side determines its own block count. Routes whose KV cache does not hold all requests at full length start without this check (§4).
-- **Nine rounds, alternating**, one run of both sides per round; the order changes from round to round. `fast` on all six routes, the three other modes on 1×1M. Rounds 1 to 3 (state 3d3dc4963b) and 4 to 6 (6d4ef2dffe) showed two of the defects from §24.2, rounds 7 to 9 run on the final state (aa78d7db64, 2026-12-27).
+- **Nine rounds, alternating**, one run of both sides per round; the order changes from round to round. `fast` on all six routes, the three other modes on 1×1M. Rounds 1 to 3 (state 156df8dfad) and 4 to 6 (b413ab6b66) showed two of the defects from §24.2, rounds 7 to 9 run on the final state (fde14f5cb7, 2026-12-27).
 - **Which rounds count** was fixed before rounds 7 to 9: for the launcher's benchmark the median of rounds 4 to 9, for everything else only 7 to 9.
 - **Loads:** the launcher's benchmark (3 × 4 096/128, 1 × 32 768/512) and the client from Phase 0 as in [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §21.1. New is `bench_parallel.py`: on routes with several requests, all slots are occupied at the same time.
 - **Cold start:** [BASELINE.md](BASELINE.md) means by this an empty Triton and FlashInfer cache, that is, a start at which the reference recompiles its kernels. Here a second case is added: `cold_cache.py` first removes the files of the image, the checkpoint and the kernels from the page cache, so that everything comes from disk.
@@ -1428,7 +1428,7 @@ The port is faster for every text, cold by 3 to 12 % and warm by 9 to 24 %. In p
 
 ### 24.9 Checks
 
-On 2026-12-27 on ki-rig, in the state `aa78d7db64`, with which rounds 7 to 9 were also measured:
+On 2026-12-27 on ki-rig, in the state `fde14f5cb7`, with which rounds 7 to 9 were also measured:
 
 - **Tests:** 189 without a GPU and 278 with GPUs passed, none skipped. `clippy -D warnings` and `fmt --check` clean.
 - **Engine against engine**, compared with the recordings from §21.1 and §23.1. Schedule and drafts are equal in every step:
@@ -1491,7 +1491,7 @@ This section sets the criteria from [PLAN-PHASE6](PLAN-PHASE6.md) §7 against th
 
 ### 25.3 Language
 
-On 2026-12-27 the user decided that the project is in English. The documents under `docs/rust-port/`, the READMEs of the port and the output of `bench_report.py` and `triton/analyze.py` are translated; the port has no Simplified Chinese versions. `BEFUND-PHASE<n>.md` is now `FINDINGS-PHASE<n>.md`, `PHASENPLAN.md` is `PHASE-PLAN.md`. A script compared headings, tables, lists, code, links and every number with the German text; the last German version is in the commit before the translation. Commit messages up to `aa78d7db64` stay German, as do German prompts in the test data, because the recordings depend on them.
+On 2026-12-27 the user decided that the project is in English. The documents under `docs/rust-port/`, the READMEs of the port and the output of `bench_report.py` and `triton/analyze.py` are translated; the port has no Simplified Chinese versions. `BEFUND-PHASE<n>.md` is now `FINDINGS-PHASE<n>.md`, `PHASENPLAN.md` is `PHASE-PLAN.md`. A script compared headings, tables, lists, code, links and every number with the German text; the last German version is in the commit before the translation. Commit messages up to `fde14f5cb7` stay German, as do German prompts in the test data, because the recordings depend on them.
 
 ### 25.4 Checks
 

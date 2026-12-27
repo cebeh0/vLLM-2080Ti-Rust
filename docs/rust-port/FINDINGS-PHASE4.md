@@ -730,7 +730,7 @@ Both findings surfaced only in the run with model weights. The port aborts as so
 ## 10. Closing Phase 4
 
 The user closed Phase 4 on 2026-12-21, with the status "built, not validated" (decision 1).
-- The basis for the code is commit fc2a3dac58; only documents came after it.
+- The basis for the code is commit 98b15a567c; only documents came after it.
 - The code tree on ki-rig on which the tests ran matches this state file for file: 858 files under `rust/` (all except `rust/README.md`, which is only documentation), compared by MD5.
 - Building block 9 is not built. It needs four GPUs.
 

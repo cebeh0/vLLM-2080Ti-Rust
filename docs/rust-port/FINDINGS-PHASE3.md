@@ -520,7 +520,7 @@ on 2 × 2080 Ti; not validated on 2 × T10. Still open for Phase 6:
 - `use_routed_output_scale` exists only for float4e2m1. The w2 GEMM therefore applies no router weights, `moe_fused_mul_sum` runs with `already_weighted=False`, and stream-K stays on, as with INT4.
 - This checkpoint has no dense FP8 layers (`Fp8LinearMethod`, Marlin on SM75).
 
-**Port** (commit a13cf5c331):
+**Port** (commit e101a0665f):
 - `quant.rs`: `WeightQuant::Fp8Block` with the exception list like `Fp8Config`. `ExpertFormat` distinguishes NVFP4, INT4 and FP8.
 - `humming.rs`: `WeightRepack` for 4 and 8 bit. The bit width follows from the checkpoint.
 - `weights.rs`:
@@ -567,7 +567,7 @@ The INT4 checkpoint (revision `4ffea364`, 37 files, 42.3 GB) has been complete i
 
 ## 8. Completion of Phase 3
 
-The user completed Phase 3 on 2026-12-21. The basis is the state of commit 918259d3b9; only documents came after that. The user did not decide three points at completion. They remain open (see below).
+The user completed Phase 3 on 2026-12-21. The basis is the state of commit a66fecc37b; only documents came after that. The user did not decide three points at completion. They remain open (see below).
 
 ### Criteria from the phase plan
 

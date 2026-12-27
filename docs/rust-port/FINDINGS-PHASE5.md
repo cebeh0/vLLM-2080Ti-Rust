@@ -165,7 +165,7 @@ The recipe is under `rust/kernels-aot/routes/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash
   - `TritonCache` refused to open the full build: two variants of `_causal_conv1d_update_kernel` would have had the same key.
   - Cause: Triton 3.8 keeps the 1 in the key for a type-annotated integer with the value 1 (`("i32", 1)`), but compiles the argument as a runtime value. The specialization data contains no attribute for it. Both variants have the same cubin but different cache entries.
   - In 1×1M `batch` is always 1. There, therefore, only one of the two variants existed.
-  - Fixed in f5e432688b. After that, `TritonCache` selects 169 of the 173 variants via their own arguments (test `triton_cache`). Triton cannot reach the remaining 4. On the route 1×1M the test still passes: 8 430 variants, 3 not reachable.
+  - Fixed in 67d29dc530. After that, `TritonCache` selects 169 of the 173 variants via their own arguments (test `triton_cache`). Triton cannot reach the remaining 4. On the route 1×1M the test still passes: 8 430 variants, 3 not reachable.
 - **Consequence:** Every profile with its own `max_model_len` and its own `max_num_seqs` needs its own recording. That is why c8 (3×300K) and c9 (2×524K) were run, §6.
 
 ## 6. Recordings c8 and c9: profiles 3×300K and 2×524K
@@ -184,7 +184,7 @@ In no run was a request preempted. Blocks to be zeroed and empty steps behave as
 - **c9 and c9b:**
   - In `multi`, c9 sent only the first two entries of the sampling mix together, both with `top_k` 20.
   - The recipe therefore lacked the four variants of the top-p kernels (`_topp_sb_*`) with `HAS_K=true`. They only arise when a top-k request runs alongside a pure top-p request.
-  - Since 8961150000 the whole mix runs in groups of `max_num_seqs`. c9b found the four variants and otherwise the same ones as c9.
+  - Since 785020e5df the whole mix runs in groups of `max_num_seqs`. c9b found the four variants and otherwise the same ones as c9.
 - **Recipes:** All specializations were in the reference cache and were byte-identical when rebuilt. The Humming kernels are the same 25 on all three routes.
 
   | Route | Specializations | compared with 4×262K | Columns of the block table | `REQUEST_SCAN_SIZE` | Pointers to state indices | Full build | of which selectable |
@@ -218,7 +218,7 @@ In no run was a request preempted. Blocks to be zeroed and empty steps behave as
 
 ### 8.1 Tape with several requests
 
-- **Hook** (`rust/parity/tape/sitecustomize.py`, e877e6757d): Two events are added per step.
+- **Hook** (`rust/parity/tape/sitecustomize.py`, 710d05571a): Two events are added per step.
   - `plan`, the scheduler's plan: new requests with prompt, blocks per group and sampling parameters; running requests with computed tokens and new blocks; scheduled tokens in the order of the plan; finished requests; blocks to be zeroed.
   - `slots`: the slots of the scheduled requests.
   - `dump_only` restricts the module dumps to named modules.
@@ -244,7 +244,7 @@ In no run was a request preempted. Blocks to be zeroed and empty steps behave as
 
 ### 8.2 Model
 
-`vllm-model` takes the requests of a step with the decodes at the front, the way the reference splits them (a3fd4aaee0):
+`vllm-model` takes the requests of a step with the decodes at the front, the way the reference splits them (21a499a2c2):
 
 - **GDN, mixed path:**
   - `causal_conv1d` over all tokens, `fused_post_conv` only on the prefill part;
@@ -262,7 +262,7 @@ In no run was a request preempted. Blocks to be zeroed and empty steps behave as
 
 ### 8.3 Runner
 
-`Runner::step` executes a plan of the scheduler (5211fee79c), like `execute_model` and `sample_tokens` of the model runner v2:
+`Runner::step` executes a plan of the scheduler (4c681a49d4), like `execute_model` and `sample_tokens` of the model runner v2:
 
 1. Remove finished requests in sorted order, free their slots.
 2. New requests take the last free slot (`free_indices.pop()`).
@@ -283,7 +283,7 @@ In no run was a request preempted. Blocks to be zeroed and empty steps behave as
   | `fp8kv2x` | 2 × 524 288 | 2 | 668 | recording c9b, 258 blocks per request |
 
   The block count follows from the server log: the reference reports int(blocks / blocks per request × `max_model_len`) tokens (`get_max_concurrency_for_kv_cache_config` and `get_kv_cache_capacity`, `v1/core/kv_cache_utils.py:1082-1163`). Building block 2 did not need decision 5 (fixed KV size): the block IDs come from the plan of the tape.
-- **MoE tables** (f8d4738175): `moe-tables.json` from the op tapes `p5-b2-tape4x`, `p5-b2-moe-fp8kv3x` and `p5-b2-moe-fp8kv2x`. The tables (`w13`, `w2`, `process_input`) are the same on all three routes as on the route 1×1M.
+- **MoE tables** (106453d2f2): `moe-tables.json` from the op tapes `p5-b2-tape4x`, `p5-b2-moe-fp8kv3x` and `p5-b2-moe-fp8kv2x`. The tables (`w13`, `w2`, `process_input`) are the same on all three routes as on the route 1×1M.
 
 ### 8.4 Tests
 
@@ -343,7 +343,7 @@ In building block 1, c7 and c8 still ran with the first `max_num_seqs` entries o
 
 ### 9.1 Goldens of the reference
 
-- **Generator** `rust/kernels-aot/golden/kv_manager.py` with `kv_manager.sh` (5a71c9c91b):
+- **Generator** `rust/kernels-aot/golden/kv_manager.py` with `kv_manager.sh` (fccef8c577):
   - builds the reference model as rank 0 of two on one GPU, with dummy weights and the server arguments of the launcher (prefix caching, `mamba_cache_mode`);
   - plans the KV cache like `EngineCore._initialize_kv_caches`, the block count fixed via `num_gpu_blocks_override` (decision 5);
   - then drives, per scenario, a fresh `AsyncScheduler` with batch queue two against a dummy worker, on the CPU only. A row samples one token, unless it is a prefill chunk.
@@ -369,7 +369,7 @@ In building block 1, c7 and c8 still ran with the first `max_num_seqs` entries o
 
 ### 9.2 Crate `vllm-core`
 
-New crate (8de5887a8c), without GPU and without FFI. It depends only on `sha2`, which the workspace has used since Phase 1; no new crate:
+New crate (aafc347f9a), without GPU and without FFI. It depends only on `sha2`, which the workspace has used since Phase 1; no new crate:
 
 - **`kv/block_pool.rs`:** free list as a doubly linked list like `FreeKVCacheBlockQueue` (`popleft_n`, `prepend_n`, `append_n`, removal from the middle), hash-to-block table with duplicates in insertion order, reference counts, freeing at the front or back (`evict_first`), `gpu_block_limit`.
 - **`kv/hash.rs`:** its own hash chain, SHA-256 over parent hash, block size, tokens and, for the first block, the salt. The values are those of the port (PLAN §2.3); what is compared are hit lengths and block lists.
@@ -381,7 +381,7 @@ New crate (8de5887a8c), without GPU and without FFI. It depends only on `sha2`, 
 
 ### 9.3 Runner: states across block boundaries
 
-`vllm-runner/src/align.rs` (d5cd7e8f01) reproduces `MambaHybridModelState` and `MambaSpecDecodeGPUContext` (`v1/worker/gpu/model_states/mamba_hybrid.py`, `v1/worker/mamba_utils.py`):
+`vllm-runner/src/align.rs` (5099425ca2) reproduces `MambaHybridModelState` and `MambaSpecDecodeGPUContext` (`v1/worker/gpu/model_states/mamba_hybrid.py`, `v1/worker/mamba_utils.py`):
 
 - **Buffers per slot on the device:** the column of the state (`_mamba_state_idx_gpu`), source column and token offset for the copy, accepted tokens (always 1), computed tokens. In addition per state group a block table `[max_num_seqs, cdiv(max_model_len, 2112)]`. The widths 125, 143 and 249 are not divisible by 16, as the AOT variant requires.
 - **Copy metadata** like `_populate_metadata`: the groups in order, per group the layers, per layer the states. GDN has convolution and SSM state (`gated_delta_net_state_copy_func`), PLE only the convolution state (`short_conv_state_copy_func`). The convolution states are in the layout SD.
@@ -396,7 +396,7 @@ New crate (8de5887a8c), without GPU and without FFI. It depends only on `sha2`, 
 
 ### 9.4 Tests
 
-- **Replay of the manager goldens** `vllm-core/tests/kv_manager.rs` (67da30f955):
+- **Replay of the manager goldens** `vllm-core/tests/kv_manager.rs` (b7a7c49276):
   - Per route and scenario the test rebuilds the prompts from the segments. Before every call it takes over the logged state of the request, then it calls the port and compares result and free blocks.
   - At the start of every step it compares the pool (order of the free list, blocks, state of the managers, blocks cached in the step).
   - At the end it compares hits, hit tokens and rejections with the statistics of the reference.
@@ -438,7 +438,7 @@ New crate (8de5887a8c), without GPU and without FFI. It depends only on `sha2`, 
 
   - The chunk boundaries show the rule of `_mamba_block_aligned_split`: a chunk that does not complete the prompt ends on a block boundary. It also ends at the last whole block boundary before the last prompt token, even if the rest would fit into the budget (2 200 → 2 112 + 88).
   - The contexts are above the indexer budget. There the reference selects the blocks nondeterministically (A6). A first run of the same scenario gave different outputs (`align-chunks` ended with EOS after 4 tokens). The second run with `ignore_eos` is the test run.
-- **Replay** `vllm-runner/tests/multi.rs` (2a28c82f42), now for both tapes:
+- **Replay** `vllm-runner/tests/multi.rs` (a4455d7289), now for both tapes:
   - With `p5-b3-tape-align` the runner gets the recorded block selections per step and must consume all of them.
   - **Result on ki-rig: green.** In all 17 steps with tokens, logits and output of the text model are bitwise equal on both ranks. The slots are as in the tape. All four requests have the served tokens and top-5 logprobs bitwise equal.
   - `p5-b2-tape4x` stays green (748 and 718 modules per step in `multi-short`), although the two align kernels now run in every step.
@@ -466,7 +466,7 @@ New crate (8de5887a8c), without GPU and without FFI. It depends only on `sha2`, 
     | 4x262K | 8 | 105 | 195 |
 
   - The step sequences are those of the test, not those of the reference's scheduler. Building block 4 checks those.
-- **Workspace** on ki-rig, state ae17a07035:
+- **Workspace** on ki-rig, state 498ec4bed6:
   - `cargo test --release --workspace`: 34 test programs in 932 s, 164 of 165 tests green.
   - The one failure was `tp_collectives_match_the_reference_bitwise` (`vllm-sys/tests/tp_comm.rs`). There the reference script found its TCP port occupied (`EADDRINUSE`); building block 3 does not touch the test. Repeated on its own, it was green three times in a row.
   - **Fixed** (§9.7): The reference scripts of the tests `tp_comm` and `dcp_comm` now meet via a `FileStore` instead of via a TCP port.
@@ -507,8 +507,8 @@ The two points from §8.6 for building block 3 are done: `align` beyond the firs
 
 ### 10.1 Goldens of the reference
 
-- **Generator** `rust/kernels-aot/golden/scheduler.py` with `scheduler.sh` (18bde03674):
-  - It builds the reference like the KV generator (§9.1). Both now share the setup via a context manager (9d72b99980). The output of the KV generator stays the same: a new run for 4×262K gave all eight scenarios byte-identical.
+- **Generator** `rust/kernels-aot/golden/scheduler.py` with `scheduler.sh` (b6e3a95b39):
+  - It builds the reference like the KV generator (§9.1). Both now share the setup via a context manager (9884d49dc1). The output of the KV generator stays the same: a new run for 4×262K gave all eight scenarios byte-identical.
   - Per scenario it drives a fresh `AsyncScheduler` with batch queue two like `EngineCore.step_with_batch_queue`: plan N+1 arises before the output of N is back.
   - The dummy worker samples one token per row from seed and output index, except for a prefill chunk. Stop token, EOS and repetition pattern are at fixed output indices.
   - Requests arrive at fixed loop iterations or after the end of another one. Aborts go through `finish_requests` at fixed iterations.
@@ -542,7 +542,7 @@ The two points from §8.6 for building block 3 are done: `align` beyond the firs
 
 ### 10.2 Port
 
-`vllm-core/src/sched/` (dc0372cf73), plus fields and types in `request.rs` (0003580a65):
+`vllm-core/src/sched/` (59cbd3e83e), plus fields and types in `request.rs` (a24e8445ad):
 
 - **`Scheduler::schedule`** like `Scheduler.schedule` with `AsyncScheduler._update_after_schedule`:
   - **Running requests** in order, with budget, prefill threshold (only with more than one running or waiting request), capping at `max_model_len − 1` and `align` cut (`_mamba_block_aligned_split`). If the cache does not suffice, preemption proceeds from the end of the running requests until the request fits or is itself preempted.
@@ -582,7 +582,7 @@ The two points from §8.6 for building block 3 are done: `align` beyond the firs
 
 ### 10.3 Tests
 
-- **Replay** `vllm-core/tests/scheduler.rs` (a14a8021b3):
+- **Replay** `vllm-core/tests/scheduler.rs` (8e5b4605c6):
   - Per route and scenario the test runs the same loop as the generator: arrivals, aborts, plan, dummy tokens, two steps in flight, output. Only the loads come from the golden; the port computes every plan itself.
   - After every plan and every output, plan, outputs and state are compared. In addition, per request, hit limit, end and preemptions.
   - The test also checks that in the configuration of the generator all switches not ported are off.
@@ -638,7 +638,7 @@ The two points from §8.6 for building block 3 are done: `align` beyond the firs
   | `skip_reading_prefix_cache` not derived from the prompt logprobs | Equivalent: without a first scored row the other branch also gives the limit 0. The mutation "limit missing" is detected |
   | watermark flag always set | Watermark 0 on all routes |
 
-- **Workspace** on ki-rig, state a14a8021b3:
+- **Workspace** on ki-rig, state 8e5b4605c6:
   - `cargo test --release --workspace`: 37 test programs, all 174 tests green.
   - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` are clean.
 
@@ -679,16 +679,16 @@ The points for building block 4 from §7, §8.6 and §9.6 are done: threshold go
 
 ### 11.1 Runner
 
-- **Plans to the ranks** (0ef6b3e9b4): `ProcessGroup::broadcast` from rank 0 writes the plan directly into the connections. Rank 0 waits for no other rank; the others block in the read until the plan arrives. There is no active waiting. For this vllm-sys gets `cuda::mem_get_info` and `cuda::empty_cache`.
-- **Runner** (ab8b239066):
+- **Plans to the ranks** (7b4abc642c): `ProcessGroup::broadcast` from rank 0 writes the plan directly into the connections. Rank 0 waits for no other rank; the others block in the read until the plan arrives. There is no active waiting. For this vllm-sys gets `cuda::mem_get_info` and `cuda::empty_cache`.
+- **Runner** (267ba10a07):
   - A new request carries `prefill_token_ids` and `prompt_len`. This way a preempted request comes back with its previous outputs. The plan carries the preempted requests and the zeroing list of the scheduler.
   - The runner computes prompt logprobs like `PromptLogprobsWorker`: rows across all chunks, returned with the first output token. A resumed request does not deliver a second set.
   - The stop check goes through `check_stop` from `vllm-core`. `stop.rs` only derives the `StopParams` from the sampling parameters.
-  - The runner checks block IDs from plans against its pool (ad094a3834). An ID outside the pool is an error and not a write access behind the KV buffer.
+  - The runner checks block IDs from plans against its pool (cda84afa47). An ID outside the pool is an error and not a write access behind the KV buffer.
 
 ### 11.2 Engine core and input loop
 
-`vllm-runner/src/engine.rs` and `plan.rs` (581862415f):
+`vllm-runner/src/engine.rs` and `plan.rs` (f5fb30fc11):
 
 - `EngineCore::step` corresponds to `step_with_batch_queue` (`v1/engine/core.py:758-870`) with the queue of two steps. Early aborts take effect before `update_from_output`.
 - The port computes a step in the loop itself, not alongside it. The queue therefore changes when the engine waits, not what it plans. Requests that arrive during this time it has treated like the reference since building block 11 (§17.5).
@@ -699,7 +699,7 @@ The points for building block 4 from §7, §8.6 and §9.6 are done: threshold go
 
 ### 11.3 Block count from its own memory
 
-`vllm-runner/src/rank.rs` (ad094a3834). The pool of a rank has one of three sizes:
+`vllm-runner/src/rank.rs` (cda84afa47). The pool of a rank has one of three sizes:
 
 - the number of the route, as before;
 - a fixed number, the same on all ranks. This is the way for parity runs; there the reference fixes its number via `--kv-cache-memory-bytes`;
@@ -785,7 +785,7 @@ Further findings:
 
 - Whether the reference at 0.95 delivers prompt logprobs over 1 024 rows and more had not yet been measured here. Building block 6 has checked it: it does not (§12.3).
 - If a process is still shutting down on a GPU, a rank measures too high: in the last run rank 1 had 0.3 GiB less free at the starting point and came to 665 blocks. The minimum over the ranks caught that. The reference calculates the same way.
-- Rank 0 of the tests is the test process itself. In the first workspace regression its caching allocator kept the memory of the measuring test after that test. The following engine test hung with 21.6 GiB on GPU 0 without load while GPU 1 ran at full load; rank 1 was presumably waiting in a collective (inferred; why such an error led to a standstill is in §23.6). Since c758395210 `with_sized_runner` empties the cache after the run. With this `tests/engine.rs` runs through in one process: measurement, then both engine tests with 300 blocks.
+- Rank 0 of the tests is the test process itself. In the first workspace regression its caching allocator kept the memory of the measuring test after that test. The following engine test hung with 21.6 GiB on GPU 0 without load while GPU 1 ran at full load; rank 1 was presumably waiting in a collective (inferred; why such an error led to a standstill is in §23.6). Since 65ead79559 `with_sized_runner` empties the cache after the run. With this `tests/engine.rs` runs through in one process: measurement, then both engine tests with 300 blocks.
 
 ### 11.6 Open points from building block 5
 
@@ -802,7 +802,7 @@ The points for building block 5 from §8.6, §9.6 and §10.5 are done: block cou
 
 ### 11.7 Regression
 
-Workspace on ki-rig, state c758395210:
+Workspace on ki-rig, state 65ead79559:
 
 - `cargo test --release --workspace -- --test-threads=1`: 38 test programs and 5 doc test sections, all 187 tests green. Among them is `tests/engine.rs` with measurement and both engine runs in one process.
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` are clean.
@@ -883,7 +883,7 @@ On 4×262K the main set with 256 000 tokens already comes close to the limit.
 ### 12.3 Findings
 
 - **Arrivals during a step:** The reference also takes up requests while it waits for the output of a step (`EngineCore._wait_for_output`, `v1/engine/core.py:1928`). The port computes the step to the end and takes them up afterwards. This changes nothing in the plan: in both cases the next one only arises after this output. `engine_compare.py` therefore puts such arrivals behind the output.
-- **Bug in the port, fixed** (a687de7887): If a request asks for fewer top logprobs than another one in the same batch, its row is wider than `num_logprobs + 1`. The reference cuts the row to the columns of the request and then merges duplicate tokens (`append_logprobs_for_next_position`, `logprobs.py:178`). The port did it the other way round and delivered one entry too many. Tokens and values were correct. A request alone has exactly these columns, so none of the earlier runs showed it.
+- **Bug in the port, fixed** (8b07974025): If a request asks for fewer top logprobs than another one in the same batch, its row is wider than `num_logprobs + 1`. The reference cuts the row to the columns of the request and then merges duplicate tokens (`append_logprobs_for_next_position`, `logprobs.py:178`). The port did it the other way round and delivered one entry too many. Tokens and values were correct. A request alone has exactly these columns, so none of the earlier runs showed it.
 - **Prompt logprobs at the cache size of the profile:** The reference does not deliver them over 1 024 rows and more (run `p5-b6-plp`, 4×262K, 667 blocks, `GPU_UTIL` 0.95). A single request with 4 000 prompt tokens and `prompt_logprobs` 20 ends with `torch.OutOfMemoryError` in `compute_prompt_logprobs`: 486 MiB are requested, 248 MiB are free. The engine process ends with that, and every further request gets HTTP 500. The port counts prompt logprobs in the trial run and therefore comes to 7 blocks fewer (§11.3). Nothing has been changed in the reference.
 - **Preemption on the profiles:** The launcher ends a server whose KV cache does not hold `MAX_NUM_SEQS` requests with `MAX_MODEL_LEN` tokens (`validate_configured_kv_concurrency`). On the profiles there is therefore practically no preemption. For the runs `tight` and `preempt` (140 blocks) the fork copy skips this check on explicit request (`allow_tight_kv.sh`, `RUSTPORT_ALLOW_TIGHT_KV=1`).
 - **Preemption and resumption:** In the run `preempt` the reference preempts twelve times: two requests with 82 228 tokens three times each and two short ones three times each, one with seed and penalties, one with prompt logprobs. Long ones come back partly with 78 144 or 80 256 tokens from the prefix cache, partly from the start. The port preempts in the same steps and with the block selection of the reference delivers all 11 requests bitwise equal. In the run `tight` nothing is preempted; there requests wait until enough blocks are free.
@@ -899,7 +899,7 @@ Still open from §11.6 are the memory margin of the server, the NVFP4 KV route i
 
 ### 12.5 Regression
 
-Workspace on ki-rig, state of the crates a687de7887:
+Workspace on ki-rig, state of the crates 8b07974025:
 
 - `cargo test --release`: 39 test programs and 5 doc test sections, all 192 tests green. `vllm-core` and `vllm-loader` ran without GPU, `vllm-sys`, `vllm-model` and `vllm-runner` afterwards with `--test-threads=1` on both GPUs.
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` are clean.
@@ -987,7 +987,7 @@ Deviations of the port:
 
 ### 13.7 Regression
 
-Workspace on ki-rig, state of the crates 4149961a7c:
+Workspace on ki-rig, state of the crates 3a5021bd13:
 
 - `cargo test --release`: all 207 tests green. `vllm-core`, `vllm-loader` and `vllm-text` ran without GPU (30 tests), `vllm-sys`, `vllm-model` and `vllm-runner` with `--test-threads=1` on the GPUs (177 tests).
 - Test programs that need only one GPU ran in two lanes side by side, one GPU each. All others followed one by one on both GPUs.
@@ -1053,7 +1053,7 @@ Not taken over, because no route of the assignment emits or needs it: rank and s
 
 ### 14.6 Regression
 
-Workspace on ki-rig, state of the crates 9af89abe9e:
+Workspace on ki-rig, state of the crates aba08f4e74:
 
 - `cargo test --release`: all 213 tests green. `vllm-core`, `vllm-loader` and `vllm-text` ran without GPU (36 tests), `vllm-sys`, `vllm-model` and `vllm-runner` with `--test-threads=1` on the GPUs (177 tests, including the two tests with the feature `sim-tp`).
 - Test programs that need only one GPU ran in two lanes side by side, one GPU each. All others followed one by one on both GPUs.
@@ -1123,7 +1123,7 @@ The parser engine of the reference can do more than Qwen4 needs: JSON arguments 
 
 ### 15.6 Regression
 
-Workspace on ki-rig, state of the crates 80c6627345:
+Workspace on ki-rig, state of the crates 5a7b326c72:
 
 - `cargo test --release`: all 219 tests green. `vllm-core`, `vllm-loader` and `vllm-text` ran without a GPU (42 tests), `vllm-sys`, `vllm-model` and `vllm-runner` with `--test-threads=1` on the GPUs (177 tests, including the two tests with the feature `sim-tp`).
 - Test programs that need only one GPU ran side by side in two lanes, one GPU each. All others followed one at a time on both GPUs.
@@ -1242,7 +1242,7 @@ Deliberate deviations:
 
 ### 16.7 Regression
 
-Workspace on ki-rig, state of the crates 6aa1e97fb7:
+Workspace on ki-rig, state of the crates d3c0cc1329:
 
 - `cargo test --release`: all 254 tests green. Without a GPU ran `vllm-core`, `vllm-loader` and `vllm-text` (43 tests) and `vllm-server` (34 tests), on the GPUs `vllm-sys`, `vllm-model` and `vllm-runner` with `--test-threads=1` (177 tests).
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` are clean.
@@ -1337,10 +1337,10 @@ Equal means: status, headers and body match except for the values from §17.3. T
 
 ### 17.5 Findings and deviations
 
-- **Late requests (fixed, 9c7976505e):** the reference starts a step and immediately plans the next one, with the requests it then has. After that it waits for an output. The port computes a step in the loop itself and afterwards also took in what arrived during that time. On 2×524K this way only one of two sequences behind a prefill started immediately, because the finished request still occupied its slot; in the reference both start in the step after its output. The text was computed correctly, but with a different batch composition and therefore a different one. Building block 11 skipped new requests at this point. Since building block 15 (e6f189f7b5) the engine plans a step before it computes it and no longer needs the special case; the test for it remains.
+- **Late requests (fixed, 435ae6aaf6):** the reference starts a step and immediately plans the next one, with the requests it then has. After that it waits for an output. The port computes a step in the loop itself and afterwards also took in what arrived during that time. On 2×524K this way only one of two sequences behind a prefill started immediately, because the finished request still occupied its slot; in the reference both start in the step after its output. The text was computed correctly, but with a different batch composition and therefore a different one. Building block 11 skipped new requests at this point. Since building block 15 (2d6497c6d7) the engine plans a step before it computes it and no longer needs the special case; the test for it remains.
 - **Two sequences from idle** (`n` = 2 or two prompts): on routes with several requests, the reference delivers different texts from run to run. The second sequence starts one or two steps after the first, depending on when it arrives, and the logits depend on the batch. The comparison therefore sends one request ahead, behind whose prefill both wait.
 - **Merged chunks in the stream:** if the tokens of two steps arrive before the first chunk is on its way, both servers merge them. In the port this most likely hits the last two tokens of an answer, because then it fetches two finished steps directly one after the other. The text is the same.
-- **Output one step later (fixed, e6f189f7b5):** the port computed the next step and only then reported the output of the previous one. Each token thus left the engine one step later than necessary, the first one too. This changed nothing in the content, but it did in the latency (§21.3).
+- **Output one step later (fixed, 2d6497c6d7):** the port computed the next step and only then reported the output of the previous one. Each token thus left the engine one step later than necessary, the first one too. This changed nothing in the content, but it did in the latency (§21.3).
 - **`max_tokens` that is too large** is cut by the reference to the rest of the context, without an error. The port does the same.
 - **`--kv-cache-dtype` with NVFP4-KV** stays `fp8` in the reference; `VLLM_QWEN4_NVFP4_KV=1` alone switches the content.
 - **Header `server`:** missing in the port; the reference states `uvicorn`.
@@ -1354,7 +1354,7 @@ Equal means: status, headers and body match except for the values from §17.3. T
 
 ### 17.7 Regression
 
-Workspace on ki-rig, state of the crates 9c7976505e:
+Workspace on ki-rig, state of the crates 435ae6aaf6:
 
 - `cargo test --release`: all 259 tests green. Without a GPU ran `vllm-core`, `vllm-loader`, `vllm-text` and `vllm-server` (81 tests), on the GPUs `vllm-sys`, `vllm-model` and `vllm-runner` with `--test-threads=1` (178 tests).
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` are clean.
@@ -1542,10 +1542,10 @@ The last comparison runs the whole chain: image file, patches, scheduler, tower,
 
 ### 19.8 Regression
 
-Workspace on ki-rig, state of the crates 587c6d7297:
+Workspace on ki-rig, state of the crates c8e908e517:
 
 - `cargo test --release`: all 355 tests green. Without a GPU ran `vllm-core`, `vllm-loader`, `vllm-text`, `vllm-media` and `vllm-server` (169 tests), on the GPUs `vllm-sys`, `vllm-model` and `vllm-runner` with `--test-threads=1` (186 tests).
-- The run on the GPUs applies to 0512b1cb14. Up to 587c6d7297 tests were added, and the PNG decoder lost unused code; the goldens check it without a GPU. The two new unit tests in `vllm-model` and `vllm-runner` ran on their own and are green.
+- The run on the GPUs applies to 017f996c8a. Up to c8e908e517 tests were added, and the PNG decoder lost unused code; the goldens check it without a GPU. The two new unit tests in `vllm-model` and `vllm-runner` ran on their own and are green.
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` are clean.
 
 ## 20. Parity with images over HTTP (building block 14)
@@ -1599,7 +1599,7 @@ Of the 27 single requests, 21 are equal; for five, the three recordings of the r
 
 ### 20.4 Findings and deviations
 
-- **Unreadable images (fixed, 6e348ce9ef):** the reference reports `cannot identify image file <_io.BytesIO object>`. The port left out the addition and now takes it over.
+- **Unreadable images (fixed, 21446a5674):** the reference reports `cannot identify image file <_io.BytesIO object>`. The port left out the addition and now takes it over.
 - **Encoder cache across requests:** the tower does not compute the same image in a later request again. The group `same` and the chats with shared images check this through the outputs; the plans themselves are compared in §19.4.
 - **Split chunks in the stream:** on 1×1M the response `stream` once came in 49 instead of 50 chunks, with the same content (§17.5).
 
@@ -1673,7 +1673,7 @@ Median in ms, measured by the client:
 | | INT4 | 114 | 208 | 133 | – |
 | | NVFP4-KV | 165 | 259 | 174 | – |
 
-**Output one step earlier (e6f189f7b5):** before this change, each token came out of the engine one step too late (§17.5). On 1×1M it gains about one decode step:
+**Output one step earlier (2d6497c6d7):** before this change, each token came out of the engine one step too late (§17.5). On 1×1M it gains about one decode step:
 
 | Load | before | after |
 |---|---:|---:|
@@ -1726,11 +1726,11 @@ Before is one run, after is two. The run before had the memory fraction 0.92 ins
 
 ### 21.7 Regression for building blocks 14 and 15
 
-Workspace on ki-rig, state of the crates e6f189f7b5 (last change to the crates; the sources are compared against the commit by Git hash):
+Workspace on ki-rig, state of the crates 2d6497c6d7 (last change to the crates; the sources are compared against the commit by Git hash):
 
 - `cargo test --release`: all 358 tests green. Without a GPU ran `vllm-core`, `vllm-loader`, `vllm-text`, `vllm-media` and `vllm-server` (169 tests), on the GPUs `vllm-sys`, `vllm-model` and `vllm-runner` with `--test-threads=1` (189 tests).
 - `cargo clippy --workspace --all-targets -- -D warnings` and `cargo fmt --all -- --check` are clean.
-- The runs from building block 14 ran before the engine change e6f189f7b5. After it, 4×262K is repeated (§20.3), with the same result up to 2 048 tokens, in groups and for the single requests with text and images.
+- The runs from building block 14 ran before the engine change 2d6497c6d7. After it, 4×262K is repeated (§20.3), with the same result up to 2 048 tokens, in groups and for the single requests with text and images.
 
 ## 22. Docs, status and acceptance (building block 16)
 
@@ -1983,7 +1983,7 @@ Individual loads on 1×1M, median time to first token (smallest to largest value
 
 The user completed phase 5 on 2026-12-23.
 
-- The basis for the code is commit 78626e9b27; after it came only documents.
+- The basis for the code is commit 1320dcf7e9; after it came only documents.
 - The code tree on ki-rig on which the tests ran matches this state: 1 361 files under `rust/`, compared by Git hash.
 - **Tests:** 194 on the GPUs (§23.8) and 169 without a GPU, together 363, none failed or skipped. The tests without a GPU, `clippy -D warnings` and `fmt --check` ran cleanly again at completion.
 - **Criteria from PLAN-PHASE5 §6:** met, INT4 with reservation. Result and evidence per criterion are in §22.1.

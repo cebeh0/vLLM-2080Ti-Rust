@@ -235,7 +235,7 @@ On 2026-12-23 the user decided all seven questions as proposed:
 - **On 4:** TP4 with DCP2 is part E after acceptance for two cards. The user decides then whether it is built.
 - **On 5:** Port and reference are measured alternately on the same day, at least three runs each. The throughput target is reached if the median of the port is at most 1 % below that of the reference, per route in `fast`.
 - **On 6:** For INT4, `GPU_UTIL` 0.95 in the parity runs and the spread of the reference as the criterion at every length are confirmed. This removes the reservation from phase 3 and 5.
-- **On 7:** Branch `rust-port/phase6-spec-decode`, from `1b3e5a207e`, the completion of phase 5 (`1cbbbc9f99`) plus this plan draft. Every building block starts on explicit request. Since 2026-12-26 the building blocks continue on request without this query; the benchmark (building block 18) and part E still need their own approval.
+- **On 7:** Branch `rust-port/phase6-spec-decode`, from `6627a8d6c9`, the completion of phase 5 (`2660b437a6`) plus this plan draft. Every building block starts on explicit request. Since 2026-12-26 the building blocks continue on request without this query; the benchmark (building block 18) and part E still need their own approval.
 
 On 2026-12-24, after building block 1, two decisions were added, both as proposed. Proposals and alternatives are in [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §7.
 
