@@ -24,7 +24,22 @@ Plan and architecture are in [`docs/rust-port/`](../docs/rust-port/), above all 
 
 ## Quick start
 
-From the checkout to the first chat, on a machine with two connected RTX 2080 Ti of 22 GB each, Docker with the NVIDIA runtime and the image `vllm-2080ti:0.3.5-post8-vllm0.34.0` of the reference's release v0.3.5-post8. The commands run in the repository's root. Every step but the last two is needed once.
+From the checkout to the first chat, on a machine with two connected RTX 2080 Ti of 22 GB each and Docker with the NVIDIA runtime. The commands run in the repository's root. Every step but the last two is needed once.
+
+**What has to be there first:**
+
+- **The reference image** `vllm-2080ti:0.3.5-post8-vllm0.34.0`, 36 GB. Exactly this release: the port checks its libraries by SHA-256. Either build it with `./build.sh` from a checkout of the original's tag `v0.3.5-post8` (not from this branch, which has a later release), or take the image that weicj publishes and give it the name the scripts expect:
+
+  ```bash
+  docker pull ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post8
+  docker tag ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post8 vllm-2080ti:0.3.5-post8-vllm0.34.0
+  ```
+
+  Everything here was built and measured with an image from `build.sh`. The published one has not been tried; its list of layers begins with the same 40, which are the official vLLM image.
+- **The checkpoint,** 45 GB. Measured is [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI. The profiles of the original name [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), which has not been tried with the port.
+- **The draft model** [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 0.8 GB.
+
+The scripts may note that a cache and a checkpoint under `/opt/ki-server` were not found. These are paths of the test machine; the quick start does not need them.
 
 ```bash
 # 1. The toolchain: the block "Set up once" below.
