@@ -3,7 +3,7 @@
 
 # Findings phase 7 – launcher, runtime image
 
-As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6, building block 3 (runtime image) in §7 to §9, building block 4 (start and operation) in §10 to §12, building block 5 (N-gram table in RAM) in §13, building block 6 (all profiles and modes, parity through launcher and image) in §14 to §16. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
+As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6, building block 3 (runtime image) in §7 to §9, building block 4 (start and operation) in §10 to §12, building block 5 (N-gram table in RAM) in §13, building block 6 (all profiles and modes, parity through launcher and image) in §14 to §16, building block 7 (speed in the new image) in §18, building block 8 (quick start, acceptance) in §17 and §19. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
 
 ## 1. Line references of the plan
 
@@ -289,3 +289,98 @@ Equal means: the same token ids, top logprobs and accepted drafts, bit for bit. 
 - **Without a terminal** the launcher refuses with exit code 1 and names `--stop`. Its summary shows `auto (ssd)`, because beside the running server 32 GiB would not be left.
 - **In the guided start** it shows the running server and asks. After "y" it stops the old one (exit code 0), decides again and says "PLE placement now: auto (ram)". The new server holds the table in RAM and answers after 62 s.
 - `--stop` then leaves no container and 0 MiB on both cards.
+
+## 17. From the checkout to the first chat
+
+The quick start of [`rust/README.md`](../../rust/README.md#quick-start) ran on ki-rig in a fresh copy of the repository, step by step as written. The toolchain, the crates and the reference image were there already.
+
+| Step | Time | Result |
+|---|---:|---|
+| `image/kernels.sh` | 26 min 36 s | six routes with 55 787 cubins, all byte-identical to those in use; a second call changes nothing |
+| `image/build.sh` | 5 min 45 s | `check.py image`: 111 938 files as noted, no Python, one program |
+| the launcher | 7 s | |
+| start of 1×1M in `fast` | 68 s | test chat answered |
+| chat with `curl`, `--stop` | 4 s for the stop | answered; no container left, 0 MiB on both cards |
+
+- **New: `image/kernels.sh`.** Until now the kernels of the six routes had to be built one by one and linked. A test in `vllm-launcher` keeps its list, that of `image/build.sh` and the launcher's routes the same.
+- **The server built there differs from the one in use** in 516 bytes: in the numbers that LLVM appends to the names of some symbols. All sections have the same size.
+
+**All tests for the acceptance:** `fmt --check` and `clippy -D warnings` are clean. In one run of the whole workspace, those on the cards one at a time, 499 of 500 tests passed. The other one, `answers_of_a_server` in `vllm-media`, failed in one of its 568 cases because of the test itself: if a packed answer reaches the loader in two pieces, the image comes through without a further request, as in the reference, but the test wanted three. With the pieces forced, the old test fails and the corrected one passes; since then it has passed in six further runs. The new test of the list of kernels came after this run and passes, too.
+
+## 18. Speed in the new image
+
+**Result:** Launcher and image cost no speed. With the N-gram table in RAM on both sides, the port started this way reaches all host targets of [PHASE-PLAN.md](PHASE-PLAN.md) against the reference. The decode at 32 768 tokens is close to its limit: 0.991 of the reference, 0.99 is the target.
+
+**Setup.** 1×1M in `fast` with DFlash2, `PLE_PLACEMENT=ram` on every side, 2 × RTX 2080 Ti at 260 W (approved on 2026-12-27), no other load. Six rounds, one run per side and round with the same prompts, the order changing. The sides are the reference, the port from the build tree (in the reference image, as in Phase 6) and the port as a user starts it, with `rustport-launcher` and the image `rustport:0.1.0` of §17. Both port sides are built from the same source. `run_bench.sh` has the new side `launcher` for this. Under load 249 to 253 W, 1 860 to 1 890 MHz, at most 72 °C.
+
+**Fixed before the first run:** medians of the six rounds; launcher and image at most 1 % below the build tree and at most 1 % below the reference; the other targets as in Phase 6.
+
+The launcher's benchmark in tokens/s:
+
+| | Prefill 4 096 | Decode 128 | Prefill 32 768 | Decode 512 |
+|---|---:|---:|---:|---:|
+| Port, launcher and image | 6 257 | 419.9 | 5 685 | 411.9 |
+| Port from the build tree | 6 246 | 419.9 | 5 676 | 409.6 |
+| Reference | 6 157 | 422.2 | 5 644 | 415.6 |
+| Launcher and image / build tree | 1.002 | 1.000 | 1.002 | 1.006 |
+| Launcher and image / reference | 1.016 | 0.995 | 1.007 | 0.991 |
+
+| | Launcher and image | Build tree | Reference | Launcher / reference | Target |
+|---|---:|---:|---:|---:|---:|
+| First token, 4 096 tokens (ms) | 610 | 610 | 615 | 0.993 | ≤ 1.0 |
+| First token, image 448 × 224 (ms) | 83 | 83 | 121 | 0.685 | ≤ 0.8 |
+| Server CPU per token, 128/2 048 (ms) | 0.5 | 0.5 | 6.9 | 0.067 | ≤ 0.5 |
+| Start until `/health` (s) | 63 | 63 | 162 | 0.390 | ≤ 0.8 |
+| KV cache (tokens) | 1 147 339 | 1 147 339 | 1 124 224 | 1.021 | ≥ 1.0 |
+| VRAM, peak per card (MiB) | 20 851 | 20 851 | 21 377 | 0.975 | ≤ 1.0 |
+| RAM of the processes (MiB) | 23 222 | 23 227 | 27 035 | 0.859 | ≤ 1.0 |
+
+**The port from the build tree is at 0.985 in the decode at 32 768 tokens**, below the target of 0.99. It runs the same server as the image, so I looked for the reason:
+
+- **One step more or less.** In round 5 the build tree needed 1 263 ms for the 512 tokens, the image 1 243 ms with the same prompt. The difference is one step of 19 ms, or 1.5 %. Above 2 048 tokens `persistent_topk` does not always select the same blocks, so the number of accepted drafts varies, in the reference too ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24.3). This one round moves the median.
+- **Without this effect the port is 0.8 % slower here.** The client's 32 768/512 requests report the number of steps. With the usual 66 of them the port takes 1 245.7 ms on both sides (35 requests) and the reference 1 235.8 ms (15 requests). In Phase 6, with the table in the file, the medians were 0.4 % apart.
+- So the target is reached, but with little room: a single step in one of six rounds is enough to miss it. Computed afterwards, all twelve runs of the port together give 0.991.
+
+**The reference's start is measured too slow.** In rounds 2, 5 and 6 ki-rig swapped (`sar`: 620 to 960 pages in and 1 250 to 1 710 out per second in these ten-minute intervals, almost none in the other ones of the benchmark), and the reference's first shard took 14 to 15 s; in rounds 1, 3 and 4 it was 1 to 6 s. It then needed 188 to 220 s for the start, and part of its memory lay in the swap file. In rounds 1, 3 and 4 the medians are 116 s for the reference and 61 s for the port with the launcher (0.52), and 28 823 and 23 231 MiB of RAM (0.81). The targets are reached in these rounds as well. The throughput shows no trace of it: the reference's decode at 32 768 tokens was as fast in the rounds with swapping as in round 4.
+
+**Real texts** (`run_texts.sh` as in [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24.6, port from the build tree, table in RAM on both sides). First token in ms, median of three rounds, port / reference. "First time" is the first request with the text after the checkpoint has left the page cache:
+
+| Text | Tokens | first time | repeated |
+|---|---:|---:|---:|
+| `README.md` | 4 959 | 885 / 1 305 | 817 / 830 |
+| `README.zh-CN.md` | 6 650 | 1 114 / 1 293 | 1 104 / 1 118 |
+| `PHASENPLAN.md` (German) | 3 917 | 613 / 786 | 613 / 623 |
+| `CHANGELOG.md` | 4 201 | 676 / 712 | 678 / 688 |
+| `LICENSE` | 2 333 | 355 / 444 | 354 / 383 |
+| `launcher.sh` | 3 985 | 627 / 656 | 627 / 638 |
+| `profile_request.py` | 2 863 | 460 / 483 | 444 / 456 |
+| `gdn.rs` | 3 665 | 573 / 599 | 574 / 586 |
+
+- The port is faster for every text, by 4 to 32 % the first time and by 1 to 8 % afterwards.
+- ki-rig swapped here as well, in the interval that has the reference's first two rounds. Its three rounds agree within 2 %, but its values for the first time may be too high. The repeated requests are the safer comparison.
+- With the table in RAM a new text no longer waits for the disk. In Phase 6, with the table in the file, the port's first request with these texts took 732 to 1 684 ms. That was another day, so the comparison is only a rough one.
+
+**Not measured:** the other five profiles and the other modes through launcher and image. Their parity runs (§15) use the same server and the same kernels as in Phase 6.
+
+## 19. Acceptance
+
+The criteria from [PLAN-PHASE7](PLAN-PHASE7.md) §5 against the evidence:
+
+| Criterion | Result | Evidence |
+|---|---|---|
+| `cargo clippy -- -D warnings`, `cargo fmt --check`, `cargo test` | met: clean; 499 of 500 tests in one run, the last one after the correction of the test itself | §17 |
+| No `todo!`, `unimplemented!` or stub | met: no hits in `rust/crates` | search on 2026-12-27 |
+| Every derived setting of the six profiles in all modes is the same, or listed with its reason | met | §5, §6 |
+| Every key is used, accepted as without effect, or refused | met | §4, §5, [LAUNCHER.md](LAUNCHER.md) |
+| No Python in launcher and container | met: one static program; the image holds the server and no Python | §9, §17 |
+| One command starts, one stops; no container left, memory of the cards free | met in the 15 combinations of profile and mode that start, and in the quick start; nothing is left after the nine refused ones either | §14, §17 |
+| Parity through launcher and image: up to 2 048 tokens bitwise equal, INT4 within the spread | met on 1×1M in all four modes and on the other five profiles in `fast` | §15 |
+| `profiles/` and `launcher.sh` unchanged | met: no difference to the fork point v0.3.6; `tools/` and `docker/` are unchanged, too | `git diff` on 2026-12-27 |
+| Launcher and image cost no speed; with `ram` the host targets against the reference | met; the decode at 32 768 tokens narrowly, 0.991 | §18 |
+
+**What remains open:**
+
+- **TP4 with DCP2** (part E of Phase 6), only at the user's request. Nothing is validated on 2 × T10 and 4 × T10.
+- **4×262K does not start as shipped** on 2 × 2080 Ti, 2×524K only in `safe` and `fast`: the KV cache does not hold all requests at full length. The launcher or the server says so.
+- **Agreed for afterwards:** a status page, see [PHASE-PLAN.md](PHASE-PLAN.md).
+- The branches of the port are not pushed.

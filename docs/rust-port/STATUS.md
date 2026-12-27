@@ -3,7 +3,7 @@
 
 # State of the Rust port per profile
 
-As of: 2026-12-27, Phase 6 after building blocks 1 to 19. All six profiles for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
+As of: 2026-12-27, Phase 7 after building blocks 1 to 8. All six profiles for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
 
 The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). Other model families are not part of the task. The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
 
@@ -26,7 +26,7 @@ What the server can do:
 
 It rejects beam search and everything that would have to enforce a grammar with HTTP 400 (§16.5), likewise videos and other image formats (§18.5).
 
-**Phase 7** is in the making ([PLAN-PHASE7.md](PLAN-PHASE7.md)). The launcher that reads `profiles/` starts and stops the server in a runtime image without Python ([LAUNCHER.md](LAUNCHER.md), [README](../../rust/README.md#the-runtime-image)). Of the six profiles in four modes, 15 combinations start and answer; the others are refused with the reason: 4×262K always and 2×524K in `normal` and `aggressive` because of the KV cache, NVFP4-KV outside `fast`. The answers through launcher and image are the same as in Phase 6: up to 2 048 tokens bitwise equal to the reference, INT4 within its spread ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §14, §15). Its speed in the new image is not measured yet. The N-gram table can lie in RAM (`PLE_PLACEMENT=ram`, and `auto` as in the reference) or stay in the file (`ssd`); up to 2 048 tokens the answers are bitwise the same ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §13).
+**Phase 7** is built, its acceptance is in [FINDINGS-PHASE7](FINDINGS-PHASE7.md) §19. The launcher that reads `profiles/` starts and stops the server in a runtime image without Python ([LAUNCHER.md](LAUNCHER.md), [README](../../rust/README.md#the-runtime-image)). Of the six profiles in four modes, 15 combinations start and answer; the others are refused with the reason: 4×262K always and 2×524K in `normal` and `aggressive` because of the KV cache, NVFP4-KV outside `fast`. The answers through launcher and image are the same as in Phase 6: up to 2 048 tokens bitwise equal to the reference, INT4 within its spread ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §14, §15). Launcher and image cost no speed (§18, measured on 1×1M in `fast`). The N-gram table can lie in RAM (`PLE_PLACEMENT=ram`, and `auto` as in the reference) or stay in the file (`ssd`); up to 2 048 tokens the answers are bitwise the same ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §13).
 
 ## Speed
 
@@ -45,6 +45,8 @@ The launcher's benchmark on 2 × 2080 Ti at 260 W, one request at a time, with D
 | | `safe` | 3 420 / 307.9 | 3 439 / 91.8 | 3 357 / 314.1 | 3 360 / 91.8 |
 
 In `fast` the port reaches all host targets from [PHASE-PLAN.md](PHASE-PLAN.md) on all six routes. In `normal`, `aggressive` and `safe`, measured on 1×1M, one is narrowly missed: The first token after an image takes 0.81 to 0.82 of the reference time, the target is 0.8. The user accepted this on 2026-12-27. Without DFlash2 the values are in [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §21; they are from Phase 5 and not measured again.
+
+**With the N-gram table in RAM** (`PLE_PLACEMENT=ram` on both sides), 1×1M in `fast`, the port started with launcher and image, median of six runs per side: 6 257 / 419.9 at 4 096/128 against the reference's 6 157 / 422.2, and 5 685 / 411.9 at 32 768/512 against 5 644 / 415.6. All host targets are reached, the last value narrowly (0.991, target 0.99). The port from the build tree had 0.985 there; the reason is one more draft step in one of six rounds ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §18).
 
 ## 2 × RTX 2080 Ti (TP2)
 

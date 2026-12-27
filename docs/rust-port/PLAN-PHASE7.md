@@ -10,7 +10,7 @@ As of: 2026-12-27. The user approved the plan with all six proposals on 2026-12-
 
 The line references come from my own reading; building block 1 checked them. Whatever is only inferred is marked "inferred".
 
-**State:** building blocks 1 to 6 are finished ([FINDINGS-PHASE7.md](FINDINGS-PHASE7.md)), the launcher is described in [LAUNCHER.md](LAUNCHER.md).
+**State:** building blocks 1 to 8 are finished; the acceptance is in [FINDINGS-PHASE7.md](FINDINGS-PHASE7.md) §19, the launcher is described in [LAUNCHER.md](LAUNCHER.md).
 
 ## 1. Scope
 
@@ -162,7 +162,7 @@ Everything runs on 2 × 2080 Ti. The two T10 profiles stay "not validated on 2 �
 
 ## 8. Questions for approval and decisions
 
-On 2026-12-27 the user decided all six questions as proposed. The speed measurement of building block 7 at 260 W still needs its own approval.
+On 2026-12-27 the user decided all six questions as proposed. The speed measurement of building block 7 at 260 W got its own approval on the same day.
 
 1. **Form.** Proposal: a program of its own in Rust, `rustport-launcher`, next to the unchanged `launcher.sh`. The alternative, a switch in `launcher.sh`, would be less work, but would keep Python on the host and change an upstream file.
 2. **Runtime image.** Proposal: an own image without Python, built locally, not published. The alternative is to keep running in the reference image: no work, but Python and 36 GB stay.
