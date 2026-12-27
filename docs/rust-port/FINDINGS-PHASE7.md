@@ -3,7 +3,7 @@
 
 # Findings phase 7 – launcher, runtime image
 
-As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
+As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6, building block 3 (runtime image) in §7 to §9, building block 4 (start and operation) in §10 to §12. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
 
 ## 1. Line references of the plan
 
@@ -128,3 +128,46 @@ The test translates the reference's command line into the port's, flag by flag. 
 - The tests of `vllm-sys` for the kernel libraries (15, on a card), those of `vllm-server` and `vllm-launcher`, clippy and fmt are green.
 
 **Faults that I put in on purpose were all found:** a wrong SHA-256 in `libraries.txt` (the build stops); a changed kernel list, Python, a shell and a further file in the image; another library in place of one of the port's (the server ends and names it); a changed system library in the running container.
+
+## 10. Start and operation against the reference
+
+Taken over from `launch_server`, `wait_for_ready` and `smoke_test`: the checks before the start, a log file per start, the container in the background, `/health` with a time limit, the same test chat, the same kind of messages, 130 after Ctrl-C.
+
+| | Reference | Port |
+|---|---|---|
+| Stopping without the menu | not possible | `--stop`, `--status` |
+| What belongs to the launcher | files with process and container in `LOG_DIR` | labels on the container; no files |
+| A server is running already | asks in the menu; without questions it replaces the one with the same model name | asks in the guided start, else refuses |
+| Signs of a failed start | texts in the log such as `RuntimeError`, or the process is gone | the container has ended: the port's server does not go on after an error at startup |
+| KV cache against the number of requests | read from the log after the start | the server checks it before it answers |
+| Test chat with `VLLM_API_KEY` | sends no key, so its own server refuses it (read from the code, not run) | sends the key |
+| Test chat | takes any answer | also compares the model's name, in case another server has the port |
+| Memory of the cards | warns of programs with a desktop | says how much is in use, whoever uses it |
+| Menu, benchmark after the start, disk KV cache | there | not taken over (decisions 3 and 6 of the plan) |
+
+- **Two dependencies suffice:** `serde_json` and `tokio` (for the signals), both in `Cargo.lock` before. The HTTP requests are a few lines on a TCP connection. The program has 12 MB and needs no library of the host.
+- **Links in a model directory** that lead elsewhere, as in the cache of `huggingface_hub`, are followed: the directories they lead to are mounted, too. A test covers this; no such checkpoint was at hand.
+- **Ctrl-C reaches the launcher only,** because its `docker` calls have a process group of their own. Otherwise the `docker` call that is running would end, too.
+
+## 11. Checks on ki-rig
+
+With 1×1M in `fast` unless noted, port 8011, after every case no container left and 0 MiB in use on both cards:
+
+| Case | Result |
+|---|---|
+| start, `--status`, second start, `--stop` | answers after 19 s; shown; refused; stopped in 1.4 s with exit code 0 |
+| the cards as `1,0`, `lan`, with an API key | answers; without the key 401; the key is neither in the log nor in a command line |
+| 4×262K (KV cache too small) | the server ends with 1; the launcher shows its message (876 596 of 1 048 576 tokens) |
+| Ctrl-C and SIGTERM after 5 s | container removed, 130 and 143 |
+| `START_TIMEOUT=4` | "no answer after START_TIMEOUT=4 s", 1 |
+| container killed from outside while starting | "the server ended with exit code 137", 1 |
+| launcher killed with SIGKILL while starting | `--status` shows the server, `--stop` ends it |
+| another program holds 3.3 GB of card 0 | a note before the start; the server ends with "CUDA out of memory", 1 |
+| wrong directory, port in use, unknown image, `LOG_DIR` that cannot be made, no Docker | refused, 1, no container made |
+| guided start in a terminal | 3×300K in `fast`; then replaced by 1×1M in `safe` without drafts; "no" and Ctrl-C change nothing |
+
+Other profiles and modes, and the comparison of the answers, are building block 6.
+
+## 12. Tests without cards
+
+`tests/launch.rs` starts with a `docker` that is a shell script and a server of the test: start, status and stop; the server ends, does not answer, answers nothing or with another model; `docker start` fails; image missing; port in use; an old container; a real SIGINT. Each failed start must leave no container. Together with those for the guided start they take about 2 seconds.

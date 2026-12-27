@@ -26,7 +26,7 @@ What the server can do:
 
 It rejects beam search and everything that would have to enforce a grammar with HTTP 400 (§16.5), likewise videos and other image formats (§18.5).
 
-The launcher that reads `profiles/` is in the making (**Phase 7**, plan in [PLAN-PHASE7.md](PLAN-PHASE7.md)): it derives and shows the settings ([LAUNCHER.md](LAUNCHER.md)), but does not start the server yet. The runtime image without Python exists ([README](../../rust/README.md#the-runtime-image)). The port reads the rows of the N-gram table from the file (`PLE_PLACEMENT=ssd`); it cannot hold the table in RAM (`ram`) yet.
+**Phase 7** is in the making ([PLAN-PHASE7.md](PLAN-PHASE7.md)). The launcher that reads `profiles/` starts and stops the server in a runtime image without Python ([LAUNCHER.md](LAUNCHER.md), [README](../../rust/README.md#the-runtime-image)). Its runs over all profiles and modes and the parity through it are still to come. The port reads the rows of the N-gram table from the file (`PLE_PLACEMENT=ssd`); it cannot hold the table in RAM (`ram`) yet.
 
 ## Speed
 

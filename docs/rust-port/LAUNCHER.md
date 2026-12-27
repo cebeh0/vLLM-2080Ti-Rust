@@ -3,17 +3,40 @@
 
 # The launcher of the port
 
-`rustport-launcher` takes the settings of the reference's `launcher.sh` under their names and derives the command line of `rustport-server` from them. It reads the same files in `profiles/`. It needs neither Python nor libtorch, only `nvidia-smi`.
-
-**So far it only shows the settings** (`--print-config`, `DRY_RUN=1`). Starting and stopping the server follow with building block 4 of [PLAN-PHASE7.md](PLAN-PHASE7.md).
+`rustport-launcher` takes the settings of the reference's `launcher.sh` under their names, reads the same files in `profiles/`, starts `rustport-server` in the runtime image and returns when it answers. It needs Docker with the NVIDIA runtime and `nvidia-smi`, but neither Python nor libtorch.
 
 ```bash
+# The launcher and the image, once. It is linked statically and runs on the host.
 rust/scripts/cargo-in-reference.sh rustc -p vllm-launcher --release --bin rustport-launcher -- -C target-feature=+crt-static
+rust/image/build.sh
 
-rust/target/release/rustport-launcher --print-config \
+rust/target/release/rustport-launcher \
     --model-dir …/Qwen4-35B-A3B-NVFP4 --speculative-model …/Qwen4-35B-A3B-Dflash2 \
     --profile 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image
+rust/target/release/rustport-launcher --status
+rust/target/release/rustport-launcher --stop
 ```
+
+## Starting and stopping
+
+**Before the start** the launcher checks the directories, the checkpoint, the draft model, the cards, the image and whether the port is free. It says how much memory other programs hold on the cards.
+
+**The start** makes a container `rustport-PORT` in the background, writes what the server says to `LOG_DIR/rustport-MODEL-TIME.log`, waits for `/health` and sends a test chat (`SKIP_STARTUP_SMOKE=1` leaves it out). Then it shows the addresses and ends with 0. The server goes on.
+
+**If the start fails** it shows why and the last lines of the log, removes the container and ends with 1. Reasons are, for example, a server that ends or does not answer within `START_TIMEOUT` seconds. The log stays. Ctrl-C and SIGTERM do the same and end with 130 and 143.
+
+- **A KV cache that is too small** for all requests at full length ends the start, as in the reference. The server's message names its option `--allow-tight-kv`; the launcher does not have it.
+- **`--status`** shows the launcher's servers, running or ended. It ends with 0 if there is one and all of them answer, else with 1.
+- **`--stop`** ends the server (after 10 seconds by force) and removes its container. If several run, `--port` chooses one. It touches only containers with the launcher's label. With nothing to stop it ends with 0.
+- **If a server runs on the same port or cards,** a start is refused. The guided start asks whether to replace it.
+- **After a restart of the machine** the server does not come back by itself. The next start on the same port removes the old container.
+- **`--image NAME`** or `RUSTPORT_RUNTIME_IMAGE` takes another image than `rustport:VERSION`.
+
+**Guided start:** without any option and in a terminal, the launcher asks for checkpoint, draft model, profile and mode, shows the settings and asks whether to start. It offers only the port's profiles that fit the checkpoint. Variables of the environment are the suggestions; all other settings have their defaults or come from the environment.
+
+**The container** runs as the user who starts it, without further rights and with a read-only file system. It sees the two cards only, and the models read-only. The network is the host's: with `SERVICE_SCOPE=local` the server answers this machine only.
+
+**With `VLLM_API_KEY`** the test chat sends the key. It is handed to Docker by name, so it is neither in the command line nor in the log. `docker inspect` shows it to everybody who may use Docker.
 
 ## How settings are given
 
@@ -93,6 +116,8 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `NON_INTERACTIVE` | `1`: ask nothing; any option sets it, too | `0` | option |
 | `PRINT_CONFIG` | `1`: show the settings, start nothing | `0` | option |
 | `DRY_RUN` | the same | `0` | `--set` |
+| `SKIP_STARTUP_SMOKE` | `1`: no test chat after the start | `0` | `--set` |
+| `LOG_TAIL_LINES` | lines of the log to show after a failed start | `120` | `--set` |
 
 ### Handed to the server
 
@@ -192,4 +217,4 @@ The port behaves like this anyway. The launcher accepts the value and refuses an
 | `VLLM_COMPILE_PREWARM` | the kernels are built beforehand |
 | `VLLM_TURBOQUANT_SPEC_DECODE_CHUNK_SIZE` | the port has no counterpart to this model |
 
-The variables of the reference for downloads (`HF_…`), for its menu and for its container (`VLLM_DOCKER_…`) are not settings of the port.
+The variables of the reference for downloads (`HF_…`), for its menu and for its container (`VLLM_DOCKER_…`) are not settings of the port. `RUSTPORT_RUNTIME_IMAGE` is one of the port only.

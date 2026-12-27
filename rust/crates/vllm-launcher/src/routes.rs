@@ -17,6 +17,8 @@ pub struct Route {
     pub max_model_len: i64,
     pub max_batched_tokens: i64,
     pub max_num_seqs: usize,
+    /// Where it was found not to start with drafts, for the guided start.
+    pub limits: &'static str,
 }
 
 const FP8_KV_1X: Route = Route {
@@ -28,6 +30,7 @@ const FP8_KV_1X: Route = Route {
     max_model_len: 1_048_576,
     max_batched_tokens: 4096,
     max_num_seqs: 1,
+    limits: "",
 };
 
 pub const ROUTES: [Route; 6] = [
@@ -37,6 +40,7 @@ pub const ROUTES: [Route; 6] = [
         profile: "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image.env",
         max_model_len: 524_288,
         max_num_seqs: 2,
+        limits: "on 2 x 2080 Ti only in safe and fast: else the KV cache is too small",
         ..FP8_KV_1X
     },
     Route {
@@ -51,6 +55,7 @@ pub const ROUTES: [Route; 6] = [
         profile: "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image.env",
         max_model_len: 262_144,
         max_num_seqs: 4,
+        limits: "not on 2 x 2080 Ti: the KV cache is too small",
         ..FP8_KV_1X
     },
     Route {

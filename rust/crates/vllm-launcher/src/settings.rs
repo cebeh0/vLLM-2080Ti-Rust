@@ -79,6 +79,10 @@ pub struct Settings {
     pub environment: Vec<(&'static str, String)>,
     pub start_timeout: u64,
     pub log_dir: PathBuf,
+    /// Lines of the log to show after a failure.
+    pub log_tail_lines: usize,
+    /// Whether the start ends with a chat.
+    pub smoke_test: bool,
     /// What the user should know and is no error.
     pub notes: Vec<String>,
 }
@@ -183,6 +187,12 @@ fn is_count(text: &str) -> bool {
     text.parse::<u64>().is_ok_and(|n| n > 0) && !text.starts_with(['0', '+'])
 }
 
+/// The directory with the profiles.
+pub fn profile_dir(options: &Options, home: &Path) -> PathBuf {
+    let given = options.value("PROFILE_DIR").filter(|dir| !dir.is_empty());
+    given.map_or_else(|| home.join("profiles"), PathBuf::from)
+}
+
 impl Settings {
     /// Derives the settings, or says everything that is wrong with them.
     /// `home` is the directory with `profiles/`.
@@ -190,7 +200,7 @@ impl Settings {
         let one = |problem: String| vec![problem];
         let given = |name: &str| options.value(name).filter(|value| !value.is_empty());
 
-        let profile_dir = given("PROFILE_DIR").map_or_else(|| home.join("profiles"), PathBuf::from);
+        let profile_dir = profile_dir(options, home);
         let (name, file) = match (given("PROFILE_FILE"), given("PROFILE")) {
             (Some(file), _) => {
                 let path = PathBuf::from(file);
@@ -294,6 +304,14 @@ impl Settings {
         let prompt_tokens_details = values.on("ENABLE_PROMPT_TOKENS_DETAILS", true);
         let disable_log_stats = values.on_exactly("DISABLE_LOG_STATS", mode != "safe");
         let log_dir = values.directory("LOG_DIR");
+        // `show_logs`; after a failure the reference always shows 120.
+        let log_tail_lines = values.number(
+            "LOG_TAIL_LINES",
+            120,
+            "not a number of lines",
+            |_: usize| true,
+        );
+        let smoke_test = !values.on_exactly("SKIP_STARTUP_SMOKE", false);
 
         let mut notes = Vec::new();
         if draft.is_none() && values.text("SPECULATIVE_MODEL").is_some() {
@@ -347,6 +365,8 @@ impl Settings {
                 environment,
                 start_timeout,
                 log_dir: log_dir.unwrap_or_else(|| home.join("run-logs")),
+                log_tail_lines,
+                smoke_test,
                 notes,
                 model_dir,
                 draft,

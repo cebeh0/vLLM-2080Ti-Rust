@@ -68,6 +68,19 @@ impl Cards {
         })
     }
 
+    /// What other programs hold of the cards' memory now, in MiB: index and
+    /// amount of each card with more than a driver needs.
+    pub fn in_use(cards: &[Card]) -> Vec<(u32, u64)> {
+        let mut command = Command::new("nvidia-smi");
+        command.args([
+            "--query-gpu=uuid,memory.used",
+            "--format=csv,noheader,nounits",
+        ]);
+        let said = command.stdin(Stdio::null()).output();
+        let said = said.map(|done| done.stdout).unwrap_or_default();
+        in_use(cards, &String::from_utf8_lossy(&said))
+    }
+
     pub fn get(&self, index: u32) -> Option<&Card> {
         self.cards.iter().find(|card| card.index == index)
     }
@@ -84,6 +97,16 @@ impl Cards {
                 })
             })
     }
+}
+
+fn in_use(cards: &[Card], list: &str) -> Vec<(u32, u64)> {
+    let lines = list.lines().filter_map(|line| line.split_once(','));
+    let used = lines.filter_map(|(uuid, mib)| {
+        let card = cards.iter().find(|card| card.uuid == uuid.trim())?;
+        let mib = mib.trim().parse().ok()?;
+        (mib > 64).then_some((card.index, mib))
+    });
+    used.collect()
 }
 
 /// The cells of a table of `nvidia-smi topo`, a row per card. The program
@@ -122,5 +145,7 @@ mod tests {
         let cards = Cards::parse(list, &[String::new(), String::new()]).unwrap();
         assert!(!cards.connected(0, 1));
         assert!(Cards::parse("0, GPU-a", &[String::new(), String::new()]).is_err());
+        let used = "GPU-b, 1200\nGPU-a, 11\nGPU-c, 9000\n";
+        assert_eq!(in_use(&cards.cards, used), [(1, 1200)]);
     }
 }

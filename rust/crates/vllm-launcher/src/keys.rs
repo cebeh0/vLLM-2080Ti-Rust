@@ -208,6 +208,8 @@ pub const KEYS: &[Key] = &[
     key("NON_INTERACTIVE", Used),
     key("PRINT_CONFIG", Used),
     key("DRY_RUN", Used),
+    key("SKIP_STARTUP_SMOKE", Used),
+    key("LOG_TAIL_LINES", Used),
     key("SKIP_MM_PROFILING", Used).switch(),
     key(
         "LANGUAGE_MODEL_ONLY",

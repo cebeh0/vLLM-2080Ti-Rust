@@ -10,8 +10,10 @@ use std::collections::BTreeMap;
 use crate::keys::{self, KEYS};
 
 pub const USAGE: &str = "usage: rustport-launcher [OPTION...]
+       rustport-launcher --status | --stop [--port PORT]
 
-Starts the server on a profile of profiles/. Settings have the names of launcher.sh; each is an
+Starts the server on a profile of profiles/ and returns when it answers. Without options it asks
+for the most important ones. Settings have the names of launcher.sh; each is an
 option (--gpu-util 0.9), a variable of the environment (GPU_UTIL=0.9) or in the profile. An
 option goes before the environment, the environment before the profile.
 
@@ -23,8 +25,12 @@ option goes before the environment, the environment before the profile.
   --tp-size 2
   --port 8000              --service-scope lan answers other machines, too
   --set KEY=VALUE          any setting; --unset KEY takes one back, also the profile's
-  --print-config           shows the settings and the server's command line, starts nothing
+  --print-config           shows the settings and the container's command line, starts nothing
   --non-interactive        asks nothing
+  --image NAME             the runtime image, instead of the variable RUSTPORT_RUNTIME_IMAGE
+
+  --status                 shows the launcher's servers; exit code 0 if they answer
+  --stop                   stops the launcher's server and removes its container
 
 docs/rust-port/LAUNCHER.md has the list of all settings.";
 
@@ -39,10 +45,25 @@ pub enum Given {
     TakenBack,
 }
 
+/// What to do.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Action {
+    #[default]
+    Start,
+    Help,
+    Status,
+    Stop,
+}
+
+/// Names the runtime image.
+const IMAGE_VARIABLE: &str = "RUSTPORT_RUNTIME_IMAGE";
+
 #[derive(Debug, Clone, Default)]
 pub struct Options {
+    pub action: Action,
     pub given: BTreeMap<&'static str, Given>,
-    pub help: bool,
+    /// Another runtime image than the launcher's own.
+    pub image: Option<String>,
     /// `VLLM_...` variables of the environment the port does not know. The
     /// reference hands all of them to the server.
     pub unknown_variables: Vec<String>,
@@ -66,7 +87,13 @@ impl Options {
                 _ => (arg.as_str(), None),
             };
             match (flag, inline) {
-                ("-h" | "--help", None) => options.help = true,
+                ("-h" | "--help", None) => options.action = Action::Help,
+                ("--status", None) => options.action = Action::Status,
+                ("--stop", None) => options.action = Action::Stop,
+                ("--image", inline) => {
+                    let name = inline.or_else(|| args.next());
+                    options.image = Some(name.ok_or("Option --image expects a value.")?);
+                }
                 ("--non-interactive", None) => {}
                 ("--print-config", None) => options.give("PRINT_CONFIG", "1".into()),
                 ("--set", inline) => {
@@ -96,7 +123,17 @@ impl Options {
                 (other, _) => return Err(format!("Unknown positional argument: {other}")),
             }
         }
+        if matches!(options.action, Action::Status | Action::Stop) {
+            let mut others = options.given.keys();
+            if let Some(name) = others.find(|name| !matches!(**name, "PORT" | "NON_INTERACTIVE")) {
+                return Err(format!("--status and --stop take only --port, not {name}"));
+            }
+        }
         for (name, value) in environment {
+            if name == IMAGE_VARIABLE && !value.is_empty() {
+                options.image.get_or_insert(value);
+                continue;
+            }
             match keys::find(&name) {
                 Some(key) => {
                     let given = if value.is_empty() {

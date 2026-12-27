@@ -18,7 +18,7 @@ Plan and architecture are in [`docs/rust-port/`](../docs/rust-port/), above all 
 | `vllm-text` | The text side of the server: tokenizer, chat encoding of Qwen4, length check of the prompts, detokenizer with stop strings, logprobs and `usage` in the format of the API, parsers for reasoning and tool calls. CPU only. |
 | `vllm-media` | The images of a request: loading from `data:`, `http` and `https` URLs, decoders for PNG, JPEG, WebP, GIF and BMP, scaling and patches like the checkpoint's image processor. CPU only. |
 | `vllm-server` | The HTTP server on axum: validation of the requests, the OpenAI routes with and without streaming, `/tokenize`, `/metrics`, the program `rustport-server`. |
-| `vllm-launcher` | The launcher `rustport-launcher`: settings, profiles, the server's command line. Depends on none of the others. |
+| `vllm-launcher` | The launcher `rustport-launcher`: settings, profiles, starting and stopping the server's container. Depends on none of the others. |
 
 `vllm-sys` loads vLLM `_C`, `_moe_C` and the Humming launcher from the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`. Python is not needed for this. A library is loaded only if its SHA-256 matches the value in `src/library.rs`.
 
@@ -92,6 +92,17 @@ The server switches on the expandable segments of the memory allocator on its ow
 
 `--help` lists all switches. SIGTERM or Ctrl-C stops the server.
 
+## The launcher
+
+`rustport-launcher` starts the server in the runtime image from a file in `profiles/`, waits until it answers, and stops it again. Without options it asks for checkpoint, draft model, profile and mode. All settings: [`LAUNCHER.md`](../docs/rust-port/LAUNCHER.md).
+
+```bash
+rust/scripts/cargo-in-reference.sh rustc -p vllm-launcher --release --bin rustport-launcher -- -C target-feature=+crt-static
+rust/target/release/rustport-launcher --model-dir "$MODEL" --speculative-model "$DRAFT" \
+    --profile 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image
+rust/target/release/rustport-launcher --stop
+```
+
 ## The runtime image
 
 `image/build.sh` builds `rustport:<version>`: the server, its libraries and the kernels of the six routes in an image without a base, so without Python, compiler and shell. Everything comes from the reference image and from the build; nothing is downloaded. **It holds NVIDIA's CUDA libraries: it is for your own machine, do not publish it.**
@@ -104,7 +115,7 @@ rust/image/build.sh ~/rustport/kernels
 
 The first build takes a few minutes. After a change to the server only its layer is new. The image has about 4 GB; Docker shows more because it keeps the compressed layers, too.
 
-`RUSTPORT_LIBRARIES` and `RUSTPORT_KERNELS` tell the server where its libraries and kernels are; the image sets both. `--route` then finds its kernels by itself. The checkpoint is mounted:
+`RUSTPORT_LIBRARIES` and `RUSTPORT_KERNELS` tell the server where its libraries and kernels are; the image sets both. `--route` then finds its kernels by itself. The checkpoint is mounted; the launcher does this, by hand it is:
 
 ```bash
 docker run --rm --init --network host --ipc=host --gpus '"device=0,1"' --user "$(id -u):$(id -g)" \

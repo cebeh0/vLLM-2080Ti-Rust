@@ -11,9 +11,15 @@
 //! one value the port has anyway, or it is refused. None is dropped without
 //! a word.
 
+pub mod cancel;
 pub mod cards;
 pub mod checkpoint;
+pub mod container;
+pub mod docker;
+pub mod guided;
+pub mod http;
 pub mod keys;
+pub mod launch;
 pub mod options;
 pub mod profile;
 pub mod routes;
