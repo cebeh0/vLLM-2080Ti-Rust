@@ -3,7 +3,7 @@
 
 # Phase 7 – launcher, runtime image, documentation: plan
 
-As of: 2026-12-27. **Draft, not approved.** The questions for approval are in section 8. The plan was written without GPU runs. It is based on:
+As of: 2026-12-27. The user approved the plan with all six proposals on 2026-12-27 (section 8). It was written without GPU runs. It is based on:
 - `launcher.sh` (7 220 lines, 252 functions), `tools/docker_runtime.sh`, `tools/ple_placement.py`, `tools/recommend_gpu_topology.py` and `profiles/` at the tag `v0.3.5-post8`. The working tree is newer and does not count;
 - the server's command line (`rust/crates/vllm-server/src/args.rs`) and its route table (`rust/crates/vllm-runner/src/route.rs`);
 - the libraries, kernels and images on ki-rig, read without a GPU.
@@ -131,7 +131,7 @@ Every building block ends with green tests and its own commits.
 2. **Settings:** the crate, options, environment, profiles, derived values, `--print-config`. Test against the recordings of building block 1; all 76 profiles: 6 accepted, 70 refused with a reason.
 3. **Runtime image:** build script, paths at run time, start without Python. Check that the container has no Python and that the server loads only libraries whose SHA-256 is known.
 4. **Start and operation:** section 3.3 with `--status` and `--stop`. Tests of the error cases: wrong directory, occupied port, too small KV cache, server that ends during startup, Ctrl-C.
-5. **`PLE_PLACEMENT`** (question 5): `ram` and `auto` as in the reference, bitwise the same rows as from the file.
+5. **`PLE_PLACEMENT`** (decision on question 5): `ram` and `auto` as in the reference, bitwise the same rows as from the file.
 6. **Runs on ki-rig through the launcher:** every profile in every mode either starts and answers or is refused with the reason from section 2.5. On 1×1M the parity set up to 2 048 tokens against the existing recordings in all modes, on the other five profiles in `fast`. 4×262K does not start as shipped, so its set runs with `--allow-tight-kv` past the launcher.
 7. **Speed in the new image:** short comparison with the build tree, to show that the image costs nothing; with `ram` against the reference with `ram`. At 260 W, only after approval.
 8. **Documentation and acceptance:** quick start, all options, limits, building the image; STATUS.
@@ -158,7 +158,9 @@ Everything runs on 2 × 2080 Ti. The two T10 profiles stay "not validated on 2 �
 4. **Disk space on ki-rig:** 111 GB are free. The new image needs about 5 GB, inferred from the sizes in section 2.3.
 5. **Derived values depend on the order** in which the reference sets them. The recordings of building block 1 cover this, but only for the overrides that I choose.
 
-## 8. Questions for approval
+## 8. Questions for approval and decisions
+
+On 2026-12-27 the user decided all six questions as proposed. The speed measurement of building block 7 at 260 W still needs its own approval.
 
 1. **Form.** Proposal: a program of its own in Rust, `rustport-launcher`, next to the unchanged `launcher.sh`. The alternative, a switch in `launcher.sh`, would be less work, but would keep Python on the host and change an upstream file.
 2. **Runtime image.** Proposal: an own image without Python, built locally, not published. The alternative is to keep running in the reference image: no work, but Python and 36 GB stay.
