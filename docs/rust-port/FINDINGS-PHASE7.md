@@ -3,7 +3,7 @@
 
 # Findings phase 7 – launcher, runtime image
 
-As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6, building block 3 (runtime image) in §7 to §9, building block 4 (start and operation) in §10 to §12, building block 5 (N-gram table in RAM) in §13. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
+As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6, building block 3 (runtime image) in §7 to §9, building block 4 (start and operation) in §10 to §12, building block 5 (N-gram table in RAM) in §13, building block 6 (all profiles and modes, parity through launcher and image) in §14 to §16. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
 
 ## 1. Line references of the plan
 
@@ -167,7 +167,7 @@ With 1×1M in `fast` unless noted, port 8011, after every case no container left
 | wrong directory, port in use, unknown image, `LOG_DIR` that cannot be made, no Docker | refused, 1, no container made |
 | guided start in a terminal | 3×300K in `fast`; then replaced by 1×1M in `safe` without drafts; "no" and Ctrl-C change nothing |
 
-Other profiles and modes, and the comparison of the answers, are building block 6.
+Other profiles and modes are in §14, the comparison of the answers in §15.
 
 ## 12. Tests without cards
 
@@ -224,3 +224,68 @@ Other profiles and modes, and the comparison of the answers, are building block 
 - **The disk decides the start time.** It is a SATA SSD with about 545 MB/s, and `ram` reads 43 GiB instead of 24. With the table in RAM, less is left for the page cache than the checkpoint has, so a second start reads part of it again. Loading the table beside the weights would not help. The reference needed 208 s for a start with `ram` (comparison run, page cache as the runs before left it).
 - **The KV cache gets a little smaller** on both sides, probably because the card needs page tables for the memory of the host (inferred).
 - Speed is not measured here; with `ram` that is part of building block 7.
+
+## 14. All profiles and modes through launcher and image
+
+**Every profile in every mode,** started with the launcher as shipped (`GPU_UTIL` of the profile, `PLE_PLACEMENT=auto`, which meant `ram` each time), test chat, `--stop`. The numbers are the tokens the KV cache holds in requests of full length; bold means refused:
+
+| Profile | needed | `safe` | `fast` | `normal` | `aggressive` |
+|---|---:|---:|---:|---:|---:|
+| 1×1M | 1 048 576 | 1 159 947 | 1 147 339 | 1 141 035 | 1 134 731 |
+| 2×524K | 1 048 576 | 1 067 922 | 1 054 379 | **1 042 772** | **1 036 968** |
+| 3×300K | 900 000 | 951 724 | 936 206 | 924 137 | 917 241 |
+| 4×262K | 1 048 576 | **920 008** | **874 926** | **886 614** | **878 265** |
+| INT4 1×420K | 420 000 | 1 325 044 | 1 313 893 | 1 306 460 | 1 302 743 |
+| NVFP4-KV 1×208K | 208 896 | **refused** | 208 896 | **refused** | **refused** |
+
+- **15 of 24 start and answer,** 41 to 88 s after the command, test chat included, with the table in RAM. Each ended with exit code 0 after `--stop`.
+- **Six are refused by the server because the KV cache is too small,** after 49 to 83 s, with both numbers in the message. These are the ones Phase 6 had measured ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §22.4). The table in RAM changes none of them. On 2×524K, 0.6 % (`normal`) and 1.1 % (`aggressive`) are missing.
+- **Three are refused by the launcher before the start:** NVFP4-KV runs only in `fast` with drafts, as in the reference.
+- **The reference refuses more** on the same cards: 2×524K in all modes and 3×300K in `normal` and `aggressive` ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §4).
+- **After each of the 24** no container was left and both cards had 0 MiB in use.
+
+## 15. Parity through launcher and image
+
+HTTP runs as in Phase 6 with DFlash2 (`run_http.sh launcher`), compared with the reference's recordings of the same profile and mode. The KV cache had the size the server measures, not the 399 or 510 blocks of Phase 6, and the table was in RAM. The recordings read it from the file.
+
+| Profile, mode | Texts up to 2 048 tokens | Images up to 2 048 | Sampling with seed | Single requests, without / with images | Several image chats at once |
+|---|---|---|---|---|---|
+| 1×1M `fast` | 32/32 | 37/37 | 25/25 | 61/61, 27/27 | – |
+| 1×1M `normal` | 32/32 | 37/37 | 25/25 | 61/61, 27/27 | – |
+| 1×1M `aggressive` | 32/32 | 37/37 | 25/25 | 61/61, 27/27 | – |
+| 1×1M `safe` | 32/32 | 37/37 | 25/25 | 61/61, 27/27 | – |
+| 2×524K `fast` | 32/32 | 37/37 | 25/25 | 61/61, 27/27 | 32/32 |
+| 3×300K `fast` | 32/32 | 37/37 | 25/25 | 61/61, 27/27 | 32/32 |
+| 4×262K `fast` | 32/32 | 37/37 | 25/25 | 61/61, 27/27 | 32/32 |
+| NVFP4-KV `fast` | 32/32 | 40/40 | 25/25 | 61/61, 27/27 | – |
+
+Equal means: the same token ids, top logprobs and accepted drafts, bit for bit. The checks of the reference's launcher after the start (`launcher_checks.sh`) pass in the two runs with the full set, 1×1M and INT4 in `fast`. INT4 ran with `GPU_UTIL` 0.95 like its recordings. 4×262K does not start as shipped; it ran with `--allow-tight-kv` added to the launcher's own command line.
+
+**Where the reference scatters** (`spread.py` as in Phase 6: how often is the port farther from the runs of the reference than they are from each other):
+
+| Run, step | Port farthest | expected | p |
+|---|---:|---:|---:|
+| 1×1M `fast` above 2 048 tokens, prompts | 7 of 18 | 9.0 | 0.88 |
+| – prompts from the cache | 8 of 17 | 11.3 | 0.97 |
+| – images | 10 of 20 | 13.3 | 0.96 |
+| – images from the cache | 13 of 19 | 12.7 | 0.54 |
+| 2×524K `fast` above 2 048 tokens, several image chats at once | 4 of 5 | 2.5 | 0.19 |
+| 3×300K `fast`, the same | 3 of 5 | 2.5 | 0.50 |
+| 4×262K `fast`, the same | 2 of 5 | 2.5 | 0.81 |
+| INT4 `fast`, all lengths, prompts | 16 of 50 | 25.0 | > 0.99 |
+| – prompts from the cache | 9 of 17 | 8.5 | 0.50 |
+| – sampling | 14 of 25 | 12.5 | 0.35 |
+| – images | 33 of 57 | 28.5 | 0.15 |
+| – images from the cache | 12 of 19 | 9.5 | 0.18 |
+
+- **INT4** repeats itself at no length, in the reference either. Of the single requests, 2 of 61 and 1 of 27 differ from all three recordings; in Phase 6 it was 4 and 1, and a run of the reference set against three others gave 3 and 0 to 2.
+- **Several image chats at once** depend on what the image encoder has cached before ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §21.3, item 5). They therefore ran on servers of their own, like the recordings.
+- Not run here: the long prompts on the other profiles and modes, and several requests at once without images. Phase 6 has them with the same engine.
+
+## 16. Replacing a running server
+
+1×1M in `fast` runs with its table in RAM; 58.3 GiB of RAM were available before, 35.9 with the server. Then 3×300K in `fast` is started on the same port:
+
+- **Without a terminal** the launcher refuses with exit code 1 and names `--stop`. Its summary shows `auto (ssd)`, because beside the running server 32 GiB would not be left.
+- **In the guided start** it shows the running server and asks. After "y" it stops the old one (exit code 0), decides again and says "PLE placement now: auto (ram)". The new server holds the table in RAM and answers after 62 s.
+- `--stop` then leaves no container and 0 MiB on both cards.

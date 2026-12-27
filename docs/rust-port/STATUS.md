@@ -26,7 +26,7 @@ What the server can do:
 
 It rejects beam search and everything that would have to enforce a grammar with HTTP 400 (§16.5), likewise videos and other image formats (§18.5).
 
-**Phase 7** is in the making ([PLAN-PHASE7.md](PLAN-PHASE7.md)). The launcher that reads `profiles/` starts and stops the server in a runtime image without Python ([LAUNCHER.md](LAUNCHER.md), [README](../../rust/README.md#the-runtime-image)). Its runs over all profiles and modes and the parity through it are still to come. The N-gram table can lie in RAM (`PLE_PLACEMENT=ram`, and `auto` as in the reference) or stay in the file (`ssd`); up to 2 048 tokens the answers are bitwise the same ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §13).
+**Phase 7** is in the making ([PLAN-PHASE7.md](PLAN-PHASE7.md)). The launcher that reads `profiles/` starts and stops the server in a runtime image without Python ([LAUNCHER.md](LAUNCHER.md), [README](../../rust/README.md#the-runtime-image)). Of the six profiles in four modes, 15 combinations start and answer; the others are refused with the reason: 4×262K always and 2×524K in `normal` and `aggressive` because of the KV cache, NVFP4-KV outside `fast`. The answers through launcher and image are the same as in Phase 6: up to 2 048 tokens bitwise equal to the reference, INT4 within its spread ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §14, §15). Its speed in the new image is not measured yet. The N-gram table can lie in RAM (`PLE_PLACEMENT=ram`, and `auto` as in the reference) or stay in the file (`ssd`); up to 2 048 tokens the answers are bitwise the same ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §13).
 
 ## Speed
 

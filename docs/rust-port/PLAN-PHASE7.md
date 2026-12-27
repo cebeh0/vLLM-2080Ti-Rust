@@ -10,7 +10,7 @@ As of: 2026-12-27. The user approved the plan with all six proposals on 2026-12-
 
 The line references come from my own reading; building block 1 checked them. Whatever is only inferred is marked "inferred".
 
-**State:** building blocks 1 to 5 are finished ([FINDINGS-PHASE7.md](FINDINGS-PHASE7.md)), the launcher is described in [LAUNCHER.md](LAUNCHER.md).
+**State:** building blocks 1 to 6 are finished ([FINDINGS-PHASE7.md](FINDINGS-PHASE7.md)), the launcher is described in [LAUNCHER.md](LAUNCHER.md).
 
 ## 1. Scope
 
