@@ -364,6 +364,8 @@ The launcher's benchmark in tokens/s:
 
 ## 19. Acceptance
 
+The user accepted Phase 7 on 2026-12-27, knowing the values of §18 and the comparison with the original assignment in §20.
+
 The criteria from [PLAN-PHASE7](PLAN-PHASE7.md) §5 against the evidence:
 
 | Criterion | Result | Evidence |
