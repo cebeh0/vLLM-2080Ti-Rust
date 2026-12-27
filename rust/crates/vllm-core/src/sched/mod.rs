@@ -161,6 +161,9 @@ pub struct SchedulerTotals {
     /// Those of them that were found.
     pub prefix_cache_hits: usize,
     pub preemptions: usize,
+    /// Tokens of prompts that finished steps have computed. Not a metric of
+    /// the reference; the status page shows it.
+    pub prefill_tokens: usize,
     pub drafts: DraftTotals,
 }
 
@@ -917,10 +920,17 @@ impl Scheduler {
             let Some(req) = self.requests.get_mut(id) else {
                 continue;
             };
+            let computed = |req: &Request| {
+                let computed = req.num_computed_tokens;
+                let computed = computed.saturating_sub(req.num_in_flight_tokens);
+                computed.min(req.num_prompt_tokens())
+            };
+            let before = computed(req);
             req.num_in_flight_tokens = req
                 .num_in_flight_tokens
                 .checked_sub(*num_tokens_scheduled)
                 .ok_or_else(|| invalid(format!("{id}: more tokens back than in flight")))?;
+            self.totals.prefill_tokens += computed(req) - before;
             let mut stale = false;
             if req.num_stale_output_tokens > 0 {
                 stale = true;
