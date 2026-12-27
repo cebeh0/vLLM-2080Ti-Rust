@@ -5,7 +5,7 @@
 
 As of: 2026-12-27, Phase 7 after building blocks 1 to 8. All six profiles for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
 
-The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). Other model families are not part of the task. The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
+The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). The assignment named all documented routes; on 2026-12-19 the user chose this family first. The other 53 validated profiles of the tag (Inkling 2 Mini, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next) are not ported ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §20). The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
 
 ## Terms
 

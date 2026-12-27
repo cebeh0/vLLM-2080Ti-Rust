@@ -3,7 +3,7 @@
 
 # Findings phase 7 – launcher, runtime image
 
-As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6, building block 3 (runtime image) in §7 to §9, building block 4 (start and operation) in §10 to §12, building block 5 (N-gram table in RAM) in §13, building block 6 (all profiles and modes, parity through launcher and image) in §14 to §16, building block 7 (speed in the new image) in §18, building block 8 (quick start, acceptance) in §17 and §19. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
+As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6, building block 3 (runtime image) in §7 to §9, building block 4 (start and operation) in §10 to §12, building block 5 (N-gram table in RAM) in §13, building block 6 (all profiles and modes, parity through launcher and image) in §14 to §16, building block 7 (speed in the new image) in §18, building block 8 (quick start, acceptance) in §17 and §19. §20 compares the whole project with the original assignment. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
 
 ## 1. Line references of the plan
 
@@ -384,3 +384,29 @@ The criteria from [PLAN-PHASE7](PLAN-PHASE7.md) §5 against the evidence:
 - **4×262K does not start as shipped** on 2 × 2080 Ti, 2×524K only in `safe` and `fast`: the KV cache does not hold all requests at full length. The launcher or the server says so.
 - **Agreed for afterwards:** a status page, see [PHASE-PLAN.md](PHASE-PLAN.md).
 - The branches of the port are not pushed.
+
+## 20. The original assignment against the state
+
+§19 checks the criteria of Phase 7. This section checks the assignment of 2026-12-19 itself, with the decisions the user has taken since.
+
+| Goal of the assignment | State | Reason and evidence |
+|---|---|---|
+| Own runtime in Rust, no Python at run time | **met** | §9, §17. Building the kernels still needs Python in the reference image (deviation A5 of [PHASE-PLAN.md](PHASE-PLAN.md)) |
+| Same results as the reference on the validated routes | **met on 6 of 12 Qwen4 profiles**, two of them on 2080 Ti instead of T10 | up to 2 048 tokens bitwise, above that and for INT4 within the reference's own spread (deviation A6), [STATUS.md](STATUS.md) |
+| At least 300 % of the reference's throughput | **not met, replaced on 2026-12-19** | with the same kernels at most 1.09 times is possible in decode, measured ([INVENTORY.md](INVENTORY.md)). New goal: level with the reference, since 2026-12-23 at most 1 % below, plus the host targets |
+| – level with the reference | **met**, in `fast` the decode is 0.1 to 0.9 % below, the prefill 0.6 % below to 1.6 % above | [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24.3, §18. In `normal` the decode is 1.32 to 1.37 times as fast, in `safe` 3.35 to 3.42 times |
+| – host targets | **met**, except for the first token after an image outside `fast`: 0.81 to 0.82 instead of 0.8, accepted on 2026-12-27 | [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24.7 |
+| HTTP server: chat, completions, streaming, models, health | **met** | [FINDINGS-PHASE5](FINDINGS-PHASE5.md) |
+| Scheduler, continuous batching, tokenizer, chat templates, sampling, stop criteria | **met** | [FINDINGS-PHASE5](FINDINGS-PHASE5.md), [FINDINGS-PHASE3](FINDINGS-PHASE3.md) |
+| The models documented in the README | **12 of 65 profiles** of the tag in scope, 6 validated | the user chose Qwen4-35B-A3B first; the others were neither started nor dropped by a decision |
+| Weights FP8, NVFP4, INT4 | **NVFP4 and INT4 met; FP8 built, not validated** | the FP8 profiles need four cards, the checkpoint was not downloaded |
+| KV cache with FP8 and INT8 (TurboQuant) | **FP8 met, TurboQuant not built** | no Qwen4 profile uses it; five profiles of Qwen3.8-27B do. In addition the port has NVFP4 KV |
+| Tensor parallelism over 2 and 4 cards | **2 met; 4 built, not validated and not startable** | simulated on two cards only; server and launcher have no route for four cards (part E of Phase 6) |
+| Speculative decoding MTP/DFlash2 where the reference uses it | **DFlash2 met, MTP not built** | all Qwen4 profiles use DFlash2; MTP belongs to 13 profiles of Qwen3.8-27B |
+| Launcher with four modes and the six variables | **met**, `TP_SIZE` only with 2 | [LAUNCHER.md](LAUNCHER.md) |
+| Migration of `build.sh` and `launcher.sh` | **replaced** by programs of the port; both files are unchanged | decisions 1 and 2 of [PLAN-PHASE7](PLAN-PHASE7.md) §8 |
+| Kernels stay CUDA/C++, Triton kernels not replaced silently | **met**: built ahead of time from the reference's own sources | [ARCHITECTURE.md](ARCHITECTURE.md), `rust/kernels-aot` |
+| `unsafe` only in the FFI layer, with SAFETY comments | **met**: none outside `vllm-sys`; clippy denies blocks without a comment | search on 2026-12-27 |
+| Phase 2 on a single card | **replaced** by two cards: the model does not fit on one | deviation A1 |
+
+**So the project as decided since 2026-12-19 is complete for Qwen4 on two cards. The assignment as first written is not:** missing are the other model families with MTP and TurboQuant, a validated run on four cards, FP8 weights with a real checkpoint and any run on a T10.

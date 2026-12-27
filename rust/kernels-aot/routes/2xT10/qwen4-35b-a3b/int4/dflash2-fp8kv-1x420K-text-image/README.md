@@ -1,3 +1,6 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive), based on upstream vLLM (github.com/vllm-project/vllm). -->
+
 # Kernel recipe: 2xT10 / qwen4-35b-a3b / int4 / dflash2-fp8kv-1x420K-text-image
 
 Route: profile `profiles/2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image.env`
