@@ -32,7 +32,7 @@ The basis is the reference `fast` on `ki-rig` at 260 W (run `r1-baseline-fast`).
 | Decode tok/s (4K/128, 32K/512) | 416.5 / 408.8 | ≥ reference |
 | Prefill tok/s (4K/128, 32K/512) | 6 545 / 5 769 | ≥ reference |
 | TTFT text (4K) | 0.626 s | ≤ reference |
-| TTFT image (448 × 224) | 0.406 s (`r1`) / 0.532 s (`r6`), n = 1 per run | ≤ 0.8 × reference, measured as the median over several repetitions of both sides |
+| TTFT image (448 × 224) | 0.406 s (`r1`) / 0.532 s (`r6`), n = 1 per run | ≤ 0.8 × reference, measured as the median over several repetitions of both sides. In `normal`, `aggressive` and `safe` with DFlash2 the user accepted 0.81 to 0.82 on 2026-12-27 ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §24.4) |
 | Server CPU per generated token (128/2048) | 7.04 ms (≈ 3 cores permanently busy) | ≤ 0.5 × reference |
 | Startup time to `/health`, warm cache | 167 s | ≤ 0.8 × reference |
 | Startup time to `/health`, cold cache | 387 s (measured only with Python trace, run `r2`; measure anew without trace) | equal to the warm value, because there is no JIT |
@@ -118,7 +118,9 @@ Plan approved on 2026-12-21, with all proposals: [PLAN-PHASE5.md](PLAN-PHASE5.md
 
 ### Phase 6 – spec decode, CUDA graphs, start modes
 
-Plan approved on 2026-12-23, with all proposals: [PLAN-PHASE6.md](PLAN-PHASE6.md). Part A (DFlash2 in `safe`), part B (`fast`), part C (`normal`, `aggressive`), part D (wrap-up for two cards), part E (TP4 with DCP2, only at the user's request). Findings: [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), building blocks 1 to 19 are done; acceptance in section 25. Part E is not started.
+Completed for two cards on 2026-12-27. Acceptance and carry-over into Phase 7: [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), section 25. Part E (TP4 with DCP2) is not started.
+
+Plan approved on 2026-12-23, with all proposals: [PLAN-PHASE6.md](PLAN-PHASE6.md). Part A (DFlash2 in `safe`), part B (`fast`), part C (`normal`, `aggressive`), part D (wrap-up for two cards), part E (TP4 with DCP2, only at the user's request). Findings: [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), building blocks 1 to 19 are done.
 
 - DFlash2 (n=7), graphs via `at::cuda::CUDAGraph`:
   - `fast`: FULL_DECODE_ONLY

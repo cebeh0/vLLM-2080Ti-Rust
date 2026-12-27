@@ -1362,7 +1362,7 @@ Median in ms from the client, port / reference, followed by the ratio. Rounds 7 
 | 1×1M `safe` | 39 / 95 | 1 144 / 1 145 (0.999) | 9 740 / 9 766 | 99 / 122 (0.812) |
 
 - **Text with 4 096 tokens** (target: not slower): reached in `fast` on all routes. In `normal` and `aggressive` the port is 1 ms behind the reference, at about 1 145 ms. The medians of the individual runs range from 1 141 to 1 147 ms in the port and from 1 142 to 1 146 ms in the reference. I rate this as on par.
-- **Image** (target: at most 0.8 of the reference): clearly reached in `fast` on all routes. **Narrowly missed in `normal`, `aggressive` and `safe`:** 99 ms, 97 to 98 would be allowed.
+- **Image** (target: at most 0.8 of the reference): clearly reached in `fast` on all routes. **Narrowly missed in `normal`, `aggressive` and `safe`:** 99 ms, 97 to 98 would be allowed. The user accepted this value on 2026-12-27.
 
 **Why there is no more to be had in these three modes.** A trace in `aggressive` shows where the time goes: the GPU computes for about 95 ms, first the vision tower (13 ms), then the prefill of the 391 tokens. These are the same kernels as in the reference. In `fast` only the prefill is shorter, because other kernels run there. A few milliseconds remain with the host. Reading the N-gram rows in parallel (§24.2) recovered 2 ms of that. Reading the rows already during the vision tower would, according to the trace, bring about another 0.5 ms and would change the order within the step. I left that alone.
 
@@ -1412,7 +1412,7 @@ The port is faster for every text, cold by 3 to 12 % and warm by 9 to 24 %. In p
 |---|---|---|---|
 | Prefill and decode | ≥ reference, up to 1 % below | reached | reached |
 | first token, text 4 096 | ≤ reference | reached (0.992 to 0.999) | on par (0.999 to 1.001) |
-| first token, image | ≤ 0.8 | reached (0.61 to 0.68) | **missed (0.81 to 0.82)** |
+| first token, image | ≤ 0.8 | reached (0.61 to 0.68) | **missed (0.81 to 0.82)**, accepted by the user |
 | Server CPU per token | ≤ 0.5 | reached (0.07 to 0.08) | reached (0.07 to 0.23) |
 | Startup, warm cache | ≤ 0.8 | reached (0.19 to 0.25) | reached (0.25) |
 | Startup, empty kernel cache | equal to the warm value | reached | reached |
@@ -1462,7 +1462,6 @@ With INT4, 2 of 61 single requests differ from all three recordings, with images
 
 **Still open:**
 
-- The first token after an image in `normal`, `aggressive` and `safe` (§24.4). Whether 0.81 to 0.82 is enough is for the user to decide.
 - The other five routes are not measured in `normal`, `aggressive` and `safe`.
 - For the launcher (Phase 7): it and the container must pass an externally set `VLLM_QWEN4_SM75_GDN_WARPS` on to the server, as `tools/docker_runtime.sh` does.
 
@@ -1482,7 +1481,7 @@ This section sets the criteria from [PLAN-PHASE6](PLAN-PHASE6.md) §7 against th
 | Several requests at once: a whole run exact with the replayed block selection, plus a short one without intervention | met for 2×524K, 3×300K and 4×262K, on 4×262K also with preemption | §15.1, §21.1, §23.1 |
 | Graph against eager in the port: bitwise equal with equal shapes | met | §8.2, §17, §22.3 |
 | HTTP: answers equal except for IDs, timestamps and measured values; `profile_request.py` passes unchanged | met; with INT4 single texts differ, as they do between runs of the reference | §15.2, §21.2, §23.2 |
-| Host targets | reached in `fast` on all six routes. **Open:** the first token after an image in `normal`, `aggressive` and `safe`, 0.81 to 0.82 instead of 0.8. The first token after 4 096 tokens of text is 1 ms behind in `normal` and `aggressive` (1.001), which I rate as on par | §24.4, §24.7 |
+| Host targets | reached in `fast` on all six routes. **Missed, accepted by the user on 2026-12-27:** the first token after an image in `normal`, `aggressive` and `safe`, 0.81 to 0.82 instead of 0.8. The first token after 4 096 tokens of text is 1 ms behind in `normal` and `aggressive` (1.001), which I rate as on par | §24.4, §24.7 |
 | The server rejects combinations without a recipe at startup, likewise a KV cache that is too small | met, the first half since this building block (§25.2) | §14.3, §22.4, §25.2 |
 
 ### 25.2 What stood out
@@ -1503,10 +1502,9 @@ On 2026-12-27 on ki-rig, in the state of this building block:
 
 ### 25.5 What remains open
 
-**Decisions of the user:**
+**Decided:** the user accepted the first token after an image in `normal`, `aggressive` and `safe`, 99 ms instead of 97 to 98 (§24.4), on 2026-12-27. Phase 6 is thereby completed for two cards.
 
-1. **First token after an image** in `normal`, `aggressive` and `safe`: 99 ms instead of 97 to 98 (§24.4). With the same kernels there is hardly more to be had.
-2. **Part E:** TP4 with DCP2. On ki-rig it could only be checked in simulation.
+**Part E:** TP4 with DCP2, only at the user's request. On ki-rig it could only be checked in simulation.
 
 **Phase 7:** the launcher that reads `profiles/` and passes the environment variables on (§24.9).
 

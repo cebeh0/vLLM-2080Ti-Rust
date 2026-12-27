@@ -44,7 +44,7 @@ The launcher's benchmark on 2 × 2080 Ti at 260 W, one request at a time, with D
 | | `aggressive` | 3 435 / 404.3 | 3 440 / 407.3 | 3 348 / 397.0 | 3 360 / 396.4 |
 | | `safe` | 3 420 / 307.9 | 3 439 / 91.8 | 3 357 / 314.1 | 3 360 / 91.8 |
 
-In `fast` the port reaches all host targets from [PHASE-PLAN.md](PHASE-PLAN.md) on all six routes. In `normal`, `aggressive` and `safe`, measured on 1×1M, one is narrowly missed: The first token after an image takes 0.81 to 0.82 of the reference time, the target is 0.8. Without DFlash2 the values are in [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §21; they are from Phase 5 and not measured again.
+In `fast` the port reaches all host targets from [PHASE-PLAN.md](PHASE-PLAN.md) on all six routes. In `normal`, `aggressive` and `safe`, measured on 1×1M, one is narrowly missed: The first token after an image takes 0.81 to 0.82 of the reference time, the target is 0.8. The user accepted this on 2026-12-27. Without DFlash2 the values are in [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §21; they are from Phase 5 and not measured again.
 
 ## 2 × RTX 2080 Ti (TP2)
 
