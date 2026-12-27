@@ -51,6 +51,23 @@ typedef struct vs_mempool {
   uint64_t second;
 } vs_mempool;
 
+// What NVML says about a card; -1 for what the card does not have.
+typedef struct vs_nvml_sensors {
+  char name[96];  // zero-terminated
+  int64_t temperature;           // degrees Celsius
+  int64_t slowdown_temperature;  // degrees Celsius
+  int64_t fan;                   // percent
+  int64_t power;                 // mW
+  int64_t power_limit;           // mW, the enforced one
+  int64_t clock;                 // MHz, of the graphics domain
+  int64_t max_clock;             // MHz, of the graphics domain
+  int64_t memory_clock;          // MHz
+  int64_t load;                  // percent of the time with a kernel
+  int64_t memory_used;           // bytes
+  int64_t memory_total;          // bytes
+  int64_t throttle_reasons;      // nvmlClocksThrottleReason* bits
+} vs_nvml_sensors;
+
 typedef struct vs_memory_stats {
   int64_t allocated_bytes;
   int64_t allocated_peak_bytes;
@@ -130,6 +147,14 @@ int32_t vs_cuda_can_access_peer(int32_t device, int32_t peer, int32_t* out);
 // (vLLM treats an error as "not connected"). NVML is initialized and shut
 // down around the query, as vLLM's with_nvml_context does.
 int32_t vs_nvml_nvlink_p2p(int32_t physical_a, int32_t physical_b, int32_t* out);
+// The sensors of the cards, for the server's status page. NVML counts its
+// users: it is initialized from the first vs_nvml_open to the last
+// vs_nvml_close, and vs_nvml_card works in between, from any thread.
+int32_t vs_nvml_open(void);
+int32_t vs_nvml_close(void);
+// The card with this physical index. A value it does not have is -1, also if
+// the driver's NVML does not have the function.
+int32_t vs_nvml_card(int32_t physical, vs_nvml_sensors* out);
 
 // Streams. Semantics as in torch.cuda: the current stream is per thread and
 // per device; kernels launched through the dispatcher use it.

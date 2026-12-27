@@ -6,6 +6,8 @@
 //! (`docker run --gpus ...`); there is no CPU fallback.
 
 use half::f16;
+use vllm_sys::dist::physical_device_id;
+use vllm_sys::nvml::Nvml;
 use vllm_sys::{cuda, Arg, DType, Device, EventOptions, Operator, Stream, Tensor, Value};
 
 fn devices() -> Vec<i32> {
@@ -26,6 +28,33 @@ fn roundtrip_on_every_visible_device() {
         assert_eq!(t.to_vec::<f16>().unwrap(), data);
         cuda::synchronize(device).unwrap();
     }
+}
+
+/// NVML has a value for each sensor of a 2080 Ti, and an error for a card
+/// that is not there.
+#[test]
+fn every_card_has_its_sensors() {
+    let nvml = Nvml::open().unwrap();
+    for device in devices() {
+        let card = nvml.card(physical_device_id(device).unwrap()).unwrap();
+        println!("{card:?}");
+        assert!(card.name.contains("RTX 2080 Ti"), "{}", card.name);
+        assert!((10..100).contains(&card.temperature.unwrap()));
+        assert!((80..100).contains(&card.slowdown_temperature.unwrap()));
+        assert!(card.fan.unwrap() <= 100 && card.load.unwrap() <= 100);
+        assert!((1_000..400_000).contains(&card.power_milliwatts.unwrap()));
+        assert!((100_000..400_000).contains(&card.power_limit_milliwatts.unwrap()));
+        assert!(card.clock.unwrap() <= card.max_clock.unwrap());
+        assert!(card.memory_clock.unwrap() > 0);
+        let total = card.memory_total_bytes.unwrap();
+        assert!(total > 10 << 30 && card.memory_used_bytes.unwrap() <= total);
+        assert!(card.throttle_reasons.is_some());
+    }
+    assert!(nvml.card(99).is_err() && nvml.card(-1).is_err());
+    // One user less: the other goes on.
+    let other = Nvml::open().unwrap();
+    drop(nvml);
+    assert!(other.card(physical_device_id(0).unwrap()).is_ok());
 }
 
 /// Writes to the same tensor take effect in the order of the stream: the

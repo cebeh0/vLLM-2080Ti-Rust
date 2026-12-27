@@ -61,6 +61,24 @@ pub(crate) struct VsHostMemory {
     _private: [u8; 0],
 }
 
+/// `vs_nvml_sensors`: -1 for what the card does not have.
+#[repr(C)]
+pub(crate) struct VsNvmlSensors {
+    pub(crate) name: [u8; 96],
+    pub(crate) temperature: i64,
+    pub(crate) slowdown_temperature: i64,
+    pub(crate) fan: i64,
+    pub(crate) power: i64,
+    pub(crate) power_limit: i64,
+    pub(crate) clock: i64,
+    pub(crate) max_clock: i64,
+    pub(crate) memory_clock: i64,
+    pub(crate) load: i64,
+    pub(crate) memory_used: i64,
+    pub(crate) memory_total: i64,
+    pub(crate) throttle_reasons: i64,
+}
+
 /// `vs_mempool` (`at::cuda::MempoolId_t`).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -204,6 +222,9 @@ extern "C" {
     pub(crate) fn vs_cuda_sleep(cycles: i64) -> i32;
     pub(crate) fn vs_cuda_can_access_peer(device: i32, peer: i32, out: *mut i32) -> i32;
     pub(crate) fn vs_nvml_nvlink_p2p(physical_a: i32, physical_b: i32, out: *mut i32) -> i32;
+    pub(crate) fn vs_nvml_open() -> i32;
+    pub(crate) fn vs_nvml_close() -> i32;
+    pub(crate) fn vs_nvml_card(physical: i32, out: *mut VsNvmlSensors) -> i32;
 
     pub(crate) fn vs_stream_current(device: i32, out: *mut VsStream) -> i32;
     pub(crate) fn vs_stream_default(device: i32, out: *mut VsStream) -> i32;

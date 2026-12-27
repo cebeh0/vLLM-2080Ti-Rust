@@ -45,6 +45,7 @@
 #include <memory>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -490,6 +491,72 @@ void nvml_check(int status, const char* what) {
   }
 }
 
+// The functions of the status page. Apart from the server's own needs above:
+// a driver without one of them only leaves its value out.
+constexpr int kNvmlTemperatureGpu = 0;
+constexpr int kNvmlTemperatureThresholdSlowdown = 1;
+constexpr int kNvmlClockGraphics = 0;
+constexpr int kNvmlClockMem = 2;
+
+struct NvmlUtilization {
+  unsigned int gpu;
+  unsigned int memory;
+};
+
+struct NvmlMemory {
+  unsigned long long total;
+  unsigned long long free;
+  unsigned long long used;
+};
+
+struct NvmlSensors {
+  int (*name)(NvmlDevice*, char*, unsigned int);
+  int (*temperature)(NvmlDevice*, int, unsigned int*);
+  int (*temperature_threshold)(NvmlDevice*, int, unsigned int*);
+  int (*fan)(NvmlDevice*, unsigned int*);
+  int (*power)(NvmlDevice*, unsigned int*);
+  int (*power_limit)(NvmlDevice*, unsigned int*);
+  int (*clock)(NvmlDevice*, int, unsigned int*);
+  int (*max_clock)(NvmlDevice*, int, unsigned int*);
+  int (*utilization)(NvmlDevice*, NvmlUtilization*);
+  int (*memory)(NvmlDevice*, NvmlMemory*);
+  int (*throttle_reasons)(NvmlDevice*, unsigned long long*);
+};
+
+const NvmlSensors& nvml_sensors() {
+  static const NvmlSensors sensors = [] {
+    nvml();  // An error if there is no library.
+    void* handle = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
+    const auto find = [&](const char* name, auto& out) {
+      out = reinterpret_cast<std::decay_t<decltype(out)>>(handle ? dlsym(handle, name) : nullptr);
+    };
+    NvmlSensors s{};
+    find("nvmlDeviceGetName", s.name);
+    find("nvmlDeviceGetTemperature", s.temperature);
+    find("nvmlDeviceGetTemperatureThreshold", s.temperature_threshold);
+    find("nvmlDeviceGetFanSpeed", s.fan);
+    find("nvmlDeviceGetPowerUsage", s.power);
+    find("nvmlDeviceGetEnforcedPowerLimit", s.power_limit);
+    find("nvmlDeviceGetClockInfo", s.clock);
+    find("nvmlDeviceGetMaxClockInfo", s.max_clock);
+    find("nvmlDeviceGetUtilizationRates", s.utilization);
+    find("nvmlDeviceGetMemoryInfo", s.memory);
+    find("nvmlDeviceGetCurrentClocksThrottleReasons", s.throttle_reasons);
+    return s;
+  }();
+  return sensors;
+}
+
+// The value a getter writes behind its other arguments, -1 without one.
+template <class T, class F, class... Args>
+int64_t nvml_value(F getter, NvmlDevice* device, Args... args) {
+  T value{};
+  if (getter == nullptr || getter(device, args..., &value) != kNvmlSuccess) {
+    return -1;
+  }
+  return static_cast<int64_t>(value);
+}
+
 void nccl_check(ncclResult_t status, ncclComm_t comm, const char* what) {
   if (status == ncclSuccess) {
     return;
@@ -741,6 +808,48 @@ int32_t vs_nvml_nvlink_p2p(int32_t physical_a, int32_t physical_b, int32_t* out)
     }
     nvml_check(api.shutdown(), "nvmlShutdown");
     *out = connected;
+  });
+}
+
+int32_t vs_nvml_open(void) {
+  return guarded([&] { nvml_check(nvml().init_with_flags(0), "nvmlInitWithFlags"); });
+}
+
+int32_t vs_nvml_close(void) {
+  return guarded([&] { nvml_check(nvml().shutdown(), "nvmlShutdown"); });
+}
+
+int32_t vs_nvml_card(int32_t physical, vs_nvml_sensors* out) {
+  return guarded([&] {
+    require(out != nullptr, "out is null");
+    require(physical >= 0, "device index is negative");
+    NvmlDevice* card = nullptr;
+    nvml_check(nvml().device_get_handle_by_index(static_cast<unsigned int>(physical), &card),
+               "nvmlDeviceGetHandleByIndex");
+    const auto& api = nvml_sensors();
+    vs_nvml_sensors s{};
+    if (api.name == nullptr || api.name(card, s.name, sizeof(s.name)) != kNvmlSuccess) {
+      s.name[0] = '\0';
+    }
+    s.temperature = nvml_value<unsigned int>(api.temperature, card, kNvmlTemperatureGpu);
+    s.slowdown_temperature = nvml_value<unsigned int>(api.temperature_threshold, card,
+                                                      kNvmlTemperatureThresholdSlowdown);
+    s.fan = nvml_value<unsigned int>(api.fan, card);
+    s.power = nvml_value<unsigned int>(api.power, card);
+    s.power_limit = nvml_value<unsigned int>(api.power_limit, card);
+    s.clock = nvml_value<unsigned int>(api.clock, card, kNvmlClockGraphics);
+    s.max_clock = nvml_value<unsigned int>(api.max_clock, card, kNvmlClockGraphics);
+    s.memory_clock = nvml_value<unsigned int>(api.clock, card, kNvmlClockMem);
+    s.throttle_reasons = nvml_value<unsigned long long>(api.throttle_reasons, card);
+    NvmlUtilization load{};
+    const bool has_load =
+        api.utilization != nullptr && api.utilization(card, &load) == kNvmlSuccess;
+    s.load = has_load ? static_cast<int64_t>(load.gpu) : -1;
+    NvmlMemory memory{};
+    const bool has_memory = api.memory != nullptr && api.memory(card, &memory) == kNvmlSuccess;
+    s.memory_used = has_memory ? static_cast<int64_t>(memory.used) : -1;
+    s.memory_total = has_memory ? static_cast<int64_t>(memory.total) : -1;
+    *out = s;
   });
 }
 

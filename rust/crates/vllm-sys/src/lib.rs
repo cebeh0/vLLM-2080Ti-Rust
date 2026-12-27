@@ -30,6 +30,7 @@ pub mod dist;
 pub mod file;
 pub mod flashinfer;
 pub mod library;
+pub mod nvml;
 pub mod pcie_ipc;
 pub mod triton;
 pub mod tvm;
