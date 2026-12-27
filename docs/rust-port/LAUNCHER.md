@@ -43,7 +43,7 @@ rust/target/release/rustport-launcher --stop
 `http://127.0.0.1:PORT/dashboard` shows what the server and the machine do. It is an addition of the port; `DASHBOARD=0` starts the server without it.
 
 - **Server:** tokens per second of decode and prefill, running and waiting requests, use of the KV cache, the share of the prompts that came from the prefix cache, the share of the draft tokens that were accepted.
-- **Cards:** temperature, fan, power and its limit, load, memory, clocks, and what holds a card back (power limit, temperature, power supply, hardware).
+- **Cards:** temperature, fan, power and its limit, load, memory as `nvidia-smi` counts it, clocks, and what holds a card back (power limit, temperature, power supply, hardware).
 - **Machine:** CPU load, CPU temperature where the kernel shows it, RAM.
 - **History:** charts and a table over 1, 5 or 15 minutes. It begins when the page is opened and stays in the page.
 
