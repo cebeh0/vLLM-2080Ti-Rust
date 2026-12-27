@@ -29,8 +29,10 @@ use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::rank::{aot_block_count, DraftSetup, KvBlockCount, KvSizing, RankSetup};
 use vllm_runner::runner::Runner;
 use vllm_server::args::{KvMemory, ServerArgs, USAGE};
-use vllm_server::{image_processor, run, Frontend, MediaConfig, ServerConfig, Service, VERSION};
-use vllm_sys::dist::{log_line, run_ranks, ProcessGroup};
+use vllm_server::{
+    image_processor, run, DashboardConfig, Frontend, MediaConfig, ServerConfig, Service, VERSION,
+};
+use vllm_sys::dist::{log_line, physical_device_id, run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{cuda, Error, Result};
 
@@ -108,6 +110,18 @@ impl Front {
             },
             socket: socket.map_err(|e| Error::new(format!("port {}: {e}", args.port)))?,
         })
+    }
+}
+
+fn dashboard_config(args: &ServerArgs) -> DashboardConfig {
+    let route = &args.route;
+    DashboardConfig {
+        route: route.name.to_owned(),
+        mode: route.mode().name().to_owned(),
+        // The page does without a card it cannot name.
+        cards: (args.devices.iter())
+            .filter_map(|&device| physical_device_id(device).ok())
+            .collect(),
     }
 }
 
@@ -198,6 +212,7 @@ fn serve(
         allowed_origins: args.allowed_origins.clone(),
         api_keys: args.api_keys.clone(),
         media: front.media,
+        dashboard: args.dashboard.then(|| dashboard_config(args)),
     };
     let executor = RankExecutor::new(runner, setup.group)?;
     let mut engine = EngineCore::new(scheduler, executor, max_model_len);

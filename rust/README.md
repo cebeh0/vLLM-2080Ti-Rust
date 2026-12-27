@@ -17,7 +17,7 @@ Plan and architecture are in [`docs/rust-port/`](../docs/rust-port/), above all 
 | `vllm-core` | The scheduler side of the engine: requests, KV block manager with prefix caching, bookkeeping of the encoder cache, scheduler. CPU only. |
 | `vllm-text` | The text side of the server: tokenizer, chat encoding of Qwen4, length check of the prompts, detokenizer with stop strings, logprobs and `usage` in the format of the API, parsers for reasoning and tool calls. CPU only. |
 | `vllm-media` | The images of a request: loading from `data:`, `http` and `https` URLs, decoders for PNG, JPEG, WebP, GIF and BMP, scaling and patches like the checkpoint's image processor. CPU only. |
-| `vllm-server` | The HTTP server on axum: validation of the requests, the OpenAI routes with and without streaming, `/tokenize`, `/metrics`, the program `rustport-server`. |
+| `vllm-server` | The HTTP server on axum: validation of the requests, the OpenAI routes with and without streaming, `/tokenize`, `/metrics`, the status page `/dashboard`, the program `rustport-server`. |
 | `vllm-launcher` | The launcher `rustport-launcher`: settings, profiles, starting and stopping the server's container. Depends on none of the others. |
 
 `vllm-sys` loads vLLM `_C`, `_moe_C` and the Humming launcher from the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`. Python is not needed for this. A library is loaded only if its SHA-256 matches the value in `src/library.rs`.
@@ -121,6 +121,8 @@ What is measured against the reference in which mode is in [`STATUS.md`](../docs
 Messages may contain images (PNG, JPEG, WebP, GIF, BMP), as a `data:` URL or over `http` and `https`. `--limit-mm-per-prompt` limits their number, `--mm-processor-kwargs` their size, `--allowed-media-domains` the servers it loads from. `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'` switches them off and saves the memory of the vision tower; `--skip-mm-profiling` omits only its trial run at startup. **Without `--allowed-media-domains` it loads, like the reference, from any address that a request names, including from the own network.** Time limit, retries and size limits are in the same variables as there (`VLLM_IMAGE_FETCH_TIMEOUT`, `VLLM_MEDIA_FETCH_MAX_RETRIES`, `VLLM_MEDIA_URL_ALLOW_REDIRECTS`, `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB`, `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB`, `VLLM_MAX_IMAGE_PIXELS`, `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`, `VLLM_MEDIA_LOADING_THREAD_COUNT`).
 
 The server switches on the expandable segments of the memory allocator on its own and reports this at startup (`expandable segments on`). A setting of your own in `PYTORCH_ALLOC_CONF` or `PYTORCH_CUDA_ALLOC_CONF` takes precedence; `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` switches them off ([`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §23.7).
+
+**The status page** is at `/dashboard`, on the server's port. It shows the speed, the requests, the KV cache, the cards' and the machine's sensors, and their history while it is open. It only displays, contains no text of requests or answers and loads nothing from elsewhere. If the server has an API key, the page asks for it. The reference has no such page; `/metrics` is the same as there. `--disable-dashboard` leaves it out ([`LAUNCHER.md`](../docs/rust-port/LAUNCHER.md#the-status-page)).
 
 `--help` lists all switches. SIGTERM or Ctrl-C stops the server.
 

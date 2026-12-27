@@ -1,0 +1,676 @@
+<!DOCTYPE html>
+<!--
+SPDX-License-Identifier: Apache-2.0
+Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+based on upstream vLLM (github.com/vllm-project/vllm).
+
+The status page of rustport-server (src/dashboard.rs). It loads nothing but
+its data.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Status – rustport</title>
+<style>
+:root {
+  color-scheme: light;
+  --page: #f9f9f9;
+  --surface: #ffffff;
+  --ink: #191919;
+  --ink-2: #666666;
+  --grid: #e7e7e7;
+  --axis: #c2c2c2;
+  --ring: rgba(11, 11, 11, 0.10);
+  --card-0: #257de0;
+  --card-1: #f47230;
+  --engine: #00b894;
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --page: #0b0b0b;
+    --surface: #191919;
+    --ink: #efefef;
+    --ink-2: #9c9c9c;
+    --grid: #303030;
+    --axis: #474747;
+    --ring: rgba(255, 255, 255, 0.10);
+    --card-0: #338ced;
+    --card-1: #e76624;
+    --engine: #00a888;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  margin: 0;
+  padding: 24px clamp(16px, 3vw, 40px) 40px;
+  background: var(--page);
+  color: var(--ink);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+main, header { max-width: 1360px; margin: 0 auto; }
+h1 { margin: 0; font-size: 20px; font-weight: 600; overflow-wrap: anywhere; }
+h2 { margin: 28px 0 10px; font-size: 15px; font-weight: 600; }
+h3 { margin: 0; font-size: 14px; font-weight: 600; }
+.quiet { color: var(--ink-2); }
+header { display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; }
+header > div:first-child { flex: 1 1 320px; min-width: 0; }
+.chip {
+  display: inline-flex; align-items: center; gap: 7px;
+  padding: 4px 11px; border-radius: 999px;
+  background: var(--surface); box-shadow: 0 0 0 1px var(--ring);
+  font-weight: 500; white-space: nowrap;
+}
+.chip i { font-style: normal; font-size: 12px; line-height: 1; }
+fieldset { display: flex; margin: 0; padding: 0; border: 0; border-radius: 8px; box-shadow: 0 0 0 1px var(--ring); background: var(--surface); }
+legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+fieldset label { position: relative; padding: 5px 12px; border-radius: 8px; cursor: pointer; color: var(--ink-2); }
+fieldset input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
+fieldset label:has(:checked) { color: var(--ink); font-weight: 600; background: var(--grid); }
+fieldset label:has(:focus-visible), svg:focus-visible, summary:focus-visible, button:focus-visible, #key input:focus-visible { outline: 2px solid var(--card-0); outline-offset: 2px; }
+.grid { display: grid; gap: 12px; }
+#tiles { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); margin-top: 20px; }
+#hardware { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+#charts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
+.box { min-width: 0; padding: 14px 16px; border-radius: 10px; background: var(--surface); box-shadow: 0 0 0 1px var(--ring); }
+.tile .value { margin: 2px 0; font-size: 26px; font-weight: 600; line-height: 1.2; }
+.tile .value small { font-size: 14px; font-weight: 400; color: var(--ink-2); }
+.tile.hero .value { font-size: 48px; line-height: 1.05; }
+.meter { height: 6px; margin: 6px 0 2px; border-radius: 3px; overflow: hidden; background: color-mix(in srgb, var(--c) 22%, var(--surface)); }
+.meter div { height: 100%; width: 0; border-radius: 3px; background: var(--c); }
+.head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-bottom: 8px; }
+.head .chip { margin-left: auto; padding: 2px 9px; font-size: 13px; }
+.dot { width: 10px; height: 10px; border-radius: 3px; background: var(--c); flex: none; }
+dl { display: grid; grid-template-columns: auto 1fr; gap: 5px 16px; margin: 0; }
+dt { color: var(--ink-2); }
+dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; }
+.sign { margin-right: 6px; font-size: 12px; }
+dl .meter { grid-column: 1 / -1; margin: -2px 0 4px; }
+figure { position: relative; margin: 0; }
+figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 16px; margin-bottom: 6px; }
+.keys { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--ink-2); }
+.keys span { display: inline-flex; align-items: center; gap: 6px; }
+.keys b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.line { width: 14px; height: 2px; border-radius: 1px; background: var(--c); flex: none; }
+svg { display: block; width: 100%; height: 178px; border-radius: 4px; touch-action: pan-y; }
+svg text { fill: var(--ink-2); font-size: 11px; font-variant-numeric: tabular-nums; }
+.tip {
+  position: absolute; top: 34px; z-index: 1; pointer-events: none;
+  padding: 7px 10px; border-radius: 8px; white-space: nowrap;
+  background: var(--surface); box-shadow: 0 0 0 1px var(--ring), 0 4px 14px rgba(0, 0, 0, 0.18);
+}
+.tip p { display: flex; align-items: center; gap: 7px; margin: 2px 0 0; color: var(--ink-2); }
+.tip p:first-child { margin: 0; }
+.tip b { color: var(--ink); font-variant-numeric: tabular-nums; }
+details { margin-top: 12px; }
+summary { cursor: pointer; font-weight: 600; }
+.scroll { overflow-x: auto; margin-top: 10px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { padding: 4px 12px 4px 0; text-align: right; white-space: nowrap; border-bottom: 1px solid var(--grid); }
+th { color: var(--ink-2); font-weight: 500; }
+th:first-child, td:first-child { text-align: left; }
+#key { max-width: 420px; margin: 32px auto; }
+#key form { display: flex; gap: 8px; margin-top: 10px; }
+#key input { flex: 1; min-width: 0; padding: 7px 10px; border: 1px solid var(--axis); border-radius: 8px; font: inherit; background: var(--surface); color: var(--ink); }
+button { padding: 7px 14px; border: 0; border-radius: 8px; font: inherit; font-weight: 600; background: var(--ink); color: var(--surface); cursor: pointer; }
+.stale #tiles, .stale #hardware, .stale #charts { opacity: 0.5; }
+footer { max-width: 1360px; margin: 24px auto 0; color: var(--ink-2); }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1 id="model">Status</h1>
+    <div class="quiet" id="about">Waiting for the server</div>
+  </div>
+  <div class="chip" role="status" id="state"><i aria-hidden="true">○</i><span>Connecting</span></div>
+  <fieldset id="range">
+    <legend>Time range of the charts</legend>
+    <label><input type="radio" name="range" value="1">1 min</label>
+    <label><input type="radio" name="range" value="5" checked>5 min</label>
+    <label><input type="radio" name="range" value="15">15 min</label>
+  </fieldset>
+</header>
+
+<section class="box" id="key" hidden>
+  <h2 style="margin-top:0">This server needs its API key</h2>
+  <div class="quiet" id="key-note">The key stays in this browser tab.</div>
+  <form>
+    <input type="password" aria-label="API key" autocomplete="off" required>
+    <button>Show status</button>
+  </form>
+</section>
+
+<main id="main" hidden>
+  <section class="grid" id="tiles" aria-label="Server"></section>
+  <h2>Hardware</h2>
+  <section class="grid" id="hardware"></section>
+  <h2>History</h2>
+  <section class="grid" id="charts"></section>
+  <details class="box" id="history">
+    <summary>History as a table</summary>
+    <div class="scroll"><table><thead></thead><tbody></tbody></table></div>
+  </details>
+</main>
+<footer id="foot"></footer>
+
+<script>
+"use strict";
+const EVERY = 1000;          // ms between two requests
+const KEEP = 15 * 60 * 1000; // ms of history
+const $ = (id) => document.getElementById(id);
+
+// --- Small helpers -----------------------------------------------------------
+
+function el(tag, attributes, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attributes || {})) node.setAttribute(name, value);
+  node.append(...children);
+  return node;
+}
+function svg(tag, attributes, text) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+const known = (value) => value !== null && value !== undefined;
+function number(value, digits = 0) {
+  return value.toLocaleString("en-US", { minimumFractionDigits: digits, maximumFractionDigits: digits });
+}
+function show(value, unit, digits = 0) {
+  return known(value) ? number(value, digits) + (unit ? "\u00a0" + unit : "") : "–";
+}
+const digits = (value) => (value > 0 && value < 100 ? 1 : 0);
+const speed = (value) => show(value, "", digits(value));
+const gib = (bytes) => bytes / 2 ** 30;
+const share = (part, whole) => (known(part) && whole > 0 ? part / whole : null);
+const percent = (part, digits = 0) => (known(part) ? number(part * 100, digits) + "\u00a0%" : "–");
+function duration(seconds) {
+  const parts = [[86400, "d"], [3600, "h"], [60, "min"]];
+  const at = parts.findIndex(([size]) => seconds >= size);
+  if (at < 0) return Math.floor(seconds) + " s";
+  const [size, unit] = parts[at];
+  const next = parts[at + 1];
+  const rest = next ? Math.floor((seconds % size) / next[0]) : 0;
+  return Math.floor(seconds / size) + " " + unit + (rest ? " " + rest + " " + next[1] : "");
+}
+function meter(color) {
+  const fill = el("div");
+  const node = el("div", { class: "meter", "aria-hidden": "true" }, fill);
+  node.style.setProperty("--c", color);
+  node.set = (part) => { fill.style.width = Math.min(100, Math.max(0, (part || 0) * 100)) + "%"; };
+  return node;
+}
+
+// --- History -----------------------------------------------------------------
+
+// One entry per answer; a null marks a time without a server.
+let samples = [];
+let last = null; // the last answer
+let speeds = { decode: 0, prefill: 0, cpu: null };
+let latest = { decode: null, prefill: null }; // the last speeds that were not 0
+let minutes = Number($("range").querySelector(":checked").value);
+
+// Speeds are counts over the time the engine worked, that of the prefill over
+// the steps with a prompt. A step may take longer than the time between two
+// answers: until it ends the last speed stands.
+function rates(data) {
+  const now = data.engine;
+  const old = last && last.engine;
+  if (old) {
+    const busy = now.busy_seconds - old.busy_seconds;
+    if (busy > 0) {
+      speeds.decode = (now.generation_tokens - old.generation_tokens) / busy;
+      const prefill = now.prefill_seconds - old.prefill_seconds;
+      speeds.prefill = prefill > 0 ? (now.prefill_tokens - old.prefill_tokens) / prefill : 0;
+      if (speeds.decode > 0) latest.decode = speeds.decode;
+      if (speeds.prefill > 0) latest.prefill = speeds.prefill;
+    } else if (now.running + now.waiting === 0) {
+      speeds.decode = 0;
+      speeds.prefill = 0;
+    }
+    const ticks = data.machine.cpu_ticks - last.machine.cpu_ticks;
+    if (ticks > 0) speeds.cpu = (data.machine.cpu_busy_ticks - last.machine.cpu_busy_ticks) / ticks;
+  }
+}
+
+function take(data) {
+  const again = last && data.uptime < last.uptime;
+  if (again) {
+    // Another server: its counts begin at 0.
+    last = null;
+    speeds = { decode: 0, prefill: 0, cpu: null };
+    latest = { decode: null, prefill: null };
+    samples.push(null);
+  }
+  rates(data);
+  const now = Date.now();
+  samples.push({
+    time: now,
+    decode: speeds.decode,
+    prefill: speeds.prefill,
+    cpu: speeds.cpu,
+    engine: data.engine,
+    cards: data.cards,
+    machine: data.machine,
+  });
+  const first = samples.findIndex((s) => s && s.time >= now - KEEP);
+  if (first > 0) samples = samples.slice(first);
+  last = data;
+}
+
+// Of the engine's counts within the time range, else since the server's start.
+function inRange(part, whole) {
+  const begin = Date.now() - minutes * 60000;
+  const from = samples.slice(samples.lastIndexOf(null) + 1).find((s) => s.time >= begin);
+  const now = last.engine;
+  const recent = from && now[whole] - from.engine[whole];
+  if (recent > 0) return [share(now[part] - from.engine[part], recent), "in the last " + minutes + " min"];
+  return [share(now[part], now[whole]), now[whole] > 0 ? "since the start" : "nothing yet"];
+}
+
+// --- Tiles -------------------------------------------------------------------
+
+function tile(title, unit, hero) {
+  const value = el("span");
+  const note = el("div", { class: "quiet" });
+  const box = el("div", { class: "box tile" + (hero ? " hero" : "") },
+    el("div", { class: "quiet" }, title),
+    el("div", { class: "value" }, value, unit ? el("small", {}, "\u00a0" + unit) : ""));
+  box.append(note);
+  $("tiles").append(box);
+  return { box, set(text, below) { value.textContent = text; note.textContent = below || ""; } };
+}
+const tiles = {
+  decode: tile("Decode", "tokens/s", true),
+  prefill: tile("Prefill", "tokens/s"),
+  requests: tile("Requests running"),
+  kv: tile("KV cache in use"),
+  prefix: tile("Prompt from the prefix cache"),
+  drafts: tile("Draft tokens accepted"),
+};
+const kvMeter = meter("var(--engine)");
+tiles.kv.box.insertBefore(kvMeter, tiles.kv.box.lastChild);
+
+function drawTiles() {
+  const engine = last.engine;
+  const before = (value) => (known(value) ? "idle, last " + speed(value) : "no request yet");
+  const working = engine.running + engine.waiting > 0;
+  tiles.decode.set(speed(speeds.decode), working ? "while the engine works" : before(latest.decode));
+  tiles.prefill.set(speed(speeds.prefill), working && speeds.prefill > 0 ? "reading a prompt"
+    : known(latest.prefill) ? "last " + speed(latest.prefill) : "no prompt yet");
+  tiles.requests.set(number(engine.running), number(engine.waiting) + " waiting"
+    + (engine.preemptions ? ", " + number(engine.preemptions) + " preempted so far" : ""));
+  tiles.kv.set(percent(engine.kv_cache_usage, 1), "requests up to " + number(last.max_model_len) + " tokens");
+  kvMeter.set(engine.kv_cache_usage);
+  const [hits, when] = inRange("prefix_cache_hits", "prefix_cache_queries");
+  tiles.prefix.set(percent(hits), when);
+  tiles.drafts.box.hidden = engine.draft_tokens === 0;
+  const [accepted, since] = inRange("accepted_draft_tokens", "draft_tokens");
+  tiles.drafts.set(percent(accepted), since);
+}
+
+// --- Hardware ----------------------------------------------------------------
+
+function panel(title, color, rows) {
+  const chip = el("span", { class: "chip", hidden: "" }, el("i", { "aria-hidden": "true" }), el("span"));
+  const name = el("h3", {}, title);
+  const head = el("div", { class: "head" }, name, chip);
+  if (color) {
+    const dot = el("span", { class: "dot", "aria-hidden": "true" });
+    dot.style.setProperty("--c", color);
+    head.prepend(dot);
+  }
+  const list = el("dl");
+  const cells = {};
+  for (const [key, label, metered] of rows) {
+    const value = el("dd");
+    list.append(el("dt", {}, label), value);
+    const bar = metered ? meter(color || "var(--ink-2)") : null;
+    if (bar) list.append(bar);
+    cells[key] = (text, part, color) => {
+      value.replaceChildren(...(color ? [el("span", { class: "sign", "aria-hidden": "true" }, "▲"), text] : [text]));
+      if (color) value.firstChild.style.color = color;
+      if (bar) bar.set(part);
+    };
+  }
+  $("hardware").append(el("div", { class: "box" }, head, list));
+  return { cells, chip, name };
+}
+function mark(chip, icon, color, text) {
+  chip.hidden = !text;
+  chip.firstChild.textContent = icon;
+  chip.firstChild.style.color = color;
+  chip.lastChild.textContent = text || "";
+}
+const cardColor = (place) => "var(--card-" + (place % 2) + ")";
+const cardName = (card) => "GPU " + card.index;
+let panels = [];
+let machinePanel = null;
+
+function drawHardware() {
+  const { cards, machine } = last;
+  if (!machinePanel || panels.length !== cards.length) {
+    $("hardware").replaceChildren();
+    panels = cards.map((card, place) => panel(cardName(card), cardColor(place), [
+      ["temperature", "Temperature"], ["fan", "Fan"], ["power", "Power", true],
+      ["load", "Load", true], ["memory", "Memory", true], ["clock", "Clock"], ["memoryClock", "Memory clock"], ["held", "Held back by"],
+    ]));
+    machinePanel = panel("Machine", null, [
+      ["cpu", "CPU load", true], ["cpuTemperature", "CPU temperature"], ["memory", "RAM in use", true],
+    ]);
+  }
+  cards.forEach((card, place) => {
+    const { cells, name } = panels[place];
+    name.textContent = cardName(card) + (card.name ? " · " + card.name.replace(/^NVIDIA /, "") : "");
+    const of = (value, unit) => (known(value) ? " of " + show(value, unit) : "");
+    cells.temperature(show(card.temperature, "°C")
+      + (known(card.slowdown_temperature) ? ", slows down at " + card.slowdown_temperature : ""));
+    cells.fan(show(card.fan, "%"));
+    cells.power(show(card.power_watts, "W") + of(card.power_limit_watts, "W"), share(card.power_watts, card.power_limit_watts));
+    cells.load(show(card.load, "%"), (card.load || 0) / 100);
+    cells.memory(known(card.memory_used_bytes)
+      ? show(gib(card.memory_used_bytes), "", 1) + " of " + show(gib(card.memory_total_bytes), "GiB", 1) : "–",
+      share(card.memory_used_bytes, card.memory_total_bytes));
+    cells.clock(show(card.clock_mhz, "MHz") + of(card.max_clock_mhz, "MHz"));
+    cells.memoryClock(show(card.memory_clock_mhz, "MHz"));
+    const why = card.throttled_by.join(", ");
+    cells.held(why || "nothing", 0, why && (why === "power limit" ? "var(--warning)" : "var(--critical)"));
+  });
+  const { cells, chip } = machinePanel;
+  const used = known(machine.memory_total_bytes) && known(machine.memory_available_bytes)
+    ? machine.memory_total_bytes - machine.memory_available_bytes : null;
+  cells.cpu(percent(speeds.cpu) + " of " + machine.cpu_threads + " threads", speeds.cpu);
+  cells.cpuTemperature(show(machine.cpu_temperature, "°C"));
+  cells.memory(known(used) ? show(gib(used), "", 1) + " of " + show(gib(machine.memory_total_bytes), "GiB", 1) : "–",
+    share(used, machine.memory_total_bytes));
+  mark(chip, "✕", "var(--critical)", last.cards_error && "No data from the cards");
+  chip.title = last.cards_error || "";
+}
+
+// --- Charts ------------------------------------------------------------------
+
+const HEIGHT = 178, TOP = 8, BOTTOM = 22, LEFT = 44, RIGHT = 10;
+const engineSeries = (get) => () => [{ name: "", color: "var(--engine)", get }];
+const cardSeries = (get) => () => last.cards.map((card, place) => ({
+  name: cardName(card),
+  color: cardColor(place),
+  get: (sample) => (sample.cards[place] ? get(sample.cards[place]) : null),
+}));
+// The same limit of all cards is one line.
+function limits(get, unit, name) {
+  const values = last.cards.map(get).filter(known);
+  return [...new Set(values)].map((value) => ({ value, text: name + " " + show(value, unit) }));
+}
+const charts = [
+  { title: "Decode", unit: "tokens/s", series: engineSeries((s) => s.decode), least: 100 },
+  { title: "Prefill", unit: "tokens/s", series: engineSeries((s) => s.prefill), least: 1000 },
+  { title: "GPU temperature", unit: "°C", series: cardSeries((c) => c.temperature), least: 100,
+    lines: () => limits((c) => c.slowdown_temperature, "°C", "slows down at") },
+  { title: "GPU power", unit: "W", series: cardSeries((c) => c.power_watts), least: 100,
+    lines: () => limits((c) => c.power_limit_watts, "W", "limit") },
+  { title: "GPU load", unit: "%", series: cardSeries((c) => c.load), least: 100 },
+  { title: "GPU clock", unit: "MHz", series: cardSeries((c) => c.clock_mhz), least: 1000 },
+];
+for (const chart of charts) {
+  chart.keys = el("div", { class: "keys" });
+  chart.svg = svg("svg", { tabindex: "0", role: "img" });
+  chart.tip = el("div", { class: "tip", hidden: "" });
+  chart.figure = el("figure", { class: "box" },
+    el("figcaption", {}, el("h3", {}, chart.title + " ", el("span", { class: "quiet" }, "in " + chart.unit)), chart.keys),
+    chart.svg, chart.tip);
+  chart.at = null; // the time under the pointer
+  const point = (event) => {
+    const box = chart.svg.getBoundingClientRect();
+    const [begin, end] = span();
+    const part = (event.clientX - box.left - LEFT) / (box.width - LEFT - RIGHT);
+    chart.at = begin + Math.min(1, Math.max(0, part)) * (end - begin);
+    hover(chart);
+  };
+  chart.svg.addEventListener("pointermove", point);
+  chart.svg.addEventListener("pointerdown", point);
+  chart.svg.addEventListener("pointerleave", () => { chart.at = null; hover(chart); });
+  chart.svg.addEventListener("blur", () => { chart.at = null; hover(chart); });
+  chart.svg.addEventListener("keydown", (event) => {
+    const steps = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+    const seen = visible().filter(Boolean);
+    if (event.key === "Escape") chart.at = null;
+    else if (!steps || !seen.length) return;
+    else {
+      const old = chart.at === null ? seen.length : seen.indexOf(nearest(chart.at));
+      chart.at = seen[Math.min(seen.length - 1, Math.max(0, old + steps))].time;
+    }
+    event.preventDefault();
+    hover(chart);
+  });
+  $("charts").append(chart.figure);
+}
+
+function span() {
+  const end = samples.length && last ? samples[samples.length - 1].time : Date.now();
+  return [end - minutes * 60000, end];
+}
+function visible() {
+  const [begin] = span();
+  const from = samples.findIndex((s) => s && s.time >= begin);
+  return from < 0 ? [] : samples.slice(Math.max(0, from - 1));
+}
+function nearest(time) {
+  let best = null;
+  for (const sample of visible()) {
+    if (sample && (!best || Math.abs(sample.time - time) < Math.abs(best.time - time))) best = sample;
+  }
+  return best;
+}
+// 1, 2 or 5 times a power of ten, so that at most four steps reach `most`.
+function step(most) {
+  const rough = most / 4;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  return [1, 2, 5, 10].map((n) => n * power).find((s) => s >= rough * 0.999);
+}
+
+function draw(chart) {
+  const width = Math.max(200, chart.svg.clientWidth);
+  const series = chart.series();
+  const lines = chart.lines ? chart.lines() : [];
+  const seen = visible();
+  const [begin, end] = span();
+  let most = Math.max(chart.least, ...lines.map((line) => line.value));
+  for (const sample of seen) {
+    for (const one of series) most = Math.max(most, (sample && one.get(sample)) || 0);
+  }
+  const by = step(most);
+  const top = Math.ceil((most / by) * 0.999) * by;
+  const x = (time) => LEFT + ((time - begin) / (end - begin)) * (width - LEFT - RIGHT);
+  const y = (value) => TOP + (1 - value / top) * (HEIGHT - TOP - BOTTOM);
+  const parts = [];
+  const id = "clip-" + charts.indexOf(chart);
+  const clip = svg("clipPath", { id });
+  clip.append(svg("rect", { x: LEFT, y: 0, width: width - LEFT - RIGHT, height: HEIGHT }));
+  parts.push(clip);
+  for (let value = 0; value <= top * 1.001; value += by) {
+    parts.push(svg("line", { x1: LEFT, x2: width - RIGHT, y1: y(value), y2: y(value), stroke: value ? "var(--grid)" : "var(--axis)" }));
+    parts.push(svg("text", { x: LEFT - 7, y: y(value) + 4, "text-anchor": "end" }, value >= 10000 ? value / 1000 + "K" : number(value)));
+  }
+  for (let ago = 0; ago <= minutes; ago += minutes / 5) {
+    const text = ago === 0 ? "now" : minutes === 1 ? "−" + Math.round(ago * 60) + " s" : "−" + ago + " min";
+    const anchor = ago === 0 ? "end" : ago === minutes ? "start" : "middle";
+    parts.push(svg("text", { x: x(end - ago * 60000), y: HEIGHT - 6, "text-anchor": anchor }, text));
+  }
+  for (const line of lines) {
+    parts.push(svg("line", { x1: LEFT, x2: width - RIGHT, y1: y(line.value), y2: y(line.value), stroke: "var(--ink-2)", "stroke-width": 1.5, "stroke-dasharray": "6 4" }));
+    const below = y(line.value) < 24;
+    parts.push(svg("text", { x: width - RIGHT - 2, y: y(line.value) + (below ? 14 : -5), "text-anchor": "end" }, line.text));
+  }
+  for (const one of series) {
+    // A piece of line for each time without a gap.
+    const pieces = [[]];
+    for (const sample of seen) {
+      const value = sample && one.get(sample);
+      if (known(value)) pieces[pieces.length - 1].push([x(sample.time), y(value)]);
+      else if (pieces[pieces.length - 1].length) pieces.push([]);
+    }
+    for (const piece of pieces.filter((p) => p.length)) {
+      const path = "M" + piece.map(([a, b]) => a.toFixed(1) + " " + b.toFixed(1)).join("L");
+      if (series.length === 1) {
+        const area = path + "L" + piece[piece.length - 1][0].toFixed(1) + " " + y(0) + "L" + piece[0][0].toFixed(1) + " " + y(0) + "Z";
+        parts.push(svg("path", { d: area, "clip-path": "url(#" + id + ")", style: "fill:" + one.color + ";opacity:0.1" }));
+      }
+      parts.push(svg("path", { d: path, "clip-path": "url(#" + id + ")", fill: "none", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round", style: "stroke:" + one.color }));
+    }
+  }
+  chart.pointer = svg("g", {});
+  parts.push(chart.pointer);
+  chart.svg.setAttribute("viewBox", "0 0 " + width + " " + HEIGHT);
+  chart.svg.replaceChildren(...parts);
+  chart.scale = { x, y, width, series };
+
+  const newest = samples[samples.length - 1];
+  const now = series.map((one) => [one, newest ? one.get(newest) : null]);
+  chart.keys.replaceChildren(...now.map(([one, value]) => {
+    const key = el("span");
+    if (one.name) {
+      const line = el("span", { class: "line", "aria-hidden": "true" });
+      line.style.setProperty("--c", one.color);
+      key.append(line, one.name);
+    }
+    key.append(el("b", {}, text(chart, value)));
+    return key;
+  }));
+  chart.svg.setAttribute("aria-label", chart.title + " in " + chart.unit + " over " + minutes + " minutes, now "
+    + now.map(([one, value]) => (one.name + " " + text(chart, value)).trim()).join(", "));
+  hover(chart);
+}
+const text = (chart, value) => show(value, chart.unit, chart.unit === "tokens/s" ? digits(value) : 0);
+
+function hover(chart) {
+  const sample = chart.at === null ? null : nearest(chart.at);
+  chart.tip.hidden = !sample;
+  if (!chart.pointer) return;
+  if (!sample) { chart.pointer.replaceChildren(); return; }
+  const { x, y, width, series } = chart.scale;
+  const at = Math.max(LEFT, x(sample.time));
+  const marks = [svg("line", { x1: at, x2: at, y1: TOP, y2: HEIGHT - BOTTOM, stroke: "var(--axis)" })];
+  const rows = [el("p", {}, new Date(sample.time).toLocaleTimeString())];
+  for (const one of series) {
+    const value = one.get(sample);
+    if (known(value)) {
+      marks.push(svg("circle", { cx: at, cy: y(value), r: 4, stroke: "var(--surface)", "stroke-width": 2, style: "fill:" + one.color }));
+    }
+    const line = el("span", { class: "line", "aria-hidden": "true" });
+    line.style.setProperty("--c", one.color);
+    rows.push(el("p", {}, line, el("b", {}, text(chart, value)), one.name));
+  }
+  for (const line of chart.lines ? chart.lines() : []) rows.push(el("p", {}, line.text));
+  chart.pointer.replaceChildren(...marks);
+  chart.tip.replaceChildren(...rows);
+  const left = chart.svg.offsetLeft + at;
+  const room = chart.tip.offsetWidth + 14;
+  chart.tip.style.left = (at + room > width ? left - room : left + 14) + "px";
+}
+
+// --- The table ---------------------------------------------------------------
+
+function drawTable() {
+  if (!$("history").open) return;
+  const heads = ["Time", "Decode tokens/s", "Prefill tokens/s", "Running", "Waiting", "KV cache"];
+  for (const card of last.cards) for (const what of ["°C", "W", "load", "MHz"]) heads.push(cardName(card) + " " + what);
+  heads.push("CPU load", "CPU °C");
+  const seen = visible().filter(Boolean).reverse();
+  const every = Math.max(1, Math.ceil(seen.length / 60));
+  const rows = seen.filter((_, place) => place % every === 0).map((s) => {
+    const cells = [new Date(s.time).toLocaleTimeString(), speed(s.decode), speed(s.prefill),
+      number(s.engine.running), number(s.engine.waiting), percent(s.engine.kv_cache_usage, 1)];
+    last.cards.forEach((_, place) => {
+      const card = s.cards[place] || {};
+      cells.push(show(card.temperature), show(card.power_watts), show(card.load, "%"), show(card.clock_mhz));
+    });
+    cells.push(percent(s.cpu), show(s.machine.cpu_temperature));
+    return el("tr", {}, ...cells.map((cell) => el("td", {}, cell)));
+  });
+  $("history").querySelector("thead").replaceChildren(el("tr", {}, ...heads.map((head) => el("th", { scope: "col" }, head))));
+  $("history").querySelector("tbody").replaceChildren(...rows);
+}
+
+// --- The page ----------------------------------------------------------------
+
+function state(icon, color, words) {
+  mark($("state"), icon, color, words);
+}
+function drawAll() {
+  if (!last) return;
+  $("main").hidden = false;
+  $("model").textContent = last.model;
+  $("about").textContent = "Route " + last.route + ", mode " + last.mode + ", up for " + duration(last.uptime);
+  $("foot").textContent = "rustport " + last.version + ". The history begins when this page is opened and stays in it.";
+  drawTiles();
+  drawHardware();
+  charts.forEach(draw);
+  drawTable();
+}
+
+async function ask() {
+  const headers = {};
+  const key = sessionStorage.getItem("rustport-key");
+  if (key) headers.Authorization = "Bearer " + key;
+  const answer = await fetch("dashboard/data", { headers, cache: "no-store", signal: AbortSignal.timeout(10000) });
+  if (answer.status === 401) return null;
+  if (!answer.ok) throw new Error("status " + answer.status);
+  return answer.json();
+}
+
+async function round() {
+  let data;
+  try {
+    data = await ask();
+  } catch (error) {
+    if (last && samples[samples.length - 1]) samples.push(null);
+    document.body.classList.toggle("stale", last !== null);
+    document.title = "No connection – rustport";
+    state("✕", "var(--critical)", "No connection, trying again");
+    setTimeout(round, 2 * EVERY);
+    return;
+  }
+  if (data === null) {
+    const wrong = sessionStorage.getItem("rustport-key") !== null;
+    sessionStorage.removeItem("rustport-key");
+    $("key-note").textContent = wrong ? "The server does not know this key." : "The key stays in this browser tab.";
+    $("key").hidden = false;
+    $("main").hidden = true;
+    state("○", "var(--ink-2)", "API key needed");
+    $("key").querySelector("input").focus();
+    return; // The form goes on.
+  }
+  $("key").hidden = true;
+  document.body.classList.remove("stale");
+  take(data);
+  const working = data.engine.running + data.engine.waiting > 0;
+  if (!data.alive) state("✕", "var(--critical)", "The engine has stopped");
+  else if (working) state("●", "var(--good)", "Working");
+  else state("○", "var(--ink-2)", "Idle");
+  document.title = (working ? speed(speeds.decode) + " tokens/s" : "Idle") + " – rustport";
+  drawAll();
+  setTimeout(round, EVERY);
+}
+
+$("key").querySelector("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = $("key").querySelector("input");
+  sessionStorage.setItem("rustport-key", input.value);
+  input.value = "";
+  round();
+});
+$("range").addEventListener("change", (event) => { minutes = Number(event.target.value); drawAll(); });
+$("history").addEventListener("toggle", () => { if (last) drawTable(); });
+// Also without a new answer.
+new ResizeObserver(() => { if (last) charts.forEach(draw); }).observe($("charts"));
+round();
+</script>
+</body>
+</html>

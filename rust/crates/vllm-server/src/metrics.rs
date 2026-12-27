@@ -37,6 +37,9 @@ struct Values {
     engine: EngineStats,
     prompt_tokens: usize,
     generation_tokens: usize,
+    /// `generation_tokens` when `engine` came: the two belong to the same
+    /// step.
+    engine_generation_tokens: usize,
     /// Per finish reason.
     finished: [usize; FINISH_REASONS.len()],
 }
@@ -60,7 +63,10 @@ impl Metrics {
     }
 
     pub fn set_engine(&self, stats: EngineStats) {
-        self.update(|values| values.engine = stats);
+        self.update(|values| {
+            values.engine = stats;
+            values.engine_generation_tokens = values.generation_tokens;
+        });
     }
 
     /// Counts what a step of the engine brought. A request that its client
@@ -73,6 +79,12 @@ impl Metrics {
                 *count += step.finished.iter().filter(|own| *own == reason).count();
             }
         });
+    }
+
+    /// The engine's numbers and the tokens generated up to then.
+    pub fn engine(&self) -> (EngineStats, usize) {
+        let values = self.values.lock().unwrap_or_else(PoisonError::into_inner);
+        (values.engine.clone(), values.engine_generation_tokens)
     }
 
     /// The page as Prometheus reads it.

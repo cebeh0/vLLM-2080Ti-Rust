@@ -16,8 +16,8 @@ use axum::extract::{Request, State};
 use axum::http::header::{
     HeaderMap, HeaderName, HeaderValue, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, ACCESS_CONTROL_REQUEST_HEADERS,
-    ACCESS_CONTROL_REQUEST_METHOD, ALLOW, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, HOST,
-    LOCATION, ORIGIN, VARY,
+    ACCESS_CONTROL_REQUEST_METHOD, ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_LENGTH,
+    CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, LOCATION, ORIGIN, REFERRER_POLICY, VARY,
 };
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::Response;
@@ -31,7 +31,7 @@ use vllm_text::parser::random_id;
 use crate::body::{RequestKind, ValidRequest};
 use crate::error::ApiError;
 use crate::service::{now, Reply, Service};
-use crate::{chat, completion, json, tokenize};
+use crate::{chat, completion, dashboard, json, tokenize};
 
 /// `VLLM_VERSION` of the reference this server stands in for.
 pub const VERSION: &str = "0.34.0";
@@ -69,6 +69,7 @@ pub async fn handle(service: Arc<Service>, request: Request) -> Response {
     let guarded = request.method() != Method::OPTIONS
         && GUARDED_PREFIXES
             .iter()
+            .chain(service.dashboard.iter().map(|_| &dashboard::DATA_PATH))
             .any(|prefix| request.uri().path().starts_with(prefix));
     if guarded && !config.api_keys.is_empty() && !has_key(request.headers(), &config.api_keys) {
         return respond(401, JSON, r#"{"error":"Unauthorized"}"#.to_owned());
@@ -185,11 +186,13 @@ enum Route {
     Chat,
     Tokenize,
     Detokenize,
+    Dashboard,
+    DashboardData,
 }
 
 impl Route {
     /// The route of a path with its methods.
-    fn at(path: &str) -> Option<(Self, &'static [Method])> {
+    fn at(service: &Service, path: &str) -> Option<(Self, &'static [Method])> {
         const GET: &[Method] = &[Method::GET];
         const POST: &[Method] = &[Method::POST];
         Some(match path {
@@ -202,6 +205,9 @@ impl Route {
             "/v1/chat/completions" => (Self::Chat, POST),
             "/tokenize" => (Self::Tokenize, POST),
             "/detokenize" => (Self::Detokenize, POST),
+            // Not in the reference.
+            dashboard::PAGE_PATH if service.dashboard.is_some() => (Self::Dashboard, GET),
+            dashboard::DATA_PATH if service.dashboard.is_some() => (Self::DashboardData, GET),
             // An app of its own, which takes every method and path below.
             _ if path == "/metrics" || path.starts_with("/metrics/") => (Self::Metrics, &[]),
             _ => return None,
@@ -211,9 +217,9 @@ impl Route {
 
 async fn route(service: &Arc<Service>, request: Request) -> Response {
     let path = request.uri().path();
-    let Some((route, methods)) = Route::at(path) else {
+    let Some((route, methods)) = Route::at(service, path) else {
         let trimmed = path.trim_end_matches('/');
-        return match Route::at(trimmed).filter(|_| trimmed != path) {
+        return match Route::at(service, trimmed).filter(|_| trimmed != path) {
             Some(_) => redirect(request.headers(), request.uri(), trimmed),
             None => error(&ApiError::detail(404, "Not Found")),
         };
@@ -243,6 +249,16 @@ async fn route(service: &Arc<Service>, request: Request) -> Response {
             };
             respond(200, "text/plain; version=0.0.4; charset=utf-8", page)
         }
+        Route::Dashboard => dashboard_page(),
+        Route::DashboardData => match dashboard::data(service).await {
+            Ok(data) => {
+                let mut response = respond(200, JSON, data);
+                let now = HeaderValue::from_static("no-store");
+                response.headers_mut().insert(CACHE_CONTROL, now);
+                response
+            }
+            Err(failure) => error(&failure.into()),
+        },
         Route::Completions | Route::Chat | Route::Tokenize | Route::Detokenize => {
             match answer(service, route, request).await {
                 Ok(Reply::Json(body)) => respond(200, JSON, body),
@@ -257,6 +273,19 @@ async fn route(service: &Arc<Service>, request: Request) -> Response {
             }
         }
     }
+}
+
+/// The page of [`dashboard`]. It has everything in itself, and the browser may
+/// not load anything else for it nor show it within another site.
+fn dashboard_page() -> Response {
+    let mut response = respond(200, "text/html; charset=utf-8", dashboard::PAGE.to_owned());
+    let headers = response.headers_mut();
+    let policy = "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; \
+                  connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+    headers.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(policy));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
 }
 
 /// The routes with a body.

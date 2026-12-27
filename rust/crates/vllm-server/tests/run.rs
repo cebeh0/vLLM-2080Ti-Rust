@@ -29,7 +29,7 @@ use vllm_runner::engine::{
 use vllm_runner::kv_cache::KvLayout;
 use vllm_runner::route::FP8_KV_4X;
 use vllm_runner::runner::{SampledRow, StepPlan};
-use vllm_server::{run, Frontend, Service};
+use vllm_server::{run, DashboardConfig, Frontend, Service};
 use vllm_sys::{Error, Result};
 
 const NAME: &str = "m";
@@ -131,6 +131,11 @@ impl Server {
             let mut engine = EngineCore::new(scheduler, runner, manager.max_model_len);
             let mut config = config_of("launcher", &lines("serve-launcher.jsonl", 2501)[0]);
             config.served_model_names = vec![NAME.into()];
+            config.dashboard = Some(DashboardConfig {
+                route: "fp8kv4x".into(),
+                mode: "fast".into(),
+                cards: vec![0, 1],
+            });
             let route = route();
             let (client, inbox, events) = engine_channels();
             let tokenizer = route.tokenizer().clone();
@@ -308,6 +313,61 @@ fn answers_many_clients_at_once() {
         .sum();
     let counted = server.metric("vllm:generation_tokens_total");
     assert_eq!(counted, tokens as f64);
+    server.stop().unwrap();
+}
+
+/// The status page's numbers over a whole run of the engine.
+#[test]
+fn the_status_page_counts_the_work() {
+    let pace = Duration::from_millis(5);
+    let server = Server::start(pace);
+    let now = || {
+        let (status, data) = server.get("/dashboard/data");
+        assert_eq!(status, 200, "{data}");
+        let data: Json = serde_json::from_str(&data).unwrap();
+        data["engine"].clone()
+    };
+    // At rest: a step that was planned already still follows the last token.
+    // Idle time is not work, else this would never come.
+    let engine = || {
+        server.wait_for("idle", "vllm:num_requests_running", 0.0);
+        let start = Instant::now();
+        loop {
+            let before = now();
+            thread::sleep(20 * pace);
+            if now() == before {
+                return before;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "{before}");
+        }
+    };
+    let count = |engine: &Json, name: &str| engine[name].as_u64().unwrap();
+    let seconds = |engine: &Json, name: &str| engine[name].as_f64().unwrap();
+    let before = engine();
+    assert_eq!(count(&before, "prefill_tokens"), 0);
+    assert_eq!(seconds(&before, "busy_seconds"), 0.0);
+
+    let (len, tokens) = (5000, 40);
+    assert_eq!(read(server.complete(len, tokens, false)).0, 200);
+    let first = engine();
+    assert_eq!(count(&first, "prefill_tokens"), len as u64);
+    assert_eq!(count(&first, "generation_tokens"), tokens as u64);
+    // The first token comes with the end of the prompt.
+    let steps = pace.as_secs_f64() * (tokens - 1) as f64;
+    let prefill = seconds(&first, "prefill_seconds");
+    assert!(prefill >= pace.as_secs_f64(), "{first}");
+    assert!(
+        seconds(&first, "busy_seconds") >= prefill + steps,
+        "{first}"
+    );
+
+    // What the cache has is not computed again.
+    assert_eq!(read(server.complete(len, 1, false)).0, 200);
+    let second = engine();
+    let hits = count(&second, "prefix_cache_hits");
+    assert!(hits > 0 && hits < len as u64, "{second}");
+    assert_eq!(count(&second, "prefill_tokens"), 2 * len as u64 - hits);
+    assert_eq!(count(&second, "prefix_cache_queries"), 2 * len as u64);
     server.stop().unwrap();
 }
 

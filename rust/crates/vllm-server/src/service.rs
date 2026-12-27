@@ -19,6 +19,7 @@ use vllm_text::pyjson::{Dict, Value};
 use vllm_text::{ClientError, Qwen4Renderer, RequestOutput, Tokenizer};
 
 use crate::body::ValidRequest;
+use crate::dashboard::{Dashboard, DashboardConfig};
 use crate::error::{ApiError, Failure};
 use crate::frontend::{Frontend, Outputs};
 use crate::media::{Media, MediaConfig};
@@ -48,6 +49,8 @@ pub struct ServerConfig {
     /// `--api-key`; without one everybody may ask.
     pub api_keys: Vec<String>,
     pub media: MediaConfig,
+    /// Without `--disable-dashboard`: the status page at `/dashboard`.
+    pub dashboard: Option<DashboardConfig>,
 }
 
 /// The server behind its routes.
@@ -59,6 +62,7 @@ pub struct Service {
     pub(crate) renderer: Qwen4Renderer,
     pub(crate) media: Media,
     pub(crate) frontend: Arc<Frontend>,
+    pub(crate) dashboard: Option<Dashboard>,
 }
 
 impl Service {
@@ -68,6 +72,7 @@ impl Service {
             parsers: ChatParsers::new(tokenizer.clone(), config.parsers),
             renderer: Qwen4Renderer::new(tokenizer, config.media.limits),
             media: Media::new(&config.media),
+            dashboard: config.dashboard.clone().map(Dashboard::new),
             config,
             route,
             frontend,

@@ -125,6 +125,7 @@ pub fn config_of(config: &str, first: &Json) -> ServerConfig {
         allowed_origins: vec!["*".into()],
         api_keys: Vec::new(),
         media: media(),
+        dashboard: None,
     }
 }
 

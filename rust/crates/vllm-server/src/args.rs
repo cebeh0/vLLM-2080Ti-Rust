@@ -27,7 +27,7 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--default-chat-template-kwargs JSON] [--limit-mm-per-prompt JSON]
     [--mm-processor-kwargs JSON] [--skip-mm-profiling] [--allowed-media-domains DOMAIN...]
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
-    [--engram-config JSON] [--disable-log-stats] [--allow-tight-kv]
+    [--engram-config JSON] [--disable-log-stats] [--allow-tight-kv] [--disable-dashboard]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
 The mode is MODE of the launcher, safe by default; the others need a speculative config.
@@ -38,6 +38,8 @@ the checkpoint, {\"cpu_offload\":true} loads it into RAM (about 19 GiB) before t
 Without it they come from the checkpoint; the reference would load the table.
 A route with more than one request at a time starts only if the KV cache holds all of them at
 full length, unless --allow-tight-kv is given.
+The status page of the server and the cards is at /dashboard, unless --disable-dashboard is
+given.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT.
 Without the last two, RUSTPORT_KERNELS names the kernels of all routes; those of this one are
 in ROUTE/triton and ROUTE/humming below it. The key defaults to VLLM_API_KEY. The limits for
@@ -88,6 +90,8 @@ pub struct ServerArgs {
     /// The server starts even if its KV cache cannot hold every request at
     /// full length.
     pub allow_tight_kv: bool,
+    /// Without `--disable-dashboard`.
+    pub dashboard: bool,
     pub parsers: ParserConfig,
     pub enable_prompt_tokens_details: bool,
     pub default_chat_template_kwargs: Dict,
@@ -165,6 +169,7 @@ struct Given {
     draft_metrics: DraftMetricsLevel,
     disable_log_stats: bool,
     allow_tight_kv: bool,
+    disable_dashboard: bool,
     reasoning_parser: bool,
     tool_parser: bool,
     auto_tool_choice: bool,
@@ -185,6 +190,7 @@ impl Given {
             "--skip-mm-profiling" => self.skip_mm_profiling = true,
             "--disable-log-stats" => self.disable_log_stats = true,
             "--allow-tight-kv" => self.allow_tight_kv = true,
+            "--disable-dashboard" => self.disable_dashboard = true,
             _ => return false,
         }
         true
@@ -348,6 +354,7 @@ impl Given {
             long_prefill_token_threshold: self.long_prefill_token_threshold,
             draft,
             disable_log_stats: self.disable_log_stats,
+            dashboard: !self.disable_dashboard,
             allow_tight_kv: self.allow_tight_kv,
             parsers: ParserConfig {
                 reasoning: self.reasoning_parser,
@@ -586,7 +593,7 @@ mod tests {
         assert_eq!(args.kv_memory, KvMemory::Utilization(0.92));
         assert_eq!(args.long_prefill_token_threshold, 0);
         assert_eq!(args.draft, None);
-        assert!(!args.disable_log_stats && !args.allow_tight_kv);
+        assert!(!args.disable_log_stats && !args.allow_tight_kv && args.dashboard);
         assert!(args.api_keys.is_empty());
         assert!(!args.parsers.reasoning && !args.parsers.tools);
         assert!(args.parsers.strict_tools);
@@ -675,7 +682,7 @@ mod tests {
                       \"draft_sample_method\":\"greedy\"}";
         let line = format!(
             "{DIRS} --speculative-config {config} --per-request-spec-decode-metrics detailed \
-             --disable-log-stats --allow-tight-kv"
+             --disable-log-stats --allow-tight-kv --disable-dashboard"
         );
         let args = parse(&line, &[]).unwrap();
         let expected = DraftArgs {
@@ -684,7 +691,7 @@ mod tests {
             metrics: DraftMetricsLevel::Detailed,
         };
         assert_eq!(args.draft, Some(expected));
-        assert!(args.disable_log_stats && args.allow_tight_kv);
+        assert!(args.disable_log_stats && args.allow_tight_kv && !args.dashboard);
         for (from, to) in [
             ("dflash", "mtp"),
             (":7", ":5"),

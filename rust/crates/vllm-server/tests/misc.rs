@@ -10,13 +10,18 @@
 mod common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
+use axum::body::{to_bytes, Body};
+use axum::http::{HeaderMap, Request};
 use common::{config_of, headers_of, lines, normal, route, start, texts, Exchange};
 use fancy_regex::Regex;
 use serde_json::{json, Value as Json};
 use vllm_core::FinishReason;
-use vllm_runner::engine::{EngineCommand, EngineEvent, EngineInbox, EngineStats, RequestOutput};
-use vllm_server::Service;
+use vllm_runner::engine::{
+    Busy, EngineCommand, EngineEvent, EngineInbox, EngineStats, RequestOutput,
+};
+use vllm_server::{handle, DashboardConfig, Service};
 
 fn json_type() -> Json {
     json!([["content-type", "application/json"]])
@@ -141,6 +146,137 @@ fn prompts_at_the_limit_of_the_context() {
             );
         }
     }
+}
+
+/// The answer to a GET, run with a runtime: the sensors are read on a thread
+/// of their own.
+fn get(service: &Arc<Service>, path: &str, key: Option<&str>) -> (u16, HeaderMap, String) {
+    let mut request = Request::builder().uri(path);
+    if let Some(key) = key {
+        request = request.header("authorization", format!("Bearer {key}"));
+    }
+    let request = request.body(Body::empty()).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread().build();
+    runtime.unwrap().block_on(async {
+        let response = handle(service.clone(), request).await;
+        let (parts, body) = response.into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        (parts.status.as_u16(), parts.headers, body)
+    })
+}
+
+/// The port's own page: there only if the server has it, and its data only
+/// with the key.
+#[test]
+fn the_status_page() {
+    let (without, _inbox) = service(&["*".into()], None);
+    for path in ["/dashboard", "/dashboard/", "/dashboard/data"] {
+        let (status, _, body) = get(&without, path, None);
+        assert_eq!((status, body.as_str()), (404, r#"{"detail":"Not Found"}"#));
+    }
+
+    let first = &lines("serve-launcher.jsonl", 2501)[0];
+    let mut config = config_of("launcher", first);
+    config.api_keys = vec!["sesame".into()];
+    config.dashboard = Some(DashboardConfig {
+        route: "fp8kv1x".into(),
+        mode: "fast".into(),
+        cards: vec![0, 1],
+    });
+    let (service, _inbox) = start(config, &route());
+    let (status, headers, page) = get(&service, "/dashboard", None);
+    assert_eq!(status, 200);
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    let policy = headers["content-security-policy"].to_str().unwrap();
+    assert!(policy.starts_with("default-src 'none';"), "{policy}");
+    assert!(page.starts_with("<!DOCTYPE html>"));
+    assert_eq!(get(&service, "/dashboard/", None).0, 307);
+    for key in [None, Some("other")] {
+        for path in ["/dashboard/data", "/dashboard/data/"] {
+            let (status, _, body) = get(&service, path, key);
+            assert_eq!(
+                (status, body.as_str()),
+                (401, r#"{"error":"Unauthorized"}"#)
+            );
+        }
+    }
+
+    let mut stats = EngineStats {
+        running: 1,
+        waiting: 2,
+        kv_cache_usage: 0.0625,
+        busy: Busy {
+            all: Duration::from_millis(1500),
+            prefill: Duration::from_millis(500),
+        },
+        ..EngineStats::default()
+    };
+    stats.totals.prefill_tokens = 4096;
+    stats.totals.prefix_cache_queries = 5000;
+    stats.totals.prefix_cache_hits = 904;
+    stats.totals.preemptions = 3;
+    stats.totals.drafts.num_draft_tokens = 70;
+    stats.totals.drafts.num_accepted_tokens = 35;
+    service.frontend().handle(EngineEvent::Stats(stats));
+    let (status, headers, data) = get(&service, "/dashboard/data", Some("sesame"));
+    assert_eq!(status, 200);
+    assert_eq!(headers["cache-control"], "no-store");
+    let data: Json = serde_json::from_str(&data).unwrap();
+    let engine = json!({
+        "running": 1, "waiting": 2, "kv_cache_usage": 0.0625, "busy_seconds": 1.5,
+        "prefill_seconds": 0.5, "prefill_tokens": 4096, "generation_tokens": 0, "prefix_cache_queries": 5000,
+        "prefix_cache_hits": 904, "preemptions": 3, "draft_tokens": 70,
+        "accepted_draft_tokens": 35,
+    });
+    assert_eq!(data["engine"], engine);
+    assert_eq!(data["model"], first["names"][0]);
+    assert_eq!(
+        (&data["route"], &data["mode"]),
+        (&json!("fp8kv1x"), &json!("fast"))
+    );
+    assert_eq!(
+        (&data["alive"], &data["max_model_len"]),
+        (&json!(true), &json!(262_144))
+    );
+    assert!(data["uptime"].as_f64().unwrap() >= 0.0);
+    let machine = &data["machine"];
+    assert!(machine["cpu_threads"].as_u64().unwrap() > 0);
+    assert!(machine["cpu_busy_ticks"].as_u64() < machine["cpu_ticks"].as_u64());
+    assert!(machine["memory_available_bytes"].as_u64() < machine["memory_total_bytes"].as_u64());
+    // These tests run without the cards as well as with them.
+    let cards = data["cards"].as_array().unwrap();
+    match data["cards_error"].as_str() {
+        Some(error) => assert!(cards.is_empty() && !error.is_empty()),
+        None => {
+            assert_eq!(cards.len(), 2);
+            for (index, card) in cards.iter().enumerate() {
+                assert_eq!(card["index"], index);
+                assert!(card["name"].as_str().unwrap().contains("2080 Ti"), "{card}");
+                assert!(
+                    (10..100).contains(&card["temperature"].as_u64().unwrap()),
+                    "{card}"
+                );
+                assert!(
+                    card["memory_total_bytes"].as_u64().unwrap() > 20 << 30,
+                    "{card}"
+                );
+                for value in [
+                    "fan",
+                    "power_watts",
+                    "power_limit_watts",
+                    "clock_mhz",
+                    "load",
+                ] {
+                    assert!(card[value].is_number(), "{value} of {card}");
+                }
+            }
+        }
+    }
+
+    service.frontend().engine_stopped();
+    let (_, _, data) = get(&service, "/dashboard/data", Some("sesame"));
+    assert!(data.contains(r#""alive":false"#));
 }
 
 #[test]
