@@ -28,7 +28,7 @@ It rejects beam search and everything that would have to enforce a grammar with 
 
 **Phase 7** is completed, accepted by the user on 2026-12-27 ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §19). The launcher that reads `profiles/` starts and stops the server in a runtime image without Python ([LAUNCHER.md](LAUNCHER.md), [README](../../rust/README.md#the-runtime-image)). Of the six profiles in four modes, 15 combinations start and answer; the others are refused with the reason: 4×262K always and 2×524K in `normal` and `aggressive` because of the KV cache, NVFP4-KV outside `fast`. The answers through launcher and image are the same as in Phase 6: up to 2 048 tokens bitwise equal to the reference, INT4 within its spread ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §14, §15). Launcher and image cost no speed (§18, measured on 1×1M in `fast`). The N-gram table can lie in RAM (`PLE_PLACEMENT=ram`, and `auto` as in the reference) or stay in the file (`ssd`); up to 2 048 tokens the answers are bitwise the same ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §13).
 
-**The status page** at `/dashboard` is an addition of the port. It shows speed, requests, KV cache and the sensors of cards and machine, tried on `fp8kv1x` in `fast`. What an open page costs in speed is not measured yet ([FINDINGS-STATUS-PAGE](FINDINGS-STATUS-PAGE.md)).
+**The status page** at `/dashboard` is an addition of the port. It shows speed, requests, KV cache and the sensors of cards and machine, tried on `fp8kv1x` in `fast`. An open page costs no measurable speed there ([FINDINGS-STATUS-PAGE](FINDINGS-STATUS-PAGE.md) §4).
 
 ## Speed
 

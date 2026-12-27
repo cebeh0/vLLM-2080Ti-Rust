@@ -139,7 +139,7 @@ Plan approved on 2026-12-27, with all proposals: [PLAN-PHASE7.md](PLAN-PHASE7.md
 
 ### After Phase 7 – status page
 
-Agreed on 2026-12-27 as a building block of its own, after the acceptance of Phase 7. Built on the same day, except for the measurement of what it costs: [FINDINGS-STATUS-PAGE.md](FINDINGS-STATUS-PAGE.md). The reference's server has no such page; it is an addition of the port.
+Agreed on 2026-12-27 as a building block of its own, after the acceptance of Phase 7. Completed on 2026-12-28: [FINDINGS-STATUS-PAGE.md](FINDINGS-STATUS-PAGE.md). An open page costs no measurable speed. The reference's server has no such page; it is an addition of the port.
 
 - One page of the server at `/dashboard`, on the server's port: no further service, nothing loaded from the internet. On by default, `DASHBOARD=0` turns it off.
 - **Per card:** temperature, fan, power and power limit, clocks, load, memory, reason for throttling, all from NVML. **Machine:** CPU load, RAM, and the CPU temperature if it can be read in the container. **Server:** tokens per second, running and waiting requests, KV cache usage, prefix cache hits, acceptance rate of the draft model.
