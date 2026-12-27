@@ -710,6 +710,28 @@ fn profiles() {
     }
 }
 
+/// `image/kernels.sh` builds and `image/build.sh` packs the kernels of every
+/// route, from the recipe of its profile.
+#[test]
+fn kernels_of_every_route() {
+    let rust = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let list = |script: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(rust.join("image").join(script)).unwrap();
+        let (_, rest) = text.split_once("\nroutes=(").expect(script);
+        let routes = rest.split_once(')').unwrap().0;
+        routes.split_whitespace().map(str::to_owned).collect()
+    };
+    let recipe = |route: &Route| route.profile.strip_suffix(".env").unwrap();
+    let named = ROUTES.iter().map(|r| format!("{}={}", r.name, recipe(r)));
+    assert_eq!(list("kernels.sh"), named.collect::<Vec<_>>());
+    let names: Vec<_> = ROUTES.iter().map(|r| r.name).collect();
+    assert_eq!(list("build.sh"), names);
+    for route in &ROUTES {
+        let recipe = rust.join("kernels-aot/routes").join(recipe(route));
+        assert!(recipe.is_dir(), "{}", recipe.display());
+    }
+}
+
 /// The lists of settings in the documentation are the program's.
 #[test]
 fn documented() {

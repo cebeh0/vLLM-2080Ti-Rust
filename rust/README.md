@@ -22,6 +22,35 @@ Plan and architecture are in [`docs/rust-port/`](../docs/rust-port/), above all 
 
 `vllm-sys` loads vLLM `_C`, `_moe_C` and the Humming launcher from the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`. Python is not needed for this. A library is loaded only if its SHA-256 matches the value in `src/library.rs`.
 
+## Quick start
+
+From the checkout to the first chat, on a machine with two connected RTX 2080 Ti of 22 GB each, Docker with the NVIDIA runtime and the image `vllm-2080ti:0.3.5-post8-vllm0.34.0` of the reference's release v0.3.5-post8. The commands run in the repository's root. Every step but the last two is needed once.
+
+```bash
+# 1. The toolchain: the block "Set up once" below.
+
+# 2. The crates. Apart from step 1 nothing else is downloaded.
+rust/scripts/cargo-in-reference.sh fetch --locked
+
+# 3. The kernels of the six routes, from the recipes in kernels-aot/routes.
+rust/image/kernels.sh
+
+# 4. The runtime image and the launcher.
+rust/image/build.sh
+rust/scripts/cargo-in-reference.sh rustc -p vllm-launcher --release --bin rustport-launcher -- -C target-feature=+crt-static
+
+# 5. Start. MODEL and DRAFT are the directories of the checkpoint and of the DFlash2 draft model.
+rust/target/release/rustport-launcher --model-dir "$MODEL" --speculative-model "$DRAFT" \
+    --profile 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image --served-name qwen4
+
+# 6. A chat, and the end.
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+    -d '{"model":"qwen4","messages":[{"role":"user","content":"What is the capital of France?"}],"max_tokens":200}'
+rust/target/release/rustport-launcher --stop
+```
+
+On a Ryzen 5 5600X the kernels take about 27 minutes and the image 6. The kernels need 2.4 GB, the image 6.4 GB in Docker. A start takes about a minute. Which profile starts on which cards is in [`STATUS.md`](../docs/rust-port/STATUS.md), every setting in [`LAUNCHER.md`](../docs/rust-port/LAUNCHER.md).
+
 ## Building and checking
 
 The build happens in the reference image. It provides libtorch, CUDA 13.0, gcc and ninja. Rust and CMake are outside the image in a toolchain directory and are mounted (default: `~/rustport/toolchain`).
@@ -111,10 +140,11 @@ rust/target/release/rustport-launcher --stop
 `image/build.sh` builds `rustport:<version>`: the server, its libraries and the kernels of the six routes in an image without a base, so without Python, compiler and shell. Everything comes from the reference image and from the build; nothing is downloaded. **It holds NVIDIA's CUDA libraries: it is for your own machine, do not publish it.**
 
 ```bash
-mkdir -p ~/rustport/kernels         # one directory or link per route, with triton/ and humming/
-ln -s ~/rustport/aot/route-4x262K ~/rustport/kernels/fp8kv4x    # and so on for all six
-rust/image/build.sh ~/rustport/kernels
+rust/image/kernels.sh ~/rustport/kernels    # the kernels, one directory per route
+rust/image/build.sh ~/rustport/kernels      # the image with them
 ```
+
+`kernels.sh` leaves a route alone that is there already. A link to an output of `kernels-aot/build.sh` counts, too.
 
 The first build takes a few minutes. After a change to the server only its layer is new. The image has about 4 GB; Docker shows more because it keeps the compressed layers, too.
 
