@@ -55,6 +55,12 @@ pub(crate) struct VsGraph {
     _private: [u8; 0],
 }
 
+/// Opaque `vs_host_memory` (owns or shares page-locked host memory).
+#[repr(C)]
+pub(crate) struct VsHostMemory {
+    _private: [u8; 0],
+}
+
 /// `vs_mempool` (`at::cuda::MempoolId_t`).
 #[repr(C)]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +270,20 @@ extern "C" {
         nbytes: *mut usize,
     ) -> i32;
     pub(crate) fn vs_tensor_write_staged(t: *const VsTensor, staging: *const VsTensor) -> i32;
+    pub(crate) fn vs_host_memory_new(
+        nbytes: usize,
+        device: i32,
+        out: *mut *mut VsHostMemory,
+        data: *mut *mut c_void,
+    ) -> i32;
+    pub(crate) fn vs_host_memory_free(m: *mut VsHostMemory);
+    pub(crate) fn vs_host_memory_view(
+        m: *const VsHostMemory,
+        sizes: *const i64,
+        ndim: usize,
+        dtype: i32,
+        out: *mut *mut VsTensor,
+    ) -> i32;
     pub(crate) fn vs_tensor_to_host(t: *const VsTensor, dst: *mut c_void, nbytes: usize) -> i32;
     pub(crate) fn vs_tensor_share(t: *const VsTensor, out: *mut *mut VsTensor) -> i32;
     pub(crate) fn vs_tensor_free(t: *mut VsTensor);

@@ -95,11 +95,16 @@ the reference rejects with HTTP 400. This yields 7 new variants, all of which
 
 ## Contents
 
-- `triton/specs.jsonl`: 304 specializations of 84 kernels. Every one carries
-  under `expected` the cache key and SHA-256 of the reference cubin. All 304
+- `triton/specs.jsonl`: 305 specializations of 85 kernels. Every one carries
+  under `expected` the cache key and SHA-256 of the reference cubin. All 305
   were in the reference cache and were byte-identical when rebuilt. `modes`
   and `phases` say in which mode and in which phase of the capture the variant
   occurred.
+  - One of them came with Phase 7:
+    `_lookup_ple_embedding_from_pinned_kernel` reads the rows of the N-gram
+    table from RAM (`PLE_PLACEMENT=ram`, the runs c33 (`fast`) and c36
+    (`normal`), 2026-12-27). All other runs had `ssd`. The numbers below are
+    without it; every build has one variant more.
   - `parity` uses 123 of them (65 kernels), 40 occur only there.
   - `safe` uses 151, `normal` and `aggressive` 170 each, `fast` 247. Of these
     `fast` alone has 92: 46 context lengths of the SM75 short prefill in two

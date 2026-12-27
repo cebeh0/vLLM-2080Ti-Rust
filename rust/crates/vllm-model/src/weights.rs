@@ -184,8 +184,9 @@ pub struct PleWeights {
     pub norm_query: Tensor,
     pub norm_conv: Tensor,
     pub conv1d: Tensor,
-    /// `ngram_embedding.weight`: empty `[0, head_dim]` float8_e4m3fn under
-    /// engram disk offload (the rows are read from the checkpoint files).
+    /// `ngram_embedding.weight`: empty `[0, head_dim]` float8_e4m3fn, as the
+    /// reference has it under engram disk offload. The rows come from
+    /// [`crate::ngram`].
     pub ngram_weight: Tensor,
     /// `ngram_embedding.weight_scale`, float32 `[1]`.
     pub ngram_weight_scale: Tensor,
@@ -889,7 +890,7 @@ fn load_qsa(src: &Source<'_>, p: &str, d: &Dims, repack: &WeightRepack) -> Resul
 }
 
 /// `Qwen4ExpPLELayer`, replicated (`disable_tp=True`), with the n-gram
-/// table left in the checkpoint files (engram disk offload).
+/// table left in the checkpoint files ([`crate::ngram`] reads it).
 fn load_ple(src: &Source<'_>, p: &str, d: &Dims) -> Result<PleWeights> {
     let a = format!("{p}ple.");
     let width = d.hc_width();

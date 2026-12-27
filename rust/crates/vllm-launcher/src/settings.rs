@@ -18,6 +18,7 @@ use crate::keys::{Rule, KEYS};
 use crate::options::{on_or_off, Given, Options};
 use crate::profile;
 use crate::routes::{Route, ROUTES};
+use crate::table;
 
 /// `MODE`, with the names the server has for it.
 pub const MODES: [&str; 4] = ["safe", "normal", "fast", "aggressive"];
@@ -75,6 +76,10 @@ pub struct Settings {
     pub skip_mm_profiling: bool,
     /// `PLE_PLACEMENT` as it was given.
     pub ple_placement: String,
+    /// The bytes of the checkpoint's N-gram table, if they are known.
+    pub table_bytes: Option<u64>,
+    /// Whether the table goes into RAM ([`Settings::place_table`]).
+    pub table_in_ram: bool,
     /// Variables for the server's environment.
     pub environment: Vec<(&'static str, String)>,
     pub start_timeout: u64,
@@ -195,8 +200,14 @@ pub fn profile_dir(options: &Options, home: &Path) -> PathBuf {
 
 impl Settings {
     /// Derives the settings, or says everything that is wrong with them.
-    /// `home` is the directory with `profiles/`.
-    pub fn derive(options: &Options, home: &Path, cards: &Cards) -> Result<Self, Vec<String>> {
+    /// `home` is the directory with `profiles/`, `available_ram` what other
+    /// programs leave of the machine's RAM.
+    pub fn derive(
+        options: &Options,
+        home: &Path,
+        cards: &Cards,
+        available_ram: Option<u64>,
+    ) -> Result<Self, Vec<String>> {
         let one = |problem: String| vec![problem];
         let given = |name: &str| options.value(name).filter(|value| !value.is_empty());
 
@@ -266,12 +277,6 @@ impl Settings {
         let ple_placement = values.checked("PLE_PLACEMENT", "auto, ssd or ram", |value| {
             matches!(value, "auto" | "ssd" | "ram")
         });
-        if ple_placement == "ram" {
-            values.problem(
-                "PLE_PLACEMENT",
-                "the port reads the N-gram table from the file (ssd)",
-            );
-        }
 
         let port = values.number("PORT", 8000, "not a port", |port| port > 0);
         let scope = values.checked("SERVICE_SCOPE", "local or lan", |value| {
@@ -317,11 +322,6 @@ impl Settings {
         if draft.is_none() && values.text("SPECULATIVE_MODEL").is_some() {
             notes.push("SPECULATIVE_MODEL is not used: SPECULATIVE_METHOD is off".into());
         }
-        if ple_placement != "ssd" {
-            notes.push(
-                "PLE_PLACEMENT=auto means ssd: the N-gram table is read from the file".into(),
-            );
-        }
         for name in &options.unknown_variables {
             notes.push(format!("{name} has no effect: the port does not read it"));
         }
@@ -336,8 +336,8 @@ impl Settings {
             "" => default.to_owned(),
             _ => text,
         };
-        match (route, model_dir) {
-            (Some(route), Some(model_dir)) if values.problems.is_empty() => Ok(Self {
+        let settings = match (route, model_dir) {
+            (Some(route), Some(model_dir)) if values.problems.is_empty() => Self {
                 route,
                 profile: name,
                 mode,
@@ -362,6 +362,8 @@ impl Settings {
                 processor_kwargs,
                 skip_mm_profiling,
                 ple_placement: or(ple_placement, "auto"),
+                table_bytes: table::bytes(&model_dir),
+                table_in_ram: false,
                 environment,
                 start_timeout,
                 log_dir: log_dir.unwrap_or_else(|| home.join("run-logs")),
@@ -371,8 +373,29 @@ impl Settings {
                 model_dir,
                 draft,
                 cards,
-            }),
-            _ => Err(values.problems),
+            },
+            _ => return Err(values.problems),
+        };
+        Ok(settings.place_table(available_ram))
+    }
+
+    /// Decides where the N-gram table goes: where `PLE_PLACEMENT` says, with
+    /// `auto` into RAM if enough of it is free.
+    #[must_use]
+    pub fn place_table(mut self, available_ram: Option<u64>) -> Self {
+        self.table_in_ram = match self.ple_placement.as_str() {
+            "auto" => table::fits_well(self.table_bytes, available_ram),
+            placement => placement == "ram",
+        };
+        self
+    }
+
+    /// `PLE_PLACEMENT` with what `auto` means.
+    pub fn placement(&self) -> &str {
+        match (self.ple_placement.as_str(), self.table_in_ram) {
+            ("auto", true) => "auto (ram)",
+            ("auto", false) => "auto (ssd)",
+            (given, _) => given,
         }
     }
 
@@ -394,6 +417,12 @@ impl Settings {
         give("--model", &self.model_dir.to_string_lossy());
         give("--served-model-name", &self.served_name);
         give("--gpu-memory-utilization", &self.gpu_util);
+        let engram = if self.table_in_ram {
+            r#"{"cpu_offload":true,"disk_offload":false}"#
+        } else {
+            r#"{"disk_offload":true}"#
+        };
+        give("--engram-config", engram);
         give("--allowed-origins", &self.allowed_origins);
         give(
             "--long-prefill-token-threshold",

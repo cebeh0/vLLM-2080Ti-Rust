@@ -20,6 +20,7 @@ use crate::docker::{Docker, Service};
 use crate::http::Client;
 use crate::settings::Settings;
 use crate::summary::quoted;
+use crate::table;
 
 /// How a launch ended without a server.
 #[derive(Debug, PartialEq, Eq)]
@@ -97,6 +98,9 @@ pub fn start(
 ) -> Result<(), End> {
     docker.check_image(image)?;
     check_port(settings)?;
+    if settings.table_in_ram {
+        table::check(settings.table_bytes, table::available_ram())?;
+    }
     // One that ended by itself, or with the machine, has the name still.
     let left = docker.services()?;
     let own = name(settings.port);

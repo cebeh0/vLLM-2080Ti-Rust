@@ -98,6 +98,13 @@ struct vs_graph {
   std::shared_ptr<at::cuda::CUDAGraph> g = std::make_shared<at::cuda::CUDAGraph>();
 };
 
+struct vs_host_memory {
+  // Shared with the tensors of vs_host_memory_view.
+  std::shared_ptr<void> p;
+  size_t nbytes;
+  int32_t device;
+};
+
 struct vs_module {
   CUmodule m;
   c10::DeviceIndex device;
@@ -947,6 +954,46 @@ int32_t vs_tensor_from_host(const void* data, size_t nbytes, const int64_t* size
       dst.copy_(src, /*non_blocking=*/false);
     }
     *out = new vs_tensor{std::move(dst)};
+  });
+}
+
+int32_t vs_host_memory_new(size_t nbytes, int32_t device, vs_host_memory** out, void** data) {
+  return guarded([&] {
+    require(out != nullptr && data != nullptr, "null argument");
+    require(nbytes > 0, "no bytes to allocate");
+    c10::cuda::CUDAGuard guard(cuda_index(device));
+    void* p = nullptr;
+    C10_CUDA_CHECK(cudaHostAlloc(&p, nbytes, cudaHostAllocDefault));
+    // Kernels that read the memory may still be running; the runtime does not
+    // say that cudaFreeHost waits for them.
+    std::shared_ptr<void> memory(p, [device](void* p) {
+      int previous = 0;
+      const bool known = cudaGetDevice(&previous) == cudaSuccess;
+      cudaSetDevice(device);
+      cudaDeviceSynchronize();
+      cudaFreeHost(p);
+      if (known) cudaSetDevice(previous);
+    });
+    *data = p;
+    *out = new vs_host_memory{std::move(memory), nbytes, device};
+  });
+}
+
+void vs_host_memory_free(vs_host_memory* m) { delete m; }
+
+int32_t vs_host_memory_view(const vs_host_memory* m, const int64_t* sizes, size_t ndim,
+                            int32_t dtype, vs_tensor** out) {
+  return guarded([&] {
+    require(m != nullptr && out != nullptr, "null argument");
+    require(sizes != nullptr || ndim == 0, "sizes is null");
+    const auto options =
+        make_options(dtype, static_cast<int32_t>(c10::DeviceType::CUDA), m->device);
+    // Checks the sizes too: an empty tensor on no device takes no memory.
+    const auto shape = at::empty(c10::IntArrayRef(sizes, ndim), options.device(c10::kMeta));
+    require(static_cast<size_t>(shape.nbytes()) == m->nbytes,
+            "byte length does not match shape and dtype");
+    *out = new vs_tensor{at::from_blob(m->p.get(), c10::IntArrayRef(sizes, ndim),
+                                       [keep = m->p](void*) {}, options)};
   });
 }
 

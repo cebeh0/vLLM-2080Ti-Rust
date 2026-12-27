@@ -11,6 +11,7 @@
 //! `tools/docker_runtime.sh` of the reference make of them, and from the
 //! reference's server logs.
 
+use vllm_model::ngram::NgramRows;
 use vllm_model::qsa::KvCacheDtype;
 use vllm_sys::{Error, Result};
 
@@ -86,6 +87,9 @@ pub struct Route {
     ///
     /// [`TextModel::with_sm75_tuning`]: vllm_model::model::TextModel::with_sm75_tuning
     pub sm75_tuning: bool,
+    /// Where the rows of the n-gram tables come from (`PLE_PLACEMENT` of the
+    /// launcher). From the files here, as in all recordings of the reference.
+    pub ngram_rows: NgramRows,
 }
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`: fp8 KV,
@@ -104,6 +108,7 @@ pub const FP8_KV: Route = Route {
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
+    ngram_rows: NgramRows::File,
 };
 
 /// The profile of [`FP8_KV`] with prefix caching in mode `align`, as the
@@ -135,6 +140,7 @@ pub const NVFP4_KV: Route = Route {
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
+    ngram_rows: NgramRows::File,
 };
 
 /// `2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image` on
@@ -157,6 +163,7 @@ pub const INT4: Route = Route {
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
+    ngram_rows: NgramRows::File,
 };
 
 /// [`INT4`] with prefix caching in mode `align`, as the launcher sets it.
@@ -189,6 +196,7 @@ pub const SIM_TP4: Route = Route {
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
+    ngram_rows: NgramRows::File,
 };
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image`: up to
@@ -210,6 +218,7 @@ pub const FP8_KV_4X: Route = Route {
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
+    ngram_rows: NgramRows::File,
 };
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image`: as
@@ -229,6 +238,7 @@ pub const FP8_KV_3X: Route = Route {
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
+    ngram_rows: NgramRows::File,
 };
 
 /// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image`: as
@@ -248,6 +258,7 @@ pub const FP8_KV_2X: Route = Route {
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
+    ngram_rows: NgramRows::File,
 };
 
 pub const ROUTES: [Route; 9] = [

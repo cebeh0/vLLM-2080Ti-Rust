@@ -40,11 +40,16 @@ tokens.
 
 ## Contents
 
-- `triton/specs.jsonl`: 315 specializations of 81 kernels, 34 only in
+- `triton/specs.jsonl`: 316 specializations of 82 kernels, 34 only in
   `parity`, 201 only in `fast`, 80 in both. Every one carries under `expected`
-  the cache key and SHA-256 of the reference cubin. All 315 were in the
+  the cache key and SHA-256 of the reference cubin. All 316 were in the
   reference cache and were byte-identical when rebuilt
   (`triton/build.py --require-reference`).
+  - One of them came with Phase 7:
+    `_lookup_ple_embedding_from_pinned_kernel` reads the rows of the N-gram
+    table from RAM (`PLE_PLACEMENT=ram`, run c35 (`fast`), 2026-12-27). All
+    other runs had `ssd`. The numbers below are without it; every build has
+    one variant more.
   - The FP8 KV route 1×1M does not have two kernels: `qsa_nvfp4._store_nvfp4`
     and, only in `fast`, `qsa_nvfp4._unpack_rows`, which unpacks the NVFP4
     rows in the SM75 short prefill.

@@ -30,7 +30,7 @@ use crate::gdn::{GdnLayer, GdnMetadata, GdnState};
 use crate::hc::{GatedResidual, GatedResidualWeights};
 use crate::humming::HummingDispatch;
 use crate::moe::MoeBlock;
-use crate::ngram::{NgramEmbedding, NgramTable};
+use crate::ngram::{NgramEmbedding, NgramRows, NgramTable};
 use crate::ops;
 use crate::ple::{PleLayer, PleMetadata, PleState};
 use crate::qsa::{KvCacheDtype, QsaCache, QsaLayer, QsaMetadata};
@@ -489,6 +489,18 @@ impl<'w, 'c> TextModel<'w, 'c> {
         })
     }
 
+    /// Where the rows of the n-gram tables come from: at first from the files.
+    /// [`NgramRows::Memory`] loads this rank's share of the tables, which takes
+    /// a while; all ranks have to choose the same.
+    pub fn with_ngram_rows(mut self, comm: &TpCommunicator, rows: NgramRows) -> Result<Self> {
+        if rows == NgramRows::Memory {
+            for ngram in self.ngrams.iter_mut().flatten() {
+                ngram.load(comm)?;
+            }
+        }
+        Ok(self)
+    }
+
     /// The prefill ways of mode `fast` (`QWEN4_SM75_TUNING=1` and
     /// `--enable-hc-sp`), for a model on `world` ranks over a cache of
     /// `kv_dtype`. Decode steps compute what they compute without it.
@@ -566,8 +578,8 @@ impl<'w, 'c> TextModel<'w, 'c> {
 
     /// `prepare_inputs_embeds` and `stage_checkpoint_rows`: the embeddings
     /// of the step's tokens and the n-gram rows of the layers with PLE, in
-    /// `buffers`. The host waits for the n-gram ids to read their rows from
-    /// the disk.
+    /// `buffers`. The host waits for the n-gram ids if their rows come from
+    /// the files.
     pub fn embed(
         &self,
         rt: &Runtime,
@@ -591,7 +603,7 @@ impl<'w, 'c> TextModel<'w, 'c> {
             let rows = ops::narrow(&embeds, 0, image.start, len)?;
             ops::copy_(&rows, &image.embeds, false)?;
         }
-        // All ids first: the host waits for the device once.
+        // All ids first: the host waits for the device once, if at all.
         let ids = self
             .ngrams
             .iter()
@@ -612,7 +624,7 @@ impl<'w, 'c> TextModel<'w, 'c> {
         let mut ngrams = Vec::with_capacity(ids.len());
         for ((ngram, ids), buffer) in self.ngrams.iter().zip(&ids).zip(&buffers.ngrams) {
             ngrams.push(match (ngram, ids, buffer) {
-                (Some(ngram), Some(ids), Some(buffer)) => Some(ngram.stage(rt, ids, buffer)?),
+                (Some(ngram), Some(ids), Some(buffer)) => Some(ngram.stage(rt, comm, ids, buffer)?),
                 (None, None, None) => None,
                 _ => return Err(Error::new("the embedding buffers of another model")),
             });

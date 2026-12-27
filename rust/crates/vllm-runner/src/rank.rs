@@ -357,6 +357,7 @@ impl RankSetup<'_> {
         if self.route.sm75_tuning {
             model = model.with_sm75_tuning(self.route.kv_cache_dtype, tp.world, device)?;
         }
+        model = model.with_ngram_rows(comm, self.route.ngram_rows)?;
         let draft = self
             .draft
             .map(|draft| -> Result<DraftParts<'_>> {

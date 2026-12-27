@@ -2,25 +2,40 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The n-gram embedding of a PLE layer under engram disk offload
-//! (`Qwen4ExpNGramEmbedding` with `Qwen4ExpPLEDiskOffloadEmbedding`,
+//! The n-gram embedding of a PLE layer (`Qwen4ExpNGramEmbedding`,
 //! `qwen4_exp/nvidia/ngram_embedding.py`, and the n-gram context of
 //! `model_state.py`): the hashed n-gram ids of the step's tokens
-//! (`_ple_ngram_ids_kernel`), and their FP8 rows read on the host from the
-//! checkpoint shards and staged to the device. The table itself is never
-//! loaded.
+//! (`_ple_ngram_ids_kernel`), and their FP8 rows. The table is too large for
+//! the GPUs; its rows come from one of two places ([`NgramRows`]):
+//!
+//! - from the checkpoint shards, with engram disk offload
+//!   (`Qwen4ExpPLEDiskOffloadEmbedding`): the host waits for the ids, reads
+//!   their rows and stages them to the device. The table is never loaded;
+//! - from host memory, with engram CPU offload
+//!   (`Qwen4ExpPLEPinnedHostEmbedding` of `common/ngram_embedding.py`): every
+//!   rank holds its share of the rows page-locked, a kernel reads those of the
+//!   ids from there, and an all-reduce brings the shares together. The host
+//!   does not wait.
+//!
+//! The reference looks the rows up on a stream of its own while the layer
+//! before runs. Here the rows of a step are ready before its forward either
+//! way, so that a CUDA graph finds them in the same buffer; the lookup runs on
+//! the stream of the step.
 
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
+use std::sync::{Mutex, PoisonError};
 use std::thread;
 
 use vllm_loader::{Checkpoint, SafetensorsFile};
+use vllm_sys::dist::TpCommunicator;
 use vllm_sys::triton::{TritonArg, TritonOptions};
-use vllm_sys::{DType, Device, Error, Result, Tensor};
+use vllm_sys::{DType, Device, Error, HostMemory, Result, Tensor};
 
+use crate::embedding::VocabShard;
 use crate::ops;
-use crate::runtime::{cdiv, grid_dim, Runtime};
+use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::step_buffer::StepBuffer;
 use crate::weights::{PleWeights, CKPT};
 use crate::TextConfig;
@@ -33,6 +48,10 @@ const PAGE: u64 = 4096;
 /// The threads that read the rows of a step, and the rows that are worth one.
 const READERS: usize = 4;
 const ROWS_PER_READER: usize = 256;
+const LOOKUP: &str =
+    "vllm.models.qwen4_exp.common.ngram_embedding._lookup_ple_embedding_from_pinned_kernel";
+/// The most bytes of the table that a thread reads at once into host memory.
+const LOAD_BYTES: usize = 16 << 20;
 /// `current_platform.is_arch_support_pdl()` is false on SM75.
 const LAUNCH_PDL: bool = false;
 
@@ -70,6 +89,16 @@ pub fn ngram_eos_token_id(config: &TextConfig) -> Result<i64> {
             "the n-gram embedding needs one EOS token id, the config has {other:?}"
         ))),
     }
+}
+
+/// Where the rows of the n-gram tables come from (`EngramConfig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NgramRows {
+    /// `disk_offload`: from the checkpoint files, step by step.
+    File,
+    /// `cpu_offload`: from page-locked host memory, which holds the whole
+    /// tables, each rank's memory its share of them.
+    Memory,
 }
 
 /// The n-gram table of a PLE layer in the checkpoint: shard `i` holds rows
@@ -214,6 +243,55 @@ impl<'c> NgramTable<'c> {
         Ok(())
     }
 
+    /// The rows `rows` of the table, in order, in `out`; read by
+    /// [`READERS`] threads.
+    fn read_range(&self, rows: Range<i64>, out: &mut [u8]) -> Result<()> {
+        let size = self.row_bytes as u64;
+        let bytes = (rows.end - rows.start).max(0) as u64 * size;
+        if rows.start < 0 || rows.end > self.rows || out.len() as u64 != bytes {
+            return Err(Error::new(format!(
+                "{} bytes for the PLE rows {rows:?} of {} with {size} bytes each",
+                out.len(),
+                self.rows
+            )));
+        }
+        // The pieces of the shards: where each lies and where it goes.
+        let mut pieces = Vec::new();
+        let (mut row, mut rest) = (rows.start, out);
+        while row < rows.end {
+            let (shard, local) = (row / self.shard_size, row % self.shard_size);
+            let len = (self.shard_size - local).min(rows.end - row);
+            let (part, after) = rest.split_at_mut(len as usize * self.row_bytes);
+            let (file, start) = self.shards[shard as usize];
+            let mut offset = start + local as u64 * size;
+            for piece in part.chunks_mut(LOAD_BYTES) {
+                let len = piece.len() as u64;
+                pieces.push((file, offset, piece));
+                offset += len;
+            }
+            (row, rest) = (row + len, after);
+        }
+        let pieces = Mutex::new(pieces.into_iter());
+        let next = || {
+            let mut pieces = pieces.lock().unwrap_or_else(PoisonError::into_inner);
+            pieces.next()
+        };
+        let read = || {
+            while let Some((file, offset, piece)) = next() {
+                file.read_at(offset, piece)?;
+            }
+            Ok(())
+        };
+        thread::scope(|scope| {
+            let readers: Vec<_> = (0..READERS).map(|_| scope.spawn(read)).collect();
+            readers.into_iter().try_for_each(|reader| {
+                reader
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::new("a reader of the PLE table panicked")))
+            })
+        })
+    }
+
     /// Reads `rows`. Those that are not in the page cache are all announced
     /// before the first of them is read: they come from the disk side by side.
     fn read_rows(&self, rows: &mut [RowRead<'_>]) -> Result<()> {
@@ -297,8 +375,65 @@ impl Hasher for IdHasher {
     }
 }
 
-/// `Qwen4ExpNGramEmbedding` of one PLE layer on one rank (every rank stages
-/// full rows).
+/// The rows of a table that one rank holds in host memory
+/// (`Qwen4ExpPLEPinnedHostEmbedding`).
+#[derive(Debug)]
+struct OwnRows {
+    /// int8 `[rows, row_bytes]`: the memory as the kernel reads it.
+    table: Tensor,
+    /// `org_vocab_start_index` and `org_vocab_end_index`.
+    ids: Range<i64>,
+}
+
+impl OwnRows {
+    /// Loads the share of rank `comm.rank()`.
+    fn load(table: &NgramTable<'_>, divisor: i64, comm: &TpCommunicator) -> Result<Self> {
+        let count = |n: usize| i64::try_from(n).map_err(|_| Error::new("rank"));
+        let shard = VocabShard::new(
+            table.rows,
+            divisor,
+            count(comm.rank())?,
+            count(comm.world_size())?,
+        )?;
+        let ids = shard.org_vocab_start_index..shard.org_vocab_end_index;
+        // The table is padded to the divisor already.
+        let rows = ids.end - ids.start;
+        if rows != shard.num_embeddings_per_partition || rows <= 0 {
+            return Err(Error::new(format!(
+                "{rows} PLE rows in a share of {}",
+                shard.num_embeddings_per_partition
+            )));
+        }
+        let mut memory = HostMemory::new(rows as usize * table.row_bytes, comm.device())?;
+        table.read_range(ids.clone(), memory.bytes_mut())?;
+        let table = memory.into_tensor(&[rows, table.row_bytes as i64], DType::I8)?;
+        Ok(Self { table, ids })
+    }
+
+    /// `_lookup`: the rows of `ids` that this rank holds, zeros for the
+    /// others; int8 `[ids, row_bytes]`.
+    fn lookup(&self, rt: &Runtime, ids: &Tensor) -> Result<Tensor> {
+        let row_bytes = self.table.sizes()?[1];
+        let count = ids.numel()?;
+        let out = Tensor::empty(&[count, row_bytes], DType::I8, rt.device())?;
+        rt.triton(
+            LOOKUP,
+            [grid_dim(count)?, 1, 1],
+            &[
+                TritonArg::Tensor(&self.table),
+                TritonArg::Tensor(ids),
+                TritonArg::Tensor(&out),
+                TritonArg::Int(row_bytes),
+                TritonArg::Int(self.ids.start),
+                TritonArg::Int(self.ids.end),
+                TritonArg::Int(next_power_of_2(row_bytes)),
+            ],
+        )?;
+        Ok(out)
+    }
+}
+
+/// `Qwen4ExpNGramEmbedding` of one PLE layer on one rank.
 #[derive(Debug)]
 pub struct NgramEmbedding<'w, 'c> {
     /// The reference's module path, e.g.
@@ -306,6 +441,10 @@ pub struct NgramEmbedding<'w, 'c> {
     name: String,
     w: &'w PleWeights,
     table: NgramTable<'c>,
+    /// This rank's rows with [`NgramRows::Memory`].
+    own: Option<OwnRows>,
+    /// `make_ngram_vocab_size_divisible_by`.
+    divisor: i64,
     context_len: i64,
     heads_per_ngram: i64,
     embed_dim: i64,
@@ -337,11 +476,20 @@ impl<'w, 'c> NgramEmbedding<'w, 'c> {
             name,
             w,
             table,
+            own: None,
+            divisor: config.make_ngram_vocab_size_divisible_by,
             context_len,
             heads_per_ngram: config.heads_per_ngram,
             embed_dim: config.ple_embed_dim,
             eos_token_id: ngram_eos_token_id(config)?,
         })
+    }
+
+    /// Loads this rank's share of the table into host memory: from now on the
+    /// rows come from there ([`NgramRows::Memory`]).
+    pub fn load(&mut self, comm: &TpCommunicator) -> Result<()> {
+        self.own = Some(OwnRows::load(&self.table, self.divisor, comm)?);
+        Ok(())
     }
 
     /// `ple_ngram_ids`: int64 `[tokens, ngram_heads]` from the step's int32
@@ -398,24 +546,41 @@ impl<'w, 'c> NgramEmbedding<'w, 'c> {
         Ok(out)
     }
 
-    /// The staging buffer of the module's rows for steps of up to
-    /// `max_num_tokens` tokens.
+    /// The buffer of the module's rows for steps of up to `max_num_tokens`
+    /// tokens.
     pub fn buffer(&self, max_num_tokens: i64, device: Device) -> Result<StepBuffer> {
         StepBuffer::new(max_num_tokens * self.embed_dim, DType::F8E4M3, device)
     }
 
-    /// `stage_checkpoint_rows` and `staged_rows`: the float8_e4m3fn
-    /// embeddings `[tokens, ple_embed_dim]` of the step's `ids`
-    /// ([`NgramEmbedding::ids`]) in `buffer`, the module's output. The host
-    /// waits for the ids.
-    pub fn stage(&self, rt: &Runtime, ids: &Tensor, buffer: &StepBuffer) -> Result<Tensor> {
-        let tokens = ids.sizes()?[0];
-        let ids = ops::to_host(ids)?;
-        rt.launched()?.synchronize()?;
-        let ids = ids.to_vec::<i64>()?;
-        let embeddings = buffer.put_with(&[tokens, self.embed_dim], |rows| {
-            self.table.read(&ids, rows)
-        })?;
+    /// The float8_e4m3fn embeddings `[tokens, ple_embed_dim]` of the step's
+    /// `ids` ([`NgramEmbedding::ids`]) in `buffer`, the module's output:
+    ///
+    /// - from the files (`stage_checkpoint_rows` and `staged_rows`): the host
+    ///   waits for the ids;
+    /// - from host memory (`start_prefetch` and `finalize_prefetch`): all
+    ///   ranks come here together. Every row has one owner and is zero on the
+    ///   other ranks, so the sum of the bytes is the row.
+    pub fn stage(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        ids: &Tensor,
+        buffer: &StepBuffer,
+    ) -> Result<Tensor> {
+        let shape = [ids.sizes()?[0], self.embed_dim];
+        let embeddings = match &self.own {
+            Some(own) => {
+                let rows = comm.all_reduce(&own.lookup(rt, ids)?)?;
+                let rows = ops::view(&ops::view_dtype(&rows, DType::F8E4M3)?, &shape)?;
+                buffer.put_tensor(&rows)?
+            }
+            None => {
+                let ids = ops::to_host(ids)?;
+                rt.launched()?.synchronize()?;
+                let ids = ids.to_vec::<i64>()?;
+                buffer.put_with(&shape, |rows| self.table.read(&ids, rows))?
+            }
+        };
         if rt.observing() {
             rt.observe(&self.name, &[&embeddings])?;
         }
@@ -487,6 +652,14 @@ mod tests {
             let expected: Vec<u8> = ids.iter().flat_map(|&id| row(id as usize)).collect();
             assert!(out == expected, "{} ids", ids.len());
         }
+        for rows in [0..257, 0..0, 128..256, 99..101, 200..257] {
+            let mut out = vec![0xa5; (rows.end - rows.start) as usize * ROW];
+            table.read_range(rows.clone(), &mut out).unwrap();
+            let expected: Vec<u8> = rows.clone().flat_map(|id| row(id as usize)).collect();
+            assert!(out == expected, "{rows:?}");
+        }
+        assert!(table.read_range(256..258, &mut [0; 2 * ROW]).is_err());
+        assert!(table.read_range(1..3, &mut [0; ROW]).is_err());
         assert!(table.read(&[3, 257], &mut [0; 2 * ROW]).is_err());
         assert!(table.read(&[-1], &mut [0; ROW]).is_err());
         assert!(table.read(&[3], &mut [0; ROW - 1]).is_err());

@@ -16,7 +16,7 @@ use vllm_launcher::launch::{self, End};
 use vllm_launcher::options::{Action, USAGE};
 use vllm_launcher::settings::profile_dir;
 use vllm_launcher::summary::quoted;
-use vllm_launcher::{Cards, Options, Settings};
+use vllm_launcher::{table, Cards, Options, Settings};
 
 /// The directory with `profiles/`: the program's or the next above it.
 fn home() -> Result<PathBuf, String> {
@@ -61,7 +61,8 @@ fn start(mut options: Options) -> Result<(), Stopped> {
         println!();
     }
     let cards = Cards::of_this_machine()?;
-    let settings = Settings::derive(&options, &home, &cards).map_err(Stopped::Problems)?;
+    let mut settings = Settings::derive(&options, &home, &cards, table::available_ram())
+        .map_err(Stopped::Problems)?;
     print!("{}", settings.summary());
     let image = options.image.as_deref().unwrap_or(IMAGE);
     println!("  {:<21} {image}", "Runtime image:");
@@ -90,6 +91,13 @@ fn start(mut options: Options) -> Result<(), Stopped> {
         }
         for service in in_the_way {
             launch::end(&docker, service)?;
+        }
+        // The other server may have held its table in RAM.
+        let before = settings.placement().to_owned();
+        settings = settings.place_table(table::available_ram());
+        let placement = settings.placement();
+        if placement != before {
+            println!("PLE placement now: {placement}");
         }
     } else if let Some(dialog) = &mut dialog {
         if !dialog.yes("\nStart the server?", true)? {

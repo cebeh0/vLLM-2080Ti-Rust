@@ -3,7 +3,7 @@
 
 # Findings phase 7 – launcher, runtime image
 
-As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6, building block 3 (runtime image) in §7 to §9, building block 4 (start and operation) in §10 to §12. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
+As of: 2026-12-27. Building block 1 (recording of the reference) is in §1 to §3, building block 2 (settings) in §4 to §6, building block 3 (runtime image) in §7 to §9, building block 4 (start and operation) in §10 to §12, building block 5 (N-gram table in RAM) in §13. Plan: [PLAN-PHASE7.md](PLAN-PHASE7.md). User documentation with all settings: [LAUNCHER.md](LAUNCHER.md).
 
 ## 1. Line references of the plan
 
@@ -54,16 +54,16 @@ The test translates the reference's command line into the port's, flag by flag. 
 
 | 1 404 cases | |
 |---|---|
-| same settings | 783 |
+| same settings | 787 |
 | refused by both | 257 |
-| started by the reference, no counterpart in the port, refused | 275 |
+| started by the reference, no counterpart in the port, refused | 271 |
 | started by the reference, refused by the port as stricter | 89 |
 
-- The server's own parser takes all 783 command lines.
+- The server's own parser takes all 787 command lines.
 - In all refused cases that vary one setting, the message names it.
-- **All six profiles have the same settings in every mode** the reference allows. The one difference is `PLE_PLACEMENT=auto`: the reference takes `ram` on ki-rig, the port `ssd` until building block 5.
+- **All six profiles have the same settings in every mode** the reference allows.
 - **Of the 76 profiles of the tag, 6 are accepted and 70 refused**, each with a reason: another model (56), four cards with context parallelism (3), another top-k (2), sizes or formats without kernels (9). The working tree has six more, for another model.
-- On ki-rig, `--print-config` of both launchers with the real `nvidia-smi` agrees in 25 of the 27 lines they share (4×262K, `fast`). The other two are the N-gram table and the port's line on the tool parser.
+- On ki-rig, `--print-config` of both launchers with the real `nvidia-smi` agrees in 26 of the 27 lines they share (4×262K, `fast`). The other one is the tool calling, where the port also names the parser.
 - I inserted 26 faults, one at a time: the tests found 24. For the other two I added tests, which find them.
 
 ## 6. Where the port differs on purpose
@@ -88,6 +88,7 @@ The test translates the reference's command line into the port's, flag by flag. 
 - `fast`, `normal` and `aggressive` without a draft model are refused; without one the port has `safe` only.
 - **Cards without direct access to each other are refused in every mode.** The server has a way through NCCL, but no machine was at hand to run it, so there is no evidence that it works.
 - `TP_SIZE=4` and the profiles for four cards are refused (part E of Phase 6).
+- `PLE_PLACEMENT=ram` is refused if the table is larger than the RAM that is available; the reference tries it (§13).
 
 ## 7. What the server loads
 
@@ -106,7 +107,7 @@ The test translates the reference's command line into the port's, flag by flag. 
 | Layer | Content | Size |
 |---|---|---|
 | libraries | the 40 files of `libraries.txt`, certificates, `nsswitch.conf`, `ld.so.conf`, `debian_version` | 3.20 GB |
-| kernels | six routes, 111 587 files, of which 26 115 differ | 0.64 GB |
+| kernels | six routes, 111 599 files, of which 26 117 differ | 0.64 GB |
 | server | the program, its 7 libraries, 279 license texts, `SHA256SUMS`, `KERNELS` | 0.10 GB |
 
 - **Kernels are stored once.** Files with the same content are hard links. That makes 1.88 GB into 0.64 GB, and the server finds them as before.
@@ -171,3 +172,55 @@ Other profiles and modes, and the comparison of the answers, are building block 
 ## 12. Tests without cards
 
 `tests/launch.rs` starts with a `docker` that is a shell script and a server of the test: start, status and stop; the server ends, does not answer, answers nothing or with another model; `docker start` fails; image missing; port in use; an old container; a real SIGINT. Each failed start must leave no container. Together with those for the guided start they take about 2 seconds.
+
+## 13. The N-gram table in RAM (`PLE_PLACEMENT=ram`)
+
+**How the reference does it.** With `cpu_offload` each rank holds half of the table (9.54 GiB) in page-locked host memory. A Triton kernel on the card reads the rows of the step's token ids from there and leaves zeros for the rows of the other rank; an all-reduce of the bytes brings the halves together. The host does not wait. With `ssd` it waits for the ids, reads the rows from the checkpoint and copies them to the card.
+
+**How the port does it.** The same, with the reference's own kernel, built ahead of time like all others:
+
+- The kernel `_lookup_ple_embedding_from_pinned_kernel` has a single variant, the same in all six profiles. The rebuilt cubin is byte-identical to the reference's. The recordings with `ram` contain no other new variant, and what `enumerate.py` adds stays the same.
+- `vllm-sys` has a new type for page-locked memory of an exact size (`HostMemory`), as in the reference's `exact_pinned.py`.
+- The server takes the reference's `--engram-config`; its start message says where the table lies.
+
+**Where the port differs:**
+
+| | Reference | Port |
+|---|---|---|
+| When the rows are read | on a stream of its own, while the layer before computes | before the forward, on the stream of the step |
+| Memory of the CPU's own NUMA node | chosen | left to the system; ki-rig has one node |
+| Server without `--engram-config` | table in RAM | rows from the file. The launcher always names the place |
+| `ram` with a table larger than the RAM that is left | tries it | the launcher refuses and names `ssd` |
+
+**`auto`** follows `tools/ple_placement.py`: `ram` if the table leaves at least 32 GiB available. The size comes from the headers of the checkpoint and equals the reference's for both checkpoints. If another server of the launcher is stopped first, the launcher decides once more afterwards.
+
+**Checks:**
+
+- `tests/ngram.rs` (`vllm-model`, both cards): with the real table, the rows from RAM and from the file are the same bytes on both ranks, for 1 to 4 096 tokens, with ids at the ends of the table and of the ranks' halves and from all over it.
+- **The answers do not change.** HTTP runs as in Phase 6 with DFlash2, compared with the reference's recordings, which read from the file:
+
+| Run with `ram` | Up to 2 048 tokens | Above |
+|---|---|---|
+| port, 1×1M, `fast` | 32 texts, 37 with images, 25 with seed: bitwise equal | in the reference's spread |
+| port, 4×262K, `fast` | the same, and 32 of the requests with several at a time | in the reference's spread |
+| port, 1×1M, `normal` | 32, 37 and 25: bitwise equal | not run |
+| reference, 1×1M, `fast` | 32, 37 and 25: bitwise equal | in its own spread |
+
+  The 61 single requests, the 27 with images and the launcher's start-up checks agree in every run that has them.
+- 17 faults put in on purpose, one at a time (10 in the launcher, 7 in the kernel call, the reading, the shim and the option): the tests found all of them.
+- All tests of the workspace, those on the cards one at a time: 498 of 499 passed. The other one, in `failures.rs`, found the group ended as it should, but not the error message: both ranks had written to stderr at the same time, and their lines were mixed. Since then a rank writes each line in one piece (`log_line` in `vllm-sys`), a new test covers that, and `failures.rs` passes.
+- The three placements through `--print-config` on ki-rig. While another server held its table there, `auto` meant `ssd`, as 32 GiB would no longer have been left.
+
+**What it costs** (1×1M in `fast`, through launcher and image):
+
+| | `ssd` | `ram` |
+|---|---|---|
+| start, checkpoint not in the page cache | 54 s | 100 s |
+| start right after another one | 34 s | 51 and 65 s |
+| RAM of the container | 2.9 GiB | 22 GiB |
+| KV cache of the port | 1 151 542 tokens | 1 147 339 tokens |
+| KV cache of the reference | 1 132 630 tokens | 1 124 224 tokens |
+
+- **The disk decides the start time.** It is a SATA SSD with about 545 MB/s, and `ram` reads 43 GiB instead of 24. With the table in RAM, less is left for the page cache than the checkpoint has, so a second start reads part of it again. Loading the table beside the weights would not help. The reference needed 208 s for a start with `ram` (comparison run, page cache as the runs before left it).
+- **The KV cache gets a little smaller** on both sides, probably because the card needs page tables for the memory of the host (inferred).
+- Speed is not measured here; with `ram` that is part of building block 7.

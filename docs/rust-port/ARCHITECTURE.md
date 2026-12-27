@@ -100,7 +100,7 @@ rust/
     vllm-kernels/               typed calls per kernel incl. grid/specialization logic
                                 of the Python wrappers (Triton specialization on alignment 16 / ==1)
     vllm-model-qwen4/           Qwen4-35B-A3B (qwen4_exp/nvidia): GDN, QSA, HC, MoE (Humming),
-                                PLE/Engram (disk_offload), vision encoder, DFlash2 draft
+                                PLE/Engram (rows from the file or from RAM), vision encoder, DFlash2 draft
     vllm-engine/                scheduler, KV block manager incl. prefix caching and
                                 Mamba/GDN state cache ("align"), spec decode, sampling, stop
     vllm-loader/                safetensors (NVFP4/FP8/INT4), weight reshaping like the reference

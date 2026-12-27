@@ -30,7 +30,10 @@
 # After each step it keeps the /metrics page (metrics-<step>.txt). Writes
 # $RUSTPORT_BASE/parity/<run>/. Compare two runs with http_report.sh.
 #
-# Usage: run_http.sh <reference|port> <run-name> [steps, default 1234]
+# Usage: run_http.sh <reference|port|launcher> <run-name> [steps, default 1234]
+#   launcher  the port as a user starts it, with rustport-launcher and the
+#             runtime image (launched.sh). RUSTPORT_KV_BLOCKS has no effect: the
+#             KV cache is as large as the profile makes it.
 #
 # RUSTPORT_ROUTE      a route of routes.sh: fp8kv1x to fp8kv4x, int4align, nvfp4kv
 # RUSTPORT_KV_BLOCKS  the KV cache's block count on both sides (decision 5 of
@@ -43,6 +46,8 @@
 #                     --allow-tight-kv, the reference needs
 #                     RUSTPORT_ALLOW_TIGHT_KV=1 (allow_tight_kv.sh).
 # RUSTPORT_REF_MODE   the launcher's mode on both sides (default safe)
+# RUSTPORT_PLE_PLACEMENT  where the N-gram table lies: ssd or ram, with the side
+#                     launcher also auto (default: ssd, launcher auto)
 # RUSTPORT_DEPTH      "short" keeps steps 1 and 5 to the prompts whose context
 #                     stays within the QSA indexer budget of 2,048 tokens, up to
 #                     which the runs must agree bitwise ("kurz" in
@@ -55,10 +60,13 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/server.sh"
 # shellcheck source=port.sh
 source "$HERE/port.sh"
+# shellcheck source=launched.sh
+source "$HERE/launched.sh"
 # shellcheck source=launcher_checks.sh
 source "$HERE/launcher_checks.sh"
 OUT=$BASE/parity/$RUN
-[[ $SIDE == reference || $SIDE == port ]] || { echo "reference or port, not $SIDE" >&2; exit 64; }
+[[ $SIDE =~ ^(reference|port|launcher)$ ]] ||
+  { echo "reference, port or launcher, not $SIDE" >&2; exit 64; }
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 # Tokens and bytes of a block of the FP8-KV routes on TP2 (the port's
 # KvLayout::page_bytes).
@@ -78,7 +86,7 @@ BLOCKS=${RUSTPORT_KV_BLOCKS:-$BLOCKS}
 [[ $BLOCKS =~ ^[0-9]+$ ]] || { echo "bad block count $BLOCKS" >&2; exit 64; }
 # Half a block more: the count is the size divided by a block, rounded down.
 KV_ARGS=(--kv-cache-memory-bytes $((BLOCKS * BLOCK_BYTES + BLOCK_BYTES / 2)))
-[[ $ROUTE != nvfp4kv ]] || KV_ARGS=()
+[[ $ROUTE != nvfp4kv && $SIDE != launcher ]] || KV_ARGS=()
 PORT_ARGS=("${KV_ARGS[@]}" --allow-tight-kv)
 
 metrics() {
@@ -106,11 +114,16 @@ if [[ $SIDE == reference ]] && (( ${#KV_ARGS[@]} )); then
   export RUSTPORT_VLLM_EXTRA="${KV_ARGS[*]}"
 fi
 wait_free_gpus
+[[ $SIDE != launcher ]] || RUSTPORT_PLE_PLACEMENT=${RUSTPORT_PLE_PLACEMENT:-auto}
 mkdir -p "$OUT"
 write_env "$OUT" "run=$RUN http side=$SIDE steps=$STEPS depth=${RUSTPORT_DEPTH:-full}"
 echo "http route=$ROUTE kv args=${KV_ARGS[*]:-<none>}" >>"$OUT/env.txt"
-trap 'stop_port; stop_server "$OUT"' EXIT
-if [[ $SIDE == reference ]]; then start_server "$OUT"; else start_port "$OUT" "${PORT_ARGS[@]}"; fi
+trap 'stop_launched "$OUT"; stop_port; stop_server "$OUT"' EXIT
+case $SIDE in
+  reference) start_server "$OUT" ;;
+  port) start_port "$OUT" "${PORT_ARGS[@]}" ;;
+  launcher) start_launched "$OUT" ;;
+esac
 echo "server up after $SECONDS s"
 RC=0
 if [[ $STEPS == *1* ]]; then

@@ -11,6 +11,7 @@ use std::path::PathBuf;
 
 use vllm_core::DraftMetricsLevel;
 use vllm_media::load::Settings;
+use vllm_model::ngram::NgramRows;
 use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS};
 use vllm_runner::route::{Mode, Route};
 use vllm_text::parser::ParserConfig;
@@ -26,12 +27,15 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--default-chat-template-kwargs JSON] [--limit-mm-per-prompt JSON]
     [--mm-processor-kwargs JSON] [--skip-mm-profiling] [--allowed-media-domains DOMAIN...]
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
-    [--disable-log-stats] [--allow-tight-kv]
+    [--engram-config JSON] [--disable-log-stats] [--allow-tight-kv]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
 The mode is MODE of the launcher, safe by default; the others need a speculative config.
 The speculative config is the launcher's for DFlash2, {\"method\":\"dflash\",\"model\":DIR,
 \"num_speculative_tokens\":7,...}; the kernels must be those of the route with drafts.
+The engram config says where the N-gram table is: {\"disk_offload\":true} reads its rows from
+the checkpoint, {\"cpu_offload\":true} loads it into RAM (about 19 GiB) before the start.
+Without it they come from the checkpoint; the reference would load the table.
 A route with more than one request at a time starts only if the KV cache holds all of them at
 full length, unless --allow-tight-kv is given.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT.
@@ -157,6 +161,7 @@ struct Given {
     kv_bytes: Option<u64>,
     long_prefill_token_threshold: usize,
     spec: Option<SpecConfig>,
+    ngram_rows: Option<NgramRows>,
     draft_metrics: DraftMetricsLevel,
     disable_log_stats: bool,
     allow_tight_kv: bool,
@@ -221,6 +226,7 @@ impl Given {
                 self.long_prefill_token_threshold = number(flag, &first()?)?;
             }
             "--speculative-config" => self.spec = Some(SpecConfig::parse(&first()?)?),
+            "--engram-config" => self.ngram_rows = Some(ngram_rows(&first()?)?),
             "--per-request-spec-decode-metrics" => {
                 self.draft_metrics = match first()?.as_str() {
                     "none" => DraftMetricsLevel::None,
@@ -260,7 +266,7 @@ impl Given {
             let value = value.or_else(|| env(name));
             value.ok_or_else(|| format!("{flag} (or {name}) is required\n{USAGE}"))
         };
-        let route = self
+        let mut route = self
             .route
             .ok_or_else(|| format!("--route is required\n{USAGE}"))?
             .in_mode(self.mode, self.spec.is_some())
@@ -268,6 +274,9 @@ impl Given {
                 Some(_) => e.to_string(),
                 None => format!("{e} (--speculative-config)"),
             })?;
+        if let Some(rows) = self.ngram_rows {
+            route.ngram_rows = rows;
+        }
         if self.auto_tool_choice && !self.tool_parser {
             return Err("--enable-auto-tool-choice requires --tool-call-parser".into());
         }
@@ -420,6 +429,40 @@ impl SpecConfig {
     }
 }
 
+/// `EngramConfig`: `disk_offload` goes before `cpu_offload`, which is on by
+/// default. The table does not fit on the GPUs of the routes, and its other
+/// fields are for ways the port has not.
+fn ngram_rows(text: &str) -> Result<NgramRows, String> {
+    let fail = |what: String| format!("--engram-config: {what}");
+    let given: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(text).map_err(|_| fail(format!("not a JSON object: {text}")))?;
+    let (mut memory, mut file) = (true, false);
+    for (key, value) in &given {
+        let on = match (key.as_str(), value) {
+            ("dp_shared_memory", serde_json::Value::Null) => false,
+            (_, serde_json::Value::Bool(on)) => *on,
+            _ => return Err(fail(format!("{key} is {value}"))),
+        };
+        match key.as_str() {
+            "cpu_offload" => memory = on,
+            "disk_offload" => file = on,
+            "embedding_across_dp" | "dp_shared_memory" | "use_thp" if !on => {}
+            "embedding_across_dp" | "dp_shared_memory" | "use_thp" => {
+                return Err(fail(format!("{key} is not ported")))
+            }
+            _ => return Err(fail(format!("unknown field {key:?}"))),
+        }
+    }
+    match (file, memory) {
+        (true, _) => Ok(NgramRows::File),
+        (false, true) => Ok(NgramRows::Memory),
+        (false, false) => Err(fail(
+            "the N-gram table in GPU memory (neither disk_offload nor cpu_offload) is not ported"
+                .into(),
+        )),
+    }
+}
+
 fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
     let number = text.parse();
     number.map_err(|_| format!("{flag}: {text:?} is not a number it takes"))
@@ -502,6 +545,32 @@ mod tests {
             found.map(|(_, value)| (*value).to_owned())
         };
         ServerArgs::parse(args.split_whitespace().map(str::to_owned), env)
+    }
+
+    #[test]
+    fn the_table_lies_where_the_engram_config_says() {
+        let rows = |config: &str| {
+            let args = parse(&format!("{DIRS} --engram-config {config}"), &[]);
+            args.map(|args| args.route.ngram_rows)
+        };
+        assert_eq!(parse(DIRS, &[]).unwrap().route.ngram_rows, NgramRows::File);
+        // The two the launcher sets, then the defaults of the fields.
+        assert_eq!(rows(r#"{"disk_offload":true}"#), Ok(NgramRows::File));
+        assert_eq!(
+            rows(r#"{"cpu_offload":true,"disk_offload":false}"#),
+            Ok(NgramRows::Memory)
+        );
+        assert_eq!(rows("{}"), Ok(NgramRows::Memory));
+        assert_eq!(rows(r#"{"use_thp":false}"#), Ok(NgramRows::Memory));
+        for config in [
+            "[]",
+            r#"{"cpu_offload":false}"#,
+            r#"{"cpu_offload":1}"#,
+            r#"{"use_thp":true}"#,
+            r#"{"offload":true}"#,
+        ] {
+            assert!(rows(config).is_err(), "{config}");
+        }
     }
 
     const DIRS: &str = "--route fp8kv4x --model /m --triton-aot /t --humming-aot /h";

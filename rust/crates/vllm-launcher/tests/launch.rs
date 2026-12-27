@@ -96,7 +96,7 @@ impl Machine {
         let key = ("VLLM_API_KEY".to_owned(), "sesame".to_owned());
         let options = Options::parse(given, [key]).unwrap();
         let home = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
-        let settings = Settings::derive(&options, &home, &cards).unwrap();
+        let settings = Settings::derive(&options, &home, &cards, None).unwrap();
         let program = top.join("docker");
         Self {
             top,
@@ -268,6 +268,14 @@ fn nothing_is_made_if_the_start_cannot_work() {
     };
     assert!(problem.contains("another program may use it"), "{problem}");
     drop(taken);
+
+    // More than any machine has.
+    let mut large = settings.clone();
+    (large.table_in_ram, large.table_bytes) = (true, Some(1 << 60));
+    let Err(End::Failed(problem)) = launch::start(docker, &large, "rustport:test", &cancel) else {
+        panic!("the table does not fit");
+    };
+    assert!(problem.contains("PLE_PLACEMENT=ssd"), "{problem}");
     assert!(!machine.has_container());
     assert!(!machine.top.join("logs").exists());
 }

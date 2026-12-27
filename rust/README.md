@@ -66,6 +66,8 @@ rust/scripts/cargo-in-reference.sh run --release -p vllm-server --bin rustport-s
 
 On the routes for several requests it starts only if the KV cache holds all of them at full length, like the reference's launcher. The two image settings in the example are those of the launcher. Without them the memory profile plans with larger images, and on 4×262K the rest is not enough. `--allow-tight-kv` starts anyway.
 
+`--engram-config '{"cpu_offload":true,"disk_offload":false}'` holds the N-gram table of the checkpoint (19 GiB) in RAM, page-locked, half of it in each rank. With `'{"disk_offload":true}'` or without the option the server reads the rows of every step from the file. (Without the option the reference takes the RAM.)
+
 **With DFlash2** the switches that the launcher writes are added. `RUSTPORT_MODEL_DIR_DRAFT` names the draft model so that it is in the container:
 
 ```bash
@@ -143,6 +145,8 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 
 - Without further arguments, `run_http.sh` runs four steps: prompts with text, once more from the prefix cache, single requests and the launcher's startup checks. `http_report.sh` names a run that is missing steps. If there are several runs of both sides, `permutation.py` checks whether they differ above 2 048 tokens, with `--answers` the same for the single requests. A third argument selects the steps; `5678` are those with images, `9` is sampling with seed. `RUSTPORT_DEPTH=short` leaves out all prompts above 2 048 tokens.
 - `RUSTPORT_REF_DRAFT=1` makes `run_http.sh` run with DFlash2 on both sides. The port then always starts with `--allow-tight-kv`; the reference needs `RUSTPORT_ALLOW_TIGHT_KV=1` with several requests. The accepted drafts of every step are then compared too. `RUSTPORT_REF_MODE` sets the mode of both sides.
+- `RUSTPORT_PLE_PLACEMENT=ram` puts the N-gram table into RAM on both sides; without it, both read its rows from the file.
+- `run_http.sh launcher <run>` starts the port with `rustport-launcher` and the runtime image instead of `cargo run`. The KV cache is then as large as the profile makes it, and the launcher decides where the N-gram table lies unless `RUSTPORT_PLE_PLACEMENT` says so. `RUSTPORT_ALLOW_TIGHT_KV=1` starts the container with the launcher's command line plus `--allow-tight-kv`.
 - `run_engine.sh` and `run_engine_port.sh` compare the engine without HTTP: the port admits every request at the same point as the reference, and schedule, drafts, tokens and logprobs must be the same. Above 2 048 tokens this works only with the recorded block selection (`RUSTPORT_TOPK=1` when recording, `--topk` for the port).
 - `run_bench.sh` runs the launcher's benchmark, with `--lanes` also the loads from Phase 0. It requires 260 W per card (`RP_POWER_LIMIT_W`). `RUSTPORT_REF_MODE` sets the mode of both sides (default `safe`), `RUSTPORT_REF_DRAFT=1` leaves DFlash2 on. On routes with several requests, `--lanes` also measures the throughput with all slots occupied (`bench_parallel.py`). `RUSTPORT_COLD=1` first removes all files of both sides from the page cache (`cold_cache.py`) and thus measures the cold start. How many drafts the model accepts depends on the text: runs that are compared need the same `RUSTPORT_BENCH_ROUND`.
 - `run_texts.sh` measures the time to first token with real texts, once right after the checkpoint has left the page cache and once afterwards (`text_ttft.py`). The prompts of the benchmark repeat themselves and therefore need hardly any rows of the N-gram table.

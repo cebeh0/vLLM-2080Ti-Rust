@@ -43,6 +43,10 @@
 # phase but long, in mode parity every phase but spec and end. Phase long never
 # reached a kernel variant of its own in the captures of Phases 1 to 5; phase
 # end fills the context once.
+#
+# RUSTPORT_PLE_PLACEMENT (ssd, ram; default ssd) says where the reference keeps
+# the N-gram table. With ram it has one kernel more, which reads the rows from
+# pinned host memory (Phase 7, building block 5).
 set -euo pipefail
 RUN=$1 MODE=$2 PHASES=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -50,6 +54,7 @@ BASE=${RUSTPORT_BASE:-$HOME/rustport}
 FORK=$BASE/ref-fork
 IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
 DRAFT=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
+PLE=${RUSTPORT_PLE_PLACEMENT:-ssd}
 # shellcheck source=../../parity/routes.sh
 source "$HERE/../../parity/routes.sh"
 select_route "$FORK"
@@ -83,7 +88,7 @@ echo startup >"$TD/PHASE"
   echo "fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
   echo "max_model_len=$MAX_MODEL_LEN max_num_seqs=$MAX_NUM_SEQS"
-  echo "launcher args: ${ROUTE_ARGS[*]}"
+  echo "launcher args: ${ROUTE_ARGS[*]} --ple-placement $PLE"
   echo "probes: $(cd "$TD/site" && ls rp_*.py | tr '\n' ' ')"
   echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
   nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
@@ -105,7 +110,7 @@ cd "$FORK"
 if ! ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
     "${ROUTE_ARGS[@]}" --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
     --service-scope local --port 8000 --start-timeout 2400 \
-    --set ENABLE_AUTO_TOOL_CHOICE=1 --ple-placement ssd \
+    --set ENABLE_AUTO_TOOL_CHOICE=1 --ple-placement "$PLE" \
     </dev/null >"$OUT/launcher.log" 2>&1; then
   echo "launcher failed" >&2; tail -n 40 "$OUT/launcher.log" >&2
   CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container" 2>/dev/null || true)

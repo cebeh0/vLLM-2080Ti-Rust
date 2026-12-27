@@ -26,7 +26,7 @@ What the server can do:
 
 It rejects beam search and everything that would have to enforce a grammar with HTTP 400 (§16.5), likewise videos and other image formats (§18.5).
 
-**Phase 7** is in the making ([PLAN-PHASE7.md](PLAN-PHASE7.md)). The launcher that reads `profiles/` starts and stops the server in a runtime image without Python ([LAUNCHER.md](LAUNCHER.md), [README](../../rust/README.md#the-runtime-image)). Its runs over all profiles and modes and the parity through it are still to come. The port reads the rows of the N-gram table from the file (`PLE_PLACEMENT=ssd`); it cannot hold the table in RAM (`ram`) yet.
+**Phase 7** is in the making ([PLAN-PHASE7.md](PLAN-PHASE7.md)). The launcher that reads `profiles/` starts and stops the server in a runtime image without Python ([LAUNCHER.md](LAUNCHER.md), [README](../../rust/README.md#the-runtime-image)). Its runs over all profiles and modes and the parity through it are still to come. The N-gram table can lie in RAM (`PLE_PLACEMENT=ram`, and `auto` as in the reference) or stay in the file (`ssd`); up to 2 048 tokens the answers are bitwise the same ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §13).
 
 ## Speed
 

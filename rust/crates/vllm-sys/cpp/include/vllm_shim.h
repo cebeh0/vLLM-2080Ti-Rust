@@ -35,6 +35,7 @@ typedef struct vs_function vs_function;
 typedef struct vs_tvm_module vs_tvm_module;
 typedef struct vs_tvm_function vs_tvm_function;
 typedef struct vs_graph vs_graph;
+typedef struct vs_host_memory vs_host_memory;
 
 // A CUDA stream of libtorch (c10::cuda::CUDAStream), passed by value. Only
 // values produced by the shim are valid; streams are never destroyed (they
@@ -187,6 +188,18 @@ int32_t vs_tensor_to_host(const vs_tensor* t, void* dst, size_t nbytes);
 // New handle to the same storage (shared, reference counted).
 int32_t vs_tensor_share(const vs_tensor* t, vs_tensor** out);
 void vs_tensor_free(vs_tensor* t);
+
+// nbytes of page-locked host memory (cudaHostAlloc, without the rounding of
+// torch's allocator for it), uninitialized at *data, which kernels on device
+// can read. It is freed with its last holder, *out or a view, once the device
+// has finished its work.
+int32_t vs_host_memory_new(size_t nbytes, int32_t device, vs_host_memory** out,
+                           void** data);
+void vs_host_memory_free(vs_host_memory* m);
+// The whole memory as a contiguous tensor of its device (as
+// _C.get_cuda_view_from_cpu_tensor of vLLM makes one), which holds it.
+int32_t vs_host_memory_view(const vs_host_memory* m, const int64_t* sizes,
+                            size_t ndim, int32_t dtype, vs_tensor** out);
 
 int32_t vs_tensor_ndim(const vs_tensor* t, size_t* out);
 // Writes min(len, ndim) sizes / strides.

@@ -72,10 +72,7 @@ impl Settings {
                 "Prefix cache",
                 on(route.has_nvfp4_kv(), "disabled", "enabled"),
             ),
-            (
-                "PLE placement",
-                format!("{} (ssd)", self.ple_placement).replace("ssd (ssd)", "ssd"),
-            ),
+            ("PLE placement", self.placement().to_owned()),
             (
                 "Mamba cache mode",
                 on(route.has_nvfp4_kv(), "auto", "align"),

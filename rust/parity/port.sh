@@ -5,8 +5,9 @@
 # Starts and stops the port's rustport-server on a route of routes.sh, sourced
 # by run_http.sh and run_bench.sh after server.sh. Needs HERE, BASE, ROUTE,
 # MODEL, SERVED and MAX_NUM_SEQS. RUSTPORT_SERVER_AOT names other kernels than aot_dir's.
-# RUSTPORT_REF_DRAFT=1 gives the port the draft model of server.sh, too, and
-# RUSTPORT_REF_MODE its mode.
+# RUSTPORT_REF_DRAFT=1 gives the port the draft model of server.sh, too,
+# RUSTPORT_REF_MODE its mode and RUSTPORT_PLE_PLACEMENT the place of the N-gram
+# table.
 
 # What the launcher gives the reference for images (profiles with text and
 # images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
@@ -63,6 +64,10 @@ start_port() {
     (( MAX_NUM_SEQS <= 1 )) || draft+=(--long-prefill-token-threshold 2560)
     export RUSTPORT_MODEL_DIR_DRAFT=$DRAFT_MODEL
   fi
+  local engram='{"disk_offload":true}'
+  if [[ ${RUSTPORT_PLE_PLACEMENT:-ssd} == ram ]]; then
+    engram='{"cpu_offload":true,"disk_offload":false}'
+  fi
   # apply_mode of the launcher.
   [[ ${RUSTPORT_REF_MODE:-safe} == safe ]] || draft+=(--disable-log-stats)
   echo "port kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}")" >>"$out/env.txt"
@@ -71,7 +76,7 @@ start_port() {
   port_cargo run --release -p vllm-server --bin rustport-server -- \
     --route "$ROUTE" --mode "${RUSTPORT_REF_MODE:-safe}" \
     --model "$MODEL" --served-model-name "$SERVED" \
-    --host 127.0.0.1 --port 8000 --reasoning-parser qwen4 \
+    --engram-config "$engram" --host 127.0.0.1 --port 8000 --reasoning-parser qwen4 \
     --tool-call-parser qwen4 --enable-auto-tool-choice --enable-prompt-tokens-details \
     "${draft[@]}" "$@" "${IMAGE_ARGS[@]}" >"$out/port.log" 2>&1 </dev/null &
   PORT_PID=$!

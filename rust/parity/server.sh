@@ -52,7 +52,7 @@ write_env() {
     echo "parity sets: ${PARITY_SETS[*]}"
     echo "parity prefix sets: ${PARITY_PREFIX_SETS[*]}"
     echo "RUSTPORT_VLLM_EXTRA=${RUSTPORT_VLLM_EXTRA-<unset>}"
-    echo "mode=${RUSTPORT_REF_MODE:-safe} draft=${RUSTPORT_REF_DRAFT:-0}"
+    echo "mode=${RUSTPORT_REF_MODE:-safe} draft=${RUSTPORT_REF_DRAFT:-0} ple=${RUSTPORT_PLE_PLACEMENT:-ssd}"
     echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
     echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
     nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
@@ -75,6 +75,7 @@ stop_server() {
 #   RUSTPORT_REF_MODE   the launcher's mode (default safe)
 #   RUSTPORT_REF_DRAFT  1 leaves the profile's speculative decoding on, with the
 #                       DFlash2 draft of measure.sh
+#   RUSTPORT_PLE_PLACEMENT  where the N-gram table lies: ssd (default) or ram
 start_server() {
   local out=$1 mode=${RUSTPORT_REF_MODE:-safe}
   local -a spec=(--set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=)
@@ -86,7 +87,7 @@ start_server() {
       --mode "$mode" --gpu-devices 0,1 --tp-size "$PARITY_TP" --pp-size 1 \
       --service-scope local --port 8000 --start-timeout 2400 \
       --set ENABLE_AUTO_TOOL_CHOICE=1 "${spec[@]}" \
-      "${PARITY_PREFIX_SETS[@]}" "${PARITY_SETS[@]}" --ple-placement ssd \
+      "${PARITY_PREFIX_SETS[@]}" "${PARITY_SETS[@]}" --ple-placement "${RUSTPORT_PLE_PLACEMENT:-ssd}" \
       </dev/null >"$out/launcher.log" 2>&1); then
     echo "launcher failed" >&2; tail -n 40 "$out/launcher.log" >&2
     CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container" 2>/dev/null || true)

@@ -14,12 +14,12 @@
 //! (`scripts/cargo-in-reference.sh` mounts them where the goldens saw them).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 use vllm_launcher::keys::{Rule, KEYS};
 use vllm_launcher::routes::{Route, ROUTES};
-use vllm_launcher::{Cards, Options, Settings};
+use vllm_launcher::{table, Cards, Options, Settings};
 use vllm_server::args::ServerArgs;
 
 /// Launches the reference starts and the port refuses, although their
@@ -146,7 +146,15 @@ fn options(case: &Value) -> Result<Options, String> {
 
 fn derive(case: &Value, sets: &Value) -> Result<Settings, Vec<String>> {
     let options = options(case).map_err(|problem| vec![problem])?;
-    Settings::derive(&options, &golden(), &cards(&sets[text(&case["cards"])]))
+    let engram: Value = serde_json::from_str(&read("engram.json")).unwrap();
+    let ram = engram["available"].as_u64();
+    assert!(ram.is_some());
+    Settings::derive(
+        &options,
+        &golden(),
+        &cards(&sets[text(&case["cards"])]),
+        ram,
+    )
 }
 
 /// Flags with their values.
@@ -237,16 +245,6 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
     if config != r#"{"gdn_prefill_backend":"flashqla_legacy"}"# {
         return Err(format!("--additional-config {config}"));
     }
-    // The rows are the same from the file and from memory.
-    let engram = take("--engram-config").ok_or("not Qwen4-35B-A3B")?;
-    let engram: Value = serde_json::from_str(&engram).unwrap();
-    let file = json!({"disk_offload": true});
-    let memory = json!({"cpu_offload": true, "disk_offload": false});
-    assert!(engram == file || engram == memory);
-    if engram == memory && case["settings"]["PLE_PLACEMENT"] == "ram" {
-        return Err("PLE_PLACEMENT=ram".into());
-    }
-
     let route: Vec<Option<String>> = [
         "--quantization",
         "--max-model-len",
@@ -286,9 +284,13 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
     } else if mode != "safe" {
         return Err(format!("{mode} without drafts"));
     }
+    if !flags.contains_key("--engram-config") {
+        return Err("not Qwen4-35B-A3B".into());
+    }
 
     // Every other flag the server has to know.
-    const SAME: [&str; 17] = [
+    const SAME: [&str; 18] = [
+        "--engram-config",
         "--host",
         "--port",
         "--model",
@@ -428,13 +430,27 @@ fn launches() {
     let (mut same, mut refused, mut stricter) = (0, 0, 0);
     let mut used = BTreeSet::new();
     let mut wrong = Vec::new();
-    for line in read("cases.jsonl").lines() {
-        let case: Value = serde_json::from_str(line).unwrap();
+    let cases = read("cases.jsonl");
+    let cases: Vec<Value> = cases
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    // Every case reads the headers of the checkpoint.
+    let ports: Vec<_> = std::thread::scope(|scope| {
+        let parts = cases.chunks(cases.len().div_ceil(8)).map(|part| {
+            let derive = |case| derive(case, &sets);
+            scope.spawn(move || part.iter().map(derive).collect::<Vec<_>>())
+        });
+        let parts: Vec<_> = parts.collect();
+        let parts = parts.into_iter().flat_map(|part| part.join().unwrap());
+        parts.collect()
+    });
+    assert_eq!(ports.len(), cases.len());
+    for (case, port) in cases.iter().zip(ports) {
         let name = text(&case["name"]);
-        let port = derive(&case, &sets);
         let tuned = TUNED_ALL_THE_SAME.contains(&name);
         let reference = match case["exit"].as_i64() {
-            Some(0) => translate(&case, tuned),
+            Some(0) => translate(case, tuned),
             _ => Err(text(&case["stderr"]).to_owned()),
         };
         match (port, reference) {
@@ -458,7 +474,7 @@ fn launches() {
                     Err(why) => wrong.push(format!("{name}: the server does not take this: {why}")),
                 }
                 let names = port.environment.iter().map(|(name, _)| (*name).to_owned());
-                let unknown = options(&case).unwrap().unknown_variables;
+                let unknown = options(case).unwrap().unknown_variables;
                 let names: BTreeSet<String> = names.chain(unknown).collect();
                 if names != handed_on {
                     wrong.push(format!(
@@ -543,8 +559,6 @@ fn summary(name: &str, port: &Settings, reference: &str) -> Vec<String> {
             "Reasoning default" | "Tool calling" => parser(other) == parser(&value),
             // The reference names a draft model it does not load.
             "Draft model" if port.draft.is_none() => true,
-            // Named by the port, too: what auto means.
-            "PLE placement" => other.split(' ').next() == value.split(' ').next(),
             "GPU devices" => other.replace(' ', "").trim_end_matches(',') == value,
             _ => *other == value,
         };
@@ -571,7 +585,7 @@ fn beside_the_recording() {
             .chain(more);
         let env = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
         let options = Options::parse(args.map(|arg| (*arg).to_owned()), env).unwrap();
-        Settings::derive(&options, &golden(), &cards(&sets[set]))
+        Settings::derive(&options, &golden(), &cards(&sets[set]), None)
     };
     let derive = |set: &str, model: &str, more: &[&str], env: &[(&str, &str)]| {
         derive_on(&sets, set, model, more, env)
@@ -589,6 +603,25 @@ fn beside_the_recording() {
         "{summary}"
     );
     assert!(!settings.server_args().concat().contains("secret"));
+
+    // The table is as large as the reference finds it.
+    let engram: Value = serde_json::from_str(&read("engram.json")).unwrap();
+    let tables = engram["tables"].as_object().unwrap();
+    assert_eq!(tables.len(), 2);
+    for (dir, bytes) in tables {
+        assert_eq!(table::bytes(Path::new(dir)), bytes.as_u64(), "{dir}");
+    }
+
+    // What auto means is decided anew when RAM becomes free.
+    let settings = derive("2ti", &model, &[], &[]).unwrap();
+    let engram = |settings: &Settings| flags(&settings.server_args())["--engram-config"].clone();
+    assert_eq!(engram(&settings), r#"{"disk_offload":true}"#);
+    assert!(settings.summary().contains(" auto (ssd)\n"));
+    let settings = settings.place_table(Some(60 << 30));
+    assert!(engram(&settings).contains(r#""cpu_offload":true"#));
+    assert!(settings.summary().contains(" auto (ram)\n"));
+    let settings = derive("2ti", &model, &["--ple-placement", "ssd"], &[]).unwrap();
+    assert!(!settings.place_table(Some(60 << 30)).table_in_ram);
 
     // Directories are the same in the container.
     let here = std::env::current_dir().unwrap();
@@ -665,7 +698,7 @@ fn profiles() {
             ];
             let args = args.concat().into_iter().map(str::to_owned);
             let options = Options::parse(args, []).unwrap();
-            match Settings::derive(&options, &golden(), &cards) {
+            match Settings::derive(&options, &golden(), &cards, None) {
                 Ok(settings) => {
                     assert_eq!(settings.route.profile, name);
                     found.insert(settings.route.name);

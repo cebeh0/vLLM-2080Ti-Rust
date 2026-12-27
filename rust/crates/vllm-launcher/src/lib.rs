@@ -25,6 +25,7 @@ pub mod profile;
 pub mod routes;
 pub mod settings;
 pub mod summary;
+pub mod table;
 
 pub use cards::Cards;
 pub use options::Options;

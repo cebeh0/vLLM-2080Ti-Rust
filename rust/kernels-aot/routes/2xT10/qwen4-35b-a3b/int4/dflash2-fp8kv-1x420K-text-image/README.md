@@ -51,11 +51,16 @@ The longest prompt has 419 936 tokens in c6 and c11, with DFlash2 419 960.
 
 ## Contents
 
-- `triton/specs.jsonl`: 305 specializations of 84 kernels, the same kernels
+- `triton/specs.jsonl`: 306 specializations of 85 kernels, the same kernels
   as in the route `dflash2-fp8kv-1x1M-text-image`. Every one carries under
-  `expected` the cache key and SHA-256 of the reference cubin. All 305 were
+  `expected` the cache key and SHA-256 of the reference cubin. All 306 were
   in the reference cache and were byte-identical when rebuilt
   (`triton/build.py --require-reference`).
+  - One of them came with Phase 7:
+    `_lookup_ple_embedding_from_pinned_kernel` reads the rows of the N-gram
+    table from RAM (`PLE_PLACEMENT=ram`, run c34 (`fast`), 2026-12-27). All
+    other runs had `ssd`. The numbers below are without it; every build has
+    one variant more.
   - `parity` uses 123 of them (65 kernels), 40 occur only there.
   - `safe` uses 155, `normal` and `aggressive` 171 each, `fast` 248. Of these
     `fast` alone has 92: 46 context lengths of the SM75 short prefill in two

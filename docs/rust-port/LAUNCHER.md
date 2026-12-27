@@ -95,7 +95,7 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `SPECULATIVE_TOKENS` | `7` | `7` | option, profile |
 | `SPECULATIVE_DRAFT_SAMPLE_METHOD` | `greedy` | `greedy` | option, profile |
 | `PER_REQUEST_SPEC_DECODE_METRICS` | `none`, `summary`, `detailed` | `detailed` | option |
-| `PLE_PLACEMENT` | `auto`, `ssd`; `ram` is refused so far | `auto`, which means `ssd` so far | option |
+| `PLE_PLACEMENT` | where the N-gram table of the checkpoint (19 GiB) lies: `ssd` reads its rows from the file, `ram` holds it in memory, `auto` takes `ram` if 32 GiB then remain available | `auto` | option |
 | `MESSAGE_TYPE` | `text+image` | from the profile | option, profile |
 | `MM_IMAGE_LIMIT` | images per request | 64, with NVFP4 KV 4 | option |
 | `MM_LIMIT_JSON` | the limits as JSON; instead of `MM_IMAGE_LIMIT` | none | option |
