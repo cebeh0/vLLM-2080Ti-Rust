@@ -23,7 +23,9 @@
 # 2.5 % of the decode at 32K. So give the runs that are compared the same
 # RUSTPORT_BENCH_ROUND, and their prompts are the same.
 #
-# Usage: run_bench.sh <reference|port> <run-name> [--lanes]
+# Usage: run_bench.sh <reference|port|launcher> <run-name> [--lanes]
+#   launcher  the port as a user starts it, with rustport-launcher and the
+#             runtime image (launched.sh)
 # Environment:
 #   RUSTPORT_BASE       default ~/rustport; results go to its bench/<run-name>
 #   RUSTPORT_ROUTE      route of routes.sh (default fp8kv1x)
@@ -35,7 +37,12 @@
 #   RUSTPORT_COLD       1 first takes the files of both sides out of the page
 #                       cache (cold_cache.py): bench.json then has the time of
 #                       a cold start. The first requests still read from disk,
-#                       so take the other numbers from other runs
+#                       so take the other numbers from other runs. Not for
+#                       the launcher: the image has nothing to read its files
+#                       with
+#   RUSTPORT_PLE_PLACEMENT
+#                       where the N-gram table lies, ssd or ram, with the
+#                       side launcher also auto (default: ssd, launcher auto)
 #   RUSTPORT_BENCH_ROUND
 #                       a number up to 99: the prompts of the launcher's test
 #                       and of bench_client.py depend on it alone, not on the
@@ -44,7 +51,10 @@
 #                       under another one fails
 set -euo pipefail
 SIDE=$1 RUN=$2 LANES=${3:-}
-[[ $SIDE == reference || $SIDE == port ]] || { echo "reference or port, not $SIDE" >&2; exit 64; }
+[[ $SIDE =~ ^(reference|port|launcher)$ ]] ||
+  { echo "reference, port or launcher, not $SIDE" >&2; exit 64; }
+[[ $SIDE != launcher || ${RUSTPORT_COLD:-0} != 1 ]] || { echo "no cold start with the launcher" >&2; exit 64; }
+[[ $SIDE != launcher ]] || RUSTPORT_PLE_PLACEMENT=${RUSTPORT_PLE_PLACEMENT:-auto}
 [[ -z $LANES || $LANES == --lanes ]] || { echo "--lanes, not $LANES" >&2; exit 64; }
 export RUSTPORT_ROUTE=${RUSTPORT_ROUTE:-fp8kv1x}
 PROMPTS=$RUN
@@ -60,6 +70,8 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$HERE/server.sh"
 # shellcheck source=port.sh
 source "$HERE/port.sh"
+# shellcheck source=launched.sh
+source "$HERE/launched.sh"
 # shellcheck source=launcher_checks.sh
 source "$HERE/launcher_checks.sh"
 CLIENT=$HERE/../../docs/rust-port/phase0/bench_client.py
@@ -98,10 +110,15 @@ grep -E '^(MemTotal|Cached):' /proc/meminfo >>"$OUT/env.txt"
 nvidia-smi --query-gpu=timestamp,index,memory.used,utilization.gpu,power.draw,clocks.sm,temperature.gpu \
   --format=csv,noheader,nounits -lms 500 >"$OUT/gpu.csv" &
 SAMPLER=$!
-trap 'stop_port; stop_server "$OUT"; kill "$SAMPLER" 2>/dev/null || true' EXIT
+trap 'stop_launched "$OUT"; stop_port; stop_server "$OUT"; kill "$SAMPLER" 2>/dev/null || true' EXIT
 
 start=$(date +%s.%N)
-if [[ $SIDE == reference ]]; then start_server "$OUT"; else start_port "$OUT" "${PORT_ARGS[@]}"; fi
+case $SIDE in
+  reference) start_server "$OUT" ;;
+  port) start_port "$OUT" "${PORT_ARGS[@]}" ;;
+  # Without the test chat, like the reference in start_server.
+  launcher) SKIP_STARTUP_SMOKE=1 start_launched "$OUT" ;;
+esac
 up=$(date +%s.%N)
 if [[ $SIDE == reference ]]; then
   PIDS=$(docker top "$CID" -eo pid,args |

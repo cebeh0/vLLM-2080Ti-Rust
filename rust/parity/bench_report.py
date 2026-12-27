@@ -35,6 +35,7 @@ LANES = (
     ("cpu-2048", "128 / 2 048"),
     ("image", "image"),
 )
+SIDES = {"reference": "Reference", "port": "Port", "launcher": "Port, launcher and image"}
 # The host targets of docs/rust-port/PHASE-PLAN.md as bounds of port / reference:
 # at least or at most. For the throughput see decision 5 of PLAN-PHASE6.md.
 TARGETS = {
@@ -72,7 +73,7 @@ def read_run(path: Path) -> dict:
     if [s[0][:3] for s in samples] != ["Sam", "Sam", "Sam", "32K"]:
         raise SystemExit(f"{path}: not the launcher's four samples: {samples}")
     run["launcher"] = [(float(p), float(d)) for _, p, d in samples]
-    log, size = ("port.log", KV_PORT) if run["side"] == "port" else ("server-full.log", KV_REFERENCE)
+    log, size = ("server-full.log", KV_REFERENCE) if run["side"] == "reference" else ("port.log", KV_PORT)
     kv = size.findall((path / log).read_text())
     if not kv:
         raise SystemExit(f"{path}: no size of the KV cache in the log")
@@ -111,7 +112,7 @@ def name_of(key: tuple) -> str:
     # The port's runs of Phase 5 name no mode: safe was the only one.
     if side == "port" and mode == "port":
         return "Port"
-    return f"{'Port' if side == 'port' else 'Reference'} `{mode}`" + (" with DFlash2" if draft else "")
+    return f"{SIDES[side]} `{mode}`" + (" with DFlash2" if draft else "")
 
 
 def samples(runs: list[dict]) -> dict[str, list[float]]:
@@ -142,9 +143,9 @@ def against_targets(groups: dict[tuple, list[dict]]) -> None:
     rows = []
     for (route, side, mode, draft), runs in groups.items():
         reference = groups.get((route, "reference", mode, draft))
-        if side != "port" or not reference:
+        if side == "reference" or not reference:
             continue
-        row = [route, f"`{mode}`{' with DFlash2' if draft else ''}"]
+        row = [route, name_of((route, side, mode, draft))]
         ours, theirs = samples(runs), samples(reference)
         for name, (at_least, bound) in TARGETS.items():
             if not ours[name] or not theirs[name]:
@@ -158,7 +159,7 @@ def against_targets(groups: dict[tuple, list[dict]]) -> None:
         rows.append(row)
     if rows:
         print("Median of the port divided by the reference's (✗: target missed):\n")
-        table(["Route", "Mode", *TARGETS], rows)
+        table(["Route", "Side", *TARGETS], rows)
         print("Targets: " + ", ".join(
             f"{name} {'≥' if at_least else '≤'} {bound}" for name, (at_least, bound) in TARGETS.items())
             + ". The throughput counts in `fast`.\n")
