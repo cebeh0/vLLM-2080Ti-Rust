@@ -1463,6 +1463,7 @@ With INT4, 2 of 61 single requests differ from all three recordings, with images
 **Still open:**
 
 - The other five routes are not measured in `normal`, `aggressive` and `safe`.
+- **Only `PLE_PLACEMENT=ssd` is measured** (addendum of 2026-12-27). All runs of the reference had `--ple-placement ssd`, as the production start on ki-rig sets it. Since the upgrade to 64 GB RAM the reference's launcher would choose `ram` on this machine by default. The port does not have that yet, and the values here say nothing about it ([PLAN-PHASE7.md](PLAN-PHASE7.md) §2.4).
 - For the launcher (Phase 7): it and the container must pass an externally set `VLLM_QWEN4_SM75_GDN_WARPS` on to the server, as `tools/docker_runtime.sh` does.
 
 ## 25. Documentation, status and acceptance (building block 19)

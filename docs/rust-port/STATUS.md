@@ -26,11 +26,11 @@ What the server can do:
 
 It rejects beam search and everything that would have to enforce a grammar with HTTP 400 (§16.5), likewise videos and other image formats (§18.5).
 
-Still missing is the launcher that reads `profiles/` (**Phase 7**).
+Still missing is the launcher that reads `profiles/` (**Phase 7**, plan as a draft in [PLAN-PHASE7.md](PLAN-PHASE7.md)). The port reads the rows of the N-gram table from the file (`PLE_PLACEMENT=ssd`); it cannot hold the table in RAM (`ram`) yet.
 
 ## Speed
 
-The launcher's benchmark on 2 × 2080 Ti at 260 W, one request at a time, with DFlash2 as shipped, `GPU_UTIL` as in the profile (INT4 0.95 instead of 0.9685). Median of six runs per side, measured alternately, in tokens/s as prefill / decode ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24, which also has latency, several requests at once, startup and memory):
+The launcher's benchmark on 2 × 2080 Ti at 260 W, one request at a time, with DFlash2 as shipped, `GPU_UTIL` as in the profile (INT4 0.95 instead of 0.9685), `PLE_PLACEMENT=ssd` on both sides. Median of six runs per side, measured alternately, in tokens/s as prefill / decode ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24, which also has latency, several requests at once, startup and memory):
 
 | Route | Mode | 4 096/128 port | reference | 32 768/512 port | reference |
 |---|---|---|---|---|---|
