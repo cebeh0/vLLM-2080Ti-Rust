@@ -2,7 +2,7 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The replay test of deviation A6 (`docs/rust-port/BEFUND-PHASE2.md` §1).
+//! The replay test of deviation A6 (`docs/rust-port/FINDINGS-PHASE2.md` §1).
 //! Above the QSA indexer budget the reference's `persistent_topk` selects
 //! blocks nondeterministically. Here the runner gets the selections the tape
 //! run recorded (`<n>-qsa_topk.safetensors`, per rank in call order) in place

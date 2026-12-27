@@ -32,7 +32,7 @@
 # checkout and its caches are not touched. Stops the container afterwards.
 #
 # Mode `parity` starts the parity reference of Phases 2-5 instead (mode safe
-# without speculative decoding, deviation A2 in PHASENPLAN.md, prefix caching
+# without speculative decoding, deviation A2 in PHASE-PLAN.md, prefix caching
 # per route as in parity/routes.sh, same arguments as parity/server.sh). Its
 # decode path uses kernels and Humming shapes that no DFlash2 mode reaches.
 #

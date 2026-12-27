@@ -4,7 +4,7 @@
 
 //! The HTTP server of the route, after the reference's `vllm/entrypoints`:
 //! the OpenAI routes with their request validation and streaming, `/tokenize`
-//! and `/metrics` (Phase 5, Baustein 10).
+//! and `/metrics` (Phase 5, building block 10).
 
 mod app;
 pub mod args;

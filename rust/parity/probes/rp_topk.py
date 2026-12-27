@@ -10,7 +10,7 @@
 # selection from any other.
 #
 # Above the indexer budget the reference selects blocks nondeterministically
-# (torch.ops._C.persistent_topk on SM75, docs/rust-port/BEFUND-PHASE2.md). The
+# (torch.ops._C.persistent_topk on SM75, docs/rust-port/FINDINGS-PHASE2.md). The
 # port replays the recorded selections, so everything else must match bit for
 # bit. In every worker process the module wraps qsa_indexer._topk; once
 # $RUSTPORT_TRACE_DIR/TOPK exists (the client creates it before its first

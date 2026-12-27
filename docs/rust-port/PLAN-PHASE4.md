@@ -1,156 +1,156 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive), based on upstream vLLM (github.com/vllm-project/vllm). -->
 
-# Phase 4 – TP4 / DCP2: Plan
+# Phase 4 – TP4 / DCP2: plan
 
-Stand: 2026-12-21. Der Nutzer hat den Plan am 2026-12-21 mit allen Vorschlägen freigegeben (Abschnitt 7). Phase 4 ist am selben Tag abgeschlossen worden ([BEFUND-PHASE4.md](BEFUND-PHASE4.md), Abschnitt 10). Er entstand ohne GPU-Läufe. Grundlage sind:
-- der Code der Referenz v0.3.5-post8 (Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`): `vllm/models/qwen4_exp/`, `vllm/config/parallel.py`, `vllm/v1/attention/ops/dcp.py`;
+As of: 2026-12-21. The user approved the plan on 2026-12-21 with all proposals (section 7). Phase 4 was completed on the same day ([FINDINGS-PHASE4.md](FINDINGS-PHASE4.md), section 10). It was written without GPU runs. It is based on:
+- the code of the reference v0.3.5-post8 (image `vllm-2080ti:0.3.5-post8-vllm0.34.0`): `vllm/models/qwen4_exp/`, `vllm/config/parallel.py`, `vllm/v1/attention/ops/dcp.py`;
 - `launcher.sh`;
-- die Profile unter `profiles/4xT10/qwen4-35b-a3b/`.
+- the profiles under `profiles/4xT10/qwen4-35b-a3b/`.
 
-Was dieser Entwurf über die Referenz sagt, ist aus dem Code gelesen und nicht gemessen. Messen lässt es sich erst auf vier GPUs.
+What this draft says about the reference has been read from the code and not measured. It can only be measured on four GPUs.
 
-## 1. Umfang
+## 1. Scope
 
-Phase 4 betrifft die sechs 4×T10-Profile von Qwen4-35B-A3B. Alle laufen mit TP4, `DECODE_CONTEXT_PARALLEL_SIZE=2`, FP8-KV, DFlash2 und Chunks von 4 096 Token:
+Phase 4 concerns the six 4×T10 profiles of Qwen4-35B-A3B. All run with TP4, `DECODE_CONTEXT_PARALLEL_SIZE=2`, FP8 KV, DFlash2 and chunks of 4 096 tokens:
 
-| Gewichte | Profile | `MAX_NUM_SEQS` | `GPU_UTIL` |
+| Weights | Profiles | `MAX_NUM_SEQS` | `GPU_UTIL` |
 |---|---|---|---|
-| NVFP4 (`modelopt_mixed`) | 1×1M, 2×524K, 4×262K | 1 / 2 / 4 | 0,95 / 0,95 / 0,96 |
-| FP8 (`fp8`) | 1×850K, 2×360K, 3×200K | 1 / 2 / 3 | 0,96 |
+| NVFP4 (`modelopt_mixed`) | 1×1M, 2×524K, 4×262K | 1 / 2 / 4 | 0.95 / 0.95 / 0.96 |
+| FP8 (`fp8`) | 1×850K, 2×360K, 3×200K | 1 / 2 / 3 | 0.96 |
 
-Laut Profil-README stammen die Messwerte der Profile aus v0.3.5-post4. Unsere Referenz ist post8.
+According to the profile README, the measured values of the profiles come from v0.3.5-post4. Our reference is post8.
 
-Nach [PHASENPLAN.md](PHASENPLAN.md) gilt: Ohne Zugang zu 4 × T10 wird die Phase gebaut und als „nicht validiert“ geführt.
+According to [PHASE-PLAN.md](PHASE-PLAN.md): without access to 4 × T10 the phase is built and listed as "not validated".
 
-## 2. Was TP4 und DCP2 in der Referenz ändern
+## 2. What TP4 and DCP2 change in the reference
 
 ### 2.1 Launcher
 
-- DCP2 setzt TP4, PP1, FP8-KV und das KV-Layout `BLNHC` voraus, dazu DFlash2 oder das geschleifte Qwen4 mit AR. Andernfalls bricht der Launcher ab: „This context-parallel route requires Qwen4, FP8 KV, TP4 × PP1, DCP2, BLNHC, and DFlash2 or Looped Qwen4 AR.“
-- ~~Die 4×T10-DCP2-Profile laufen mit statischem KV (`--no-enable-extensible-kv-cache`).~~ Korrigiert durch die Inventur ([BEFUND-PHASE4.md](BEFUND-PHASE4.md), 1.2): Statischen KV gibt es nur im Modus `fast`. In `safe` ist der erweiterbare KV-Cache an.
-- Nur im Modus `fast` setzt der Launcher bei TP4 `QWEN4_SM75_TUNING=1` und `--enable-hc-sp`. Im Modus `safe`, der Paritätsreferenz nach A2, sind beide aus.
+- DCP2 presupposes TP4, PP1, FP8 KV and the KV layout `BLNHC`, plus DFlash2 or the looped Qwen4 with AR. Otherwise the launcher aborts: "This context-parallel route requires Qwen4, FP8 KV, TP4 × PP1, DCP2, BLNHC, and DFlash2 or Looped Qwen4 AR."
+- ~~The 4×T10 DCP2 profiles run with static KV (`--no-enable-extensible-kv-cache`).~~ Corrected by the inventory ([FINDINGS-PHASE4.md](FINDINGS-PHASE4.md), 1.2): static KV exists only in mode `fast`. In `safe` the extensible KV cache is on.
+- Only in mode `fast` does the launcher set `QWEN4_SM75_TUNING=1` and `--enable-hc-sp` at TP4. In mode `safe`, the parity reference after A2, both are off.
 
-### 2.2 Aufteilung bei TP4
+### 2.2 Split at TP4
 
-- **GDN:** 16 Key-Köpfe und 32 Value-Köpfe, je Rang 4 und 8.
+- **GDN:** 16 key heads and 32 value heads, 4 and 8 per rank.
 - **QSA:**
-  - 16 Query-Köpfe, je Rang 4.
-  - Es gibt nur 2 KV-Köpfe. Jeder liegt deshalb auf zwei Rängen (Replikationsfaktor 2).
-  - DCP2 teilt die Token eines KV-Kopfs auf diese zwei Ränge auf. Laut `parallel.py` muss `tp_size` durch `dcp_size` teilbar sein.
-  - Mit 2 KV-Köpfen ergibt DCP2 erst ab TP4 Sinn: Bei TP2 hält jeder Rang genau einen Kopf, und es gibt keine Replik zum Teilen.
+  - 16 query heads, 4 per rank.
+  - There are only 2 KV heads. Each therefore lies on two ranks (replication factor 2).
+  - DCP2 splits the tokens of one KV head across these two ranks. According to `parallel.py`, `tp_size` must be divisible by `dcp_size`.
+  - With 2 KV heads, DCP2 makes sense only from TP4: at TP2 every rank holds exactly one head, and there is no replica to split.
 - **MoE:**
-  - `moe_intermediate_size` 512, je Rang 128. Der Shared Expert ist ebenso aufgeteilt.
-  - FP8-Blöcke 128 × 128 teilen 128 weiterhin glatt, `resolve_fp8_moe_weight_block_shape` verfeinert also nichts.
-- **Vokabular:** Einbettung und LM-Head werden vierfach geteilt.
-- **Kollektive:**
-  - Custom-Allreduce mit Weltgröße 4 (in `_SUPPORTED_WORLD_SIZES`).
-  - Neu sind NCCL-Untergruppen für DCP: je zwei Ränge mit demselben KV-Kopf.
+  - `moe_intermediate_size` 512, 128 per rank. The shared expert is split likewise.
+  - FP8 blocks 128 × 128 still divide 128 evenly, so `resolve_fp8_moe_weight_block_shape` refines nothing.
+- **Vocabulary:** embedding and LM head are split four ways.
+- **Collectives:**
+  - Custom all-reduce with world size 4 (in `_SUPPORTED_WORLD_SIZES`).
+  - New are NCCL subgroups for DCP: two ranks each with the same KV head.
 
-### 2.3 DCP2 in der QSA, Pfad im Modus `safe` (`nvidia/qsa.py`)
+### 2.3 DCP2 in the QSA, path in mode `safe` (`nvidia/qsa.py`)
 
-1. Die KV-Token werden reihum auf die Ränge der DCP-Gruppe verteilt: Token *t* landet auf Rang *t* mod 2. Das ergibt sich aus `cp_kv_cache_interleave_size`, Standard 1.
-2. `qsa_localize_dcp_indices` (Triton, `ops/qsa_dcp.py`) rechnet die ausgewählten logischen Blöcke in lokale Indizes um.
-3. Die Query wird über die DCP-Gruppe gesammelt: `all_gather(query, dim=1)`, also 4 → 8 Köpfe.
-4. `qsa_sparse_paged_attention` rechnet mit `return_lse=True` auf der lokalen Hälfte der Token.
-5. `cp_lse_ag_out_rs` (`v1/attention/ops/dcp.py`) sammelt die LSE, korrigiert die Teilausgaben und verteilt sie per Reduce-Scatter auf die 4 Köpfe des Rangs. Der Standard-Backend ist `ag_rs`.
-6. Danach folgt das Ausgangs-Gate (`sigmoid(output_gate)`).
+1. The KV tokens are distributed round-robin over the ranks of the DCP group: token *t* lands on rank *t* mod 2. This follows from `cp_kv_cache_interleave_size`, default 1.
+2. `qsa_localize_dcp_indices` (Triton, `ops/qsa_dcp.py`) converts the selected logical blocks into local indices.
+3. The query is gathered over the DCP group: `all_gather(query, dim=1)`, that is, 4 → 8 heads.
+4. `qsa_sparse_paged_attention` computes with `return_lse=True` on the local half of the tokens.
+5. `cp_lse_ag_out_rs` (`v1/attention/ops/dcp.py`) gathers the LSE, corrects the partial outputs and distributes them by reduce-scatter onto the 4 heads of the rank. The default backend is `ag_rs`.
+6. Then follows the output gate (`sigmoid(output_gate)`).
 
-### 2.4 Indexer mit DCP (`common/qsa_indexer.py`)
+### 2.4 Indexer with DCP (`common/qsa_indexer.py`)
 
-Der Indexer-Cache arbeitet mit der Blockgröße × `dcp_size` und mit `dcp_sharded=False`. Laut Inventur ([BEFUND-PHASE4.md](BEFUND-PHASE4.md), 1.6) speichert jeder Rang alle Zeilen und rechnet die Auswahl selbst. Nichts erzwingt, dass beide Ränge eines Paars dieselbe Auswahl treffen.
+The indexer cache works with the block size × `dcp_size` and with `dcp_sharded=False`. According to the inventory ([FINDINGS-PHASE4.md](FINDINGS-PHASE4.md), 1.6), every rank stores all rows and computes the selection itself. Nothing forces both ranks of a pair to make the same selection.
 
-### 2.5 Nur im Modus `fast` (gehört zu Phase 6)
+### 2.5 Only in mode `fast` (belongs to Phase 6)
 
-- `qsa_short_prefill_rows`, `grouped_qsa_prefill` (`qwen4_sm75_qsa_wmma.so`) und `qsa_short_prefill` für DCP2-Prefill.
-- Der direkte DCP2-Merge über symmetrischen Speicher (`qwen4_sm75_dcp_direct_fp32.so`). Er braucht `has_usable_symm_mem`. Auf SM 7.5 ist symmetrischer Speicher nach unserem Befund aus Phase 2 aus, der Merge entfällt dort also voraussichtlich. Das ist auf T10 zu bestätigen.
-- Die Aufteilung der Indexer-Decode-Queries auf die DCP-Ränge (`ops/qsa_indexer.py`, nur mit `tune_sm75`).
-- HC-Sequenzparallelität (`sp_all_gather`/`sp_reduce_scatter` in Modell, PLE und N-Gramm-Einbettung, `--enable-hc-sp`).
+- `qsa_short_prefill_rows`, `grouped_qsa_prefill` (`qwen4_sm75_qsa_wmma.so`) and `qsa_short_prefill` for DCP2 prefill.
+- The direct DCP2 merge over symmetric memory (`qwen4_sm75_dcp_direct_fp32.so`). It needs `has_usable_symm_mem`. On SM 7.5, according to our finding from Phase 2, symmetric memory is off, so the merge is presumably dropped there. This is to be confirmed on T10.
+- The split of the indexer decode queries across the DCP ranks (`ops/qsa_indexer.py`, only with `tune_sm75`).
+- HC sequence parallelism (`sp_all_gather`/`sp_reduce_scatter` in model, PLE and n-gram embedding, `--enable-hc-sp`).
 
-## 3. Das Problem der Paritätsreferenz
+## 3. The problem of the parity reference
 
-A2 legt als Referenz für Phase 2–5 dieselbe Route im Modus `safe` ohne Spec-Decode fest. Für DCP2 gibt es diese Referenz im Launcher nicht, denn er lehnt DCP2 ohne DFlash2 ab (2.1). Ob der DCP-Pfad der Referenz mit einer Decode-Query je Schritt richtig rechnet, ist offen. Die Prüfung des Launchers deutet darauf hin, dass die Kombination nie validiert wurde.
+A2 defines the same route in mode `safe` without spec decode as the reference for Phase 2–5. For DCP2 this reference does not exist in the launcher, because it rejects DCP2 without DFlash2 (2.1). Whether the DCP path of the reference computes correctly with one decode query per step is open. The check of the launcher suggests that the combination was never validated.
 
-Es gibt drei Möglichkeiten:
+There are three possibilities:
 
-- **(a) Sperre umgehen**, nur in der Paritätskopie und wie in Baustein 9. Die Referenz ist dann der Modus `safe` mit DCP2 ohne DFlash2. Weicht sie gegen sich selbst oder gegen TP4 mit DCP1 auffällig ab, wird das als Befund dokumentiert, und die Referenz gilt nicht.
-- **(b) Referenz mit DFlash2** im Modus `safe`. Dafür braucht der Port den Spec-Decode aus Phase 6, Phase 4 würde also nach Phase 6 abgenommen.
-- **(c) TP4 ohne DCP (DCP1)** als Zwischenreferenz. Die DCP1-Profile liegen unter `profiles/experimental/` und werden dort als experimentell geführt. Diesen Status übernehmen wir, und wir reparieren nichts nebenbei.
+- **(a) Bypass the block**, only in the parity copy and as in building block 9. The reference is then mode `safe` with DCP2 without DFlash2. If it deviates noticeably against itself or against TP4 with DCP1, this is documented as a finding, and the reference does not count.
+- **(b) Reference with DFlash2** in mode `safe`. For this the port needs the spec decode from Phase 6, so Phase 4 would be accepted after Phase 6.
+- **(c) TP4 without DCP (DCP1)** as an intermediate reference. The DCP1 profiles lie under `profiles/experimental/` and are listed there as experimental. We take over this status, and we repair nothing on the side.
 
-**Vorschlag:** (a) zuerst, sobald es vier GPUs gibt. Scheitert (a), dann (b).
+**Proposal:** (a) first, as soon as there are four GPUs. If (a) fails, then (b).
 
-## 4. Was auf ki-rig (2 × 2080 Ti) geht und was nicht
+## 4. What works on ki-rig (2 × 2080 Ti) and what does not
 
-- **Nicht:**
-  - Kein Referenzlauf mit TP4. Die Referenz startet einen Worker je GPU, und NCCL lehnt zwei Ränge eines Communicators auf derselben GPU ab.
-  - Damit gibt es weder Mitschnitt noch Kernel-Rezept noch Tape für TP4/DCP2 aus einem echten Lauf.
-- **Geht:**
-  1. **Lader für TP4**:
-     - Die Gewichts-Lader der Referenz (`weight_loader` der Parameter) laufen auf der CPU mit vorgetäuschtem TP-Rang.
-     - Die Schnitte des Ports werden byteweise gegen diese Schnitte geprüft, für alle vier Ränge.
-     - Das gilt für NVFP4 und INT4. Für FP8 nur auf synthetischen Gewichten, da es kein Checkpoint gibt.
-  2. **Goldens je Kernel** auf einer GPU mit synthetischen Eingaben in den Formen von TP4/DCP2:
+- **Not:**
+  - No reference run with TP4. The reference starts one worker per GPU, and NCCL rejects two ranks of one communicator on the same GPU.
+  - So there is neither a recording nor a kernel recipe nor a tape for TP4/DCP2 from a real run.
+- **Works:**
+  1. **Loader for TP4**:
+     - The weight loaders of the reference (`weight_loader` of the parameters) run on the CPU with a faked TP rank.
+     - The slices of the port are checked byte by byte against these slices, for all four ranks.
+     - This applies to NVFP4 and INT4. For FP8 only on synthetic weights, because there is no checkpoint.
+  2. **Goldens per kernel** on one GPU with synthetic inputs in the shapes of TP4/DCP2:
      - `qsa_localize_dcp_indices`;
-     - `qsa_sparse_paged_attention` mit 8 Köpfen und LSE;
-     - die LSE-Korrektur aus `cp_lse_ag_out_rs`, deren Kollektive im Testgerüst nachgebildet werden;
-     - die Humming-GEMMs in den TP4-Formen (w13 n = 256, w2 k = 128; dicht nach Schichtform).
-     Die Spezialisierungen kommen dann aus dem Testgerüst statt aus einem Serverlauf. Das Rezept bekommt den Status „aus Testgerüst, nicht validiert“.
-  3. **Humming-Tabellen für TP4-Formen**: `get_heuristics_config` lässt sich ohne Lauf aufrufen. Wie in Baustein 10 zu sehen, setzt das Modell Stream-K nachträglich je nach Route. Die Tabellen sind deshalb gegen den Code von `fused_humming_moe.py` zu prüfen.
-  4. **Simuliertes TP4 auf zwei GPUs** (Freigabefrage 3):
-     - Vier Rang-Instanzen des Ports laufen, zwei je GPU, mit einem Kommunikator nur für Tests. Er bildet die Kollektive mit Gerätekopien nach, ohne NCCL.
-     - Das prüft die Verdrahtung von TP4/DCP2 Ende zu Ende gegen den TP2-Lauf des Ports und gegen die TP2-Referenz.
-     - Gegen eine TP4-Referenz prüft es nichts. Wegen anderer Reduktionsreihenfolgen wird nur mit Toleranz verglichen. Gierige Token müssen nicht gleich sein, die Übereinstimmung wird berichtet.
+     - `qsa_sparse_paged_attention` with 8 heads and LSE;
+     - the LSE correction from `cp_lse_ag_out_rs`, whose collectives are emulated in the test harness;
+     - the Humming GEMMs in the TP4 shapes (w13 n = 256, w2 k = 128; dense by layer shape).
+     The specializations then come from the test harness instead of from a server run. The recipe gets the status "from test harness, not validated".
+  3. **Humming tables for TP4 shapes**: `get_heuristics_config` can be called without a run. As seen in building block 10, the model sets Stream-K afterwards depending on the route. The tables are therefore to be checked against the code of `fused_humming_moe.py`.
+  4. **Simulated TP4 on two GPUs** (question for approval 3):
+     - Four rank instances of the port run, two per GPU, with a communicator for tests only. It emulates the collectives with device copies, without NCCL.
+     - This checks the wiring of TP4/DCP2 end to end against the TP2 run of the port and against the TP2 reference.
+     - It checks nothing against a TP4 reference. Because of different reduction orders, the comparison is only with tolerance. Greedy tokens need not be equal, the agreement is reported.
 
-## 5. Bausteine
+## 5. Building blocks
 
-1. **Inventur**: alle Stellen, die von `tp_size`, `dcp_size` und der Verschränkung abhängen.
-   - Im Modell: QSA, Indexer, GDN, MoE, PLE, N-Gramm.
-   - Im Kern: DCP-Gruppe in `parallel_state`, Slot-Mapping und Blocktabellen mit DCP in `v1/worker/block_table.py`, `dcp_local_seq_lens` in den Attention-Metadaten, `cp_lse_ag_out_rs`.
-   - Ergebnis ist eine Tabelle wie [INVENTORY.md](INVENTORY.md).
-2. **Lader TP4**: Schnitte für `tp_size` 4 und KV-Köpfe mit Replikation. Goldens gegen die Referenz-Lader nach 4.1.
-3. **Kollektive**:
-   - DCP-Untergruppen über NCCL;
-   - `all_gather` entlang der Kopf-Achse, `reduce_scatter`;
-   - Custom-Allreduce mit 4 Rängen (PCIe-P2P unter einem Switch).
-   Der Kommunikator nur für Tests nach 4.4 kommt hinzu, falls er freigegeben wird.
-4. **QSA mit DCP2 im Modus `safe`**: Lokalisierung, Attention mit LSE, Korrektur und Reduce-Scatter. Goldens nach 4.2.
-5. **Indexer mit DCP**: Cache-Größe, Seiten und Auswahl.
-6. **KV und Slot-Mapping mit DCP** im Runner, mit statischem KV. Der Block-Manager selbst kommt in Phase 5.
-7. **Humming-Tabellen und Kernel** für die TP4-Formen: NVFP4-Experten, FP8-Experten, dichte fp16-Schichten über cuBLAS.
-   - Die FP8-Experten rechnet der Golden-Test aus Baustein 11 schon in den Formen eines TP4-Rangs (I = 128), gegen die Referenz auf ki-rig. Seine Dispatch-Tabellen gelten aber für 68 SMs (2080 Ti). Hummings Tuner liest SM-Zahl und L2-Größe vom Gerät, die Tabellen der T10 entstehen deshalb erst in Baustein 9.
-   - *Korrektur (Baustein 7):* Hier stand zuvor „T10 (40 SMs)“. Das war nicht belegt. Öffentliche Angaben zur SM-Zahl der T10 widersprechen sich (48, 56 oder 72). Maßgeblich ist der Wert, den die Hardware meldet (BEFUND-PHASE4 §7).
-8. **Simuliertes TP4** auf ki-rig, Smoke-Test über die Prompts des Paritätssatzes bis 2 048 Token.
-   - *Entscheidung (Baustein 8):* Abweichend von 4.4 läuft auch die Referenz als simuliertes TP4/DCP2 (vier Worker auf zwei GPUs, TP-Kollektive über den Host). Der Smoke-Test vergleicht Port und Referenz damit exakt (BEFUND-PHASE4 §8).
-9. **Mit Zugang zu 4 × T10**:
-   - Mitschnitt, Rezept und Tape für TP4/DCP2;
-   - Paritätssatz nach A6 mit der Referenz aus Abschnitt 3;
-   - danach Durchsatz bei 260 W bzw. nach der Leistungsgrenze der T10, nur nach Freigabe.
-10. **Doku und Status** je Profil: „gebaut, nicht validiert“ oder „Parität auf 4 × T10 gemessen“.
+1. **Inventory**: all places that depend on `tp_size`, `dcp_size` and the interleaving.
+   - In the model: QSA, indexer, GDN, MoE, PLE, n-gram.
+   - In the core: DCP group in `parallel_state`, slot mapping and block tables with DCP in `v1/worker/block_table.py`, `dcp_local_seq_lens` in the attention metadata, `cp_lse_ag_out_rs`.
+   - The result is a table like [INVENTORY.md](INVENTORY.md).
+2. **Loader TP4**: slices for `tp_size` 4 and KV heads with replication. Goldens against the reference loaders after 4.1.
+3. **Collectives**:
+   - DCP subgroups via NCCL;
+   - `all_gather` along the head axis, `reduce_scatter`;
+   - custom all-reduce with 4 ranks (PCIe P2P under one switch).
+   The communicator for tests only after 4.4 is added if it is approved.
+4. **QSA with DCP2 in mode `safe`**: localization, attention with LSE, correction and reduce-scatter. Goldens after 4.2.
+5. **Indexer with DCP**: cache size, pages and selection.
+6. **KV and slot mapping with DCP** in the runner, with static KV. The block manager itself comes in Phase 5.
+7. **Humming tables and kernels** for the TP4 shapes: NVFP4 experts, FP8 experts, dense fp16 layers via cuBLAS.
+   - The golden test from building block 11 already computes the FP8 experts in the shapes of a TP4 rank (I = 128), against the reference on ki-rig. Its dispatch tables, however, apply to 68 SMs (2080 Ti). Humming's tuner reads SM count and L2 size from the device, so the tables of the T10 only arise in building block 9.
+   - *Correction (building block 7):* this previously said "T10 (40 SMs)". That was not supported by evidence. Public statements on the SM count of the T10 contradict each other (48, 56 or 72). The value the hardware reports is authoritative (FINDINGS-PHASE4 §7).
+8. **Simulated TP4** on ki-rig, smoke test over the prompts of the parity set up to 2 048 tokens.
+   - *Decision (building block 8):* deviating from 4.4, the reference also runs as simulated TP4/DCP2 (four workers on two GPUs, TP collectives via the host). The smoke test thus compares port and reference exactly (FINDINGS-PHASE4 §8).
+9. **With access to 4 × T10**:
+   - recording, recipe and tape for TP4/DCP2;
+   - parity set after A6 with the reference from section 3;
+   - after that throughput at 260 W or according to the power limit of the T10, only after approval.
+10. **Documentation and status** per profile: "built, not validated" or "parity measured on 4 × T10".
 
-## 6. Abnahme
+## 6. Acceptance
 
-- **Ohne vier GPUs (Bausteine 1–8 und 10):**
-  - `cargo clippy -- -D warnings`, `cargo fmt --check` und `cargo test` sind grün.
-  - Die Lader-Schnitte sind byte-gleich zu den Referenz-Ladern, für alle vier Ränge.
-  - Die Goldens je Kernel sind bitgleich. Wo die Referenz selbst nicht deterministisch ist, gilt eine dokumentierte Schranke wie in Baustein 10.
-  - Der Smoke-Test mit simuliertem TP4 wird berichtet.
-  - Status: „gebaut, nicht validiert“.
-- **Mit vier GPUs:** Es gelten die Kriterien von Phase 2/3 nach A6. Logits liegen in Dtype-Toleranz, gierige Token sind bis 2 048 Token Kontext exakt, darüber gelten Wiedergabe und Streuung.
+- **Without four GPUs (building blocks 1–8 and 10):**
+  - `cargo clippy -- -D warnings`, `cargo fmt --check` and `cargo test` are green.
+  - The loader slices are byte-equal to the reference loaders, for all four ranks.
+  - The goldens per kernel are bitwise equal. Where the reference itself is not deterministic, a documented bound applies as in building block 10.
+  - The smoke test with simulated TP4 is reported.
+  - Status: "built, not validated".
+- **With four GPUs:** the criteria of Phase 2/3 after A6 apply. Logits are within dtype tolerance, greedy tokens are exact up to 2 048 tokens of context, above that replay and spread apply.
 
-## 7. Freigabefragen und Entscheidungen
+## 7. Questions for approval and decisions
 
-Der Nutzer hat am 2026-12-21 alle fünf Fragen wie vorgeschlagen entschieden:
+On 2026-12-21 the user decided all five questions as proposed:
 
-- **Zu 1:** Es gibt keinen Zugang zu vier SM75-GPUs. Phase 4 endet auf ki-rig mit „gebaut, nicht validiert“.
-- **Zu 2:** (a), die Sperre nur in der Paritätskopie umgehen. Reproduziert sich diese Referenz nicht, wird das dokumentiert, und es folgt (b).
-- **Zu 3:** Ja, der Test-Kommunikator kommt nur in den Test-Build.
-- **Zu 4:** Kein Download des FP8-Checkpoints. Freigegeben ist allein seine `model.safetensors.index.json`, um die Tensornamen zu prüfen (offener Punkt 3 aus [BEFUND-PHASE3.md](BEFUND-PHASE3.md), Abschnitt 8).
-- **Zu 5:** Die Bausteine 1 bis 8 und 10 werden auf ki-rig gebaut, danach beginnt Phase 5. Baustein 9 folgt, sobald es Hardware gibt.
+- **On 1:** there is no access to four SM75 GPUs. Phase 4 ends on ki-rig with "built, not validated".
+- **On 2:** (a), bypass the block only in the parity copy. If this reference does not reproduce, this is documented, and (b) follows.
+- **On 3:** yes, the test communicator goes only into the test build.
+- **On 4:** no download of the FP8 checkpoint. Only its `model.safetensors.index.json` is approved, to check the tensor names (open item 3 from [FINDINGS-PHASE3.md](FINDINGS-PHASE3.md), section 8).
+- **On 5:** building blocks 1 to 8 and 10 are built on ki-rig, after that Phase 5 begins. Building block 9 follows as soon as there is hardware.
 
-Die Fragen im Wortlaut:
+The questions as worded:
 
-1. **Hardware**: Gibt es Zugang zu 4 × T10 oder zu vier SM75-GPUs mit mindestens 16 GB? Ohne ihn endet Phase 4 mit „gebaut, nicht validiert“.
-2. **Paritätsreferenz für DCP2**: (a) Sperre in der Paritätskopie umgehen (Vorschlag), (b) Referenz mit DFlash2 nach Phase 6, oder (c) DCP1 als experimentelle Zwischenreferenz.
-3. **Simuliertes TP4 auf zwei GPUs**: ein Test-Kommunikator ohne NCCL mit zwei Rängen je GPU. Vorschlag: ja, und nur im Test-Build.
-4. **FP8-Profile**: Ihre Parität hängt am FP8-Checkpoint. Laut dessen `config.json` sind allein die gerouteten Experten rund 32 GB in FP8, der Rest liegt in BF16. Der Download braucht eine Freigabe. Ohne ihn bleiben die FP8-Profile auf dem Stand von Baustein 11 (kernelweise, „nicht validiert“).
-5. **Reihenfolge**: Vorschlag ist, Phase 4 nur bis Baustein 8 auf ki-rig zu bauen, dann Phase 5 (Scheduler und HTTP) zu beginnen und Baustein 9 nachzuziehen, sobald es Hardware gibt.
+1. **Hardware**: is there access to 4 × T10 or to four SM75 GPUs with at least 16 GB? Without it, Phase 4 ends with "built, not validated".
+2. **Parity reference for DCP2**: (a) bypass the block in the parity copy (proposal), (b) reference with DFlash2 after Phase 6, or (c) DCP1 as an experimental intermediate reference.
+3. **Simulated TP4 on two GPUs**: a test communicator without NCCL with two ranks per GPU. Proposal: yes, and only in the test build.
+4. **FP8 profiles**: their parity depends on the FP8 checkpoint. According to its `config.json`, the routed experts alone are about 32 GB in FP8, the rest is in BF16. The download needs an approval. Without it the FP8 profiles stay at the state of building block 11 (kernel by kernel, "not validated").
+5. **Order**: the proposal is to build Phase 4 only up to building block 8 on ki-rig, then to begin Phase 5 (scheduler and HTTP) and to catch up on building block 9 as soon as there is hardware.

@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The KV layout and the main K/V slot mapping with decode context
-//! parallelism against the reference (Phase 4, Baustein 6). The golden run
+//! parallelism against the reference (Phase 4, building block 6). The golden run
 //! `kv-dcp` (`kernels-aot/golden/kv_dcp.py`) ran the reference's planner
 //! for faked ranks of the fp8-KV route: rank 0 of TP2 without DCP (the
 //! method check: it must give the TP2 tape's layout) and ranks 0 and 3 of
@@ -15,7 +15,7 @@
 //! The planner does not split the compressed keys into the indexer's
 //! kernel pages; that happens when the runner builds its attention groups.
 //! `compressed_pages_match_the_simulated_server` checks those pages against
-//! the simulated TP4 server of Baustein 8 instead.
+//! the simulated TP4 server of building block 8 instead.
 //!
 //! Needs `RUSTPORT_GOLDEN_DIR` and the checkpoint's `config.json`; no GPU.
 
@@ -286,7 +286,7 @@ fn slot_mappings_match_the_reference_kernel() {
 }
 
 /// The indexer's pages of the compressed keys as the simulated TP4 server
-/// of route `simtp4` used them (run `p4-simtp4-ref`, Phase 4, Baustein 8;
+/// of route `simtp4` used them (run `p4-simtp4-ref`, Phase 4, building block 8;
 /// its Triton specializations are
 /// `kernels-aot/golden/simtp4-parity/triton/specs.jsonl`):
 /// `_build_qsa_metadata_kernel` with `storage_block_size` 272 and

@@ -224,7 +224,7 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
     };
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
     // More blocks and more room than the reference has without them on
-    // 2 x 2080 Ti (docs/rust-port/BEFUND-PHASE5.md, section 23).
+    // 2 x 2080 Ti (docs/rust-port/FINDINGS-PHASE5.md, section 23).
     let expandable = cuda::default_to_expandable_segments()?;
     if group.rank() == 0 {
         let state = if expandable { "on" } else { "off" };

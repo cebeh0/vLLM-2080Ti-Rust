@@ -1,116 +1,118 @@
-# Kernel-Rezept: 2x2080Ti / qwen4-35b-a3b / nvfp4 / dflash2-fp8kv-1x1M-text-image
+# Kernel recipe: 2x2080Ti / qwen4-35b-a3b / nvfp4 / dflash2-fp8kv-1x1M-text-image
 
-Route: Profil `profiles/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env`
+Route: profile `profiles/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env`
 
-| Merkmal | Wert |
+| Property | Value |
 |---|---|
-| Parallelität | TP2 |
-| Spekulatives Dekodieren | DFlash2 mit n = 7 |
-| KV-Cache | FP8 |
-| max. Kontext | 1 048 576 |
-| max. Sequenzen | 1 |
+| Parallelism | TP2 |
+| Speculative decoding | DFlash2 with n = 7 |
+| KV cache | FP8 |
+| max. context | 1 048 576 |
+| max. sequences | 1 |
 
-Die Referenz ist v0.3.5-post8 (Fork-Commit e2682f08c7a4), Image
+The reference is v0.3.5-post8 (fork commit e2682f08c7a4), image
 `vllm-2080ti:0.3.5-post8-vllm0.34.0`.
 
-## Herkunft
+## Origin
 
-Erfasst sind die vier Modi des Launchers mit DFlash2 und der Modus `parity`,
-alle auf ki-rig mit `kernels-aot/capture/capture.sh`:
+Captured are the four modes of the launcher with DFlash2 and the mode
+`parity`, all on ki-rig with `kernels-aot/capture/capture.sh`:
 
-| Lauf | Modus | Anfragen (davon HTTP 400) |
+| Run | Mode | Requests (of which HTTP 400) |
 |---|---|---|
 | c1 | `safe` | 86 (2) |
 | c2 | `fast` | 99 (2) |
 | c2 | `normal` | 99 (2) |
 | c2 | `aggressive` | 99 (2) |
 | c3 | `parity` | 99 (0) |
-| c4 | `parity`, nur Phasen `sampling` und `chat` | 34 (0) |
-| c10 | `parity` mit Präfix-Caching, alle Phasen | 111 (0) |
-| c17 (2026-12-24) | `fast`, kürzerer Satz | 73 (3) |
-| c22 (2026-12-24) | `normal`, kürzerer Satz | 73 (3) |
-| c27 (2026-12-24) | `aggressive`, kürzerer Satz | 73 (3) |
-| c32 (2026-12-24) | `safe`, kürzerer Satz | 73 (3) |
+| c4 | `parity`, only phases `sampling` and `chat` | 34 (0) |
+| c10 | `parity` with prefix caching, all phases | 111 (0) |
+| c17 (2026-12-24) | `fast`, shorter set | 73 (3) |
+| c22 (2026-12-24) | `normal`, shorter set | 73 (3) |
+| c27 (2026-12-24) | `aggressive`, shorter set | 73 (3) |
+| c32 (2026-12-24) | `safe`, shorter set | 73 (3) |
 
-c1 und c2 sind vom 2026-12-19.
+c1 and c2 are from 2026-12-19.
 
-Die beiden HTTP-400-Antworten sind in den Läufen c1 und c2 dieselben: `min_p`
-und `logit_bias`. Die Referenz lehnt beide zusammen mit spekulativem Dekodieren
-ab. Lauf c1 hatte noch den Hook ohne Humming-Ereignisse. Sein Humming-Cache
-hat dieselben 25 Hashes und Cubins wie die übrigen Läufe.
+The two HTTP 400 responses are the same in the runs c1 and c2: `min_p` and
+`logit_bias`. The reference rejects both together with speculative decoding.
+Run c1 still had the hook without Humming events. Its Humming cache has the
+same 25 hashes and cubins as the other runs.
 
-Lauf c3 (2026-12-20) ist die Paritätsreferenz der Phasen 2 bis 5: Modus `safe`
-ohne spekulatives Dekodieren und ohne Prefix-Caching (Abweichung A2 in
-`docs/rust-port/PHASENPLAN.md`). Ihr Decode rechnet einen Token je Schritt
-statt acht. Das ergibt 32 Varianten, die kein anderer Lauf erreicht, in 14
-Kerneln, darunter den GDN-Decode
-`fused_recurrent_gated_delta_rule_packed_decode_kernel`. Humming-Kernel kommen
-nicht dazu.
+Run c3 (2026-12-20) is the parity reference of Phases 2 to 5: mode `safe`
+without speculative decoding and without prefix caching (deviation A2 in
+`docs/rust-port/PHASE-PLAN.md`). Its decode computes one token per step
+instead of eight. This yields 32 variants that no other run reaches, in 14
+kernels, among them the GDN decode
+`fused_recurrent_gated_delta_rule_packed_decode_kernel`. No Humming kernels
+are added.
 
-Lauf c4 (2026-12-20) ergänzt für Phase 3 die Sampling-Pfade, die c1 bis c3
-nicht erreichten (`docs/rust-port/BEFUND-PHASE3.md`, Abschnitt 7):
-- Top-p ohne Top-k, Top-k ohne Top-p und `min_p`, jeweils mit Seed;
-- `bad_words`, `allowed_token_ids`, `thinking_token_budget` und
+Run c4 (2026-12-20) adds for Phase 3 the sampling paths that c1 to c3 did not
+reach (`docs/rust-port/FINDINGS-PHASE3.md`, section 7):
+- top-p without top-k, top-k without top-p and `min_p`, each with seed;
+- `bad_words`, `allowed_token_ids`, `thinking_token_budget` and
   `logprob_token_ids`.
 
-Die Route setzt `--generation-config auto`. Eine Anfrage ohne `top_k` oder
-`top_p` bekommt daher `top_k` 20 und `top_p` 0,95 aus dem Checkpoint. Top-p
-allein braucht `top_k=0`, sonst läuft immer der kombinierte Filter. Das ergibt
-8 neue Varianten in 7 Kerneln, davon 6 bisher nicht im Rezept:
+The route sets `--generation-config auto`. A request without `top_k` or
+`top_p` therefore gets `top_k` 20 and `top_p` 0.95 from the checkpoint. Top-p
+alone needs `top_k=0`, otherwise the combined filter always runs. This yields
+8 new variants in 7 kernels, 6 of them not in the recipe so far:
 - `_topp_sb_stats_kernel`, `_topp_sb_step_kernel` (2), `_topp_sb_mask_kernel`
-  und eine weitere von `_topk_topp_kernel`;
+  and another one of `_topk_topp_kernel`;
 - `_thinking_budget_kernel`, `_update_committed_marker_cache_kernel`;
 - `_fill_logprob_token_ids_kernel`.
 
-Humming-Kernel kommen nicht dazu.
+No Humming kernels are added.
 
-Lauf c10 (2026-12-22) ist die Referenz, wie sie der Port ab Phase 5 bedient:
-Modus `safe` ohne spekulatives Dekodieren, aber mit dem Präfix-Caching des
-Launchers (`MAMBA_CACHE_MODE=align`, Route `fp8kv1x` in
-`rust/parity/routes.sh`). Der längste Prompt hat 1 048 512 Token. Das ergibt 8
-neue Varianten in 8 Kerneln, die alle schon im Rezept waren. Sie haben zwei
-Gründe:
-- Ein Block der Zustandsgruppen hat ohne DFlash2 2 112 Token statt 2 304, und
-  je Gruppe gibt es einen Zustandsplatz statt acht:
+Run c10 (2026-12-22) is the reference as the port serves it from Phase 5 on:
+mode `safe` without speculative decoding, but with the launcher's prefix
+caching (`MAMBA_CACHE_MODE=align`, route `fp8kv1x` in
+`rust/parity/routes.sh`). The longest prompt has 1 048 512 tokens. This yields
+8 new variants in 8 kernels, all of which were already in the recipe. They
+have two reasons:
+- A block of the state groups has 2 112 tokens without DFlash2 instead of
+  2 304, and per group there is one state slot instead of eight:
   `preprocess_mamba_align_fused_kernel`, `postprocess_mamba_fused_kernel`,
-  `get_aligned_state_indices_multi_group_kernel` und
+  `get_aligned_state_indices_multi_group_kernel` and
   `_mamba_align_block_table_kernel`.
-- Mit einem Platz je Gruppe liegen die Zustandsindizes der Gruppen 4 Byte
-  auseinander. Triton übersetzt für Zeiger, die nicht auf 16 Byte ausgerichtet
-  sind, eine eigene Variante: `_gather_initial_states_kernel`,
-  `_causal_conv1d_fwd_kernel`, `_causal_conv1d_update_kernel` und
+- With one slot per group the state indices of the groups are 4 bytes apart.
+  Triton compiles a separate variant for pointers that are not aligned to 16
+  bytes: `_gather_initial_states_kernel`, `_causal_conv1d_fwd_kernel`,
+  `_causal_conv1d_update_kernel` and
   `fused_recurrent_gated_delta_rule_packed_decode_kernel`.
 
-Humming-Kernel kommen nicht dazu.
+No Humming kernels are added.
 
-Die Läufe c17, c22, c27 und c32 (Phase 6, Baustein 1) liefern die
-MoE-Dispatch-Tabellen der vier Modi mit DFlash2: c1 und c2 schrieben sie noch
-nicht mit. Der kürzere Satz hat die Phasen `decode`, `prefix`, `sampling`,
-`chat`, `spec` und `end`; der längste Prompt hat 1 048 536 Token. Zu `min_p`
-und `logit_bias` kommt `min_p` mit Seed als dritte Anfrage, die die Referenz
-mit HTTP 400 ablehnt. Das ergibt 7 neue Varianten, die `enumerate.py` alle schon
-ergänzt hatte:
-- drei Kontextlängen des Kurz-Prefills in zwei Kerneln (`fast`);
-- eine von `_topk_topp_kernel`, in allen vier Modi.
+The runs c17, c22, c27 and c32 (Phase 6, building block 1) provide the MoE
+dispatch tables of the four modes with DFlash2: c1 and c2 did not record them
+yet. The shorter set has the phases `decode`, `prefix`, `sampling`, `chat`,
+`spec` and `end`; the longest prompt has 1 048 536 tokens. In addition to
+`min_p` and `logit_bias` there is `min_p` with seed as a third request that
+the reference rejects with HTTP 400. This yields 7 new variants, all of which
+`enumerate.py` had already added:
+- three context lengths of the short prefill in two kernels (`fast`);
+- one of `_topk_topp_kernel`, in all four modes.
 
-## Inhalt
+## Contents
 
-- `triton/specs.jsonl`: 304 Spezialisierungen von 84 Kerneln. Jede trägt
-  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 304
-  lagen im Referenz-Cache und waren nachgebaut byte-identisch. `modes` und
-  `phases` sagen, in welchem Modus und in welcher Phase der Erfassung die
-  Variante vorkam.
-  - `parity` nutzt 123 davon (65 Kernel), 40 kommen nur dort vor.
-  - `safe` nutzt 151, `normal` und `aggressive` je 170, `fast` 247. Davon hat
-    nur `fast` 92: 46 Kontextlängen des SM75-Kurz-Prefills in zwei Kerneln.
-- `triton/rules.json`: Werte für sechs Kernel, mit Quellstelle. Zwei Regeln kamen
-  in Phase 6 dazu (docs/rust-port/BEFUND-PHASE6.md §13.3): die Spalten von
-  `logprob_token_ids` und der Rejection-Sampler auf ungefilterten Logits.
-- `humming/`: 25 Humming-Kernel, ohne `patch_cubin` (die Route nutzt keine
-  der Patch-Modi).
+- `triton/specs.jsonl`: 304 specializations of 84 kernels. Every one carries
+  under `expected` the cache key and SHA-256 of the reference cubin. All 304
+  were in the reference cache and were byte-identical when rebuilt. `modes`
+  and `phases` say in which mode and in which phase of the capture the variant
+  occurred.
+  - `parity` uses 123 of them (65 kernels), 40 occur only there.
+  - `safe` uses 151, `normal` and `aggressive` 170 each, `fast` 247. Of these
+    `fast` alone has 92: 46 context lengths of the SM75 short prefill in two
+    kernels.
+- `triton/rules.json`: values for six kernels, with source location. Two rules
+  were added in Phase 6 (docs/rust-port/FINDINGS-PHASE6.md §13.3): the columns
+  of `logprob_token_ids` and the rejection sampler on unfiltered logits.
+- `humming/`: 25 Humming kernels, without `patch_cubin` (the route uses none
+  of the patch modes).
 
-`kernels-aot/build.sh` baut daraus 8 458 Triton-Varianten (2026-12-25, 244 MB
-Cubins, 3 Minuten mit 10 Prozessen): die 304 erfassten und 8 154 ergänzte in 20
-Kerneln. 8 036 davon sind Kontextlängen des Kurz-Prefills (`_masked_softmax`,
-`_fill_selection_mask`, nur `fast`). Der Test `triton_cache` (vllm-sys) wählt
-jede erreichbare Variante über ihre eigenen Argumente.
+`kernels-aot/build.sh` builds from it 8 458 Triton variants (2026-12-25, 244
+MB of cubins, 3 minutes with 10 processes): the 304 captured ones and 8 154
+added ones in 20 kernels. 8 036 of them are context lengths of the short
+prefill (`_masked_softmax`, `_fill_selection_mask`, `fast` only). The test
+`triton_cache` (vllm-sys) selects every reachable variant via its own
+arguments.

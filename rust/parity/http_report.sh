@@ -10,7 +10,7 @@
 #                    reference runs
 #                    spread.py: bitwise up to the QSA indexer budget, above it
 #                    against the references' spread among each other. The INT4
-#                    reference repeats itself at no length (BEFUND-PHASE3.md,
+#                    reference repeats itself at no length (FINDINGS-PHASE3.md,
 #                    block 10), so there the spread counts at every length
 #   answers, image-answers
 #                    http_compare.py against the reference runs of its route

@@ -8,7 +8,7 @@ _topk: cooperative_topk needs SM90, so SM75 always takes persistent_topk).
 Calls the op 50 times on the same input and reports whether the output order
 and the selected set stay the same: once with distinct scores and twice with
 ties at 0, as the indexer's ReLU scores produce. Runs in the reference image
-on one GPU (docs/rust-port/BEFUND-PHASE2.md, section 1):
+on one GPU (docs/rust-port/FINDINGS-PHASE2.md, section 1):
 
   docker run --rm --runtime nvidia -e NVIDIA_VISIBLE_DEVICES=0 -e HOME=/tmp \
     -v $PWD/topk_determinism.py:/t.py:ro --entrypoint python3 \

@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The parts of the DFlash2 draft model that need no second rank (Phase 6,
-//! Baustein 6): its weights on both ranks against the reference's manifest
+//! building block 6): its weights on both ranks against the reference's manifest
 //! (tape run `p6-b6-tape`, `weights-draft/rank<r>.jsonl`), and the inputs
 //! kernel against a model of it on the host, in the cases a tape rarely or
 //! never has: text at the length limit, blocks the window has left or that

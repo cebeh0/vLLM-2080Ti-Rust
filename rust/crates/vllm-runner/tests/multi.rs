@@ -20,13 +20,13 @@
 //! records bit for bit.
 //!
 //! Runs:
-//! - `p5-b2-tape4x` (Phase 5, Baustein 2): multi-short (every module) and
+//! - `p5-b2-tape4x` (Phase 5, building block 2): multi-short (every module) and
 //!   multi-medium, below the QSA indexer budget and within the first block
 //!   of mode `align`. The reference finished the requests left at the end
 //!   of multi-short in a step the tape did not record (after its last step
 //!   and before the first of multi-medium); the test finishes them between
 //!   the scenarios.
-//! - `p5-b3-tape-align` (Baustein 3): align-chunks and align-prefix, whose
+//! - `p5-b3-tape-align` (building block 3): align-chunks and align-prefix, whose
 //!   GDN and PLE states cross block boundaries and start from a prefix-cache
 //!   hit (mode `align`). Their contexts pass the indexer budget, where the
 //!   reference selects blocks nondeterministically, so the runner gets each

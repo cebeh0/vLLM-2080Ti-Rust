@@ -57,7 +57,7 @@
 #                 "dump_topk" (without the module outputs, for long prompts): the
 #                 selection of topk event n (block_indices, visible_blocks).
 #                 It is not deterministic above the indexer budget
-#                 (docs/rust-port/BEFUND-PHASE2.md); the Rust forward replays
+#                 (docs/rust-port/FINDINGS-PHASE2.md); the Rust forward replays
 #                 it to compare the rest of the sparse path exactly
 #   tape/<label>/rank<r>/step<k>.sample/<n>-draft.<name>.safetensors  with
 #                 "draft": the DFlash2 draft model (speculator.model): the

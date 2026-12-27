@@ -32,7 +32,7 @@
 # RUSTPORT_KV_BLOCKS  the KV cache's block count, fixed with
 #                     --kv-cache-memory-bytes as decision 5 of PLAN-PHASE5.md
 #                     asks for parity runs (default 550, with speculative
-#                     decoding 399 and on fp8kv1x 510, BEFUND-PHASE6.md
+#                     decoding 399 and on fp8kv1x 510, FINDINGS-PHASE6.md
 #                     section 6: no multiple of 16, as Triton picks other
 #                     variants of the QSA kernels for one; "profile" leaves
 #                     the size to the profile's GPU_UTIL). A repeated run

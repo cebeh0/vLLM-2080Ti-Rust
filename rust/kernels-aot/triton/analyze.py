@@ -41,7 +41,7 @@ def main() -> int:
             data = json.loads(r["specialization_data"])
             groups[(r["module"], r["qualname"])].append((r, data))
 
-    print("| Kernel | Datei | Var. | variierende Argumente (beobachtete Werte) |")
+    print("| Kernel | File | Var. | Varying arguments (values seen) |")
     print("|---|---|---:|---|")
     for (module, qualname), items in sorted(groups.items(), key=lambda g: (-len(g[1]), g[0])):
         per_arg = defaultdict(set)

@@ -4,7 +4,7 @@
 
 //! Every batch composition the runner forms on the routes with several
 //! requests finds its Triton variants in the route's kernels-aot build
-//! (Phase 5, Baustein 2; open point of BEFUND-PHASE5 §5): `TritonCache`
+//! (Phase 5, building block 2; open point of FINDINGS-PHASE5 §5): `TritonCache`
 //! reports a missing variant as an error and does not fall back.
 //!
 //! On each route the test runs, for every split of one to `max_num_seqs`
@@ -18,7 +18,7 @@
 //! random requests (the FlashInfer path), and greedy requests next to seeded
 //! filters and logprobs. These requests stay within their first block.
 //!
-//! The long sweep (Baustein 3) adds contexts past the block size of mode
+//! The long sweep (building block 3) adds contexts past the block size of mode
 //! `align`: for one to `max_num_seqs` requests, prompts of several blocks
 //! run in chunks that end on block boundaries (the last chunk and the
 //! prompt's tail boundary aside, as `_mamba_block_aligned_split` cuts them),
@@ -28,7 +28,7 @@
 //! prompt's end and the attention blocks before it), with their own
 //! suffixes. Every request decodes three tokens, so one in each pattern
 //! crosses a block boundary while decoding. The blocks are the test's own;
-//! the scheduler's exact steps are Baustein 4's.
+//! the scheduler's exact steps are building block 4's.
 //!
 //! Nothing is compared with the reference here; `multi.rs` does that for the
 //! steps the tape recorded. Each row must give a token of the vocabulary and

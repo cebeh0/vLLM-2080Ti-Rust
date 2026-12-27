@@ -1,101 +1,101 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive), based on upstream vLLM (github.com/vllm-project/vllm). -->
 
-# Stand des Rust-Ports je Profil
+# State of the Rust port per profile
 
-Stand: 2026-12-27, Phase 6 nach den Bausteinen 1 bis 18. Alle sechs Profile für zwei Karten sind mit DFlash2 gegen die Referenz gemessen, in `safe` und in der ausgelieferten Einstellung `fast` ([BEFUND-PHASE6.md](BEFUND-PHASE6.md) §15 und §21), dazu in `normal` und `aggressive`, wo das Profil sie zulässt (§23). Die Geschwindigkeit steht in §24. Die Seite entstand in Baustein 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). Sie wird mit jeder Phase nachgeführt.
+As of: 2026-12-27, Phase 6 after building blocks 1 to 18. All six profiles for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
 
-Umfang sind die 12 validierten Profile von Qwen4-35B-A3B unter `profiles/` der Referenz v0.3.5-post8 (Tag `v0.3.5-post8`; der Arbeitsbaum ist neuer). Andere Modellfamilien gehören nicht zum Auftrag. Die Profile selbst und ihre Messwerte beschreiben die READMEs unter `profiles/`; sie gelten für die Referenz, nicht für den Port.
+The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). Other model families are not part of the task. The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
 
-## Begriffe
+## Terms
 
-- **Parität gemessen:** Der Port lief auf der genannten Hardware gegen die Referenz, mit dem Paritätssatz nach Abweichung A6 aus [PHASENPLAN.md](PHASENPLAN.md): bis 2 048 Token Kontext gleiche Token unter Greedy und Logits in Dtype-Toleranz; darüber Wiedergabe je Modul und Ende zu Ende nicht weiter abweichend als die Referenz gegen sich selbst. Für INT4 gilt bei jeder Länge die Streuung der Referenz (entschieden am 2026-12-23, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). Gemessen ist auf zwei Karten ohne DFlash2 im Modus `safe`, mit DFlash2 in allen vier Modi. Die Tiefe je Route und Modus steht in [PLAN-PHASE6.md](PLAN-PHASE6.md) §4. Mit DFlash2 müssen auch die angenommenen Drafts jedes Schritts gleich sein.
-- **gebaut, nicht validiert:** Der Port hat die Teile, die das Profil über die Paritätsroute hinaus braucht. Sie sind gegen die Referenz geprüft, mit Golden-Tests oder einem simulierten Lauf. Ein Lauf auf der Zielhardware fehlt.
-- **noch nicht gebaut:** Dem Port fehlen Teile für das Profil. Die Tabelle nennt die Phase, die sie bringt.
+- **Parity measured:** The port ran on the named hardware against the reference, with the parity set according to deviation A6 from [PHASE-PLAN.md](PHASE-PLAN.md): up to 2 048 tokens of context the same tokens under greedy and logits within dtype tolerance; above that, replay per module and end to end deviating no further than the reference from itself. For INT4 the spread of the reference applies at every length (decided on 2026-12-23, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). Measured on two cards without DFlash2 in mode `safe`, with DFlash2 in all four modes. The depth per route and mode is in [PLAN-PHASE6.md](PLAN-PHASE6.md) §4. With DFlash2 the accepted drafts of every step must be equal too.
+- **built, not validated:** The port has the parts that the profile needs beyond the parity route. They are checked against the reference, with golden tests or a simulated run. A run on the target hardware is missing.
+- **not yet built:** The port lacks parts for the profile. The table names the phase that brings them.
 
-## Was allen Profilen noch fehlt
+## What all profiles still lack
 
-Die sechs Profile für zwei Karten halten die Parität auch in der ausgelieferten Einstellung, `fast` mit DFlash2. Gemessen ist das auf 2 × 2080 Ti mit fester Blockzahl. In dieser Einstellung sind sie dort so schnell wie die Referenz. Der Port läuft über den HTTP-Server `rustport-server`, mit Text und Bildern und mit denselben Anfragen wie an die Referenz ([BEFUND-PHASE5](BEFUND-PHASE5.md) §17 und §20).
+The six profiles for two cards keep parity in the shipped setting too, `fast` with DFlash2. This is measured on 2 × 2080 Ti with a fixed number of blocks. In this setting they are as fast there as the reference. The port runs via the HTTP server `rustport-server`, with text and images and with the same requests as to the reference ([FINDINGS-PHASE5](FINDINGS-PHASE5.md) §17 and §20).
 
-Was der Server kann:
+What the server can do:
 
-- `/v1/completions` und `/v1/chat/completions`, ganz und als Strom, mit Denk- und Werkzeug-Parser, dazu `/tokenize` und `/metrics` ([BEFUND-PHASE5](BEFUND-PHASE5.md) §13 bis §16);
-- mehrere Anfragen zugleich und Präfix-Caching, wie das Profil und der Launcher es einstellen (§9 bis §12);
-- Bilder in PNG, JPEG, WebP, GIF und BMP, als `data:`-URL oder über `http` und `https` (§18, §19);
-- mindestens so viele KV-Blöcke wie die Referenz auf den vier FP8-KV-Routen, auf 1×1M 679 statt 668; mit DFlash2 auf allen sechs Routen ([BEFUND-PHASE6](BEFUND-PHASE6.md) §24.5). Dafür schaltet er erweiterbare Segmente im Speicher-Allokator ein, die die Referenz auf zwei Karten nicht nutzt (§23.7).
+- `/v1/completions` and `/v1/chat/completions`, whole and as a stream, with reasoning and tool parsers, plus `/tokenize` and `/metrics` ([FINDINGS-PHASE5](FINDINGS-PHASE5.md) §13 to §16);
+- several requests at once and prefix caching, as the profile and the launcher set it (§9 to §12);
+- images in PNG, JPEG, WebP, GIF and BMP, as `data:` URL or over `http` and `https` (§18, §19);
+- at least as many KV blocks as the reference on the four FP8-KV routes, on 1×1M 679 instead of 668; with DFlash2 on all six routes ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24.5). For this it switches on expandable segments in the memory allocator, which the reference does not use on two cards (§23.7).
 
-Beam Search und alles, was eine Grammatik erzwingen müsste, lehnt er mit HTTP 400 ab (§16.5), ebenso Videos und andere Bildformate (§18.5).
+It rejects beam search and everything that would have to enforce a grammar with HTTP 400 (§16.5), likewise videos and other image formats (§18.5).
 
-Es fehlt noch der Launcher, der `profiles/` liest (**Phase 7**).
+Still missing is the launcher that reads `profiles/` (**Phase 7**).
 
-## Geschwindigkeit
+## Speed
 
-Leistungstest des Launchers auf 2 × 2080 Ti bei 260 W, eine Anfrage zugleich, mit DFlash2 wie ausgeliefert, `GPU_UTIL` wie im Profil (INT4 0,95 statt 0,9685). Median aus sechs Läufen je Seite, abwechselnd gemessen, in Token/s als Prefill / Decode ([BEFUND-PHASE6](BEFUND-PHASE6.md) §24, dort auch Latenz, mehrere Anfragen zugleich, Start und Speicher):
+The launcher's benchmark on 2 × 2080 Ti at 260 W, one request at a time, with DFlash2 as shipped, `GPU_UTIL` as in the profile (INT4 0.95 instead of 0.9685). Median of six runs per side, measured alternately, in tokens/s as prefill / decode ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24, which also has latency, several requests at once, startup and memory):
 
-| Route | Modus | 4 096/128 Port | Referenz | 32 768/512 Port | Referenz |
+| Route | Mode | 4 096/128 port | reference | 32 768/512 port | reference |
 |---|---|---|---|---|---|
-| NVFP4, FP8-KV 1×1M | `fast` | 6 185 / 411,5 | 6 198 / 412,1 | 5 638 / 403,8 | 5 600 / 405,3 |
-| NVFP4, FP8-KV 2×524K | `fast` | 6 196 / 415,4 | 6 158 / 415,7 | 5 623 / 409,1 | 5 605 / 410,6 |
-| NVFP4, FP8-KV 3×300K | `fast` | 6 160 / 416,2 | 6 198 / 417,0 | 5 604 / 412,4 | 5 600 / 413,6 |
-| NVFP4, FP8-KV 4×262K | `fast` | 6 228 / 416,4 | 6 171 / 417,0 | 5 611 / 412,6 | 5 597 / 413,8 |
-| INT4, FP8-KV 1×420K (T10-Profil, auf 2080 Ti gemessen) | `fast` | 6 080 / 459,4 | 6 006 / 460,0 | 5 535 / 454,5 | 5 508 / 455,1 |
-| NVFP4, NVFP4-KV 1×208K (T10-Profil, auf 2080 Ti gemessen) | `fast` | 6 232 / 399,4 | 6 184 / 400,4 | 5 989 / 388,8 | 5 974 / 391,4 |
-| NVFP4, FP8-KV 1×1M | `normal` | 3 426 / 405,6 | 3 437 / 296,3 | 3 347 / 397,8 | 3 364 / 301,6 |
-| | `aggressive` | 3 435 / 404,3 | 3 440 / 407,3 | 3 348 / 397,0 | 3 360 / 396,4 |
-| | `safe` | 3 420 / 307,9 | 3 439 / 91,8 | 3 357 / 314,1 | 3 360 / 91,8 |
+| NVFP4, FP8-KV 1×1M | `fast` | 6 185 / 411.5 | 6 198 / 412.1 | 5 638 / 403.8 | 5 600 / 405.3 |
+| NVFP4, FP8-KV 2×524K | `fast` | 6 196 / 415.4 | 6 158 / 415.7 | 5 623 / 409.1 | 5 605 / 410.6 |
+| NVFP4, FP8-KV 3×300K | `fast` | 6 160 / 416.2 | 6 198 / 417.0 | 5 604 / 412.4 | 5 600 / 413.6 |
+| NVFP4, FP8-KV 4×262K | `fast` | 6 228 / 416.4 | 6 171 / 417.0 | 5 611 / 412.6 | 5 597 / 413.8 |
+| INT4, FP8-KV 1×420K (T10 profile, measured on 2080 Ti) | `fast` | 6 080 / 459.4 | 6 006 / 460.0 | 5 535 / 454.5 | 5 508 / 455.1 |
+| NVFP4, NVFP4-KV 1×208K (T10 profile, measured on 2080 Ti) | `fast` | 6 232 / 399.4 | 6 184 / 400.4 | 5 989 / 388.8 | 5 974 / 391.4 |
+| NVFP4, FP8-KV 1×1M | `normal` | 3 426 / 405.6 | 3 437 / 296.3 | 3 347 / 397.8 | 3 364 / 301.6 |
+| | `aggressive` | 3 435 / 404.3 | 3 440 / 407.3 | 3 348 / 397.0 | 3 360 / 396.4 |
+| | `safe` | 3 420 / 307.9 | 3 439 / 91.8 | 3 357 / 314.1 | 3 360 / 91.8 |
 
-In `fast` erreicht der Port auf allen sechs Routen alle Host-Zielwerte aus [PHASENPLAN.md](PHASENPLAN.md). In `normal`, `aggressive` und `safe`, gemessen auf 1×1M, fehlt einer knapp: Das erste Token nach einem Bild braucht 0,81 bis 0,82 der Referenzzeit, Ziel sind 0,8. Ohne DFlash2 stehen die Werte in [BEFUND-PHASE5](BEFUND-PHASE5.md) §21; sie sind aus Phase 5 und nicht neu gemessen.
+In `fast` the port reaches all host targets from [PHASE-PLAN.md](PHASE-PLAN.md) on all six routes. In `normal`, `aggressive` and `safe`, measured on 1×1M, one is narrowly missed: The first token after an image takes 0.81 to 0.82 of the reference time, the target is 0.8. Without DFlash2 the values are in [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §21; they are from Phase 5 and not measured again.
 
 ## 2 × RTX 2080 Ti (TP2)
 
-| Profil | Gewichte / KV | Anfragen × Kontext | Stand | Profilbezogen offen | Belege |
+| Profile | Weights / KV | Requests × context | State | Open for this profile | Evidence |
 |---|---|---|---|---|---|
-| `nvfp4/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **Parität gemessen** auf 2 × 2080 Ti: 50 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 18/18 in der Streuung; Sampling mit Seed ebenso. Über HTTP mit Präfix-Caching dasselbe Ergebnis, 56 Einzelanfragen gleich. Mit Bildern: 57 Chats, bis 2 048 Token 37/37 bitgleich, darüber in der Streuung; 27 Einzelanfragen gleich. **Mit DFlash2, in allen vier Modi:** dieselben 50 Prompts und 57 Bild-Chats über HTTP, 32/32 und 37/37 bitgleich samt Drafts, darüber in der Streuung; Sampling mit Seed 25/25, 61 und 27 Einzelanfragen gleich. Engine, 81 Anfragen nacheinander: Drafts gleich, 79/79 bitgleich, zwei ohne Seed ausgenommen | – | [BEFUND-PHASE2](BEFUND-PHASE2.md) §8, [BEFUND-PHASE3](BEFUND-PHASE3.md) §8, [BEFUND-PHASE5](BEFUND-PHASE5.md) §17, §20, [BEFUND-PHASE6](BEFUND-PHASE6.md) §15, §21, §23 |
-| `nvfp4/dflash2-fp8kv-2x524K-text-image` | NVFP4 / FP8 | 2 × 524 288 | **Parität gemessen** auf 2 × 2080 Ti. Über HTTP: 50 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 18/18 in der Streuung; 56 Einzelanfragen gleich. Engine mit mehreren Anfragen zugleich: 84 Anfragen, Schedule gleich; bis 2 048 Token 43/43 bitgleich, darüber 39/39 mit der Blockauswahl der Referenz, sonst in der Streuung. Mit Bildern: 57 Chats, bis 2 048 Token 37/37 bitgleich, darüber in der Streuung; mehrere zugleich 32/32 bitgleich; 27 Einzelanfragen gleich. **Mit DFlash2, in `fast`:** dieselben 50 Prompts und 57 Bild-Chats über HTTP, 32/32 und 37/37 bitgleich samt Drafts, darüber in der Streuung; mehrere Bild-Chats zugleich 32/32 bitgleich; Sampling mit Seed 25/25, 61 und 27 Einzelanfragen gleich. In `safe`, `normal` und `aggressive` der kurze Satz ohne Bilder, mit demselben Ergebnis. Engine, 84 Anfragen zugleich, in `safe` und `fast`: Schedule und Drafts gleich, 82/82 bitgleich, zwei ohne Seed ausgenommen; in `normal` und `aggressive` nur die kurzen, 43/43 bitgleich | – | [BEFUND-PHASE5](BEFUND-PHASE5.md) §12, §17, §20, [BEFUND-PHASE6](BEFUND-PHASE6.md) §15, §21, §23 |
-| `nvfp4/dflash2-fp8kv-3x300K-text-image` | NVFP4 / FP8 | 3 × 300 000 | **Parität gemessen** auf 2 × 2080 Ti. Über HTTP: 50 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 18/18 in der Streuung; 56 Einzelanfragen gleich. Engine mit mehreren Anfragen zugleich: 84 Anfragen, Schedule gleich; bis 2 048 Token 43/43 bitgleich, darüber 39/39 mit der Blockauswahl der Referenz, sonst in der Streuung. Mit Bildern: 57 Chats, bis 2 048 Token 37/37 bitgleich, darüber in der Streuung; mehrere zugleich 32/32 bitgleich; 27 Einzelanfragen gleich. **Mit DFlash2, in `fast`:** dieselben 50 Prompts und 57 Bild-Chats über HTTP, 32/32 und 37/37 bitgleich samt Drafts, darüber in der Streuung; mehrere Bild-Chats zugleich 32/32 bitgleich; Sampling mit Seed 25/25, 61 und 27 Einzelanfragen gleich. In `safe`, `normal` und `aggressive` der kurze Satz ohne Bilder, mit demselben Ergebnis. Engine, 84 Anfragen zugleich, in `safe` und `fast`: Schedule und Drafts gleich, 82/82 bitgleich, zwei ohne Seed ausgenommen; in `normal` und `aggressive` nur die kurzen, 43/43 bitgleich | – | [BEFUND-PHASE5](BEFUND-PHASE5.md) §12, §17, §20, [BEFUND-PHASE6](BEFUND-PHASE6.md) §15, §21, §23 |
-| `nvfp4/dflash2-fp8kv-4x262K-text-image` | NVFP4 / FP8 | 4 × 262 144 | **Parität gemessen** auf 2 × 2080 Ti. Über HTTP: 50 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 18/18 in der Streuung; 56 Einzelanfragen gleich. Engine mit mehreren Anfragen zugleich: 84 Anfragen, Schedule gleich; bis 2 048 Token 43/43 bitgleich, darüber 39/39 mit der Blockauswahl der Referenz, sonst in der Streuung. Mit Bildern: 57 Chats, bis 2 048 Token 37/37 bitgleich, darüber in der Streuung; mehrere zugleich 32/32 bitgleich; 27 Einzelanfragen gleich. **Mit DFlash2, in allen vier Modi:** dieselben 50 Prompts und 57 Bild-Chats über HTTP, 32/32 und 37/37 bitgleich samt Drafts, darüber in der Streuung; Sampling mit Seed 25/25, 61 und 27 Einzelanfragen gleich. 37 Bild-Chats zugleich, bis 2 048 Token 32/32 bitgleich. Engine, 84 Anfragen zugleich: Schedule und Drafts gleich, 82/82 bitgleich, zwei ohne Seed ausgenommen; mit Verdrängung 11/11 | – | [BEFUND-PHASE5](BEFUND-PHASE5.md) §12, §17, §20, [BEFUND-PHASE6](BEFUND-PHASE6.md) §15, §21, §23 |
+| `nvfp4/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti: 50 prompts, up to 2 048 tokens 32/32 bitwise equal, above that 18/18 within the spread; sampling with seed likewise. Over HTTP with prefix caching the same result, 56 single requests equal. With images: 57 chats, up to 2 048 tokens 37/37 bitwise equal, above that within the spread; 27 single requests equal. **With DFlash2, in all four modes:** the same 50 prompts and 57 image chats over HTTP, 32/32 and 37/37 bitwise equal including drafts, above that within the spread; sampling with seed 25/25, 61 and 27 single requests equal. Engine, 81 requests one after another: drafts equal, 79/79 bitwise equal, two without seed excepted | – | [FINDINGS-PHASE2](FINDINGS-PHASE2.md) §8, [FINDINGS-PHASE3](FINDINGS-PHASE3.md) §8, [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §17, §20, [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §15, §21, §23 |
+| `nvfp4/dflash2-fp8kv-2x524K-text-image` | NVFP4 / FP8 | 2 × 524 288 | **Parity measured** on 2 × 2080 Ti. Over HTTP: 50 prompts, up to 2 048 tokens 32/32 bitwise equal, above that 18/18 within the spread; 56 single requests equal. Engine with several requests at once: 84 requests, schedule equal; up to 2 048 tokens 43/43 bitwise equal, above that 39/39 with the reference's block selection, otherwise within the spread. With images: 57 chats, up to 2 048 tokens 37/37 bitwise equal, above that within the spread; several at once 32/32 bitwise equal; 27 single requests equal. **With DFlash2, in `fast`:** the same 50 prompts and 57 image chats over HTTP, 32/32 and 37/37 bitwise equal including drafts, above that within the spread; several image chats at once 32/32 bitwise equal; sampling with seed 25/25, 61 and 27 single requests equal. In `safe`, `normal` and `aggressive` the short set without images, with the same result. Engine, 84 requests at once, in `safe` and `fast`: schedule and drafts equal, 82/82 bitwise equal, two without seed excepted; in `normal` and `aggressive` only the short ones, 43/43 bitwise equal | – | [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §12, §17, §20, [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §15, §21, §23 |
+| `nvfp4/dflash2-fp8kv-3x300K-text-image` | NVFP4 / FP8 | 3 × 300 000 | **Parity measured** on 2 × 2080 Ti. Over HTTP: 50 prompts, up to 2 048 tokens 32/32 bitwise equal, above that 18/18 within the spread; 56 single requests equal. Engine with several requests at once: 84 requests, schedule equal; up to 2 048 tokens 43/43 bitwise equal, above that 39/39 with the reference's block selection, otherwise within the spread. With images: 57 chats, up to 2 048 tokens 37/37 bitwise equal, above that within the spread; several at once 32/32 bitwise equal; 27 single requests equal. **With DFlash2, in `fast`:** the same 50 prompts and 57 image chats over HTTP, 32/32 and 37/37 bitwise equal including drafts, above that within the spread; several image chats at once 32/32 bitwise equal; sampling with seed 25/25, 61 and 27 single requests equal. In `safe`, `normal` and `aggressive` the short set without images, with the same result. Engine, 84 requests at once, in `safe` and `fast`: schedule and drafts equal, 82/82 bitwise equal, two without seed excepted; in `normal` and `aggressive` only the short ones, 43/43 bitwise equal | – | [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §12, §17, §20, [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §15, §21, §23 |
+| `nvfp4/dflash2-fp8kv-4x262K-text-image` | NVFP4 / FP8 | 4 × 262 144 | **Parity measured** on 2 × 2080 Ti. Over HTTP: 50 prompts, up to 2 048 tokens 32/32 bitwise equal, above that 18/18 within the spread; 56 single requests equal. Engine with several requests at once: 84 requests, schedule equal; up to 2 048 tokens 43/43 bitwise equal, above that 39/39 with the reference's block selection, otherwise within the spread. With images: 57 chats, up to 2 048 tokens 37/37 bitwise equal, above that within the spread; several at once 32/32 bitwise equal; 27 single requests equal. **With DFlash2, in all four modes:** the same 50 prompts and 57 image chats over HTTP, 32/32 and 37/37 bitwise equal including drafts, above that within the spread; sampling with seed 25/25, 61 and 27 single requests equal. 37 image chats at once, up to 2 048 tokens 32/32 bitwise equal. Engine, 84 requests at once: schedule and drafts equal, 82/82 bitwise equal, two without seed excepted; with preemption 11/11 | – | [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §12, §17, §20, [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §15, §21, §23 |
 
-Die drei Profile mit mehreren Anfragen rechnen mit denselben Gewichten und demselben KV wie das 1×1M-Profil. Ein Schritt mit mehreren Anfragen braucht aber andere Kernel-Spezialisierungen und den Scheduler. Beides ist seit Phase 5, Baustein 6 geprüft. Alle Paritätsläufe über HTTP haben auf beiden Seiten eine feste Blockzahl: 550 ohne DFlash2, 399 mit, auf 1×1M 510.
+The three profiles with several requests compute with the same weights and the same KV as the 1×1M profile. A step with several requests, however, needs other kernel specializations and the scheduler. Both are checked since Phase 5, building block 6. All parity runs over HTTP have a fixed number of blocks on both sides: 550 without DFlash2, 399 with it, on 1×1M 510.
 
-**So wie ausgeliefert, mit DFlash2, startet die Referenz diese drei Profile auf dem Prüfrechner nur zum Teil:** Der KV-Cache fasst dort nicht alle Anfragen in voller Länge, und der Launcher bricht ab. Es starten nur 3×300K in `fast` und `safe`; 2×524K und 4×262K starten in keinem Modus ([BEFUND-PHASE6](BEFUND-PHASE6.md) §4). Der Port prüft genauso, mit seiner eigenen Blockzahl (entschieden am 2026-12-24, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). Mit DFlash2 startet er auf 2×524K in `safe` und `fast`, auf 3×300K in allen vier Modi, und lehnt 4×262K in jedem Modus ab ([BEFUND-PHASE6](BEFUND-PHASE6.md) §22.4).
+**As shipped, with DFlash2, the reference starts these three profiles only in part on the test machine:** The KV cache there does not hold all requests at full length, and the launcher aborts. Only 3×300K in `fast` and `safe` start; 2×524K and 4×262K start in no mode ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §4). The port checks in the same way, with its own number of blocks (decided on 2026-12-24, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). With DFlash2 it starts on 2×524K in `safe` and `fast`, on 3×300K in all four modes, and rejects 4×262K in every mode ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §22.4).
 
 ## 2 × T10 (TP2)
 
-| Profil | Gewichte / KV | Anfragen × Kontext | Stand | Profilbezogen offen | Belege |
+| Profile | Weights / KV | Requests × context | State | Open for this profile | Evidence |
 |---|---|---|---|---|---|
-| `nvfp4/dflash2-nvfp4kv-1x208K-text-image` | NVFP4 / NVFP4 | 1 × 208 896 | **Parität gemessen in `safe` ohne Spec-Decode auf 2 × 2080 Ti**; diese Einstellung lässt der Launcher der Referenz nicht zu. 49 Prompts, bis 2 048 Token 32/32 bitgleich, darüber 17/17 in der Streuung; über HTTP dasselbe Ergebnis, 56 Einzelanfragen gleich. Mit Bildern: 52 Chats, bis 2 048 Token 40/40 bitgleich, darüber in der Streuung; 27 Einzelanfragen gleich. **Auf 2 × T10 nicht validiert**. **Mit DFlash2, in `fast`:** dieselben 49 Prompts und 52 Bild-Chats über HTTP, 32/32 und 40/40 bitgleich samt Drafts, darüber in der Streuung; Sampling mit Seed 25/25, 61 und 27 Einzelanfragen gleich. In `safe` der kurze Satz ohne Bilder, mit demselben Ergebnis | Lauf auf 2 × T10 | [BEFUND-PHASE3](BEFUND-PHASE3.md) Baustein 9, §8, [BEFUND-PHASE5](BEFUND-PHASE5.md) §17, §20, [BEFUND-PHASE6](BEFUND-PHASE6.md) §15, §21 |
-| `int4/dflash2-fp8kv-1x420K-text-image` | INT4 W4A16 / FP8 | 1 × 420 000 | **Parität auf 2 × 2080 Ti gemessen**, nach dem Kriterium für INT4: Der Port liegt bei jeder Kontextlänge in der Streuung der Referenz, die sich selbst nicht reproduziert (gemessen mit `GPU_UTIL` 0,95 statt 0,9685); über HTTP mit Präfix-Caching dasselbe Ergebnis, ebenso mit 57 Bild-Chats. **Auf 2 × T10 nicht validiert**. **Mit DFlash2, in `fast`:** 50 Prompts, 25 mit Sampling und 57 Bild-Chats in der Streuung der Referenzläufe; in `safe`, `normal` und `aggressive` der kurze Satz ohne Bilder ebenso | Lauf auf 2 × T10 | [BEFUND-PHASE3](BEFUND-PHASE3.md) Baustein 10, §8, [BEFUND-PHASE5](BEFUND-PHASE5.md) §17, §20, [BEFUND-PHASE6](BEFUND-PHASE6.md) §15, §21, §23 |
+| `nvfp4/dflash2-nvfp4kv-1x208K-text-image` | NVFP4 / NVFP4 | 1 × 208 896 | **Parity measured in `safe` without spec decode on 2 × 2080 Ti**; the reference's launcher does not allow this setting. 49 prompts, up to 2 048 tokens 32/32 bitwise equal, above that 17/17 within the spread; over HTTP the same result, 56 single requests equal. With images: 52 chats, up to 2 048 tokens 40/40 bitwise equal, above that within the spread; 27 single requests equal. **Not validated on 2 × T10**. **With DFlash2, in `fast`:** the same 49 prompts and 52 image chats over HTTP, 32/32 and 40/40 bitwise equal including drafts, above that within the spread; sampling with seed 25/25, 61 and 27 single requests equal. In `safe` the short set without images, with the same result | run on 2 × T10 | [FINDINGS-PHASE3](FINDINGS-PHASE3.md) building block 9, §8, [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §17, §20, [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §15, §21 |
+| `int4/dflash2-fp8kv-1x420K-text-image` | INT4 W4A16 / FP8 | 1 × 420 000 | **Parity measured on 2 × 2080 Ti**, according to the criterion for INT4: At every context length the port lies within the spread of the reference, which does not reproduce itself (measured with `GPU_UTIL` 0.95 instead of 0.9685); over HTTP with prefix caching the same result, likewise with 57 image chats. **Not validated on 2 × T10**. **With DFlash2, in `fast`:** 50 prompts, 25 with sampling and 57 image chats within the spread of the reference runs; in `safe`, `normal` and `aggressive` the short set without images likewise | run on 2 × T10 | [FINDINGS-PHASE3](FINDINGS-PHASE3.md) building block 10, §8, [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §17, §20, [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §15, §21, §23 |
 
 ## 4 × T10 (TP4, DCP2)
 
-Alle sechs Profile tragen den Stand **gebaut, nicht validiert**. Ohne vier SM75-GPUs mit mindestens 16 GB lässt sich keines gegen eine echte TP4-Referenz messen (Entscheidung 1 in PLAN-PHASE4 §7).
+All six profiles carry the state **built, not validated**. Without four SM75 GPUs with at least 16 GB, none can be measured against a real TP4 reference (decision 1 in PLAN-PHASE4 §7).
 
-Was für alle sechs Profile gebaut und gegen die Referenz geprüft ist ([BEFUND-PHASE4](BEFUND-PHASE4.md) §2–§8):
+What is built for all six profiles and checked against the reference ([FINDINGS-PHASE4](FINDINGS-PHASE4.md) §2–§8):
 
-- Gewichtsschnitte für TP4 in allen vier Rängen, byte-gleich zu den Ladern der Referenz: NVFP4 mit dem echten Checkpoint, FP8-Experten auf synthetischen Gewichten;
-- DCP-Gruppen und ihre Kollektive, bitgleich zur DCP-Gruppe der Referenz;
-- QSA-Attention mit DCP2 und der Indexer mit DCP2, bitgleich auf synthetischen Daten (beim Indexer bis auf Gleichstände, die die Referenz selbst nicht wiederholt);
-- KV-Layout, Blocktabelle und Slot-Mapping, gleich dem Planer und dem Slot-Kernel der Referenz;
-- Humming-Kernel und Tabellen der Experten in TP4-Form, für 68 SMs (2080 Ti): NVFP4 bitgleich, FP8 so weit, wie die Referenz sich selbst reproduziert.
+- weight slices for TP4 in all four ranks, byte-equal to the reference's loaders: NVFP4 with the real checkpoint, FP8 experts on synthetic weights;
+- DCP groups and their collectives, bitwise equal to the reference's DCP group;
+- QSA attention with DCP2 and the indexer with DCP2, bitwise equal on synthetic data (for the indexer except for ties, which the reference itself does not repeat);
+- KV layout, block table and slot mapping, equal to the planner and the slot kernel of the reference;
+- Humming kernels and tables of the experts in TP4 shape, for 68 SMs (2080 Ti): NVFP4 bitwise equal, FP8 as far as the reference reproduces itself.
 
-Aus Phase 5 dazugekommen, aber nur mit zwei Karten geprüft: der Scheduler mit mehreren Anfragen je Schritt und der Grenze für lange Prefills, der HTTP-Server und der Vision-Turm. Auf vier Rängen sind vom Turm die Gewichte verglichen ([BEFUND-PHASE5](BEFUND-PHASE5.md) §19.7). Präfix-Caching zusammen mit DCP weist die Engine ab, und `rustport-server` hat noch keine Route für ein Profil mit vier Karten.
+Added from Phase 5, but checked only with two cards: the scheduler with several requests per step and the limit for long prefills, the HTTP server and the vision tower. On four ranks the weights of the tower are compared ([FINDINGS-PHASE5](FINDINGS-PHASE5.md) §19.7). The engine rejects prefix caching together with DCP, and `rustport-server` has no route yet for a profile with four cards.
 
-| Profil | Gewichte / KV | Anfragen × Kontext | Stand | Profilbezogen offen | Belege |
+| Profile | Weights / KV | Requests × context | State | Open for this profile | Evidence |
 |---|---|---|---|---|---|
-| `nvfp4/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **gebaut, nicht validiert.** Dazu ein simulierter Lauf auf 2 × 2080 Ti: vier Ränge auf zwei GPUs gegen die ebenso simulierte Referenz, 32 Prompts bis 2 048 Token, 8 446/8 446 Token bitgleich. Der Lauf hatte `max_model_len` 262 144 und 1 GiB KV je Rang | Lauf auf 4 × T10 (Baustein 9) | [BEFUND-PHASE4](BEFUND-PHASE4.md) §8 |
-| `nvfp4/dflash2-fp8kv-2x524K-text-image` | NVFP4 / FP8 | 2 × 524 288 | **gebaut, nicht validiert** (TP4/DCP2 wie 1×1M) | mehrere Anfragen je Schritt mit TP4 und DCP2; Lauf auf 4 × T10 | BEFUND-PHASE4 §2–§8 |
-| `nvfp4/dflash2-fp8kv-4x262K-text-image` | NVFP4 / FP8 | 4 × 262 144 | **gebaut, nicht validiert** (TP4/DCP2 wie 1×1M) | mehrere Anfragen je Schritt mit TP4 und DCP2, dabei `LONG_PREFILL_TOKEN_THRESHOLD=1024`; Lauf auf 4 × T10 | BEFUND-PHASE4 §2–§8 |
-| `fp8/dflash2-fp8kv-1x850K-text-image` | FP8 / FP8 | 1 × 850 000 | **gebaut, nicht validiert**, ohne Checkpoint nur Kernel für Kernel geprüft | FP8-Checkpoint (Entscheidung 4): Lader im Ganzen, Datentypen und Formen, `architectures`; Lauf auf 4 × T10 | [BEFUND-PHASE3](BEFUND-PHASE3.md) Baustein 11, BEFUND-PHASE4 §2 |
-| `fp8/dflash2-fp8kv-2x360K-text-image` | FP8 / FP8 | 2 × 360 000 | **gebaut, nicht validiert**, ohne Checkpoint nur Kernel für Kernel geprüft | wie 1×850K, dazu mehrere Anfragen je Schritt mit TP4 und DCP2 | wie 1×850K |
-| `fp8/dflash2-fp8kv-3x200K-text-image` | FP8 / FP8 | 3 × 200 000 | **gebaut, nicht validiert**, ohne Checkpoint nur Kernel für Kernel geprüft | wie 1×850K, dazu mehrere Anfragen je Schritt mit TP4 und DCP2 | wie 1×850K |
+| `nvfp4/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **built, not validated.** In addition a simulated run on 2 × 2080 Ti: four ranks on two GPUs against the likewise simulated reference, 32 prompts up to 2 048 tokens, 8 446/8 446 tokens bitwise equal. The run had `max_model_len` 262 144 and 1 GiB KV per rank | run on 4 × T10 (building block 9) | [FINDINGS-PHASE4](FINDINGS-PHASE4.md) §8 |
+| `nvfp4/dflash2-fp8kv-2x524K-text-image` | NVFP4 / FP8 | 2 × 524 288 | **built, not validated** (TP4/DCP2 like 1×1M) | several requests per step with TP4 and DCP2; run on 4 × T10 | FINDINGS-PHASE4 §2–§8 |
+| `nvfp4/dflash2-fp8kv-4x262K-text-image` | NVFP4 / FP8 | 4 × 262 144 | **built, not validated** (TP4/DCP2 like 1×1M) | several requests per step with TP4 and DCP2, with `LONG_PREFILL_TOKEN_THRESHOLD=1024`; run on 4 × T10 | FINDINGS-PHASE4 §2–§8 |
+| `fp8/dflash2-fp8kv-1x850K-text-image` | FP8 / FP8 | 1 × 850 000 | **built, not validated**, checked only kernel by kernel without a checkpoint | FP8 checkpoint (decision 4): loader as a whole, data types and shapes, `architectures`; run on 4 × T10 | [FINDINGS-PHASE3](FINDINGS-PHASE3.md) building block 11, FINDINGS-PHASE4 §2 |
+| `fp8/dflash2-fp8kv-2x360K-text-image` | FP8 / FP8 | 2 × 360 000 | **built, not validated**, checked only kernel by kernel without a checkpoint | like 1×850K, plus several requests per step with TP4 and DCP2 | like 1×850K |
+| `fp8/dflash2-fp8kv-3x200K-text-image` | FP8 / FP8 | 3 × 200 000 | **built, not validated**, checked only kernel by kernel without a checkpoint | like 1×850K, plus several requests per step with TP4 and DCP2 | like 1×850K |
 
-Was erst auf 4 × T10 prüfbar ist (Baustein 9; offene Fragen in BEFUND-PHASE4 §1.10):
+What can only be checked on 4 × T10 (building block 9; open questions in FINDINGS-PHASE4 §1.10):
 
-- das fp16-All-Reduce über NCCL auf vier PCIe-GPUs: Seine Reihenfolge bestimmt die Bits. Der simulierte Lauf summiert in Referenz und Port über den Host;
-- Humming-Kernel und Tabellen für die SM-Zahl der T10;
-- Blockzahl des KV-Caches und ob der erweiterbare KV-Cache dort an bleibt;
-- Mitschnitt, Rezept und Tape einer echten TP4-Referenz.
+- the fp16 all-reduce over NCCL on four PCIe GPUs: Its order determines the bits. The simulated run sums over the host in reference and port;
+- Humming kernels and tables for the SM number of the T10;
+- number of blocks of the KV cache and whether the extensible KV cache stays on there;
+- recording, recipe and tape of a real TP4 reference.
 
-## Experimentelle Profile
+## Experimental profiles
 
-Die sechs Qwen4-Profile unter `profiles/experimental/` (DCP1 und Looped Qwen4 mit AR, je 4 × T10) führt die Referenz als experimentell. Der Port übernimmt diesen Status und baut sie nicht eigens. Geprüft ist für sie nichts.
+The reference lists the six Qwen4 profiles under `profiles/experimental/` (DCP1 and Looped Qwen4 with AR, 4 × T10 each) as experimental. The port adopts this status and does not build them separately. Nothing is checked for them.

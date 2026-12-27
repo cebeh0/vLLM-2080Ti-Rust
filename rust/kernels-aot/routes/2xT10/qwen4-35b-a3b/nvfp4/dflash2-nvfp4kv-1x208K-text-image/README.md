@@ -1,71 +1,70 @@
-# Kernel-Rezept: 2xT10 / qwen4-35b-a3b / nvfp4 / dflash2-nvfp4kv-1x208K-text-image
+# Kernel recipe: 2xT10 / qwen4-35b-a3b / nvfp4 / dflash2-nvfp4kv-1x208K-text-image
 
-Route: Profil `profiles/2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image.env`
+Route: profile `profiles/2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image.env`
 
-| Merkmal | Wert |
+| Property | Value |
 |---|---|
-| Parallelität | TP2 |
-| Spekulatives Dekodieren | DFlash2 mit n = 7 |
-| KV-Cache | NVFP4 (QSA-Hauptcache), Rest wie FP8-Route |
-| max. Kontext | 208 896 |
-| max. Batch-Tokens | 2048 |
-| max. Sequenzen | 1 |
+| Parallelism | TP2 |
+| Speculative decoding | DFlash2 with n = 7 |
+| KV cache | NVFP4 (QSA main cache), rest as FP8 route |
+| max. context | 208 896 |
+| max. batch tokens | 2048 |
+| max. sequences | 1 |
 
-Die Referenz ist v0.3.5-post8 (Fork-Commit e2682f08c7a4), Image
-`vllm-2080ti:0.3.5-post8-vllm0.34.0`. Das Profil ist für 2 × Tesla T10
-geschrieben; erfasst wurde auf 2 × RTX 2080 Ti (ki-rig). Status:
-„Parität auf 2 × 2080 Ti gemessen, auf 2 × T10 nicht validiert“.
+The reference is v0.3.5-post8 (fork commit e2682f08c7a4), image
+`vllm-2080ti:0.3.5-post8-vllm0.34.0`. The profile is written for
+2 × Tesla T10; the capture was done on 2 × RTX 2080 Ti (ki-rig). Status:
+"Parity measured on 2 × 2080 Ti, not validated on 2 × T10".
 
-## Herkunft
+## Origin
 
-Erfasst sind zwei Modi. `fast` ist der einzige, den der Launcher der Referenz
-für NVFP4-KV zulässt (Phase 6, mit DFlash2). `parity` ist `safe` ohne
-spekulatives Dekodieren und ohne Prefix-Caching (Abweichung A2 in
-`docs/rust-port/PHASENPLAN.md`). Die
-Paritätskopie der Referenz überspringt diese Prüfung
-(`rust/parity/allow_nvfp4kv_safe.sh`, `RUSTPORT_ROUTE=nvfp4kv`), sonst ist
-sie unverändert. `parity` lässt der Launcher der Referenz also nicht
-zu (`docs/rust-port/BEFUND-PHASE3.md`, Baustein 9).
+Two modes are captured. `fast` is the only one that the reference's launcher
+allows for NVFP4 KV (Phase 6, with DFlash2). `parity` is `safe` without
+speculative decoding and without prefix caching (deviation A2 in
+`docs/rust-port/PHASE-PLAN.md`). The parity copy of the reference skips this
+check (`rust/parity/allow_nvfp4kv_safe.sh`, `RUSTPORT_ROUTE=nvfp4kv`),
+otherwise it is unchanged. The reference's launcher thus does not allow
+`parity` (`docs/rust-port/FINDINGS-PHASE3.md`, building block 9).
 
-| Lauf | Modus | Anfragen (davon Fehler) |
+| Run | Mode | Requests (of which errors) |
 |---|---|---|
-| c5 (2026-12-20) | `parity`, alle Phasen | 110 (0) |
-| c12 (2026-12-23) | `fast` mit DFlash2, alle Phasen | 139 (3) |
+| c5 (2026-12-20) | `parity`, all phases | 110 (0) |
+| c12 (2026-12-23) | `fast` with DFlash2, all phases | 139 (3) |
 
-Die drei Fehler in c12 sind HTTP 400: `min_p` (ohne und mit Seed) und
-`logit_bias`. Die Referenz lehnt beide mit spekulativem Dekodieren ab.
+The three errors in c12 are HTTP 400: `min_p` (without and with seed) and
+`logit_bias`. The reference rejects both with speculative decoding.
 
-Die Langkontext-Phase lässt Prompts über `MAX_MODEL_LEN` aus
-(`capture/workload.py --max-model-len`); der längste Prompt hat 208 832
-Tokens.
+The long-context phase leaves out prompts above `MAX_MODEL_LEN`
+(`capture/workload.py --max-model-len`); the longest prompt has 208 832
+tokens.
 
-## Inhalt
+## Contents
 
-- `triton/specs.jsonl`: 315 Spezialisierungen von 81 Kerneln, 34 nur in
-  `parity`, 201 nur in `fast`, 80 in beiden. Jede trägt unter `expected`
-  Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 315 lagen im
-  Referenz-Cache und waren nachgebaut byte-identisch
+- `triton/specs.jsonl`: 315 specializations of 81 kernels, 34 only in
+  `parity`, 201 only in `fast`, 80 in both. Every one carries under `expected`
+  the cache key and SHA-256 of the reference cubin. All 315 were in the
+  reference cache and were byte-identical when rebuilt
   (`triton/build.py --require-reference`).
-  - Zwei Kernel hat die FP8-KV-Route 1×1M nicht: `qsa_nvfp4._store_nvfp4` und,
-    nur in `fast`, `qsa_nvfp4._unpack_rows`, das im SM75-Kurz-Prefill die
-    NVFP4-Zeilen auspackt.
-  - 20 der 81 Kernel kommen erst mit `fast` dazu: Draft-Modell und Pfadwahl,
-    Rejection-Sampler, Kurz-Prefill.
-  - Mit DFlash2 hat ein Block 2 304 Token statt 2 112. Kernel mit der
-    Seitengröße als Constexpr haben deshalb je Modus eigene Varianten.
-- `triton/rules.json`: Werte für acht Kernel, mit Quellstelle: die sechs
-  Regeln der FP8-KV-Route, `_unpack_rows` mit `ROWS` 33 bis 4 096 und der
-  sparse QSA-Kernel mit den Blöcken von DFlash2. Die letzte Regel braucht nur
-  der Paritätsvergleich in `safe`; der Launcher lässt die Route nur in `fast`
-  zu (docs/rust-port/BEFUND-PHASE6.md §11.3).
-- `humming/`: dieselben 25 Humming-Kernel wie in der FP8-KV-Route (gleiche
-  Hashes und Cubins); `runtime.json` nennt die Modi, die sie laden. Die
-  MoE-Tabellen (`humming/moe-tables.json`) gelten für `parity` und `fast`: In
-  c12 startet jede Schicht dieselben Kernel mit denselben Parametern wie im
-  Tape-Lauf `p3-tape-nvfp4kv`.
+  - The FP8 KV route 1×1M does not have two kernels: `qsa_nvfp4._store_nvfp4`
+    and, only in `fast`, `qsa_nvfp4._unpack_rows`, which unpacks the NVFP4
+    rows in the SM75 short prefill.
+  - 20 of the 81 kernels are only added with `fast`: draft model and path
+    selection, rejection sampler, short prefill.
+  - With DFlash2 a block has 2 304 tokens instead of 2 112. Kernels with the
+    page size as constexpr therefore have their own variants per mode.
+- `triton/rules.json`: values for eight kernels, with source location: the six
+  rules of the FP8 KV route, `_unpack_rows` with `ROWS` 33 to 4 096 and the
+  sparse QSA kernel with the blocks of DFlash2. The last rule is needed only
+  by the parity comparison in `safe`; the launcher allows the route only in
+  `fast` (docs/rust-port/FINDINGS-PHASE6.md §11.3).
+- `humming/`: the same 25 Humming kernels as in the FP8 KV route (same hashes
+  and cubins); `runtime.json` names the modes that load them. The MoE tables
+  (`humming/moe-tables.json`) apply to `parity` and `fast`: in c12 every layer
+  starts the same kernels with the same parameters as in the tape run
+  `p3-tape-nvfp4kv`.
 
-`kernels-aot/build.sh` baut daraus 12 572 Triton-Varianten: die 315 erfassten
-und 12 257 ergänzte in 19 Kerneln. Davon sind 12 060 Kontextlängen des
-Kurz-Prefills (`_masked_softmax`, `_fill_selection_mask`, `_unpack_rows`). Alle
-ließen sich bauen (2026-12-25, 433 MB Cubins, 6 Minuten). Die
-25 Humming-Cubins sind byte-identisch mit `expected.jsonl`.
+`kernels-aot/build.sh` builds from it 12 572 Triton variants: the 315 captured
+ones and 12 257 added ones in 19 kernels. Of these, 12 060 are context lengths
+of the short prefill (`_masked_softmax`, `_fill_selection_mask`,
+`_unpack_rows`). All of them could be built (2026-12-25, 433 MB of cubins, 6
+minutes). The 25 Humming cubins are byte-identical with `expected.jsonl`.

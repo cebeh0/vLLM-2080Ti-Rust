@@ -4,7 +4,7 @@
 """Diagnostic hook, not a parity reference: fixes the block selection of the
 Qwen4 QSA indexer.
 
-docs/rust-port/BEFUND-PHASE2.md, section 1: above the indexer budget
+docs/rust-port/FINDINGS-PHASE2.md, section 1: above the indexer budget
 (2048 tokens, 512 compressed blocks), qsa_indexer._topk calls
 torch.ops._C.persistent_topk. On SM75 that op returns the selected blocks in a
 different order on every call and, on ties, a different set. This hook

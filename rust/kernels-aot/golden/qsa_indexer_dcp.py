@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Golden run of the QSA indexer with DCP2 in mode safe (Phase 4, Baustein 5).
+"""Golden run of the QSA indexer with DCP2 in mode safe (Phase 4, building block 5).
 
 With DCP the indexer is the same on every rank: QSACompressedKeyCache
 (common/qsa_indexer.py) gives its spec the block size B * dcp_size and
@@ -26,7 +26,7 @@ compress ratio 4):
   is what the four TP4 ranks together must give.
 - The selection runs twice; the manifest records whether the reference gave
   the same blocks (as sets and in order), since persistent_topk orders its
-  output differently from call to call (BEFUND-PHASE2).
+  output differently from call to call (FINDINGS-PHASE2).
 
 VLLM_SPARSE_INDEXER_MAX_LOGITS_MB stays unset, as docker_runtime.sh leaves
 it for TP4 in mode safe: the default of 512 MB. The capture hook of

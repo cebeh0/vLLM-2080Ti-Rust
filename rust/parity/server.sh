@@ -4,7 +4,7 @@
 #
 # Shared by the run_*.sh scripts here (sourced, not run).
 #
-# The parity reference for Phases 2-5 (PHASENPLAN.md, deviation A2): a route
+# The parity reference for Phases 2-5 (PHASE-PLAN.md, deviation A2): a route
 # of routes.sh (RUSTPORT_ROUTE, default the Phase-2 route
 # 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image) in the same
 # image, mode `safe` (eager), without speculative decoding and without prefix

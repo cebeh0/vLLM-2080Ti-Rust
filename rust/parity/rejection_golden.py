@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """Golden data of the rejection sampler of Phase 6, building block 7
-(docs/rust-port/BEFUND-PHASE6.md).
+(docs/rust-port/FINDINGS-PHASE6.md).
 
 Drives the reference's own RejectionSampler
 (vllm.v1.worker.gpu.spec_decode.rejection_sampler) on top of its Sampler and

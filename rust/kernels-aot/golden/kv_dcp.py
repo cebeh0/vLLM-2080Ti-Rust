@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """KV-cache plan and slot mappings of one tensor-parallel rank with decode
-context parallelism, without a server (Phase 4, Baustein 6).
+context parallelism, without a server (Phase 4, building block 6).
 
 The reference plans the KV cache from the layers' specs after the workers
 have built the model. With DCP the planner changes the block size the

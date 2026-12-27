@@ -8,7 +8,7 @@ Runs of the same route, side, mode and draft setting count as repeats: their
 samples are pooled. A cell shows the median and, with several samples, the
 range. Where port and reference ran the same setting, a table under the launcher's
 test gives the port's median over the reference's and marks where it misses a
-target of docs/rust-port/PHASENPLAN.md. Runs with a cold start
+target of docs/rust-port/PHASE-PLAN.md. Runs with a cold start
 (RUSTPORT_COLD=1) only count for the time of the start. A failed request, a
 text that does not continue the prompt's pattern or a run without the
 launcher's four samples ends the report with an error. An answer that does not
@@ -27,15 +27,15 @@ LAUNCHER = re.compile(r"(Sample \d/3\.\.\.|32K/512:) prefill ([\d.]+) tok/s, dec
 # How many tokens the KV cache holds: both sides count them the same way.
 KV_REFERENCE = re.compile(r"GPU KV cache size: ([\d,]+) tokens")
 KV_PORT = re.compile(r"blocks .*bytes per rank for (\d+) tokens")
-PARALLEL = (("filler", "4 096 / 128, Muster"), ("chat", "kurze Chats / 256"))
+PARALLEL = (("filler", "4 096 / 128, pattern"), ("chat", "short chats / 256"))
 LANES = (
     ("4k", "4 096 / 128"),
     ("32k", "32 768 / 512"),
     ("short", "128 / 16"),
     ("cpu-2048", "128 / 2 048"),
-    ("image", "Bild"),
+    ("image", "image"),
 )
-# The host targets of docs/rust-port/PHASENPLAN.md as bounds of port / reference:
+# The host targets of docs/rust-port/PHASE-PLAN.md as bounds of port / reference:
 # at least or at most. For the throughput see decision 5 of PLAN-PHASE6.md.
 TARGETS = {
     "4K Prefill": (True, 0.99),
@@ -43,10 +43,10 @@ TARGETS = {
     "32K Prefill": (True, 0.99),
     "32K Decode": (True, 0.99),
     "TTFT 4K": (False, 1.0),
-    "TTFT Bild": (False, 0.8),
-    "CPU je Token": (False, 0.5),
+    "TTFT image": (False, 0.8),
+    "CPU per token": (False, 0.5),
     "Start": (False, 0.8),
-    "KV-Cache": (True, 1.0),
+    "KV cache": (True, 1.0),
     "VRAM": (False, 1.0),
     "RSS": (False, 1.0),
 }
@@ -111,7 +111,7 @@ def name_of(key: tuple) -> str:
     # The port's runs of Phase 5 name no mode: safe was the only one.
     if side == "port" and mode == "port":
         return "Port"
-    return f"{'Port' if side == 'port' else 'Referenz'} `{mode}`" + (" mit DFlash2" if draft else "")
+    return f"{'Port' if side == 'port' else 'Reference'} `{mode}`" + (" with DFlash2" if draft else "")
 
 
 def samples(runs: list[dict]) -> dict[str, list[float]]:
@@ -124,10 +124,10 @@ def samples(runs: list[dict]) -> dict[str, list[float]]:
         "32K Prefill": [s[0] for run in runs for s in run["launcher"][3:]],
         "32K Decode": [s[1] for run in runs for s in run["launcher"][3:]],
         "TTFT 4K": [r["ttft_s"] for r in lanes["4k"]],
-        "TTFT Bild": [r["ttft_s"] for r in lanes["image"]],
-        "CPU je Token": [sum(r["server_cpu_s"].values()) / r["completion_tokens"] for r in lanes["cpu-2048"]],
+        "TTFT image": [r["ttft_s"] for r in lanes["image"]],
+        "CPU per token": [sum(r["server_cpu_s"].values()) / r["completion_tokens"] for r in lanes["cpu-2048"]],
         "Start": [run["health_s"] for run in runs],
-        "KV-Cache": [run["kv_tokens"] for run in runs],
+        "KV cache": [run["kv_tokens"] for run in runs],
         "VRAM": [run["memory"] for run in runs],
         "RSS": [resident(run) for run in runs if run["requests"]],
     }
@@ -144,7 +144,7 @@ def against_targets(groups: dict[tuple, list[dict]]) -> None:
         reference = groups.get((route, "reference", mode, draft))
         if side != "port" or not reference:
             continue
-        row = [route, f"`{mode}`{' mit DFlash2' if draft else ''}"]
+        row = [route, f"`{mode}`{' with DFlash2' if draft else ''}"]
         ours, theirs = samples(runs), samples(reference)
         for name, (at_least, bound) in TARGETS.items():
             if not ours[name] or not theirs[name]:
@@ -157,11 +157,11 @@ def against_targets(groups: dict[tuple, list[dict]]) -> None:
             row.append(f"{ratio:.3f}" + ("" if met or not counts else " ✗"))
         rows.append(row)
     if rows:
-        print("Median des Ports geteilt durch den der Referenz (✗: Zielwert verfehlt):\n")
-        table(["Route", "Modus", *TARGETS], rows)
-        print("Zielwerte: " + ", ".join(
+        print("Median of the port divided by the reference's (✗: target missed):\n")
+        table(["Route", "Mode", *TARGETS], rows)
+        print("Targets: " + ", ".join(
             f"{name} {'≥' if at_least else '≤'} {bound}" for name, (at_least, bound) in TARGETS.items())
-            + ". Der Durchsatz zählt in `fast`.\n")
+            + ". The throughput counts in `fast`.\n")
 
 
 def table(head: list[str], rows: list[list[str]]) -> None:
@@ -182,9 +182,9 @@ def main() -> None:
     if not groups and not cold:
         raise SystemExit(__doc__)
 
-    print("Leistungstest des Launchers (tok/s):\n")
+    print("The launcher's benchmark (tok/s):\n")
     table(
-        ["Route", "Seite", "Läufe", "4K Prefill", "4K Decode", "32K Prefill", "32K Decode"],
+        ["Route", "Side", "Runs", "4K Prefill", "4K Decode", "32K Prefill", "32K Decode"],
         [
             [key[0], name_of(key), str(len(runs))]
             + [
@@ -197,14 +197,14 @@ def main() -> None:
     )
     against_targets(groups)
     if cold:
-        print("Kalter Start (s):\n")
-        table(["Route", "Seite", "Läufe", "Start bis /health"],
+        print("Cold start (s):\n")
+        table(["Route", "Side", "Runs", "Start to /health"],
               [[key[0], name_of(key), str(len(runs)), cell([run["health_s"] for run in runs], 1)]
                for key, runs in cold.items()])
-    print("Start und Speicher:\n")
+    print("Start and memory:\n")
     table(
-        ["Route", "Seite", "Start bis /health (s)", "KV-Cache (Token)", "VRAM-Spitze (MiB)", "RSS (MiB)",
-         "Leistung unter Last (W)", "Takt unter Last (MHz)", "Höchste Temperatur (°C)"],
+        ["Route", "Side", "Start to /health (s)", "KV cache (tokens)", "VRAM peak (MiB)", "RSS (MiB)",
+         "Power under load (W)", "Clock under load (MHz)", "Highest temperature (°C)"],
         [
             [
                 key[0],
@@ -240,10 +240,10 @@ def main() -> None:
                 ]
             )
     if rows:
-        print("Einzelne Lasten:\n")
+        print("Single loads:\n")
         table(
-            ["Route", "Prompt / Ausgabe", "Seite", "n", "TTFT (ms)", "Prefill (tok/s)", "Decode (tok/s)",
-             "Server-CPU je Token (ms)"],
+            ["Route", "Prompt / output", "Side", "n", "TTFT (ms)", "Prefill (tok/s)", "Decode (tok/s)",
+             "Server CPU per token (ms)"],
             rows,
         )
     rows = []
@@ -266,10 +266,10 @@ def main() -> None:
                 ]
             )
     if rows:
-        print("Mehrere Anfragen zugleich:\n")
+        print("Several requests at a time:\n")
         table(
-            ["Route", "Prompt / Ausgabe", "Seite", "zugleich", "n", "Ausgabe gesamt (tok/s)", "TTFT (ms)",
-             "Decode je Anfrage (tok/s)", "Server-CPU je Token (ms)"],
+            ["Route", "Prompt / output", "Side", "at a time", "n", "Output in all (tok/s)", "TTFT (ms)",
+             "Decode per request (tok/s)", "Server CPU per token (ms)"],
             rows,
         )
 

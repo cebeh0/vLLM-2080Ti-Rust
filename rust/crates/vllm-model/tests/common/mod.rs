@@ -92,7 +92,7 @@ pub fn qsa_indexer_dcp_aot_dir() -> PathBuf {
 }
 
 /// The kernels-aot output (`humming/`) of the NVFP4 expert golden run of a
-/// TP4 rank (Phase 4, Baustein 7).
+/// TP4 rank (Phase 4, building block 7).
 pub fn nvfp4_tp4_aot_dir() -> PathBuf {
     PathBuf::from(
         std::env::var("RUSTPORT_AOT_NVFP4_TP4")

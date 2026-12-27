@@ -308,7 +308,7 @@ fn check_generations(
     // the reference is bitwise deterministic: tokens and served logprobs
     // must be equal. Above it the reference's persistent_topk scatters on
     // SM75 and the reference differs from itself from output position 0
-    // (deviation A6, BEFUND-PHASE2 §1); the replay test with the recorded
+    // (deviation A6, FINDINGS-PHASE2 §1); the replay test with the recorded
     // block selection checks those logprobs. The greedy tokens of these
     // prompts agreed in every reference run, so they must agree here.
     let mut problems = Vec::new();

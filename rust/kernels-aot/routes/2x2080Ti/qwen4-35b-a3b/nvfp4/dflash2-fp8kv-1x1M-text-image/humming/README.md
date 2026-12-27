@@ -1,27 +1,27 @@
-# Humming-Kernel der Route
+# Humming kernels of the route
 
-Die Dateien `kernels/<hash>/kernel.cu` und `shims/*` hat humming-kernels 0.1.20
-(Humming contributors, github.com/vllm-project/humming, Apache-2.0) im
-Referenz-Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` beim Start der Route
-erzeugt. Sie liegen unverändert vor: NVRTC bekommt sie byte-gleich, und
-`<hash>` ist Hummings Hash über Quelltext, Flags und Header-Stand.
+humming-kernels 0.1.20 (Humming contributors, github.com/vllm-project/humming,
+Apache-2.0) generated the files `kernels/<hash>/kernel.cu` and `shims/*` in
+the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0` at the start of the
+route. They are present unchanged: NVRTC receives them byte for byte, and
+`<hash>` is Humming's hash over source text, flags and header state.
 
-Je Kernel:
+Per kernel:
 
-- `cmdline.json`: der `nvrtc_compile`-Aufruf, den Humming ausgeführt hat.
-- `patches.json`: die `patch_cubin`-Modi, in der Reihenfolge der Referenz,
-  mit der Zahl geänderter Stellen.
-- `runtime.json`: die Humming-Kernelobjekte, die die Cubin laden. Dazu kommen
-  Klasse, Felder und die Modi und Phasen der Erfassung.
+- `cmdline.json`: the `nvrtc_compile` call that Humming executed.
+- `patches.json`: the `patch_cubin` modes, in the reference's order, with the
+  number of changed sites.
+- `runtime.json`: the Humming kernel objects that load the cubin. In addition
+  class, fields and the modes and phases of the capture.
 
-`expected.jsonl` hält SHA-256 und Größe der Cubins, die die Referenz geladen
-hat. `kernels-aot/humming/build.py` baut daraus ohne GPU und prüft gegen
-diese Werte.
+`expected.jsonl` holds SHA-256 and size of the cubins that the reference
+loaded. `kernels-aot/humming/build.py` builds from it without a GPU and checks
+against these values.
 
-`moe-tables.json` hält die MoE-Dispatch-Tabellen der Referenz (w13, w2,
-process_input) mit den Kerneln als Hash. `kernels-aot/humming/moe_tables.py`
-hat sie aus den Op-Tapes des Paritätslaufs gelesen: Modus `parity`, alle 40
-MoE-Schichten, Prefill und Decode, vier Prompts. Mit `--add` sind sie gegen
-die Mitschnitte c17, c22, c27 und c32 der vier Modi mit DFlash2 geprüft (je
-1200 Aufrufe, dieselben Tabellen). `build.py` kopiert die Datei in die
-Ausgabe.
+`moe-tables.json` holds the reference's MoE dispatch tables (w13, w2,
+process_input) with the kernels as hashes. `kernels-aot/humming/moe_tables.py`
+read them from the op tapes of the parity run: mode `parity`, all 40 MoE
+layers, prefill and decode, four prompts. With `--add` they are checked
+against the recordings c17, c22, c27 and c32 of the four modes with DFlash2
+(1200 calls each, the same tables). `build.py` copies the file into the
+output.

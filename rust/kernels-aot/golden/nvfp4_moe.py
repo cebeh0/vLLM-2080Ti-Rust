@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """Golden data of the NVFP4 routed experts and the shared expert of one TP4
-rank (Phase 4, Baustein 7).
+rank (Phase 4, building block 7).
 
 No host here runs four reference workers, so this script builds the
 reference model from the NVFP4 checkpoint in one process on one GPU as rank

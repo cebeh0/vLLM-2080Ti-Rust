@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""The sampling set of Phase 3, building block 8 (docs/rust-port/BEFUND-PHASE3.md).
+"""The sampling set of Phase 3, building block 8 (docs/rust-port/FINDINGS-PHASE3.md).
 
 Three parts, in this order (the order fixes the random state of an unseeded
 request in the reference, so it must not change between runs):

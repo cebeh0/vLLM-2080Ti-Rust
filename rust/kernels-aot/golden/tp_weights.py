@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """Weight manifest of one tensor-parallel rank without a server (Phase 4,
-Baustein 2).
+building block 2).
 
 The reference needs one GPU per rank, so TP4 does not run on a host with two
 GPUs. Loading the weights needs no other rank, though: every rank reads its
@@ -30,7 +30,7 @@ How the rank is faked:
 The method is checked against real runs: with WORLD 2 and DCP 1 the manifests
 of ranks 0 and 1 must equal those of the tape runs p2-tape (NVFP4) and
 p3-tape-int4 (INT4), which the reference wrote with two processes on two GPUs
-(docs/rust-port/BEFUND-PHASE4.md, section 2.2).
+(docs/rust-port/FINDINGS-PHASE4.md, section 2.2).
 
 Writes OUT/weights/rank<RANK>.jsonl and OUT/modules/rank<RANK>.jsonl in the
 tape's format.

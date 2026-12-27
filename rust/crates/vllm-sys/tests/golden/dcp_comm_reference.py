@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Golden data for vllm-sys/tests/dcp_comm.rs (Phase 4, Baustein 3).
+"""Golden data for vllm-sys/tests/dcp_comm.rs (Phase 4, building block 3).
 
 Runs the DCP group of the reference image in its own process model: one
 worker process per GPU, init_distributed_environment and
@@ -112,7 +112,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     # The ranks meet through a file store, not a TCP store: a port chosen
     # here can be taken in the seconds before rank 0's store binds it
-    # (EADDRINUSE, seen once in Phase 5, Baustein 3).
+    # (EADDRINUSE, seen once in Phase 5, building block 3).
     store = out.resolve() / "rendezvous"
     store.unlink(missing_ok=True)
     mp.spawn(worker, args=(out, f"file://{store}"), nprocs=WORLD_SIZE, join=True)

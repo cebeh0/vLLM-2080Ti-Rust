@@ -10,7 +10,7 @@
 //! engine seed at start and also drawn from by the sampler warmup); the
 //! port draws from a SplitMix64 stream seeded with the engine seed. Both
 //! give every unseeded request an arbitrary 64-bit seed; they are not the
-//! same seeds (`docs/rust-port/BEFUND-PHASE3.md`, decision 1).
+//! same seeds (`docs/rust-port/FINDINGS-PHASE3.md`, decision 1).
 
 use vllm_sys::{Device, Result, Tensor};
 

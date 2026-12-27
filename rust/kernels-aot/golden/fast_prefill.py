@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Golden run of the QSA prefill ways of mode fast (Phase 6, Baustein 12).
+"""Golden run of the QSA prefill ways of mode fast (Phase 6, building block 12).
 
 Calls the reference's functions on one GPU with synthetic data in the shapes
 of a TP2 rank of Qwen4-35B-A3B (8 query heads of 256, 1 KV head):

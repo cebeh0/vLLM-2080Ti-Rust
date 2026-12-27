@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The KV layout with a DFlash2 draft against the reference's planner
-//! (Phase 6, Baustein 3). The golden run `p6-kv-manager`
+//! (Phase 6, building block 3). The golden run `p6-kv-manager`
 //! (`kernels-aot/golden/kv_manager.py`) planned the cache of the routes
 //! with the draft model and wrote the plan (`plan` in each `config.json`):
 //! the groups with their layers, pages and block counts, and the tensors

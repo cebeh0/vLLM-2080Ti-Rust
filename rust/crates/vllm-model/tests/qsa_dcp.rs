@@ -2,7 +2,7 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The QSA attention with DCP2 in mode `safe` (Phase 4, Baustein 4) against
+//! The QSA attention with DCP2 in mode `safe` (Phase 4, building block 4) against
 //! the reference's `_forward_qsa_dcp` on synthetic TP4/DCP2 data
 //! (`kernels-aot/golden/qsa_dcp.py`, golden run `qsa-dcp`; its Triton
 //! variants built by `kernels-aot/golden/triton.sh`).

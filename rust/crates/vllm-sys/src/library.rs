@@ -34,7 +34,7 @@ pub struct ReferenceLibrary {
 
 /// vLLM `_C` (incl. `_C_cache_ops`, `_C_custom_ar`), vLLM `_moe_C` and the
 /// Humming launcher, as loaded by the reference (decision in
-/// `docs/rust-port/PHASENPLAN.md`, Phase 1).
+/// `docs/rust-port/PHASE-PLAN.md`, Phase 1).
 pub const REFERENCE_LIBRARIES: [ReferenceLibrary; 3] = [
     ReferenceLibrary {
         relative_path: "vllm/_C_stable_libtorch.abi3.so",

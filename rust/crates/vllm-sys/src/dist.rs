@@ -7,7 +7,7 @@
 //!
 //! Ports the parts of vLLM's distributed layer that the parity reference runs.
 //! The reference logs `Using ['CUSTOM', 'PYNCCL'] all-reduce backends` for its
-//! TP group (`docs/rust-port/BEFUND-PHASE2.md`, section 4).
+//! TP group (`docs/rust-port/FINDINGS-PHASE2.md`, section 4).
 //!
 //! - [`run_ranks`] starts the rank processes, and [`ProcessGroup`] exchanges
 //!   host values between them. It takes the place of the gloo CPU group

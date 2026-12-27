@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Golden data of the FP8 routed experts (Phase 3, Baustein 11).
+"""Golden data of the FP8 routed experts (Phase 3, building block 11).
 
 There is no FP8 checkpoint on the test host, so this script runs the
 reference's own FP8 MoE path on synthetic weights in one process on one GPU:
@@ -29,7 +29,7 @@ Writes to OUT:
                       w13_weight_scale, w2_weight_scale fp16)
   golden.json         backend, configs, and per case the largest difference
                       of a second run against the first (the reference
-                      itself, see BEFUND-PHASE3.md Baustein 10)
+                      itself, see FINDINGS-PHASE3.md building block 10)
 With RUSTPORT_TRACE_DIR and the hooks of run.sh, the trace directory also
 gets the Humming kernel events (kernels-aot/capture/sitecustomize.py) and an
 op tape of the forward calls (parity/tape/sitecustomize.py) for

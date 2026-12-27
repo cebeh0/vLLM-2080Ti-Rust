@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The simulated TP communicator (feature `sim-tp`, test builds only; Phase 4,
-//! Baustein 3, decision 3 of PLAN-PHASE4).
+//! building block 3, decision 3 of PLAN-PHASE4).
 //!
 //! - TP2 on two GPUs against the reference's TP group
 //!   (`tests/golden/tp_comm_reference.py`, as `tp_comm.rs`): with two ranks

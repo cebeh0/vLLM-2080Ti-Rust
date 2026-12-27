@@ -9,7 +9,7 @@
 //! FlashInfer generator offset must equal the reference's bit for bit. The
 //! port draws unseeded requests' Gumbel seeds differently, so each case
 //! takes the reference's seed, and FlashInfer steps start from the
-//! reference's generator state (`docs/rust-port/BEFUND-PHASE3.md`,
+//! reference's generator state (`docs/rust-port/FINDINGS-PHASE3.md`,
 //! decision 1). Also the chunked prompt logprobs and the next prompt
 //! tokens of a prefill. A second test holds the prompt logprobs gathered in
 //! pieces against whole chunks of logits with many ties.

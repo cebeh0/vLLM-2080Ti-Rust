@@ -24,7 +24,7 @@
 //! of the scenarios, with and without prefix caching: the same events,
 //! with the runner admitting, preempting, resuming and finishing requests
 //! from the plans, its forced tokens, and prompt logprobs with a request's
-//! first tokens (their values are Baustein 6's). The runners' pools are
+//! first tokens (their values are building block 6's). The runners' pools are
 //! measured like the server's, so the scenarios also show that the memory
 //! beside the pool suffices; after each one rank 0 reports its device
 //! memory. A further test measures the block count of the four FP8 routes
@@ -1327,7 +1327,7 @@ fn ranks_measure_their_kv_blocks() {
 
 /// With the draft model, whose steps run in the profile, too. The reference
 /// counts 538 to 539 blocks on these routes in mode `safe`
-/// (docs/rust-port/BEFUND-PHASE6.md, section 4).
+/// (docs/rust-port/FINDINGS-PHASE6.md, section 4).
 #[test]
 fn ranks_measure_their_kv_blocks_beside_a_draft() {
     measured_blocks(

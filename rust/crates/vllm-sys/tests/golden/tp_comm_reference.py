@@ -281,7 +281,7 @@ def main() -> None:
     out.mkdir(parents=True, exist_ok=True)
     # The ranks meet through a file store, not a TCP store: a port chosen
     # here can be taken in the seconds before rank 0's store binds it
-    # (EADDRINUSE, seen once in Phase 5, Baustein 3).
+    # (EADDRINUSE, seen once in Phase 5, building block 3).
     store = out.resolve() / "rendezvous"
     store.unlink(missing_ok=True)
     mp.spawn(worker, args=(out, f"file://{store}", use_pcie), nprocs=WORLD_SIZE, join=True)

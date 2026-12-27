@@ -16,7 +16,7 @@
 # The port runs in the mode of the run. A run with speculative decoding (Phase 6)
 # gets the draft model of server.sh.
 # With several requests at a time it can only be equal with --topk or if all of
-# its requests stay within the indexer budget (BEFUND-PHASE6.md section 3.4).
+# its requests stay within the indexer budget (FINDINGS-PHASE6.md section 3.4).
 #
 # RUSTPORT_AOT_MULTI  the routes' kernels (default $RUSTPORT_BASE/aot)
 set -euo pipefail

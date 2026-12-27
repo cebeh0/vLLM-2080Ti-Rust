@@ -15,7 +15,7 @@ images), so there are only a few errors here.
 The pictures behind a URL come from a small HTTP server in this process, on
 a fixed port, since the requests of two recordings have to be the same.
 
-Left out is what the port does otherwise (BEFUND-PHASE5.md section 18.5): a
+Left out is what the port does otherwise (FINDINGS-PHASE5.md section 18.5): a
 picture named by its `uuid` alone, which the reference finds in its cache.
 
 Usage: http_image_answers.py --model-dir DIR --served-name NAME --out FILE

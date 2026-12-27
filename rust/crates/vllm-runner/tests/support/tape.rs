@@ -13,7 +13,7 @@ use vllm_model::sampler::SamplingParams;
 use crate::common;
 
 /// Fields of the client's bodies that the API server reads and the sampling
-/// parameters do not (Baustein 10).
+/// parameters do not (building block 10).
 const API_FIELDS: [&str; 4] = [
     "prompt",
     "stream",

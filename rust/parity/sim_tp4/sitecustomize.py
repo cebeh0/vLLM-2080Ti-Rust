@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
-# Simulated TP4 of the parity reference (Phase 4, Baustein 8): four ranks on
+# Simulated TP4 of the parity reference (Phase 4, building block 8): four ranks on
 # two GPUs, two ranks per GPU, in the server container of the parity fork
 # copy (launcher opt-in parity/allow_sim_tp4.sh). Loaded in every Python
 # process of the container, by parity/run_sim_tp4.sh as module `rp_simtp`.

@@ -12,7 +12,7 @@
 //! [`PhiloxGenerator`] of its own; the reference's generator also advances
 //! for its warmup and any other random torch op on the device, so the two
 //! offsets agree only when both start from the same state
-//! (`docs/rust-port/BEFUND-PHASE3.md`, decision 1).
+//! (`docs/rust-port/FINDINGS-PHASE3.md`, decision 1).
 
 use std::cell::RefCell;
 use std::collections::HashMap;

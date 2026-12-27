@@ -11,7 +11,7 @@ each run's pass-2 with its own pass-1. What is compared:
       (bitwise), split at the QSA indexer budget: with the prompt, the output
       and the drafts of the last step within --budget tokens every step sees
       at most 512 blocks and the selection is fixed; above it the reference
-      selects at random among ties (docs/rust-port/BEFUND-PHASE2.md).
+      selects at random among ties (docs/rust-port/FINDINGS-PHASE2.md).
   answers    http_compare.py's rules, answer by answer
   counters   vllm:spec_decode_*_total of the steps that stay within the
       budget, as the difference between the metrics pages before and after

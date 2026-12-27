@@ -2,7 +2,7 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Speculative decoding in the runner (Phase 6, Bausteine 5 and 8): the
+//! Speculative decoding in the runner (Phase 6, building blocks 5 and 8): the
 //! runner against tape runs of `parity/tape_multi.py` with DFlash2, where a
 //! request that decodes computes its last token and seven drafts per step.
 //!
@@ -16,7 +16,7 @@
 //!   every module dumped every module of the target, else the text model and
 //!   the logits. The text model's include the five states the draft model
 //!   reads, and the logits have a row per draft and one more. The runs of
-//!   Baustein 8 also dumped the draft model, from the inputs its kernel
+//!   building block 8 also dumped the draft model, from the inputs its kernel
 //!   prepares to the candidates' scores;
 //! - each scheduled request has the slot, the computed and the accepted
 //!   tokens and the state column the reference gave it, on the GPU and on the
@@ -38,14 +38,14 @@
 //!   `tests/dflash.rs`, which gives the draft model the recorded steps, with
 //!   several requests on fp8kv4x and with one on fp8kv1x and nvfp4kv.
 //!
-//! Runs in mode `fast` (Phase 6, Baustein 12): `p6-b12-tape`,
+//! Runs in mode `fast` (Phase 6, building block 12): `p6-b12-tape`,
 //! `p6-b12-tape-1x`, `p6-b12-tape-nvfp4kv`. The port captures its CUDA graphs
 //! like the reference and runs the same steps in them, where neither side
 //! sees module outputs. The prefills take the ways of `fast` with the state's
 //! rows shared out over the ranks; fast-short and fast-alone dumped every
 //! module of them.
 //!
-//! Runs in the modes with broken graphs (Phase 6, Baustein 16):
+//! Runs in the modes with broken graphs (Phase 6, building block 16):
 //! `p6-b16-tape-normal`, `p6-b16-tape-aggressive` and with one request
 //! `p6-b16-tape-normal-1x`, `p6-b16-tape-aggressive-1x`. A step of up to
 //! twice the tokens of a full step has the rows of its graph there. In

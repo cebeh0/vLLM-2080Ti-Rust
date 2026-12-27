@@ -1,167 +1,167 @@
 <!--
 SPDX-License-Identifier: Apache-2.0
-Rust-Port von vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
-basierend auf Upstream-vLLM (github.com/vllm-project/vllm, Apache-2.0).
+Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+based on upstream vLLM (github.com/vllm-project/vllm, Apache-2.0).
 -->
 
-# Architektur des Rust-Ports (Phase 0, Entwurf zur Freigabe)
+# Architecture of the Rust port (Phase 0, draft for approval)
 
-Stand: 2026-12-19. Grundlage sind die getracten Läufe auf `ki-rig` (2× RTX 2080 Ti 22 GB, NVLink).
-Die Referenz ist das Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` auf der Route
+As of: 2026-12-19. The basis is the traced runs on `ki-rig` (2× RTX 2080 Ti 22 GB, NVLink).
+The reference is the image `vllm-2080ti:0.3.5-post8-vllm0.34.0` on the route
 `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env`.
-Alle Zahlen stammen aus [INVENTORY.md](INVENTORY.md) und [BASELINE.md](BASELINE.md).
-Dieses Dokument enthält noch keinen Port-Code.
+All numbers come from [INVENTORY.md](INVENTORY.md) and [BASELINE.md](BASELINE.md).
+This document does not contain any port code yet.
 
-## 1. Was der Befund für die Architektur bedeutet
+## 1. What the findings mean for the architecture
 
-1. **Die GPU-Arbeit ist fremder Code.** Im Modus `fast`, dem Standardmodus des Launchers, verteilt sich die GPU-Zeit je Fenster so:
-   - 28–49 % cuBLAS/cuBLASLt (FP16-GEMM, über `aten::mm`/`aten::linear` aufgerufen)
-   - 15–18 % Humming (NVFP4-MoE, zur Laufzeit per NVRTC erzeugt)
-   - 11–16 % handgeschriebene Triton-Kernel
-   - 0,2–31 % Fork-CUDA-Erweiterungen (GDN 0,2–13,5 %, QSA-WMMA 0–17,2 %)
-   - 4–7 % ATen-Elementarkernel
-   - Rest: vLLM `_C`/`_moe_C`, Custom-All-Reduce, NCCL, FlashInfer
+1. **The GPU work is third-party code.** In mode `fast`, the default mode of the launcher, GPU time per window is distributed as follows:
+   - 28–49 % cuBLAS/cuBLASLt (FP16 GEMM, called through `aten::mm`/`aten::linear`)
+   - 15–18 % Humming (NVFP4 MoE, generated at runtime via NVRTC)
+   - 11–16 % handwritten Triton kernels
+   - 0.2–31 % fork CUDA extensions (GDN 0.2–13.5 %, QSA-WMMA 0–17.2 %)
+   - 4–7 % ATen elementary kernels
+   - rest: vLLM `_C`/`_moe_C`, custom all-reduce, NCCL, FlashInfer
 
-   Rust schreibt davon nichts neu. Rust muss alle diese Kernel mit identischen Eingaben, Formen und Ausrichtungen aufrufen.
-2. **Der Host-Anteil ist klein.** Gemessen unter Profiler: Im Decode-Fenster ist die GPU zu 83,8 % belegt. 8,4 % der Wandzeit sind Lücken über 200 µs zwischen zwei Forward-Schritten, also Host-Arbeit. Weitere 7,8 % sind Mikrolücken unter 200 µs zwischen Kernels innerhalb eines CUDA-Graphen; sie sind eine GPU-Eigenschaft. Prefill ist zu 91–97 % belegt.
+   Rust rewrites none of this. Rust must call all of these kernels with identical inputs, shapes and alignments.
+2. **The host share is small.** Measured under the profiler: in the decode window, the GPU is 83.8 % busy. 8.4 % of wall time is gaps longer than 200 µs between two forward steps, that is, host work. Another 7.8 % is micro gaps shorter than 200 µs between kernels within a CUDA graph; they are a GPU property. Prefill is 91–97 % busy.
 
-   Daraus folgen diese Obergrenzen für einen schnelleren Host bei gleichen Kernels:
+   This gives the following upper bounds for a faster host with the same kernels:
 
-   | Phase | Obergrenze | Begründung |
+   | Phase | Upper bound | Reason |
    |---|---|---|
-   | Decode | ≈ 1,09× | Host-Lücken vollständig entfernt |
-   | Prefill | ≤ 1,1× | GPU zu 91–97 % belegt |
-   | Bild-Anfragen | deutlich darüber | GPU im Fenster nur zu 21 % belegt |
+   | Decode | ≈ 1.09× | host gaps removed completely |
+   | Prefill | ≤ 1.1× | GPU 91–97 % busy |
+   | Image requests | clearly higher | GPU only 21 % busy in the window |
 
-   Bei Bild-Anfragen dominiert die CPU-Vorverarbeitung im API-Server.
-3. **Laufzeit-Codeerzeugung ist der eigentliche Python-Ballast.** Auf der Route laufen vier Klassen erzeugter Kernel:
-   - 63 handgeschriebene Triton-Kernel mit `constexpr`-Spezialisierungen, 27 davon aus Fork-Dateien
-   - 25 Humming-Cubins, bei jedem Start per NVRTC gebaut
-   - vier FlashInfer-JIT-Module
-   - Inductor: kein Kernel, weil torch.compile in keinem Modus aktiv ist (`CompilationMode.NONE`)
+   For image requests, CPU preprocessing in the API server dominates.
+3. **Runtime code generation is the real Python ballast.** Four classes of generated kernels run on the route:
+   - 63 handwritten Triton kernels with `constexpr` specializations, 27 of them from fork files
+   - 25 Humming cubins, built via NVRTC on every start
+   - four FlashInfer JIT modules
+   - Inductor: no kernel, because torch.compile is not active in any mode (`CompilationMode.NONE`)
 
-   Zwei QSA-Prefill-Kernel des Forks werden pro Kontextlänge neu kompiliert, auch während laufender Anfragen.
-   Ein Python-freier Port braucht für alle Klassen einen Vorab-Build mit identischem Compiler, siehe Abschnitt 5.
-4. **Die Bitgleichheit hängt an ATen und cuBLAS.** Greedy-Parität auf Token-Ebene über 50 Prompts duldet praktisch keine Abweichung in den Logits. Bei knappen Top-2 kippt sonst das argmax. Deshalb müssen gleich bleiben:
-   - die cuBLAS-Algorithmuswahl (Aufrufart, Compute-Typ, Workspace, Math-Mode)
-   - die ATen-Elementarkernel
-   - die Reduktionsreihenfolgen
+   Two QSA prefill kernels of the fork are recompiled per context length, also while requests are running.
+   A Python-free port needs an ahead-of-time build with the identical compiler for all classes, see section 5.
+4. **Bitwise equality depends on ATen and cuBLAS.** Greedy parity at token level over 50 prompts tolerates practically no deviation in the logits. Otherwise the argmax flips when the top 2 are close. Therefore the following must stay the same:
+   - the cuBLAS algorithm choice (call type, compute type, workspace, math mode)
+   - the ATen elementary kernels
+   - the reduction orders
 
-## 2. Tensor-Schicht: Vergleich
+## 2. Tensor layer: comparison
 
-Die Kriterien stammen aus dem Auftrag. Parität und Host-Ziele sind ergänzt, weil sie Abnahmekriterien sind.
+The criteria come from the assignment. Parity and host targets are added because they are acceptance criteria.
 
-| Kriterium | (a) libtorch (tch-rs oder eigene Schicht) | (b) cudarc + eigene dünne Tensorschicht | (c) candle |
+| Criterion | (a) libtorch (tch-rs or own layer) | (b) cudarc + own thin tensor layer | (c) candle |
 |---|---|---|---|
-| **SM75** | libtorch 2.14.0+cu130 ist genau die Referenz-Laufzeit, SM75 läuft dort produktiv | Treiber-/Runtime-API ohne Einschränkung | CUDA-Kernel für SM75 baubar, FP16 ok |
-| **CUDA-Graphen** | `at::cuda::CUDAGraph` mit Graph-Speicherpools des Caching-Allocators, derselbe Mechanismus wie `torch.cuda.graph` in der Referenz | Roh-Capture per `cuStreamBeginCapture`, sicher nur ohne Allokation während des Capture | keine Graph-Unterstützung, allokiert pro Op |
-| **Bestehende Kernel anbinden** | Fork-Erweiterungen (pybind11/`TORCH_LIBRARY`) und vLLM-Ops (stabile ABI) nehmen `at::Tensor` bzw. `torch::stable::Tensor`. Sie werden direkt gelinkt, nur eine C-ABI-Schicht kommt dazu | Alle Launcher müssen auf rohe Zeiger umgebaut werden. Für die stabile ABI müsste die `aoti_torch_*`-Shim-Schicht nachgebaut werden. ~40 rechnende ATen-Ops (Elementar, Reduktion, Sortierung, Indizierung) bräuchten eigene Kernel | wie (b), zusätzlich gegen candles Tensormodell |
-| **Speicher bei 22 GB/Karte** | gleicher Caching-Allocator wie die Referenz (Peak 21 380 MiB/GPU bei `gpu_memory_utilization=0.95`), steuerbar | volle Kontrolle (Arena), kleinster Overhead | Allokation pro Op, keine feste Arena |
-| **Parität (Greedy exakt)** | ATen- und cuBLAS-Pfad sind identisch, wenn dieselbe libtorch-Version gelinkt wird | Elementar-Ops reproduzierbar. ATen-Reduktionen und die cuBLAS-Aufrufparameter (Lt vs. GemmEx, Workspace, Heuristik) müssten exakt nachgebildet werden. Hohes Risiko | eigene Kernel, Parität praktisch ausgeschlossen |
-| **Host-Overhead** | ATen-Dispatch einige µs/Op: im Decode durch Graphen verdeckt, im Prefill bei 91–97 % GPU-Last unkritisch | minimal | gering |
-| **Start/Binärgröße** | libtorch_cuda + Abhängigkeiten (mehrere GB, lazy geladen) | klein | klein |
-| **Wartung** | Kopplung an die libtorch-Version der Referenz. tch-rs pinnt jede Version auf genau eine libtorch-Version: ob es eine passende für 2.14 gibt, ist zu prüfen; sonst Patch von `torch-sys` | Nachbau und Pflege eigener Kernel für ATen-Ops (in CUDA/C++, nicht Rust), Nachziehen bei jedem Referenz-Update | candle-Releases plus eigene Kernel |
+| **SM75** | libtorch 2.14.0+cu130 is exactly the reference runtime, SM75 runs there in production | driver/runtime API without restriction | CUDA kernels can be built for SM75, FP16 ok |
+| **CUDA graphs** | `at::cuda::CUDAGraph` with graph memory pools of the caching allocator, the same mechanism as `torch.cuda.graph` in the reference | raw capture via `cuStreamBeginCapture`, safe only without allocation during capture | no graph support, allocates per op |
+| **Binding existing kernels** | fork extensions (pybind11/`TORCH_LIBRARY`) and vLLM ops (stable ABI) take `at::Tensor` or `torch::stable::Tensor`. They are linked directly, only a C ABI layer is added | all launchers must be converted to raw pointers. For the stable ABI, the `aoti_torch_*` shim layer would have to be rebuilt. ~40 computing ATen ops (elementary, reduction, sorting, indexing) would need own kernels | like (b), in addition against candle's tensor model |
+| **Memory at 22 GB/card** | same caching allocator as the reference (peak 21 380 MiB/GPU at `gpu_memory_utilization=0.95`), controllable | full control (arena), smallest overhead | allocation per op, no fixed arena |
+| **Parity (greedy exact)** | ATen and cuBLAS path are identical if the same libtorch version is linked | elementary ops reproducible. ATen reductions and the cuBLAS call parameters (Lt vs. GemmEx, workspace, heuristics) would have to be replicated exactly. High risk | own kernels, parity practically ruled out |
+| **Host overhead** | ATen dispatch a few µs/op: hidden by graphs in decode, uncritical in prefill at 91–97 % GPU load | minimal | low |
+| **Startup/binary size** | libtorch_cuda + dependencies (several GB, loaded lazily) | small | small |
+| **Maintenance** | coupling to the libtorch version of the reference. tch-rs pins each version to exactly one libtorch version: whether a matching one exists for 2.14 has to be checked; otherwise a patch of `torch-sys` | rebuilding and maintaining own kernels for ATen ops (in CUDA/C++, not Rust), following up on every reference update | candle releases plus own kernels |
 
-## 3. Entscheidung (Vorschlag)
+## 3. Decision (proposal)
 
-**Gewählt wird (a): libtorch in genau der Version der Referenz (torch 2.14.0+cu130).** Angebunden wird es über eine eigene, schmale C-ABI-Schicht, nicht über tch-rs.
+**The choice is (a): libtorch in exactly the version of the reference (torch 2.14.0+cu130).** It is bound through an own, narrow C ABI layer, not through tch-rs.
 
-Begründung:
+Reasons:
 
-1. **Parität:** Im Modus `fast` laufen 32–56 % der GPU-Zeit über ATen und das von ATen aufgerufene cuBLAS. Nur (a) macht diese Pfade identisch, ohne sie nachzubilden. Bei (b) wäre jede ATen-Reduktion und jede cuBLAS-Aufrufvariante ein eigenes Paritätsrisiko.
-2. **Ertrag von (b) ist gedeckelt:** Der Vorteil von (b) ist geringer Host-Overhead. Der Host-Anteil ist aber auf ≈ 9 % (Decode) bzw. ≤ 10 % (Prefill) begrenzt. Die Host-Ziele (CPU/Token, Startzeit, TTFT) entscheiden sich an anderer Stelle:
-   - keine JIT-Kompilierung beim Start
-   - schnelleres Laden der safetensors
-   - Bildvorverarbeitung in Rust
+1. **Parity:** In mode `fast`, 32–56 % of GPU time runs through ATen and the cuBLAS that ATen calls. Only (a) makes these paths identical without replicating them. With (b), every ATen reduction and every cuBLAS call variant would be a parity risk of its own.
+2. **The gain from (b) is capped:** The advantage of (b) is low host overhead. But the host share is limited to ≈ 9 % (decode) or ≤ 10 % (prefill). The host targets (CPU/token, startup time, TTFT) are decided elsewhere:
+   - no JIT compilation at startup
+   - faster loading of the safetensors
+   - image preprocessing in Rust
 
-   Das gilt unabhängig von der Tensor-Schicht.
-3. **Anbindung ohne Umbau:** Die bestehenden Erweiterungen werden ohne Änderung gelinkt. Das entspricht der Vorgabe „Kernel bleiben CUDA/C++, Anbindung per FFI“.
-4. **Graphen gleich wie in der Referenz:** CUDA-Graphen laufen über `at::cuda::CUDAGraph` und dieselben Allocator-Pools. Eine Python-Laufzeit ist dafür nicht nötig.
-5. **Warum eigene Schicht statt tch-rs:** Die Version muss exakt der Referenz-Wheel entsprechen. Gebraucht werden Graph- und Allocator-APIs, die tch-rs nicht anbietet. Die Op-Menge ist mit 106 ATen-Ops überschaubar und vollständig bekannt.
+   This holds regardless of the tensor layer.
+3. **Binding without conversion:** The existing extensions are linked without changes. This matches the requirement "kernels stay CUDA/C++, binding via FFI".
+4. **Graphs the same as in the reference:** CUDA graphs run through `at::cuda::CUDAGraph` and the same allocator pools. No Python runtime is needed for this.
+5. **Why an own layer instead of tch-rs:** The version must correspond exactly to the reference wheel. Graph and allocator APIs are needed that tch-rs does not offer. With 106 ATen ops, the set of ops is manageable and fully known.
 
-(b) und (c) werden nicht weiterverfolgt. cudarc wird nicht benötigt: Treiberaufrufe für vorkompilierte Cubins und NCCL laufen ebenfalls durch die C-ABI-Schicht. So bleibt `unsafe` in einer Crate gebündelt.
+(b) and (c) are not pursued further. cudarc is not needed: driver calls for precompiled cubins and NCCL also go through the C ABI layer. This keeps `unsafe` bundled in one crate.
 
-Kosten der Entscheidung (offen benannt):
-- Die Auslieferung enthält libtorch_cuda und die CUDA-Bibliotheken aus dem Referenz-Wheel.
-- Die Startzeit enthält das Laden von libtorch, rund 1–2 s; das wird in Phase 6 gemessen.
+Costs of the decision (stated openly):
+- The delivery contains libtorch_cuda and the CUDA libraries from the reference wheel.
+- The startup time includes loading libtorch, about 1–2 s; this is measured in Phase 6.
 
-## 4. Zielbild
+## 4. Target picture
 
 ```
 rust/
   Cargo.toml                    Workspace
   crates/
-    vllm-sys/                   FFI: build.rs → CMake; C-ABI-Schicht (C++) über
-                                libtorch, vLLM-_C/_moe_C/custom_ar, Fork-Erweiterungen
-                                (GDN, QSA, Marlin), FlashInfer-AOT-Module, Humming-Launcher,
-                                Triton-/Humming-Cubin-Launcher (Treiber-API), NCCL.
-                                Einziger Ort für `unsafe`, jeder Block mit SAFETY-Kommentar.
-    vllm-cuda/                  sichere Hüllen: Tensor-Handle, Stream, Event, Graph, Allocator-Statistik
-    vllm-kernels/               typisierte Aufrufe je Kernel inkl. Grid-/Spezialisierungslogik
-                                der Python-Wrapper (Triton-Spezialisierung auf Ausrichtung 16 / ==1)
+    vllm-sys/                   FFI: build.rs → CMake; C ABI layer (C++) over
+                                libtorch, vLLM _C/_moe_C/custom_ar, fork extensions
+                                (GDN, QSA, Marlin), FlashInfer AOT modules, Humming launcher,
+                                Triton/Humming cubin launcher (driver API), NCCL.
+                                The only place for `unsafe`, every block with a SAFETY comment.
+    vllm-cuda/                  safe wrappers: tensor handle, stream, event, graph, allocator statistics
+    vllm-kernels/               typed calls per kernel incl. grid/specialization logic
+                                of the Python wrappers (Triton specialization on alignment 16 / ==1)
     vllm-model-qwen4/           Qwen4-35B-A3B (qwen4_exp/nvidia): GDN, QSA, HC, MoE (Humming),
-                                PLE/Engram (disk_offload), Vision-Encoder, DFlash2-Draft
-    vllm-engine/                Scheduler, KV-Block-Manager inkl. Prefix-Caching und
-                                Mamba-/GDN-Zustandscache („align“), Spec-Decode, Sampling, Stopp
-    vllm-loader/                safetensors (NVFP4/FP8/INT4), Gewichts-Umformung wie Referenz
-    vllm-server/                OpenAI-HTTP (axum/tokio), Chat-Templates, Tokenizer, Detokenizer,
-                                Reasoning-/Tool-Parser (qwen4), Bild-Vorverarbeitung
-    vllm-launcher/              Modi normal/fast/aggressive/safe, Env MODEL_DIR, PROFILE, MODE,
-                                GPU_DEVICES, TP_SIZE, NON_INTERACTIVE; liest profiles/
-  kernels-aot/                  Build-Rezept + Manifest der vorkompilierten Triton-/Humming-Cubins
+                                PLE/Engram (disk_offload), vision encoder, DFlash2 draft
+    vllm-engine/                scheduler, KV block manager incl. prefix caching and
+                                Mamba/GDN state cache ("align"), spec decode, sampling, stop
+    vllm-loader/                safetensors (NVFP4/FP8/INT4), weight reshaping like the reference
+    vllm-server/                OpenAI HTTP (axum/tokio), chat templates, tokenizer, detokenizer,
+                                reasoning/tool parser (qwen4), image preprocessing
+    vllm-launcher/              modes normal/fast/aggressive/safe, env MODEL_DIR, PROFILE, MODE,
+                                GPU_DEVICES, TP_SIZE, NON_INTERACTIVE; reads profiles/
+  kernels-aot/                  build recipe + manifest of the precompiled Triton/Humming cubins
 ```
 
-Prozessmodell: ein Prozess je GPU-Rang, wie die Worker-Prozesse der Referenz. Der Nutzer hat das am 2026-12-20 entschieden ([BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 7). Damit ist die frühere Entscheidung für einen Prozess mit einem Thread je Rang vom selben Tag ersetzt.
-- **Grund:** Mit Threads teilten sich die Ränge die Sperren des CUDA-Treibers. Ein Rang, der beim ersten Gebrauch ein Modul lud, während sein All-Reduce auf die andere GPU wartete, blockierte den anderen Rang. Daraus entstand ein Deadlock.
-- **Start:** `vllm_sys::dist::run_ranks` macht den aufrufenden Prozess zu Rang 0. Die übrigen Ränge startet er als Kopien des eigenen Programms. Die Ränge tauschen Host-Werte blockierend über einen Unix-Socket aus, an Stelle der Gloo-Gruppe.
-- **Leerlauf:** Das Warten über Shared-Memory-Broadcast entfällt. In der Referenz belegt es drei Kerne vollständig, auch im Leerlauf zwischen Schritten (Server-CPU ≈ 3,0 Kerne bei 443 tok/s). Den Nachrichtenweg vom Scheduler zu den Rängen legt Phase 5 fest, ebenfalls ohne aktives Warten.
+Process model: one process per GPU rank, like the worker processes of the reference. The user decided this on 2026-12-20 ([FINDINGS-PHASE2.md](FINDINGS-PHASE2.md), section 7). This replaces the earlier decision of the same day for one process with one thread per rank.
+- **Reason:** With threads, the ranks shared the locks of the CUDA driver. A rank that loaded a module on first use while its all-reduce was waiting for the other GPU blocked the other rank. This led to a deadlock.
+- **Start:** `vllm_sys::dist::run_ranks` makes the calling process rank 0. It starts the other ranks as copies of its own program. The ranks exchange host values in a blocking way over a Unix socket, in place of the Gloo group.
+- **Idle:** Waiting via shared-memory broadcast is dropped. In the reference it keeps three cores fully busy, also while idle between steps (server CPU ≈ 3.0 cores at 443 tok/s). Phase 5 defines the message path from the scheduler to the ranks, also without active waiting.
 
-Die TP-Kommunikation läuft wie in der Referenz über:
-- vLLM-Custom-All-Reduce
-- FlashInfer-PCIe-IPC (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`, nur TP2)
-- NCCL (AllGather; in der Paritätsreferenz im Modus `safe` auch das All-Reduce ab 8 MiB, siehe [BEFUND-PHASE2.md](BEFUND-PHASE2.md), Abschnitt 4)
+TP communication runs as in the reference through:
+- vLLM custom all-reduce
+- FlashInfer PCIe IPC (`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC`, TP2 only)
+- NCCL (AllGather; in the parity reference in mode `safe` also the all-reduce from 8 MiB, see [FINDINGS-PHASE2.md](FINDINGS-PHASE2.md), section 4)
 
-Die Puffer des Custom-All-Reduce teilen die Ränge wie die Referenz über CUDA-IPC-Handles (`allocate_shared_buffer_and_handle`, `open_mem_handle`).
+The ranks share the buffers of the custom all-reduce as the reference does, via CUDA IPC handles (`allocate_shared_buffer_and_handle`, `open_mem_handle`).
 
-Frontend: Wiederverwendet wird `vllm-frontend-rs` aus Upstream-vLLM (Zweig `0.2.x` dieses Forks unter `rust/`, Apache-2.0).
-- Übernommen werden Struktur und Bausteine: axum-Server, minijinja-Templates, Tokenizer/Detokenizer.
-- Die Qwen4-spezifischen Parser des Forks werden portiert: `vllm/parser/qwen4.py`, `reasoning/qwen4_engine_reasoning_parser.py`, `tool_parsers/qwen4_engine_tool_parser.py`.
-- Entfernt wird der ZMQ/MessagePack-Pfad zur Python-EngineCore.
+Frontend: `vllm-frontend-rs` from upstream vLLM is reused (branch `0.2.x` of this fork under `rust/`, Apache-2.0).
+- Structure and building blocks are taken over: axum server, minijinja templates, tokenizer/detokenizer.
+- The Qwen4-specific parsers of the fork are ported: `vllm/parser/qwen4.py`, `reasoning/qwen4_engine_reasoning_parser.py`, `tool_parsers/qwen4_engine_tool_parser.py`.
+- The ZMQ/MessagePack path to the Python EngineCore is removed.
 
-Stand Phase 5: Der Server ist ein eigener auf axum und tokio (Entscheidung 1 in [PLAN-PHASE5.md](PLAN-PHASE5.md) §8). Aus `vllm-frontend-rs` ist nichts übernommen, die Antworten sind aus der Python-Referenz abgeleitet ([BEFUND-PHASE5.md](BEFUND-PHASE5.md) §16.2).
+As of Phase 5: The server is an own one on axum and tokio (decision 1 in [PLAN-PHASE5.md](PLAN-PHASE5.md) §8). Nothing is taken over from `vllm-frontend-rs`, the responses are derived from the Python reference ([FINDINGS-PHASE5.md](FINDINGS-PHASE5.md) §16.2).
 
-## 5. Laufzeit-erzeugte Kernel: Vorschlag je Klasse
+## 5. Runtime-generated kernels: proposal per class
 
-Die Vorgabe lautet: nicht stillschweigend ersetzen. Grundsatz: **vorkompilieren mit genau dem Compiler der Referenz.** Ein Nachbau in CUDA/C++ kommt nur in Frage, wenn der Variantenraum nicht beherrschbar ist, und nur nach Freigabe. Die Einzelliste mit Vorschlag je Kernel steht in [INVENTORY.md](INVENTORY.md), Abschnitt 7.
+The requirement is: do not replace silently. Principle: **precompile with exactly the compiler of the reference.** A reimplementation in CUDA/C++ is only an option if the variant space cannot be managed, and only after approval. The itemized list with a proposal per kernel is in [INVENTORY.md](INVENTORY.md), section 7.
 
-| Klasse | Auf der Route | Vorschlag | Paritätsnachweis |
+| Class | On the route | Proposal | Proof of parity |
 |---|---|---|---|
-| Triton, handgeschrieben | 63 Kernel, 3–55 % GPU-Zeit je Modus/Fenster | Build-Schritt mit Triton 3.8.0 und den Kernelquellen aus dem Image. Erzeugt Cubin + Metadaten (Signatur, `constexpr`, num_warps/stages, Shared Memory) je Variante. Rust startet sie per `cuLaunchKernel` auf dem Torch-Stream und übernimmt Grid-Berechnung und Spezialisierungsschlüssel (Ausrichtung 16, Wert 1) aus den Python-Wrappern | Hash-Vergleich der Cubins mit dem Triton-Cache der Referenz |
-| davon: formabhängige `constexpr` | z. B. `_masked_softmax`/`_fill_selection_mask` (CTX/CONTEXT bis 4096), `_store_qsa_rows_kernel` (21 Varianten beobachtet) | Variantenraum je Kernel aus den Routen-Grenzen aufzählen und vollständig vorkompilieren, Größe und Build-Zeit messen. Nur wenn nicht tragbar: Nachbau mit Laufzeitparameter, mit eigener Freigabe und Paritätstest | wie oben |
-| Humming (NVRTC) | 25 Cubins, 15–18 % GPU-Zeit in `fast` (4–19 % über alle Modi); Konfiguration per Heuristik (`get_heuristics_config`), nicht per Benchmark | Build-Schritt mit Hummings `nvrtc_compile` (NVRTC 13.0) für die Konfigurationen der Route. Start über den Humming-Launcher (C++) | Cubin-Hash gegen `/tmp/.humming/cache` eines Referenzlaufs |
-| FlashInfer-JIT | `norm`, `sampling`, `topk`, `pcie_ipc_comm` (FlashInfer 0.7.3, TVM-FFI) | AOT-Build derselben Quellen und Flags per CMake | Kernelnamen und Ergebnisse gleich |
-| TorchInductor | in keinem der vier Modi ein Kernel, Cache leer | entfällt auf dieser Route | — |
+| Triton, handwritten | 63 kernels, 3–55 % GPU time per mode/window | build step with Triton 3.8.0 and the kernel sources from the image. Produces cubin + metadata (signature, `constexpr`, num_warps/stages, shared memory) per variant. Rust starts them via `cuLaunchKernel` on the Torch stream and takes over grid calculation and specialization keys (alignment 16, value 1) from the Python wrappers | hash comparison of the cubins with the Triton cache of the reference |
+| of these: shape-dependent `constexpr` | e.g. `_masked_softmax`/`_fill_selection_mask` (CTX/CONTEXT up to 4096), `_store_qsa_rows_kernel` (21 variants observed) | enumerate the variant space per kernel from the route limits and precompile it completely, measure size and build time. Only if not viable: reimplementation with a runtime parameter, with its own approval and parity test | as above |
+| Humming (NVRTC) | 25 cubins, 15–18 % GPU time in `fast` (4–19 % across all modes); configuration by heuristics (`get_heuristics_config`), not by benchmark | build step with Humming's `nvrtc_compile` (NVRTC 13.0) for the configurations of the route. Start via the Humming launcher (C++) | cubin hash against `/tmp/.humming/cache` of a reference run |
+| FlashInfer JIT | `norm`, `sampling`, `topk`, `pcie_ipc_comm` (FlashInfer 0.7.3, TVM FFI) | AOT build of the same sources and flags via CMake | kernel names and results equal |
+| TorchInductor | no kernel in any of the four modes, cache empty | not needed on this route | — |
 
-Offene Entscheidung: Für den Build-Schritt wird Python mit Triton gebraucht. Das ist eine Build-Abhängigkeit, keine Laufzeitabhängigkeit, und muss freigegeben werden.
+Open decision: The build step needs Python with Triton. This is a build dependency, not a runtime dependency, and must be approved.
 
-## 6. Parität und Messung
+## 6. Parity and measurement
 
-- Referenzdaten:
-  - Token-IDs und Logits per `return_token_ids`/Logprobs.
-  - Zwischen-Tensoren per Hook am selben Image, für die Fehlersuche.
-- Cubin-Gleichheit (Triton, Humming) gegen die Caches der Referenz. Damit lassen sich Kernel-Abweichungen von Host-Abweichungen trennen.
+- Reference data:
+  - Token IDs and logits via `return_token_ids`/logprobs.
+  - Intermediate tensors via hook on the same image, for debugging.
+- Cubin equality (Triton, Humming) against the caches of the reference. This separates kernel deviations from host deviations.
 - Benchmarks:
-  - dieselben Skripte (`tools/profile_request.py`) und dieselben Prompts (`--repeat-text " 1 2 3 4"`, `--ignore-eos`)
-  - dieselbe Messung der Host-CPU (`/proc/<pid>/stat`)
-  - Skripte: `docs/rust-port/phase0/`
-- Die Modi bleiben getrennt prüfbar: `fast` (`VLLM_QWEN4_SM75_TUNING=1`, `--enable-hc-sp`) wählt andere Kernel als `aggressive`. Beispiel: QSA-Prefill per Fork-WMMA-CUDA statt per Triton. Parität gilt deshalb je Modus.
+  - the same scripts (`tools/profile_request.py`) and the same prompts (`--repeat-text " 1 2 3 4"`, `--ignore-eos`)
+  - the same measurement of host CPU (`/proc/<pid>/stat`)
+  - scripts: `docs/rust-port/phase0/`
+- The modes stay separately checkable: `fast` (`VLLM_QWEN4_SM75_TUNING=1`, `--enable-hc-sp`) selects different kernels than `aggressive`. Example: QSA prefill via fork WMMA CUDA instead of via Triton. Parity therefore applies per mode.
 
-## 7. Risiken
+## 7. Risks
 
-| Risiko | Wirkung | Gegenmaßnahme |
+| Risk | Effect | Countermeasure |
 |---|---|---|
-| Bildvorverarbeitung (PIL-Resampling) nicht pixelgleich | Bild-Embeddings und Token weichen ab | Pillows Resampling exakt nachbilden und gegen PIL-Ausgaben testen. Alternative per Freigabe: Pillow-C-Kern per FFI |
-| Formabhängige Triton-Spezialisierungen zu zahlreich | Build-Zeit/Größe | Aufzählen und messen; Entscheidung je Kernel nach Freigabe |
-| Nichtdeterminismus der Referenz selbst (Split-K, atomare Reduktionen) | Token-Parität nicht erreichbar | Phase 2 prüft zuerst Referenz gegen Referenz. Bei Abweichung: anhalten, mit Messwerten dokumentieren, nachfragen |
-| libtorch-Version | ABI-Bruch bei Referenz-Update | Version an Referenz-Wheel gekoppelt, Prüfung im Build |
-| Routen ohne Zielhardware (4×T10, DCP2, TP4) | Nicht vor Ort messbar | Status „nicht validiert“ behalten; braucht Zugang zu 4×T10 |
+| Image preprocessing (PIL resampling) not pixel-exact | image embeddings and tokens differ | replicate Pillow's resampling exactly and test against PIL outputs. Alternative with approval: Pillow C core via FFI |
+| Shape-dependent Triton specializations too numerous | build time/size | enumerate and measure; decision per kernel after approval |
+| Nondeterminism of the reference itself (split-K, atomic reductions) | token parity not achievable | Phase 2 first checks reference against reference. On a deviation: stop, document with measured values, ask |
+| libtorch version | ABI break on a reference update | version coupled to the reference wheel, check in the build |
+| Routes without target hardware (4×T10, DCP2, TP4) | cannot be measured on site | keep the status "not validated"; needs access to 4×T10 |

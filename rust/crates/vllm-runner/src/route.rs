@@ -168,7 +168,7 @@ pub const INT4_ALIGN: Route = Route {
 
 /// `4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, TP4 with DCP2,
 /// as the parity reference runs it simulated on two GPUs (route `simtp4` of
-/// `rust/parity/routes.sh`, Phase 4, Baustein 8): two ranks per GPU, the TP
+/// `rust/parity/routes.sh`, Phase 4, building block 8): two ranks per GPU, the TP
 /// group's collectives on the host in rank order. Two ranks per GPU cannot
 /// hold the profile's 1,048,576 tokens, so the reference runs with
 /// `MAX_MODEL_LEN=262144` and a fixed KV cache of 1 GiB per rank

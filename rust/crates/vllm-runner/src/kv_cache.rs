@@ -33,7 +33,7 @@
 //!   block table (`resolve_dcp_kv_block_size`, `max_num_blocks_per_req`),
 //!   and a page holds the compressed keys of all of them. The reference's
 //!   planner for a faked TP4/DCP2 rank gave this layout
-//!   (`kernels-aot/golden/kv_dcp.py`, BEFUND-PHASE4 §6).
+//!   (`kernels-aot/golden/kv_dcp.py`, FINDINGS-PHASE4 §6).
 //! - Zeroing: `KVBlockZeroer`. New blocks of the paged attention group are
 //!   zeroed by `_zero_kv_blocks_kernel` before the step that first uses
 //!   them: with one shared pool every attention layer's part of the block,

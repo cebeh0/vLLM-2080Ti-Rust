@@ -2,7 +2,7 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The metadata of a step in fixed buffers (Phase 6, Baustein 10), built on
+//! The metadata of a step in fixed buffers (Phase 6, building block 10), built on
 //! the host: steps of as many requests that all verify their drafts look the
 //! same to a CUDA graph of the forward, whatever their requests hold, and no
 //! other step passes for one.

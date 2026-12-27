@@ -16,7 +16,7 @@
 //! One thread per rank in a single process is not safe here. The ranks share
 //! the CUDA driver's locks. A rank whose all-reduce waits for the other GPU can
 //! hold such a lock while it loads a module, so the other rank never starts
-//! its half of the all-reduce (`docs/rust-port/BEFUND-PHASE2.md`, section 7).
+//! its half of the all-reduce (`docs/rust-port/FINDINGS-PHASE2.md`, section 7).
 //!
 //! Waiting is blocking, never spinning: unlike the reference's shared-memory
 //! broadcast, an idle rank uses no CPU.

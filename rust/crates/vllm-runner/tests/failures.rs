@@ -6,7 +6,7 @@
 //! model's collectives. The rank's error must be seen and the group must end:
 //! before `RankSetup` gave the communicators up at once, the failed rank
 //! waited for the other one while it released them, and the engine stood
-//! still without a word (`docs/rust-port/BEFUND-PHASE5.md`, section 23).
+//! still without a word (`docs/rust-port/FINDINGS-PHASE5.md`, section 23).
 
 #[path = "../../vllm-sys/tests/common/again.rs"]
 mod again;

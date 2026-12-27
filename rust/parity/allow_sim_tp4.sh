@@ -6,7 +6,7 @@
 # Adds an opt-in to the parity fork copy (docs/rust-port/phase0/
 # prepare_trace_fork.sh), never to the source checkout. With
 # RUSTPORT_SIM_TP4=1, launcher.sh starts a TP4 route on half as many GPUs,
-# two ranks per GPU (simulated TP4, Phase 4, Baustein 8):
+# two ranks per GPU (simulated TP4, Phase 4, building block 8):
 #   - launcher.sh: the check "selected GPU count must equal TP_SIZE x
 #     PP_SIZE" accepts twice the TP size of the GPU count;
 #   - launcher.sh: the DCP2 check no longer requires DFlash2 (Phase 4,

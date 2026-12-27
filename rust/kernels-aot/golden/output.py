@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Detokenizer and output goldens (Phase 5, Baustein 8).
+"""Detokenizer and output goldens (Phase 5, building block 8).
 
 Runs the reference's `OutputProcessor` with its slow incremental detokenizer,
 its logprobs processor and its per-request queue on the CPU, against engine

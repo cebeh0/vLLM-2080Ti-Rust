@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Goldens of the reasoning and tool-call parser (Phase 5, Baustein 9).
+"""Goldens of the reasoning and tool-call parser (Phase 5, building block 9).
 
 Runs the parser class the chat route composes for `--reasoning-parser qwen4`
 and `--tool-call-parser qwen4 --enable-auto-tool-choice`, alone and together,

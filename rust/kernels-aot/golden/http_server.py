@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Goldens of the HTTP server (Phase 5, Baustein 10).
+"""Goldens of the HTTP server (Phase 5, building block 10).
 
 Runs the reference's own FastAPI application with the server arguments of the
 launcher (route `4x262K`) over the reference's `AsyncLLM`. Only the engine core

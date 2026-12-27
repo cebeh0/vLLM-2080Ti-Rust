@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Golden data of the sampler stages of Phase 3 (docs/rust-port/BEFUND-PHASE3.md).
+"""Golden data of the sampler stages of Phase 3 (docs/rust-port/FINDINGS-PHASE3.md).
 
 Drives the reference's own GPU model runner sampler
 (vllm.v1.worker.gpu.sample.sampler.Sampler with a RequestState) through a few

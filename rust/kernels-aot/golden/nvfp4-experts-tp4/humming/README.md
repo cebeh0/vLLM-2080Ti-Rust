@@ -2,40 +2,40 @@
      Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
      based on upstream vLLM (github.com/vllm-project/vllm). -->
 
-# Humming-Kernel des NVFP4-Golden-Laufs in TP4-Form
+# Humming kernels of the NVFP4 golden run in TP4 form
 
 humming-kernels 0.1.20 (Humming contributors, github.com/vllm-project/humming,
-Apache-2.0) hat die Dateien `kernels/<hash>/kernel.cu` und `shims/*` im
-Referenz-Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` erzeugt. Sie stammen aus
-dem Golden-Lauf `nvfp4-moe-tp4` (`kernels-aot/golden/nvfp4_moe.py`, Modus
-`golden`), nicht aus einer Route. Ein Server mit vier Rängen läuft auf dem
-Testrechner nicht. Aufbau und Bedeutung der Dateien sind wie in den Routen
+Apache-2.0) generated the files `kernels/<hash>/kernel.cu` and `shims/*` in
+the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`. They come from the
+golden run `nvfp4-moe-tp4` (`kernels-aot/golden/nvfp4_moe.py`, mode
+`golden`), not from a route. A server with four ranks does not run on the test
+machine. Layout and meaning of the files are as in the routes
 (`cmdline.json`, `patches.json`, `runtime.json`, `expected.jsonl`).
 
-Für den Lauf baut die Referenz das Modell aus dem NVFP4-Checkpoint als
-Rang 0 von TP4 mit DCP2 (gefälschte Gruppen wie in `tp_weights.py`). Dann
-rechnet sie die gerouteten Experten der Schicht 0 mit 256 Experten,
-H = 2048, I = 128 je Rang und Top-8, auf einer RTX 2080 Ti. Die 25 Kernel:
-- 20 GEMM-Kernel mit float4e2m1-Gewichten und FP16-Aktivierungen, alle ohne
-  Stream-K (das NVFP4-Orakel schaltet es ab);
-- 4 `process_input`-Kernel (SiLU und Multiplikation);
-- `weight_repack_nk<4, 16, 1, 0, 0, 0, 0, 0, 0>`, das Umpacken der
-  NVFP4-Gewichte.
+For the run the reference builds the model from the NVFP4 checkpoint as rank 0
+of TP4 with DCP2 (faked groups as in `tp_weights.py`). Then it computes the
+routed experts of layer 0 with 256 experts, H = 2048, I = 128 per rank and
+top-8, on one RTX 2080 Ti. The 25 kernels:
+- 20 GEMM kernels with float4e2m1 weights and FP16 activations, all without
+  Stream-K (the NVFP4 oracle turns it off);
+- 4 `process_input` kernels (SiLU and multiplication);
+- `weight_repack_nk<4, 16, 1, 0, 0, 0, 0, 0, 0>`, the repacking of the NVFP4
+  weights.
 
-`kernels-aot/humming/moe_tables.py` hat `moe-tables.json` aus den Op-Tapes
-des Laufs gelesen. Grundlage sind 13 Fälle von 1 bis 4 096 Token mit 39
-Aufrufen. w13 hat 10 Zeilen, w2 hat 12, process_input hat 4. Gegenüber TP2
-verschiebt sich die Kernelwahl der w13-GEMM bei kleinen Batches: Die
-Grenzen liegen bei 16, 32, 64 und 1 840 statt bei 8, 16, 32 und 1 840.
+`kernels-aot/humming/moe_tables.py` read `moe-tables.json` from the op tapes
+of the run. The basis is 13 cases from 1 to 4 096 tokens with 39 calls. w13
+has 10 rows, w2 has 12, process_input has 4. Compared with TP2 the kernel
+choice of the w13 GEMM shifts for small batches: the limits are at 16, 32, 64
+and 1 840 instead of at 8, 16, 32 and 1 840.
 
-Das Verfahren ist gegen die Route geprüft. Dasselbe Skript liefert als Rang 0
-von TP2 genau die Tabellen und die 25 Kernel der Route
-`2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, die aus 4 080
-Aufrufen des Paritätslaufs stammen.
+The method is checked against the route. As rank 0 of TP2 the same script
+yields exactly the tables and the 25 kernels of the route
+`2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, which come from
+4 080 calls of the parity run.
 
-Die Spalte `num_sms` ist 68, die SM-Zahl der RTX 2080 Ti. Hummings Tuner
-liest SM-Zahl und L2-Größe des Geräts, auf dem er läuft
-(`humming/tune/base.py`, `tune/process_input.py`). Diese Tabellen gelten
-daher nur für den Golden-Test und das simulierte TP4 auf ki-rig, nicht für
-die Routen auf 4 × T10. Deren Tabellen entstehen erst auf der Hardware
-(Phase 4, Baustein 9).
+The column `num_sms` is 68, the SM count of the RTX 2080 Ti. Humming's tuner
+reads the SM count and L2 size of the device it runs on
+(`humming/tune/base.py`, `tune/process_input.py`). These tables therefore
+apply only to the golden test and the simulated TP4 on ki-rig, not to the
+routes on 4 × T10. Their tables are only produced on the hardware (Phase 4,
+building block 9).

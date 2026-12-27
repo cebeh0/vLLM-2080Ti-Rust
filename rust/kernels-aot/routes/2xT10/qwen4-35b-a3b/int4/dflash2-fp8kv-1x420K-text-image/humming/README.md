@@ -1,49 +1,49 @@
-# Humming-Kernel der Route
+# Humming kernels of the route
 
-Die Dateien `kernels/<hash>/kernel.cu` und `shims/*` hat humming-kernels 0.1.20
-(Humming contributors, github.com/vllm-project/humming, Apache-2.0) im
-Referenz-Image `vllm-2080ti:0.3.5-post8-vllm0.34.0` beim Start der Route
-erzeugt. Sie liegen unverändert vor: NVRTC bekommt sie byte-gleich, und
-`<hash>` ist Hummings Hash über Quelltext, Flags und Header-Stand.
+humming-kernels 0.1.20 (Humming contributors, github.com/vllm-project/humming,
+Apache-2.0) generated the files `kernels/<hash>/kernel.cu` and `shims/*` in
+the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0` at the start of the
+route. They are present unchanged: NVRTC receives them byte for byte, and
+`<hash>` is Humming's hash over source text, flags and header state.
 
-Je Kernel:
+Per kernel:
 
-- `cmdline.json`: der `nvrtc_compile`-Aufruf, den Humming ausgeführt hat.
-- `patches.json`: die `patch_cubin`-Modi, in der Reihenfolge der Referenz,
-  mit der Zahl geänderter Stellen.
-- `runtime.json`: die Humming-Kernelobjekte, die die Cubin laden. Dazu kommen
-  Klasse, Felder und die Modi und Phasen der Erfassung.
+- `cmdline.json`: the `nvrtc_compile` call that Humming executed.
+- `patches.json`: the `patch_cubin` modes, in the reference's order, with the
+  number of changed sites.
+- `runtime.json`: the Humming kernel objects that load the cubin. In addition
+  class, fields and the modes and phases of the capture.
 
-`expected.jsonl` hält SHA-256 und Größe der Cubins, die die Referenz geladen
-hat. `kernels-aot/humming/build.py` baut daraus ohne GPU und prüft gegen
-diese Werte.
+`expected.jsonl` holds SHA-256 and size of the cubins that the reference
+loaded. `kernels-aot/humming/build.py` builds from it without a GPU and checks
+against these values.
 
-Alle GEMM-Kernel der Route rechnen mit uint4-Gewichten (Offset-Binär, Code 0
-ist −8), FP16-Aktivierungen und FP16-Gruppenskalen über 128 Eingänge, ohne
-Nullpunkt und ohne zweite Skala. Dazu kommen:
-- `weight_repack_nk` für 4 Bit, wie in der NVFP4-Route;
-- der Prüfkernel von `convert_symmetric_integer_weight` (uint4 nach
-  float4e0m3, nur prüfend). Keine Schicht wird umgewandelt: Jede enthält den
-  Code −8. Der Port bricht ab, wenn eine Schicht ihn nicht enthält.
+All GEMM kernels of the route compute with uint4 weights (offset binary, code
+0 is −8), FP16 activations and FP16 group scales over 128 inputs, without a
+zero point and without a second scale. In addition there are:
+- `weight_repack_nk` for 4 bit, as in the NVFP4 route;
+- the check kernel of `convert_symmetric_integer_weight` (uint4 to
+  float4e0m3, checking only). No layer is converted: every one contains the
+  code −8. The port aborts if a layer does not contain it.
 
-Die Tabellen hat `kernels-aot/humming/moe_tables.py` aus den Op-Tapes des
-Tape-Laufs `p3-tape-int4` gelesen: Modus `parity`, alle Schichten, Prefill
-und Decode, vier Prompts (6800 MoE-Aufrufe). Mit `--add` sind sie gegen die
-Mitschnitte c16, c21, c26 und c31 der vier Modi mit DFlash2 geprüft (je 2000
-Aufrufe, dieselben Tabellen). `build.py` kopiert beide Dateien in die Ausgabe.
-- `moe-tables.json`: w13, w2 und process_input der MoE-Schichten. Anders als
-  in den NVFP4-Routen bleibt Stream-K in den Tabellen. vLLM schaltet es nur
-  ab, wenn die w2-GEMM die Router-Gewichte anwendet, und das erzwingt nur das
-  NVFP4-Orakel.
-- `dense-tables.json`: die Tabellen von `HummingLinearKernel` je Schichtform,
-  pro Rang (N Ausgänge, K Eingänge):
+`kernels-aot/humming/moe_tables.py` read the tables from the op tapes of the
+tape run `p3-tape-int4`: mode `parity`, all layers, prefill and decode, four
+prompts (6800 MoE calls). With `--add` they are checked against the
+recordings c16, c21, c26 and c31 of the four modes with DFlash2 (2000 calls
+each, the same tables). `build.py` copies both files into the output.
+- `moe-tables.json`: w13, w2 and process_input of the MoE layers. Unlike in
+  the NVFP4 routes, Stream-K stays in the tables. vLLM turns it off only when
+  the w2 GEMM applies the router weights, and only the NVFP4 oracle forces
+  that.
+- `dense-tables.json`: the tables of `HummingLinearKernel` per layer shape,
+  per rank (N outputs, K inputs):
 
-  | N × K | Schichten | Zeilen |
+  | N × K | Layers | Rows |
   |---|---|---|
   | 2048 × 2048 | GDN `out_proj`, QSA `o_proj` | 16 |
   | 4608 × 2048 | QSA `qkv_proj` | 31 |
   | 6144 × 2048 | GDN `in_proj_qkvz` | 39 |
 
-  Die Tabellen haben mehr als 16 Zeilen. Der Tape-Hook schreibt deshalb die
-  `configs` der Humming-Aufrufe vollständig mit
+  The tables have more than 16 rows. The tape hook therefore records the
+  `configs` of the Humming calls in full
   (`rust/parity/tape/sitecustomize.py`).

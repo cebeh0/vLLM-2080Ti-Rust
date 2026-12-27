@@ -10,7 +10,7 @@
 # without speculative decoding, deviation A2) can then start the NVFP4-KV
 # route. The image's Python code does not need fast mode or DFlash2 for it;
 # the check lives in the launcher only. Decision of 2026-12-20,
-# docs/rust-port/BEFUND-PHASE3.md (building block 9).
+# docs/rust-port/FINDINGS-PHASE3.md (building block 9).
 #
 # Usage: allow_nvfp4kv_safe.sh <fork-copy>
 set -euo pipefail

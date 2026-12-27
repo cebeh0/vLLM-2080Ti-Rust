@@ -16,10 +16,10 @@
 //! checkpoint against `p3-tape-int4` (the reference served with two
 //! processes on two GPUs).
 //!
-//! TP4 (Phase 4, Baustein 2): both checkpoints against the golden runs
+//! TP4 (Phase 4, building block 2): both checkpoints against the golden runs
 //! `tp4-nvfp4` and `tp4-int4` of `kernels-aot/golden/tp_weights.py`, which
 //! loads the reference model as rank r of four with DCP 2 in one process on
-//! one GPU (the method reproduces `p2-tape` for TP2; BEFUND-PHASE4.md §2).
+//! one GPU (the method reproduces `p2-tape` for TP2; FINDINGS-PHASE4.md §2).
 //! Here rank r loads on GPU r % 2, ranks 0 and 1 first, then 2 and 3.
 
 mod common;

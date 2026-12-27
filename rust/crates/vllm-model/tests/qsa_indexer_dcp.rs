@@ -2,7 +2,7 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The QSA indexer with DCP2 in mode `safe` (Phase 4, Baustein 5) against
+//! The QSA indexer with DCP2 in mode `safe` (Phase 4, building block 5) against
 //! the reference on synthetic data in the shapes of a TP4/DCP2 rank
 //! (`kernels-aot/golden/qsa_indexer_dcp.py`, golden run `qsa-indexer-dcp`;
 //! its Triton variants built by `kernels-aot/golden/triton.sh`).
@@ -19,7 +19,7 @@
 //!   reference's row chunks and for the rank's TP4 share of the rows;
 //! - the selection: `persistent_topk` orders its output differently from
 //!   call to call and, on ties at the threshold (scores of exactly zero),
-//!   picks different blocks (BEFUND-PHASE2), also in the reference itself.
+//!   picks different blocks (FINDINGS-PHASE2), also in the reference itself.
 //!   So the selections of the port and of the reference must each be a
 //!   valid top-k of the same scores; where the scores leave no choice they
 //!   are the same set;

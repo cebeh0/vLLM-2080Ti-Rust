@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The files of an engine parity run (`rust/parity/run_engine.sh`, Phase 5,
-//! Baustein 6) and the driver that repeats one through the port's engine:
+//! building block 6) and the driver that repeats one through the port's engine:
 //! - [`ScheduleTape`]: the settings and arrivals of a run's schedule tape
 //!   (`parity/probes/rp_schedule.py`). An arrival is placed by the number of
 //!   plans made and outputs taken before it.

@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """Golden data of the FP8 expert slices per tensor-parallel rank (Phase 4,
-Baustein 2).
+building block 2).
 
 There is no FP8 checkpoint on the test host, so this script makes a
 synthetic one: per-expert block-FP8 tensors in the checkpoint's names and
@@ -16,7 +16,7 @@ each WORLD of --worlds and each rank r, in one process on one GPU:
 - `RoutedExperts.load_weights` on the checkpoint's tensors, as the model's
   `AutoWeightsLoader` calls it;
 - the four parameters as loaded, before `process_weights_after_loading`
-  (which fp8_moe.py and Baustein 11 of Phase 3 cover).
+  (which fp8_moe.py and building block 11 of Phase 3 cover).
 
 Writes to OUT:
   ckpt/model.safetensors  the synthetic checkpoint

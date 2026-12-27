@@ -32,7 +32,7 @@
 //! ([`fp8_experts`]). Its tensor names (`experts.<e>.<proj>.weight` and
 //! `.weight_scale_inv`) follow the FP8 checkpoints of the Qwen MoE family;
 //! the port has no copy of that checkpoint, so the names are not checked
-//! against it (status "nicht validiert", BEFUND-PHASE3.md, Baustein 11).
+//! against it (status "not validated", FINDINGS-PHASE3.md, building block 11).
 
 use std::sync::mpsc;
 use std::thread;

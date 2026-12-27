@@ -1,31 +1,31 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 
-# Rust-Port: Cargo-Workspace
+# Rust port: Cargo workspace
 
-Rust-Port von **vLLM 2080 Ti Definitive Edition** (github.com/weicj/vLLM-2080Ti-Definitive). Er basiert auf upstream vLLM (github.com/vllm-project/vllm), Lizenz Apache-2.0.
+Rust port of **vLLM 2080 Ti Definitive Edition** (github.com/weicj/vLLM-2080Ti-Definitive). It is based on upstream vLLM (github.com/vllm-project/vllm), license Apache-2.0.
 
-Plan und Architektur stehen in [`docs/rust-port/`](../docs/rust-port/), vor allem in `PHASENPLAN.md` und `ARCHITECTURE.md`. Welches Profil der Referenz der Port wie weit abdeckt, steht in [`STATUS.md`](../docs/rust-port/STATUS.md).
+Plan and architecture are in [`docs/rust-port/`](../docs/rust-port/), above all in `PHASE-PLAN.md` and `ARCHITECTURE.md`. Which profile of the reference the port covers, and how far, is in [`STATUS.md`](../docs/rust-port/STATUS.md).
 
 ## Crates
 
-| Crate | Inhalt |
+| Crate | Content |
 |---|---|
-| `vllm-sys` | C-ABI zu libtorch 2.14.0+cu130 (CMake-Shim `cpp/`) und zu den Kernel-Bibliotheken des Referenz-Images. **Einziges Crate mit `unsafe`**; jeder Block hat einen `SAFETY`-Kommentar. |
-| `vllm-loader` | Zugriff auf Checkpoints: safetensors, Namensindex über ein Checkpoint-Verzeichnis, ganze und geschnittene Lesevorgänge (die TP-Schnitte der Lader von vLLM). |
-| `vllm-model` | Das Qwen4-Exp-Textmodell der Paritätsrouten und der Vision-Turm auf einem TP-Rang: Konfiguration, Gewichte, Forward, Sampler. |
-| `vllm-runner` | Der Model-Runner der Paritätsrouten: KV-Cache, Eingaben je Schritt, Erzeugung mit dem Sampler, die Engine-Schleife, die Paritätswerkzeuge `rustport-parity` und `rustport-engine`. |
-| `vllm-core` | Die Scheduler-Seite der Engine: Anfragen, KV-Block-Manager mit Präfix-Caching, Buchführung des Encoder-Caches, Scheduler. Nur CPU. |
-| `vllm-text` | Die Textseite des Servers: Tokenizer, Chat-Kodierung von Qwen4, Längenprüfung der Prompts, Detokenizer mit Stopp-Strings, Logprobs und `usage` im Format der API, Parser für Denken und Werkzeugaufrufe. Nur CPU. |
-| `vllm-media` | Die Bilder einer Anfrage: Laden aus `data:`-, `http`- und `https`-URLs, Dekoder für PNG, JPEG, WebP, GIF und BMP, Skalierung und Patches wie der Bildprozessor des Checkpoints. Nur CPU. |
-| `vllm-server` | Der HTTP-Server auf axum: Prüfung der Anfragen, die OpenAI-Routen mit und ohne Streaming, `/tokenize`, `/metrics`, das Programm `rustport-server`. |
+| `vllm-sys` | C ABI to libtorch 2.14.0+cu130 (CMake shim `cpp/`) and to the kernel libraries of the reference image. **Only crate with `unsafe`**; every block has a `SAFETY` comment. |
+| `vllm-loader` | Access to checkpoints: safetensors, name index over a checkpoint directory, whole and sliced reads (the TP slices of vLLM's loaders). |
+| `vllm-model` | The Qwen4-Exp text model of the parity routes and the vision tower on one TP rank: configuration, weights, forward, sampler. |
+| `vllm-runner` | The model runner of the parity routes: KV cache, inputs per step, generation with the sampler, the engine loop, the parity tools `rustport-parity` and `rustport-engine`. |
+| `vllm-core` | The scheduler side of the engine: requests, KV block manager with prefix caching, bookkeeping of the encoder cache, scheduler. CPU only. |
+| `vllm-text` | The text side of the server: tokenizer, chat encoding of Qwen4, length check of the prompts, detokenizer with stop strings, logprobs and `usage` in the format of the API, parsers for reasoning and tool calls. CPU only. |
+| `vllm-media` | The images of a request: loading from `data:`, `http` and `https` URLs, decoders for PNG, JPEG, WebP, GIF and BMP, scaling and patches like the checkpoint's image processor. CPU only. |
+| `vllm-server` | The HTTP server on axum: validation of the requests, the OpenAI routes with and without streaming, `/tokenize`, `/metrics`, the program `rustport-server`. |
 
-`vllm-sys` lädt vLLM `_C`, `_moe_C` und den Humming-Launcher aus dem Referenz-Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`. Python wird dafür nicht benötigt. Geladen wird eine Bibliothek nur, wenn ihr SHA-256 mit dem Wert in `src/library.rs` übereinstimmt.
+`vllm-sys` loads vLLM `_C`, `_moe_C` and the Humming launcher from the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`. Python is not needed for this. A library is loaded only if its SHA-256 matches the value in `src/library.rs`.
 
-## Bauen und Prüfen
+## Building and checking
 
-Gebaut wird im Referenz-Image. Es liefert libtorch, CUDA 13.0, gcc und ninja. Rust und CMake liegen außerhalb des Images in einem Toolchain-Verzeichnis und werden eingebunden (Standard: `~/rustport/toolchain`).
+The build happens in the reference image. It provides libtorch, CUDA 13.0, gcc and ninja. Rust and CMake are outside the image in a toolchain directory and are mounted (default: `~/rustport/toolchain`).
 
-Einmalig einrichten, ohne sudo:
+Set up once, without sudo:
 
 ```bash
 T=~/rustport/toolchain; mkdir -p "$T"
@@ -37,7 +37,7 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$T:/toolchain" \
     install --target /toolchain/py 'cmake>=3.26,<4'
 ```
 
-Prüfen, mit denselben Gates wie in der Abnahme:
+Check, with the same gates as in acceptance:
 
 ```bash
 rust/scripts/cargo-in-reference.sh fmt --check
@@ -45,11 +45,11 @@ rust/scripts/cargo-in-reference.sh clippy --all-targets -- -D warnings
 rust/scripts/cargo-in-reference.sh test
 ```
 
-Die Tests brauchen die GPUs des Referenz-Hosts. Eine CPU-Ausweichroute gibt es nicht. Sie belegen die GPUs nur kurz. Solange `llama-swap` die GPUs nutzt, sollten sie trotzdem nicht laufen. Mit `RUSTPORT_GPUS` lässt sich die GPU-Auswahl ändern (Wert für `docker --gpus`), mit `RUSTPORT_JOBS` die Zahl der Compile-Jobs (Standard 8; ki-rig hat 12 Kerne und 64 GB RAM).
+The tests need the GPUs of the reference host. There is no CPU fallback. They occupy the GPUs only briefly. As long as `llama-swap` uses the GPUs, they should still not run. `RUSTPORT_GPUS` changes the GPU selection (value for `docker --gpus`), `RUSTPORT_JOBS` the number of compile jobs (default 8; ki-rig has 12 cores and 64 GB RAM).
 
-## Server starten
+## Starting the server
 
-`rustport-server` bedient eine Route mit den vorkompilierten Kernels, die `kernels-aot` für sie erzeugt hat. Was er kann und was nicht, steht in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §16 bis §19. Routen sind `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `int4align` und `nvfp4kv`.
+`rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `int4align` and `nvfp4kv`.
 
 ```bash
 export RUSTPORT_NETWORK=host
@@ -62,9 +62,9 @@ rust/scripts/cargo-in-reference.sh run --release -p vllm-server --bin rustport-s
     --mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":1048576}}'
 ```
 
-Auf den Routen für mehrere Anfragen startet er nur, wenn der KV-Cache alle in voller Länge fasst, wie der Launcher der Referenz. Die beiden Bildeinstellungen im Beispiel sind die des Launchers. Ohne sie plant das Speicherprofil mit größeren Bildern, und auf 4×262K reicht der Rest nicht. `--allow-tight-kv` startet trotzdem.
+On the routes for several requests it starts only if the KV cache holds all of them at full length, like the reference's launcher. The two image settings in the example are those of the launcher. Without them the memory profile plans with larger images, and on 4×262K the rest is not enough. `--allow-tight-kv` starts anyway.
 
-**Mit DFlash2** kommen die Schalter dazu, die der Launcher schreibt. `RUSTPORT_MODEL_DIR_DRAFT` nennt das Draft-Modell, damit es im Container liegt:
+**With DFlash2** the switches that the launcher writes are added. `RUSTPORT_MODEL_DIR_DRAFT` names the draft model so that it is in the container:
 
 ```bash
     --speculative-config '{"method":"dflash","num_speculative_tokens":7,"model":"…/Qwen4-35B-A3B-Dflash2",
@@ -72,51 +72,51 @@ Auf den Routen für mehrere Anfragen startet er nur, wenn der KV-Cache alle in v
     --per-request-spec-decode-metrics detailed
 ```
 
-Auf 4×262K passt das auf zwei 2080 Ti nicht in den Speicher.
+On 4×262K this does not fit into memory on two 2080 Ti.
 
-**`--mode` wählt den Modus des Launchers** (Standard `safe`). Alle außer `safe` brauchen DFlash2:
+**`--mode` selects the launcher's mode** (default `safe`). All except `safe` need DFlash2:
 
-| `--mode` | CUDA-Graphen | Prefill und All-Reduce |
+| `--mode` | CUDA graphs | Prefill and all-reduce |
 |---|---|---|
-| `safe` | keine | wie in Phase 5 |
-| `fast` | volle für Schritte, in denen jede Anfrage ihre Drafts prüft, und für den Draft | Wege von `QWEN4_SM75_TUNING=1`, Sequenzparallelität, All-Reduce über PCIe-IPC |
-| `normal` | unterbrochene für Schritte mit wenigen Token, der Draft ohne | wie `safe` |
-| `aggressive` | volle wie in `fast`, unterbrochene für die übrigen Schritte mit wenigen Token | wie `safe` |
+| `safe` | none | as in Phase 5 |
+| `fast` | full ones for steps in which every request verifies its drafts, and for the draft | paths of `QWEN4_SM75_TUNING=1`, sequence parallelism, all-reduce over PCIe IPC |
+| `normal` | piecewise ones for steps with few tokens, the draft without | as `safe` |
+| `aggressive` | full ones as in `fast`, piecewise ones for the remaining steps with few tokens | as `safe` |
 
-Was in welchem Modus gegen die Referenz gemessen ist, steht in [`STATUS.md`](../docs/rust-port/STATUS.md).
+What is measured against the reference in which mode is in [`STATUS.md`](../docs/rust-port/STATUS.md).
 
-Nachrichten dürfen Bilder enthalten (PNG, JPEG, WebP, GIF, BMP), als `data:`-URL oder über `http` und `https`. `--limit-mm-per-prompt` begrenzt ihre Zahl, `--mm-processor-kwargs` ihre Größe, `--allowed-media-domains` die Server, von denen er lädt. `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'` schaltet sie ab und spart den Speicher des Vision-Turms; `--skip-mm-profiling` lässt nur dessen Probelauf beim Start aus. **Ohne `--allowed-media-domains` lädt er wie die Referenz von jeder Adresse, die eine Anfrage nennt, auch aus dem eigenen Netz.** Zeitlimit, Wiederholungen und Größengrenzen stehen in denselben Variablen wie dort (`VLLM_IMAGE_FETCH_TIMEOUT`, `VLLM_MEDIA_FETCH_MAX_RETRIES`, `VLLM_MEDIA_URL_ALLOW_REDIRECTS`, `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB`, `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB`, `VLLM_MAX_IMAGE_PIXELS`, `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`, `VLLM_MEDIA_LOADING_THREAD_COUNT`).
+Messages may contain images (PNG, JPEG, WebP, GIF, BMP), as a `data:` URL or over `http` and `https`. `--limit-mm-per-prompt` limits their number, `--mm-processor-kwargs` their size, `--allowed-media-domains` the servers it loads from. `--limit-mm-per-prompt '{"image":0,"video":0,"audio":0}'` switches them off and saves the memory of the vision tower; `--skip-mm-profiling` omits only its trial run at startup. **Without `--allowed-media-domains` it loads, like the reference, from any address that a request names, including from the own network.** Time limit, retries and size limits are in the same variables as there (`VLLM_IMAGE_FETCH_TIMEOUT`, `VLLM_MEDIA_FETCH_MAX_RETRIES`, `VLLM_MEDIA_URL_ALLOW_REDIRECTS`, `VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB`, `VLLM_MAX_MEDIA_REQUEST_DOWNLOAD_SIZE_MB`, `VLLM_MAX_IMAGE_PIXELS`, `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`, `VLLM_MEDIA_LOADING_THREAD_COUNT`).
 
-Der Server schaltet die erweiterbaren Segmente des Speicher-Allokators von sich aus ein und meldet das beim Start (`expandable segments on`). Eine eigene Einstellung in `PYTORCH_ALLOC_CONF` oder `PYTORCH_CUDA_ALLOC_CONF` hat Vorrang; `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` schaltet sie ab ([`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §23.7).
+The server switches on the expandable segments of the memory allocator on its own and reports this at startup (`expandable segments on`). A setting of your own in `PYTORCH_ALLOC_CONF` or `PYTORCH_CUDA_ALLOC_CONF` takes precedence; `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:False` switches them off ([`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §23.7).
 
-`--help` nennt alle Schalter. SIGTERM oder Strg-C beendet den Server.
+`--help` lists all switches. SIGTERM or Ctrl-C stops the server.
 
-## Parität und Benchmarks über HTTP
+## Parity and benchmarks over HTTP
 
-Die Skripte in `parity/` schicken dieselben Anfragen an die Referenz im Container und an `rustport-server`. Sie laufen auf dem GPU-Host und brauchen beide Karten für sich. `RUSTPORT_ROUTE` wählt die Route.
+The scripts in `parity/` send the same requests to the reference in the container and to `rustport-server`. They run on the GPU host and need both cards for themselves. `RUSTPORT_ROUTE` selects the route.
 
 ```bash
 cd rust/parity
-RUSTPORT_ROUTE=fp8kv4x bash run_http.sh reference ref-4x     # Ausgaben der Referenz aufnehmen
-RUSTPORT_ROUTE=fp8kv4x bash run_http.sh port port-4x         # dieselben Anfragen an den Port
-bash http_report.sh port-4x ref-4x                           # vergleichen; weitere Referenzläufe zeigen ihre Streuung
+RUSTPORT_ROUTE=fp8kv4x bash run_http.sh reference ref-4x     # record the reference's outputs
+RUSTPORT_ROUTE=fp8kv4x bash run_http.sh port port-4x         # the same requests to the port
+bash http_report.sh port-4x ref-4x                           # compare; further reference runs show their spread
 
-export RUSTPORT_ROUTE=fp8kv1x RUSTPORT_REF_MODE=fast RUSTPORT_REF_DRAFT=1   # wie ausgeliefert
+export RUSTPORT_ROUTE=fp8kv1x RUSTPORT_REF_MODE=fast RUSTPORT_REF_DRAFT=1   # as shipped
 bash run_bench.sh port bench-port --lanes
 bash run_bench.sh reference bench-ref --lanes
 python3 -I bench_report.py ~/rustport/bench/bench-*
 ```
 
-- `run_http.sh` fährt ohne weitere Angabe vier Schritte: Prompts mit Text, noch einmal aus dem Präfix-Cache, Einzelanfragen und die Startprüfungen des Launchers. `http_report.sh` nennt einen Lauf, dem Schritte fehlen. Liegen von beiden Seiten mehrere Läufe vor, prüft `permutation.py`, ob sie sich oberhalb von 2 048 Token unterscheiden, mit `--answers` dasselbe für die Einzelanfragen. Ein drittes Argument wählt die Schritte; `5678` sind die mit Bildern, `9` ist Sampling mit Seed. `RUSTPORT_DEPTH=short` lässt alle Prompts über 2 048 Token weg.
-- `RUSTPORT_REF_DRAFT=1` lässt `run_http.sh` auf beiden Seiten mit DFlash2 laufen. Der Port startet dabei immer mit `--allow-tight-kv`; die Referenz braucht mit mehreren Anfragen `RUSTPORT_ALLOW_TIGHT_KV=1`. Verglichen werden dann auch die angenommenen Drafts jedes Schritts. `RUSTPORT_REF_MODE` setzt den Modus beider Seiten.
-- `run_engine.sh` und `run_engine_port.sh` vergleichen die Engine ohne HTTP: Der Port nimmt jede Anfrage an derselben Stelle auf wie die Referenz, und Schedule, Drafts, Token und Logprobs müssen gleich sein. Über 2 048 Token geht das nur mit der aufgezeichneten Blockauswahl (`RUSTPORT_TOPK=1` beim Aufnehmen, `--topk` beim Port).
-- `run_bench.sh` fährt den Leistungstest des Launchers, mit `--lanes` auch die Lasten aus Phase 0. Es verlangt 260 W je Karte (`RP_POWER_LIMIT_W`). `RUSTPORT_REF_MODE` setzt den Modus beider Seiten (Standard `safe`), `RUSTPORT_REF_DRAFT=1` lässt DFlash2 an. Auf Routen mit mehreren Anfragen misst `--lanes` auch den Durchsatz mit allen Slots belegt (`bench_parallel.py`). `RUSTPORT_COLD=1` nimmt vorher alle Dateien beider Seiten aus dem Seiten-Cache (`cold_cache.py`) und misst so den kalten Start. Wie viele Drafts das Modell annimmt, hängt vom Text ab: Läufe, die man vergleicht, brauchen dieselbe `RUSTPORT_BENCH_ROUND`.
-- `run_texts.sh` misst die Zeit bis zum ersten Token mit echten Texten, einmal gleich nachdem der Checkpoint den Seiten-Cache verlassen hat und einmal danach (`text_ttft.py`). Die Prompts des Leistungstests wiederholen sich und brauchen darum kaum Zeilen der N-Gramm-Tabelle.
-- `load_time.sh` misst, wie lange `rustport-server` samt libtorch zum Laden braucht, ohne GPU.
-- `cpu_profile.py` misst an einem laufenden Server die CPU-Zeit jedes Threads je Schritt und je Token.
+- Without further arguments, `run_http.sh` runs four steps: prompts with text, once more from the prefix cache, single requests and the launcher's startup checks. `http_report.sh` names a run that is missing steps. If there are several runs of both sides, `permutation.py` checks whether they differ above 2 048 tokens, with `--answers` the same for the single requests. A third argument selects the steps; `5678` are those with images, `9` is sampling with seed. `RUSTPORT_DEPTH=short` leaves out all prompts above 2 048 tokens.
+- `RUSTPORT_REF_DRAFT=1` makes `run_http.sh` run with DFlash2 on both sides. The port then always starts with `--allow-tight-kv`; the reference needs `RUSTPORT_ALLOW_TIGHT_KV=1` with several requests. The accepted drafts of every step are then compared too. `RUSTPORT_REF_MODE` sets the mode of both sides.
+- `run_engine.sh` and `run_engine_port.sh` compare the engine without HTTP: the port admits every request at the same point as the reference, and schedule, drafts, tokens and logprobs must be the same. Above 2 048 tokens this works only with the recorded block selection (`RUSTPORT_TOPK=1` when recording, `--topk` for the port).
+- `run_bench.sh` runs the launcher's benchmark, with `--lanes` also the loads from Phase 0. It requires 260 W per card (`RP_POWER_LIMIT_W`). `RUSTPORT_REF_MODE` sets the mode of both sides (default `safe`), `RUSTPORT_REF_DRAFT=1` leaves DFlash2 on. On routes with several requests, `--lanes` also measures the throughput with all slots occupied (`bench_parallel.py`). `RUSTPORT_COLD=1` first removes all files of both sides from the page cache (`cold_cache.py`) and thus measures the cold start. How many drafts the model accepts depends on the text: runs that are compared need the same `RUSTPORT_BENCH_ROUND`.
+- `run_texts.sh` measures the time to first token with real texts, once right after the checkpoint has left the page cache and once afterwards (`text_ttft.py`). The prompts of the benchmark repeat themselves and therefore need hardly any rows of the N-gram table.
+- `load_time.sh` measures how long `rustport-server` including libtorch takes to load, without a GPU.
+- `cpu_profile.py` measures on a running server the CPU time of every thread per step and per token.
 
-Ergebnisse stehen in [`BEFUND-PHASE5.md`](../docs/rust-port/BEFUND-PHASE5.md) §17, §20 und §21, mit DFlash2 in [`BEFUND-PHASE6.md`](../docs/rust-port/BEFUND-PHASE6.md) §15, §21, §23 und §24.
+Results are in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §17, §20 and §21, with DFlash2 in [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §15, §21, §23 and §24.
 
-## Daten der Tests
+## Test data
 
-Die Tests von `vllm-loader` lesen den Checkpoint der Route. `cargo-in-reference.sh` hängt ihn schreibgeschützt ein, Standard ist der Qwen4-35B-A3B-NVFP4-Checkpoint unter `/opt/ki-server/models`, ein anderer über `RUSTPORT_MODEL_DIR`. Die Paritätsergebnisse aus `rust/parity` (Standard `~/rustport/parity`, sonst `RUSTPORT_PARITY_DIR`) werden ebenso schreibgeschützt eingehängt, dazu die Triton-Ausgabe von `kernels-aot` (Standard `rust/target/aot-route/triton`, die Ausgabe von `kernels-aot/build.sh`, sonst `RUSTPORT_TRITON_AOT`), an der `tests/triton_cache.rs` die Variantenauswahl prüft.
+The tests of `vllm-loader` read the checkpoint of the route. `cargo-in-reference.sh` mounts it read-only; the default is the Qwen4-35B-A3B-NVFP4 checkpoint under `/opt/ki-server/models`, another one via `RUSTPORT_MODEL_DIR`. The parity results from `rust/parity` (default `~/rustport/parity`, otherwise `RUSTPORT_PARITY_DIR`) are mounted read-only as well, plus the Triton output of `kernels-aot` (default `rust/target/aot-route/triton`, the output of `kernels-aot/build.sh`, otherwise `RUSTPORT_TRITON_AOT`), against which `tests/triton_cache.rs` checks the variant selection.

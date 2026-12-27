@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Goldens of the images (Phase 5, Baustein 12).
+"""Goldens of the images (Phase 5, building block 12).
 
 Makes a set of PNG, JPEG, WebP, GIF and BMP files and lets the reference's
 `ImageMediaIO` load each one, as it does for a request. The files come from
@@ -23,7 +23,7 @@ them side by side:
   urls, fetch  images by URL, see image_urls.py
   resize   many sizes and limits, for pictures both sides can draw; only
            OUT/resize.jsonl
-  positions  the M-RoPE positions of prompts with images (Baustein 13); only
+  positions  the M-RoPE positions of prompts with images (building block 13); only
            OUT/positions.jsonl
 
 Each part writes OUT/<part>.bin, the files one after the other, OUT/<part>.rgb,

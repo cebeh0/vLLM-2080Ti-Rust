@@ -1,253 +1,253 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive), based on upstream vLLM (github.com/vllm-project/vllm). -->
 
-# Phase 6 – DFlash2, CUDA-Graphen, Startmodi: Plan
+# Phase 6 – DFlash2, CUDA graphs, launch modes: plan
 
-Stand: 2026-12-23. Der Nutzer hat den Plan am 2026-12-23 mit allen Vorschlägen freigegeben und am 2026-12-24 zwei Fragen aus Baustein 1 entschieden (Abschnitt 9). Der Plan entstand ohne GPU-Läufe. Grundlage sind:
-- der Code der Referenz v0.3.5-post8 (Python-Quellen aus dem Image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, Pfade unten relativ zum Paket `vllm/`);
-- `launcher.sh`, `tools/docker_runtime.sh` und `profiles/` am Tag `v0.3.5-post8`;
-- Konfiguration und Tensorliste des Draft-Checkpoints `Qwen4-35B-A3B-Dflash2`, auf ki-rig gelesen;
-- die Serverlogs und Kernel-Rezepte der vier Modi aus Phase 0 und 1 (Route 1×1M).
+As of: 2026-12-23. The user approved the plan with all proposals on 2026-12-23 and decided two questions from building block 1 on 2026-12-24 (section 9). The plan was written without GPU runs. It is based on:
+- the code of the reference v0.3.5-post8 (Python sources from the image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, paths below relative to the package `vllm/`);
+- `launcher.sh`, `tools/docker_runtime.sh` and `profiles/` at the tag `v0.3.5-post8`;
+- configuration and tensor list of the draft checkpoint `Qwen4-35B-A3B-Dflash2`, read on ki-rig;
+- the server logs and kernel recipes of the four modes from phase 0 and 1 (route 1×1M).
 
-Die Zeilenangaben stammen aus eigener Durchsicht und drei Durchsichten mit Hilfsagenten. Die tragenden Aussagen sind gegengelesen, der Rest ist in Baustein 1 nachgeprüft ([BEFUND-PHASE6.md](BEFUND-PHASE6.md), §1). Was nur erschlossen ist, steht als „erschlossen“ da.
+The line references come from my own review and three reviews with helper agents. The load-bearing statements have been proofread, the rest was verified in building block 1 ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), §1). Whatever is only inferred is marked "inferred".
 
-## 1. Umfang
+## 1. Scope
 
-Laut [PHASENPLAN.md](PHASENPLAN.md):
-- DFlash2 mit 7 Drafts, CUDA-Graphen über `at::cuda::CUDAGraph`, die Modi `fast`, `normal`, `aggressive` und `safe`;
-- Parität und Durchsatz gegen die validierte Route je Modus;
-- Nachweis der Host-Zielwerte.
+According to [PHASE-PLAN.md](PHASE-PLAN.md):
+- DFlash2 with 7 drafts, CUDA graphs via `at::cuda::CUDAGraph`, the modes `fast`, `normal`, `aggressive` and `safe`;
+- parity and throughput against the validated route for each mode;
+- proof of the host targets.
 
-Übertrag aus früheren Phasen:
-- **Phase 3:** NVFP4-KV in der Einstellung, die der Launcher zulässt (`fast`, DFlash2), mit Kurz-Prefill und WMMA-Weg; Nullen beim Aufwärmen; Humming-Tabellen der übrigen Modi.
-- **Phase 4:** DFlash2 mit DCP, die Decode-Teilung des Indexers über das DCP-Paar, die Einstellungen, die TP4 nur in `fast` hat.
-- **Phase 5:** Nachkopie der Zustände mit Spec-Decode; Scheduler-Vergleich mit DFlash2 und der Schwelle für lange Prefills.
+Carried over from earlier phases:
+- **Phase 3:** NVFP4 KV in the setting that the launcher allows (`fast`, DFlash2), with short prefill and the WMMA path; zeroing during warm-up; Humming tables of the other modes.
+- **Phase 4:** DFlash2 with DCP, the decode split of the indexer over the DCP pair, the settings that TP4 has only in `fast`.
+- **Phase 5:** copying the states afterwards with spec decode; scheduler comparison with DFlash2 and the threshold for long prefills.
 
-Nicht in Phase 6:
-- der Launcher (Phase 7);
-- MTP als Draft-Verfahren. Alle 12 Profile im Umfang nutzen DFlash2; die MTP-Gewichte bleiben ungeladen;
-- Spielarten, die kein Profil des Zielmodells einschaltet: `draft_sample_method=probabilistic`, adaptive und blockweise Verifikation, Watermarking. Der Port weist sie ab.
+Not in phase 6:
+- the launcher (phase 7);
+- MTP as a draft method. All 12 profiles in scope use DFlash2; the MTP weights stay unloaded;
+- variants that no profile of the target model switches on: `draft_sample_method=probabilistic`, adaptive and block-wise verification, watermarking. The port rejects them.
 
-**Wo der Port heute steht** (Leistungstest des Launchers, 4 096/128, 1×1M, 260 W, Prefill / Decode in Token/s, [STATUS.md](STATUS.md)):
+**Where the port stands today** (launcher's benchmark, 4 096/128, 1×1M, 260 W, prefill / decode in tokens/s, [STATUS.md](STATUS.md)):
 
-| Einstellung | Prefill | Decode |
+| Setting | Prefill | Decode |
 |---|---:|---:|
-| Port, `safe` ohne Draft | 3 428 | 50,9 |
-| Referenz, `safe` ohne Draft | 3 433 | 13,3 |
-| Referenz, `fast` ohne Draft | 3 409 | 87,4 |
-| Referenz wie ausgeliefert, `fast` mit DFlash2 | 6 144 | 412,7 |
+| Port, `safe` without draft | 3 428 | 50.9 |
+| Reference, `safe` without draft | 3 433 | 13.3 |
+| Reference, `fast` without draft | 3 409 | 87.4 |
+| Reference as shipped, `fast` with DFlash2 | 6 144 | 412.7 |
 
-Beide Lücken schließen sich erst in `fast` mit DFlash2: der Decode durch Graphen und Drafts zusammen, der Prefill durch Rechenwege, die der Launcher nur in dieser Kombination einschaltet (§2.6).
+Both gaps close only in `fast` with DFlash2: decode through graphs and drafts together, prefill through compute paths that the launcher switches on only in this combination (§2.6).
 
-## 2. Was die Referenz tut
+## 2. What the reference does
 
-### 2.1 Modi
+### 2.1 Modes
 
-Der Launcher übersetzt den Modus so (`launcher.sh:507-534, 5003-5013, 5305-5333, 5490-5512`):
+The launcher translates the mode like this (`launcher.sh:507-534, 5003-5013, 5305-5333, 5490-5512`):
 
-| Modus | Ziel | Draft | Sonderwege (`QWEN4_SM75_TUNING`, `--enable-hc-sp`) |
+| Mode | Target | Draft | Special paths (`QWEN4_SM75_TUNING`, `--enable-hc-sp`) |
 |---|---|---|---|
-| `safe` | eager | eager | nein |
-| `normal` | PIECEWISE | eager | nein |
-| `fast` (Vorgabe) | FULL, nur Decode | FULL | ja |
-| `aggressive` | FULL und PIECEWISE | FULL | nein |
+| `safe` | eager | eager | no |
+| `normal` | PIECEWISE | eager | no |
+| `fast` (default) | FULL, decode only | FULL | yes |
+| `aggressive` | FULL and PIECEWISE | FULL | no |
 
-- **Kein torch.compile in irgendeinem Modus.** Qwen4 steht in der Liste der „breakable“ Architekturen, das erzwingt `CompilationMode.NONE` (`config/vllm.py:99-137, 813-837`; in den Serverlogs aller Modi bestätigt). PIECEWISE heißt deshalb: eine gewöhnliche Aufnahme, die an markierten Stellen unterbrochen wird. Das ist ohne Python nachbaubar.
-- **NVFP4-KV** lässt der Launcher nur mit `fast` und DFlash2 n = 7 zu (`launcher.sh:6634-6650`).
-- **Messung aus Phase 0** (1×1M, DFlash2 in allen Modi, Läufe mit Trace, 4 096/128, Prefill / Decode in Token/s): `fast` 6 727 / 385,8, `aggressive` 3 580 / 410,1, `normal` 3 639 / 281,4, `safe` 3 635 / 86,2 ([BASELINE.md](BASELINE.md) §5). Die Prompts dieses Tests sind für den Draft fast vollständig vorhersagbar (rund 8 Token je Schritt). Auf echten Aufgaben nennt die Doku des Forks 34 bis 46 % angenommene Drafts (`docs/nvfp4-marlin-fp16-overflow.md`, 4 × T10).
+- **No torch.compile in any mode.** Qwen4 is on the list of "breakable" architectures, which forces `CompilationMode.NONE` (`config/vllm.py:99-137, 813-837`; confirmed in the server logs of all modes). PIECEWISE therefore means: an ordinary capture that is interrupted at marked places. This can be rebuilt without Python.
+- The launcher allows **NVFP4 KV** only with `fast` and DFlash2 n = 7 (`launcher.sh:6634-6650`).
+- **Measurement from phase 0** (1×1M, DFlash2 in all modes, runs with trace, 4 096/128, prefill / decode in tokens/s): `fast` 6 727 / 385.8, `aggressive` 3 580 / 410.1, `normal` 3 639 / 281.4, `safe` 3 635 / 86.2 ([BASELINE.md](BASELINE.md) §5). The prompts of this test are almost completely predictable for the draft (about 8 tokens per step). On real tasks, the fork's documentation states 34 to 46 % accepted drafts (`docs/nvfp4-marlin-fp16-overflow.md`, 4 × T10).
 
-### 2.2 Ein Decode-Schritt mit DFlash2
+### 2.2 A decode step with DFlash2
 
-1. **Plan:** Der Scheduler plant im Dauerbetrieb 8 Token je Anfrage: das letzte Token und 7 Platzhalter für Drafts. Er kennt die Drafts nicht; sie bleiben auf der GPU (`v1/core/sched/scheduler.py:898-916`, `async_scheduler.py:18-41`).
-2. **Eingaben:** Kernel setzen das letzte Token und die 7 Drafts ein. Positionen und Längen kommen aus einem Zähler auf der GPU (`v1/worker/gpu/input_batch.py:418`, `model_runner.py:1460-1665`).
-3. **N-Gramm-Zeilen (PLE):** Der Host wartet auf die IDs samt Drafts, liest die Zeilen und kopiert sie auf die GPU (`models/qwen4_exp/nvidia/ngram_embedding.py:864-890`). Ein Wartepunkt je Schritt bleibt also auch in der Referenz.
-4. **Forward** über 8 Zeilen je Anfrage, daraus 8 Logit-Zeilen.
-5. **Verifikation** im Rejection-Sampler für den ganzen Batch, auch für Prefill-Zeilen (`model_runner.py:1751-1763`).
-6. **Zustände** nachziehen (§2.4), dann erzeugt der Draft in einem einzigen Durchlauf die nächsten 7 Token.
-7. **Rückweg:** Der Scheduler zieht die abgelehnten Token von berechneten Token und Platzhaltern ab (`scheduler.py:2439-2457`). Zu diesem Zeitpunkt ist der nächste Schritt schon geplant, seine Zahlen sind bis dahin Obergrenzen.
+1. **Plan:** In steady operation the scheduler plans 8 tokens per request: the last token and 7 placeholders for drafts. It does not know the drafts; they stay on the GPU (`v1/core/sched/scheduler.py:898-916`, `async_scheduler.py:18-41`).
+2. **Inputs:** Kernels insert the last token and the 7 drafts. Positions and lengths come from a counter on the GPU (`v1/worker/gpu/input_batch.py:418`, `model_runner.py:1460-1665`).
+3. **N-gram rows (PLE):** The host waits for the IDs including the drafts, reads the rows and copies them to the GPU (`models/qwen4_exp/nvidia/ngram_embedding.py:864-890`). So one waiting point per step remains in the reference too.
+4. **Forward** over 8 rows per request, giving 8 logit rows.
+5. **Verification** in the rejection sampler for the whole batch, also for prefill rows (`model_runner.py:1751-1763`).
+6. Update the **states** (§2.4), then the draft generates the next 7 tokens in a single pass.
+7. **Way back:** The scheduler subtracts the rejected tokens from computed tokens and placeholders (`scheduler.py:2439-2457`). At this point the next step is already planned; until then its numbers are upper bounds.
 
-Sonderfälle: Nach dem letzten Prefill-Chunk wird sofort gedraftet. Bleibt einer wartenden Anfrage nur 1 Token zu rechnen, füllt der Scheduler auf 8 Zeilen auf, damit der volle Graph passt (`scheduler.py:1405-1428`). Token hinter einem Stopp werden verworfen.
+Special cases: Drafting starts immediately after the last prefill chunk. If a waiting request has only 1 token left to compute, the scheduler pads it to 8 rows so that the full graph fits (`scheduler.py:1405-1428`). Tokens after a stop are discarded.
 
-### 2.3 Draft und Verifikation
+### 2.3 Draft and verification
 
-- **Checkpoint:** eine Datei mit 790 MB in BF16, liegt auf ki-rig, kein Download nötig. 5 Schichten, Breite 2 048, 16 Köpfe mit 2 KV-Köpfen, gleitendes Fenster 2 048, Block 8, Selector mit Rang 256 und Top-16. Embedding und `lm_head` kommen vom Ziel.
-- **Eingang:** die Attention-Eingänge der Zielschichten 20, 24, 28, 32 und 36 mit allen Token (`target_layer_ids` 19 bis 35 plus eins, `models/qwen4_exp/nvidia/model.py:1162-1177`), verkettet und durch `fc` auf 2 048 projiziert. Daraus entstehen die Kontext-K/V des Drafts; durch das Netz laufen nur 8 Query-Token je Anfrage.
-- **SM75-Variante** (`model_executor/models/dflash2_sm75.py`): GEMMs in FP16, Residuum in FP32 mit Skalierung und BF16-Rundung per Software, Skala je Zeile im MLP mit einem All-Gather zwischen den Rängen.
-- **Auswahl:** Top-16 je Vokabelhälfte, All-Gather, nochmals Top-16, Kantenwerte, gieriger Pfad über 7 Schritte. Der Draft zieht nie zufällig, auch nicht bei gesampelten Anfragen.
-- **Rejection-Sampler** (`v1/worker/gpu/spec_decode/rejection_sampler_utils.py`): Gierig zählt ein Draft, wenn er das Argmax des Ziels ist. Gesampelt zählt er, wenn die Log-Wahrscheinlichkeit des Ziels über `log(u)` liegt; `u` kommt aus Philox mit Seed und Position. Nach einer Ablehnung wird aus dem Ziel ohne das abgelehnte Token gezogen. Die Sampling-Parameter gelten je Zeile und sehen die Drafts davor.
-- **Abgelehnt mit HTTP 400:** `min_p` und `logit_bias` (`sampling_params.py:1188-1201`).
+- **Checkpoint:** one file of 790 MB in BF16, located on ki-rig, no download needed. 5 layers, width 2 048, 16 heads with 2 KV heads, sliding window 2 048, block 8, selector with rank 256 and top-16. Embedding and `lm_head` come from the target.
+- **Input:** the attention inputs of target layers 20, 24, 28, 32 and 36 with all tokens (`target_layer_ids` 19 to 35 plus one, `models/qwen4_exp/nvidia/model.py:1162-1177`), concatenated and projected to 2 048 by `fc`. The draft's context K/V are built from this; only 8 query tokens per request pass through the network.
+- **SM75 variant** (`model_executor/models/dflash2_sm75.py`): GEMMs in FP16, residual in FP32 with scaling and BF16 rounding in software, per-row scale in the MLP with an all-gather between the ranks.
+- **Selection:** top-16 per vocabulary half, all-gather, top-16 again, edge values, greedy path over 7 steps. The draft never draws at random, not even for sampled requests.
+- **Rejection sampler** (`v1/worker/gpu/spec_decode/rejection_sampler_utils.py`): Greedy, a draft counts if it is the target's argmax. Sampled, it counts if the target's log probability is above `log(u)`; `u` comes from Philox with seed and position. After a rejection, a token is drawn from the target without the rejected token. The sampling parameters apply per row and see the drafts before it.
+- **Rejected with HTTP 400:** `min_p` and `logit_bias` (`sampling_params.py:1188-1201`).
 
-### 2.4 KV-Layout, Zustände und Blockvergabe
+### 2.4 KV layout, states and block allocation
 
-- **DFlash2 ändert auch das Layout des Ziels.** Die Blockgröße steigt von 2 112 auf 2 304 Token, der QSA-Ring von 4 auf 12 Zeilen (`platforms/interface.py:1105-1137`; im Log: Gruppen 2304, 2304, 2304, 2304, 12, 2304, 2304). Chunk-Grenzen, Hashes und Präfix-Treffer verschieben sich. Die Goldens der Phase 5 für Block-Manager und Scheduler gelten für 2 112 und müssen für 2 304 neu entstehen.
-- **GDN- und PLE-Zustand:** Der Kernel legt den Zustand nach jedem der 8 Token in einen eigenen Slot; der nächste Schritt startet aus dem Slot des letzten angenommenen Tokens. Je Gruppe und Anfrage kommen 7 Blöcke dazu (`v1/core/single_type_kv_cache_manager.py:1758-1823`). Überschreitet die angenommene Folge eine Blockgrenze, kopiert ein Kernel den Zustand genau an der Grenze nach (`v1/worker/mamba_utils.py:363`, davor `_scatter_num_accepted_kernel` in `model_states/mamba_hybrid.py:489`).
-  Berichtigung zu [BEFUND-PHASE5](BEFUND-PHASE5.md) §9.6: Gebraucht wird `_scatter_num_accepted_kernel`; `_fill_num_accepted_kernel` läuft nur mit Pipeline-Parallelität.
-- **QSA- und Draft-KV:** keine Rücknahme. Der nächste Schritt überschreibt die Positionen.
-- **Draft-KV:** FP16, eigene Gruppe mit gleitendem Fenster im gemeinsamen Blockpool. Ein Präfix-Treffer braucht auch einen gecachten Draft-Block.
-- **Schwelle für lange Prefills:** 2 560 Token bei mehr als einer Anfrage (`launcher.sh:5212-5218`).
+- **DFlash2 also changes the layout of the target.** The block size rises from 2 112 to 2 304 tokens, the QSA ring from 4 to 12 rows (`platforms/interface.py:1105-1137`; in the log: groups 2304, 2304, 2304, 2304, 12, 2304, 2304). Chunk boundaries, hashes and prefix hits shift. The goldens of phase 5 for block manager and scheduler apply to 2 112 and have to be created anew for 2 304.
+- **GDN and PLE state:** The kernel stores the state after each of the 8 tokens in its own slot; the next step starts from the slot of the last accepted token. Per group and request, 7 blocks are added (`v1/core/single_type_kv_cache_manager.py:1758-1823`). If the accepted sequence crosses a block boundary, a kernel copies the state afterwards exactly at the boundary (`v1/worker/mamba_utils.py:363`, before that `_scatter_num_accepted_kernel` in `model_states/mamba_hybrid.py:489`).
+  Correction to [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §9.6: `_scatter_num_accepted_kernel` is what is needed; `_fill_num_accepted_kernel` runs only with pipeline parallelism.
+- **QSA and draft KV:** no rollback. The next step overwrites the positions.
+- **Draft KV:** FP16, its own group with a sliding window in the shared block pool. A prefix hit also needs a cached draft block.
+- **Threshold for long prefills:** 2 560 tokens with more than one request (`launcher.sh:5212-5218`).
 
-### 2.5 CUDA-Graphen
+### 2.5 CUDA graphs
 
-- **Größen** (aus den Aufnahmegrößen in `config/vllm.py:2338-2753` gerechnet; für eine Anfrage in den Logs bestätigt):
+- **Sizes** (computed from the capture sizes in `config/vllm.py:2338-2753`; confirmed in the logs for one request):
 
-| Anfragen | FULL, Ziel und Draft (Token) | PIECEWISE (Token) |
+| Requests | FULL, target and draft (tokens) | PIECEWISE (tokens) |
 |---|---|---|
 | 1 | 8 | 1, 2, 4, 8, 16 |
-| 2 | 8, 16 | 1, 2, 4, dann in 8er-Schritten bis 32 |
-| 3 | 8, 16, 24 | 1, 2, 4, dann in 8er-Schritten bis 48 |
-| 4 | 8, 16, 24, 32 | 1, 2, 4, dann in 8er-Schritten bis 64 |
+| 2 | 8, 16 | 1, 2, 4, then in steps of 8 up to 32 |
+| 3 | 8, 16, 24 | 1, 2, 4, then in steps of 8 up to 48 |
+| 4 | 8, 16, 24, 32 | 1, 2, 4, then in steps of 8 up to 64 |
 
-- **Welcher Schritt nutzt welchen Graphen** (`v1/worker/gpu/cudagraph_utils.py:581-642`):
+- **Which step uses which graph** (`v1/worker/gpu/cudagraph_utils.py:581-642`):
 
-| Schritt | `fast` | `normal` | `aggressive` |
+| Step | `fast` | `normal` | `aggressive` |
 |---|---|---|---|
-| Decode, jede Anfrage mit 8 Token | FULL | PIECEWISE | FULL |
-| Decode ungleich | eager | PIECEWISE, aufgefüllt | PIECEWISE, aufgefüllt |
-| kurzer Prefill oder gemischt, bis 16 Token je Anfrage-Platz | eager | PIECEWISE, aufgefüllt | PIECEWISE, aufgefüllt |
-| alles Längere | eager | eager | eager |
+| Decode, every request with 8 tokens | FULL | PIECEWISE | FULL |
+| Decode, uneven | eager | PIECEWISE, padded | PIECEWISE, padded |
+| short prefill or mixed, up to 16 tokens per request slot | eager | PIECEWISE, padded | PIECEWISE, padded |
+| everything longer | eager | eager | eager |
 
-- **Volle Graphen:** Aufwärmlauf, dann Aufnahme; ein gemeinsamer Speicherpool für Ziel und Draft. Die Wiedergabe bekommt keine Argumente, alles steht in Puffern mit fester Adresse. **Außerhalb** des Graphen liegen Token-Einbettung, Metadaten, N-Gramm-Zeilen und Zustandskopien vorher, Logits und Sampler danach.
-- **Draft-Graph:** Er enthält auch den Kontextschritt für die ersten 8 Zeilen je Anfrage. Kontextzeilen darüber (nach einem Prefill) rechnet die Referenz vorher eager (`v1/worker/gpu/spec_decode/dflash/speculator.py:187-234`). Dieselbe Matrix läuft damit in anderen Stücken als in `safe`.
-- **PIECEWISE** (`compilation/breakable_cudagraph.py`): Unterbrochen wird an GDN, QSA und PLE-Faltung, gemessen 42 Teile je Graph (BEFUND-PHASE6 §2).
-- **Kollektive im Graphen:** Der Custom-All-Reduce liest und schreibt die Graph-Puffer direkt; dafür tauschen die Ränge nach der Aufnahme CUDA-IPC-Handles (`distributed/device_communicators/custom_all_reduce.py:470-498, 553-575`). Für Speicher, der sich so nicht teilen lässt, kopiert die Referenz stattdessen in den vorab registrierten Puffer (`register_graph_buffers=False`).
-- **Speicher:** Vor der KV-Größe schätzt die Referenz den Bedarf mit einer Probeaufnahme. In `fast` waren es 0,12 GiB geschätzt und 0,09 GiB belegt, Ziel und Draft zusammen (Serverlog `r2`). Der KV-Cache sinkt mit dem Draft auf 6,66 GiB je Karte.
+- **Full graphs:** warm-up run, then capture; one shared memory pool for target and draft. The replay gets no arguments, everything is in buffers with fixed addresses. **Outside** the graph are token embedding, metadata, N-gram rows and state copies beforehand, logits and sampler afterwards.
+- **Draft graph:** It also contains the context step for the first 8 rows per request. Context rows beyond that (after a prefill) are computed eagerly by the reference beforehand (`v1/worker/gpu/spec_decode/dflash/speculator.py:187-234`). The same matrix therefore runs in different pieces than in `safe`.
+- **PIECEWISE** (`compilation/breakable_cudagraph.py`): The interruptions are at GDN, QSA and the PLE convolution, measured 42 parts per graph (FINDINGS-PHASE6 §2).
+- **Collectives in the graph:** The custom all-reduce reads and writes the graph buffers directly; for this the ranks exchange CUDA IPC handles after the capture (`distributed/device_communicators/custom_all_reduce.py:470-498, 553-575`). For memory that cannot be shared this way, the reference copies into the pre-registered buffer instead (`register_graph_buffers=False`).
+- **Memory:** Before sizing the KV cache, the reference estimates the demand with a trial capture. In `fast` it was 0.12 GiB estimated and 0.09 GiB occupied, target and draft together (server log `r2`). With the draft, the KV cache drops to 6.66 GiB per card.
 
-### 2.6 Sonderwege von `fast`
+### 2.6 Special paths of `fast`
 
-`QWEN4_SM75_TUNING=1` setzt weitere Umgebungsvariablen (`tools/docker_runtime.sh:152-172`). Auf zwei Karten wirken (Stellen mit `nvidia/` unter `models/qwen4_exp/`):
+`QWEN4_SM75_TUNING=1` sets further environment variables (`tools/docker_runtime.sh:152-172`). The following take effect on two cards (places with `nvidia/` under `models/qwen4_exp/`):
 
-| Weg | Wann | Stelle |
+| Path | When | Place |
 |---|---|---|
-| **Kurzer QSA-Prefill** über zwei Triton-Kernel und zwei `torch.mm` | eine Anfrage, mehr als 32 Token, Kontext bis 4 096 | `models/qwen4_exp/nvidia/qsa.py:323-346`, `qsa_sm75_prefill.py` |
-| **WMMA-Attention** als CUDA-Kernel des Forks | übrige Prefills | `nvidia/ops/qsa.py:799-818` |
-| **Indexer mit cuBLAS**, Query-Zeilen auf die Ränge verteilt | Kontext ab 16 384 | `nvidia/ops/qsa_indexer.py:738-790` |
-| **HC-Sequenzparallelität:** Jeder Rang rechnet die Hälfte der Positionen | mehr als 128 Token | `nvidia/model.py:380-507, 692-694` |
-| **All-Reduce über PCIe-IPC** (FlashInfer) | genau die Formen der vollen Graphen | `distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py` |
+| **Short QSA prefill** via two Triton kernels and two `torch.mm` | one request, more than 32 tokens, context up to 4 096 | `models/qwen4_exp/nvidia/qsa.py:323-346`, `qsa_sm75_prefill.py` |
+| **WMMA attention** as the fork's CUDA kernel | other prefills | `nvidia/ops/qsa.py:799-818` |
+| **Indexer with cuBLAS**, query rows distributed over the ranks | context from 16 384 | `nvidia/ops/qsa_indexer.py:738-790` |
+| **HC sequence parallelism:** each rank computes half of the positions | more than 128 tokens | `nvidia/model.py:380-507, 692-694` |
+| **All-reduce over PCIe IPC** (FlashInfer) | exactly the shapes of the full graphs | `distributed/device_communicators/flashinfer_pcie_ipc_all_reduce.py` |
 
-- Das PCIe-IPC-Verfahren verlangt beim Start ein Tuning, dessen Ergebnis die Referenz in einer Datei ablegt.
-- Die GDN-Einstellung mit 16 Zustandsspalten greift nur bei 4 Köpfen je Rang, also bei TP4 (`third_party/flash_linear_attention/ops/fused_sigmoid_gating.py:225-245`).
-- Das Indexer-Budget von 32 MB gilt auf zwei Karten in jedem Modus. Der Port hat es schon.
+- The PCIe IPC method requires a tuning at startup, whose result the reference stores in a file.
+- The GDN setting with 16 state columns takes effect only with 4 heads per rank, that is, with TP4 (`third_party/flash_linear_attention/ops/fused_sigmoid_gating.py:225-245`).
+- The indexer budget of 32 MB applies on two cards in every mode. The port already has it.
 
-## 3. Was dem Port fehlt
+## 3. What the port lacks
 
-- **Spec-Decode ist überall fest ausgeschaltet:** `NUM_SPECULATIVE_TOKENS = 0` (`vllm-runner/src/kv_cache.rs:68`), `DECODE_QUERY_LEN = 1` (`runner.rs:79`), `MAX_DECODE_QUERY_LEN = 1` (`qsa.rs:77`); GDN und PLE kennen nur ein Token je Decode-Anfrage. Der Scheduler kann schon mehrere Token je Ausgabe annehmen, Platzhalter für Drafts fehlen. (Seit Baustein 4 plant er mit Drafts, BEFUND-PHASE6 §10. Seit Baustein 5 rechnen GDN, PLE und QSA mit acht Token je Anfrage, BEFUND-PHASE6 §11.)
-- **Neu zu bauen:** Draft-Modell und Speculator (seit Baustein 6 vorhanden, BEFUND-PHASE6 §12), Rejection-Sampler (seit Baustein 7 vorhanden, BEFUND-PHASE6 §13), Draft-KV mit gleitendem Fenster (Layout und Block-Manager seit Baustein 3 vorhanden, BEFUND-PHASE6 §9), Nachkopie der Zustände (seit Baustein 5 vorhanden, BEFUND-PHASE6 §11), die Ausgabefelder und Zähler für Spec-Decode (seit Baustein 8 vorhanden, BEFUND-PHASE6 §14).
-- **Graphen:** Es gibt keine Anbindung in `vllm-sys` (seit Baustein 2 vorhanden, BEFUND-PHASE6 §8). Der Forward verträgt heute keine Aufnahme:
-  - Er liest die N-Gramm-Zeilen mittendrin vom Host (`vllm-model/src/ngram.rs:270-288`).
-  - Eingaben und Metadaten entstehen je Schritt an neuen Adressen (`Tensor::from_slice`, `runner.rs:1060-1081`).
-  - Bei Speichermangel leert der Shim den Allocator-Cache und versucht es erneut (`shim.cpp:271-279`); während einer Aufnahme geht das nicht. (Seit Baustein 2 kommt dort stattdessen der Fehler zurück.)
-- **Warten kostet Kerne:** Beide Rang-Prozesse belegen je einen Kern dauernd. Bei 440 Token/s wären das rund 4,5 ms CPU je Token (eigene Rechnung). Das Ziel ist die Hälfte der Referenz, also 3,52 ms.
-- **Kernel-Rezepte:** Nur 1×1M hat Rezepte für die vier Modi mit DFlash2 (297 Spezialisierungen). Die fünf anderen Routen haben nur `parity`, und Humming-Tabellen gibt es für keinen der vier Modi. Zugelassen sind auf zwei Karten 21 Kombinationen aus Route und Modus (fünf FP8-KV-Routen mit je vier Modi, NVFP4-KV mit `fast`); 17 davon brauchen einen neuen Mitschnitt. (Stand des Plans. Seit Baustein 1 haben alle 21 Kombinationen Rezepte, Kernel und Tabellen, BEFUND-PHASE6 §5.)
+- **Spec decode is hard-disabled everywhere:** `NUM_SPECULATIVE_TOKENS = 0` (`vllm-runner/src/kv_cache.rs:68`), `DECODE_QUERY_LEN = 1` (`runner.rs:79`), `MAX_DECODE_QUERY_LEN = 1` (`qsa.rs:77`); GDN and PLE know only one token per decode request. The scheduler can already accept several tokens per output; placeholders for drafts are missing. (Since building block 4 it plans with drafts, FINDINGS-PHASE6 §10. Since building block 5, GDN, PLE and QSA compute with eight tokens per request, FINDINGS-PHASE6 §11.)
+- **To be built:** draft model and speculator (present since building block 6, FINDINGS-PHASE6 §12), rejection sampler (present since building block 7, FINDINGS-PHASE6 §13), draft KV with sliding window (layout and block manager present since building block 3, FINDINGS-PHASE6 §9), copying the states afterwards (present since building block 5, FINDINGS-PHASE6 §11), the output fields and counters for spec decode (present since building block 8, FINDINGS-PHASE6 §14).
+- **Graphs:** There is no binding in `vllm-sys` (present since building block 2, FINDINGS-PHASE6 §8). Today the forward cannot tolerate a capture:
+  - It reads the N-gram rows from the host in the middle (`vllm-model/src/ngram.rs:270-288`).
+  - Inputs and metadata are created at new addresses in every step (`Tensor::from_slice`, `runner.rs:1060-1081`).
+  - When memory runs short, the shim empties the allocator cache and tries again (`shim.cpp:271-279`); that is not possible during a capture. (Since building block 2 the error comes back there instead.)
+- **Waiting costs cores:** Both rank processes occupy one core each permanently. At 440 tokens/s that would be about 4.5 ms of CPU per token (own calculation). The target is half of the reference, that is, 3.52 ms.
+- **Kernel recipes:** Only 1×1M has recipes for the four modes with DFlash2 (297 specializations). The other five routes have only `parity`, and there are no Humming tables for any of the four modes. On two cards, 21 combinations of route and mode are allowed (five FP8-KV routes with four modes each, NVFP4 KV with `fast`); 17 of them need a new recording. (State of the plan. Since building block 1, all 21 combinations have recipes, kernels and tables, FINDINGS-PHASE6 §5.)
 
-## 4. Paritätsreferenz
+## 4. Parity reference
 
-- **Referenz ist dieselbe Route im selben Modus mit DFlash2** (Abweichung A2). Bitgleich vergleichbar ist nur Spec-Decode gegen Spec-Decode: Mit 8 statt 1 Zeile ändern sich GEMM-Formen und Kernel.
-- **Bis 2 048 Token Kontext:** gleiche Token und bitgleiche Logprobs unter Greedy, dazu gleiche angenommene Drafts je Schritt. Mit einer Anfrage zur Zeit wiederholt sich die Referenz in allen vier Modi selbst (BEFUND-PHASE6 §3.1), INT4 ausgenommen.
-- **Darüber:** Wiedergabe mit der Blockauswahl der Referenz und Streuung nach A6. Das geht in allen vier Modi: Die Sonde zeichnet die Auswahl auch in CUDA-Graphen auf (BEFUND-PHASE6 §2).
-- **Gesampelt:** exakt nur mit Seed, wie in Phase 3 entschieden. Mit Seed liefert auch die Referenz andere Token als ohne Draft.
-- **Mehrere Anfragen zugleich:** Mit DFlash2 streut dort auch, was kurz ist, sobald eine lange Anfrage mitläuft. Mit nachgespielter Blockauswahl ist die Referenz bitgleich (BEFUND-PHASE6 §3.4). Solche Läufe vergleiche ich deshalb im Ganzen mit Wiedergabe, und zwar exakt und bei jeder Länge. Dazu kommt ein Lauf nur mit kurzen Anfragen, exakt und ohne Eingriff (Entscheidung zu Frage 9).
-- **Blockzahl:** fest auf beiden Seiten, wie in Phase 5; Werte in BEFUND-PHASE6 §6. Die Startprüfung ist in diesen Läufen auf beiden Seiten abgeschaltet (Entscheidung zu Frage 8).
+- **The reference is the same route in the same mode with DFlash2** (deviation A2). Only spec decode against spec decode can be compared bitwise: with 8 instead of 1 row, GEMM shapes and kernels change.
+- **Up to 2 048 tokens of context:** equal tokens and bitwise equal logprobs under greedy, plus equal accepted drafts per step. With one request at a time, the reference repeats itself in all four modes (FINDINGS-PHASE6 §3.1), INT4 excepted.
+- **Above that:** replay with the block selection of the reference and spread according to A6. This works in all four modes: the probe records the selection in CUDA graphs too (FINDINGS-PHASE6 §2).
+- **Sampled:** exact only with a seed, as decided in phase 3. With a seed, the reference also gives different tokens than without a draft.
+- **Several requests at once:** With DFlash2, even short ones spread there as soon as a long request runs alongside. With replayed block selection the reference is bitwise equal (FINDINGS-PHASE6 §3.4). I therefore compare such runs as a whole with replay, exactly and at every length. In addition there is a run with short requests only, exact and without intervention (decision on question 9).
+- **Block count:** fixed on both sides, as in phase 5; values in FINDINGS-PHASE6 §6. The startup check is switched off on both sides in these runs (decision on question 8).
 
-Tiefe je Route und Modus (Entscheidung zu Frage 3):
+Depth per route and mode (decision on question 3):
 
 | Route | `safe` | `fast` | `normal` | `aggressive` |
 |---|---|---|---|---|
-| 1×1M | voll | voll | voll | voll |
-| 2×524K, 3×300K | kurz | voll | kurz | kurz |
-| 4×262K | voll | voll | voll | voll |
-| INT4 1×420K | kurz | voll | kurz | kurz |
-| NVFP4-KV 1×208K | nicht zugelassen | voll | nicht zugelassen | nicht zugelassen |
+| 1×1M | full | full | full | full |
+| 2×524K, 3×300K | short | full | short | short |
+| 4×262K | full | full | full | full |
+| INT4 1×420K | short | full | short | short |
+| NVFP4-KV 1×208K | not allowed | full | not allowed | not allowed |
 
-- *Voll* ist der Satz aus Phase 5: 50 Prompts, Sampling mit Seed, die Einzelanfragen über HTTP, mehrere Anfragen zugleich, wo das Profil sie zulässt, und die Bild-Chats.
-- *Kurz* sind die Prompts bis 2 048 Token und, wo möglich, ein Lauf mit mehreren Anfragen zugleich.
+- *Full* is the set from phase 5: 50 prompts, sampling with seed, the single requests over HTTP, several requests at once where the profile allows it, and the image chats.
+- *Short* is the prompts up to 2 048 tokens and, where possible, one run with several requests at once.
 
-## 5. Was auf ki-rig geht
+## 5. What works on ki-rig
 
-- Alles für zwei Karten. Beide GPUs müssen frei sein, llama-swap bleibt dafür aus.
-- Mitschnitte, Goldens und Paritätsläufe brauchen kein 260-W-Fenster. Die Benchmarks in Baustein 18 brauchen es und starten nur nach Freigabe.
-- Echtes TP4 geht nicht. Es bleibt bei Goldens und der Simulation aus Phase 4 (Entscheidung zu Frage 4).
+- Everything for two cards. Both GPUs must be free; llama-swap stays off for this.
+- Recordings, goldens and parity runs need no 260 W window. The benchmarks in building block 18 need it and start only after approval.
+- Real TP4 is not possible. It stays with goldens and the simulation from phase 4 (decision on question 4).
 
-## 6. Bausteine
+## 6. Building blocks
 
-**Teil A – DFlash2 ohne Graphen (`safe`)**
+**Part A – DFlash2 without graphs (`safe`)**
 
-1. **Inventur:** Zeilenangaben dieses Plans nachprüfen. Wiederholt sich die Referenz mit DFlash2 selbst, je Modus? Hooks für Drafts, angenommene Token und Blockauswahl, auch im Graphen. Mitschnitte der 17 fehlenden Kombinationen, daraus Rezepte, AOT-Kernel und Humming-Tabellen; für 1×1M nur die Tabellen. Feste Blockzahl für die Paritätsläufe. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md); die zwei Entscheidungen daraus stehen in Abschnitt 9.
-2. **Probe zu den Graphen:** Anbindung von `CUDAGraph` in `vllm-sys` mit Pool und eigenem Stream. Ein kleiner Test auf zwei Rängen nimmt Triton-Kernel, cuBLAS und Custom-All-Reduce auf und spielt sie ab, mit und ohne erweiterbare Segmente. Das kommt früh, weil es entscheidet, wie Teil B aussieht (Risiko 2). **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §8: Pool der Graphen in einfachen Segmenten, Eingaben des All-Reduce direkt gelesen wie in der Referenz.
-3. **KV-Layout und Block-Manager:** 2 304er-Blöcke, 12er-Ring, 7 Zusatzblöcke je Zustandsgruppe, Draft-Gruppe mit gleitendem Fenster und Präfix-Caching. Goldens: der Manager der Referenz auf der CPU, wie in Phase 5. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §9.
-4. **Scheduler:** Platzhalter für Drafts, Rücknahme, Auffüllen auf 8, Verdrängung mit Ausgabe im Flug, Schwelle 2 560. Goldens: Schrittfolgen des Schedulers der Referenz mit vorgegebenen Annahmen. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §10.
-5. **Zielmodell mit 8 Token je Anfrage:** GDN, PLE, QSA und Indexer; Zustandsslots und Nachkopie über Blockgrenzen, mit einem gezielten Test dafür; Ausgabe der fünf Zwischenzustände. **Erledigt am 2026-12-24**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §11.
-6. **Draft-Modell:** Gewichte, SM75-Variante, Attention mit gleitendem Fenster, Kontext-K/V, Kandidaten und Pfadwahl. Goldens je Modul. **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §12.
-7. **Rejection-Sampler:** alle Sampling-Parameter, die der Port heute kennt, je Zeile mit Draft-Präfix; Logprobs für mehrere Token je Schritt. **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §13.
-8. **Runner, Engine und Frontend:** Zähler auf der GPU, Drafts ohne Umweg über den Host, mehrere Token je Schritt bis zum Detokenizer, HTTP 400 für `min_p` und `logit_bias`, Zähler in `/metrics` und `metrics.speculative_decoding` in der Antwort. Dazu die Startprüfung bei mehreren Anfragen (Entscheidung zu Frage 8). **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §14.
-9. **Parität in `safe`** nach §4. **Erledigt am 2026-12-25**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §15.
+1. **Inventory:** Verify the line references of this plan. Does the reference with DFlash2 repeat itself, per mode? Hooks for drafts, accepted tokens and block selection, also in the graph. Recordings of the 17 missing combinations, and from them recipes, AOT kernels and Humming tables; for 1×1M only the tables. Fixed block count for the parity runs. **Done on 2026-12-24**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md); the two decisions resulting from it are in section 9.
+2. **Probe on the graphs:** Binding of `CUDAGraph` in `vllm-sys` with pool and own stream. A small test on two ranks captures Triton kernels, cuBLAS and custom all-reduce and replays them, with and without expandable segments. This comes early because it decides what part B looks like (risk 2). **Done on 2026-12-24**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §8: the graphs' pool in plain segments, inputs of the all-reduce read directly as in the reference.
+3. **KV layout and block manager:** blocks of 2 304, ring of 12, 7 additional blocks per state group, draft group with sliding window and prefix caching. Goldens: the reference's manager on the CPU, as in phase 5. **Done on 2026-12-24**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §9.
+4. **Scheduler:** placeholders for drafts, rollback, padding to 8, preemption with output in flight, threshold 2 560. Goldens: step sequences of the reference's scheduler with prescribed acceptances. **Done on 2026-12-24**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §10.
+5. **Target model with 8 tokens per request:** GDN, PLE, QSA and indexer; state slots and copying afterwards across block boundaries, with a targeted test for it; output of the five intermediate states. **Done on 2026-12-24**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §11.
+6. **Draft model:** weights, SM75 variant, attention with sliding window, context K/V, candidates and path choice. Goldens per module. **Done on 2026-12-25**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §12.
+7. **Rejection sampler:** all sampling parameters that the port knows today, per row with draft prefix; logprobs for several tokens per step. **Done on 2026-12-25**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §13.
+8. **Runner, engine and frontend:** counter on the GPU, drafts without a detour through the host, several tokens per step up to the detokenizer, HTTP 400 for `min_p` and `logit_bias`, counters in `/metrics` and `metrics.speculative_decoding` in the response. In addition, the startup check with several requests (decision on question 8). **Done on 2026-12-25**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §14.
+9. **Parity in `safe`** according to §4. **Done on 2026-12-25**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15.
 
-**Teil B – `fast`**
+**Part B – `fast`**
 
-10. **Schritt mit festen Adressen:** Eingaben und Metadaten in feste Puffer, N-Gramm-Zeilen und Einbettung vor den Forward. Ohne Graphen gebaut und gegen Teil A bitgleich geprüft. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §16.
-11. **Volle Graphen** für Ziel und Draft: Aufwärmen, Aufnahme je Anfragezahl, Auswahl je Schritt, Teilung des Kontextschritts wie in §2.5, Graph-Speicher in der Blockzahl. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §17.
-12. **Prefill-Wege:** kurzer Prefill für FP8- und NVFP4-KV, WMMA-Attention, cuBLAS-Indexer mit Teilung über die Ränge, HC-Sequenzparallelität. Goldens je Weg. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §18.
-13. **All-Reduce über PCIe-IPC** samt Tuning beim Start. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §19.
-14. **Warten ohne Dauerlast:** blockierende Events statt Spinnen; Latenz und CPU je Token vorher und nachher. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §20.
-15. **Parität in `fast`** auf allen sechs Routen nach §4. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §21.
+10. **Step with fixed addresses:** inputs and metadata into fixed buffers, N-gram rows and embedding before the forward. Built without graphs and checked bitwise against part A. **Done on 2026-12-26**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §16.
+11. **Full graphs** for target and draft: warm-up, capture per request count, selection per step, split of the context step as in §2.5, graph memory in the block count. **Done on 2026-12-26**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §17.
+12. **Prefill paths:** short prefill for FP8 and NVFP4 KV, WMMA attention, cuBLAS indexer with split over the ranks, HC sequence parallelism. Goldens per path. **Done on 2026-12-26**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §18.
+13. **All-reduce over PCIe IPC** including tuning at startup. **Done on 2026-12-26**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §19.
+14. **Waiting without continuous load:** blocking events instead of spinning; latency and CPU per token before and after. **Done on 2026-12-26**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §20.
+15. **Parity in `fast`** on all six routes according to §4. **Done on 2026-12-26**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §21.
 
-**Teil C – `normal` und `aggressive`**
+**Part C – `normal` and `aggressive`**
 
-16. **Unterbrochene Graphen:** Segmente mit Bruchstellen an GDN, QSA und PLE-Faltung, Auffüllen auf die Aufnahmegröße. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §22.
-17. **Parität in `normal` und `aggressive`** nach §4. **Erledigt am 2026-12-26**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §23.
+16. **Interrupted graphs:** segments with break points at GDN, QSA and the PLE convolution, padding to the capture size. **Done on 2026-12-26**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §22.
+17. **Parity in `normal` and `aggressive`** according to §4. **Done on 2026-12-26**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §23.
 
-**Teil D – Abschluss für zwei Karten**
+**Part D – completion for two cards**
 
-18. **Leistungstest und Host-Zielwerte** bei 260 W, nur nach Freigabe. Dazu die bisher nicht gemessenen Größen: kalter Start, Ladezeit von libtorch, Durchsatz mit mehreren Anfragen zugleich. **Erledigt am 2026-12-27**, [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §24. Offen ist ein Zielwert, das erste Token nach einem Bild außerhalb von `fast` (§24.4).
-19. **Doku, Status und Abnahme** je Profil und Modus.
+18. **Benchmark and host targets** at 260 W, only after approval. In addition the quantities not measured so far: cold start, load time of libtorch, throughput with several requests at once. **Done on 2026-12-27**, [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §24. One target is still open, the first token after an image outside `fast` (§24.4).
+19. **Documentation, status and acceptance** per profile and mode.
 
-**Teil E – TP4 mit DCP2** (nach der Abnahme für zwei Karten, nur auf eigenen Wunsch; Entscheidung zu Frage 4)
+**Part E – TP4 with DCP2** (after acceptance for two cards, only at the user's request; decision on question 4)
 
-20. Draft auf vier Rängen, Decode-Teilung des Indexers über das DCP-Paar, die DCP-Zweige der Prefill-Wege, die GDN-Einstellung aus §2.6, Speicheraufteilung der Profile. Belege wie in Phase 4: Goldens und ein simulierter Lauf.
+20. Draft on four ranks, decode split of the indexer over the DCP pair, the DCP branches of the prefill paths, the GDN setting from §2.6, memory partitioning of the profiles. Evidence as in phase 4: goldens and a simulated run.
 
-## 7. Abnahme
+## 7. Acceptance
 
-- `cargo clippy -- -D warnings`, `cargo fmt --check` und `cargo test` sind grün. Kein `todo!`, `unimplemented!` oder Stub.
-- **Block-Manager und Scheduler:** Schrittfolgen gleich den Goldens der Referenz, mit Annahmen, Ablehnungen, Verdrängung und Präfix-Treffern.
-- **Parität je Modus** nach §4: bis 2 048 Token gleiche Token, bitgleiche Logprobs und gleiche Annahmen je Schritt; darüber Wiedergabe und Streuung nach A6. Mit mehreren Anfragen zugleich gilt die Entscheidung zu Frage 9, für INT4 bei jeder Länge die Streuung der Referenz (Entscheidung zu Frage 6).
-- **Graph gegen eager im Port:** bei gleichen Formen bitgleich.
-- **HTTP:** Antworten gleich bis auf IDs, Zeitstempel und Messwerte; `profile_request.py` besteht unverändert.
-- **Host-Zielwerte** aus [PHASENPLAN.md](PHASENPLAN.md), der Durchsatz nach der Entscheidung zu Frage 5. Was nicht erreicht wird, dokumentiere ich mit Messwerten und frage nach.
-- **Kombinationen ohne Rezept** weist der Server beim Start mit einer klaren Meldung ab, ebenso Starts mit zu kleinem KV-Cache (Entscheidung zu Frage 8).
+- `cargo clippy -- -D warnings`, `cargo fmt --check` and `cargo test` are green. No `todo!`, `unimplemented!` or stub.
+- **Block manager and scheduler:** step sequences equal to the goldens of the reference, with acceptances, rejections, preemption and prefix hits.
+- **Parity per mode** according to §4: up to 2 048 tokens equal tokens, bitwise equal logprobs and equal acceptances per step; above that replay and spread according to A6. With several requests at once the decision on question 9 applies, for INT4 at every length the spread of the reference (decision on question 6).
+- **Graph against eager in the port:** bitwise equal for equal shapes.
+- **HTTP:** responses equal except for IDs, timestamps and measured values; `profile_request.py` passes unchanged.
+- **Host targets** from [PHASE-PLAN.md](PHASE-PLAN.md), throughput according to the decision on question 5. Whatever is not reached, I document with measurements and ask.
+- **Combinations without a recipe** are rejected by the server at startup with a clear message, as are starts with a KV cache that is too small (decision on question 8).
 
-## 8. Risiken
+## 8. Risks
 
-1. **Die Referenz wiederholt sich mit DFlash2 womöglich nicht.** Eine abweichende Annahme verschiebt alle folgenden Schritte. Gemessen in Baustein 1: Mit einer Anfrage zur Zeit tritt das nicht ein, mit mehreren schon (§4).
-2. **Erweiterbare Segmente gegen Graph-Puffer.** Der Server schaltet sie seit Phase 5 ein, um den Speicherrand zu schließen. Direkt teilen lassen sich solche Puffer zwischen den Karten vermutlich nicht. Auswege: Segmente nur für den Graph-Pool abschalten, oder in den registrierten Puffer kopieren wie die Referenz in solchen Fällen. Baustein 2 misst beides. Kostet jeder Ausweg spürbar Durchsatz oder KV-Blöcke, halte ich an und frage. **Geklärt in Baustein 2:** Ein Graph-Pool in einfachen Segmenten kostet keine messbare Zeit und in der Probe weniger als einen KV-Block; Kopieren kostet rund 0,15 ms je Schritt.
-3. **Stille Fehler in den Zuständen.** Ein falscher Slot nach einer Teilannahme verdirbt GDN oder PLE, ohne dass etwas abbricht. Blockgrenzen trifft es selten, deshalb der gezielte Test in Baustein 5.
-4. **Obergrenze gegen echte Zählung:** Scheduler und GPU zählen verschieden, bis das Ergebnis zurück ist. Verdrängung in diesem Fenster ist der schwierigste Fall.
-5. **Eingefrorene Entscheidungen:** Jede Verzweigung im Host-Code, die von Daten abhängt, steht nach der Aufnahme fest. Späte Modul-Ladevorgänge während der Aufnahme können hängen, wie in Phase 2. In der Probe von Baustein 2 trat das nicht ein (BEFUND-PHASE6 §8.4).
-6. **Gleichstände im Top-16** hängen an der Reihenfolge, zweimal hintereinander.
-7. **Durchsatzziele:** Mit denselben Kerneln ist höchstens das 1,09-Fache im Decode und das 1,1-Fache im Prefill drin. Der Port muss fast jeden Verlust am Host vermeiden, um „≥ Referenz“ zu erreichen.
-8. **Umfang der Mitschnitte:** Fehlt eine Kernel-Variante, etwa bei gemischten Schritten mit vier Anfragen, fällt das erst im Lauf auf. Der Server meldet sie dann, statt falsch zu rechnen.
+1. **The reference may not repeat itself with DFlash2.** One deviating acceptance shifts all following steps. Measured in building block 1: with one request at a time this does not happen, with several it does (§4).
+2. **Expandable segments against graph buffers.** The server has switched them on since phase 5 to close the memory margin. Such buffers presumably cannot be shared directly between the cards. Ways out: switch the segments off only for the graph pool, or copy into the registered buffer as the reference does in such cases. Building block 2 measures both. If every way out costs noticeable throughput or KV blocks, I stop and ask. **Resolved in building block 2:** A graph pool in plain segments costs no measurable time and in the probe less than one KV block; copying costs about 0.15 ms per step.
+3. **Silent errors in the states.** A wrong slot after a partial acceptance corrupts GDN or PLE without anything aborting. It rarely hits block boundaries, hence the targeted test in building block 5.
+4. **Upper bound against real count:** Scheduler and GPU count differently until the result is back. Preemption in this window is the hardest case.
+5. **Frozen decisions:** Every branch in the host code that depends on data is fixed after the capture. Late module loads during the capture can hang, as in phase 2. This did not happen in the probe of building block 2 (FINDINGS-PHASE6 §8.4).
+6. **Ties in the top-16** depend on the order, twice in succession.
+7. **Throughput targets:** With the same kernels, at most 1.09 times is possible in decode and 1.1 times in prefill. The port has to avoid almost every loss on the host to reach "≥ reference".
+8. **Scope of the recordings:** If a kernel variant is missing, for example with mixed steps with four requests, this shows up only in the run. The server then reports it instead of computing wrongly.
 
-## 9. Freigabefragen und Entscheidungen
+## 9. Approval questions and decisions
 
-Der Nutzer hat am 2026-12-23 alle sieben Fragen wie vorgeschlagen entschieden:
+On 2026-12-23 the user decided all seven questions as proposed:
 
-- **Zu 1:** Teil A, dann B, C und D. DFlash2 wird zuerst in `safe` bitgleich.
-- **Zu 2:** Referenz ist dieselbe Route im selben Modus mit DFlash2. Bis 2 048 Token exakt, darüber A6. Wiederholt sich die Referenz in einem Modus nicht, halte ich nach Baustein 1 an und lege die Messwerte vor.
-- **Zu 3:** Tiefe nach der Tabelle in §4, mit allen 17 Mitschnitten.
-- **Zu 4:** TP4 mit DCP2 ist Teil E nach der Abnahme für zwei Karten. Ob er gebaut wird, entscheidet der Nutzer dann.
-- **Zu 5:** Port und Referenz werden am selben Tag abwechselnd gemessen, je mindestens drei Läufe. Das Durchsatzziel ist erreicht, wenn der Median des Ports höchstens 1 % unter dem der Referenz liegt, je Route in `fast`.
-- **Zu 6:** Für INT4 sind `GPU_UTIL` 0,95 in den Paritätsläufen und die Streuung der Referenz als Kriterium bei jeder Länge bestätigt. Damit entfällt der Vorbehalt aus Phase 3 und 5.
-- **Zu 7:** Branch `rust-port/phase6-spec-decode`, ab `1b3e5a207e`, dem Abschluss von Phase 5 (`1cbbbc9f99`) plus diesem Planentwurf. Jeder Baustein startet auf ausdrücklichen Wunsch. Seit dem 2026-12-26 laufen die Bausteine auf Wunsch ohne diese Rückfrage weiter; der Leistungstest (Baustein 18) und Teil E brauchen weiter eine eigene Freigabe.
+- **On 1:** Part A, then B, C and D. DFlash2 first becomes bitwise equal in `safe`.
+- **On 2:** The reference is the same route in the same mode with DFlash2. Exact up to 2 048 tokens, A6 above that. If the reference does not repeat itself in a mode, I stop after building block 1 and present the measurements.
+- **On 3:** Depth according to the table in §4, with all 17 recordings.
+- **On 4:** TP4 with DCP2 is part E after acceptance for two cards. The user decides then whether it is built.
+- **On 5:** Port and reference are measured alternately on the same day, at least three runs each. The throughput target is reached if the median of the port is at most 1 % below that of the reference, per route in `fast`.
+- **On 6:** For INT4, `GPU_UTIL` 0.95 in the parity runs and the spread of the reference as the criterion at every length are confirmed. This removes the reservation from phase 3 and 5.
+- **On 7:** Branch `rust-port/phase6-spec-decode`, from `1b3e5a207e`, the completion of phase 5 (`1cbbbc9f99`) plus this plan draft. Every building block starts on explicit request. Since 2026-12-26 the building blocks continue on request without this query; the benchmark (building block 18) and part E still need their own approval.
 
-Am 2026-12-24 kamen nach Baustein 1 zwei Entscheidungen dazu, beide wie vorgeschlagen. Vorschläge und Alternativen stehen in [BEFUND-PHASE6.md](BEFUND-PHASE6.md) §7.
+On 2026-12-24, after building block 1, two decisions were added, both as proposed. Proposals and alternatives are in [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §7.
 
-- **Zu 8, Startprüfung:** Mit mehr als einer Anfrage prüft der Port wie der Launcher der Referenz, ob der KV-Cache alle Anfragen in voller Länge fasst. Er rechnet mit seiner eigenen Blockzahl und lehnt den Start ab, wenn sie nicht reicht. Die Paritätsläufe nach der Tabelle in §4 bleiben vollständig. Sie laufen mit fester Blockzahl und abgeschalteter Prüfung.
-- **Zu 9, Parität mit mehreren Anfragen zugleich:** Der ganze Lauf wird mit nachgespielter Blockauswahl exakt verglichen: Schedules, Drafts, Annahmen, Token und Logprobs, bei jeder Länge. Dazu kommt ein Lauf nur mit kurzen Anfragen, exakt und ohne Eingriff. Für eine Anfrage zur Zeit bleibt es bei der Entscheidung zu Frage 2.
+- **On 8, startup check:** With more than one request, the port checks, like the launcher of the reference, whether the KV cache holds all requests at full length. It calculates with its own block count and refuses to start if that is not enough. The parity runs according to the table in §4 stay complete. They run with a fixed block count and the check switched off.
+- **On 9, parity with several requests at once:** The whole run is compared exactly with replayed block selection: schedules, drafts, acceptances, tokens and logprobs, at every length. In addition there is a run with short requests only, exact and without intervention. For one request at a time, the decision on question 2 remains.
 
-Die Fragen 1 bis 7 im Wortlaut:
+Questions 1 to 7 verbatim:
 
-1. **Reihenfolge.** Vorschlag: A, B, C, D wie oben, also zuerst DFlash2 bitgleich in `safe`, dann `fast`, dann die beiden übrigen Modi. Alternative: Graphen zuerst, ohne Draft. Das brächte früher mehr Tempo, aber in einer Einstellung, die kein Profil ausliefert.
-2. **Paritätskriterium.** Vorschlag: wie in §4, also Referenz im selben Modus mit DFlash2, bis 2 048 Token exakt, darüber A6. Wiederholt sich die Referenz in einem Modus nicht, halte ich nach Baustein 1 an und lege die Messwerte vor.
-3. **Tiefe je Route und Modus.** Vorschlag: die Tabelle in §4 mit allen 17 Mitschnitten. Alternative: `normal` und `aggressive` nur auf 1×1M; auf den anderen Routen wiese der Server sie ab.
-4. **TP4 mit DCP2.** Vorschlag: als Teil E nach der Abnahme für zwei Karten. Phase 6 lässt sich dann für zwei Karten abschließen, und du entscheidest danach, ob Teil E ohne Zielhardware noch lohnt. Alternative: gleich mitbauen; das verlängert Teil A und B, ohne dass es sich auf ki-rig prüfen ließe.
-5. **Maßstab für die Durchsatzziele.** Die festen Zahlen stammen vom 19.12. (Prefill 6 545). Dieselbe Referenz kam im Vergleich für Phase 5 auf 6 144. Vorschlag: Port und Referenz am selben Tag abwechselnd messen, je mindestens drei Läufe; das Ziel gilt als erreicht, wenn der Median des Ports höchstens 1 % unter dem der Referenz liegt. Das gilt je Route in `fast`. Alternative: die festen Zahlen.
-6. **INT4, offen seit Phase 3.** Vorschlag: beide Punkte bestätigen. Die Paritätsläufe nutzen `GPU_UTIL` 0,95 statt 0,9685, weil die Referenz mit dem Profilwert auf 2 × 2080 Ti ohne Draft an Speichermangel abbrach. Und weil sie sich dort auch unter 2 048 Token nicht wiederholt, genügt für INT4 bei jeder Länge, dass der Port in ihrer Streuung liegt.
-7. **Branch.** Vorschlag: `rust-port/phase6-spec-decode`, ab dem Commit dieses Entwurfs. Jeder Baustein startet wie bisher auf ausdrücklichen Wunsch.
+1. **Order.** Proposal: A, B, C, D as above, that is, first DFlash2 bitwise equal in `safe`, then `fast`, then the two remaining modes. Alternative: graphs first, without draft. That would bring more speed earlier, but in a setting that no profile ships.
+2. **Parity criterion.** Proposal: as in §4, that is, reference in the same mode with DFlash2, exact up to 2 048 tokens, A6 above that. If the reference does not repeat itself in a mode, I stop after building block 1 and present the measurements.
+3. **Depth per route and mode.** Proposal: the table in §4 with all 17 recordings. Alternative: `normal` and `aggressive` only on 1×1M; on the other routes the server would reject them.
+4. **TP4 with DCP2.** Proposal: as part E after acceptance for two cards. Phase 6 can then be completed for two cards, and you decide afterwards whether part E is still worthwhile without target hardware. Alternative: build it right away; that extends part A and B without any way to check it on ki-rig.
+5. **Yardstick for the throughput targets.** The fixed numbers date from 19.12. (prefill 6 545). The same reference reached 6 144 in the comparison for phase 5. Proposal: measure port and reference alternately on the same day, at least three runs each; the target counts as reached if the median of the port is at most 1 % below that of the reference. This applies per route in `fast`. Alternative: the fixed numbers.
+6. **INT4, open since phase 3.** Proposal: confirm both points. The parity runs use `GPU_UTIL` 0.95 instead of 0.9685 because the reference with the profile value on 2 × 2080 Ti without draft aborted out of memory. And because it does not repeat itself there even below 2 048 tokens, for INT4 it is enough at every length that the port lies within its spread.
+7. **Branch.** Proposal: `rust-port/phase6-spec-decode`, from the commit of this draft. Every building block starts, as before, on explicit request.

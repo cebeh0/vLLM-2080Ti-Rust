@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The images of a request, after the reference's `vllm/multimodal/media` and
-//! the image processor of the checkpoint (Phase 5, Baustein 12).
+//! the image processor of the checkpoint (Phase 5, building block 12).
 //!
 //! The reference reads images with Pillow. Its pixels are the ones the model
 //! sees, so [`image`] follows Pillow's readers and the libraries they use

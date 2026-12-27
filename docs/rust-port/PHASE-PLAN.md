@@ -1,0 +1,142 @@
+<!--
+SPDX-License-Identifier: Apache-2.0
+Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+based on upstream vLLM (github.com/vllm-project/vllm, Apache-2.0).
+-->
+
+# Phase plan (approved on 2026-12-19)
+
+As of: 2026-12-19. Basis: [INVENTORY.md](INVENTORY.md), [ARCHITECTURE.md](ARCHITECTURE.md),
+[BASELINE.md](BASELINE.md). The plan follows the phases of the assignment. Where the measurement does not
+allow a phase in that form, the deviation is justified and marked as a question for approval.
+
+## Deviations from the assignment that the findings force
+
+| # | Assignment | Finding | Proposal |
+|---|---|---|---|
+| A1 | Phase 2: single GPU, greedy | Qwen4-35B-A3B NVFP4 occupies 12.85 GiB per GPU at TP2 (target plus draft), together about 25.7 GiB. That does not fit on a 22 GB card. There is no smaller Qwen4 variant in the profiles; other model families are out of scope | **Phase 2 runs directly with TP2 on both cards.** TP4/DCP2 stays Phase 4 |
+| A2 | Parity with the reference in Phase 2, spec decode only in Phase 6 | The validated route uses DFlash2 (n=7). With spec decode the target model checks 8 tokens per forward. Other GEMM shapes mean other cuBLAS algorithms, so logits and with them tokens can differ | **Parity reference for Phase 2–5:** the same route in the same image, without spec decode, in mode `safe` (eager). From Phase 6 the reference is the validated route with DFlash2 in the respective mode. The derived reference is not a validated route and is not listed as one |
+| A3 | Host targets after `nsys` | `nsys`/`ncu` are missing in the image and on the host. It was measured with the Torch profiler (CUPTI) and `/proc` | Targets below from this measurement. A follow-up measurement with `nsys` is optional and needs an installation on `ki-rig` |
+| A4 | Precompile or rewrite Triton kernels per kernel | Two fork kernels have the context length as `constexpr` (up to 4096 variants) | Precompile with enumeration; rewrite only after a separate approval per kernel |
+| A5 | No Python runtime dependency | The ahead-of-time build of the Triton and Humming kernels needs Python, Triton 3.8.0 and NVRTC 13.0 | Python only as a **build** dependency (container build), not at runtime |
+| A6 | Phase 2: token IDs exact over 50 prompts | The parity reference is bitwise equal against itself only up to 2 048 tokens of context. Above that, `torch.ops._C.persistent_topk` selects the QSA blocks non-deterministically on SM75. With a fixed selection it is bitwise equal over all 50 prompts ([FINDINGS-PHASE2.md](FINDINGS-PHASE2.md), section 1) | **Chosen on 2026-12-19 (option A):** up to 2 048 tokens of context the criterion stays unchanged. Above that a replay test per module with the recorded block selection of the reference checks, plus an end-to-end comparison against the measured spread of reference against reference. Reference and port keep `persistent_topk`. **INT4 (decided on 2026-12-23):** the spread applies at every length, because the reference does not repeat itself there even below 2 048 tokens |
+
+## Host targets (proposal)
+
+The basis is the reference `fast` on `ki-rig` at 260 W (run `r1-baseline-fast`). The targets apply per route and mode. For throughput, the yardstick since 2026-12-23 is the reference of the same day, measured alternately, with at most 1 % distance in the median ([PLAN-PHASE6.md](PLAN-PHASE6.md) §9, question 5).
+
+`ki-rig` stays at 16 GB RAM (15 GiB usable, decision of 2026-12-19). The numbers below therefore apply to this hardware. Addendum of 2026-12-27: since the evening of 2026-12-19 it has been 64 GB. Port and reference have been measured anew on it, including the cold start without trace, and the comparison with the targets is in [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §24.
+
+| Quantity | Reference | Target |
+|---|---|---|
+| Decode tok/s (4K/128, 32K/512) | 416.5 / 408.8 | ≥ reference |
+| Prefill tok/s (4K/128, 32K/512) | 6 545 / 5 769 | ≥ reference |
+| TTFT text (4K) | 0.626 s | ≤ reference |
+| TTFT image (448 × 224) | 0.406 s (`r1`) / 0.532 s (`r6`), n = 1 per run | ≤ 0.8 × reference, measured as the median over several repetitions of both sides |
+| Server CPU per generated token (128/2048) | 7.04 ms (≈ 3 cores permanently busy) | ≤ 0.5 × reference |
+| Startup time to `/health`, warm cache | 167 s | ≤ 0.8 × reference |
+| Startup time to `/health`, cold cache | 387 s (measured only with Python trace, run `r2`; measure anew without trace) | equal to the warm value, because there is no JIT |
+| KV capacity at `gpu_memory_utilization 0.95` | 1 130 528 tokens | ≥ reference |
+| VRAM peak per GPU | 21 380 MiB | ≤ reference |
+| Host RAM (RSS), sum of all server processes | 5 934 MiB in operation, 12 273 MiB sum of the individual peaks (run `r6`) | ≤ reference |
+
+Upper bound for throughput gains with the same kernels, measured:
+- Decode ≈ 1.09×
+- Prefill ≤ 1.1×
+
+Targets above that cannot be reached without other kernels and are therefore not part of the plan.
+
+## Phases
+
+Every phase ends green:
+- `cargo clippy -- -D warnings`, `cargo fmt --check`, `cargo test`
+- no `todo!`/`unimplemented!`/stub
+- proof of parity or benchmark with the same scripts as the reference
+
+There are small commits per work step on a branch of its own.
+
+### Phase 1 – foundation: workspace, build, FFI
+
+- Cargo workspace under `rust/`, crates as in [ARCHITECTURE.md](ARCHITECTURE.md) section 4.
+- `vllm-sys`: `build.rs` calls CMake. It links against libtorch 2.14.0+cu130 from the reference wheel.
+- **Loaded from the image**, not rebuilt (decision of 2026-12-19): vLLM `_C` and `_moe_C` (including custom all-reduce) as well as the Humming launcher.
+  - These libraries need no Python. Their only Python symbol `PyModule_Create2` is never called.
+  - The kernels are thus bitwise equal to the reference.
+- Also loaded from the image (clarification of 2026-12-19, after checking the symbol tables): the fork libraries `qwen4_sm75_qsa_wmma`, `qwen4_sm75_dcp_direct_fp32` and `_vllm_sm75_nvfp4_marlin`. They register their operators via `TORCH_LIBRARY` and have not a single Python symbol.
+- Built from source are:
+  - Fork extensions GDN (`gdn_checkpoints.cu`) and QSA paged (`qsa_sm75_paged.cu`), without pybind block. Only these two image versions are pybind11 modules and need Python.
+  - FlashInfer 0.7.3 modules `norm`, `sampling`, `topk`, `pcie_ipc_comm` as AOT
+  - Cubin loader via the driver API
+- NCCL comes as `libnccl.so.2` from the image.
+- `kernels-aot`: build recipe for all Triton variants of the route (variant space enumerated per kernel) and the Humming cubins, with manifest.
+- Proofs:
+  - SHA-256 of the loaded image libraries equal to the files in the image
+  - Machine code comparison of the self-built libraries against those of the image. The image contains no `nvdisasm`, so `cuobjdump -sass` does not work. Instead, the cubins extracted with `cuobjdump -xelf` are compared byte by byte.
+  - Cubin hashes against the Triton and Humming caches of the reference
+  - Load test of all kernels from a Rust test binary
+- Output: list of the Triton kernels that cannot be precompiled completely, with size and time measurement → **approval** per kernel.
+
+### Phase 2 – greedy with TP2, eager (deviation A1, A2, A6)
+
+Completed on 2026-12-20. Result, deviation in the replay test and carry-over into later phases: [FINDINGS-PHASE2.md](FINDINGS-PHASE2.md), section 8.
+
+- Loader (safetensors NVFP4/FP8 with the same reshaping as the reference), Qwen4 forward in Rust: GDN, QSA, HC, MoE/Humming, PLE/Engram with `disk_offload`, without draft for now.
+- TP2 via custom all-reduce, FlashInfer PCIe IPC and NCCL as in the reference.
+- Parity over 50 prompts against the derived reference (`safe`, without spec decode, without prefix caching):
+  - Up to 2 048 tokens of context: token IDs exact under greedy, logits within the FP16 tolerance
+  - Above that (A6): replay test per module with the recorded block selection, exact against the module outputs of the reference; end to end not differing more than reference against reference
+- First: check reference against reference (determinism). If the reference differs from itself, I stop and document it. Checked on 2026-12-19, result and decision in [FINDINGS-PHASE2.md](FINDINGS-PHASE2.md), section 1.
+
+### Phase 3 – sampling, KV variants, quant routes
+
+Completed on 2026-12-21. Result, open confirmations and carry-over into later phases: [FINDINGS-PHASE3.md](FINDINGS-PHASE3.md), section 8.
+
+- Sampling parameters and stop criteria as in the reference, including the Gumbel/top-k/top-p kernel path.
+- FP8 KV (this route). Built, but validated only where the hardware is present:
+  - NVFP4 KV (2 × T10)
+  - INT4 W4A16 (2 × T10)
+  - FP8 weights (4 × T10)
+- Routes without target hardware keep the status "not validated".
+
+### Phase 4 – TP4 / DCP2
+
+Completed on 2026-12-21 with the status "built, not validated". Result, open items and carry-over into later phases: [FINDINGS-PHASE4.md](FINDINGS-PHASE4.md), section 10.
+
+Plan approved on 2026-12-21: [PLAN-PHASE4.md](PLAN-PHASE4.md). Without four GPUs, building blocks 1 to 8 and 10 are built; building block 9 (parity on 4 × T10) follows with the hardware. Findings: [FINDINGS-PHASE4.md](FINDINGS-PHASE4.md). State per profile, across all phases: [STATUS.md](STATUS.md).
+
+- Only with access to 4 × T10. Without this hardware the phase is built and listed as "not validated".
+
+### Phase 5 – scheduler and HTTP server
+
+Completed on 2026-12-23; the reservation for INT4 has been lifted since 2026-12-23 ([PLAN-PHASE6.md](PLAN-PHASE6.md) §9, question 6). Result and open items: [FINDINGS-PHASE5.md](FINDINGS-PHASE5.md), section 24; criteria and carry-over into later phases: section 22.
+
+Plan approved on 2026-12-21, with all proposals: [PLAN-PHASE5.md](PLAN-PHASE5.md). Part A (engine), part B (text frontend), part C (images and vision tower). Findings: [FINDINGS-PHASE5.md](FINDINGS-PHASE5.md).
+
+- Continuous batching, KV block manager with prefix caching and GDN state cache (`align`), `max_num_seqs`/`max_num_batched_tokens` from the profiles.
+- OpenAI server (tokio/axum) based on `vllm-frontend-rs`, Qwen4 parser, image preprocessing pixel-identical to PIL.
+- Benchmarks with `tools/profile_request.py` (method of the launcher).
+
+### Phase 6 – spec decode, CUDA graphs, start modes
+
+Plan approved on 2026-12-23, with all proposals: [PLAN-PHASE6.md](PLAN-PHASE6.md). Part A (DFlash2 in `safe`), part B (`fast`), part C (`normal`, `aggressive`), part D (wrap-up for two cards), part E (TP4 with DCP2, only at the user's request). Findings: [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), part A (building blocks 1 to 9) and building blocks 10 to 14 and 16 are done.
+
+- DFlash2 (n=7), graphs via `at::cuda::CUDAGraph`:
+  - `fast`: FULL_DECODE_ONLY
+  - `normal`: PIECEWISE
+  - `aggressive`: FULL_AND_PIECEWISE (upstream default)
+  - `safe`: eager
+- Parity and throughput against the validated route per mode.
+- Demonstrate the host targets.
+
+### Phase 7 – launcher, profiles, documentation
+
+- Launcher with `MODEL_DIR`, `PROFILE`, `MODE`, `GPU_DEVICES`, `TP_SIZE`, `NON_INTERACTIVE`. Reads `profiles/` unchanged.
+- Documentation in English only (decided on 2026-12-27; the port has no Simplified Chinese versions). Benchmark numbers with model, KV, MTP, context and method.
+
+## Questions for approval
+
+1. Tensor layer (a): libtorch 2.14.0+cu130 via our own C ABI layer, no tch-rs, no cudarc.
+2. Deviations A1–A5, in particular the derived parity reference without spec decode for Phase 2–5.
+3. Host targets as proposed.
+4. Procedure for runtime kernels: ahead-of-time build with the reference compiler; rewrite only after individual approval.
+5. Frontend: reuse `vllm-frontend-rs` from upstream, port the Qwen4 parser.

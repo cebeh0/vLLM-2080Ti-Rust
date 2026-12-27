@@ -253,7 +253,7 @@ fn replay(route: &str, cfg: &Json, path: &Path) -> Tally {
                     .append_output_token_ids(&tokens);
                 continue;
             }
-            // The scheduler's own steps and statistics (Baustein 4).
+            // The scheduler's own steps and statistics (building block 4).
             "schedule" | "finished" | "record_prefix_cache_stats" => continue,
             _ => {}
         }

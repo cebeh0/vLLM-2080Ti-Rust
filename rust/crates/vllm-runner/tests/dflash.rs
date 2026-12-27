@@ -2,7 +2,7 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The DFlash2 draft model (Phase 6, Baustein 6) on both ranks against tape
+//! The DFlash2 draft model (Phase 6, building block 6) on both ranks against tape
 //! runs of `parity/tape_multi.py` with `"draft": true`.
 //!
 //! The target model does not run here: what it left of each step (hidden

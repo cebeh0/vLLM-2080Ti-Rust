@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Tokenizer and chat-encoding goldens (Phase 5, Baustein 7).
+"""Tokenizer and chat-encoding goldens (Phase 5, building block 7).
 
 Everything comes from the reference's own classes on the CPU: the tokenizer
 as `vllm.renderers.renderer_from_config` loads it from the checkpoint, the
@@ -20,7 +20,7 @@ side by side:
 
 A request is validated by the reference's Pydantic model first; the golden
 holds the validated messages and tools, which is what the renderer sees (the
-validation itself belongs to the HTTP server, Baustein 10).
+validation itself belongs to the HTTP server, building block 10).
 
 Test-time only; the Rust runtime does not use Python.
 """

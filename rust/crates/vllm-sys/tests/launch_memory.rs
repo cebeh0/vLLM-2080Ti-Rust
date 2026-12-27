@@ -9,7 +9,7 @@
 //! process.
 //!
 //! The runner met this with `_qsa_sparse_paged_gqa_splitk_kernel`, whose first
-//! launch takes 0.26 GiB (`docs/rust-port/BEFUND-PHASE5.md`, section 23).
+//! launch takes 0.26 GiB (`docs/rust-port/FINDINGS-PHASE5.md`, section 23).
 
 #[path = "common/again.rs"]
 mod again;

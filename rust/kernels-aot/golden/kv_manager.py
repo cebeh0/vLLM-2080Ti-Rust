@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """KV-cache manager goldens: the reference's scheduler and manager, driven on
-the CPU with synthetic requests (Phase 5, Baustein 3).
+the CPU with synthetic requests (Phase 5, building block 3).
 
 The manager's input is the KV-cache config the engine core plans from the
 layers' specs, so this script first builds the reference model as rank 0 of
@@ -31,7 +31,7 @@ and block lists must match.
 Prompts are built from segments (seed, length) with `seg_token`, which the
 Rust test reproduces.
 
-With `--draft` (Phase 6, Baustein 3) the engine runs DFlash2 as the launcher
+With `--draft` (Phase 6, building block 3) the engine runs DFlash2 as the launcher
 starts it: the draft model is built after the target, so its sliding-window
 layers join the plan, the state groups get speculative blocks and the block
 size grows. The fake worker then samples one token more than the drafts it
@@ -715,7 +715,7 @@ def reference_engine(args):
     cache_mode = {"mamba_cache_mode": "align"} if caching else {}
     drafting = {}
     if args.draft:
-        # The launcher's `dflash2/7` (BEFUND-PHASE6).
+        # The launcher's `dflash2/7` (FINDINGS-PHASE6).
         drafting["speculative_config"] = {
             "method": "dflash", "num_speculative_tokens": 7, "model": args.draft,
             "attention_backend": "TRITON_ATTN", "kv_cache_dtype": "float16",

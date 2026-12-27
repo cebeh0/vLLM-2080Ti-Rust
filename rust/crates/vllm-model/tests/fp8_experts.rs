@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The FP8 routed experts against golden data of the reference (Phase 3,
-//! Baustein 11). Without an FP8 checkpoint, `kernels-aot/golden/fp8_moe.py`
+//! building block 11). Without an FP8 checkpoint, `kernels-aot/golden/fp8_moe.py`
 //! runs the reference's FP8 MoE path (`Fp8MoEMethod` on the Humming backend)
 //! on synthetic block-FP8 weights in the shapes of one TP4 rank (the FP8
 //! checkpoint has routes only for 4 x T10, TP4 with DCP2) and records
@@ -12,14 +12,14 @@
 //! dispatch tables are the kernels-aot output `RUSTPORT_AOT_FP8`.
 //!
 //! The conversion must be bit-exact. The output is compared like the INT4
-//! experts of Baustein 10: the w13 GEMM keeps stream-K, whose FP16 partial
+//! experts of building block 10: the w13 GEMM keeps stream-K, whose FP16 partial
 //! sums depend on the order of an expert's rows from `moe_align_block_size`,
 //! so the reference need not reproduce itself bit for bit (the golden run
 //! records a second run's difference); the port must stay within the
 //! relative bound [`EXPERT_TOLERANCE`].
 //!
 //! The slices of the full per-expert tensors for each rank (Phase 4,
-//! Baustein 2) are checked separately: `kernels-aot/golden/fp8_slices.py`
+//! building block 2) are checked separately: `kernels-aot/golden/fp8_slices.py`
 //! loads a synthetic FP8 checkpoint through the reference's
 //! `RoutedExperts.load_weights` as each rank of TP2 and TP4
 //! (`fp8-slices` under `RUSTPORT_GOLDEN_DIR`), and
@@ -40,7 +40,7 @@ use vllm_model::{ops, Runtime, TextConfig, TpRank};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
 
-/// The relative bound of Baustein 10 for expert outputs of a
+/// The relative bound of building block 10 for expert outputs of a
 /// nondeterministic reference: max |port - reference| / max |reference|.
 const EXPERT_TOLERANCE: f32 = 1.0 / 256.0;
 

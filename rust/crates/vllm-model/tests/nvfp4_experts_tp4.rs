@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The NVFP4 routed experts and the shared expert of one TP4 rank against
-//! the reference (Phase 4, Baustein 7). `kernels-aot/golden/nvfp4_moe.py`
+//! the reference (Phase 4, building block 7). `kernels-aot/golden/nvfp4_moe.py`
 //! built the reference model from the NVFP4 checkpoint as a faked rank and
 //! ran the MLP of decoder layer 0 on fixed inputs and routings: the Humming
 //! NVFP4 experts (`forward_modular`) and the FP16 shared expert over cuBLAS.

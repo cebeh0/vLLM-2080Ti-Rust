@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! Decode context parallelism of the QSA attention in mode `safe` (Phase 4,
-//! Baustein 4): the pieces of `Qwen4ExpQSAImpl._forward_qsa_dcp`
+//! building block 4): the pieces of `Qwen4ExpQSAImpl._forward_qsa_dcp`
 //! (`models/qwen4_exp/nvidia/qsa.py`) around the sparse attention.
 //!
 //! - `qsa_localize_dcp_indices` (`nvidia/ops/qsa_dcp.py`) as
@@ -24,10 +24,10 @@
 //! all later ones; the port does the same with [`CpTritonContext`]. The
 //! variants of a rank differ only in whether the rank stride of the
 //! gathered LSE (tokens times heads) is divisible by 16; the golden run
-//! found the reused variant bitwise equal to the fresh one (BEFUND-PHASE4
+//! found the reused variant bitwise equal to the fresh one (FINDINGS-PHASE4
 //! §4). On the server the first call is the startup's warm-up run
 //! ([`CpTritonContext::prime`]), so a layer never compiles another variant
-//! (BEFUND-PHASE4 §8).
+//! (FINDINGS-PHASE4 §8).
 
 use std::cell::RefCell;
 

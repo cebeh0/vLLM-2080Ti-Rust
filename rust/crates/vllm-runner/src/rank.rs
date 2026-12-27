@@ -147,7 +147,7 @@ pub struct RankSetup<'a> {
 }
 
 /// The TP communicator of this rank: NCCL, as in the reference. Ranks that
-/// share a GPU (simulated TP4 on two GPUs, Phase 4, Baustein 8) get the host
+/// share a GPU (simulated TP4 on two GPUs, Phase 4, building block 8) get the host
 /// collectives of a test build with feature `sim-tp`; NCCL refuses two ranks
 /// of one communicator on one GPU.
 fn tp_communicator(group: &ProcessGroup, devices: &[i32]) -> Result<TpCommunicator> {

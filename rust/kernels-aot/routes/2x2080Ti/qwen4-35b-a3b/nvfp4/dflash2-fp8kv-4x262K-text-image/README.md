@@ -1,120 +1,119 @@
-# Kernel-Rezept: 2x2080Ti / qwen4-35b-a3b / nvfp4 / dflash2-fp8kv-4x262K-text-image
+# Kernel recipe: 2x2080Ti / qwen4-35b-a3b / nvfp4 / dflash2-fp8kv-4x262K-text-image
 
-Route: Profil `profiles/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image.env`
+Route: profile `profiles/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image.env`
 
-| Merkmal | Wert |
+| Property | Value |
 |---|---|
-| Parallelität | TP2 |
-| Spekulatives Dekodieren | DFlash2 mit n = 7 |
-| KV-Cache | FP8 |
-| max. Kontext | 262 144 |
-| max. Batch-Tokens | 4096 |
-| max. Sequenzen | 4 |
+| Parallelism | TP2 |
+| Speculative decoding | DFlash2 with n = 7 |
+| KV cache | FP8 |
+| max. context | 262 144 |
+| max. batch tokens | 4096 |
+| max. sequences | 4 |
 
-Die Referenz ist v0.3.5-post8 (Fork-Commit e2682f08c7a4), Image
+The reference is v0.3.5-post8 (fork commit e2682f08c7a4), image
 `vllm-2080ti:0.3.5-post8-vllm0.34.0`.
 
-## Herkunft
+## Origin
 
-Erfasst sind die vier Modi des Launchers mit DFlash2 (Phase 6, Baustein 1) und
-der Modus `parity` (Phase 5, Bausteine 1 und 2). `parity` heißt:
-- Modus `safe` ohne spekulatives Dekodieren (Abweichung A2 in
-  `docs/rust-port/PHASENPLAN.md`);
-- Präfix-Caching wie im Launcher an, mit `--mamba-cache-mode align`
-  (Entscheidung 4 in `docs/rust-port/PLAN-PHASE5.md`);
-- `rust/parity/routes.sh`, Route `fp8kv4x`.
+Captured are the four modes of the launcher with DFlash2 (Phase 6, building
+block 1) and the mode `parity` (Phase 5, building blocks 1 and 2). `parity` means:
+- mode `safe` without speculative decoding (deviation A2 in
+  `docs/rust-port/PHASE-PLAN.md`);
+- prefix caching on as in the launcher, with `--mamba-cache-mode align`
+  (decision 4 in `docs/rust-port/PLAN-PHASE5.md`);
+- `rust/parity/routes.sh`, route `fp8kv4x`.
 
-Mit `align` setzt die Referenz die Blockgröße auf 2 112 Token, mit DFlash2 auf
-2 304. Prefill-Chunks enden dann auf einer Blockgrenze und sind meist einen
-Block statt 4 096 Token lang.
+With `align` the reference sets the block size to 2 112 tokens, with DFlash2
+to 2 304. Prefill chunks then end on a block boundary and are mostly one block
+long instead of 4 096 tokens.
 
-| Lauf | Modus | Anfragen (davon Fehler) |
+| Run | Mode | Requests (of which errors) |
 |---|---|---|
-| c7 (2026-12-21) | `parity`, alle Phasen samt `multi` | 189 (0) |
-| c7b (2026-12-21) | ebenso, mit der ganzen Sampling-Mischung in `multi` | 191 (0) |
-| c13 (2026-12-23) | `fast` mit DFlash2, alle Phasen | 229 (4) |
-| c18 (2026-12-23) | `normal` mit DFlash2, alle Phasen | 229 (4) |
-| c23 (2026-12-23) | `aggressive` mit DFlash2, alle Phasen | 229 (4) |
-| c28 (2026-12-24) | `safe` mit DFlash2, alle Phasen | 229 (4) |
+| c7 (2026-12-21) | `parity`, all phases including `multi` | 189 (0) |
+| c7b (2026-12-21) | likewise, with the whole sampling mix in `multi` | 191 (0) |
+| c13 (2026-12-23) | `fast` with DFlash2, all phases | 229 (4) |
+| c18 (2026-12-23) | `normal` with DFlash2, all phases | 229 (4) |
+| c23 (2026-12-23) | `aggressive` with DFlash2, all phases | 229 (4) |
+| c28 (2026-12-24) | `safe` with DFlash2, all phases | 229 (4) |
 
-**Der Launcher der Referenz lehnt die Route mit DFlash2 auf ki-rig ab**, in
-allen vier Modi: Der KV-Cache fasst 821 495 bis 898 302 Token, verlangt sind
-4 × 262 144. c13, c18, c23 und c28 liefen deshalb mit abgeschalteter
-Startprüfung (`rust/parity/allow_tight_kv.sh`, nur in der Paritätskopie;
-`docs/rust-port/BEFUND-PHASE6.md`, §4). Eine ausgelieferte Konfiguration ist
-das nicht.
+**The reference's launcher rejects the route with DFlash2 on ki-rig**, in all
+four modes: the KV cache holds 821 495 to 898 302 tokens, 4 × 262 144 are
+demanded. c13, c18, c23 and c28 therefore ran with the startup check turned
+off (`rust/parity/allow_tight_kv.sh`, only in the parity copy;
+`docs/rust-port/FINDINGS-PHASE6.md`, §4). This is not a shipped configuration.
 
-Die vier Fehler je Lauf sind HTTP 400: `min_p` und `logit_bias` lehnt die
-Referenz mit spekulativem Dekodieren ab.
+The four errors per run are HTTP 400: the reference rejects `min_p` and
+`logit_bias` with speculative decoding.
 
-c7 schickte in `multi` nur die ersten Einträge der Sampling-Mischung
-zusammen, so viele wie `max_num_seqs`. c7b lief mit der ganzen Mischung in
-Gruppen zu `max_num_seqs` (Phase 5, Baustein 2). Er ergab dieselben 131
-Spezialisierungen wie c7, alle byte-identisch mit dem Referenz-Cache,
-und dieselben 25 Humming-Kernel.
+In `multi`, c7 sent only the first entries of the sampling mix together, as
+many as `max_num_seqs`. c7b ran with the whole mix in groups of `max_num_seqs`
+(Phase 5, building block 2). It yielded the same 131 specializations as c7,
+all byte-identical with the reference cache, and the same 25 Humming kernels.
 
-Die Phase `multi` von `capture/workload.py` schickt bis zu vier Anfragen
-zugleich. Das Schedule-Tape von c7 (`rust/parity/probes/`) zeigt:
-- Schritte mit 1 bis 4 Anfragen;
-- 71 Schritte mit Prefill und Decode zusammen;
-- bis zu vier Prefills in einem Schritt;
-- sieben Präfix-Treffer von 2 112 und 4 224 Token.
+The phase `multi` of `capture/workload.py` sends up to four requests at the
+same time. The schedule tape of c7 (`rust/parity/probes/`) shows:
+- steps with 1 to 4 requests;
+- 71 steps with prefill and decode together;
+- up to four prefills in one step;
+- seven prefix hits of 2 112 and 4 224 tokens.
 
-Die Läufe mit DFlash2 haben je 4 603 bis 4 732 Schritte, davon 111 bis 183
-mit vier Anfragen und 49 bis 62 mit Prefill und Decode zusammen.
+The runs with DFlash2 have 4 603 to 4 732 steps each, of which 111 to 183 with
+four requests and 49 to 62 with prefill and decode together.
 
-Der längste Prompt hat 262 080 Token, mit DFlash2 262 104.
+The longest prompt has 262 080 tokens, with DFlash2 262 104.
 
-## Inhalt
+## Contents
 
-- `triton/specs.jsonl`: 309 Spezialisierungen von 84 Kerneln, denselben
-  Kerneln wie in der Route `dflash2-fp8kv-1x1M-text-image`. Jede trägt
-  unter `expected` Cache-Schlüssel und SHA-256 der Referenz-Cubin. Alle 309
-  lagen im Referenz-Cache und waren nachgebaut byte-identisch
+- `triton/specs.jsonl`: 309 specializations of 84 kernels, the same kernels
+  as in the route `dflash2-fp8kv-1x1M-text-image`. Every one carries under
+  `expected` the cache key and SHA-256 of the reference cubin. All 309 were
+  in the reference cache and were byte-identical when rebuilt
   (`triton/build.py --require-reference`).
-  - `parity` nutzt 131 davon (65 Kernel), 43 kommen nur dort vor.
-  - `safe` und `normal` mit DFlash2 nutzen dieselben 170. `aggressive` nutzt
-    168 davon und zwei, die es mit `fast` teilt: Im vollen Graphen des
-    Zielmodells haben die Zustandsindizes der PLE-Faltung den Abstand 1.
-  - `fast` nutzt 259, davon 94 allein: 47 Kontextlängen des
-    SM75-Kurz-Prefills in zwei Kerneln.
-  - Im Modus `parity` kommen gegenüber der Route
-    `dflash2-fp8kv-1x1M-text-image` 27 dazu, 12 fallen weg.
-  - Unterschiede aus `max_model_len`:
-    - die QSA-Kernel rechnen mit 126 statt 498 Spalten der Blocktabelle
-      (`parity`; mit DFlash2 sind es 114);
-    - der Split-K-Kernel nutzt dazu andere Kachelzahlen.
-  - Unterschiede aus `max_num_seqs` = 4:
-    - Ganzzahlen, die bei einer Sequenz den Wert 1 haben (`max_num_reqs`,
-      Strides), spezialisiert Triton dort als Konstante, hier nicht;
-    - `REQUEST_SCAN_SIZE` ist 4 statt 1.
-  - Im Modus `parity` neu sind die Kernel für `align`:
-    - Blocktabelle;
-    - Zustandsindizes;
-    - Vor- und Nachbereitung der Mamba-Zustände.
+  - `parity` uses 131 of them (65 kernels), 43 occur only there.
+  - `safe` and `normal` with DFlash2 use the same 170. `aggressive` uses 168
+    of them and two that it shares with `fast`: in the full graph of the
+    target model the state indices of the PLE convolution have the spacing 1.
+  - `fast` uses 259, of which 94 alone: 47 context lengths of the SM75 short
+    prefill in two kernels.
+  - In mode `parity`, compared with the route
+    `dflash2-fp8kv-1x1M-text-image`, 27 are added, 12 are dropped.
+  - Differences from `max_model_len`:
+    - the QSA kernels compute with 126 instead of 498 columns of the block
+      table (`parity`; with DFlash2 it is 114);
+    - the split-K kernel additionally uses different tile counts.
+  - Differences from `max_num_seqs` = 4:
+    - integers that have the value 1 with one sequence (`max_num_reqs`,
+      strides) Triton specializes as constants there, not here;
+    - `REQUEST_SCAN_SIZE` is 4 instead of 1.
+  - New in mode `parity` are the kernels for `align`:
+    - block table;
+    - state indices;
+    - preparation and postprocessing of the Mamba states.
 
-    Dazu kommen Varianten der Conv-, PLE-, QSA- und Top-p-Kernel mit mehreren Anfragen.
-- `triton/rules.json`: Werte für sechs Kernel, wie in der Route
-  `dflash2-fp8kv-1x1M-text-image`, mit Quellstelle. Die Regel für
-  `logprob_token_ids` deckt hier auch Anfragen ab, neben denen eine andere
-  `top_logprobs` verlangt. Dazu eine Regel für die PLE-Faltung, die es nur mit
-  mehreren Anfragen und DFlash2 braucht (docs/rust-port/BEFUND-PHASE6.md §11.3
-  und §13.3).
-- `humming/`: 25 Humming-Kernel (`humming/README.md`). Dazu
+    In addition there are variants of the conv, PLE, QSA and top-p kernels
+    with several requests.
+- `triton/rules.json`: values for six kernels, as in the route
+  `dflash2-fp8kv-1x1M-text-image`, with source location. The rule for
+  `logprob_token_ids` here also covers requests next to which another one asks
+  for `top_logprobs`. In addition one rule for the PLE convolution, which is
+  only needed with several requests and DFlash2
+  (docs/rust-port/FINDINGS-PHASE6.md §11.3 and §13.3).
+- `humming/`: 25 Humming kernels (`humming/README.md`). In addition
   `moe-tables.json`.
 
-## Vollbau
+## Full build
 
-`kernels-aot/build.sh` baute auf ki-rig ohne GPU (2026-12-25, 10 Prozesse, 3
-Minuten):
-- 8 679 Triton-Varianten, 238 MB Cubins: die 309 erfassten und 8 370 von
-  `enumerate.py` ergänzte, in 18 Kerneln. 8 034 davon sind Kontextlängen des
-  Kurz-Prefills (`_masked_softmax`, `_fill_selection_mask`, nur `fast`);
-- die 25 Humming-Kernel, alle identisch mit dem Mitschnitt.
+`kernels-aot/build.sh` built on ki-rig without a GPU (2026-12-25, 10
+processes, 3 minutes):
+- 8 679 Triton variants, 238 MB of cubins: the 309 captured ones and 8 370 added by
+  `enumerate.py`, in 18 kernels. 8 034 of them are context lengths of the short
+  prefill (`_masked_softmax`, `_fill_selection_mask`, `fast` only);
+- the 25 Humming kernels, all identical to the recording.
 
-Der Test `triton_cache` (vllm-sys) prüft den Bau: `TritonCache` wählt jede
-erreichbare Variante über ihre eigenen Argumente.
+The test `triton_cache` (vllm-sys) checks the build: `TritonCache` selects
+every reachable variant via its own arguments.
 
-Nicht enthalten sind die Varianten der QSA-Kernel für eine KV-Blockzahl, die
-ein Vielfaches von 16 ist: Kein Mitschnitt hatte eine. Der Port weicht einer
-solchen Zahl aus (`aot_block_count` in `vllm-runner/src/rank.rs`).
+Not included are the variants of the QSA kernels for a KV block count that is
+a multiple of 16: no recording had one. The port avoids such a count
+(`aot_block_count` in `vllm-runner/src/rank.rs`).

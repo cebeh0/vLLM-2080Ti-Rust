@@ -3,7 +3,7 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """Compares a candidate run of the parity set with several reference runs
 (reference.py format), split at the QSA indexer budget (deviation A6,
-docs/rust-port/BEFUND-PHASE2.md section 1).
+docs/rust-port/FINDINGS-PHASE2.md section 1).
 
 Up to the budget (prompt plus reference output at most --budget tokens) the
 reference runs agree bitwise, and so must the candidate: identical prompt and

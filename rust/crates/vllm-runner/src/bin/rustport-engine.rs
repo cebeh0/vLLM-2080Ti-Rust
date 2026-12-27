@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! Repeats an engine parity run of the reference
-//! (`rust/parity/run_engine.sh`, Phase 5, Baustein 6) with the port's engine:
+//! (`rust/parity/run_engine.sh`, Phase 5, building block 6) with the port's engine:
 //! the same requests with the same ids enter the scheduler between the same
 //! plans and outputs, over a KV cache of the same number of blocks. Writes
 //! to `--out`:

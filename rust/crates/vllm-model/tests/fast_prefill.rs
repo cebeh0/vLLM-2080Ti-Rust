@@ -2,7 +2,7 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The QSA prefill ways of mode `fast` (Phase 6, Baustein 12) against the
+//! The QSA prefill ways of mode `fast` (Phase 6, building block 12) against the
 //! reference's functions on synthetic data in the shapes of a TP2 rank
 //! (`kernels-aot/golden/fast_prefill.py`, golden run `p6-fast-prefill`), bit
 //! for bit, with the kernels the routes ship:

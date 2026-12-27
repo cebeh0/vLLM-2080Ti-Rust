@@ -2,7 +2,7 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The DCP groups of TP4 with DCP2 (Phase 4, Baustein 3) against the DCP group
+//! The DCP groups of TP4 with DCP2 (Phase 4, building block 3) against the DCP group
 //! of the reference image (`tests/golden/dcp_comm_reference.py`: TP2 with DCP2
 //! on two GPUs, one group {0, 1}).
 //!

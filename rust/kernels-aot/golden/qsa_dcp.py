@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Golden run of the QSA attention with DCP2 in mode safe (Phase 4, Baustein 4).
+"""Golden run of the QSA attention with DCP2 in mode safe (Phase 4, building block 4).
 
 Runs the reference's DCP path of one DCP pair on two GPUs, one worker
 process per GPU, on synthetic data in the shapes of a TP4/DCP2 rank of

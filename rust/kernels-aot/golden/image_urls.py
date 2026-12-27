@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Images that come by URL (Phase 5, Baustein 12): the parts `urls` and
+"""Images that come by URL (Phase 5, building block 12): the parts `urls` and
 `fetch` of image.py.
 
 The reference loads them from a small server in this file, which sends

@@ -2,7 +2,7 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """Scheduler goldens: the reference scheduler's step sequences under
-synthetic loads (Phase 5, Baustein 4).
+synthetic loads (Phase 5, building block 4).
 
 The route's model and KV-cache config come from `kv_manager.py`
 (`reference_engine`). Per scenario this script builds a fresh scheduler of
@@ -32,12 +32,12 @@ small group pools (`group_pool_scenarios`), and the states hold every pool's
 free blocks.
 
 GOLDEN_IMAGES=1 runs loads of requests with images instead
-(`image_scenarios`, Baustein 13): only where an image is, its size and its
+(`image_scenarios`, building block 13): only where an image is, its size and its
 identifier matter here. The plans then also hold the images to encode and the
 embeddings to drop, and the states the space in the encoder cache and what
 nobody refers to there.
 
-With `--draft` (Phase 6, Baustein 4) the engine runs DFlash2 as the launcher
+With `--draft` (Phase 6, building block 4) the engine runs DFlash2 as the launcher
 starts it, and the loads are `draft_loads`. The fake worker then samples one
 token more than the drafts it accepts, as in `kv_manager.py`: the pattern
 `accept` of the request says how many, and a step whose request had no draft
