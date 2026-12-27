@@ -120,7 +120,7 @@ impl ProcessGroup {
             return;
         }
         if let Some(e) = error {
-            eprintln!("rank {}: {e}", self.rank);
+            log_line(format_args!("rank {}: {e}", self.rank));
         }
         if self.rank != 0 {
             end_process(if error.is_some() { 1 } else { 101 });
@@ -274,6 +274,14 @@ fn recv(link: &UnixStream) -> io::Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Writes `line` to stderr in one piece. The ranks are processes that share
+/// one stderr, and `eprintln!` writes every part of its message on its own:
+/// the messages of two ranks that fail together would run into each other.
+pub fn log_line(line: impl fmt::Display) {
+    let line = format!("{line}\n");
+    eprint!("{line}");
+}
+
 /// The arguments that make a libtest binary run only the test `name`, for
 /// [`run_ranks`] in a test. `name` is the test's path, e.g. `my_test` in an
 /// integration test or `group::tests::my_test` in a unit test.
@@ -330,7 +338,7 @@ fn run_as_rank<T>(
 ) -> ! {
     let group = match join_rank_0(world_size, rank) {
         Err(e) => {
-            eprintln!("TP rank process: {e}");
+            log_line(format_args!("TP rank process: {e}"));
             process::exit(1)
         }
         Ok(group) => group,
@@ -342,7 +350,7 @@ fn run_as_rank<T>(
             process::exit(0)
         }
         Ok(Err(e)) => {
-            eprintln!("rank {}: {e}", group.rank);
+            log_line(format_args!("rank {}: {e}", group.rank));
             end_process(1)
         }
         // The panic hook has printed the message.
@@ -395,7 +403,9 @@ fn stop_with_rank_0(rank: usize) {
                 Err(_) => break,
             }
         }
-        eprintln!("rank {rank}: the process of rank 0 has ended; stopping");
+        log_line(format_args!(
+            "rank {rank}: the process of rank 0 has ended; stopping"
+        ));
         process::abort();
     });
 }
@@ -610,17 +620,17 @@ impl Watcher {
                         for (i, child) in lock(&children).iter_mut().enumerate() {
                             if let Ok(Some(status)) = child.try_wait() {
                                 if !status.success() {
-                                    eprintln!("rank {} ended with {status}", i + 1);
+                                    log_line(format_args!("rank {} ended with {status}", i + 1));
                                     failed_at = Some(Instant::now());
                                 }
                             }
                         }
                     }
                     Some(at) if at.elapsed() > FAILED_RANK_GRACE => {
-                        eprintln!(
+                        log_line(format_args!(
                             "rank 0 is still running {FAILED_RANK_GRACE:?} after another \
                              rank failed and may wait for it in a collective; stopping"
-                        );
+                        ));
                         process::abort();
                     }
                     Some(_) => {}

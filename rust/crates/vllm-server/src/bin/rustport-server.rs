@@ -29,7 +29,7 @@ use vllm_runner::rank::{aot_block_count, DraftSetup, KvBlockCount, KvSizing, Ran
 use vllm_runner::runner::Runner;
 use vllm_server::args::{KvMemory, ServerArgs, USAGE};
 use vllm_server::{image_processor, run, Frontend, MediaConfig, ServerConfig, Service, VERSION};
-use vllm_sys::dist::{run_ranks, ProcessGroup};
+use vllm_sys::dist::{log_line, run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{cuda, Error, Result};
 
@@ -68,7 +68,7 @@ async fn stop_signal() {
             }
         }
         Err(e) => {
-            eprintln!("no signal can stop the server: {e}");
+            log_line(format_args!("no signal can stop the server: {e}"));
             std::future::pending().await
         }
     }
@@ -290,7 +290,7 @@ fn main() -> ExitCode {
     }) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            log_line(e);
             ExitCode::FAILURE
         }
     }

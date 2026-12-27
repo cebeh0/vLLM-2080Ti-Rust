@@ -28,7 +28,7 @@
 //! The `_C_custom_ar` operators come from `vllm/_C_stable_libtorch.abi3.so`.
 //! Load it first with [`crate::library::load_reference_libraries`].
 
-pub use crate::group::{run_ranks, test_args, ProcessGroup};
+pub use crate::group::{log_line, run_ranks, test_args, ProcessGroup};
 
 use std::any::Any;
 use std::cell::{Cell, OnceCell, RefCell};

@@ -55,7 +55,7 @@ use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup, RouteFiles, DFLASH_
 use vllm_runner::request::RouteSampling;
 use vllm_runner::route::{dflash_long_prefill_token_threshold, Mode, Route};
 use vllm_runner::runner::Runner;
-use vllm_sys::dist::{run_ranks, ProcessGroup};
+use vllm_sys::dist::{log_line, run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{Error, Result};
 
@@ -374,7 +374,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            log_line(e);
             ExitCode::FAILURE
         }
     }

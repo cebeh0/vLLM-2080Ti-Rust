@@ -51,7 +51,7 @@ use vllm_runner::parity::{read_requests, Check, ParityRequest, ParityResult};
 use vllm_runner::rank::{RankSetup, RouteFiles};
 use vllm_runner::route::{Route, FP8_KV};
 use vllm_runner::runner::GenerateRequest;
-use vllm_sys::dist::{run_ranks, ProcessGroup};
+use vllm_sys::dist::{log_line, run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{Error, Result};
 
@@ -251,7 +251,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            log_line(e);
             ExitCode::FAILURE
         }
     }

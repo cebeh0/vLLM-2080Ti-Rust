@@ -26,7 +26,7 @@ use vllm_runner::blocks::RequestBlocks;
 use vllm_runner::rank::{DraftSetup, RankSetup, DFLASH_DRAFTS};
 use vllm_runner::route::{Mode, FP8_KV, FP8_KV_1X};
 use vllm_runner::runner::{CachedRequest, NewRequest, Runner, StepPlan};
-use vllm_sys::dist::{run_ranks, test_args, ProcessGroup};
+use vllm_sys::dist::{log_line, run_ranks, test_args, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{Error, Result};
 
@@ -119,7 +119,7 @@ fn fail_in_graphs(group: &ProcessGroup, failing: usize) -> Result<()> {
         })?;
         verify_drafts(runner, id, PROMPT)?;
         assert_eq!(runner.graph_steps().get(&1), Some(&1));
-        eprintln!("rank {}: a step in a graph", group.rank());
+        log_line(format_args!("rank {}: a step in a graph", group.rank()));
         if group.rank() == failing {
             return Err(Error::new("injected failure"));
         }

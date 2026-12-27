@@ -43,10 +43,11 @@ Check, with the same gates as in acceptance:
 ```bash
 rust/scripts/cargo-in-reference.sh fmt --check
 rust/scripts/cargo-in-reference.sh clippy --all-targets -- -D warnings
-rust/scripts/cargo-in-reference.sh test
+export RUSTPORT_AOT_MULTI=~/rustport/aot
+rust/scripts/cargo-in-reference.sh test --release -- --test-threads=1
 ```
 
-The tests need the GPUs of the reference host. There is no CPU fallback. They occupy the GPUs only briefly. As long as `llama-swap` uses the GPUs, they should still not run. `RUSTPORT_GPUS` changes the GPU selection (value for `docker --gpus`), `RUSTPORT_JOBS` the number of compile jobs (default 8; ki-rig has 12 cores and 64 GB RAM).
+The tests need the GPUs of the reference host. There is no CPU fallback. They have to run one at a time (`--test-threads=1`): side by side, two tests that load the model do not fit onto the cards, and a graph capture fails and waits for the other rank forever. `RUSTPORT_AOT_MULTI` names the directory with the kernels of the routes for several requests (`route-<size>/`). They occupy the GPUs for the better part of an hour. As long as `llama-swap` uses the GPUs, they should still not run. `RUSTPORT_GPUS` changes the GPU selection (value for `docker --gpus`), `RUSTPORT_JOBS` the number of compile jobs (default 8; ki-rig has 12 cores and 64 GB RAM).
 
 ## Starting the server
 

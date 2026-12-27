@@ -7,6 +7,7 @@
 //! waits for the other ranks, so without [`TpCommunicator::abort`] and
 //! [`ProcessGroup::report_failure`] both ranks would wait for each other.
 //! `vllm-runner/tests/failures.rs` has the same with the model's runner.
+//! And what the ranks report at the same time stays readable.
 
 #[path = "common/again.rs"]
 mod again;
@@ -16,7 +17,7 @@ use std::thread;
 use std::time::Duration;
 
 use again::{case, run_case, Ended};
-use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
+use vllm_sys::dist::{log_line, run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, Device, Error, Result, Stream, Tensor};
 
@@ -115,4 +116,35 @@ fn a_failed_rank_ends_the_group() {
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn lines_of_two_ranks_stay_whole() {
+    const NAME: &str = "lines_of_two_ranks_stay_whole";
+    const LINES: usize = 2_000;
+    let line = |rank: usize, i: usize| format!("rank {rank}: line {i} of {LINES}");
+    if case().is_some() {
+        run_ranks(2, &test_args(NAME), |group| {
+            // Both start together.
+            group.all_gather(&[])?;
+            for i in 0..LINES {
+                log_line(format_args!("rank {}: line {i} of {LINES}", group.rank()));
+            }
+            Ok(())
+        })
+        .unwrap();
+        return;
+    }
+    let ended = run_case(NAME, "lines", LIMIT);
+    assert!(ended.status.is_some_and(|s| s.success()), "{ended:?}");
+    for rank in 0..2 {
+        let start = format!("rank {rank}: ");
+        let seen: Vec<&str> = ended
+            .stderr
+            .lines()
+            .filter(|l| l.starts_with(&start))
+            .collect();
+        let expected: Vec<String> = (0..LINES).map(|i| line(rank, i)).collect();
+        assert_eq!(seen, expected, "rank {rank}");
+    }
 }

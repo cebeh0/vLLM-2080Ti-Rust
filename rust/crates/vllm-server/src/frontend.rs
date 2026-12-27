@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::Notify;
 use vllm_media::processor::PromptImage;
 use vllm_runner::engine::{EngineClient, EngineEvent, EngineRequest};
+use vllm_sys::dist::log_line;
 use vllm_text::parser::random_id;
 use vllm_text::{OutputProcessor, RequestOutput, Tokenizer};
 
@@ -154,7 +155,9 @@ impl Frontend {
                     Ok(outputs) => self.deliver(outputs),
                     Err(error) => {
                         // A token id below 0: nothing can be trusted anymore.
-                        eprintln!("the engine returned an unusable output: {error}");
+                        log_line(format_args!(
+                            "the engine returned an unusable output: {error}"
+                        ));
                         self.engine_stopped();
                     }
                 }
@@ -162,7 +165,9 @@ impl Frontend {
             EngineEvent::Rejected { request_id, error } => {
                 // The checks of the routes let nothing through that the
                 // engine refuses, so this is an error of the server.
-                eprintln!("the engine refused request {request_id}: {error}");
+                log_line(format_args!(
+                    "the engine refused request {request_id}: {error}"
+                ));
                 let mut state = lock(&self.state);
                 let owner = state.processor.reject(&request_id);
                 let reader = owner.and_then(|id| state.readers.remove(&id));
