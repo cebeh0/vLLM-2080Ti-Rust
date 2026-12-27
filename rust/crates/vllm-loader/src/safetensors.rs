@@ -214,6 +214,12 @@ impl SafetensorsFile {
         })
     }
 
+    /// [`SafetensorsFile::read_at`] without the disk: false if the page cache
+    /// lacks some of the bytes, and then `dst` may hold anything.
+    pub fn read_cached(&self, offset: u64, dst: &mut [u8]) -> bool {
+        file::read_cached(&self.file, offset, dst)
+    }
+
     /// Announces a read of `len` bytes at absolute file offset `offset`: what
     /// is not in the page cache starts to come from the disk.
     pub fn will_need(&self, offset: u64, len: u64) -> Result<()> {

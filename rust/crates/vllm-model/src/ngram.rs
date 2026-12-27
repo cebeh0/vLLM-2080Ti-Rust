@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
+use std::thread;
 
 use vllm_loader::{Checkpoint, SafetensorsFile};
 use vllm_sys::triton::{TritonArg, TritonOptions};
@@ -29,6 +30,9 @@ const NGRAM_IDS: &str = "vllm.models.qwen4_exp.common.ops.ple._ple_ngram_ids_ker
 const IDS_BLOCK_T: i64 = 8;
 /// `mmap.PAGESIZE`.
 const PAGE: u64 = 4096;
+/// The threads that read the rows of a step, and the rows that are worth one.
+const READERS: usize = 4;
+const ROWS_PER_READER: usize = 256;
 /// `current_platform.is_arch_support_pdl()` is false on SM75.
 const LAUNCH_PDL: bool = false;
 
@@ -143,7 +147,8 @@ impl<'c> NgramTable<'c> {
     }
 
     /// `stage_rows` on the host: the rows of `ids`, in order, in `out`. Each
-    /// row is read once, however often its id occurs.
+    /// row is read once, however often its id occurs; many of them by several
+    /// threads.
     pub fn read(&self, ids: &[i64], out: &mut [u8]) -> Result<()> {
         let size = self.row_bytes;
         if out.len() != ids.len() * size {
@@ -166,36 +171,41 @@ impl<'c> NgramTable<'c> {
                 })
             })
             .collect();
-        distinct.sort_unstable();
-        if let (Some(&(lowest, _)), Some(&(highest, _))) = (distinct.first(), distinct.last()) {
-            if lowest < 0 || highest >= self.rows {
-                return Err(Error::new(format!(
-                    "PLE id out of range for {} rows",
-                    self.rows
-                )));
-            }
+        if distinct.iter().any(|&(id, _)| id < 0 || id >= self.rows) {
+            return Err(Error::new(format!(
+                "PLE id out of range for {} rows",
+                self.rows
+            )));
         }
-        let rows: Vec<RowRead> = (distinct.iter())
-            .map(|&(id, place)| {
+        let mut parts: Vec<Option<&mut [u8]>> = out.chunks_exact_mut(size).map(Some).collect();
+        let mut rows: Vec<RowRead<'_>> = (distinct.iter())
+            .filter_map(|&(id, place)| {
                 let shard = (id / self.shard_size) as usize;
                 let local = (id % self.shard_size) as u64;
-                RowRead {
+                Some(RowRead {
                     shard,
                     offset: self.shards[shard].1 + local * size as u64,
-                    place,
-                }
+                    to: parts[place].take()?,
+                })
             })
             .collect();
-        // Every read is announced before the first one: the rows that are not
-        // in the page cache come from the disk side by side.
-        for (shard, pages) in page_runs(&rows, size as u64) {
-            let (file, _) = self.shards[shard];
-            file.will_need(pages.start * PAGE, (pages.end - pages.start) * PAGE)?;
-        }
-        for row in &rows {
-            let (file, _) = self.shards[row.shard];
-            file.read_at(row.offset, &mut out[row.place * size..][..size])?;
-        }
+        let readers = (rows.len() / ROWS_PER_READER).clamp(1, READERS);
+        let share = rows.len().div_ceil(readers).max(1);
+        thread::scope(|scope| {
+            let mut shares = rows.chunks_mut(share);
+            let own = shares.next();
+            let others: Vec<_> = shares
+                .map(|rows| scope.spawn(|| self.read_rows(rows)))
+                .collect();
+            let mut result = own.map_or(Ok(()), |rows| self.read_rows(rows));
+            for other in others {
+                let read = other
+                    .join()
+                    .unwrap_or_else(|_| Err(Error::new("a reader of PLE rows panicked")));
+                result = result.and(read);
+            }
+            result
+        })?;
         for (i, &place) in places.iter().enumerate() {
             if place != i {
                 out.copy_within(place * size..(place + 1) * size, i * size);
@@ -203,26 +213,58 @@ impl<'c> NgramTable<'c> {
         }
         Ok(())
     }
+
+    /// Reads `rows`. Those that are not in the page cache are all announced
+    /// before the first of them is read: they come from the disk side by side.
+    fn read_rows(&self, rows: &mut [RowRead<'_>]) -> Result<()> {
+        let mut missing: Vec<&mut RowRead<'_>> = (rows.iter_mut())
+            .filter_map(|row| {
+                let (file, _) = self.shards[row.shard];
+                (!file.read_cached(row.offset, row.to)).then_some(row)
+            })
+            .collect();
+        missing.sort_unstable_by_key(|row| row.place());
+        let places = missing.iter().map(|row| row.place());
+        for (shard, pages) in page_runs(places, self.row_bytes as u64) {
+            let (file, _) = self.shards[shard];
+            file.will_need(pages.start * PAGE, (pages.end - pages.start) * PAGE)?;
+        }
+        for row in missing {
+            let (file, _) = self.shards[row.shard];
+            file.read_at(row.offset, row.to)?;
+        }
+        Ok(())
+    }
 }
 
-/// A row of the table: where it lies and which place of the step it is for.
-#[derive(Debug, Clone, Copy)]
-struct RowRead {
+/// A row of the table: where it lies and where it goes.
+#[derive(Debug)]
+struct RowRead<'a> {
     shard: usize,
     /// In the shard's file.
     offset: u64,
-    place: usize,
+    to: &'a mut [u8],
 }
 
-/// The pages of the rows, sorted by shard and offset, in runs without gaps.
-fn page_runs(rows: &[RowRead], row_bytes: u64) -> Vec<(usize, Range<u64>)> {
+impl RowRead<'_> {
+    fn place(&self) -> (usize, u64) {
+        (self.shard, self.offset)
+    }
+}
+
+/// The pages of rows that lie at `places`, sorted by shard and offset, in runs
+/// without gaps.
+fn page_runs(
+    places: impl Iterator<Item = (usize, u64)>,
+    row_bytes: u64,
+) -> Vec<(usize, Range<u64>)> {
     let mut runs: Vec<(usize, Range<u64>)> = Vec::new();
-    for row in rows {
-        let first = row.offset / PAGE;
-        let end = (row.offset + row_bytes).div_ceil(PAGE);
+    for (row_shard, offset) in places {
+        let first = offset / PAGE;
+        let end = (offset + row_bytes).div_ceil(PAGE);
         match runs.last_mut() {
-            Some((shard, pages)) if *shard == row.shard && first <= pages.end => pages.end = end,
-            _ => runs.push((row.shard, first..end)),
+            Some((shard, pages)) if *shard == row_shard && first <= pages.end => pages.end = end,
+            _ => runs.push((row_shard, first..end)),
         }
     }
     runs
@@ -453,26 +495,16 @@ mod tests {
 
     #[test]
     fn page_runs_join_pages_without_a_gap() {
-        let at = |shard, offset| RowRead {
-            shard,
-            offset,
-            place: 0,
-        };
-        let rows = [
-            at(0, 100),
-            at(0, 4000),
-            at(0, 12_288),
-            at(0, 20_480),
-            at(1, 24_576),
-        ];
+        let runs = |places: &[(usize, u64)], bytes| page_runs(places.iter().copied(), bytes);
+        let rows = [(0, 100), (0, 4000), (0, 12_288), (0, 20_480), (1, 24_576)];
         // The second row reaches into page 1, page 3 follows after a gap, as
         // does page 5; page 6 of another shard is a run of its own.
         assert_eq!(
-            page_runs(&rows, 160),
+            runs(&rows, 160),
             [(0, 0..2), (0, 3..4), (0, 5..6), (1, 6..7)]
         );
-        assert_eq!(page_runs(&rows[..1], 4096), [(0, 0..2)]);
-        assert_eq!(page_runs(&[at(0, 0), at(0, 4096)], 160), [(0, 0..2)]);
-        assert!(page_runs(&[], 160).is_empty());
+        assert_eq!(runs(&rows[..1], 4096), [(0, 0..2)]);
+        assert_eq!(runs(&[(0, 0), (0, 4096)], 160), [(0, 0..2)]);
+        assert!(runs(&[], 160).is_empty());
     }
 }
