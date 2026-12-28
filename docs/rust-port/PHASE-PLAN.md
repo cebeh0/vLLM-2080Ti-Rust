@@ -147,6 +147,10 @@ Agreed on 2026-12-27 as a building block of its own, after the acceptance of Pha
 - The sensors are read only while a page is open. A measurement has to show that this does not cost throughput.
 - `/metrics` stays as in the reference, so the sensor values are not in it. Long-term history and alerts are not part of this; Prometheus can read `/metrics`.
 
+### Phase 8 – Muse Glimmer 1.5 30B, basic version
+
+Plan of 2026-12-28, waiting for approval: [PLAN-MUSE.md](PLAN-MUSE.md). One route on 2 × 2080 Ti 22 GB: NVFP4 weights, FP8 KV, DFlash2, text and images, compared with the fork's `v0.3.8`. Qwen4 stays unchanged.
+
 ### Later – new GPU kernels
 
 Agreed on 2026-12-27 as a phase of its own, after the basic version of Muse Glimmer 1.5 30B. Not started; it gets its own plan. Until then the rule of the assignment applies: the kernels stay those of the reference.
