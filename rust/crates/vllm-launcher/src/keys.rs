@@ -157,7 +157,7 @@ pub const KEYS: &[Key] = &[
     .option(),
     key(
         "REASONING_BUDGET",
-        Refused("set thinking_token_budget per request"),
+        Refused("set thinking_token_budget per request (Qwen4 only)"),
     )
     .option(),
     key("ENABLE_AUTO_TOOL_CHOICE", Used).switch().option(),

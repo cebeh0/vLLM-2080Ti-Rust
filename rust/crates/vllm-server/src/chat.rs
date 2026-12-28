@@ -304,7 +304,8 @@ struct Answer {
     style: LogprobStyle,
     return_token_ids: bool,
     prompt: Vec<u32>,
-    /// How many of its tokens stand for images.
+    /// How many of its tokens are those of images, with the ones that Muse
+    /// Glimmer has around each (`PlaceholderRange.length`).
     image_tokens: usize,
     /// With `return_prompt_text`.
     prompt_text: Option<String>,
@@ -351,7 +352,7 @@ impl Answer {
                 request.flag("return_tokens_as_token_ids"),
             ),
             return_token_ids,
-            image_tokens: rendered.images.iter().map(|image| image.tokens).sum(),
+            image_tokens: rendered.images.iter().map(PromptImage::len).sum(),
             // An id outside of the vocabulary goes no further.
             prompt: prompt
                 .iter()

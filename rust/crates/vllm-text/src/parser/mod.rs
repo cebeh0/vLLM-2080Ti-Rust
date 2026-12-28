@@ -109,6 +109,15 @@ pub struct ParserConfig {
     pub strict_tools: bool,
 }
 
+impl ParserConfig {
+    /// Whether a request may limit its reasoning (`thinking_token_budget`).
+    /// The reference needs the strings that start and end it for this
+    /// (`ReasoningConfig.enabled`), and its parser of Muse Glimmer names none.
+    pub fn limits_reasoning(&self) -> bool {
+        self.reasoning && self.format == ChatFormat::Qwen4
+    }
+}
+
 /// `tool_choice` of a request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolChoice {

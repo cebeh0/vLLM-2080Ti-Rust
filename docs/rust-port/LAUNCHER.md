@@ -218,7 +218,7 @@ The port behaves like this anyway. The launcher accepts the value and refuses an
 | `QWEN4_MOE_TOP_K` | the port routes as the checkpoint says |
 | `QWEN4_MOE_NORM_CALIBRATION` | the port routes as the checkpoint says |
 | `REASONING_MODE` | use DEFAULT_CHAT_TEMPLATE_KWARGS |
-| `REASONING_BUDGET` | set thinking_token_budget per request |
+| `REASONING_BUDGET` | set thinking_token_budget per request (Qwen4 only) |
 | `TOOL_PARSER_PLUGIN` | the port has no parser plugins |
 | `RUNTIME_ROOT` | the port has no caches on disk |
 | `STATE_FILE` | the port keeps no state of a menu |

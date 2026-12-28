@@ -249,7 +249,7 @@ pub(crate) fn process_inputs(
     if service.config.speculative_decoding {
         params.verify_spec_decode()?;
     }
-    if params.thinking_token_budget.is_some() && !service.config.parsers.reasoning {
+    if params.thinking_token_budget.is_some() && !service.config.parsers.limits_reasoning() {
         return Err(ClientError::new(
             "thinking_token_budget is set but reasoning_config is not configured. Please set \
              --reasoning-parser and/or --reasoning-config to use thinking_token_budget.",

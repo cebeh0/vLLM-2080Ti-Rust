@@ -24,7 +24,8 @@
 # and, only if the step is given:
 #   9. sampling.py, the seeded requests up to the QSA indexer budget; with
 #      drafts without the two settings the reference refuses then (min_p,
-#      logit_bias)                                    sampling.jsonl
+#      logit_bias), for Muse without the thinking budget, which it refuses
+#      always                                         sampling.jsonl
 # The steps run in this order. With drafts every record of a single request
 # holds the accepted drafts of each of its steps.
 # After each step it keeps the /metrics page (metrics-<step>.txt). Writes
@@ -167,10 +168,11 @@ if [[ $STEPS == *8* ]]; then
   image_client http_image_answers.py image-answers client-8
 fi
 if [[ $STEPS == *9* ]]; then
-  SKIP=()
-  [[ ${RUSTPORT_REF_DRAFT:-0} != 1 ]] || SKIP=(--skip-config min-p-0.05,logit-bias)
+  SKIP=
+  [[ ${RUSTPORT_REF_DRAFT:-0} != 1 ]] || SKIP=min-p-0.05,logit-bias
+  [[ $ROUTE != muse ]] || SKIP+=${SKIP:+,}thinking-budget-32
   client "$OUT" sampling.py --out "$OUT/sampling.jsonl" --only-check exact --max-model-len "$BUDGET" \
-    "${SKIP[@]}" 2>&1 | tee "$OUT/client-9.log"
+    --skip-config "$SKIP" 2>&1 | tee "$OUT/client-9.log"
   metrics sampling
 fi
 echo "done: $OUT (status $RC, $SECONDS s)"
