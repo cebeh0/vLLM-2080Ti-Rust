@@ -20,6 +20,7 @@ use vllm_core::{Scheduler, SpecDecoding};
 use vllm_loader::Checkpoint;
 use vllm_media::processor::Processor;
 use vllm_model::ngram::NgramRows;
+use vllm_model::ModelFamily;
 use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::engine::{
     engine_channels, kv_cache_config, scheduler_config, serve_plans, EngineCore, RankExecutor,
@@ -182,14 +183,15 @@ fn serve(
             images.per_prompt, images.largest_tokens
         ),
     };
-    let table = match route.ngram_rows {
-        NgramRows::File => "read from the file",
-        NgramRows::Memory => "in RAM",
+    let table = match (route.family, route.ngram_rows) {
+        (ModelFamily::Muse, _) => "",
+        (ModelFamily::Qwen4, NgramRows::File) => ", N-gram table read from the file",
+        (ModelFamily::Qwen4, NgramRows::Memory) => ", N-gram table in RAM",
     };
     front.media.encoder_cache_size = settings.encoder_cache_size;
     println!(
         "route {} in mode {}: {} requests of up to {} tokens, {blocks} per rank for {} tokens, \
-         prefix caching {}, {drafts}, {images}, N-gram table {table}",
+         prefix caching {}, {drafts}, {images}{table}",
         route.name,
         route.mode().name(),
         route.max_num_seqs,
