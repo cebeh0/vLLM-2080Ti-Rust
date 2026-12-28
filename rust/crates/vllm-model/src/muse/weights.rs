@@ -436,12 +436,12 @@ impl MuseWeights {
         })
     }
 
-    /// Every tensor under the reference's runtime name, without the aliases
-    /// the reference lists for shared storage.
+    /// Every tensor under the reference's runtime name. Of a layer's packed
+    /// weights that is `weight`, which the reference calls `weight_packed` too.
     pub fn named_tensors(&self, config: &MuseConfig) -> Vec<(String, &Tensor)> {
         fn packed<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'a Nvfp4Weight) {
             out.extend([
-                (format!("{p}.weight_packed"), &w.weight),
+                (format!("{p}.weight"), &w.weight),
                 (format!("{p}.weight_scale"), &w.scale),
                 (format!("{p}.weight_scale_2"), &w.scale_2),
             ]);

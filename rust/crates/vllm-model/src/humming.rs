@@ -571,6 +571,12 @@ impl DenseDispatch {
         Ok(Self { tables: out })
     }
 
+    /// The dispatch of a route without MoE layers: reads the dense tables of
+    /// the kernels-aot output `dir` and registers every kernel they name.
+    pub fn open(kernels: &HummingKernels, dir: &Path) -> Result<Self> {
+        Self::register(kernels, &DenseTables::open(dir)?, &mut HashMap::new())
+    }
+
     /// The `configs` table of a GEMM with `shape_n` outputs and `shape_k`
     /// inputs.
     pub fn configs(&self, shape_n: i64, shape_k: i64) -> Result<&Tensor> {

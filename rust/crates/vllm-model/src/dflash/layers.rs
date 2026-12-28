@@ -21,6 +21,7 @@ use super::sm75::{Mlp, ResidualNorm, RESIDUAL_GAIN};
 use super::weights::{ConvWeights, DraftLayerWeights};
 use crate::ops;
 use crate::pages::Pages;
+use crate::rope::rotary_embedding;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::weights::TpRank;
 
@@ -216,31 +217,6 @@ pub(super) fn rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> 
         ],
     )?;
     Ok(out)
-}
-
-/// `_C::rotary_embedding` in place, on `[tokens, heads * head_dim]` rows of
-/// `query` and, if given, `key`.
-pub(super) fn rotary_embedding(
-    positions: &Tensor,
-    query: &Tensor,
-    key: Option<&Tensor>,
-    head_dim: i64,
-    cos_sin: &Tensor,
-) -> Result<()> {
-    ops::call_void(
-        "_C::rotary_embedding",
-        "",
-        &[
-            Arg::Tensor(positions),
-            Arg::Tensor(query),
-            key.map_or(Arg::None, Arg::Tensor),
-            Arg::Int(head_dim),
-            Arg::Tensor(cos_sin),
-            Arg::Bool(true),  // NeoX style
-            Arg::Int(0),      // rope_dim_offset
-            Arg::Bool(false), // inverse
-        ],
-    )
 }
 
 /// `DFlashGroupedConv`.

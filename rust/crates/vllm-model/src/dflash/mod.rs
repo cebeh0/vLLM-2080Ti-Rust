@@ -36,10 +36,11 @@ use vllm_sys::{DType, Error, Result, Tensor};
 
 use crate::embedding::{vocab_parallel_embedding, VocabShard};
 use crate::ops;
+use crate::rope::rotary_embedding;
 use crate::runtime::Runtime;
 use crate::weights::TpRank;
 use inputs::PAD_SLOT_ID;
-use layers::{rms_norm, rotary_embedding, AttentionBatch, KvScales, SplitKScratch};
+use layers::{rms_norm, AttentionBatch, KvScales, SplitKScratch};
 use selector::Selector;
 use sm75::ResidualNorm;
 

@@ -116,6 +116,23 @@ pub fn draft_model_dir() -> PathBuf {
     )
 }
 
+/// The Muse Glimmer checkpoint (`RUSTPORT_MODEL_DIR_MUSE`).
+pub fn muse_model_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_MODEL_DIR_MUSE")
+            .expect("RUSTPORT_MODEL_DIR_MUSE (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
+/// The kernels-aot output of the Muse route: `$RUSTPORT_AOT_MULTI/route-muse`.
+pub fn muse_aot_dir() -> PathBuf {
+    multi_aot_dir("muse")
+}
+
+/// The tape run of the Muse route without drafts, recorded with the ordered
+/// reference image.
+pub const MUSE_TAPE: &str = "p8-b5-tape";
+
 /// The tape run of the FP8-KV route.
 pub const P2_TAPE: &str = "p2-tape";
 

@@ -22,12 +22,37 @@
 //! buffer of prompt positions, a row per slot that nothing clears, and gets
 //! what an earlier, longer prompt left there ([`SlotPositions`]).
 
-use vllm_sys::{DType, Device, Error, Result, Tensor};
+use vllm_sys::{Arg, DType, Device, Error, Result, Tensor};
 
 use crate::ops;
 
 /// Time, down and across.
 const DIMS: usize = 3;
+
+/// `_C::rotary_embedding` in place, on `[tokens, heads * head_dim]` rows of
+/// `query` and, if given, `key`.
+pub fn rotary_embedding(
+    positions: &Tensor,
+    query: &Tensor,
+    key: Option<&Tensor>,
+    head_dim: i64,
+    cos_sin: &Tensor,
+) -> Result<()> {
+    ops::call_void(
+        "_C::rotary_embedding",
+        "",
+        &[
+            Arg::Tensor(positions),
+            Arg::Tensor(query),
+            key.map_or(Arg::None, Arg::Tensor),
+            Arg::Int(head_dim),
+            Arg::Tensor(cos_sin),
+            Arg::Bool(true),  // NeoX style
+            Arg::Int(0),      // rope_dim_offset
+            Arg::Bool(false), // inverse
+        ],
+    )
+}
 
 /// The embeddings of an image in the prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

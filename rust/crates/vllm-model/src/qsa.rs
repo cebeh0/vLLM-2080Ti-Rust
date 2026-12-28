@@ -601,14 +601,14 @@ pub struct QsaRequest<'a> {
 }
 
 /// `split_decodes_and_prefills(decode_threshold, require_uniform=True)` of
-/// the QSA builders over the query lengths in batch order, with the
+/// the attention metadata builders over the query lengths in batch order, with the
 /// threshold `1 + num_speculative_tokens`: none when the first request has
 /// more tokens than that, else the requests before the first whose length
 /// differs from the first's (and is not 0). Without speculative decoding
 /// also all requests when none has more than one token. The split goes by
 /// length alone: with drafts a prompt of up to eight tokens counts as a
 /// decode here.
-fn qsa_leading_decodes(query_lens: &[i64], decode_threshold: i64) -> usize {
+pub(crate) fn leading_decodes(query_lens: &[i64], decode_threshold: i64) -> usize {
     let Some(&first) = query_lens.first() else {
         return 0;
     };
@@ -636,7 +636,7 @@ pub struct QsaMetadata {
     max_decode_query_len: i64,
     max_query_len: i64,
     max_seq_len: i64,
-    /// The leading decode requests ([`qsa_leading_decodes`]), their tokens
+    /// The leading decode requests ([`leading_decodes`]), their tokens
     /// and their common query length (`decode_query_len`).
     num_decodes: i64,
     num_decode_tokens: i64,
@@ -857,7 +857,7 @@ impl QsaMetadata {
             }
             max_seq_len = drafts.max_seq_len;
         }
-        let num_decodes = qsa_leading_decodes(&query_lens, max_decode_query_len);
+        let num_decodes = leading_decodes(&query_lens, max_decode_query_len);
         let num_decode_tokens: i64 = query_lens[..num_decodes].iter().sum();
         let decode_query_len = if num_decodes > 0 { query_lens[0] } else { 0 };
         Ok(Self {
@@ -2515,22 +2515,22 @@ mod tests {
 
     #[test]
     fn decodes_lead_like_the_uniform_split() {
-        assert_eq!(qsa_leading_decodes(&[1, 1, 1], 1), 3);
-        assert_eq!(qsa_leading_decodes(&[1, 28, 35], 1), 1);
-        assert_eq!(qsa_leading_decodes(&[1, 1, 1, 47], 1), 3);
-        assert_eq!(qsa_leading_decodes(&[34], 1), 0);
-        assert_eq!(qsa_leading_decodes(&[28, 1], 1), 0);
+        assert_eq!(leading_decodes(&[1, 1, 1], 1), 3);
+        assert_eq!(leading_decodes(&[1, 28, 35], 1), 1);
+        assert_eq!(leading_decodes(&[1, 1, 1, 47], 1), 3);
+        assert_eq!(leading_decodes(&[34], 1), 0);
+        assert_eq!(leading_decodes(&[28, 1], 1), 0);
         // A whole one-token prompt counts as a decode here.
-        assert_eq!(qsa_leading_decodes(&[1], 1), 1);
+        assert_eq!(leading_decodes(&[1], 1), 1);
         // With seven drafts: requests of eight tokens lead, alone or before
         // a prompt; equal short prompts count as decodes, unequal ones only
         // up to the first that differs.
-        assert_eq!(qsa_leading_decodes(&[8, 8, 8], 8), 3);
-        assert_eq!(qsa_leading_decodes(&[8, 8, 1500], 8), 2);
-        assert_eq!(qsa_leading_decodes(&[8, 1, 71], 8), 1);
-        assert_eq!(qsa_leading_decodes(&[5], 8), 1);
-        assert_eq!(qsa_leading_decodes(&[1, 5], 8), 1);
-        assert_eq!(qsa_leading_decodes(&[28, 32], 8), 0);
+        assert_eq!(leading_decodes(&[8, 8, 8], 8), 3);
+        assert_eq!(leading_decodes(&[8, 8, 1500], 8), 2);
+        assert_eq!(leading_decodes(&[8, 1, 71], 8), 1);
+        assert_eq!(leading_decodes(&[5], 8), 1);
+        assert_eq!(leading_decodes(&[1, 5], 8), 1);
+        assert_eq!(leading_decodes(&[28, 32], 8), 0);
     }
 
     /// The configurations the tape runs recorded for layer 3 (2051 columns).

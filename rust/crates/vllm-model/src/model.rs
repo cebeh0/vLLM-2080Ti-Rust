@@ -119,7 +119,11 @@ fn local_logits(
 
 /// The second half of [`compute_logits`]: the ranks' parts side by side, cut
 /// to `vocab_size`.
-fn gather_logits(comm: &TpCommunicator, local: &Tensor, vocab_size: i64) -> Result<Tensor> {
+pub(crate) fn gather_logits(
+    comm: &TpCommunicator,
+    local: &Tensor,
+    vocab_size: i64,
+) -> Result<Tensor> {
     let gathered = if comm.world_size() > 1 {
         comm.all_gather(local, -1)?
     } else {
@@ -282,14 +286,17 @@ pub struct ImageEmbeds {
     pub embeds: Tensor,
 }
 
-/// What the text model returns for a step.
+/// What a text model returns for a step.
 #[derive(Debug)]
 pub struct ModelOutput {
-    /// The sampled single stream `[tokens, hidden]`.
+    /// `[tokens, hidden]`, with Qwen4 the sampled single stream.
     pub hidden_states: Tensor,
     /// `aux_hidden_states`: per layer of [`TextModel::with_aux_layers`], in
-    /// layer order, the input of its mixer `[tokens, hidden]`. The draft
-    /// model reads them.
+    /// layer order, the input of its mixer `[tokens, hidden]`; with Muse
+    /// Glimmer what [`with_aux_layers`] of its model says. The draft model
+    /// reads them.
+    ///
+    /// [`with_aux_layers`]: crate::muse::MuseModel::with_aux_layers
     pub aux_hidden_states: Vec<Tensor>,
 }
 

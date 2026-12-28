@@ -7,8 +7,11 @@
 //! (`vllm/model_executor/models/muse_glimmer.py` with the kernels of
 //! `vllm_sm75_muse`).
 
+pub mod attention;
 pub mod config;
+pub mod model;
 pub mod weights;
 
 pub use config::{MuseConfig, MuseLayerType};
+pub use model::{MuseLayerCache, MuseModel, MuseStep};
 pub use weights::{MuseWeightLoader, MuseWeights};

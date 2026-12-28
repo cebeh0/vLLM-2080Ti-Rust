@@ -65,6 +65,22 @@ pub fn empty(sizes: &[i64], dtype: DType, device: Device) -> Result<Tensor> {
     Tensor::empty(sizes, dtype, device)
 }
 
+/// `torch.empty(sizes, dtype=, pin_memory=True)`: page-locked host memory.
+pub fn empty_pinned(sizes: &[i64], dtype: DType) -> Result<Tensor> {
+    call_tensor(
+        "aten::empty",
+        "memory_format",
+        &[
+            Arg::IntList(sizes),
+            Arg::ScalarType(dtype),
+            Arg::None,
+            Arg::Device(Device::Cpu),
+            Arg::Bool(true),
+            Arg::None,
+        ],
+    )
+}
+
 /// `x.new_empty(sizes)`: dtype and device of `x`.
 pub fn new_empty(x: &Tensor, sizes: &[i64]) -> Result<Tensor> {
     Tensor::empty(sizes, x.dtype()?, x.device()?)
@@ -554,6 +570,15 @@ pub fn add_int(x: &Tensor, other: i64) -> Result<Tensor> {
     )
 }
 
+/// `x + other` for a Python float (`aten::add.Scalar`, alpha 1).
+pub fn add_scalar(x: &Tensor, other: f64) -> Result<Tensor> {
+    call_tensor(
+        "aten::add",
+        "Scalar",
+        &[Arg::Tensor(x), Arg::Double(other), Arg::Int(1)],
+    )
+}
+
 /// `x / other` for two tensors (`aten::div.Tensor`).
 pub fn div(x: &Tensor, other: &Tensor) -> Result<Tensor> {
     call_tensor("aten::div", "Tensor", &[Arg::Tensor(x), Arg::Tensor(other)])
@@ -600,6 +625,39 @@ pub fn scalar_pow(base: f64, exponent: &Tensor) -> Result<Tensor> {
         "Scalar",
         &[Arg::Double(base), Arg::Tensor(exponent)],
     )
+}
+
+/// `x.pow(exponent)` for a Python int (`aten::pow.Tensor_Scalar`).
+pub fn pow_scalar(x: &Tensor, exponent: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::pow",
+        "Tensor_Scalar",
+        &[Arg::Tensor(x), Arg::Int(exponent)],
+    )
+}
+
+/// `x.mean(dim=dim, keepdim=True)`.
+pub fn mean_keepdim(x: &Tensor, dim: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::mean",
+        "dim",
+        &[
+            Arg::Tensor(x),
+            Arg::IntList(&[dim]),
+            Arg::Bool(true),
+            Arg::None,
+        ],
+    )
+}
+
+/// `torch.rsqrt(x)`.
+pub fn rsqrt(x: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::rsqrt", "", &[Arg::Tensor(x)])
+}
+
+/// `torch.tanh(x)`.
+pub fn tanh(x: &Tensor) -> Result<Tensor> {
+    call_tensor("aten::tanh", "", &[Arg::Tensor(x)])
 }
 
 /// `x.reciprocal()`.

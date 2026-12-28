@@ -16,6 +16,9 @@
 //! checkpoint against `p3-tape-int4` (the reference served with two
 //! processes on two GPUs).
 //!
+//! Muse Glimmer: its NVFP4 checkpoint against the tape run `p8-b5-tape` of
+//! v0.3.8.
+//!
 //! TP4 (Phase 4, building block 2): both checkpoints against the golden runs
 //! `tp4-nvfp4` and `tp4-int4` of `kernels-aot/golden/tp_weights.py`, which
 //! loads the reference model as rank r of four with DCP 2 in one process on
@@ -24,13 +27,14 @@
 
 mod common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use vllm_loader::Checkpoint;
 use vllm_model::humming::{HummingKernels, WeightRepack};
+use vllm_model::muse::{MuseConfig, MuseWeights};
 use vllm_model::{ModelWeights, TextConfig, TpRank, VisionConfig, VisionWeights};
 use vllm_sys::{DType, Device, Tensor};
 
@@ -97,11 +101,25 @@ fn check_rank(
         "rank {rank}: loaded in {:.1} s",
         started.elapsed().as_secs_f64()
     );
-    let mut problems = Vec::new();
     let mut named = weights.named_tensors();
     named.extend(tower.named_tensors());
+    compare(rank, &named, &manifest, |name| {
+        RETIRED.iter().any(|r| name.ends_with(r))
+    })
+}
+
+/// The differences between the tensors `named` of a rank and the manifest;
+/// `retired` names the reference's tensors the port does not hold.
+fn compare(
+    rank: usize,
+    named: &[(String, &Tensor)],
+    manifest: &BTreeMap<String, common::ManifestEntry>,
+    retired: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let started = Instant::now();
+    let mut problems = Vec::new();
     let mut held = BTreeSet::new();
-    for (name, t) in &named {
+    for (name, t) in named {
         assert!(held.insert(name.as_str()), "{name} named twice");
         let Some(e) = manifest.get(name) else {
             problems.push(format!("rank {rank}: {name} not in the manifest"));
@@ -130,9 +148,8 @@ fn check_rank(
             ));
         }
     }
-    for (name, e) in &manifest {
-        let skipped = e.alias || RETIRED.iter().any(|r| name.ends_with(r));
-        if !skipped && !held.contains(name.as_str()) {
+    for (name, e) in manifest {
+        if !e.alias && !retired(name) && !held.contains(name.as_str()) {
             problems.push(format!("rank {rank}: {name} ({}) not loaded", e.dtype));
         }
     }
@@ -211,6 +228,63 @@ fn weights_match(dir: &Path, world: usize, reference: Reference<'_>, humming_aot
                 .collect::<Vec<String>>()
         }));
     }
+    assert!(
+        problems.is_empty(),
+        "{} problems:\n{}",
+        problems.len(),
+        problems.join("\n")
+    );
+}
+
+/// What the port does not hold of Muse Glimmer's linear layers: the scales of
+/// 4-bit inputs, which SM75 has no kernels for, and the inverse of the global
+/// scale the kernels take (`weight_scale_2`).
+const MUSE_RETIRED: [&str; 5] = [
+    ".input_scale",
+    ".input_global_scale",
+    ".input_global_scale_inv",
+    ".alpha",
+    ".weight_global_scale",
+];
+
+/// The scales of the fp8 K/V and the queries, constants of the kernel in the
+/// port.
+const MUSE_KV_SCALES: [&str; 4] = ["_k_scale", "_v_scale", "_q_scale", "_prob_scale"];
+
+/// The text model of Muse Glimmer against the tape of its route. The vision
+/// tower is not part of these weights.
+#[test]
+fn muse_weights_match_reference() {
+    let dir = common::muse_model_dir();
+    let ckpt = Checkpoint::open(&dir).unwrap();
+    let config = MuseConfig::from_checkpoint(&dir).unwrap();
+    let problems: Vec<String> = std::thread::scope(|s| {
+        let ranks: Vec<_> = (0..GPUS)
+            .map(|rank| {
+                let (ckpt, config) = (&ckpt, &config);
+                s.spawn(move || {
+                    let device = i32::try_from(rank).unwrap();
+                    let kernels =
+                        HummingKernels::open(&common::muse_aot_dir().join("humming")).unwrap();
+                    let repack = WeightRepack::load(&kernels, device, 4).unwrap();
+                    let tp = TpRank::new(rank, GPUS).unwrap();
+                    let device = Device::Cuda(device);
+                    let weights = MuseWeights::load(ckpt, config, tp, device, &repack).unwrap();
+                    let manifest = common::weight_manifest_of(common::MUSE_TAPE, rank);
+                    let one = sha256_hex(&Tensor::from_slice(&[1f32], &[1], Device::Cpu).unwrap());
+                    compare(rank, &weights.named_tensors(config), &manifest, |name| {
+                        let kv_scale = MUSE_KV_SCALES
+                            .iter()
+                            .any(|s| name.ends_with(&format!(".self_attn.attn.{s}")));
+                        name.starts_with("vision_")
+                            || MUSE_RETIRED.iter().any(|r| name.ends_with(r))
+                            || kv_scale && manifest[name].sha256 == one
+                    })
+                })
+            })
+            .collect();
+        ranks.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
     assert!(
         problems.is_empty(),
         "{} problems:\n{}",

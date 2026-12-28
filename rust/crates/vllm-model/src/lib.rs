@@ -2,10 +2,12 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The Qwen4-Exp text model of the parity route (`vllm/models/qwen4_exp/nvidia`
-//! of the reference image) on one tensor-parallel rank: configuration,
+//! The text models of the routes on one tensor-parallel rank: configuration,
 //! weights as the reference holds them after loading, and the forward; and
-//! the DFlash2 draft model that proposes tokens for it ([`dflash`]).
+//! the DFlash2 draft model that proposes tokens for them ([`dflash`]).
+//!
+//! Qwen4-Exp (`vllm/models/qwen4_exp/nvidia` of the reference image) is here
+//! at the top, Muse Glimmer in [`muse`]; [`family`] tells them apart.
 
 pub mod config;
 pub mod cores;
@@ -14,6 +16,7 @@ pub mod decoder;
 pub mod dflash;
 pub mod drafts;
 pub mod embedding;
+pub mod family;
 pub mod gdn;
 pub mod hc;
 pub mod humming;
@@ -38,6 +41,7 @@ pub mod vision;
 pub mod weights;
 
 pub use config::{LayerType, RopeParameters, TextConfig};
+pub use family::{ModelConfig, ModelFamily};
 pub use runtime::Runtime;
 pub use vision::{VisionConfig, VisionTower, VisionWeights};
 pub use weights::{ModelWeights, TpRank, WeightLoader};

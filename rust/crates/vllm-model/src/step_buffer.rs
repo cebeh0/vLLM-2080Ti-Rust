@@ -102,7 +102,7 @@ struct TensorPlace {
 }
 
 impl StepSignature {
-    pub(crate) fn tensor(&mut self, name: &'static str, tensor: &Tensor) -> Result<()> {
+    pub fn tensor(&mut self, name: &'static str, tensor: &Tensor) -> Result<()> {
         self.tensors.push(TensorPlace {
             name,
             address: tensor.data_ptr()?,

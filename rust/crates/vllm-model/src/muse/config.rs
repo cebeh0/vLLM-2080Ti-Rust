@@ -62,9 +62,6 @@ fn err(msg: impl Into<String>) -> Error {
 }
 
 impl MuseConfig {
-    /// `model_type` of a Muse Glimmer checkpoint.
-    pub const MODEL_TYPE: &'static str = "muse_glimmer";
-
     /// Reads `text_config` of the checkpoint's `config.json`.
     pub fn from_checkpoint(dir: &Path) -> Result<Self> {
         let json = read_json(CLASS, &dir.join("config.json"))?;
