@@ -65,6 +65,10 @@ from kv_manager import (  # noqa: E402
     draft_scenarios,
     draft_shape,
     engine_args_parser,
+    is_muse,
+    load_length,
+    muse_pools,
+    muse_scenarios,
     out_token,
     prompt_tokens,
     reference_engine,
@@ -88,6 +92,9 @@ IMAGES = os.environ.get("GOLDEN_IMAGES") == "1"
 # The token that stands for an image, as often as it has embeddings: prompts
 # with different images of one size have the same tokens.
 IMAGE_TOKEN = 9
+# How many tokens at each end of an image only frame it: one with Muse Glimmer
+# (`main` sets it).
+FRAME = 0
 
 
 def sreq(rid, segments, max_tokens, *, seed, at=None, after=None, salt=None, stop_at=None,
@@ -178,11 +185,12 @@ def scheduler_scenarios(max_num_seqs, max_model_len):
 
 def ireq(rid, parts, max_tokens, **extra):
     """A request whose prompt is made of `parts`: (seed, length) of text, or
-    (identifier, tokens) of an image."""
+    (identifier, embeddings) of an image."""
     segments, images, at = [], [], 0
     for what, length in parts:
         if isinstance(what, str):
-            images.append([what, at, length])
+            length += 2 * FRAME
+            images.append([what, at, length, *([FRAME] if FRAME else [])])
         segments.append((0 if isinstance(what, str) else what, length))
         at += length
     return {**sreq(rid, segments, max_tokens, **extra), "images": images}
@@ -603,6 +611,15 @@ def draft_image_loads(config, budget):
                                 for n, r in enumerate(sc["requests"])]} for sc in out]
 
 
+def prompt_length(spec, specs):
+    """The length of `full_prompt`."""
+    length = load_length(spec)
+    if spec["prefix_of"] is not None:
+        rid, num_outputs = spec["prefix_of"]
+        length += prompt_length(specs[rid], specs) + num_outputs
+    return length
+
+
 def fake_token(spec, k):
     """The fake worker's `k`-th sampled token of the request (Rust: same)."""
     if spec["stop_at"] is not None and k == spec["stop_at"]:
@@ -624,7 +641,7 @@ def full_prompt(spec, specs):
         prev = specs[rid]
         tokens = full_prompt(prev, specs) + [fake_token(prev, k) for k in range(num_outputs)]
     prompt = prompt_tokens(spec["segments"])
-    for _, offset, length in spec.get("images", ()):
+    for _, offset, length, *_ in spec.get("images", ()):
         prompt[offset:offset + length] = [IMAGE_TOKEN] * length
     return tokens + prompt
 
@@ -637,8 +654,8 @@ def full_images(spec, specs):
         prev = specs[spec["prefix_of"][0]]
         images = full_images(prev, specs)
         start = len(full_prompt(spec, specs)) - sum(n for _, n in spec["segments"])
-    return images + [[name, start + offset, length]
-                     for name, offset, length in spec.get("images", ())]
+    return images + [[name, start + offset, *size]
+                     for name, offset, *size in spec.get("images", ())]
 
 
 def blocks(groups):
@@ -921,11 +938,23 @@ def main() -> int:
     args = engine_args_parser(__doc__).parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
+    import torch
     from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
     from vllm.sampling_params import RepetitionDetectionParams, SamplingParams
     from vllm.v1.request import Request
 
+    def mask(length):
+        """Which tokens of an image stand for an embedding; None for all."""
+        if not FRAME:
+            return None
+        embeds = torch.ones(length, dtype=torch.bool)
+        embeds[:FRAME] = embeds[length - FRAME:] = False
+        return embeds
+
+    global FRAME
     with reference_engine(args) as eng:
+        FRAME = int(is_muse(eng.config))
+
         def make_request(spec, specs):
             extra = {}
             if spec["repetition"] is not None:
@@ -943,8 +972,8 @@ def main() -> int:
             # The input processor sets the tokenizer's eos.
             params.update_from_generation_config({}, EOS_TOKEN)
             images = [MultiModalFeatureSpec(data=None, modality="image", identifier=name,
-                                            mm_position=PlaceholderRange(offset, length))
-                      for name, offset, length in full_images(spec, specs)]
+                                            mm_position=PlaceholderRange(offset, length, mask(length)))
+                      for name, offset, length, *_ in full_images(spec, specs)]
             return Request(request_id=spec["id"], prompt_token_ids=full_prompt(spec, specs),
                            mm_features=images or None,
                            sampling_params=params, pooling_params=None, arrival_time=0.0,
@@ -968,6 +997,12 @@ def main() -> int:
                 scenarios = [sc for sc in scenarios if sc["num_blocks"] is None]
         elif config["num_blocks_per_group"] is not None:
             scenarios = group_pool_scenarios(scenarios, config)
+        if FRAME:
+            if not IMAGES and not args.draft:
+                more = muse_scenarios(config)
+                scenarios += [{**sc, "threshold": 128, "requests": [
+                    {**DEFAULTS, **r} for r in sc["requests"]]} for sc in more]
+            muse_pools(config, scenarios, prompt_length)
         for sc in scenarios:
             if only and sc["name"] not in only:
                 continue

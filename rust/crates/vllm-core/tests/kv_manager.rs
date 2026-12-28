@@ -7,7 +7,8 @@
 //! speculative decoding, run `p6-kv-manager` with a DFlash2 draft (seven
 //! drafts per step, blocks of 2 304 tokens, the draft's sliding window),
 //! with prefix caching over one pool and, on the NVFP4-KV routes, without
-//! it and with a pool per group.
+//! it and with a pool per group. Run `p8-kv-manager` is Muse Glimmer's:
+//! blocks of 64 tokens in groups with and without a sliding window.
 //!
 //! The golden drove the reference's scheduler over synthetic loads and
 //! logged every call it made on the manager: the request's state before the
@@ -56,6 +57,10 @@ const DRAFT_ROUTES: [(&str, usize); 10] = [
     ("1x1M-batch9216", 23),
     ("1x1M-batch23040", 23),
 ];
+
+const MUSE_RUN: &str = "p8-kv-manager";
+const MUSE_ROUTES: [(&str, usize); 3] =
+    [("1x32K", 27), ("1x32K-nodraft", 13), ("1x32K-nocache", 27)];
 
 fn groups_of(v: &Json) -> Vec<Vec<usize>> {
     v["blocks"].as_array().unwrap().iter().map(ids_of).collect()
@@ -460,4 +465,10 @@ fn kv_manager_matches_reference_goldens_with_drafts() {
     let total = replay_run(DRAFT_RUN, &DRAFT_ROUTES);
     // The loads reach what the drafts change.
     assert!(total.hits > 0 && total.refused > 0 && total.preemptions > 0);
+}
+
+#[test]
+fn kv_manager_matches_reference_goldens_of_muse() {
+    let total = replay_run(MUSE_RUN, &MUSE_ROUTES);
+    assert!(total.hits > 0);
 }

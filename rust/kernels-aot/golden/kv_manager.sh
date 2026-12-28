@@ -18,6 +18,8 @@
 #   routes of more than one sequence get the launcher's long-prefill
 #   threshold of 2,560 tokens.
 #   GOLDEN_BATCH=<tokens> replaces the route's token budget of a step.
+#   GOLDEN_FAMILY=muse (Phase 8) takes the image and the settings of weicj's v0.3.8
+#   for Muse Glimmer.
 #   GOLDEN_SCRIPT=scheduler.py runs the scheduler goldens instead (scheduler.sh),
 #   with GOLDEN_IMAGES=1 its loads of requests with images.
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
@@ -29,6 +31,16 @@ shift 4
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
 IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
+FAMILY=${GOLDEN_FAMILY:-qwen4}
+FAMILY_ENV=(-e VLLM_SM75_PREFER_HUMMING=1 -e VLLM_KV_CACHE_LAYOUT=BLNHC)
+case $FAMILY in
+  qwen4) ;;
+  muse)
+    IMAGE=vllm-2080ti:0.3.8-vllm0.34.0
+    FAMILY_ENV=(-e SM75_MUSE_TP2=1 -e VLLM_KV_CACHE_LAYOUT=BLHNC -e VLLM_USE_FLASHINFER_SAMPLER=0)
+    : "${GOLDEN_BATCH:=2048}" ;;
+  *) echo "no family $FAMILY" >&2; exit 64 ;;
+esac
 OUT=$BASE/golden/$RUN
 [[ -d "$MODEL" ]] || { echo "no model $MODEL" >&2; exit 64; }
 KV_DTYPE=${GOLDEN_KV_DTYPE:-fp8}
@@ -47,7 +59,7 @@ fi
 mkdir -p "$OUT/out"
 {
   date -Is
-  echo "run=$RUN gpu=$GPU model=$MODEL quantization=$QUANT kv=$KV_DTYPE draft=${DRAFT:-none} batch=${GOLDEN_BATCH:-default} routes=$*"
+  echo "run=$RUN family=$FAMILY gpu=$GPU model=$MODEL quantization=$QUANT kv=$KV_DTYPE draft=${DRAFT:-none} batch=${GOLDEN_BATCH:-default} routes=$*"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
   nvidia-smi --id="$GPU" --query-gpu=index,name,driver_version --format=csv
 } >>"$OUT/env.txt" 2>&1
@@ -64,7 +76,7 @@ for SPEC in "$@"; do
     (( SEQS == 1 )) || DRAFT_ARGS+=(--long-prefill-token-threshold 2560)
   fi
   docker run --rm --gpus "\"device=$GPU\"" --ipc=host --network host --user "$(id -u):$(id -g)" \
-    -e HOME=/tmp -e GOLDEN_IMAGES="${GOLDEN_IMAGES:-0}" -e VLLM_SM75_PREFER_HUMMING=1 -e VLLM_KV_CACHE_LAYOUT=BLNHC \
+    -e HOME=/tmp -e GOLDEN_IMAGES="${GOLDEN_IMAGES:-0}" "${FAMILY_ENV[@]}" \
     ${KV_ENV[@]+"${KV_ENV[@]}"} \
     --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \

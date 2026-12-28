@@ -185,3 +185,26 @@ What differs on purpose, or was not expected:
 - **`QUANTIZATION` missing.** v0.3.8 then starts Muse without the kernels of the route. The port knows only the route and starts it.
 - **Allowed origins.** v0.3.8 allows no other origin for a server on this machine and all of them in the LAN. The port does the same for Muse. For Qwen4 it keeps the behavior of v0.3.5-post8.
 - **Page layout of the KV cache.** v0.3.8 asks for `BLHNC` only with drafts. Without them it uses `LBNHC`. The port has `BLHNC` in both cases. The layout decides where a value lies, not what it is.
+
+## 14. KV cache and scheduler
+
+`kernels-aot/golden/kv_manager.sh` and `scheduler.sh` drive the reference's KV manager and scheduler of v0.3.8 through prepared and random loads, without the model. The port repeats every call.
+
+| Recording | Settings | Loads | Extent | Result |
+|---|---|---:|---|---|
+| KV manager | with DFlash2 | 27 | 50,117 calls, 76 prefix hits | equal |
+| | without a draft | 13 | 39,865 calls, 60 prefix hits | equal |
+| | without prefix caching | 27 | 53,358 calls | equal |
+| Scheduler | with DFlash2 | 80 | 12,909 steps | equal |
+| | without a draft | 41 | 9,179 steps | equal |
+| | without prefix caching | 80 | 14,082 steps | equal |
+| Scheduler with images | with DFlash2 | 36 | 3,529 steps, 331 images | equal |
+| | without a draft | 34 | 6,342 steps, 307 images | equal |
+
+Compared are the results of every call, the free blocks and their order, and the state of every group and request (`kv_manager.rs` and `scheduler.rs` in `vllm-core/tests/`). The plan of the buffer is equal too: groups, block counts, and size, stride and place of every layer, for a context of 1,048,576 tokens and the block counts the reference chooses itself, 41,124 with DFlash2 and 47,919 without (`layout_of_muse_matches_the_reference_planner`).
+
+What Muse brings along:
+
+- **Three of four layers have a window.** Their groups give blocks back while a request runs: a block behind the last 2,048 tokens is free as soon as no step in flight reads it. A prefix hit needs only the blocks the window still reads.
+- **Page sizes.** Without a draft every layer has the same page, and the reference counts a group's page per layer. With the draft, whose pages are eight times as large, it counts all layers of a group together. The memory is laid out alike in both cases.
+- **Without prefix caching a request gets no block hashes.** The recording script hashed them all the same at first, which the engine of the reference does not do (`v1/engine/core.py`). The script was corrected and the recording repeated.

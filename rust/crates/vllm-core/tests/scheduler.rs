@@ -25,7 +25,8 @@ use std::path::{Path, PathBuf};
 use common::sched::{
     context, finished_status, outputs_json, plan_json, scheduler_config, state_json, DraftWorker,
     Spec, Tally, DRAFT_IMAGES_ROUTES, DRAFT_IMAGES_RUN, DRAFT_ROUTES, DRAFT_RUN, GROUP_POOL_ROUTES,
-    GROUP_POOL_RUN, IMAGES_ROUTES, IMAGES_RUN, ROUTES, RUN,
+    GROUP_POOL_RUN, IMAGES_ROUTES, IMAGES_RUN, MUSE_IMAGES_ROUTES, MUSE_IMAGES_RUN, MUSE_ROUTES,
+    MUSE_RUN, ROUTES, RUN,
 };
 use common::{configs, golden_dir, group_counts, read_json, usize_of};
 use serde_json::{json, Value as Json};
@@ -314,6 +315,21 @@ fn scheduler_matches_reference_with_drafts() {
 fn scheduler_matches_reference_with_drafts_and_images() {
     let total = replay_routes(DRAFT_IMAGES_RUN, &DRAFT_IMAGES_ROUTES);
     assert!(total.images > 0 && total.preemptions > 0);
+}
+
+/// Muse Glimmer: groups with a sliding window, which give blocks back while a
+/// request runs and shorten the prefix hits.
+#[test]
+fn scheduler_matches_reference_for_muse() {
+    let total = replay_routes(MUSE_RUN, &MUSE_ROUTES);
+    assert!(total.padded > 0 && total.cut_drafts > 0 && total.skipped_drafts > 0);
+}
+
+/// Its images have a token before and one after those of the embeddings.
+#[test]
+fn scheduler_matches_reference_for_muse_with_images() {
+    let total = replay_routes(MUSE_IMAGES_RUN, &MUSE_IMAGES_ROUTES);
+    assert!(total.images > 0 && total.finishes.contains_key("FINISHED_ERROR"));
 }
 
 /// Each running request has a row in the drafter's pass for every place it

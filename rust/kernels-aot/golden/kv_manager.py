@@ -43,6 +43,10 @@ none. The loads are `draft_scenarios`.
 config.json also holds the plan itself (`plan`): the tensors of the buffer
 and, per group, the pages and the most blocks one request takes.
 
+Muse Glimmer (Phase 8) has blocks of 64 tokens and no states; what its loads
+are measured in is the sliding window of its layers (2,048 tokens), and small
+pools hold the longest prompt of a load and a little more (`muse_pools`).
+
 Writes OUT/config.json and OUT/<scenario>.json.
 
 Test-time only; the Rust runtime does not use Python.
@@ -192,10 +196,83 @@ def draft_shape(config):
     groups = config["groups"]
     main = [i for i, g in enumerate(groups) if g["manager"] == "FullAttentionManager"]
     assert len(main) == 1, groups
+    if is_muse(config):
+        window = groups[[g["manager"] for g in groups].index("SlidingWindowManager")]
+        return window["spec"]["sliding_window"], 1, window
     fixed = sum(1 + (g["spec"]["num_speculative_blocks"] or 0) for g in groups
                 if g["manager"] == "MambaManager") + 1
     draft = groups[[g["manager"] for g in groups].index("SlidingWindowManager")]
     return groups[main[0]]["block_size"], fixed, draft
+
+
+def is_muse(config):
+    return config["model_type"] == "muse_glimmer"
+
+
+def muse_pools(config, scenarios, length_of):
+    """Gives the loads with a small pool one for Muse Glimmer: the blocks of its
+    longest request and up to as many again. `length_of` is the length of the
+    prompt of a request among those of its load, by id."""
+    for n, sc in enumerate(scenarios):
+        if sc["num_blocks"] is None:
+            continue
+        specs = {r["id"]: r for r in sc["requests"]}
+        most = max(length_of(r, specs) + r["max_tokens"] for r in sc["requests"])
+        # The drafts of the last step and the step in flight.
+        most = min(most + 16, config["max_model_len"])
+        need = sum(min(-(-most // g["block_size"]),
+                       g["max_admission_blocks_per_request"] or most) for g in config["groups"])
+        sc["num_blocks"] = min(1 + need + 37 * n % need, config["num_blocks"])
+    return scenarios
+
+
+def muse_scenarios(config):
+    """What the other loads leave out for Muse Glimmer: prompts and hits next to
+    the ends of its blocks, its window and its steps."""
+    window, _, _ = draft_shape(config)
+    block = config["groups"][0]["block_size"]
+    limit = config["max_model_len"]
+    names = list(ACCEPT)
+    out = []
+
+    def add(name, requests, num_blocks=None):
+        out.append({"name": name, "num_blocks": num_blocks, "requests": [
+            {**r, "accept": ACCEPT[names[n % len(names)]]} for n, r in enumerate(requests)]})
+
+    def chain(prefix, loads):
+        """One request after the other."""
+        return [req(f"{prefix}{n}", segments, length, seed=2000 + 100 * ord(prefix) + n,
+                    **({"after": f"{prefix}{n - 1}"} if n else {"at": 0}))
+                for n, (segments, length) in enumerate(loads)]
+
+    ends = [block, 2 * block, window, window + block, 2 * window, 3 * window + 5 * block]
+    lengths = [end + d for end in ends for d in (-1, 0, 1)]
+    add("block_edges", chain("a", [([(2000 + n // 2, lengths[n // 2])], 9)
+                                   for n in range(2 * len(lengths))]))
+    # A long prompt, then ones that leave it at another place: the windows hit
+    # where all their blocks before that place are still cached.
+    long = (2100, 6 * window + 100)
+    cuts = [6 * window, 5 * window + 1, 5 * window, 4 * window - block, 3 * window + 40,
+            2 * window, window + block, window, window - 1, block, block - 1]
+    leave = [([long], 20)]
+    for n, cut in enumerate(cuts):
+        leave += [([(2100, cut), (2101 + n, 300)], 12), ([long], 5)]
+    add("leave", chain("b", leave))
+    # The same where the pool holds little more than one request.
+    add("leave_small", chain("c", leave), num_blocks=0)
+    # Long answers: the windows give their blocks back while they grow.
+    add("long_answers", chain("d", [
+        ([(2200, 40)], 1200), ([(2200, 40)], 30), ([(2201, window - 30)], 700),
+        ([(2201, window - 30), (2202, 500)], 300)]))
+    add("eviction", chain("e", [([(2300 + n % 5, 2 * window + 77 * n)], 25) for n in range(15)]),
+        num_blocks=0)
+    assert all(sum(n for _, n in r["segments"]) + r["max_tokens"] < limit
+               for sc in out for r in sc["requests"]), limit
+    return out
+
+
+def load_length(request, _specs=None):
+    return sum(length for _, length in request["segments"])
 
 
 def draft_scenarios(config):
@@ -328,6 +405,9 @@ def draft_scenarios(config):
         lru.append(req("l6r", [(106, 4 * b + 300)], 12, after="l0r", seed=121,
                        accept=ACCEPT["all"]))
         add("lru", lru, fixed + 30)
+        if is_muse(config):
+            assert max_num_seqs == 1, "the loads that preempt are for blocks of Qwen4"
+            return muse_pools(config, out + muse_scenarios(config), load_length)
         if max_num_seqs > 1:
             # Prompts of eight blocks that reach the ninth while decoding:
             # the pool admits two of them (the draft group's need is capped
@@ -630,7 +710,7 @@ def plan_record(config, vllm_config):
         width = spec.max_num_blocks_per_req(vllm_config, max_len)
         groups.append({
             "layers": list(g.layer_names),
-            "is_draft": g.is_eagle_group,
+            "is_eagle_group": g.is_eagle_group,
             "page_size_bytes": spec.page_size_bytes,
             "max_blocks": (spec.max_memory_usage_pages(vllm_config)
                            if isinstance(spec, UniformTypeKVCacheSpecs)
@@ -723,6 +803,17 @@ def reference_engine(args):
         drafting["per_request_spec_decode_metrics"] = "detailed"
     if args.long_prefill_token_threshold:
         drafting["long_prefill_token_threshold"] = args.long_prefill_token_threshold
+    model_type = json.loads((Path(args.model) / "config.json").read_text())["model_type"]
+    if model_type == "muse_glimmer":
+        # The server's arguments of run `p8-eng-safe-draft`.
+        cache_mode = {}
+        family = {"prefill_schedule_interval": 4, "long_prefill_token_threshold": 128}
+    else:
+        family = {
+            "mm_processor_kwargs": {"size": {"shortest_edge": 65536, "longest_edge": 1048576}},
+            "engram_config": {"disk_offload": True},
+            "additional_config": {"gdn_prefill_backend": "flashqla_legacy"},
+        }
     engine_args = EngineArgs(
         model=args.model,
         trust_remote_code=True,
@@ -740,17 +831,14 @@ def reference_engine(args):
         enable_prefix_caching=caching,
         **cache_mode,
         limit_mm_per_prompt={"image": 64, "video": 0, "audio": 0},
-        mm_processor_kwargs={"size": {"shortest_edge": 65536, "longest_edge": 1048576}},
         max_num_batched_tokens=args.max_num_batched_tokens,
         max_num_seqs=args.max_num_seqs,
         enable_chunked_prefill=True,
         # The compact plan derives its counts and takes no override.
         num_gpu_blocks_override=args.num_blocks if args.kv_cache_dtype == "fp8" else None,
         load_format="dummy",
-        engram_config={"disk_offload": True},
         kernel_config={"enable_jit_warmup": False},
-        additional_config={"gdn_prefill_backend": "flashqla_legacy"},
-        **drafting,
+        **{**drafting, **family},
     )
     vllm_config = engine_args.create_engine_config()
     vllm_config.parallel_config.rank = 0
@@ -807,8 +895,9 @@ def reference_engine(args):
 
         hash_fn = get_hash_fn_by_name(vllm_config.cache_config.prefix_caching_hash_algo)
         init_none_hash(hash_fn)
+        # As in v1/engine/core.py: without prefix caching requests get no hashes.
         hasher = get_request_block_hasher(hash_block_size, hash_fn,
-                                          vllm_config.num_hash_lookahead_tokens)
+                                          vllm_config.num_hash_lookahead_tokens) if caching else None
         sched_cls = vllm_config.scheduler_config.get_scheduler_cls()
 
         def make_scheduler(num_blocks):
@@ -832,7 +921,7 @@ def reference_engine(args):
         mgr = probe.kv_cache_manager
         coord = mgr.coordinator
         config = {
-            "route": args.route, "max_model_len": args.max_model_len,
+            "route": args.route, "model_type": model_type, "max_model_len": args.max_model_len,
             "max_num_seqs": args.max_num_seqs, "prefix_caching": caching,
             "num_blocks": sched_config.num_blocks,
             "num_blocks_per_group": sched_config.num_blocks_per_group,
@@ -896,7 +985,10 @@ def main() -> int:
               f"{config['hash_block_size']}, {config['scheduler_cls']}", flush=True)
 
         only = {s for s in args.only.split(",") if s}
-        for sc in draft_scenarios(config) if args.draft else scenarios(args.max_num_seqs):
+        loads = draft_scenarios(config) if args.draft else scenarios(args.max_num_seqs)
+        if is_muse(config) and not args.draft:
+            loads = muse_pools(config, loads + muse_scenarios(config), load_length)
+        for sc in loads:
             if only and sc["name"] not in only:
                 continue
             result = run_scenario(sc, eng.make_scheduler, make_request, args.route)

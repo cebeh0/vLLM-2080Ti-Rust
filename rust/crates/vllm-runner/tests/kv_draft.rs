@@ -9,7 +9,8 @@
 //! the groups with their layers, pages and block counts, and the tensors
 //! with the offsets of every layer, once as one pool for all groups and on
 //! the NVFP4-KV routes as a pool per group. The scheduler's KV-cache config
-//! the runner derives from the layout must be the reference's too.
+//! the runner derives from the layout must be the reference's too. The same for
+//! Muse Glimmer, with a draft and without (run `p8-kv-manager`).
 //!
 //! Needs `RUSTPORT_GOLDEN_DIR` and the checkpoint's `config.json`; no GPU.
 
@@ -26,7 +27,9 @@ use vllm_runner::engine::kv_cache_config;
 use vllm_runner::kv_cache::{
     DraftKv, GroupRole, KvLayout, KvPlan, KvSettings, MixerPlacement, SpecKv,
 };
-use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, NVFP4_KV};
+use vllm_runner::route::{
+    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, NVFP4_KV,
+};
 
 const RUN: &str = "p6-kv-manager";
 /// The golden routes with the runner's; the last two are the profile
@@ -43,6 +46,8 @@ const ROUTES: [(&str, Route); 10] = [
     ("1x1M-batch9216", FP8_KV_1X),
     ("1x1M-batch23040", FP8_KV_1X),
 ];
+const MUSE_RUN: &str = "p8-kv-manager";
+const MUSE_TARGET_LAYERS: usize = 52;
 /// Layers of the target; the draft's are numbered after them.
 const TARGET_LAYERS: usize = 40;
 
@@ -83,21 +88,22 @@ fn role_of(group: &Value) -> GroupRole {
 
 /// The route's KV settings with the draft the golden's config describes.
 fn settings(route: &Route, cfg: &Value) -> KvSettings {
-    let window = cfg["groups"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|g| g["manager"] == "SlidingWindowManager")
-        .expect("a draft group");
-    let spec = &window["spec"];
+    let windows = |g: &&Value| g["manager"] == "SlidingWindowManager";
+    let windows = cfg["groups"].as_array().unwrap().iter().filter(windows);
+    settings_with(route, cfg, &windows.collect::<Vec<_>>())
+}
+
+/// The route's KV settings with a draft whose layers are in `drafts`.
+fn settings_with(route: &Route, cfg: &Value, drafts: &[&Value]) -> KvSettings {
+    let num_layers = |g: &&Value| g["layers"].as_array().unwrap().len();
     KvSettings {
         prefix_caching: cfg["prefix_caching"].as_bool().unwrap(),
         max_num_seqs: usize_of(&cfg["max_num_seqs"]),
         max_in_flight_tokens: int(&cfg["max_in_flight_tokens"]),
-        spec: Some(SpecKv {
+        spec: drafts.first().map(|g| &g["spec"]).map(|spec| SpecKv {
             num_tokens: int(&cfg["num_speculative_tokens"]),
             draft: DraftKv {
-                num_layers: window["layers"].as_array().unwrap().len(),
+                num_layers: drafts.iter().map(num_layers).sum(),
                 num_kv_heads: int(&spec["num_kv_heads"]),
                 head_dim: int(&spec["head_size"]),
                 sliding_window: int(&spec["sliding_window"]),
@@ -281,6 +287,108 @@ fn layout_with_a_draft_matches_the_reference_planner() {
             assert_eq!(ours, ids_of(&plan["num_blocks_per_group"]), "{name}");
         }
         check_tensors(name, &layout, plan, kv_plan);
+        check_scheduler_config(name, &layout, &cfg, kv_plan);
+    }
+}
+
+/// The layer of a Muse Glimmer cache: `model.layers.<n>.` for the target and,
+/// counting on, the draft.
+fn muse_layer_of(name: &Value) -> usize {
+    let name = name.as_str().unwrap();
+    let rest = name.strip_prefix("model.layers.").expect("a layer's name");
+    rest.split_once('.').unwrap().0.parse().unwrap()
+}
+
+/// Muse Glimmer's groups: every layer's page and its place in the block, with
+/// the draft's layers in groups of their own.
+#[test]
+fn layout_of_muse_matches_the_reference_planner() {
+    let config = ModelConfig::from_checkpoint(&common::muse_model_dir()).unwrap();
+    for (name, draft_layers) in [
+        ("1x1M", 5),
+        ("1x1M-nodraft", 0),
+        ("1x32K", 5),
+        ("1x32K-nodraft", 0),
+        ("1x32K-nocache", 5),
+    ] {
+        let cfg = read_json(&golden_dir(MUSE_RUN).join(name).join("config.json"));
+        // The draft's layers are numbered after the target's.
+        let is_draft = |g: &Value| muse_layer_of(&g["layers"][0]) >= MUSE_TARGET_LAYERS;
+        let plan = &cfg["plan"];
+        let (specs, groups) = (cfg["groups"].as_array().unwrap(), plan["groups"].as_array());
+        let groups = groups.unwrap();
+        let drafts: Vec<&Value> = (specs.iter().zip(groups))
+            .filter_map(|(spec, group)| is_draft(group).then_some(spec))
+            .collect();
+        let settings = KvSettings {
+            max_model_len: int(&cfg["max_model_len"]),
+            ..settings_with(&MUSE, &cfg, &drafts)
+        };
+        let layout = KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings).unwrap();
+        assert_eq!(layout.block_size, int(&plan["block_size"]), "{name}: block");
+        let roles: Vec<GroupRole> = (specs.iter().zip(groups))
+            .map(|(spec, group)| match spec["manager"].as_str().unwrap() {
+                "FullAttentionManager" => GroupRole::Full,
+                "SlidingWindowManager" if is_draft(group) => GroupRole::Draft,
+                "SlidingWindowManager" => GroupRole::Window,
+                other => panic!("{name}: manager {other}"),
+            })
+            .collect();
+        assert_eq!(layout.groups, roles, "{name}: groups");
+        for (g, group) in groups.iter().enumerate() {
+            let what = format!("{name}: group {g} ({:?})", roles[g]);
+            let count = |key: &str| usize_of(&group[key]);
+            // The page of one layer, and of all layers of the group. Without a
+            // draft every layer has the same, and the plan names that one.
+            let page = int(&specs[g]["spec"]["page_size_bytes"]);
+            let pages = page * group["layers"].as_array().unwrap().len() as i64;
+            assert_eq!(layout.group_bytes[g], pages, "{what}");
+            let planned = if drafts.is_empty() { page } else { pages };
+            assert_eq!(int(&group["page_size_bytes"]), planned, "{what}: plan");
+            assert_eq!(
+                layout.max_blocks_per_request(g),
+                count("max_blocks"),
+                "{what}"
+            );
+            assert_eq!(
+                layout.table_width_of(g),
+                count("max_num_blocks_per_req"),
+                "{what}"
+            );
+        }
+        let kv_plan = KvPlan::Shared {
+            num_blocks: usize_of(&cfg["num_blocks"]),
+        };
+        let pools = layout.pools(kv_plan).unwrap();
+        let muse = layout.muse().unwrap();
+        let mut seen = 0;
+        for t in plan["tensors"].as_array().unwrap() {
+            assert_eq!(
+                KvLayout::pool_bytes(&pools).unwrap(),
+                int(&t["size"]),
+                "{name}"
+            );
+            for (k, layer) in t["layers"].as_array().unwrap().iter().enumerate() {
+                let g = (groups.iter())
+                    .position(|g| g["layers"].as_array().unwrap().contains(layer))
+                    .unwrap();
+                let l = muse_layer_of(layer);
+                let place = match is_draft(&groups[g]) {
+                    true => layout.draft_layers[l - muse.layers.len()],
+                    false => muse.layers[l],
+                };
+                assert_eq!(place.group, g, "{name}: {layer}");
+                assert_eq!(
+                    pools[g].page_bytes,
+                    int(&t["block_stride"]),
+                    "{name}: {layer}"
+                );
+                let offset = int(&t["offset"]) + k as i64 * int(&t["layer_stride"]);
+                assert_eq!(pools[g].base + place.offset, offset, "{name}: {layer}");
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, muse.layers.len() + draft_layers, "{name}: layers");
         check_scheduler_config(name, &layout, &cfg, kv_plan);
     }
 }
