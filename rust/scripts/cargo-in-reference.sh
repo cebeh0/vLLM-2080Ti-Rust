@@ -51,6 +51,10 @@
 #                       INT4 W4A16 checkpoint of the INT4 route, mounted
 #                       read-only at the same path and passed on (default
 #                       ~/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound)
+#   RUSTPORT_MODEL_DIR_MUSE
+#                       Muse Glimmer 1.5 30B NVFP4 checkpoint, mounted read-only
+#                       at the same path and passed on (default: the checkpoint
+#                       on the ki-rig host)
 #   RUSTPORT_AOT_FP8    kernels-aot output (humming/) of the FP8 expert golden
 #                       run, mounted likewise (default target/aot-fp8)
 #   RUSTPORT_AOT_QSA_DCP
@@ -134,6 +138,10 @@ fi
 draft_model_dir=${RUSTPORT_MODEL_DIR_DRAFT:-/opt/ki-server/models/Qwen4-35B-A3B-Dflash2}
 if [[ -d $draft_model_dir ]]; then
     cache_args+=(-v "$draft_model_dir:$draft_model_dir:ro" -e RUSTPORT_MODEL_DIR_DRAFT="$draft_model_dir")
+fi
+muse_model_dir=${RUSTPORT_MODEL_DIR_MUSE:-/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-Uncensored}
+if [[ -d $muse_model_dir ]]; then
+    cache_args+=(-v "$muse_model_dir:$muse_model_dir:ro" -e RUSTPORT_MODEL_DIR_MUSE="$muse_model_dir")
 fi
 fp8_aot=${RUSTPORT_AOT_FP8:-$workspace/target/aot-fp8}
 if [[ -d $fp8_aot ]]; then

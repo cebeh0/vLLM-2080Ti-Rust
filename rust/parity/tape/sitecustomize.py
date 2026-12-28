@@ -30,7 +30,10 @@
 #                 grid, arguments
 #     ext         calls into Python extension modules of the vllm and
 #                 flashinfer packages that bypass the dispatcher (pybind11
-#                 fork kernels, TVM-FFI FlashInfer functions)
+#                 fork kernels, TVM-FFI FlashInfer functions), and the plan and
+#                 the launch of FlashInfer's paged attention (Muse Glimmer)
+#                 The norm of Muse Glimmer's layers, which the reference calls
+#                 without its module, is recorded as that module's enter/exit
 #     plan        first line of an execute_model step: the scheduler output
 #                 (new requests with prompt, sampling parameters and blocks
 #                 per KV-cache group, cached requests with new blocks, tokens
@@ -427,6 +430,47 @@ _DFLASH = "vllm.model_executor.models.qwen3_dflash"
 _DFLASH2 = "vllm.model_executor.models.qwen3_dflash2"
 _SM75 = "vllm.model_executor.models.dflash2_sm75"
 _SPEC = "vllm.v1.worker.gpu.spec_decode"
+def _install_batch_prefill(module) -> None:
+    """Records the calls of FlashInfer's batch attention modules: the plan on
+    the host and the launch. The wrapper classes take the functions from here."""
+    import functools
+    import types
+
+    get = module.get_batch_prefill_module
+
+    @functools.cache
+    def recording(*args):
+        found = vars(get(*args))
+        return types.SimpleNamespace(**{
+            k: _wrap_call(f"flashinfer.batch_prefill.{k}", v) if callable(v) else v
+            for k, v in found.items()})
+
+    module.get_batch_prefill_module = recording
+
+
+def _install_muse_norm(module) -> None:
+    """Records muse_fast.norm(module, x, residual) of the fork as a call of the
+    norm module it is given."""
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    norm = module.norm
+
+    def recording(mod, x, r=None, y=None):
+        rec = _State.active
+        if rec is None:
+            return norm(mod, x, r, y)
+        name = rec.names[id(mod)]
+        rec.event("enter", name, cls=type(mod).__name__, inputs=rec.summ([x, r]))
+        out = norm(mod, x, r, y)
+        i = rec.event("exit", name, out=rec.summ(out))
+        if rec.dumps(name):
+            with _disable_current_modes():
+                rec.save(i, name, _flat(out))
+        return out
+
+    module.norm = recording
+
+
 # The steps of the DFlash2 draft that are no module calls: module, class (None
 # for a function), attribute, the span's name (after the draft module the
 # method belongs to, or the one that is running), and what to dump: the
@@ -858,6 +902,8 @@ _AFTER_IMPORT = {
     "vllm.v1.worker.gpu.model_runner": _install_runner,
     "triton.backends.nvidia.driver": _install_triton_launcher,
     "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer": _install_topk_recorder,
+    "flashinfer.prefill": _install_batch_prefill,
+    "vllm_sm75_muse.muse_fast": _install_muse_norm,
 }
 
 

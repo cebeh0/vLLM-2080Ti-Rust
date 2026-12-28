@@ -26,14 +26,15 @@ humming::launch_kernel without sorted_ids, one table per layer shape
 (shape_n, shape_k), the stream-K rows as the heuristic chose them. With
 --dense-out they are written there, keyed by shape_n (the scale's last
 dimension) and shape_k (the input's last dimension); without it a tape with
-dense launches is an error.
+dense launches is an error. Routes without MoE layers (Muse Glimmer) have
+only these: there --out is left out, and a tape with MoE launches is an error.
 
 A tape is one of the op tape (parity/tape) or a capture's humming-tape
 (capture/sitecustomize.py). The tables depend on the layers, not on the mode:
 with --add the script requires the tables OUT already has and adds the mode
 and the tapes to it.
 
-Usage: moe_tables.py --cubins DIR --mode MODE --out FILE [--dense-out FILE] [--add] TAPE.jsonl...
+Usage: moe_tables.py --cubins DIR --mode MODE [--out FILE] [--dense-out FILE] [--add] TAPE.jsonl...
 """
 import argparse
 import json
@@ -175,10 +176,12 @@ def main() -> int:
     ap.add_argument("tapes", nargs="+", type=Path)
     ap.add_argument("--cubins", required=True, type=Path)
     ap.add_argument("--mode", required=True)
-    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--out", type=Path)
     ap.add_argument("--dense-out", type=Path)
     ap.add_argument("--add", action="store_true", help="add the mode to the existing files")
     args = ap.parse_args()
+    if args.out is None and args.dense_out is None:
+        ap.error("neither --out nor --dense-out")
 
     ids = ids_by_hash(args.cubins)
     tables: dict[str, list[int]] = {}
@@ -197,23 +200,26 @@ def main() -> int:
     dense = {kind: values for kind, values in tables.items() if kind.startswith("dense:")}
     for kind in dense:
         del tables[kind]
-    if set(tables) != {"w13", "w2", "process_input"}:
+    if set(tables) != (set() if args.out is None else {"w13", "w2", "process_input"}):
         raise SystemExit(f"tables found: {sorted(tables)}")
     if dense and args.dense_out is None:
         raise SystemExit(f"dense GEMM tables {sorted(dense)} found, but no --dense-out")
-    out = {
-        "modes": [args.mode],
-        "source": sources,
-        "launches": launches,
-    }
-    for kind in ("w13", "w2", "process_input"):
-        out[kind] = rows(tables[kind], ids, kind)
-    if args.add:
-        out = merged(args.out, out)
-    args.out.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
-    print(f"launches={launches} w13={len(out['w13'])} w2={len(out['w2'])} "
-          f"process_input={len(out['process_input'])} -> {args.out}")
+    if args.out is not None:
+        out = {
+            "modes": [args.mode],
+            "source": sources,
+            "launches": launches,
+        }
+        for kind in ("w13", "w2", "process_input"):
+            out[kind] = rows(tables[kind], ids, kind)
+        if args.add:
+            out = merged(args.out, out)
+        args.out.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
+        print(f"launches={launches} w13={len(out['w13'])} w2={len(out['w2'])} "
+              f"process_input={len(out['process_input'])} -> {args.out}")
     if args.dense_out is not None:
+        if not dense:
+            raise SystemExit("no dense GEMM launches found")
         layers = []
         for kind in sorted(dense, key=lambda k: tuple(int(x) for x in k[6:].split("x"))):
             n, k = (int(x) for x in kind[6:].split("x"))
