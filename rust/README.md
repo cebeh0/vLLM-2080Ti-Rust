@@ -12,15 +12,15 @@ Plan and architecture are in [`docs/rust-port/`](../docs/rust-port/), above all 
 |---|---|
 | `vllm-sys` | C ABI to libtorch 2.14.0+cu130 (CMake shim `cpp/`) and to the kernel libraries of the reference image. **Only crate with `unsafe`**; every block has a `SAFETY` comment. |
 | `vllm-loader` | Access to checkpoints: safetensors, name index over a checkpoint directory, whole and sliced reads (the TP slices of vLLM's loaders). |
-| `vllm-model` | The Qwen4-Exp text model of the parity routes and the vision tower on one TP rank: configuration, weights, forward, sampler. |
+| `vllm-model` | The models on one TP rank: configuration, weights, forward, sampler. Qwen4-35B-A3B with its vision tower, and Muse Glimmer 1.5 30B with its vision encoder in `src/muse/`. |
 | `vllm-runner` | The model runner of the parity routes: KV cache, inputs per step, generation with the sampler, the engine loop, the parity tools `rustport-parity` and `rustport-engine`. |
 | `vllm-core` | The scheduler side of the engine: requests, KV block manager with prefix caching, bookkeeping of the encoder cache, scheduler. CPU only. |
-| `vllm-text` | The text side of the server: tokenizer, chat encoding of Qwen4, length check of the prompts, detokenizer with stop strings, logprobs and `usage` in the format of the API, parsers for reasoning and tool calls. CPU only. |
+| `vllm-text` | The text side of the server: tokenizer, chat encoding of both models, length check of the prompts, detokenizer with stop strings, logprobs and `usage` in the format of the API, parsers for reasoning and tool calls. CPU only. |
 | `vllm-media` | The images of a request: loading from `data:`, `http` and `https` URLs, decoders for PNG, JPEG, WebP, GIF and BMP, scaling and patches like the checkpoint's image processor. CPU only. |
 | `vllm-server` | The HTTP server on axum: validation of the requests, the OpenAI routes with and without streaming, `/tokenize`, `/metrics`, the status page `/dashboard`, the program `rustport-server`. |
 | `vllm-launcher` | The launcher `rustport-launcher`: settings, profiles, starting and stopping the server's container. Depends on none of the others. |
 
-`vllm-sys` loads vLLM `_C`, `_moe_C` and the Humming launcher from the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`. Python is not needed for this. A library is loaded only if its SHA-256 matches the value in `src/library.rs`.
+`vllm-sys` loads vLLM `_C`, `_moe_C` and the Humming launcher from the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, for both models. Python is not needed for this. A library is loaded only if its SHA-256 matches the value in `src/library.rs`.
 
 ## Quick start
 
@@ -96,7 +96,7 @@ The tests need the GPUs of the reference host. There is no CPU fallback. They ha
 
 ## Starting the server
 
-`rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `int4align` and `nvfp4kv`.
+`rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `int4align` and `nvfp4kv` for Qwen4-35B-A3B and `muse` for Muse Glimmer 1.5 30B.
 
 ```bash
 export RUSTPORT_NETWORK=host
@@ -123,7 +123,7 @@ On the routes for several requests it starts only if the KV cache holds all of t
 
 On 4×262K this does not fit into memory on two 2080 Ti.
 
-**`--mode` selects the launcher's mode** (default `safe`). All except `safe` need DFlash2:
+**`--mode` selects the launcher's mode** (default `safe`). All except `safe` need DFlash2. For Qwen4:
 
 | `--mode` | CUDA graphs | Prefill and all-reduce |
 |---|---|---|
@@ -131,6 +131,8 @@ On 4×262K this does not fit into memory on two 2080 Ti.
 | `fast` | full ones for steps in which every request verifies its drafts, and for the draft | paths of `QWEN4_SM75_TUNING=1`, sequence parallelism, all-reduce over PCIe IPC |
 | `normal` | piecewise ones for steps with few tokens, the draft without | as `safe` |
 | `aggressive` | full ones as in `fast`, piecewise ones for the remaining steps with few tokens | as `safe` |
+
+For Muse the reference starts the server with the same settings in `fast`, `normal` and `aggressive`, so the port does the same work in all three: full CUDA graphs for the steps that verify drafts, and for the draft. `safe` has no graphs.
 
 What is measured against the reference in which mode is in [`STATUS.md`](../docs/rust-port/STATUS.md).
 
