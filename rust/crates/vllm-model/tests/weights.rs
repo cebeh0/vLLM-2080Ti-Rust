@@ -35,7 +35,7 @@ use sha2::{Digest, Sha256};
 use vllm_loader::Checkpoint;
 use vllm_model::dflash::{DraftConfig, DraftWeights};
 use vllm_model::humming::{HummingKernels, WeightRepack};
-use vllm_model::muse::{MuseConfig, MuseWeights};
+use vllm_model::muse::{MuseConfig, MuseVisionConfig, MuseVisionWeights, MuseWeights};
 use vllm_model::{ModelWeights, TextConfig, TpRank, VisionConfig, VisionWeights};
 use vllm_sys::{DType, Device, Tensor};
 
@@ -297,26 +297,26 @@ fn is_unit_kv_scale(name: &str, entry: &common::ManifestEntry) -> bool {
     entry.sha256 == sha256_hex(&expected.unwrap())
 }
 
-/// The text model of Muse Glimmer against the tape of its route. The vision
-/// tower is not part of these weights.
+/// Text model and vision encoder of Muse Glimmer against the tape of its
+/// route.
 #[test]
 fn muse_weights_match_reference() {
     let dir = common::muse_model_dir();
     let ckpt = Checkpoint::open(&dir).unwrap();
     let config = MuseConfig::from_checkpoint(&dir).unwrap();
+    let vision = MuseVisionConfig::from_checkpoint(&dir, &config).unwrap();
     on_muse_ranks(|tp, device, repack| {
         let weights = MuseWeights::load(&ckpt, &config, tp, device, repack).unwrap();
+        let start = Instant::now();
+        let encoder = MuseVisionWeights::load(&ckpt, &vision, tp, device).unwrap();
+        println!("rank {}: vision encoder in {:?}", tp.rank, start.elapsed());
+        let mut named = weights.named_tensors(&config);
+        named.extend(encoder.named_tensors());
         let manifest = common::weight_manifest_of(common::MUSE_TAPE, tp.rank);
-        compare(
-            tp.rank,
-            &weights.named_tensors(&config),
-            &manifest,
-            |name| {
-                name.starts_with("vision_")
-                    || MUSE_RETIRED.iter().any(|r| name.ends_with(r))
-                    || is_unit_kv_scale(name, &manifest[name])
-            },
-        )
+        compare(tp.rank, &named, &manifest, |name| {
+            MUSE_RETIRED.iter().any(|r| name.ends_with(r))
+                || is_unit_kv_scale(name, &manifest[name])
+        })
     });
 }
 
