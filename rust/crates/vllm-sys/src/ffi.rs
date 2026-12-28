@@ -446,6 +446,14 @@ extern "C" {
         nargs: usize,
         out: *mut VsTvmValue,
     ) -> i32;
+    pub(crate) fn vs_tvm_call_ints(
+        f: *const VsTvmFunction,
+        args: *const VsTvmArg,
+        nargs: usize,
+        out: *mut i64,
+        capacity: usize,
+        len: *mut usize,
+    ) -> i32;
     pub(crate) fn vs_stack_len(s: *const VsStack, out: *mut usize) -> i32;
     pub(crate) fn vs_stack_kind(s: *const VsStack, index: usize, out: *mut i32) -> i32;
     pub(crate) fn vs_stack_get_tensor(

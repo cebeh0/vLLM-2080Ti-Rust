@@ -342,6 +342,11 @@ typedef struct vs_tvm_value {
 } vs_tvm_value;
 int32_t vs_tvm_call(const vs_tvm_function* f, const vs_tvm_arg* args,
                     size_t nargs, vs_tvm_value* out);
+// The same call for a function that returns ffi::Array<int64_t>. Fails if the
+// array has more than `capacity` entries.
+int32_t vs_tvm_call_ints(const vs_tvm_function* f, const vs_tvm_arg* args,
+                         size_t nargs, int64_t* out, size_t capacity,
+                         size_t* len);
 
 // NCCL 2.31.2 of the image, called the way vLLM's pynccl calls it. One
 // communicator per rank; in this runtime each rank is a thread of one process.

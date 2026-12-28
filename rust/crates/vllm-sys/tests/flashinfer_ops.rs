@@ -330,9 +330,10 @@ fn flashinfer_ops_match_the_reference_modules_bitwise() {
     let cases = manifest["cases"].as_array().unwrap();
     assert_eq!(cases.len(), 13);
 
-    let modules: Vec<_> = FlashInferModule::ALL
+    // The attention modules of Muse Glimmer have their own test, muse_ops.rs.
+    let modules: Vec<_> = REFERENCE_SHA256
         .iter()
-        .map(|&m| (m.name(), flashinfer::load(m).unwrap()))
+        .map(|&(m, _)| (m.name(), flashinfer::load(m).unwrap()))
         .collect();
     for case in cases {
         let name = case["name"].as_str().unwrap();

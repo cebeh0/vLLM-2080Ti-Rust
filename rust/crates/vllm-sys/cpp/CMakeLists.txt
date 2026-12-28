@@ -11,12 +11,17 @@
 #                         (flash_qla_legacy_gdn) the same way; a library of its
 #                         own because it defines the same host functions
 #                         (gdn_forward, gdn_forward_varlen) as the GDN above
+#   libvllm_sm75_muse.so  the fork's packed embedding and norm of Muse Glimmer
+#                         (v0.3.8), registered as torch operators
 #   libflashinfer_<m>.so  FlashInfer 0.7.3 TVM-FFI modules norm, sampling, topk,
-#                         pcie_ipc_comm, built ahead of time from the sources
-#                         FlashInfer JIT-compiles in the reference
+#                         pcie_ipc_comm and the attention of Muse Glimmer
+#                         (batch_prefill_fp8, batch_prefill_fp8_window), built
+#                         ahead of time from the sources FlashInfer
+#                         JIT-compiles in the reference
 # CMAKE_PREFIX_PATH must point to <torch>/share/cmake, VLLM_FORK_SOURCE_DIR
-# to docker/sm75/qwen4 and VLLM_FLASHQLA_SOURCE_DIR to
-# tools/flashqla_sm75_patches of the fork; vllm-sys/build.rs sets all three.
+# to docker/sm75/qwen4, VLLM_FLASHQLA_SOURCE_DIR to
+# tools/flashqla_sm75_patches and VLLM_MUSE_SOURCE_DIR to docker/sm75 of the
+# fork; vllm-sys/build.rs sets all four.
 
 cmake_minimum_required(VERSION 3.26)
 project(vllm_shim LANGUAGES CXX)
@@ -165,6 +170,55 @@ target_link_options(vllm_sm75_flashqla PRIVATE -Wl,--no-undefined)
 set_target_properties(vllm_sm75_flashqla PROPERTIES INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib")
 install(TARGETS vllm_sm75_flashqla LIBRARY DESTINATION lib)
 
+# --- Muse Glimmer: packed embedding and norm -----------------------------------
+#
+# docker/sm75/runtime/muse/build.sh of the fork (v0.3.8) makes one library per
+# file with the nvcc flags below; the reference calls them through ctypes. The
+# port links both into one library behind torch operators. The machine code of
+# both builds is compared in vllm-sys/tests/muse_ops.rs.
+
+set(VLLM_MUSE_SOURCE_DIR "" CACHE PATH "docker/sm75 directory of the fork")
+
+# vllm_require_sha256(<file> <sha256> <origin>)
+function(vllm_require_sha256 file expected_sha256 origin)
+  if(NOT EXISTS "${file}")
+    message(FATAL_ERROR "${file} not found (${origin})")
+  endif()
+  file(SHA256 "${file}" actual_sha256)
+  if(NOT actual_sha256 STREQUAL expected_sha256)
+    message(FATAL_ERROR "${file}: SHA-256 ${actual_sha256}, expected ${expected_sha256} (${origin})")
+  endif()
+endfunction()
+
+set(muse_objects "")
+foreach(unit
+    norm:693e80d6e3debafe37c1c5a0ce993472a670c721ecb5ce243387b746930e1c4b
+    embed:b0ea723a17327123b550548be0714604d4e4eb1b90b26e28f4a400f742e83af5)
+  string(REPLACE ":" ";" unit "${unit}")
+  list(GET unit 0 name)
+  list(GET unit 1 expected_sha256)
+  set(src "${VLLM_MUSE_SOURCE_DIR}/runtime/muse/vllm_sm75_muse/${name}.cu")
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}")
+  vllm_require_sha256("${src}" "${expected_sha256}" "fork v0.3.8")
+  set(object "${CMAKE_CURRENT_BINARY_DIR}/fork/muse_${name}.o")
+  add_custom_command(
+    OUTPUT "${object}"
+    COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -O3 -std=c++17 -arch=sm_75 -Xcompiler -fPIC
+      -c "${src}" -o "${object}"
+    DEPENDS "${src}"
+    COMMENT "nvcc ${name}.cu (Muse Glimmer of the fork)"
+    VERBATIM)
+  list(APPEND muse_objects "${object}")
+endforeach()
+
+add_library(vllm_sm75_muse SHARED src/sm75_muse_ops.cpp ${muse_objects})
+target_compile_features(vllm_sm75_muse PRIVATE cxx_std_20)
+target_compile_options(vllm_sm75_muse PRIVATE -Wall -Wextra -Werror ${VLLM_TORCH_CXX_FLAGS})
+target_link_libraries(vllm_sm75_muse PRIVATE ${TORCH_LIBRARIES} CUDA::cudart)
+target_link_options(vllm_sm75_muse PRIVATE -Wl,--no-undefined)
+set_target_properties(vllm_sm75_muse PROPERTIES INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib")
+install(TARGETS vllm_sm75_muse LIBRARY DESTINATION lib)
+
 # --- FlashInfer 0.7.3 modules --------------------------------------------------
 #
 # In the reference FlashInfer JIT-compiles these modules on first use into
@@ -216,6 +270,30 @@ set(VLLM_FLASHINFER_CUDA_FLAGS
   -DNDEBUG
   -O3)
 
+# vllm_flashinfer_object(<out_var> <module> <name> <source> [nvcc flags...])
+function(vllm_flashinfer_object out_var module name src)
+  set(object "${CMAKE_CURRENT_BINARY_DIR}/flashinfer/${module}/${name}.cuda.o")
+  add_custom_command(
+    OUTPUT "${object}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/flashinfer/${module}"
+    COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" ${VLLM_FLASHINFER_CUDA_FLAGS} ${ARGN}
+      -c "${src}" -o "${object}"
+    DEPENDS "${src}"
+    COMMENT "nvcc ${name} (FlashInfer ${module})"
+    VERBATIM)
+  set(${out_var} "${object}" PARENT_SCOPE)
+endfunction()
+
+# vllm_flashinfer_library(<module> <objects...>)
+function(vllm_flashinfer_library module)
+  add_library(flashinfer_${module} SHARED ${ARGN})
+  set_target_properties(flashinfer_${module} PROPERTIES
+    LINKER_LANGUAGE CXX
+    INSTALL_RPATH "${VLLM_TVM_FFI_DIR}/lib")
+  target_link_libraries(flashinfer_${module} PRIVATE CUDA::cudart CUDA::cuda_driver vllm_tvm_ffi)
+  install(TARGETS flashinfer_${module} LIBRARY DESTINATION lib)
+endfunction()
+
 # vllm_flashinfer_module(<module> EXTRA <flags...> SOURCES <file> <sha256> ...)
 function(vllm_flashinfer_module module)
   cmake_parse_arguments(PARSE_ARGV 1 arg "" "" "EXTRA;SOURCES")
@@ -227,29 +305,13 @@ function(vllm_flashinfer_module module)
     list(GET arg_SOURCES ${i} source)
     list(GET arg_SOURCES ${j} expected_sha256)
     set(src "${VLLM_FLASHINFER_DATA}/csrc/${source}")
-    file(SHA256 "${src}" actual_sha256)
-    if(NOT actual_sha256 STREQUAL expected_sha256)
-      message(FATAL_ERROR "${src}: SHA-256 ${actual_sha256}, expected ${expected_sha256} (FlashInfer 0.7.3 of the reference image)")
-    endif()
+    vllm_require_sha256("${src}" "${expected_sha256}" "FlashInfer 0.7.3 of the reference image")
     string(REPLACE ".cu" "" stem "${source}")
-    set(object "${CMAKE_CURRENT_BINARY_DIR}/flashinfer/${module}/csrc_${stem}.cuda.o")
-    add_custom_command(
-      OUTPUT "${object}"
-      COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/flashinfer/${module}"
-      COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" ${VLLM_FLASHINFER_CUDA_FLAGS} ${arg_EXTRA}
-        -c "${src}" -o "${object}"
-      DEPENDS "${src}"
-      COMMENT "nvcc ${source} (FlashInfer ${module})"
-      VERBATIM)
+    vllm_flashinfer_object(object ${module} csrc_${stem} "${src}" ${arg_EXTRA})
     list(APPEND objects "${object}")
   endforeach()
-  add_library(flashinfer_${module} SHARED ${objects})
-  set_target_properties(flashinfer_${module} PROPERTIES
-    LINKER_LANGUAGE CXX
-    INSTALL_RPATH "${VLLM_TVM_FFI_DIR}/lib")
-  target_link_libraries(flashinfer_${module} PRIVATE CUDA::cudart CUDA::cuda_driver vllm_tvm_ffi)
+  vllm_flashinfer_library(${module} ${objects})
   target_link_options(flashinfer_${module} PRIVATE -Wl,--no-undefined)
-  install(TARGETS flashinfer_${module} LIBRARY DESTINATION lib)
 endfunction()
 
 vllm_flashinfer_module(norm
@@ -272,3 +334,116 @@ vllm_flashinfer_module(topk
 vllm_flashinfer_module(pcie_ipc_comm
   SOURCES
     pcie_ipc_all_reduce.cu b77519bf624179f0e80f42fbc25a56b134fcd84bd4ac19efae698a6555cf49b3)
+
+# --- FlashInfer attention with FP8 KV (Muse Glimmer) ----------------------------
+#
+# FlashInfer generates the sources of a batch_prefill module from templates and
+# compiles them like the modules above. The route uses two: the attention over
+# the whole context and the one with a sliding window, both with an FP16 query
+# and FP8 (e4m3) KV of 128-dim heads. The names in the reference's cache are
+#   batch_prefill_with_kv_cache_dtype_q_f16_dtype_kv_e4m3_dtype_o_f16_
+#   dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_<bool>_
+#   use_logits_cap_False_f16qk_False_kv_stride_equal
+# cpp/flashinfer/*.in hold what FlashInfer's templates give for them, with the
+# two values that differ left open. v0.3.8 of the fork patches the scheduler
+# (flashinfer-fp8-verify-tile-q.patch); the image this is built in is v0.3.5,
+# whose FlashInfer is otherwise the same, so the patch is applied here. Every
+# generated file must have the SHA-256 of the file in the reference's cache.
+#
+# batch_prefill.cu names kernels for Q tiles of 32 rows, which FlashInfer
+# compiles for heads of 512 and more dimensions only. The scheduler never picks
+# them here, and as in the reference they stay undefined in the library.
+
+set(prefill_patch "${VLLM_MUSE_SOURCE_DIR}/patches/muse/flashinfer-fp8-verify-tile-q.patch")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${prefill_patch}")
+vllm_require_sha256("${prefill_patch}"
+  f29800f1fe10ee93b5e0fd7f9d42755e1a22418391f81d1306ed740f95e403be "fork v0.3.8")
+set(prefill_dir "${CMAKE_CURRENT_BINARY_DIR}/flashinfer/batch_prefill")
+set(prefill_patched "${prefill_dir}/patched/flashinfer/data")
+file(REMOVE_RECURSE "${prefill_dir}/patched")
+file(COPY "${VLLM_FLASHINFER_DATA}/include/flashinfer/attention/scheduler.cuh"
+  DESTINATION "${prefill_patched}/include/flashinfer/attention")
+file(COPY "${VLLM_FLASHINFER_DATA}/csrc/batch_prefill.cu"
+  "${VLLM_FLASHINFER_DATA}/csrc/batch_prefill_paged.cu" DESTINATION "${prefill_patched}/csrc")
+find_program(VLLM_PATCH_EXECUTABLE patch REQUIRED)
+execute_process(
+  COMMAND "${VLLM_PATCH_EXECUTABLE}" "--directory=${prefill_dir}/patched" --strip=1 --batch
+    --forward --fuzz=0 "--input=${prefill_patch}"
+  OUTPUT_VARIABLE prefill_output ERROR_VARIABLE prefill_output RESULT_VARIABLE prefill_result)
+if(NOT prefill_result EQUAL 0)
+  message(FATAL_ERROR "${prefill_patch} does not apply: ${prefill_output}")
+endif()
+set(prefill_scheduler "${prefill_dir}/include/flashinfer/attention/scheduler_muse_tileq_v1.cuh")
+configure_file("${prefill_patched}/include/flashinfer/attention/scheduler.cuh"
+  "${prefill_scheduler}" COPYONLY)
+vllm_require_sha256("${prefill_scheduler}"
+  8e5380a24942cb4fb3a4e8817bc99198430753f5f27260220c6e9224aef4f587 "FlashInfer of v0.3.8")
+
+# Fills in <template> like configure_file, which would add a newline at the end.
+function(vllm_fill_in template output)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${template}")
+  file(READ "${CMAKE_CURRENT_SOURCE_DIR}/${template}" content)
+  file(CONFIGURE OUTPUT "${output}" CONTENT "${content}" @ONLY)
+endfunction()
+
+# vllm_flashinfer_batch_prefill(<module> <sliding window: true|false> <sha256 of
+#   the configuration> <sha256 of the paged and the ragged kernels, per mask>)
+function(vllm_flashinfer_batch_prefill module USE_SLIDING_WINDOW config_sha256)
+  set(dir "${prefill_dir}/${module}")
+  vllm_fill_in(flashinfer/batch_prefill_config.inc.in "${dir}/batch_prefill_config.inc")
+  vllm_require_sha256("${dir}/batch_prefill_config.inc" "${config_sha256}" "reference's cache")
+  configure_file("${prefill_patched}/csrc/batch_prefill.cu" "${dir}/batch_prefill.cu" COPYONLY)
+  vllm_require_sha256("${dir}/batch_prefill.cu"
+    6bd9fc14516c36e39079b170773ce8623c6a9993ba3a5a1304c0c2034afd8523 "reference's cache")
+  configure_file("${VLLM_FLASHINFER_DATA}/csrc/batch_prefill_jit_binding.cu"
+    "${dir}/batch_prefill_jit_binding.cu" COPYONLY)
+  vllm_require_sha256("${dir}/batch_prefill_jit_binding.cu"
+    fe6aab9226ae6ca4dc346e9d4b80bbd510ff10ad755edf5799841722ebd047a0 "reference's cache")
+  configure_file("${VLLM_FLASHINFER_DATA}/csrc/batch_prefill_paged.cuh"
+    "${dir}/batch_prefill_paged.cuh" COPYONLY)
+  vllm_require_sha256("${dir}/batch_prefill_paged.cuh"
+    70fef62609c646e81dc80ad30359435826d8e21f6dcf16d56c2523bcf713a7f4 "reference's cache")
+  # The patched scheduler includes its neighbours by relative names.
+  set(includes -isystem "${prefill_dir}/include"
+    -isystem "${VLLM_FLASHINFER_DATA}/include/flashinfer/attention")
+  set(objects "")
+  set(kernel_sha256 ${ARGN})
+  set(masks kNone kCausal kCustom kMultiItemScoring)
+  foreach(index RANGE 0 3)
+    list(GET masks ${index} MASK_MODE)
+    foreach(kind paged ragged)
+      set(name "batch_prefill_${kind}_kernel_mask_${index}")
+      vllm_fill_in(flashinfer/batch_prefill_${kind}_kernel.cu.in "${dir}/${name}.cu")
+      list(POP_FRONT kernel_sha256 expected_sha256)
+      vllm_require_sha256("${dir}/${name}.cu" "${expected_sha256}" "reference's cache")
+      vllm_flashinfer_object(object ${module} ${name} "${dir}/${name}.cu" ${includes})
+      list(APPEND objects "${object}")
+    endforeach()
+  endforeach()
+  foreach(name batch_prefill batch_prefill_jit_binding)
+    vllm_flashinfer_object(object ${module} ${name} "${dir}/${name}.cu" ${includes})
+    list(APPEND objects "${object}")
+  endforeach()
+  vllm_flashinfer_library(${module} ${objects})
+endfunction()
+
+vllm_flashinfer_batch_prefill(batch_prefill_fp8 false
+  5821e6015a45df91509a1e70bbb2999792686100409e0f41a007bde1a30f141c
+  8ab447f2357c1ffd08a5c20580db00aa53147e7cf50f0720b211ed64154336af
+  9e2ad11353bf77d7b6d0dfb8ae9b2ac4239a0ff568c899a424b0d36d5ffcadbe
+  b9be7544478c7699f4850d10cec8d85f89aeeb538b6bfd2a1d7e688db7aec12b
+  c816c46819a1b3de335bffe4810d291689b32a7e54c5fe492053e6fdd124938f
+  980da4d289d72024a14ae5ad57ef89bb493a08c08b22eb162afc7f50a4b02e75
+  b852469d24c2cb3041088efe77348df8b524165f64a9867c02cee2948076d75e
+  465ca163f7535c0edb6ca3069b4eb904423008c50051489d5703f1fa8e5a11a2
+  0fad4df1f90ae9c2d833cd15a8675ea725f0f8efe2a646ac5b4ecd046fa5323a)
+vllm_flashinfer_batch_prefill(batch_prefill_fp8_window true
+  cd0db0fccbf1eb9f713e222c4b9f942b6c5aa914deefbdf2cbd68084c9e28605
+  51fb329b5dea2b3516c3af5e7a402cb957627752efac6a4b6593aeae85c2cc6b
+  51743b5397d7df47ae0e1b20bb687fadeb25aedede2a7190a0b06acdc4a5d4e2
+  ded74470b0c382c181c937ac498410516a7f18283585c5f68bb1f2e91268b341
+  752c053d6e43560160b71b20fa0c102d758b34c41c7f1bbe926cb05b55407637
+  68c3caacfcc700bed91ab1ffb840071b8e4dddd3847a12d03233698cb51a4429
+  b4ed5bf7364e1ebd072d0cb2448999e659a6aeb20c34f847f6d91cf6f8dfacfc
+  7071968010b1b4c6c54d0c0312b41380a344c9a1372272b38b3fe6317006d685
+  653046b38184e9cfafdcf552d93d6ec6a0a2528b57fdda239e6dc660596475c4)

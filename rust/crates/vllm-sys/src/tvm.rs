@@ -48,7 +48,9 @@ pub struct TvmModule {
 impl TvmModule {
     /// Loads the shared library at `path` as a TVM-FFI module. Loading runs
     /// the library's static initializers; callers check the file first (see
-    /// [`crate::flashinfer::load`]).
+    /// [`crate::flashinfer::load`]). The library stays mapped for the life of
+    /// the process, so that no other one takes the addresses the CUDA runtime
+    /// knows its kernels by.
     pub fn load(path: &Path) -> Result<Self> {
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| Error::new("module path contains a NUL byte"))?;
@@ -135,8 +137,8 @@ impl TvmArg<'_> {
 }
 
 /// Result of [`TvmFunction::call`]. Functions that return objects (strings,
-/// tensors, arrays) are refused by the shim; none of the FlashInfer functions
-/// the port calls does.
+/// tensors, arrays) are refused by the shim; for arrays of integers there is
+/// [`TvmFunction::call_ints`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TvmValue {
     None,
@@ -190,5 +192,28 @@ impl TvmFunction {
                 self.name
             ))),
         }
+    }
+
+    /// [`Self::call`] for a function that returns `ffi::Array<int64_t>`, such
+    /// as the plans of FlashInfer's attention (18 entries at most).
+    pub fn call_ints(&self, args: &[TvmArg<'_>]) -> Result<Vec<i64>> {
+        let raw: Vec<ffi::VsTvmArg> = args.iter().map(|a| a.to_raw()).collect();
+        let mut out = vec![0_i64; 64];
+        let mut len = 0;
+        // SAFETY: as in `call`; out has room for out.len() integers and len is
+        // a valid out-pointer.
+        check(unsafe {
+            ffi::vs_tvm_call_ints(
+                self.ptr.as_ptr(),
+                raw.as_ptr(),
+                raw.len(),
+                out.as_mut_ptr(),
+                out.len(),
+                &mut len,
+            )
+        })
+        .map_err(|e| Error::new(format!("{}: {e}", self.name)))?;
+        out.truncate(len);
+        Ok(out)
     }
 }

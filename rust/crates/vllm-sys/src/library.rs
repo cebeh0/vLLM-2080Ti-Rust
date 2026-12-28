@@ -110,6 +110,13 @@ pub const SM75_FLASHQLA_LIBRARY: &str = env!("VLLM_SM75_FLASHQLA_LIBRARY");
 /// SHA-256 of [`SM75_FLASHQLA_LIBRARY`], taken when it was built.
 pub const SM75_FLASHQLA_SHA256: &str = env!("VLLM_SM75_FLASHQLA_SHA256");
 
+/// `libvllm_sm75_muse.so` as built by this crate: the packed embedding and
+/// the norm that the fork (v0.3.8) has for Muse Glimmer, operators in
+/// `sm75_muse::`.
+pub const SM75_MUSE_LIBRARY: &str = env!("VLLM_SM75_MUSE_LIBRARY");
+/// SHA-256 of [`SM75_MUSE_LIBRARY`], taken when it was built.
+pub const SM75_MUSE_SHA256: &str = env!("VLLM_SM75_MUSE_SHA256");
+
 /// [`LIBRARIES_VARIABLE`]; set to nothing it counts as not set.
 fn library_dir() -> Option<OsString> {
     env::var_os(LIBRARIES_VARIABLE).filter(|dir| !dir.is_empty())
@@ -199,6 +206,13 @@ pub fn load_sm75_fork() -> Result<PathBuf> {
 pub fn load_sm75_flashqla() -> Result<PathBuf> {
     let path = built_library(SM75_FLASHQLA_LIBRARY);
     load_verified(&path, SM75_FLASHQLA_SHA256).map(|()| path)
+}
+
+/// Loads [`SM75_MUSE_LIBRARY`], or the copy of it in [`LIBRARIES_VARIABLE`],
+/// after checking [`SM75_MUSE_SHA256`].
+pub fn load_sm75_muse() -> Result<PathBuf> {
+    let path = built_library(SM75_MUSE_LIBRARY);
+    load_verified(&path, SM75_MUSE_SHA256).map(|()| path)
 }
 
 #[cfg(test)]

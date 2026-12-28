@@ -16,7 +16,12 @@
 //! - `topk.radix_topk`: `flashinfer.top_k(sorted=True, deterministic=True)` in
 //!   vLLM's logits processor, captured in the decode CUDA graphs;
 //! - `sampling.*`: vLLM's FlashInfer sampler (top-k/top-p), warmed up at start;
-//! - `pcie_ipc_comm.*`: the TP2 all-reduce (`flashinfer.comm.pcie_ipc_ar`).
+//! - `pcie_ipc_comm.*`: the TP2 all-reduce (`flashinfer.comm.pcie_ipc_ar`);
+//! - `batch_prefill_fp8.*`, `batch_prefill_fp8_window.*`: the attention of Muse
+//!   Glimmer with FP8 KV, prefill and decode, over the whole context and with
+//!   the sliding window (reference v0.3.8, vLLM's FlashInfer backend). Both
+//!   carry the fork's change to the scheduler,
+//!   `docker/sm75/patches/muse/flashinfer-fp8-verify-tile-q.patch`.
 //!
 //! Each module function takes the arguments of its C++ binding in
 //! `flashinfer/data/csrc/flashinfer_*_binding.cu`; the Python wrappers around
@@ -35,10 +40,21 @@ pub enum FlashInferModule {
     Sampling,
     Topk,
     PcieIpcComm,
+    /// Attention over paged FP8 KV, FP16 query, 128-dim heads.
+    BatchPrefillFp8,
+    /// The same with a sliding window (`use_swa`).
+    BatchPrefillFp8Window,
 }
 
 impl FlashInferModule {
-    pub const ALL: [Self; 4] = [Self::Norm, Self::Sampling, Self::Topk, Self::PcieIpcComm];
+    pub const ALL: [Self; 6] = [
+        Self::Norm,
+        Self::Sampling,
+        Self::Topk,
+        Self::PcieIpcComm,
+        Self::BatchPrefillFp8,
+        Self::BatchPrefillFp8Window,
+    ];
 
     /// Module name, as in FlashInfer's `cached_ops/<name>/<name>.so`.
     pub fn name(self) -> &'static str {
@@ -47,6 +63,16 @@ impl FlashInferModule {
             Self::Sampling => "sampling",
             Self::Topk => "topk",
             Self::PcieIpcComm => "pcie_ipc_comm",
+            Self::BatchPrefillFp8 => concat!(
+                "batch_prefill_with_kv_cache_dtype_q_f16_dtype_kv_e4m3_dtype_o_f16_",
+                "dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_False_",
+                "use_logits_cap_False_f16qk_False_kv_stride_equal"
+            ),
+            Self::BatchPrefillFp8Window => concat!(
+                "batch_prefill_with_kv_cache_dtype_q_f16_dtype_kv_e4m3_dtype_o_f16_",
+                "dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_True_",
+                "use_logits_cap_False_f16qk_False_kv_stride_equal"
+            ),
         }
     }
 
@@ -58,6 +84,10 @@ impl FlashInferModule {
             Self::Sampling => env!("VLLM_FLASHINFER_SAMPLING_LIBRARY"),
             Self::Topk => env!("VLLM_FLASHINFER_TOPK_LIBRARY"),
             Self::PcieIpcComm => env!("VLLM_FLASHINFER_PCIE_IPC_COMM_LIBRARY"),
+            Self::BatchPrefillFp8 => env!("VLLM_FLASHINFER_BATCH_PREFILL_FP8_LIBRARY"),
+            Self::BatchPrefillFp8Window => {
+                env!("VLLM_FLASHINFER_BATCH_PREFILL_FP8_WINDOW_LIBRARY")
+            }
         })
     }
 
@@ -68,6 +98,10 @@ impl FlashInferModule {
             Self::Sampling => env!("VLLM_FLASHINFER_SAMPLING_SHA256"),
             Self::Topk => env!("VLLM_FLASHINFER_TOPK_SHA256"),
             Self::PcieIpcComm => env!("VLLM_FLASHINFER_PCIE_IPC_COMM_SHA256"),
+            Self::BatchPrefillFp8 => env!("VLLM_FLASHINFER_BATCH_PREFILL_FP8_SHA256"),
+            Self::BatchPrefillFp8Window => {
+                env!("VLLM_FLASHINFER_BATCH_PREFILL_FP8_WINDOW_SHA256")
+            }
         }
     }
 

@@ -2,10 +2,10 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 //
-// Builds libvllm_shim.so, libvllm_sm75_fork.so, libvllm_sm75_flashqla.so and the
-// FlashInfer modules
-// libflashinfer_{norm,sampling,topk,pcie_ipc_comm}.so with CMake against
-// libtorch, tvm_ffi and FlashInfer of the reference image.
+// Builds libvllm_shim.so, libvllm_sm75_fork.so, libvllm_sm75_flashqla.so,
+// libvllm_sm75_muse.so and the FlashInfer modules libflashinfer_{norm,sampling,
+// topk,pcie_ipc_comm,batch_prefill_fp8,batch_prefill_fp8_window}.so with CMake
+// against libtorch, tvm_ffi and FlashInfer of the reference image.
 //
 // VLLM_TORCH_DIR        torch package directory (default: path inside the
 //                       reference image vllm-2080ti:0.3.5-post8-vllm0.34.0)
@@ -13,6 +13,8 @@
 //                       this crate inside the repository)
 // VLLM_FLASHQLA_SOURCE_DIR  tools/flashqla_sm75_patches of the fork (default:
 //                       relative to this crate inside the repository)
+// VLLM_MUSE_SOURCE_DIR  docker/sm75 of the fork, for the kernels of Muse Glimmer
+//                       (default: relative to this crate inside the repository)
 
 use std::env;
 use std::fs::File;
@@ -60,6 +62,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VLLM_TORCH_DIR");
     println!("cargo:rerun-if-env-changed=VLLM_FORK_SOURCE_DIR");
     println!("cargo:rerun-if-env-changed=VLLM_FLASHQLA_SOURCE_DIR");
+    println!("cargo:rerun-if-env-changed=VLLM_MUSE_SOURCE_DIR");
     println!("cargo:rerun-if-changed=cpp");
 
     let torch_dir =
@@ -87,11 +90,22 @@ fn main() {
         "tools/flashqla_sm75_patches",
         &["gdn_forward.cu"],
     );
+    let muse_dir = source_dir(
+        &manifest_dir,
+        "VLLM_MUSE_SOURCE_DIR",
+        "docker/sm75",
+        &[
+            "runtime/muse/vllm_sm75_muse/embed.cu",
+            "runtime/muse/vllm_sm75_muse/norm.cu",
+            "patches/muse/flashinfer-fp8-verify-tile-q.patch",
+        ],
+    );
 
     let dst = cmake::Config::new("cpp")
         .define("CMAKE_PREFIX_PATH", &cmake_prefix)
         .define("VLLM_FORK_SOURCE_DIR", &fork_dir)
         .define("VLLM_FLASHQLA_SOURCE_DIR", &flashqla_dir)
+        .define("VLLM_MUSE_SOURCE_DIR", &muse_dir)
         .profile("Release")
         .build();
     let lib_dir = dst.join("lib");
@@ -101,6 +115,7 @@ fn main() {
     for (name, key) in [
         ("vllm_sm75_fork", "SM75_FORK"),
         ("vllm_sm75_flashqla", "SM75_FLASHQLA"),
+        ("vllm_sm75_muse", "SM75_MUSE"),
     ] {
         let lib = lib_dir.join(format!("lib{name}.so"));
         println!("cargo:rustc-env=VLLM_{key}_LIBRARY={}", lib.display());
@@ -108,7 +123,14 @@ fn main() {
     }
 
     // FlashInfer modules, loaded at run time through TVM-FFI (vllm_sys::flashinfer).
-    for module in ["norm", "sampling", "topk", "pcie_ipc_comm"] {
+    for module in [
+        "norm",
+        "sampling",
+        "topk",
+        "pcie_ipc_comm",
+        "batch_prefill_fp8",
+        "batch_prefill_fp8_window",
+    ] {
         let lib = lib_dir.join(format!("libflashinfer_{module}.so"));
         let key = module.to_ascii_uppercase();
         println!(

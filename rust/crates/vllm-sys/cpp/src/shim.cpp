@@ -619,6 +619,57 @@ c10::cuda::CUDAStream require_nccl_stream(const vs_nccl_comm* c, vs_stream s) {
   return stream;
 }
 
+// Calls `f` as the Python bindings of tvm_ffi do (vllm_shim.h).
+tvm::ffi::Any tvm_call(const vs_tvm_function& f, const vs_tvm_arg* args, size_t nargs) {
+  // Owners of the objects behind the views during the call.
+  std::vector<tvm::ffi::Any> owners;
+  owners.reserve(nargs);
+  std::vector<tvm::ffi::AnyView> views(nargs);
+  int32_t cuda_device = -1;
+  for (size_t i = 0; i < nargs; ++i) {
+    const auto& arg = args[i];
+    switch (arg.kind) {
+      case VS_TVM_NONE:
+        break;  // a default AnyView is None
+      case VS_TVM_INT:
+        views[i] = arg.i;
+        break;
+      case VS_TVM_BOOL:
+        views[i] = arg.i != 0;
+        break;
+      case VS_TVM_FLOAT:
+        views[i] = arg.f;
+        break;
+      case VS_TVM_TENSOR: {
+        require(arg.tensor != nullptr, "tensor argument is null");
+        const at::Tensor& t = arg.tensor->t;
+        if (cuda_device < 0 && t.is_cuda()) {
+          cuda_device = t.device().index();
+        }
+        owners.emplace_back(tvm::ffi::Tensor::FromDLPackVersioned(at::toDLPackVersioned(t)));
+        views[i] = owners.back();
+        break;
+      }
+      case VS_TVM_INT_ARRAY:
+        require(arg.ints != nullptr || arg.len == 0, "int array is null");
+        owners.emplace_back(tvm::ffi::Array<int64_t>(arg.ints, arg.ints + arg.len));
+        views[i] = owners.back();
+        break;
+      default:
+        throw std::invalid_argument("unknown TVM-FFI argument kind " + std::to_string(arg.kind));
+    }
+  }
+  tvm::ffi::Any result;
+  if (cuda_device >= 0) {
+    const auto stream = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(cuda_device));
+    const TvmEnvStreamGuard env_stream(cuda_device, static_cast<TVMFFIStreamHandle>(stream.stream()));
+    f.f.CallPacked(views.data(), static_cast<int32_t>(nargs), &result);
+  } else {
+    f.f.CallPacked(views.data(), static_cast<int32_t>(nargs), &result);
+  }
+  return result;
+}
+
 }  // namespace
 
 extern "C" {
@@ -1528,7 +1579,20 @@ int32_t vs_launch(const vs_function* f, const vs_launch_config* config, const vs
 int32_t vs_tvm_module_load(const char* path, vs_tvm_module** out) {
   return guarded([&] {
     require(path != nullptr && out != nullptr, "null argument");
-    *out = new vs_tvm_module{tvm::ffi::Module::LoadFromFile(path)};
+    auto loaded = tvm::ffi::Module::LoadFromFile(path);
+    // The library stays mapped when the last reference to the module is gone.
+    // The CUDA runtime finds a kernel by the address of its host function and
+    // keeps what it knows about it: another library with kernels at the
+    // addresses of an unloaded one would launch those of the old one. The
+    // reference holds its modules in a cache and never unloads one either.
+    void* kept = dlopen(path, RTLD_LAZY | RTLD_NOLOAD | RTLD_NODELETE);
+    if (kept == nullptr) {
+      const char* why = dlerror();
+      throw std::runtime_error(std::string("cannot keep ") + path + " loaded: " +
+                               (why != nullptr ? why : "unknown error"));
+    }
+    dlclose(kept);
+    *out = new vs_tvm_module{std::move(loaded)};
   });
 }
 
@@ -1551,52 +1615,7 @@ int32_t vs_tvm_call(const vs_tvm_function* f, const vs_tvm_arg* args, size_t nar
                     vs_tvm_value* out) {
   return guarded([&] {
     require(f != nullptr && out != nullptr && (args != nullptr || nargs == 0), "null argument");
-    // Owners of the objects behind the views during the call.
-    std::vector<tvm::ffi::Any> owners;
-    owners.reserve(nargs);
-    std::vector<tvm::ffi::AnyView> views(nargs);
-    int32_t cuda_device = -1;
-    for (size_t i = 0; i < nargs; ++i) {
-      const auto& arg = args[i];
-      switch (arg.kind) {
-        case VS_TVM_NONE:
-          break;  // a default AnyView is None
-        case VS_TVM_INT:
-          views[i] = arg.i;
-          break;
-        case VS_TVM_BOOL:
-          views[i] = arg.i != 0;
-          break;
-        case VS_TVM_FLOAT:
-          views[i] = arg.f;
-          break;
-        case VS_TVM_TENSOR: {
-          require(arg.tensor != nullptr, "tensor argument is null");
-          const at::Tensor& t = arg.tensor->t;
-          if (cuda_device < 0 && t.is_cuda()) {
-            cuda_device = t.device().index();
-          }
-          owners.emplace_back(tvm::ffi::Tensor::FromDLPackVersioned(at::toDLPackVersioned(t)));
-          views[i] = owners.back();
-          break;
-        }
-        case VS_TVM_INT_ARRAY:
-          require(arg.ints != nullptr || arg.len == 0, "int array is null");
-          owners.emplace_back(tvm::ffi::Array<int64_t>(arg.ints, arg.ints + arg.len));
-          views[i] = owners.back();
-          break;
-        default:
-          throw std::invalid_argument("unknown TVM-FFI argument kind " + std::to_string(arg.kind));
-      }
-    }
-    tvm::ffi::Any result;
-    if (cuda_device >= 0) {
-      const auto stream = c10::cuda::getCurrentCUDAStream(static_cast<c10::DeviceIndex>(cuda_device));
-      const TvmEnvStreamGuard env_stream(cuda_device, static_cast<TVMFFIStreamHandle>(stream.stream()));
-      f->f.CallPacked(views.data(), static_cast<int32_t>(nargs), &result);
-    } else {
-      f->f.CallPacked(views.data(), static_cast<int32_t>(nargs), &result);
-    }
+    const tvm::ffi::Any result = tvm_call(*f, args, nargs);
     *out = vs_tvm_value{VS_TVM_NONE, 0, 0.0};
     switch (result.type_index()) {
       case kTVMFFINone:
@@ -1614,6 +1633,21 @@ int32_t vs_tvm_call(const vs_tvm_function* f, const vs_tvm_arg* args, size_t nar
         throw std::runtime_error(f->name + " returned " + result.GetTypeKey() +
                                  ", which vllm-sys does not convert");
     }
+  });
+}
+
+int32_t vs_tvm_call_ints(const vs_tvm_function* f, const vs_tvm_arg* args, size_t nargs,
+                         int64_t* out, size_t capacity, size_t* len) {
+  return guarded([&] {
+    require(f != nullptr && out != nullptr && len != nullptr && (args != nullptr || nargs == 0),
+            "null argument");
+    const auto result = tvm_call(*f, args, nargs).cast<tvm::ffi::Array<int64_t>>();
+    if (result.size() > capacity) {
+      throw std::runtime_error(f->name + " returned " + std::to_string(result.size()) +
+                               " integers, the caller has room for " + std::to_string(capacity));
+    }
+    std::copy(result.begin(), result.end(), out);
+    *len = result.size();
   });
 }
 
