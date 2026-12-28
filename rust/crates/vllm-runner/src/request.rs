@@ -24,8 +24,6 @@ use vllm_model::sampler::{SamplingDefaults, SamplingParams};
 use vllm_sys::{Error, Result};
 use vllm_text::{bad_words, ClientError, Tokenizer};
 
-use crate::stop::StopTokens;
-
 /// The completions API's default `max_tokens` (a field default, not a
 /// server default).
 const COMPLETIONS_MAX_TOKENS: i64 = 16;
@@ -57,9 +55,9 @@ impl RouteSampling {
         let generation_config = read_json(&model_dir.join("generation_config.json"))?;
         let tokenizer = Tokenizer::from_dir(model_dir).map_err(|e| Error::new(e.to_string()))?;
         Ok(Self {
+            eos_token_id: tokenizer.eos_token_id().into(),
             tokenizer: Arc::new(tokenizer),
             defaults: SamplingDefaults::from_generation_config(&generation_config)?,
-            eos_token_id: StopTokens::from_model_dir(model_dir)?.eos_token_id,
             generation_config,
             vocab_size,
             max_model_len,

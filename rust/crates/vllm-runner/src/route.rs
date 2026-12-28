@@ -303,18 +303,24 @@ pub const ROUTES: [Route; 10] = [
 /// tokens beside its own.
 pub const STEPS_IN_FLIGHT: i64 = 2;
 
-/// The launcher's `LONG_PREFILL_TOKEN_THRESHOLD` with DFlash, unless the
-/// profile sets one: with more than one sequence a prefill gets at most this
-/// many tokens per step, so that the decodes next to it go on; 0 is off.
-pub fn dflash_long_prefill_token_threshold(max_num_seqs: usize, tp_size: usize) -> usize {
-    match (max_num_seqs, tp_size) {
-        (0 | 1, _) => 0,
-        (_, 0..=3) => 2560,
-        _ => 512,
-    }
-}
-
 impl Route {
+    /// The launcher's `LONG_PREFILL_TOKEN_THRESHOLD`, unless the profile sets
+    /// one: next to other requests, waiting ones as well, a prefill gets at
+    /// most this many tokens per step; 0 is off.
+    ///
+    /// Muse Glimmer's launcher (v0.3.8) sets the limit without drafts too, and
+    /// `--prefill-schedule-interval 4`, which holds prefills back while
+    /// another request decodes. Its route runs one request at a time, so that
+    /// the scheduler here needs no such interval.
+    pub fn long_prefill_token_threshold(&self, drafts: bool, tp_size: usize) -> usize {
+        match (self.family, drafts, self.max_num_seqs, tp_size) {
+            (ModelFamily::Muse, ..) => 128,
+            (ModelFamily::Qwen4, false, ..) | (_, _, 0 | 1, _) => 0,
+            (_, _, _, 0..=3) => 2560,
+            _ => 512,
+        }
+    }
+
     /// What the route sets of the KV cache's shape; the routes run without
     /// speculative decoding.
     pub fn kv_settings(&self) -> KvSettings {
@@ -455,12 +461,16 @@ mod tests {
     }
 
     #[test]
-    fn dflash_limits_long_prefills_next_to_other_requests() {
+    fn long_prefills_are_limited_next_to_other_requests() {
         for tp_size in [1, 2, 4] {
-            assert_eq!(dflash_long_prefill_token_threshold(1, tp_size), 0);
+            assert_eq!(FP8_KV_1X.long_prefill_token_threshold(true, tp_size), 0);
+            assert_eq!(FP8_KV_4X.long_prefill_token_threshold(false, tp_size), 0);
+            for drafts in [false, true] {
+                assert_eq!(MUSE.long_prefill_token_threshold(drafts, tp_size), 128);
+            }
         }
-        assert_eq!(dflash_long_prefill_token_threshold(2, 2), 2560);
-        assert_eq!(dflash_long_prefill_token_threshold(4, 3), 2560);
-        assert_eq!(dflash_long_prefill_token_threshold(4, 4), 512);
+        assert_eq!(FP8_KV_2X.long_prefill_token_threshold(true, 2), 2560);
+        assert_eq!(FP8_KV_4X.long_prefill_token_threshold(true, 3), 2560);
+        assert_eq!(FP8_KV_4X.long_prefill_token_threshold(true, 4), 512);
     }
 }
