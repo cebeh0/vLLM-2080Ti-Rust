@@ -32,7 +32,7 @@ It rejects beam search and everything that would have to enforce a grammar with 
 
 ## Speed
 
-The launcher's benchmark on 2 × 2080 Ti at 260 W, one request at a time, with DFlash2 as shipped, `GPU_UTIL` as in the profile (INT4 0.95 instead of 0.9685), `PLE_PLACEMENT=ssd` on both sides. Median of six runs per side, measured alternately, in tokens/s as prefill / decode ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24, which also has latency, several requests at once, startup and memory):
+The launcher's benchmark on 2 × 2080 Ti at 260 W, one request at a time, with DFlash2 as shipped, `GPU_UTIL` as in the profile (INT4 0.95 instead of 0.9685), `PLE_PLACEMENT=ssd` on both sides. Median of six runs per side, measured alternately, in tokens/s as prefill / decode ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24, which also has latency, several requests at once, startup and memory). The benchmark's prompts repeat a short text, and the target model accepts nearly every draft: 512 tokens take 64 to 67 steps of at most 8 tokens. Decode in real tasks is clearly lower on both sides, because fewer drafts are accepted ([BASELINE](BASELINE.md)):
 
 | Route | Mode | 4 096/128 port | reference | 32 768/512 port | reference |
 |---|---|---|---|---|---|
