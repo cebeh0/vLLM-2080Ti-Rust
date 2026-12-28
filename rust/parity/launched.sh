@@ -4,7 +4,7 @@
 #
 # Starts and stops the port as a user does: with rustport-launcher and the
 # runtime image, on the profile of a route of routes.sh. Sourced by run_http.sh
-# after server.sh and port.sh. Needs HERE, MODEL, PROFILE, DRAFT_MODEL,
+# after server.sh and port.sh. Needs HERE, ROUTE, MODEL, PROFILE, DRAFT_MODEL,
 # PARITY_TP, PARITY_SETS and RUSTPORT_PLE_PLACEMENT.
 #
 # The settings are those that server.sh gives the reference's launcher, so both
@@ -23,11 +23,13 @@ launcher_cmd=()
 launcher_args() {
   local -a spec=(--set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=)
   [[ ${RUSTPORT_REF_DRAFT:-0} != 1 ]] || spec=(--speculative-model "$DRAFT_MODEL")
+  # Muse has no N-gram table.
+  local -a ple=()
+  [[ $ROUTE == muse ]] || ple=(--ple-placement "$RUSTPORT_PLE_PLACEMENT")
   launcher_cmd=("${RUSTPORT_LAUNCHER:-$HERE/../target/release/rustport-launcher}"
     --non-interactive --model-dir "$MODEL" --profile "$PROFILE" --mode "${RUSTPORT_REF_MODE:-safe}"
     --gpu-devices 0,1 --tp-size "$PARITY_TP" --service-scope local --port 8000
-    --ple-placement "$RUSTPORT_PLE_PLACEMENT" --set ENABLE_AUTO_TOOL_CHOICE=1 "${spec[@]}"
-    "${PARITY_SETS[@]}" "$@")
+    --set ENABLE_AUTO_TOOL_CHOICE=1 "${spec[@]}" "${ple[@]}" "${PARITY_SETS[@]}" "$@")
 }
 
 LAUNCHED=0

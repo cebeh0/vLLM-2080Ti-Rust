@@ -238,8 +238,9 @@ rustport-server, the Rust port of vLLM 2080 Ti Definitive Edition
 (github.com/vllm-project/vllm). Apache-2.0, see LICENSE.
 
 The libraries and compiled kernels are those of the reference image
-vllm-2080ti:0.3.5-post8-vllm0.34.0 or were built with its compilers. Their
-licenses are in python/ and debian/, those of the Rust crates in rust/.
+vllm-2080ti:0.3.5-post8-vllm0.34.0 or were built with its compilers; the
+kernels of Muse Glimmer were built with those of v0.3.8 of the same project.
+Their licenses are in python/ and debian/, those of the Rust crates in rust/.
 NVIDIA's libraries are under NVIDIA's own terms: this image is for the machine
 it was built on and must not be published.
 """
