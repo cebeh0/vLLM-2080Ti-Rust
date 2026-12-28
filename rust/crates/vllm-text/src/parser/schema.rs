@@ -55,6 +55,11 @@ impl ToolSchemas {
         Self(tools.iter().filter_map(schema).collect())
     }
 
+    /// Whether the request has a tool of this name.
+    pub(super) fn has(&self, name: &str) -> bool {
+        self.0.iter().any(|(known, _)| known == name)
+    }
+
     pub(super) fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

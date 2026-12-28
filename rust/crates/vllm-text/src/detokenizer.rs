@@ -3,10 +3,13 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! Token ids to text while a request runs, and its stop strings
-//! (`SlowIncrementalDetokenizer`, `v1/engine/detokenizer.py`, and
-//! `detokenize_incrementally`, `tokenizers/detokenizer_utils.py`). The
-//! reference takes the slow path on the route because the checkpoint's
-//! tokenizer is a Python one.
+//! (`v1/engine/detokenizer.py`).
+//!
+//! The reference has two ways to decode. For Qwen4, whose tokenizer is a
+//! Python one, it takes the slow one (`SlowIncrementalDetokenizer` with
+//! `detokenize_incrementally`, `tokenizers/detokenizer_utils.py`), for a
+//! `tokenizer.json` the fast one (`FastIncrementalDetokenizer` with the
+//! `DecodeStream` of Hugging Face's tokenizers).
 
 use std::sync::Arc;
 
@@ -21,20 +24,13 @@ pub(crate) const REPLACEMENT: char = '\u{fffd}';
 
 #[derive(Debug)]
 pub(crate) struct Detokenizer {
-    tokenizer: Arc<Tokenizer>,
-    skip_special_tokens: bool,
-    spaces_between_special_tokens: bool,
+    decoder: Decoder,
     stop: Vec<String>,
     include_stop_str_in_output: bool,
     min_tokens: usize,
     /// Characters kept back while the request runs: they may be the start of
     /// a stop string that is not to be shown.
     hold_back: usize,
-    /// The last tokens, which decide how the next one decodes; `None` is an
-    /// id outside the vocabulary, which has no text.
-    window: Vec<Option<u32>>,
-    /// Tokens of `window` whose text is out.
-    read: usize,
     token_ids: Vec<u32>,
     text: String,
     /// Bytes of `text` handed out by [`Self::next_text`].
@@ -43,9 +39,13 @@ pub(crate) struct Detokenizer {
 
 impl Detokenizer {
     pub fn new(tokenizer: Arc<Tokenizer>, prompt: &[u32], params: &OutputParams) -> Self {
-        let mut detok = Self {
-            skip_special_tokens: params.skip_special_tokens,
-            spaces_between_special_tokens: params.spaces_between_special_tokens,
+        let decoder = if tokenizer.is_fast() {
+            Decoder::Stream(Stream::new(tokenizer, prompt, params))
+        } else {
+            Decoder::Window(Window::new(tokenizer, prompt, params))
+        };
+        Self {
+            decoder,
             include_stop_str_in_output: params.include_stop_str_in_output,
             min_tokens: params.min_tokens,
             hold_back: match params.stop.iter().map(|s| s.chars().count()).max() {
@@ -53,21 +53,10 @@ impl Detokenizer {
                 _ => 0,
             },
             stop: params.stop.clone(),
-            tokenizer,
-            window: Vec::new(),
-            read: 0,
             token_ids: Vec::new(),
             text: String::new(),
             sent: 0,
-        };
-        // Two more, in case some of them are left out.
-        for &id in &prompt[prompt.len().saturating_sub(INITIAL_OFFSET + 2)..] {
-            detok.push(id);
         }
-        let surplus = detok.window.len().saturating_sub(INITIAL_OFFSET);
-        detok.window.drain(..surplus);
-        detok.read = detok.window.len();
-        detok
     }
 
     pub fn token_ids(&self) -> &[u32] {
@@ -90,7 +79,10 @@ impl Detokenizer {
         let mut offsets = vec![self.text.len()];
         for &id in shown {
             self.token_ids.push(id);
-            let text = self.decode_next(id);
+            let text = match &mut self.decoder {
+                Decoder::Window(window) => window.decode_next(id),
+                Decoder::Stream(stream) => stream.decode_next(id),
+            };
             self.text.push_str(&text);
             offsets.push(self.text.len());
         }
@@ -129,37 +121,76 @@ impl Detokenizer {
         self.sent = end;
         new
     }
+}
+
+#[derive(Debug)]
+enum Decoder {
+    Window(Window),
+    Stream(Stream),
+}
+
+/// `detokenize_incrementally`.
+#[derive(Debug)]
+struct Window {
+    tokenizer: Arc<Tokenizer>,
+    skip_special_tokens: bool,
+    spaces_between_special_tokens: bool,
+    /// The last tokens, which decide how the next one decodes; `None` is an
+    /// id outside the vocabulary, which has no text.
+    tokens: Vec<Option<u32>>,
+    /// Tokens of `tokens` whose text is out.
+    read: usize,
+}
+
+impl Window {
+    fn new(tokenizer: Arc<Tokenizer>, prompt: &[u32], params: &OutputParams) -> Self {
+        let mut window = Self {
+            tokenizer,
+            skip_special_tokens: params.skip_special_tokens,
+            spaces_between_special_tokens: params.spaces_between_special_tokens,
+            tokens: Vec::new(),
+            read: 0,
+        };
+        // Two more, in case some of them are left out.
+        for &id in &prompt[prompt.len().saturating_sub(INITIAL_OFFSET + 2)..] {
+            window.push(id);
+        }
+        let surplus = window.tokens.len().saturating_sub(INITIAL_OFFSET);
+        window.tokens.drain(..surplus);
+        window.read = window.tokens.len();
+        window
+    }
 
     /// `convert_ids_to_tokens`, onto the window.
     fn push(&mut self, id: u32) {
-        if self.skip_special_tokens && self.tokenizer.all_special_ids().contains(&id) {
+        if self.skip_special_tokens && self.tokenizer.is_skipped(id) {
             return;
         }
         let known = (id as usize) < self.tokenizer.vocab_size();
-        self.window.push(known.then_some(id));
+        self.tokens.push(known.then_some(id));
     }
 
     /// The text `id` adds: what the window decodes to beyond its tokens
     /// before. Nothing while a character is incomplete.
     fn decode_next(&mut self, id: u32) -> String {
         self.push(id);
-        let before = self.window_text(&self.window[..self.read]).chars().count();
-        let text = self.window_text(&self.window);
+        let before = self.text(&self.tokens[..self.read]).chars().count();
+        let text = self.text(&self.tokens);
         if text.ends_with(REPLACEMENT) {
             return String::new();
         }
         let Some((start, _)) = text.char_indices().nth(before) else {
             return String::new();
         };
-        self.window.drain(..self.read);
-        self.read = self.window.len();
+        self.tokens.drain(..self.read);
+        self.read = self.tokens.len();
         text[start..].to_owned()
     }
 
     /// `_convert_tokens_to_string_with_added_encoders`: added tokens stand
     /// alone, the bytes of the others decode together from one added token
     /// to the next.
-    fn window_text(&self, tokens: &[Option<u32>]) -> String {
+    fn text(&self, tokens: &[Option<u32>]) -> String {
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut open = false;
         for &token in tokens {
@@ -179,6 +210,69 @@ impl Detokenizer {
             ""
         })
     }
+}
+
+/// `DecodeStream`, for a tokenizer whose tokens are bytes: what the stream
+/// decodes to is what its tokens' bytes decode to, so only the bytes that are
+/// not out yet matter. `spaces_between_special_tokens` changes nothing; this
+/// decoder writes no spaces.
+#[derive(Debug)]
+struct Stream {
+    tokenizer: Arc<Tokenizer>,
+    skip_special_tokens: bool,
+    /// They wait for the end of a character.
+    waiting: Vec<u8>,
+}
+
+impl Stream {
+    fn new(tokenizer: Arc<Tokenizer>, prompt: &[u32], params: &OutputParams) -> Self {
+        let mut stream = Self {
+            tokenizer,
+            skip_special_tokens: params.skip_special_tokens,
+            waiting: Vec::new(),
+        };
+        // The stream begins with the prompt. If that ends inside a character,
+        // the first text that comes out has the prompt in front, as in the
+        // reference.
+        let mut end = Vec::new();
+        for &id in prompt.iter().rev() {
+            if end.len() >= LONGEST_CHARACTER {
+                break;
+            }
+            end.splice(..0, stream.bytes(id).iter().copied());
+        }
+        if is_unfinished(&end) {
+            let bytes = prompt.iter().flat_map(|&id| stream.bytes(id));
+            stream.waiting = bytes.copied().collect();
+        }
+        stream
+    }
+
+    fn bytes(&self, id: u32) -> &[u8] {
+        if self.skip_special_tokens && self.tokenizer.is_skipped(id) {
+            return &[];
+        }
+        self.tokenizer.token_bytes(id).unwrap_or_default()
+    }
+
+    fn decode_next(&mut self, id: u32) -> String {
+        let mut waiting = std::mem::take(&mut self.waiting);
+        waiting.extend_from_slice(self.bytes(id));
+        if is_unfinished(&waiting) {
+            self.waiting = waiting;
+            return String::new();
+        }
+        String::from_utf8_lossy(&waiting).into_owned()
+    }
+}
+
+/// Bytes of the longest character.
+const LONGEST_CHARACTER: usize = 4;
+
+/// Whether the text of these bytes ends with U+FFFD. The last bytes decide.
+fn is_unfinished(bytes: &[u8]) -> bool {
+    let end = &bytes[bytes.len().saturating_sub(LONGEST_CHARACTER)..];
+    String::from_utf8_lossy(end).ends_with(REPLACEMENT)
 }
 
 /// `check_stop_strings`: of the stop strings that end behind `checked` in

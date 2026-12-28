@@ -408,11 +408,9 @@ mod tests {
     /// and where the image is then.
     fn truncated(keep: i64, side: TruncationSide) -> Result<(Vec<u32>, usize), String> {
         let params = TokenizeParams::new(TokenizeRequest {
-            max_total_tokens: None,
-            max_output_tokens: None,
-            max_output_tokens_param: None,
             truncate_prompt_tokens: Some(keep),
             truncation_side: Some(side),
+            ..TokenizeRequest::default()
         });
         let mut ids: Vec<u32> = (0..10).collect();
         let mut images = [PromptImage {

@@ -17,7 +17,9 @@ use sha2::{Digest, Sha256};
 use vllm_text::chat::{encode, EncodeOptions};
 use vllm_text::params::{TokenizeRequest, TruncationSide};
 use vllm_text::pyjson::{self, Dict, Value};
-use vllm_text::{ChatOptions, ClientError, MediaLimits, Message, Qwen4Renderer, TokenizeParams};
+use vllm_text::{
+    ChatFormat, ChatOptions, ChatRenderer, ClientError, MediaLimits, Message, TokenizeParams,
+};
 
 const RUN: &str = "p5-text";
 
@@ -204,7 +206,12 @@ fn long_texts() {
 /// them. Cases the reference's request validation refuses are left out.
 #[test]
 fn chat_requests() {
-    let renderer = Qwen4Renderer::new(tokenizer().clone(), MediaLimits::default());
+    let dir = common::env("RUSTPORT_MODEL_DIR");
+    let format = ChatFormat::of_checkpoint(&dir).unwrap();
+    assert_eq!(format, ChatFormat::Qwen4);
+    let renderer = ChatRenderer::new(tokenizer().clone(), MediaLimits::default(), format);
+    // The goldens hold the ids before the length check.
+    let uncut = TokenizeParams::new(TokenizeRequest::default()).unwrap();
     let (mut prompts, mut errors, mut invalid, mut media) = (0, 0, 0, 0);
     for case in lines(RUN, "render.jsonl", 1054) {
         if case.get("invalid").is_some() {
@@ -231,7 +238,7 @@ fn chat_requests() {
         let rendered = options.check_template().and_then(|()| {
             let mut chat = renderer.parse(messages)?;
             items = std::mem::take(&mut chat.media);
-            renderer.encode(chat, &options)
+            renderer.encode(chat, &options, &uncut)
         });
         match rendered {
             Ok(chat) => {
@@ -320,6 +327,7 @@ fn prompt_lengths() {
                 "left" => TruncationSide::Left,
                 _ => TruncationSide::Right,
             }),
+            add_special_tokens: None,
         });
         let text = case["text"].as_str().unwrap();
         let check = |got: Result<Vec<u32>, ClientError>, want: &Json| match got {

@@ -4,16 +4,19 @@
 
 //! Replays the goldens of `kernels-aot/golden/output.sh` (run `p5-output`):
 //! what the reference's output processor makes of the same engine outputs,
-//! and the response formats of its routes.
+//! and the response formats of its routes. The same for Muse, for which the
+//! reference has another detokenizer (`GOLDEN_SCRIPT=muse_output.py
+//! kernels-aot/golden/text.sh`, run `p8-output`).
 //!
-//! Needs `RUSTPORT_GOLDEN_DIR` and `RUSTPORT_MODEL_DIR`
-//! (`scripts/cargo-in-reference.sh` sets both).
+//! Needs `RUSTPORT_GOLDEN_DIR`, `RUSTPORT_MODEL_DIR` and
+//! `RUSTPORT_MODEL_DIR_MUSE` (`scripts/cargo-in-reference.sh` sets them).
 
 mod common;
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use common::{assert_error, golden, ids, in_parallel, lines, tokenizer};
+use common::{assert_error, golden, ids, in_parallel, lines, muse_tokenizer, tokenizer};
 use serde_json::{json, Value as Json};
 use vllm_core::{DraftMetrics, FinishReason, PrefillStats, StopReason};
 use vllm_text::logprobs::{Position, PromptLogprobRows};
@@ -21,9 +24,22 @@ use vllm_text::response::{
     chat_finish_reason, ChatCompletionLogProbs, CompletionLogProbs, CompletionTokenUsageInfo,
     LogprobStyle, PromptLogprobs, PromptTokenUsageInfo, UsageInfo,
 };
-use vllm_text::{bad_words, EngineOutput, OutputParams, OutputProcessor, RequestOutput};
+use vllm_text::{bad_words, EngineOutput, OutputParams, OutputProcessor, RequestOutput, Tokenizer};
 
-const RUN: &str = "p5-output";
+/// The recordings of one model.
+struct Goldens {
+    run: &'static str,
+    tokenizer: fn() -> &'static Arc<Tokenizer>,
+}
+
+const QWEN4: Goldens = Goldens {
+    run: "p5-output",
+    tokenizer,
+};
+const MUSE: Goldens = Goldens {
+    run: "p8-output",
+    tokenizer: muse_tokenizer,
+};
 
 fn size(v: &Json) -> usize {
     v.as_u64().unwrap_or_else(|| panic!("not a size: {v}")) as usize
@@ -161,8 +177,13 @@ fn output_json(output: &RequestOutput) -> Json {
 }
 
 /// The formats of the routes for one output that was read.
-fn check_formats(want: &Json, output: &RequestOutput, request: &Json, context: &str) {
-    let tok = tokenizer();
+fn check_formats(
+    tok: &Tokenizer,
+    want: &Json,
+    output: &RequestOutput,
+    request: &Json,
+    context: &str,
+) {
     let num = request["logprobs"].as_i64();
     for choice in want["choices"].as_array().unwrap() {
         let index = size(&choice["index"]);
@@ -236,8 +257,8 @@ fn without_order_of_aborts(output: &mut Json, counts: &[(Json, Json)], context: 
     assert!(none || counts.contains(&own), "{context}: {own:?}");
 }
 
-fn replay(file: &str, case_index: usize, case: &Json) {
-    let mut processor = OutputProcessor::new(tokenizer().clone());
+fn replay(tok: &Arc<Tokenizer>, file: &str, case_index: usize, case: &Json) {
+    let mut processor = OutputProcessor::new(tok.clone());
     let requests: HashMap<&str, &Json> = case["requests"]
         .as_array()
         .unwrap()
@@ -305,7 +326,7 @@ fn replay(file: &str, case_index: usize, case: &Json) {
                     requests[id]
                 );
                 if let (Some(output), Some(formats)) = (&output, event.get("formats")) {
-                    check_formats(formats, output, requests[id], &context);
+                    check_formats(tok, formats, output, requests[id], &context);
                 }
             }
         }
@@ -313,19 +334,19 @@ fn replay(file: &str, case_index: usize, case: &Json) {
     assert!(!processor.has_unfinished_requests());
 }
 
-fn replay_all(file: &str, count: usize) {
-    let cases: Vec<(usize, Json)> = lines(RUN, file, count).into_iter().enumerate().collect();
+fn replay_all(goldens: &Goldens, file: &str, count: usize) {
+    let cases = lines(goldens.run, file, count);
+    let cases: Vec<(usize, Json)> = cases.into_iter().enumerate().collect();
     in_parallel(&cases, |part| {
         for (i, case) in part {
-            replay(file, *i, case);
+            replay((goldens.tokenizer)(), file, *i, case);
         }
     });
 }
 
 /// The text each token adds, over any token ids and prompts.
-#[test]
-fn detokenizer() {
-    let cases = lines(RUN, "text.jsonl", 6500);
+fn check_detokenizer(goldens: &Goldens) {
+    let cases = lines(goldens.run, "text.jsonl", 6500);
     in_parallel(&cases, |part| {
         for case in part {
             let params = OutputParams {
@@ -334,7 +355,7 @@ fn detokenizer() {
                 spaces_between_special_tokens: flag(&case["spaces"]),
                 ..OutputParams::default()
             };
-            let mut processor = OutputProcessor::new(tokenizer().clone());
+            let mut processor = OutputProcessor::new((goldens.tokenizer)().clone());
             processor.add_request("r", &ids(&case["prompt"]), &params);
             let deltas: Vec<String> = ids(&case["ids"])
                 .into_iter()
@@ -359,18 +380,37 @@ fn detokenizer() {
 }
 
 #[test]
+fn detokenizer() {
+    check_detokenizer(&QWEN4);
+}
+
+#[test]
+fn detokenizer_of_muse() {
+    check_detokenizer(&MUSE);
+}
+
+#[test]
 fn stop_strings_steps_and_readers() {
-    replay_all("stop.jsonl", 4000);
+    replay_all(&QWEN4, "stop.jsonl", 4000);
+}
+
+#[test]
+fn stop_strings_steps_and_readers_of_muse() {
+    replay_all(&MUSE, "stop.jsonl", 4000);
 }
 
 #[test]
 fn logprobs_and_their_formats() {
-    replay_all("logprobs.jsonl", 1500);
+    replay_all(&QWEN4, "logprobs.jsonl", 1500);
 }
 
 #[test]
-fn bad_words_become_tokens() {
-    for case in lines(RUN, "words.jsonl", 3021) {
+fn logprobs_and_their_formats_of_muse() {
+    replay_all(&MUSE, "logprobs.jsonl", 1500);
+}
+
+fn check_bad_words(goldens: &Goldens) {
+    for case in lines(goldens.run, "words.jsonl", 3021) {
         let mut words: Vec<String> = Vec::new();
         for word in strings(&case["words"]) {
             // `SamplingParams` drops repeated words.
@@ -378,7 +418,7 @@ fn bad_words_become_tokens() {
                 words.push(word);
             }
         }
-        match bad_words::token_ids(tokenizer(), &words) {
+        match bad_words::token_ids((goldens.tokenizer)(), &words) {
             Ok(made) => {
                 let none = json!(null);
                 let want = case.get("ids").unwrap_or(&none);
@@ -395,8 +435,18 @@ fn bad_words_become_tokens() {
 }
 
 #[test]
+fn bad_words_become_tokens() {
+    check_bad_words(&QWEN4);
+}
+
+#[test]
+fn bad_words_become_tokens_of_muse() {
+    check_bad_words(&MUSE);
+}
+
+#[test]
 fn usage_finish_reasons_and_stop_checks() {
-    let want: Json = serde_json::from_str(&golden(RUN, "format.json")).unwrap();
+    let want: Json = serde_json::from_str(&golden(QWEN4.run, "format.json")).unwrap();
     let usage = want["usage"].as_array().unwrap();
     assert_eq!(usage.len(), 96);
     for case in usage {

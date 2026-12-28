@@ -2,15 +2,17 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Answers to reasoning, content and tool calls: `--reasoning-parser qwen4`
-//! and `--tool-call-parser qwen4 --enable-auto-tool-choice` of the reference
-//! (`parser/abstract_parser.py`, `parser/engine/adapters.py`,
-//! `parser/qwen4.py`), with what the chat route does around the parser
+//! Answers to reasoning, content and tool calls: `--reasoning-parser` and
+//! `--tool-call-parser` with `--enable-auto-tool-choice` of the reference
+//! (`parser/abstract_parser.py`), for the parsers `qwen4`
+//! (`parser/engine/adapters.py`, `parser/qwen4.py`) and `muse_glimmer`
+//! ([`muse`]), with what the chat route does around the parser
 //! (`stream_processor.py` and `message_assembly.py`).
 //!
-//! A tool choice that has to be forced on the model needs a grammar for the
-//! sampler. This port has none, so [`ChatParsers::check_tools`] refuses those
-//! requests.
+//! With `qwen4`, a tool choice that has to be forced on the model needs a
+//! grammar for the sampler. This port has none, so
+//! [`ChatParsers::check_tools`] refuses those requests. With `muse_glimmer`
+//! the reference forces nothing: the model decides, as with `auto`.
 
 mod arguments;
 mod engine;
@@ -18,6 +20,7 @@ mod events;
 mod grammar;
 mod lexer;
 mod message;
+mod muse;
 mod scanner;
 mod schema;
 
@@ -30,7 +33,7 @@ use vllm_core::FinishReason;
 
 pub use message::{ChatMessage, DeltaFunctionCall, DeltaMessage, DeltaToolCall, ToolCall};
 
-use crate::chat::ChatOptions;
+use crate::chat::{ChatFormat, ChatOptions};
 use crate::error::ClientError;
 use crate::pydantic::{self, Finding};
 use crate::pyjson::{JsonError, Value};
@@ -39,6 +42,7 @@ use crate::tokenizer::Tokenizer;
 use engine::ParserEngine;
 use grammar::{Grammar, State};
 use message::append;
+use muse::MuseStream;
 use schema::ToolSchemas;
 
 /// An answer the reference's parser fails on; the request ends with an error.
@@ -87,12 +91,19 @@ pub fn random_id() -> String {
     format!("{:016x}", hasher.finish())
 }
 
+/// `make_tool_call_id`.
+fn tool_call_id() -> String {
+    format!("chatcmpl-tool-{}", random_id())
+}
+
 /// The parsers the server was started with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParserConfig {
-    /// `--reasoning-parser qwen4`.
+    /// Whose answers they read: `qwen4` or `muse_glimmer`.
+    pub format: ChatFormat,
+    /// `--reasoning-parser`.
     pub reasoning: bool,
-    /// `--tool-call-parser qwen4 --enable-auto-tool-choice`.
+    /// `--tool-call-parser` with `--enable-auto-tool-choice`.
     pub tools: bool,
     /// `VLLM_ENFORCE_STRICT_TOOL_CALLING`, on by default.
     pub strict_tools: bool,
@@ -117,6 +128,21 @@ pub enum ToolMode {
     Null,
     None,
     Auto,
+    /// `muse_glimmer` only.
+    Required,
+    /// A named function; `muse_glimmer` only, and any function can be called.
+    Function,
+}
+
+impl ToolMode {
+    fn is_forced(self) -> bool {
+        matches!(self, Self::Required | Self::Function)
+    }
+
+    /// `keeps_tool_calls`: whether the client gets the calls.
+    fn keeps_calls(self) -> bool {
+        self == Self::Auto || self.is_forced()
+    }
 }
 
 /// What the parser reads of a request.
@@ -148,9 +174,13 @@ impl ParserRequest {
     }
 
     /// Whether the model thinks before it answers, as far as the request
-    /// decides.
+    /// decides (Qwen4; Muse always does).
     pub fn thinking(&self) -> bool {
         self.thinking
+    }
+
+    fn finish_reason(&self, engine: Option<FinishReason>, has_calls: bool) -> &'static str {
+        chat_finish_reason(engine, has_calls, self.mode == ToolMode::Function)
     }
 }
 
@@ -232,6 +262,13 @@ impl ChatParsers {
             ToolChoice::Function(name) if !self.config.tools => {
                 Err(without_parser(format!("tool_choice=function \"{name}\"")))
             }
+            ToolChoice::Auto if self.config.format == ChatFormat::Muse => Ok(ToolMode::Auto),
+            ToolChoice::Required if self.config.format == ChatFormat::Muse => {
+                Ok(ToolMode::Required)
+            }
+            ToolChoice::Function(_) if self.config.format == ChatFormat::Muse => {
+                Ok(ToolMode::Function)
+            }
             ToolChoice::Required => Err(without_grammar("tool_choice", "tool_choice=\"required\"")),
             ToolChoice::Function(_) => Err(without_grammar(
                 "tool_choice",
@@ -251,7 +288,8 @@ impl ChatParsers {
     }
 
     /// `adjust_request`: the parser needs the special tokens in the text, and
-    /// without spaces around them unless the request asks for these.
+    /// without spaces around them unless the request asks for these. (Muse's
+    /// parser leaves the spaces alone; its tokenizer writes none.)
     pub fn adjust_output(
         &self,
         mode: ToolMode,
@@ -261,7 +299,9 @@ impl ChatParsers {
     ) {
         if self.config.reasoning || (self.config.tools && mode != ToolMode::None) {
             *skip_special_tokens = false;
-            *spaces_between_special_tokens &= spaces_requested;
+            if self.config.format == ChatFormat::Qwen4 {
+                *spaces_between_special_tokens &= spaces_requested;
+            }
         }
     }
 
@@ -275,20 +315,35 @@ impl ChatParsers {
         ids: &[u32],
         finish_reason: Option<FinishReason>,
     ) -> Result<ParsedChat, ParserError> {
-        let mut parser = ChatParser::new(self, request, prompt);
-        let (mut reasoning, content) = parser.split_reasoning(text);
-        let (mut tool_calls, content) = parser.split_tool_calls(content)?;
-        let reasoning_tokens = parser.count_reasoning(ids)?;
+        let (mut reasoning, mut content, mut tool_calls);
+        // Muse's parser counts no reasoning tokens.
+        let mut reasoning_tokens = 0;
+        match self.config.format {
+            ChatFormat::Qwen4 => {
+                let mut parser = ChatParser::new(self, request, prompt);
+                (reasoning, content) = parser.split_reasoning(text);
+                (tool_calls, content) = parser.split_tool_calls(content)?;
+                reasoning_tokens = parser.count_reasoning(ids)?;
+            }
+            ChatFormat::Muse => {
+                let parts = muse::parse(self.config, request.mode, &request.tools, text);
+                (reasoning, content) = (parts.reasoning, parts.content);
+                tool_calls = parts.tool_calls;
+            }
+        }
         if !request.include_reasoning {
             reasoning = None;
         }
-        if request.mode != ToolMode::Auto {
+        if !request.mode.keeps_calls() {
             tool_calls.clear();
         } else if request.single_call {
             tool_calls.truncate(1);
         }
+        if request.mode.is_forced() {
+            content.get_or_insert_with(String::new);
+        }
         Ok(ParsedChat {
-            finish_reason: chat_finish_reason(finish_reason, !tool_calls.is_empty(), false),
+            finish_reason: request.finish_reason(finish_reason, !tool_calls.is_empty()),
             message: ChatMessage {
                 content,
                 tool_calls,
@@ -300,8 +355,22 @@ impl ChatParsers {
 
     /// The parser of one streamed answer.
     pub fn stream(&self, request: &ParserRequest, prompt: &[u32]) -> ChatStream {
+        let parser = match self.config.format {
+            ChatFormat::Qwen4 => {
+                StreamParser::Qwen4(Box::new(ChatParser::new(self, request, prompt)))
+            }
+            ChatFormat::Muse => StreamParser::Muse(MuseStream::new(
+                self.tokenizer.clone(),
+                self.config,
+                request.mode,
+                request.tools.clone(),
+                prompt,
+            )),
+        };
         ChatStream {
-            parser: ChatParser::new(self, request, prompt),
+            parser,
+            config: self.config,
+            request: request.clone(),
             ids: Vec::new(),
             call_started: false,
             saw_tokens: false,
@@ -328,7 +397,8 @@ fn has_strict_tool(tools: Option<&Value>) -> bool {
     })
 }
 
-/// `DelegatingParser`: a reasoning pass, then a tool pass over the content.
+/// `DelegatingParser` with the parsers of Qwen4, which share an engine: a
+/// reasoning pass, then a tool pass over the content.
 #[derive(Debug)]
 struct ChatParser {
     shared: ChatParsers,
@@ -448,13 +518,6 @@ impl ChatParser {
         if last {
             delta = self.finish(delta)?;
         }
-        let has_parser = self.reasoning.is_some() || self.tools.is_some();
-        if has_parser && !self.request.include_reasoning {
-            delta = delta.and_then(|mut delta| {
-                delta.reasoning = Some(None);
-                (delta.has_content() || !delta.tool_calls.is_empty()).then_some(delta)
-            });
-        }
         Ok(delta)
     }
 
@@ -489,10 +552,18 @@ impl ChatParser {
     }
 }
 
+#[derive(Debug)]
+enum StreamParser {
+    Qwen4(Box<ChatParser>),
+    Muse(MuseStream),
+}
+
 /// `ChatStreamProcessor`: the parser of one streamed answer.
 #[derive(Debug)]
 pub struct ChatStream {
-    parser: ChatParser,
+    parser: StreamParser,
+    config: ParserConfig,
+    request: ParserRequest,
     /// The answer so far, if only a second look at it counts its reasoning
     /// tokens.
     ids: Vec<u32>,
@@ -506,8 +577,7 @@ impl ChatStream {
     /// Logprobs and token ids would show the reasoning the request does not
     /// want to see.
     pub fn hides_metadata(&self) -> bool {
-        let config = self.parser.shared.config;
-        (config.reasoning || config.tools) && !self.parser.request.include_reasoning
+        (self.config.reasoning || self.config.tools) && !self.request.include_reasoning
     }
 
     /// `count_reasoning_tokens`: the reasoning tokens so far. If the prompt
@@ -516,10 +586,13 @@ impl ChatStream {
     /// tool call, even one that nobody gets to see. Without a call there is
     /// nothing to fail on.
     pub fn reasoning_tokens(&self) -> Result<usize, ParserError> {
+        let StreamParser::Qwen4(parser) = &self.parser else {
+            return Ok(0);
+        };
         if self.call_started {
-            return self.parser.count_reasoning(&self.ids);
+            return parser.count_reasoning(&self.ids);
         }
-        let engine = self.parser.reasoning.as_ref();
+        let engine = parser.reasoning.as_ref();
         Ok(engine.map_or(0, ParserEngine::reasoning_tokens))
     }
 
@@ -534,18 +607,32 @@ impl ChatStream {
             // The answer ended without output.
             Some(DeltaMessage::default())
         } else {
-            self.parser.step(text, ids, finish_reason.is_some())?
+            let last = finish_reason.is_some();
+            let delta = match &mut self.parser {
+                StreamParser::Qwen4(parser) => parser.step(text, ids, last)?,
+                StreamParser::Muse(parser) => parser.step(text, ids, last),
+            };
+            if self.hides_metadata() {
+                delta.and_then(|mut delta| {
+                    delta.reasoning = Some(None);
+                    (delta.has_content() || !delta.tool_calls.is_empty()).then_some(delta)
+                })
+            } else {
+                delta
+            }
         };
         self.saw_tokens |= !ids.is_empty();
-        if self.parser.reasoning.is_some() && self.parser.start == State::Content {
-            let grammar = &self.parser.shared.grammar;
-            self.call_started |= ids.iter().any(|&id| grammar.starts_call(id));
-            self.ids.extend(ids);
+        if let StreamParser::Qwen4(parser) = &self.parser {
+            if parser.reasoning.is_some() && parser.start == State::Content {
+                let grammar = &parser.shared.grammar;
+                self.call_started |= ids.iter().any(|&id| grammar.starts_call(id));
+                self.ids.extend(ids);
+            }
         }
         if let Some(message) = delta.as_mut().filter(|d| !d.tool_calls.is_empty()) {
-            if self.parser.request.mode == ToolMode::Auto {
+            if self.request.mode.keeps_calls() {
                 self.sent_calls = true;
-                if self.parser.request.single_call {
+                if self.request.single_call {
                     message.tool_calls.retain(|call| call.index == 0);
                 }
             } else {
@@ -558,7 +645,7 @@ impl ChatStream {
         Ok(ChatStreamStep {
             delta,
             finish_reason: finish_reason
-                .map(|reason| chat_finish_reason(Some(reason), self.sent_calls, false)),
+                .map(|reason| self.request.finish_reason(Some(reason), self.sent_calls)),
         })
     }
 }

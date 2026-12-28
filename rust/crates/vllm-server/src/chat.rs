@@ -196,6 +196,7 @@ async fn render(
         max_output_tokens_param: Some(param),
         truncate_prompt_tokens: request.int("truncate_prompt_tokens"),
         truncation_side: truncation_side(request),
+        add_special_tokens: Some(request.flag("add_special_tokens")),
     })?;
     if let Some(prompt) = forwarded_ids(service, request)? {
         return Ok(Rendered {
@@ -217,8 +218,8 @@ async fn render_messages(
     let mut chat = service.renderer.parse(messages)?;
     let media = std::mem::take(&mut chat.media);
     let media = service.media.load(media).await?;
-    let rendered = service.renderer.encode(chat, options)?;
-    let ids = tokenize.apply(rendered.token_ids)?;
+    let rendered = service.renderer.encode(chat, options, tokenize)?;
+    let ids = rendered.token_ids;
     let (ids, images) = service
         .media
         .place(service.tokenizer(), ids, media, tokenize)?;
@@ -239,6 +240,7 @@ pub(crate) async fn tokenize_ids(
     refuse_mm_kwargs(request)?;
     let tokenize = TokenizeParams::new(TokenizeRequest {
         max_output_tokens: Some(0),
+        add_special_tokens: Some(request.flag("add_special_tokens")),
         ..TokenizeRequest::default()
     })?;
     if let Some(prompt) = forwarded_ids(service, request)? {

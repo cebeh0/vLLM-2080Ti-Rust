@@ -16,14 +16,15 @@ use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS};
 use vllm_runner::route::{Mode, Route};
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{loads, Dict, Value};
-use vllm_text::MediaLimits;
+use vllm_text::{ChatFormat, MediaLimits};
 
 pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|normal|aggressive]
     [--model DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
     [--host ADDRESS] [--port 8000] [--served-model-name NAME...] [--api-key KEY...]
     [--allowed-origins JSON] [--gpu-memory-utilization 0.92 | --kv-cache-memory-bytes N]
-    [--long-prefill-token-threshold 0] [--reasoning-parser qwen4]
-    [--tool-call-parser qwen4 --enable-auto-tool-choice] [--enable-prompt-tokens-details]
+    [--long-prefill-token-threshold 0] [--reasoning-parser qwen4|muse_glimmer]
+    [--tool-call-parser qwen4|muse_glimmer --enable-auto-tool-choice]
+    [--enable-prompt-tokens-details]
     [--default-chat-template-kwargs JSON] [--limit-mm-per-prompt JSON]
     [--mm-processor-kwargs JSON] [--skip-mm-profiling] [--allowed-media-domains DOMAIN...]
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
@@ -47,8 +48,11 @@ loading images are the reference's variables (VLLM_IMAGE_FETCH_TIMEOUT, VLLM_MAX
 and so on). Unless PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF says otherwise, the GPU
 memory is in expandable segments.";
 
-/// The parser of the route's model, for reasoning and for tools.
-const PARSER: &str = "qwen4";
+/// The parsers, for reasoning and for tools, by the model they belong to.
+const PARSERS: [(&str, ChatFormat); 2] = [
+    ("qwen4", ChatFormat::Qwen4),
+    ("muse_glimmer", ChatFormat::Muse),
+];
 
 /// How large the KV cache of a rank gets.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -170,8 +174,8 @@ struct Given {
     disable_log_stats: bool,
     allow_tight_kv: bool,
     disable_dashboard: bool,
-    reasoning_parser: bool,
-    tool_parser: bool,
+    reasoning_parser: Option<ChatFormat>,
+    tool_parser: Option<ChatFormat>,
     auto_tool_choice: bool,
     prompt_tokens_details: bool,
     skip_mm_profiling: bool,
@@ -241,8 +245,8 @@ impl Given {
                     other => return Err(format!("{flag} {other:?}: none, summary or detailed")),
                 };
             }
-            "--reasoning-parser" => self.reasoning_parser = known_parser(flag, &first()?)?,
-            "--tool-call-parser" => self.tool_parser = known_parser(flag, &first()?)?,
+            "--reasoning-parser" => self.reasoning_parser = Some(parser(flag, &first()?)?),
+            "--tool-call-parser" => self.tool_parser = Some(parser(flag, &first()?)?),
             "--default-chat-template-kwargs" => {
                 let text = first()?;
                 match loads(&text) {
@@ -283,8 +287,17 @@ impl Given {
         if let Some(rows) = self.ngram_rows {
             route.ngram_rows = rows;
         }
-        if self.auto_tool_choice && !self.tool_parser {
+        if self.auto_tool_choice && self.tool_parser.is_none() {
             return Err("--enable-auto-tool-choice requires --tool-call-parser".into());
+        }
+        // Without `--enable-auto-tool-choice` the reference does not look at
+        // the tool parser.
+        let tool_parser = self.tool_parser.filter(|_| self.auto_tool_choice);
+        let formats = [self.reasoning_parser, tool_parser];
+        let mut formats = formats.into_iter().flatten();
+        let format = formats.next().unwrap_or(ChatFormat::Qwen4);
+        if formats.any(|other| other != format) {
+            return Err("--reasoning-parser and --tool-call-parser are of two models".into());
         }
         let model = need(self.model, "--model", "RUSTPORT_MODEL_DIR")?;
         let kernels = env("RUSTPORT_KERNELS").filter(|dir| !dir.is_empty());
@@ -357,10 +370,9 @@ impl Given {
             dashboard: !self.disable_dashboard,
             allow_tight_kv: self.allow_tight_kv,
             parsers: ParserConfig {
-                reasoning: self.reasoning_parser,
-                // Without `--enable-auto-tool-choice` the reference does not
-                // look at the tool parser.
-                tools: self.tool_parser && self.auto_tool_choice,
+                format,
+                reasoning: self.reasoning_parser.is_some(),
+                tools: tool_parser.is_some(),
                 strict_tools,
             },
             enable_prompt_tokens_details: self.prompt_tokens_details,
@@ -475,12 +487,13 @@ fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
     number.map_err(|_| format!("{flag}: {text:?} is not a number it takes"))
 }
 
-fn known_parser(flag: &str, name: &str) -> Result<bool, String> {
-    match name {
-        PARSER => Ok(true),
-        // The launcher's way to turn it off leaves the flag out.
-        other => Err(format!("{flag} {other:?}: the route has {PARSER:?} only")),
-    }
+/// The launcher's way to turn a parser off leaves the flag out.
+fn parser(flag: &str, name: &str) -> Result<ChatFormat, String> {
+    let known = PARSERS.iter().find(|(known, _)| *known == name);
+    known.map(|&(_, format)| format).ok_or_else(|| {
+        let names = PARSERS.map(|(name, _)| name).join(" and ");
+        format!("{flag} {name:?}: the port has {names} only")
+    })
 }
 
 fn origins(text: &str) -> Result<Vec<String>, String> {
@@ -761,6 +774,20 @@ mod tests {
         let args = parse(&format!("{DIRS} --tool-call-parser qwen4"), &[]).unwrap();
         assert!(!args.parsers.tools);
         assert!(parse(&format!("{DIRS} --enable-auto-tool-choice"), &[]).is_err());
+    }
+
+    #[test]
+    fn both_parsers_are_of_one_model() {
+        let line = |tools: &str| {
+            format!(
+                "{DIRS} --reasoning-parser muse_glimmer --tool-call-parser {tools} \
+                 --enable-auto-tool-choice"
+            )
+        };
+        let args = parse(&line("muse_glimmer"), &[]).unwrap();
+        assert_eq!(args.parsers.format, ChatFormat::Muse);
+        assert!(args.parsers.reasoning && args.parsers.tools);
+        assert!(parse(&line("qwen4"), &[]).is_err());
     }
 
     #[test]

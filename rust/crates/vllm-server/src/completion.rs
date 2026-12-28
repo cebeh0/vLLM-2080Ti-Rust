@@ -174,6 +174,7 @@ fn render(service: &Service, request: &ValidRequest) -> Result<Vec<Prompt>, ApiE
         max_output_tokens_param: Some("max_tokens"),
         truncate_prompt_tokens: request.int("truncate_prompt_tokens"),
         truncation_side: truncation_side(request),
+        add_special_tokens: Some(request.flag("add_special_tokens")),
     })?;
     if embeds {
         return Err(ClientError::of(
@@ -230,6 +231,7 @@ pub(crate) fn tokenize_ids(service: &Service, request: &ValidRequest) -> Result<
     let prompt = request.get("prompt").map_or(&[][..], std::slice::from_ref);
     let params = TokenizeParams::new(TokenizeRequest {
         max_output_tokens: Some(0),
+        add_special_tokens: Some(request.flag("add_special_tokens")),
         ..TokenizeRequest::default()
     })?;
     let prompts = tokenize_prompts(service.tokenizer(), prompt, &params, false)?;

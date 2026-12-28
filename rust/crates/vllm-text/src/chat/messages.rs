@@ -4,8 +4,8 @@
 
 //! Messages of a request to the messages the chat encoder reads
 //! (`parse_chat_messages` in `vllm/renderers/chat_utils/chat_message.py`,
-//! with the content format `openai` and `normalize_for_jinja=False`), and
-//! the media they refer to, in the order of their placeholders.
+//! with the content format `openai`), and the media they refer to, in the
+//! order of their placeholders.
 
 use super::Message;
 use crate::error::ClientError;
@@ -77,12 +77,16 @@ impl Default for MediaLimits {
     }
 }
 
+/// `for_template` is `normalize_for_jinja`: the messages go to a chat
+/// template instead of the checkpoint's own encoder.
 pub(super) fn parse(
     messages: &[Message],
     limits: &MediaLimits,
+    for_template: bool,
 ) -> Result<(Vec<Dict>, Vec<MediaItem>), ClientError> {
     let mut parser = Parser {
         limits,
+        for_template,
         media: Vec::new(),
     };
     let mut conversation = messages
@@ -97,6 +101,7 @@ pub(super) fn parse(
 
 struct Parser<'a> {
     limits: &'a MediaLimits,
+    for_template: bool,
     media: Vec<MediaItem>,
 }
 
@@ -159,8 +164,18 @@ impl Parser<'_> {
                 out.insert("tool_call_id", id.clone());
             }
         }
+        let mut content = Value::List(content);
+        if self.for_template {
+            if is("tool") {
+                content = joined_text(content);
+            }
+            // The encoder of the checkpoints without a template ignores it.
+            if let Some(name @ Value::Str(_)) = message.get("name") {
+                out.insert("name", name.clone());
+            }
+        }
         out.insert("role", role);
-        out.insert("content", Value::List(content));
+        out.insert("content", content);
         Ok(out)
     }
 
@@ -255,6 +270,23 @@ impl Parser<'_> {
         out.insert("type", name.into());
         Ok(Value::Dict(out))
     }
+}
+
+/// What a tool returned as one text, if it is nothing but text.
+fn joined_text(content: Value) -> Value {
+    let Value::List(parts) = &content else {
+        return content;
+    };
+    let mut texts = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            Value::Dict(part) if part.get_str("type") == Some("text") => {
+                texts.push(part.get_str("text").unwrap_or_default());
+            }
+            _ => return content,
+        }
+    }
+    Value::Str(texts.join("\n"))
 }
 
 fn text_part(text: &str) -> Value {
@@ -561,7 +593,7 @@ mod tests {
                     {"image_url": "c"}]}"#,
             ),
         ];
-        let (conversation, media) = parse(&messages, &MediaLimits::default()).unwrap();
+        let (conversation, media) = parse(&messages, &MediaLimits::default(), false).unwrap();
         let item = |modality, url: Option<&str>, uuid: Option<&str>| MediaItem {
             modality,
             url: url.map(str::to_owned),
@@ -592,7 +624,7 @@ mod tests {
             (r#"{"audio_url": "a"}"#.to_owned(), "audio", 0),
         ] {
             let message = message(&format!(r#"{{"role": "user", "content": [{parts}]}}"#));
-            let error = parse(&[message], &limits).unwrap_err();
+            let error = parse(&[message], &limits, false).unwrap_err();
             assert_eq!(
                 error.message,
                 format!("At most {limit} {modality}(s) may be provided in one prompt.")

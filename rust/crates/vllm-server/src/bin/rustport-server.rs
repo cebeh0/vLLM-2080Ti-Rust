@@ -35,6 +35,7 @@ use vllm_server::{
 use vllm_sys::dist::{log_line, physical_device_id, run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{cuda, Error, Result};
+use vllm_text::ChatFormat;
 
 /// `system_fingerprint`: the reference's form, with a hash of what the port
 /// is configured with. Not the reference's hash, which covers settings the
@@ -200,7 +201,15 @@ fn serve(
     let scheduler =
         Scheduler::new(settings, kv, &manager).map_err(|e| Error::new(e.to_string()))?;
     let sampling = setup.route_sampling()?;
+    let chat_format =
+        ChatFormat::of_checkpoint(&args.files.model_dir).map_err(|e| Error::new(e.to_string()))?;
+    let has_parser = args.parsers.reasoning || args.parsers.tools;
+    if has_parser && args.parsers.format != chat_format {
+        let what = "--reasoning-parser and --tool-call-parser do not belong to this model";
+        return Err(Error::new(what));
+    }
     let config = ServerConfig {
+        chat_format,
         served_model_names: args.served_model_names.clone(),
         model: args.model.clone(),
         system_fingerprint: system_fingerprint(args)?,

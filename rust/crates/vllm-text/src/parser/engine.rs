@@ -12,7 +12,7 @@ use super::events::{Event, EventEngine};
 use super::grammar::{Grammar, State};
 use super::message::{DeltaFunctionCall, DeltaMessage, DeltaToolCall, ToolCall};
 use super::schema::ToolSchemas;
-use super::{random_id, ParserError};
+use super::{tool_call_id, ParserError};
 use crate::pyjson::{self, is_space, JsonError, Value};
 use crate::tokenizer::Tokenizer;
 
@@ -359,11 +359,6 @@ impl ParserEngine {
 
 fn filled(text: String) -> Option<String> {
     (!text.is_empty()).then_some(text)
-}
-
-/// `make_tool_call_id`.
-fn tool_call_id() -> String {
-    format!("chatcmpl-tool-{}", random_id())
 }
 
 fn arguments_of(tool: usize, json: String) -> DeltaToolCall {

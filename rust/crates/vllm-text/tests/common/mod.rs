@@ -4,6 +4,9 @@
 
 //! What the golden tests share.
 
+#[allow(dead_code)]
+pub mod answers;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -35,10 +38,21 @@ pub fn lines(run: &str, file: &str, count: usize) -> Vec<Json> {
     cases
 }
 
+#[allow(dead_code)]
 pub fn tokenizer() -> &'static Arc<Tokenizer> {
     static TOKENIZER: OnceLock<Arc<Tokenizer>> = OnceLock::new();
     TOKENIZER.get_or_init(|| {
         let dir = env("RUSTPORT_MODEL_DIR");
+        Arc::new(Tokenizer::from_dir(Path::new(&dir)).unwrap())
+    })
+}
+
+/// The tokenizer of the Muse Glimmer 1.5 checkpoint.
+#[allow(dead_code)]
+pub fn muse_tokenizer() -> &'static Arc<Tokenizer> {
+    static TOKENIZER: OnceLock<Arc<Tokenizer>> = OnceLock::new();
+    TOKENIZER.get_or_init(|| {
+        let dir = env("RUSTPORT_MODEL_DIR_MUSE");
         Arc::new(Tokenizer::from_dir(Path::new(&dir)).unwrap())
     })
 }

@@ -6,7 +6,7 @@
 //! `vllm/renderers`, the frontend part of `vllm/v1/engine` and the Python
 //! files of the Qwen4 checkpoint: the BPE tokenizer with the checkpoint's
 //! special tokens and the chat encoding that turns messages into token ids
-//! (Phase 5, building block 7); the way back from the engine's tokens to text with
+//! (Phase 5, building block 7; for Muse Glimmer 1.5 Phase 8, building block 2); the way back from the engine's tokens to text with
 //! stop strings, logprobs and usage (building block 8); and the parser that takes
 //! an answer apart into reasoning, content and tool calls (building block 9).
 //!
@@ -28,7 +28,7 @@ pub mod response;
 pub mod tokenizer;
 
 pub use chat::{
-    ChatOptions, Conversation, MediaItem, MediaLimits, Message, Modality, Qwen4Renderer,
+    ChatFormat, ChatOptions, ChatRenderer, Conversation, MediaItem, MediaLimits, Message, Modality,
     RenderedChat,
 };
 pub use error::ClientError;

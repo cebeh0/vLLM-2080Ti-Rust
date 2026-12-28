@@ -16,7 +16,7 @@ use vllm_runner::request::RouteSampling;
 use vllm_text::params::TruncationSide;
 use vllm_text::parser::{random_id, ChatParsers, ParserConfig};
 use vllm_text::pyjson::{Dict, Value};
-use vllm_text::{ClientError, Qwen4Renderer, RequestOutput, Tokenizer};
+use vllm_text::{ChatFormat, ChatRenderer, ClientError, RequestOutput, Tokenizer};
 
 use crate::body::ValidRequest;
 use crate::dashboard::{Dashboard, DashboardConfig};
@@ -33,6 +33,8 @@ pub struct ServerConfig {
     pub served_model_names: Vec<String>,
     /// `--model`, the `root` of `/v1/models`.
     pub model: String,
+    /// How the model's chats are written.
+    pub chat_format: ChatFormat,
     /// `system_fingerprint` of the answers.
     pub system_fingerprint: String,
     /// `--reasoning-parser`, `--tool-call-parser` and
@@ -59,7 +61,7 @@ pub struct Service {
     pub(crate) config: ServerConfig,
     pub(crate) route: RouteSampling,
     pub(crate) parsers: ChatParsers,
-    pub(crate) renderer: Qwen4Renderer,
+    pub(crate) renderer: ChatRenderer,
     pub(crate) media: Media,
     pub(crate) frontend: Arc<Frontend>,
     pub(crate) dashboard: Option<Dashboard>,
@@ -70,7 +72,7 @@ impl Service {
         let tokenizer = route.tokenizer().clone();
         Arc::new(Self {
             parsers: ChatParsers::new(tokenizer.clone(), config.parsers),
-            renderer: Qwen4Renderer::new(tokenizer, config.media.limits),
+            renderer: ChatRenderer::new(tokenizer, config.media.limits, config.chat_format),
             media: Media::new(&config.media),
             dashboard: config.dashboard.clone().map(Dashboard::new),
             config,

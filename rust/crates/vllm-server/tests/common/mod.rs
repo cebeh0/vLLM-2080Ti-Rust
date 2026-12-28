@@ -23,7 +23,7 @@ use vllm_runner::request::RouteSampling;
 use vllm_server::{handle, image_processor, Frontend, MediaConfig, ServerConfig, Service};
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{Dict, Value};
-use vllm_text::MediaLimits;
+use vllm_text::{ChatFormat, MediaLimits};
 
 pub fn env(name: &str) -> PathBuf {
     std::env::var(name)
@@ -113,7 +113,9 @@ pub fn config_of(config: &str, first: &Json) -> ServerConfig {
         served_model_names: texts(&first["names"]),
         model: first["root"].as_str().unwrap().to_owned(),
         system_fingerprint: first["fingerprint"].as_str().unwrap().to_owned(),
+        chat_format: ChatFormat::Qwen4,
         parsers: ParserConfig {
+            format: ChatFormat::Qwen4,
             reasoning: config != "plain",
             tools: config == "tools",
             strict_tools: true,

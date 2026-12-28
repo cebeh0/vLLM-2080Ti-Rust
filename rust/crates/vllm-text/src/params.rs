@@ -28,6 +28,7 @@ pub struct TokenizeParams {
     /// `None`: no truncation. Negative: as many as `max_truncation_tokens`.
     truncate_prompt_tokens: Option<i64>,
     truncation_side: Option<TruncationSide>,
+    add_special_tokens: bool,
 }
 
 /// What a request asks for.
@@ -42,6 +43,9 @@ pub struct TokenizeRequest {
     pub max_output_tokens_param: Option<&'static str>,
     pub truncate_prompt_tokens: Option<i64>,
     pub truncation_side: Option<TruncationSide>,
+    /// Whether a text gets the token in front that every prompt starts with;
+    /// `None`: yes. A chat template writes that token itself.
+    pub add_special_tokens: Option<bool>,
 }
 
 impl TokenizeParams {
@@ -52,6 +56,7 @@ impl TokenizeParams {
             max_output_tokens_param,
             truncate_prompt_tokens,
             truncation_side,
+            add_special_tokens,
         } = request;
         if let Some(total) = max_total_tokens {
             if let Some(output) = max_output_tokens.filter(|&output| output > total) {
@@ -84,6 +89,7 @@ impl TokenizeParams {
             }),
             truncate_prompt_tokens,
             truncation_side,
+            add_special_tokens: add_special_tokens.unwrap_or(true),
         })
     }
 
@@ -98,10 +104,14 @@ impl TokenizeParams {
     /// The ids of a text prompt.
     pub fn encode(&self, tokenizer: &Tokenizer, text: &str) -> Result<Vec<u32>, ClientError> {
         let text = self.cut_text(tokenizer, text)?;
-        let mut ids = tokenizer.encode(text, true)?;
+        let mut ids = Vec::with_capacity(text.len() / 4 + 1);
+        ids.extend(tokenizer.bos_token_id().filter(|_| self.add_special_tokens));
+        let first = ids.len();
+        tokenizer.encode_into(text, true, &mut ids)?;
         // The reference has the tokenizer cut the ids already, from the left:
         // to the truncated length, or to one token more than the context so
         // that the check below still fails, with "at least" in its message.
+        // The token a prompt starts with stays and counts.
         let explicit = self.truncation_side.is_some() && self.truncate_prompt_tokens.is_some();
         if !explicit {
             let limit = match self.truncate_prompt_tokens {
@@ -110,7 +120,7 @@ impl TokenizeParams {
             };
             // A limit of 0 is none at all to Hugging Face.
             if let Some(limit) = limit.filter(|&limit| limit > 0 && limit < ids.len()) {
-                ids.drain(..ids.len() - limit);
+                ids.drain(first..ids.len() - limit + first);
             }
         }
         self.apply(ids)

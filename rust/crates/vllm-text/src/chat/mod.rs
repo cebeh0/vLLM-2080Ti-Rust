@@ -10,15 +10,21 @@
 
 mod encoder;
 mod messages;
+mod muse;
 
+use std::path::Path;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use sha2::{Digest, Sha256};
 
 pub use encoder::{encode, EncodeOptions, Segment};
 pub use messages::{MediaItem, MediaLimits, Modality};
 
 use crate::error::ClientError;
+use crate::params::TokenizeParams;
 use crate::pyjson::{Dict, Value};
-use crate::tokenizer::Tokenizer;
+use crate::tokenizer::{Tokenizer, TokenizerError};
 
 /// A message of a request after its validation.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +106,17 @@ impl ChatOptions {
         kwargs
     }
 
+    /// What reaches the chat template or the checkpoint's encoder: the
+    /// request's tools win over the server's defaults, and
+    /// `chat_template_kwargs` over both.
+    fn template_kwargs(&self) -> Dict {
+        let mut kwargs = self.default_chat_template_kwargs.clone();
+        if let Some(tools) = self.tools.as_ref().filter(|tools| **tools != Value::None) {
+            kwargs.insert("tools", tools.clone());
+        }
+        merge_kwargs(kwargs, &self.request_kwargs())
+    }
+
     /// `with_defaults` for the parser, which leaves the arguments as they are
     /// if there are no defaults.
     pub(crate) fn parser_kwargs(&self) -> Dict {
@@ -138,16 +155,50 @@ pub struct RenderedChat {
     pub last_message: Option<Dict>,
 }
 
-/// `Qwen4Renderer`: renders prompts with the checkpoint's chat encoder.
-#[derive(Debug, Clone)]
-pub struct Qwen4Renderer {
-    tokenizer: Arc<Tokenizer>,
-    limits: MediaLimits,
+/// How a checkpoint turns a chat into its prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatFormat {
+    /// The chat encoder that comes with Qwen4 (`Qwen4Renderer`).
+    Qwen4,
+    /// The chat template of Muse Glimmer 1.5 (`HfRenderer`).
+    Muse,
 }
 
-impl Qwen4Renderer {
-    pub fn new(tokenizer: Arc<Tokenizer>, limits: MediaLimits) -> Self {
-        Self { tokenizer, limits }
+impl ChatFormat {
+    /// The format of the checkpoint in `dir`. A template must be the one the
+    /// port implements.
+    pub fn of_checkpoint(dir: &Path) -> Result<Self, TokenizerError> {
+        let path = dir.join("chat_template.jinja");
+        let template = match std::fs::read(&path) {
+            Ok(template) => template,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::Qwen4),
+            Err(e) => return Err(TokenizerError::Read(path, e)),
+        };
+        let hash = Sha256::digest(&template);
+        let hash: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+        if hash == muse::TEMPLATE_SHA256 {
+            return Ok(Self::Muse);
+        }
+        let what = format!("the port does not know this chat template (SHA-256 {hash})");
+        Err(TokenizerError::Invalid(path, what))
+    }
+}
+
+/// Renders the prompts of chats (`vllm/renderers`).
+#[derive(Debug, Clone)]
+pub struct ChatRenderer {
+    tokenizer: Arc<Tokenizer>,
+    limits: MediaLimits,
+    format: ChatFormat,
+}
+
+impl ChatRenderer {
+    pub fn new(tokenizer: Arc<Tokenizer>, limits: MediaLimits, format: ChatFormat) -> Self {
+        Self {
+            tokenizer,
+            limits,
+            format,
+        }
     }
 
     pub fn tokenizer(&self) -> &Arc<Tokenizer> {
@@ -157,21 +208,46 @@ impl Qwen4Renderer {
     /// The first half of `render_messages`: what the messages hold. The
     /// reference loads the media next, before it looks at anything else.
     pub fn parse(&self, messages: Vec<Message>) -> Result<Conversation, ClientError> {
-        // Results of tools move before the media are collected, so that both
-        // keep the same order.
-        let messages = encoder::reorder_tool_results(messages);
-        let (messages, media) = messages::parse(&messages, &self.limits)?;
+        let (messages, media) = match self.format {
+            ChatFormat::Qwen4 => {
+                // Results of tools move before the media are collected, so
+                // that both keep the same order.
+                let messages = encoder::reorder_tool_results(messages);
+                messages::parse(&messages, &self.limits, false)?
+            }
+            ChatFormat::Muse => messages::parse(&messages, &self.limits, true)?,
+        };
         Ok(Conversation { messages, media })
     }
 
-    /// The second half: the conversation as token ids.
+    /// The second half: the conversation as token ids, cut and checked by
+    /// `params`.
     pub fn encode(
         &self,
         conversation: Conversation,
         options: &ChatOptions,
+        params: &TokenizeParams,
     ) -> Result<RenderedChat, ClientError> {
         let messages = conversation.messages;
         let last_message = messages.last().cloned();
+        let token_ids = match self.format {
+            ChatFormat::Qwen4 => params.apply(self.encode_qwen4(messages, options)?)?,
+            ChatFormat::Muse => {
+                let text = self.muse_text(messages, options)?;
+                params.encode(&self.tokenizer, &text)?
+            }
+        };
+        Ok(RenderedChat {
+            token_ids,
+            last_message,
+        })
+    }
+
+    fn encode_qwen4(
+        &self,
+        messages: Vec<Dict>,
+        options: &ChatOptions,
+    ) -> Result<Vec<u32>, ClientError> {
         let kwargs = Kwargs::new(options)?;
         let segments = encode(messages, kwargs.tools.as_ref(), &kwargs.encode)?;
         let mut token_ids = Vec::new();
@@ -182,11 +258,92 @@ impl Qwen4Renderer {
         if let Some(max_length) = kwargs.max_length {
             token_ids.truncate(slice_end(token_ids.len(), max_length));
         }
-        Ok(RenderedChat {
-            token_ids,
-            last_message,
-        })
+        Ok(token_ids)
     }
+
+    /// `safe_apply_chat_template`: the prompt as text.
+    fn muse_text(&self, messages: Vec<Dict>, options: &ChatOptions) -> Result<String, ClientError> {
+        let mut kwargs = options.template_kwargs();
+        if kwargs.contains_key("conversation") {
+            return Err(ClientError::new(
+                "safe_apply_chat_template() got multiple values for argument 'conversation'",
+            ));
+        }
+        if messages.is_empty() {
+            return Err(ClientError::new(
+                "Cannot apply chat template to an empty conversation. Provide at least one \
+                 message.",
+            ));
+        }
+        let tools = kwargs.remove("tools");
+        if let Some(tools) = &tools {
+            let is_dict = |tool: &Value| matches!(tool, Value::Dict(_));
+            if !matches!(tools, Value::List(tools) if tools.iter().all(is_dict)) {
+                return Err(ClientError::new(
+                    "Tools should either be a JSON schema, or a callable function with type \
+                     hints and a docstring suitable for auto-conversion to a schema.",
+                ));
+            }
+        }
+        if kwargs.contains_key("messages") {
+            return Err(ClientError::new(
+                "jinja2.environment.Template.render() got multiple values for keyword argument \
+                 'messages'",
+            ));
+        }
+        if let Some(clock) = kwargs.get("strftime_now") {
+            return Err(ClientError::new(format!(
+                "'{}' object is not callable",
+                clock.type_name()
+            )));
+        }
+        let bos_token = || {
+            let id = self.tokenizer.bos_token_id();
+            let name = id.and_then(|id| self.tokenizer.token_str(id));
+            Value::Str(name.unwrap_or_default())
+        };
+        let vars = muse::Variables {
+            bos_token: kwargs.remove("bos_token").unwrap_or_else(bos_token),
+            tools,
+            add_generation_prompt: options.add_generation_prompt,
+            reasoning_effort: kwargs.remove("reasoning_effort"),
+            cutoff_date: kwargs.remove("cutoff_date"),
+            current_date: kwargs
+                .remove("current_date")
+                .unwrap_or_else(|| Value::Str(today())),
+            deferred_render_mode: kwargs.remove("deferred_render_mode"),
+            response_format: kwargs.remove("response_format"),
+        };
+        if options.continue_final_message {
+            muse::render_unfinished(messages, &vars)
+        } else {
+            muse::render(&messages, &vars)
+        }
+    }
+}
+
+/// The date in UTC, as `strftime_now('%Y-%m-%d')` gives it in the reference's
+/// container.
+fn today() -> String {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let (year, month, day) = civil_date(now.map_or(0, |now| now.as_secs() / 86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+/// Year, month and day, `days` after 1970-01-01 (Gregorian calendar).
+fn civil_date(days: u64) -> (u64, u64, u64) {
+    // Counted from 0000-03-01, so that a leap day ends its year.
+    let days = days + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = (month_from_march + 2) % 12 + 1;
+    let year = 400 * era + year_of_era + u64::from(month <= 2);
+    (year, month, day)
 }
 
 /// What reaches the tokenizer's `apply_chat_template`.
@@ -199,17 +356,7 @@ struct Kwargs {
 
 impl Kwargs {
     fn new(options: &ChatOptions) -> Result<Self, ClientError> {
-        // The request's tools win over the server's defaults, and
-        // `chat_template_kwargs` over both.
-        let mut kwargs = options.default_chat_template_kwargs.clone();
-        if let Some(tools) = options
-            .tools
-            .as_ref()
-            .filter(|tools| **tools != Value::None)
-        {
-            kwargs.insert("tools", tools.clone());
-        }
-        let mut kwargs = merge_kwargs(kwargs, &options.request_kwargs());
+        let mut kwargs = options.template_kwargs();
         let mut take = |key: &str| kwargs.remove(key).filter(|value| *value != Value::None);
         let tools = take("tools");
         if take("continue_final_message").is_some_and(|v| v.truthy()) {
@@ -280,5 +427,28 @@ fn slice_end(len: usize, end: i64) -> usize {
         len.min(usize::try_from(end).unwrap_or(usize::MAX))
     } else {
         len.saturating_sub(usize::try_from(end.unsigned_abs()).unwrap_or(usize::MAX))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        for (days, date) in [
+            (0, (1970, 1, 1)),
+            (58, (1970, 2, 28)),
+            (59, (1970, 3, 1)),
+            (11_016, (2000, 2, 29)),
+            (11_017, (2000, 3, 1)),
+            (20_815, (2026, 12, 28)),
+            (20_818, (2026, 12, 31)),
+            (20_819, (2027, 1, 1)),
+            (47_540, (2100, 2, 28)),
+            (47_541, (2100, 3, 1)),
+        ] {
+            assert_eq!(civil_date(days), date, "{days}");
+        }
     }
 }
