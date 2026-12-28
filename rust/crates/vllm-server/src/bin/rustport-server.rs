@@ -314,6 +314,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let Err(e) = args.check_kernels() {
+        log_line(e);
+        return ExitCode::FAILURE;
+    }
     match run_ranks(args.devices.len(), &rank_args, |group| {
         run_group(&args, group)
     }) {

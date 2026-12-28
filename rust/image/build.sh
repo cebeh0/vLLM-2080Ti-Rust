@@ -4,14 +4,15 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
 # Builds the runtime image rustport:VERSION: the server with its libraries and
-# the kernels of the seven routes, without Python. Everything comes from the
+# the kernels of the routes, without Python. Everything comes from the
 # reference image and from this build; nothing is downloaded.
 #
-#   build.sh [KERNELS]
+#   build.sh [KERNELS [ROUTE...]]
 #
 # KERNELS (default: ~/rustport/kernels) has one directory per route, or a link
 # to it, with triton/ and humming/ as kernels-aot/build.sh writes them. The
-# routes are named as in `rustport-server --help`.
+# routes are named as in `rustport-server --help`. Without ROUTE the image gets
+# every route that KERNELS has.
 #
 # RUSTPORT_IMAGE, RUSTPORT_TOOLCHAIN and RUSTPORT_JOBS are those of
 # scripts/cargo-in-reference.sh.
@@ -27,7 +28,14 @@ reference=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
 toolchain=${RUSTPORT_TOOLCHAIN:-$HOME/rustport/toolchain}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$workspace/Cargo.toml" | head -n 1)
 out=$workspace/target/image
-routes=(fp8kv1x fp8kv2x fp8kv3x fp8kv4x int4align nvfp4kv muse)
+wanted=("${@:2}")
+routes=("${wanted[@]}")
+if (( ${#wanted[@]} == 0 )); then
+    for route in fp8kv1x fp8kv2x fp8kv3x fp8kv4x int4align nvfp4kv muse; do
+        if [[ -e $kernels/$route ]]; then routes+=("$route"); else echo "without $route: $kernels has no kernels of it" >&2; fi
+    done
+fi
+(( ${#routes[@]} )) || { echo "no kernels in $kernels, kernels.sh builds them" >&2; exit 2; }
 
 mounts=()
 for route in "${routes[@]}"; do

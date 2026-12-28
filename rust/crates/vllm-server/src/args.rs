@@ -109,6 +109,22 @@ pub struct ServerArgs {
 }
 
 impl ServerArgs {
+    /// Whether the route's kernels are there: an image may have those of some
+    /// routes only.
+    pub fn check_kernels(&self) -> Result<(), String> {
+        for dir in [&self.files.triton_aot, &self.files.humming_aot] {
+            if !dir.is_dir() {
+                return Err(format!(
+                    "no kernels of route {}: there is no directory {}. rust/image/kernels.sh \
+                     builds them, rust/image/build.sh puts them into the image",
+                    self.route.name,
+                    dir.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the arguments after the program's name; `env` looks up an
     /// environment variable.
     pub fn parse(
@@ -767,6 +783,17 @@ mod tests {
         assert_eq!(files.humming_aot, PathBuf::from("/h"));
         let nothing = [("RUSTPORT_MODEL_DIR", "/m"), ("RUSTPORT_KERNELS", "")];
         assert!(parse("--route fp8kv3x", &nothing).is_err());
+    }
+
+    #[test]
+    fn a_route_without_kernels_is_named() {
+        let here = env!("CARGO_MANIFEST_DIR");
+        let there = format!("{DIRS} --triton-aot {here}/src --humming-aot {here}/tests");
+        assert_eq!(parse(&there, &[]).unwrap().check_kernels(), Ok(()));
+        let part = format!("{DIRS} --triton-aot {here}/src --humming-aot {here}/none");
+        let refused = parse(&part, &[]).unwrap().check_kernels().unwrap_err();
+        assert!(refused.starts_with("no kernels of route "), "{refused}");
+        assert!(refused.contains("/none"), "{refused}");
     }
 
     #[test]

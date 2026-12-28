@@ -3,10 +3,13 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
-# Builds the kernels of all seven routes for image/build.sh, one route after the
+# Builds the kernels of the routes for image/build.sh, one route after the
 # other, with kernels-aot/build.sh. Needs the reference images, but no card.
 #
-#   kernels.sh [KERNELS]
+#   kernels.sh [KERNELS [ROUTE...]]
+#
+# Without ROUTE it builds every route whose reference image is there: Qwen4's six
+# need another one than that of Muse Glimmer.
 #
 # KERNELS (default: ~/rustport/kernels) gets one directory per route. A route
 # that is there already is left alone, so a run that was stopped goes on where
@@ -30,16 +33,31 @@ routes=(
     muse=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 )
 
+wanted=("${@:2}")
+for name in "${wanted[@]}"; do
+    [[ " ${routes[*]%%=*} " == *" $name "* ]] || { echo "no route $name" >&2; exit 64; }
+done
+
 mkdir -p "$kernels"
+built=0
 for route in "${routes[@]}"; do
     name=${route%%=*}
+    (( ${#wanted[@]} == 0 )) || [[ " ${wanted[*]} " == *" $name "* ]] || continue
     if [[ -e $kernels/$name ]]; then
         echo "$name: there already"
+        built=1
+        continue
+    fi
+    image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
+    [[ $name != muse ]] || image=${RUSTPORT_IMAGE_MUSE:-vllm-2080ti-ordered:0.3.8-vllm0.34.0}
+    if ! docker image inspect "$image" >/dev/null 2>&1; then
+        echo "$name: left out, there is no image $image" >&2
+        (( ${#wanted[@]} == 0 )) || exit 1
         continue
     fi
     echo "$name: building"
-    image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
-    [[ $name != muse ]] || image=${RUSTPORT_IMAGE_MUSE:-vllm-2080ti-ordered:0.3.8-vllm0.34.0}
     RUSTPORT_IMAGE=$image "$aot/build.sh" "$aot/routes/${route#*=}" "$kernels/$name.part"
     mv "$kernels/$name.part" "$kernels/$name"
+    built=1
 done
+(( built )) || { echo "no kernels" >&2; exit 1; }

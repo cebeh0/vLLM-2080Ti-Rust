@@ -47,7 +47,8 @@ The scripts may note that a cache and a checkpoint under `/opt/ki-server` were n
 # 2. The crates. Apart from step 1 nothing else is downloaded.
 rust/scripts/cargo-in-reference.sh fetch --locked
 
-# 3. The kernels of the six routes, from the recipes in kernels-aot/routes.
+# 3. The kernels of Qwen4's six routes, from the recipes in kernels-aot/routes. It notes that
+#    those of Muse Glimmer are left out: they need another reference image.
 rust/image/kernels.sh
 
 # 4. The runtime image and the launcher.
@@ -154,14 +155,14 @@ rust/target/release/rustport-launcher --stop
 
 ## The runtime image
 
-`image/build.sh` builds `rustport:<version>`: the server, its libraries and the kernels of the six routes in an image without a base, so without Python, compiler and shell. Everything comes from the reference image and from the build; nothing is downloaded. **It holds NVIDIA's CUDA libraries: it is for your own machine, do not publish it.**
+`image/build.sh` builds `rustport:<version>`: the server, its libraries and the kernels of the routes in an image without a base, so without Python, compiler and shell. Everything comes from the reference image and from the build; nothing is downloaded. **It holds NVIDIA's CUDA libraries: it is for your own machine, do not publish it.**
 
 ```bash
 rust/image/kernels.sh ~/rustport/kernels    # the kernels, one directory per route
 rust/image/build.sh ~/rustport/kernels      # the image with them
 ```
 
-`kernels.sh` leaves a route alone that is there already. A link to an output of `kernels-aot/build.sh` counts, too.
+`kernels.sh` leaves a route alone that is there already. A link to an output of `kernels-aot/build.sh` counts, too. Without further arguments it builds every route whose reference image is there, and `build.sh` takes every route it finds; both take route names after the directory, for example `rust/image/kernels.sh ~/rustport/kernels fp8kv1x`. A server without the kernels of its route says so and ends.
 
 The first build takes a few minutes. After a change to the server only its layer is new. The image has about 4 GB; Docker shows more because it keeps the compressed layers, too.
 
