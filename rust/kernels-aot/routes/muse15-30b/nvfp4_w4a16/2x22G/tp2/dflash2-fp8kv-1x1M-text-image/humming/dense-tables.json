@@ -1,0 +1,1481 @@
+{
+ "modes": [
+  "fast"
+ ],
+ "source": [
+  "c50-muse-fast/trace/humming-tape/132.jsonl",
+  "c50-muse-fast/trace/humming-tape/133.jsonl"
+ ],
+ "layers": [
+  {
+   "n": 2048,
+   "k": 6656,
+   "rows": [
+    {
+     "lo": 0,
+     "hi": 8,
+     "kernel": "1d2be4e9617466ecae58c2ab105c01dd",
+     "num_sms": 68
+    },
+    {
+     "lo": 8,
+     "hi": 16,
+     "kernel": "d3b9d0c3c6fe9d5e4d587a6900154707",
+     "num_sms": 68
+    },
+    {
+     "lo": 16,
+     "hi": 32,
+     "kernel": "dae425ceee1cc0efa6cde9c7b2a57586",
+     "num_sms": 68
+    },
+    {
+     "lo": 32,
+     "hi": 48,
+     "kernel": "b796efedd4acaabe248ebda86837ceaf",
+     "num_sms": 68
+    },
+    {
+     "lo": 48,
+     "hi": 64,
+     "kernel": "b50b77624fbb7c673e0aa7948e10e7c8",
+     "num_sms": 68
+    },
+    {
+     "lo": 64,
+     "hi": 96,
+     "kernel": "a4beac53f29ad4d41d0b2f41792f01fb",
+     "num_sms": 64
+    },
+    {
+     "lo": 96,
+     "hi": 128,
+     "kernel": "b76301d01228f94759739f8010cb1d84",
+     "num_sms": 64
+    },
+    {
+     "lo": 128,
+     "hi": 144,
+     "kernel": "da6fc615f5a8be0624e98d8f574c1de2",
+     "num_sms": 68
+    },
+    {
+     "lo": 144,
+     "hi": 256,
+     "kernel": "d461f6ded0099e49eed2c88d1e88bed8",
+     "num_sms": 68
+    },
+    {
+     "lo": 256,
+     "hi": 448,
+     "kernel": "7ff022392126321634efd6ddbbc286bb",
+     "num_sms": 68
+    },
+    {
+     "lo": 448,
+     "hi": 512,
+     "kernel": "3a4e3516b5d144cb83db8d9c4bb40a37",
+     "num_sms": 64
+    },
+    {
+     "lo": 512,
+     "hi": 960,
+     "kernel": "40f4978d6b4d989a3c8fbfe7369188dd",
+     "num_sms": 68
+    },
+    {
+     "lo": 960,
+     "hi": 1024,
+     "kernel": "33bbcdeada2ed5fe19ffa3487a91f7a0",
+     "num_sms": 64
+    },
+    {
+     "lo": 1024,
+     "hi": 1088,
+     "kernel": "33bbcdeada2ed5fe19ffa3487a91f7a0",
+     "num_sms": 68
+    },
+    {
+     "lo": 1088,
+     "hi": 1073741824,
+     "kernel": "40f4978d6b4d989a3c8fbfe7369188dd",
+     "num_sms": 68
+    }
+   ]
+  },
+  {
+   "n": 2304,
+   "k": 6656,
+   "rows": [
+    {
+     "lo": 0,
+     "hi": 8,
+     "kernel": "025da3a20d7d55332a80c5a454237fd6",
+     "num_sms": 68
+    },
+    {
+     "lo": 8,
+     "hi": 16,
+     "kernel": "c53bdc1c6869e5df25ebc2d62d67e1b9",
+     "num_sms": 68
+    },
+    {
+     "lo": 16,
+     "hi": 32,
+     "kernel": "8d30ec9e9705d30695ed790981fb3e64",
+     "num_sms": 68
+    },
+    {
+     "lo": 32,
+     "hi": 48,
+     "kernel": "8df3700ccfc094a9a7a739c3c61f1b4d",
+     "num_sms": 68
+    },
+    {
+     "lo": 48,
+     "hi": 64,
+     "kernel": "3ae49eb081881049308e26248b3bd185",
+     "num_sms": 68
+    },
+    {
+     "lo": 64,
+     "hi": 96,
+     "kernel": "ce549f9cf643280fec09e428513ab1d2",
+     "num_sms": 68
+    },
+    {
+     "lo": 96,
+     "hi": 128,
+     "kernel": "ee5a7ffdfdc9c63bb7f34a4daa4e3da1",
+     "num_sms": 68
+    },
+    {
+     "lo": 128,
+     "hi": 144,
+     "kernel": "ce549f9cf643280fec09e428513ab1d2",
+     "num_sms": 68
+    },
+    {
+     "lo": 144,
+     "hi": 192,
+     "kernel": "ee5a7ffdfdc9c63bb7f34a4daa4e3da1",
+     "num_sms": 68
+    },
+    {
+     "lo": 192,
+     "hi": 384,
+     "kernel": "58a1eb877ccaffeab0377c0dd4e5ad22",
+     "num_sms": 68
+    },
+    {
+     "lo": 384,
+     "hi": 448,
+     "kernel": "04051456ac878d9d475cc62ea38511ea",
+     "num_sms": 63
+    },
+    {
+     "lo": 448,
+     "hi": 832,
+     "kernel": "ca7af537646a1dab4958e62c2e0045ee",
+     "num_sms": 68
+    },
+    {
+     "lo": 832,
+     "hi": 896,
+     "kernel": "01696ef00dffa27fb23d5faa49a16a17",
+     "num_sms": 63
+    },
+    {
+     "lo": 896,
+     "hi": 960,
+     "kernel": "01696ef00dffa27fb23d5faa49a16a17",
+     "num_sms": 68
+    },
+    {
+     "lo": 960,
+     "hi": 7552,
+     "kernel": "ca7af537646a1dab4958e62c2e0045ee",
+     "num_sms": 68
+    },
+    {
+     "lo": 7552,
+     "hi": 7680,
+     "kernel": "01696ef00dffa27fb23d5faa49a16a17",
+     "num_sms": 68
+    },
+    {
+     "lo": 7680,
+     "hi": 1073741824,
+     "kernel": "ca7af537646a1dab4958e62c2e0045ee",
+     "num_sms": 68
+    }
+   ]
+  },
+  {
+   "n": 3072,
+   "k": 6656,
+   "rows": [
+    {
+     "lo": 0,
+     "hi": 8,
+     "kernel": "81a0422235d47d8597e0049848505c24",
+     "num_sms": 68
+    },
+    {
+     "lo": 8,
+     "hi": 16,
+     "kernel": "8a402a648b305810d4245c54d8ae7c8a",
+     "num_sms": 68
+    },
+    {
+     "lo": 16,
+     "hi": 32,
+     "kernel": "821f6dc42d71aaaa777bef972f35449d",
+     "num_sms": 68
+    },
+    {
+     "lo": 32,
+     "hi": 48,
+     "kernel": "702a1c2c1e2eee1709ffa697faaa1e8f",
+     "num_sms": 68
+    },
+    {
+     "lo": 48,
+     "hi": 64,
+     "kernel": "c6735b5f2056e7989dba86a75ce447a2",
+     "num_sms": 68
+    },
+    {
+     "lo": 64,
+     "hi": 96,
+     "kernel": "ab13cf711f753abe752e7a9e72037ec6",
+     "num_sms": 68
+    },
+    {
+     "lo": 96,
+     "hi": 128,
+     "kernel": "53ba97e01bf0d60fc4d7d05eb748c02f",
+     "num_sms": 68
+    },
+    {
+     "lo": 128,
+     "hi": 144,
+     "kernel": "8af4d3ac9ac0ea62bf8e05f0113e1622",
+     "num_sms": 68
+    },
+    {
+     "lo": 144,
+     "hi": 320,
+     "kernel": "ce0a5109a1b48d496063a5468460c0b4",
+     "num_sms": 68
+    },
+    {
+     "lo": 320,
+     "hi": 640,
+     "kernel": "1766af2c34707f4ffaaf9413e5557b02",
+     "num_sms": 68
+    },
+    {
+     "lo": 640,
+     "hi": 704,
+     "kernel": "09c8ed224a1b3902d723ea408922a11f",
+     "num_sms": 66
+    },
+    {
+     "lo": 704,
+     "hi": 5632,
+     "kernel": "1766af2c34707f4ffaaf9413e5557b02",
+     "num_sms": 68
+    },
+    {
+     "lo": 5632,
+     "hi": 5760,
+     "kernel": "09c8ed224a1b3902d723ea408922a11f",
+     "num_sms": 68
+    },
+    {
+     "lo": 5760,
+     "hi": 6336,
+     "kernel": "1766af2c34707f4ffaaf9413e5557b02",
+     "num_sms": 68
+    },
+    {
+     "lo": 6336,
+     "hi": 6528,
+     "kernel": "09c8ed224a1b3902d723ea408922a11f",
+     "num_sms": 68
+    },
+    {
+     "lo": 6528,
+     "hi": 7104,
+     "kernel": "1766af2c34707f4ffaaf9413e5557b02",
+     "num_sms": 68
+    },
+    {
+     "lo": 7104,
+     "hi": 7232,
+     "kernel": "09c8ed224a1b3902d723ea408922a11f",
+     "num_sms": 68
+    },
+    {
+     "lo": 7232,
+     "hi": 7808,
+     "kernel": "1766af2c34707f4ffaaf9413e5557b02",
+     "num_sms": 68
+    },
+    {
+     "lo": 7808,
+     "hi": 7936,
+     "kernel": "09c8ed224a1b3902d723ea408922a11f",
+     "num_sms": 68
+    },
+    {
+     "lo": 7936,
+     "hi": 1073741824,
+     "kernel": "1766af2c34707f4ffaaf9413e5557b02",
+     "num_sms": 68
+    }
+   ]
+  },
+  {
+   "n": 6656,
+   "k": 2048,
+   "rows": [
+    {
+     "lo": 0,
+     "hi": 8,
+     "kernel": "9d19aac10da2e07290f1b066d9a96fd3",
+     "num_sms": 68
+    },
+    {
+     "lo": 8,
+     "hi": 16,
+     "kernel": "77dfc8ce74b5bec17713f7c9fc584f66",
+     "num_sms": 68
+    },
+    {
+     "lo": 16,
+     "hi": 32,
+     "kernel": "92a49ea19150f3f060de316eeebf69db",
+     "num_sms": 68
+    },
+    {
+     "lo": 32,
+     "hi": 48,
+     "kernel": "a22d9fad6ede7964531f80bf73b18413",
+     "num_sms": 68
+    },
+    {
+     "lo": 48,
+     "hi": 64,
+     "kernel": "1379b92d480cb3f00b29e4bc392e4989",
+     "num_sms": 68
+    },
+    {
+     "lo": 64,
+     "hi": 96,
+     "kernel": "d264cc6d3f89bfc722a4cfe534fe645f",
+     "num_sms": 68
+    },
+    {
+     "lo": 96,
+     "hi": 128,
+     "kernel": "c138a4eeab19b48738170a4b07c9255c",
+     "num_sms": 68
+    },
+    {
+     "lo": 128,
+     "hi": 144,
+     "kernel": "1953cb9b8311c2ad3e3f308b9ed25dbc",
+     "num_sms": 68
+    },
+    {
+     "lo": 144,
+     "hi": 256,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 256,
+     "hi": 320,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 65
+    },
+    {
+     "lo": 320,
+     "hi": 2944,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 2944,
+     "hi": 3008,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 3008,
+     "hi": 3264,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 3264,
+     "hi": 3328,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 3328,
+     "hi": 3584,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 3584,
+     "hi": 3648,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 3648,
+     "hi": 3904,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 3904,
+     "hi": 3968,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 3968,
+     "hi": 4224,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 4224,
+     "hi": 4352,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 4352,
+     "hi": 4544,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 4544,
+     "hi": 4672,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 4672,
+     "hi": 4864,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 4864,
+     "hi": 4992,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 4992,
+     "hi": 5248,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 5248,
+     "hi": 5312,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 5312,
+     "hi": 5568,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 5568,
+     "hi": 5632,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 5632,
+     "hi": 5888,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 5888,
+     "hi": 6016,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 6016,
+     "hi": 6208,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 6208,
+     "hi": 6336,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 6336,
+     "hi": 6528,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 6528,
+     "hi": 6656,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 6656,
+     "hi": 6848,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 6848,
+     "hi": 6976,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 6976,
+     "hi": 7168,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 7168,
+     "hi": 7360,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 7360,
+     "hi": 7488,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 7488,
+     "hi": 7680,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 7680,
+     "hi": 7872,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    },
+    {
+     "lo": 7872,
+     "hi": 8000,
+     "kernel": "6a51980e741431fd7ce72329eac52ca0",
+     "num_sms": 68
+    },
+    {
+     "lo": 8000,
+     "hi": 1073741824,
+     "kernel": "aa4a9e4aaaf074e3d5cb5ae99031e574",
+     "num_sms": 68
+    }
+   ]
+  },
+  {
+   "n": 6656,
+   "k": 9984,
+   "rows": [
+    {
+     "lo": 0,
+     "hi": 8,
+     "kernel": "443350cd9c40768888deb40d0aa58243",
+     "num_sms": 68
+    },
+    {
+     "lo": 8,
+     "hi": 16,
+     "kernel": "b71a90a4f0f0adce55cb317989b14375",
+     "num_sms": 68
+    },
+    {
+     "lo": 16,
+     "hi": 32,
+     "kernel": "c98bd3a1f6f34627c092af1b05bfb7d2",
+     "num_sms": 68
+    },
+    {
+     "lo": 32,
+     "hi": 48,
+     "kernel": "d3c4e19c9aa505ef615574a24e7a302a",
+     "num_sms": 68
+    },
+    {
+     "lo": 48,
+     "hi": 64,
+     "kernel": "f75cb1071d55c318c38d2d45b0ea885b",
+     "num_sms": 68
+    },
+    {
+     "lo": 64,
+     "hi": 96,
+     "kernel": "75683d82a225daba42deee83f4a61d14",
+     "num_sms": 68
+    },
+    {
+     "lo": 96,
+     "hi": 128,
+     "kernel": "f1313645fa34efc0d0ed2b6a2057dbb6",
+     "num_sms": 68
+    },
+    {
+     "lo": 128,
+     "hi": 144,
+     "kernel": "2185f8a04d5e82b8d320256472f7080f",
+     "num_sms": 68
+    },
+    {
+     "lo": 144,
+     "hi": 256,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 256,
+     "hi": 320,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 65
+    },
+    {
+     "lo": 320,
+     "hi": 2944,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 2944,
+     "hi": 3008,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 3008,
+     "hi": 3264,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 3264,
+     "hi": 3328,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 3328,
+     "hi": 3584,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 3584,
+     "hi": 3648,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 3648,
+     "hi": 3904,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 3904,
+     "hi": 3968,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 3968,
+     "hi": 4224,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 4224,
+     "hi": 4352,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 4352,
+     "hi": 4544,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 4544,
+     "hi": 4672,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 4672,
+     "hi": 4864,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 4864,
+     "hi": 4992,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 4992,
+     "hi": 5248,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 5248,
+     "hi": 5312,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 5312,
+     "hi": 5568,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 5568,
+     "hi": 5632,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 5632,
+     "hi": 5888,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 5888,
+     "hi": 6016,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 6016,
+     "hi": 6208,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 6208,
+     "hi": 6336,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 6336,
+     "hi": 6528,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 6528,
+     "hi": 6656,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 6656,
+     "hi": 6848,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 6848,
+     "hi": 6976,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 6976,
+     "hi": 7168,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 7168,
+     "hi": 7360,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 7360,
+     "hi": 7488,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 7488,
+     "hi": 7680,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 7680,
+     "hi": 7872,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    },
+    {
+     "lo": 7872,
+     "hi": 8000,
+     "kernel": "bfaf7184357547fb161ce4c77b552b1c",
+     "num_sms": 68
+    },
+    {
+     "lo": 8000,
+     "hi": 1073741824,
+     "kernel": "d1d6389f0f9b0318f09c435dd97e3ce0",
+     "num_sms": 68
+    }
+   ]
+  },
+  {
+   "n": 6656,
+   "k": 33280,
+   "rows": [
+    {
+     "lo": 0,
+     "hi": 8,
+     "kernel": "cf837eaa16d60e049d5359cbf76871d5",
+     "num_sms": 68
+    },
+    {
+     "lo": 8,
+     "hi": 16,
+     "kernel": "532e01b6234a076d6170210c5288cfcc",
+     "num_sms": 68
+    },
+    {
+     "lo": 16,
+     "hi": 32,
+     "kernel": "e577e2f872a55eb13c639296402f1630",
+     "num_sms": 68
+    },
+    {
+     "lo": 32,
+     "hi": 48,
+     "kernel": "59d591f396de0f53ec9b94e4a33f7bd8",
+     "num_sms": 68
+    },
+    {
+     "lo": 48,
+     "hi": 64,
+     "kernel": "aaea704f97d56b9f55811353c1ba1a37",
+     "num_sms": 68
+    },
+    {
+     "lo": 64,
+     "hi": 96,
+     "kernel": "0240cb7cf04386bee241edc8abf73202",
+     "num_sms": 68
+    },
+    {
+     "lo": 96,
+     "hi": 128,
+     "kernel": "717421aa151227c9a1ae8770af5162b7",
+     "num_sms": 68
+    },
+    {
+     "lo": 128,
+     "hi": 144,
+     "kernel": "1ffa3c106c8ad9f26f76b1b712a3c255",
+     "num_sms": 68
+    },
+    {
+     "lo": 144,
+     "hi": 256,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 256,
+     "hi": 320,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 65
+    },
+    {
+     "lo": 320,
+     "hi": 2944,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 2944,
+     "hi": 3008,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 3008,
+     "hi": 3264,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 3264,
+     "hi": 3328,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 3328,
+     "hi": 3584,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 3584,
+     "hi": 3648,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 3648,
+     "hi": 3904,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 3904,
+     "hi": 3968,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 3968,
+     "hi": 4224,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 4224,
+     "hi": 4352,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 4352,
+     "hi": 4544,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 4544,
+     "hi": 4672,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 4672,
+     "hi": 4864,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 4864,
+     "hi": 4992,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 4992,
+     "hi": 5248,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 5248,
+     "hi": 5312,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 5312,
+     "hi": 5568,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 5568,
+     "hi": 5632,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 5632,
+     "hi": 5888,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 5888,
+     "hi": 6016,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 6016,
+     "hi": 6208,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 6208,
+     "hi": 6336,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 6336,
+     "hi": 6528,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 6528,
+     "hi": 6656,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 6656,
+     "hi": 6848,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 6848,
+     "hi": 6976,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 6976,
+     "hi": 7168,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 7168,
+     "hi": 7360,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 7360,
+     "hi": 7488,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 7488,
+     "hi": 7680,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 7680,
+     "hi": 7872,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    },
+    {
+     "lo": 7872,
+     "hi": 8000,
+     "kernel": "98bead96b000a2cb7a8a347b65ab75d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 8000,
+     "hi": 1073741824,
+     "kernel": "f395611d6b7a0dfacb5b83a24c81ba51",
+     "num_sms": 68
+    }
+   ]
+  },
+  {
+   "n": 19968,
+   "k": 6656,
+   "rows": [
+    {
+     "lo": 0,
+     "hi": 8,
+     "kernel": "e04f00ea8a4cd8c665e98783f26492d6",
+     "num_sms": 68
+    },
+    {
+     "lo": 8,
+     "hi": 16,
+     "kernel": "334d0eddd77f23beac6be9f4c8ead90a",
+     "num_sms": 68
+    },
+    {
+     "lo": 16,
+     "hi": 32,
+     "kernel": "c7015beac922949451b1de3b8094385b",
+     "num_sms": 68
+    },
+    {
+     "lo": 32,
+     "hi": 48,
+     "kernel": "aa1fa0ff66639b6912bc8dbfac9c9649",
+     "num_sms": 68
+    },
+    {
+     "lo": 48,
+     "hi": 64,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 64,
+     "hi": 96,
+     "kernel": "aa1fa0ff66639b6912bc8dbfac9c9649",
+     "num_sms": 68
+    },
+    {
+     "lo": 96,
+     "hi": 128,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 128,
+     "hi": 144,
+     "kernel": "aa1fa0ff66639b6912bc8dbfac9c9649",
+     "num_sms": 68
+    },
+    {
+     "lo": 144,
+     "hi": 1152,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 1152,
+     "hi": 1216,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 1216,
+     "hi": 1472,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 1472,
+     "hi": 1536,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 1536,
+     "hi": 1600,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 1600,
+     "hi": 1664,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 1664,
+     "hi": 1920,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 1920,
+     "hi": 1984,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 1984,
+     "hi": 2048,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 2048,
+     "hi": 2112,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 2112,
+     "hi": 2240,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 2240,
+     "hi": 2304,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 2304,
+     "hi": 2368,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 2368,
+     "hi": 2432,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 2432,
+     "hi": 2496,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 2496,
+     "hi": 2560,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 2560,
+     "hi": 2688,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 2688,
+     "hi": 2752,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 2752,
+     "hi": 2816,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 2816,
+     "hi": 2880,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 2880,
+     "hi": 2944,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 2944,
+     "hi": 3072,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 3072,
+     "hi": 3136,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 3136,
+     "hi": 3200,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 3200,
+     "hi": 3264,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 3264,
+     "hi": 3520,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 3520,
+     "hi": 3584,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 3584,
+     "hi": 3648,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 3648,
+     "hi": 3712,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 3712,
+     "hi": 3968,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 3968,
+     "hi": 4032,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 4032,
+     "hi": 4416,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 4416,
+     "hi": 4480,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 4480,
+     "hi": 4736,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 4736,
+     "hi": 4800,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 4800,
+     "hi": 5184,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    },
+    {
+     "lo": 5184,
+     "hi": 5248,
+     "kernel": "bfd2dcb8259615d3ba8a4d21896a195d",
+     "num_sms": 68
+    },
+    {
+     "lo": 5248,
+     "hi": 1073741824,
+     "kernel": "10f763a0347a286eb12f1567d7eba78c",
+     "num_sms": 68
+    }
+   ]
+  },
+  {
+   "n": 101120,
+   "k": 6656,
+   "rows": [
+    {
+     "lo": 0,
+     "hi": 8,
+     "kernel": "ffddd2fd79b13a70276510cf0068fa20",
+     "num_sms": 68
+    },
+    {
+     "lo": 8,
+     "hi": 16,
+     "kernel": "e1f8a27c9c4c38a85884a228691d3075",
+     "num_sms": 68
+    },
+    {
+     "lo": 16,
+     "hi": 32,
+     "kernel": "0c50381ff584f0d5af82ef0c38383ff5",
+     "num_sms": 68
+    },
+    {
+     "lo": 32,
+     "hi": 48,
+     "kernel": "fbe8db1dc0132590f92a4e1113e6c6f0",
+     "num_sms": 68
+    },
+    {
+     "lo": 48,
+     "hi": 64,
+     "kernel": "6ca39c6f8840aed0e31ecaedbcc6fe32",
+     "num_sms": 68
+    },
+    {
+     "lo": 64,
+     "hi": 96,
+     "kernel": "fbe8db1dc0132590f92a4e1113e6c6f0",
+     "num_sms": 68
+    },
+    {
+     "lo": 96,
+     "hi": 128,
+     "kernel": "6ca39c6f8840aed0e31ecaedbcc6fe32",
+     "num_sms": 68
+    },
+    {
+     "lo": 128,
+     "hi": 144,
+     "kernel": "fbe8db1dc0132590f92a4e1113e6c6f0",
+     "num_sms": 68
+    },
+    {
+     "lo": 144,
+     "hi": 640,
+     "kernel": "6ca39c6f8840aed0e31ecaedbcc6fe32",
+     "num_sms": 68
+    },
+    {
+     "lo": 640,
+     "hi": 1073741824,
+     "kernel": "9acbffbca58b778dcce8d03a38ef7228",
+     "num_sms": 68
+    }
+   ]
+  }
+ ]
+}
