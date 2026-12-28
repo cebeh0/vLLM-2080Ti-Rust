@@ -346,7 +346,7 @@ On 2026-12-24 on ki-rig: 199 GPU tests (`vllm-sys`, `vllm-model`, `vllm-runner`)
 - **Rollback:** When the output comes back, the scheduler subtracts the rejected drafts again. The next step is then already planned; its numbers are upper bounds that the worker corrects.
 - **Padding to 8:** A waiting request with only one open token also gets eight rows if it joins running requests or has a prefix hit. This is omitted as long as a running request is still in prefill, and if the rows no longer fit into the context length. If the budget of the step is not enough, it waits.
 - **Preemption with output in flight:** The request starts over and loses its drafts. The client still gets the tokens of the step that is still on the way, and a stop in it ends the request.
-- **Threshold:** `dflash_long_prefill_token_threshold` returns the value of the launcher: 2 560 from two requests, 512 from TP4, no threshold with one request. The server sets it itself only in building block 8; until then there is only `--long-prefill-token-threshold`.
+- **Threshold:** `dflash_long_prefill_token_threshold` (since Phase 8 `Route::long_prefill_token_threshold` in `vllm-runner/src/route.rs`) returns the value of the launcher: 2 560 from two requests, 512 from TP4, no threshold with one request. The server sets it itself only in building block 8; until then there is only `--long-prefill-token-threshold`.
 - **Counters:** steps with drafts, checked and accepted drafts, also per position, in total and per request. `/metrics` and the response show them from building block 8 on.
 
 ### 10.2 Goldens

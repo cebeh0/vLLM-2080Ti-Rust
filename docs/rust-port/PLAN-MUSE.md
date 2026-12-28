@@ -65,7 +65,7 @@ Both have the same vLLM 0.34.0 and the same base image. The fork's numbers for t
 ## 3. Design
 
 - **A second model family, no general framework.** Runner, server and launcher choose between Qwen4 and Muse at one place each. What both need stays shared.
-- **Two references.** Muse is compared with `v0.3.8`, Qwen4 stays with `v0.3.5-post8`. Every recording names its image.
+- **Two references.** Muse is compared with `v0.3.8`, Qwen4 stays with `v0.3.5-post8`. Every recording names its image. Building block 1 found that `v0.3.8` does not repeat itself, because Humming's kernels add FP16 partial sums in no fixed order. Parity therefore counts against the same version with that order fixed (`rust/parity/ordered/`), and the unchanged one is compared within its spread ([FINDINGS-MUSE.md](FINDINGS-MUSE.md), sections 2 and 3).
 - **Own profile.** It lies under `rust/profiles/`, because `profiles/` stays unchanged. It follows the fork's 1×900K profile and the one on ki-rig; building block 1 measures the values for 22 GB. The fork's 1×900K profile is accepted as well if it needs no further kernels.
 - **Kernels** stay those of the reference: Humming for the NVFP4 layers, FlashInfer for attention and norms, the fork's two small Muse kernels (embedding, norm), Triton for the draft. They are built ahead of time with the reference's compilers and checked by hash. Nothing is replaced.
 - **Chat template** as Rust code, checked against the reference's Jinja output. The port has no Jinja engine, so it compares the hash of the checkpoint's template and refuses an unknown one instead of answering with a wrong format.
