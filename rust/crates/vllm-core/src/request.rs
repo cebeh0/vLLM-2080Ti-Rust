@@ -141,7 +141,8 @@ pub enum StopReason {
 }
 
 /// The tokens of the prompt that stand for an image (`MultiModalFeatureSpec`
-/// with its `PlaceholderRange`): one for each of its embeddings.
+/// with its `PlaceholderRange`): one for each of its embeddings, and with some
+/// models a frame around them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptSpan {
     /// What tells the image from others. Images with the same one share their
@@ -150,12 +151,27 @@ pub struct PromptSpan {
     /// The place of the first token.
     pub offset: usize,
     pub length: usize,
+    /// How many tokens at each end only frame the image: they have no
+    /// embeddings of it (`PlaceholderRange.is_embed`).
+    pub frame: usize,
 }
 
 impl PromptSpan {
     /// The place after the last token.
     pub fn end(&self) -> usize {
         self.offset + self.length
+    }
+
+    /// How many embeddings the image has (`get_num_embeds`).
+    pub fn embeds(&self) -> usize {
+        self.length - 2 * self.frame
+    }
+
+    /// Whether tokens in `start..end` stand for embeddings of the image
+    /// (`get_embeds_indices_in_range`).
+    pub fn has_embeds_in(&self, start: usize, end: usize) -> bool {
+        let first = self.offset + self.frame;
+        first.max(start) < (first + self.embeds()).min(end)
     }
 
     /// The first and the end of the spans, sorted by place, that have tokens

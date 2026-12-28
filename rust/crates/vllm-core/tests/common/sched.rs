@@ -59,6 +59,13 @@ pub const DRAFT_IMAGES_RUN: &str = "p6-scheduler-images";
 pub const DRAFT_IMAGES_ROUTES: [&str; 5] =
     ["4x262K", "2x524K", "1x1M", "1x420K-int4", "1x208K-nvfp4kv"];
 
+/// Muse Glimmer, whose cache has groups with a sliding window: with DFlash2 and
+/// without, and without prefix caching; then the same with images.
+pub const MUSE_RUN: &str = "p8-scheduler";
+pub const MUSE_ROUTES: [&str; 3] = ["1x32K", "1x32K-nodraft", "1x32K-nocache"];
+pub const MUSE_IMAGES_RUN: &str = "p8-scheduler-images";
+pub const MUSE_IMAGES_ROUTES: [&str; 2] = ["1x32K", "1x32K-nodraft"];
+
 /// The driver's `IMAGE_TOKEN`.
 const IMAGE_TOKEN: u32 = 9;
 
@@ -147,6 +154,8 @@ impl Spec {
                     identifier: image[0].as_str().unwrap().into(),
                     offset: usize_of(&image[1]),
                     length: usize_of(&image[2]),
+                    // Only the images of Muse Glimmer have one.
+                    frame: image.get(3).map_or(0, usize_of),
                 })
                 .collect(),
             accept: r.get("accept").map(ids_of).unwrap_or_default(),
@@ -462,11 +471,13 @@ pub fn stop_reason_json(r: Option<StopReason>) -> Json {
 /// what the port does not carry must be off.
 pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
     let s = &cfg["scheduler"];
+    let is_muse = cfg.get("model_type").is_some_and(|m| m == "muse_glimmer");
     for (key, off) in [
         ("long_prefill_token_threshold_adaptive", json!(false)),
         ("policy", json!("FCFS")),
         ("cache_aware_window", json!(0)),
-        ("local_prefill_interval", json!(1)),
+        // It only holds a prefill back while another request decodes.
+        ("local_prefill_interval", json!(if is_muse { 4 } else { 1 })),
         ("sm75_isolate_prefill", json!(false)),
         ("requires_kv_delivery", json!(false)),
         ("defer_block_free", json!(false)),
@@ -490,18 +501,20 @@ pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
     let num_spec_tokens = usize_of(&s["num_spec_tokens"]);
     let spec = (num_spec_tokens > 0)
         .then(|| SpecDecoding::dflash(num_spec_tokens, DraftMetricsLevel::Detailed));
-    let (lookahead, prefill_lookahead, long_prefill) = match &spec {
+    let (lookahead, prefill_lookahead) = match &spec {
         Some(spec) => {
             assert_eq!(s["spec_decode_metrics_level"], "detailed");
             assert_eq!(s["can_skip_drafts"], true);
-            (
-                spec.num_lookahead_tokens,
-                spec.num_prefill_lookahead_tokens,
-                if max_num_seqs > 1 { 2560 } else { 0 },
-            )
+            (spec.num_lookahead_tokens, spec.num_prefill_lookahead_tokens)
         }
-        None => (0, 0, 0),
+        None => (0, 0),
     };
+    let long_prefill = match max_num_seqs {
+        _ if is_muse => 128,
+        2.. if spec.is_some() => 2560,
+        _ => 0,
+    };
+    assert!(!is_muse || max_num_seqs == 1, "the port has no interval");
     assert_eq!(s["num_lookahead_tokens"], lookahead);
     assert_eq!(s["num_prefill_lookahead"], prefill_lookahead);
     assert_eq!(s["long_prefill_token_threshold"], long_prefill);

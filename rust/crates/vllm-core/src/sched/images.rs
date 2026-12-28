@@ -26,8 +26,9 @@ pub(super) struct ImagePlan {
 /// Plans the images with tokens among the next `num_new_tokens` after the
 /// first `num_computed_tokens`, and among the `lookahead` tokens after these,
 /// which a drafter reads. An image is computed as a whole, in the step that
-/// gets to its first token. One that the budget or the cache has no space for
-/// ends the request's tokens before it.
+/// gets to the first token with an embedding of it. One that the budget or the
+/// cache has no space for ends the request's tokens before it, its frame
+/// included.
 ///
 /// The request refers to the embeddings found in the cache from here on,
 /// whether or not the step then takes place, as in the reference.
@@ -56,10 +57,10 @@ pub(super) fn plan(
             .map(|&other| &images[other])
             .find(|other| other.identifier == image.identifier);
         let known = match same {
-            Some(other) => Some(other.length),
+            Some(other) => Some(other.embeds()),
             None => cache.cached_embeds(&image.identifier),
         };
-        if known.is_some_and(|embeds| embeds != image.length) {
+        if known.is_some_and(|embeds| embeds != image.embeds()) {
             return ImagePlan {
                 budget,
                 mismatch: true,
@@ -81,8 +82,11 @@ pub(super) fn plan(
                 num_new_tokens.min(image.offset.saturating_sub(num_computed_tokens));
             break;
         }
-        scheduled += image.length;
-        plan.budget -= image.length;
+        if !image.has_embeds_in(num_computed_tokens, end) {
+            continue;
+        }
+        scheduled += image.embeds();
+        plan.budget -= image.embeds();
         plan.inputs.push(i);
     }
     plan
@@ -110,6 +114,7 @@ mod tests {
             identifier: "x".into(),
             offset: 3,
             length: 4,
+            frame: 0,
         };
         let stop = StopParams::max_tokens(1);
         let req = Request::new("a", vec![0; 9], stop, None, None, None).with_images(vec![image]);
@@ -136,5 +141,33 @@ mod tests {
         let mut full = EncoderCacheManager::new(10);
         let plan = plan(&mut full, &req, 0, 3, 1, 3);
         assert_eq!((plan.num_new_tokens, plan.inputs.len()), (3, 0));
+    }
+
+    #[test]
+    fn a_frame_needs_no_embeddings() {
+        let image = PromptSpan {
+            identifier: "x".into(),
+            offset: 3,
+            length: 6,
+            frame: 1,
+        };
+        let stop = StopParams::max_tokens(1);
+        let req = Request::new("a", vec![0; 11], stop, None, None, None).with_images(vec![image]);
+        let plan = |computed, new, budget| {
+            let mut cache = EncoderCacheManager::new(10);
+            let plan = plan(&mut cache, &req, computed, new, 0, budget);
+            (plan.num_new_tokens, plan.inputs.len(), plan.budget)
+        };
+        // The step ends with the first token of the frame, or one later.
+        assert_eq!(plan(0, 4, 10), (4, 0, 10));
+        assert_eq!(plan(0, 5, 10), (5, 1, 6));
+        // It starts with the last token of the frame, or one earlier.
+        assert_eq!(plan(8, 3, 10), (3, 0, 10));
+        assert_eq!(plan(7, 4, 10), (4, 1, 6));
+        // The embeddings count for the budget, not the tokens. Without space
+        // for them the frame waits as well.
+        assert_eq!(plan(0, 9, 4), (9, 1, 0));
+        assert_eq!(plan(0, 9, 3), (3, 0, 3));
+        assert_eq!(plan(0, 4, 3), (3, 0, 3));
     }
 }

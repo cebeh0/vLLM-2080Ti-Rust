@@ -21,13 +21,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 use tokio::task::spawn_blocking;
 use vllm_media::load::{Budget, Kind, LoadError, Loader, Settings};
-use vllm_media::processor::{Patches, Processor, ProcessorError, PromptImage};
+use vllm_media::processor::{Patches, Placeholder, Processor, ProcessorError, PromptImage};
 use vllm_text::{ClientError, MediaItem, MediaLimits, Modality, TokenizeParams, Tokenizer};
 
 use crate::error::Failure;
-
-/// The placeholder of an image in the prompt.
-const IMAGE_PAD: &str = "<|image_pad|>";
 
 /// The connections of the reference's HTTP client (`aiohttp`'s
 /// `DEFAULT_LIMIT`).
@@ -48,10 +45,16 @@ pub struct MediaConfig {
     pub encoder_cache_size: usize,
 }
 
-/// Reads the image processor of a checkpoint and applies
-/// `--mm-processor-kwargs`.
+/// Reads the image processor of a checkpoint, which has a file of its own or
+/// is in that of the whole processor, and applies `--mm-processor-kwargs`.
 pub fn image_processor(model: &Path, options: &serde_json::Value) -> Result<Processor, String> {
-    let path = model.join("preprocessor_config.json");
+    let own = model.join("preprocessor_config.json");
+    let whole = model.join("processor_config.json");
+    let path = if own.exists() || !whole.exists() {
+        own
+    } else {
+        whole
+    };
     let fail = |error: String| format!("{}: {error}", path.display());
     let config = std::fs::read(&path).map_err(|e| fail(e.to_string()))?;
     let config = serde_json::from_slice(&config).map_err(|e| fail(e.to_string()))?;
@@ -219,7 +222,8 @@ impl Media {
             .collect::<Result<_, _>>()?;
         let counts = images.iter().map(|(_, p)| self.processor.tokens(p));
         let counts: Vec<usize> = counts.collect();
-        let (mut ids, offsets) = expand(tokenizer, ids, &counts)?;
+        let marks = Marks::new(tokenizer, self.processor.placeholder())?;
+        let (mut ids, offsets) = marks.expand(tokenizer, ids, &counts)?;
         let mut images: Vec<PromptImage> = images
             .into_iter()
             .zip(offsets)
@@ -228,6 +232,7 @@ impl Media {
                 identifier,
                 offset,
                 tokens,
+                frame: marks.frame.map_or(0, |_| 1),
                 patches: Arc::new(patches),
             })
             .collect();
@@ -265,72 +270,111 @@ fn failure(url: &str, error: LoadError) -> Failure {
     }
 }
 
-/// `_apply_prompt_updates`: the n-th placeholder becomes as many as the n-th
-/// image has tokens. Returns the prompt and where each image starts.
-fn expand(
-    tokenizer: &Tokenizer,
-    ids: Vec<u32>,
-    counts: &[usize],
-) -> Result<(Vec<u32>, Vec<usize>), Failure> {
-    let pad = tokenizer.special_id(IMAGE_PAD);
-    let pad = pad.ok_or_else(|| Failure::Internal(format!("no token {IMAGE_PAD}")))?;
-    let places: Vec<usize> = (ids.iter().enumerate())
-        .filter(|(_, &id)| id == pad)
-        .map(|(place, _)| place)
-        .take(counts.len())
-        .collect();
-    if places.len() < counts.len() {
-        return expand_text(tokenizer, &ids, pad, counts);
-    }
-    let mut expanded = Vec::with_capacity(ids.len() + counts.iter().sum::<usize>());
-    let mut offsets = Vec::with_capacity(counts.len());
-    let mut rest = 0;
-    for (&place, &count) in places.iter().zip(counts) {
-        expanded.extend_from_slice(&ids[rest..place]);
-        offsets.push(expanded.len());
-        expanded.resize(expanded.len() + count, pad);
-        rest = place + 1;
-    }
-    expanded.extend_from_slice(&ids[rest..]);
-    Ok((expanded, offsets))
+/// The special tokens that stand for an image.
+#[derive(Debug, Clone, Copy)]
+struct Marks {
+    names: Placeholder,
+    token: u32,
+    frame: Option<[u32; 2]>,
 }
 
-/// `_apply_prompt_updates_via_text`: truncation has cut placeholders off, so
-/// the reference looks for them in the text of the prompt. It finds some only
-/// if a message itself writes one out, and then makes tokens of the whole
-/// text again.
-fn expand_text(
-    tokenizer: &Tokenizer,
-    ids: &[u32],
-    pad: u32,
-    counts: &[usize],
-) -> Result<(Vec<u32>, Vec<usize>), Failure> {
-    let text = tokenizer
-        .decode(ids)
-        .map_err(|id| Failure::Internal(format!("token id {id}")))?;
-    let mut parts = text.splitn(counts.len() + 1, IMAGE_PAD);
-    let mut expanded = parts.next().unwrap_or_default().to_owned();
-    for (item, &count) in counts.iter().enumerate() {
-        let Some(part) = parts.next() else {
-            return Err(Failure::Internal(format!(
-                "Failed to apply prompt replacement for mm_items['image'][{item}]"
-            )));
+impl Marks {
+    fn new(tokenizer: &Tokenizer, names: Placeholder) -> Result<Self, Failure> {
+        let id = |name: &str| {
+            let id = tokenizer.special_id(name);
+            id.ok_or_else(|| Failure::Internal(format!("no token {name}")))
         };
-        expanded.push_str(&IMAGE_PAD.repeat(count));
-        expanded.push_str(part);
+        let frame = match names.frame {
+            Some([start, end]) => Some([id(start)?, id(end)?]),
+            None => None,
+        };
+        Ok(Self {
+            names,
+            token: id(names.token)?,
+            frame,
+        })
     }
-    let ids = tokenizer.encode(&expanded, true)?;
-    // `_find_mm_placeholders`: all placeholders before an image belong to
-    // those before it.
-    let mut offsets = Vec::with_capacity(counts.len());
-    let mut next = 0;
-    for &count in counts {
-        let start = ids[next..].iter().position(|&id| id == pad);
-        let start = next + start.unwrap_or(ids.len() - next);
-        offsets.push(start);
-        next = (start + count).min(ids.len());
+
+    /// Adds the tokens for an image of `count` embeddings.
+    fn push(&self, ids: &mut Vec<u32>, count: usize) {
+        ids.extend(self.frame.map(|[start, _]| start));
+        ids.resize(ids.len() + count, self.token);
+        ids.extend(self.frame.map(|[_, end]| end));
     }
-    Ok((ids, offsets))
+
+    /// `_apply_prompt_updates`: the n-th placeholder becomes the tokens for
+    /// the n-th image. Returns the prompt and where each image starts.
+    fn expand(
+        &self,
+        tokenizer: &Tokenizer,
+        ids: Vec<u32>,
+        counts: &[usize],
+    ) -> Result<(Vec<u32>, Vec<usize>), Failure> {
+        let places: Vec<usize> = (ids.iter().enumerate())
+            .filter(|(_, &id)| id == self.token)
+            .map(|(place, _)| place)
+            .take(counts.len())
+            .collect();
+        if places.len() < counts.len() {
+            return self.expand_text(tokenizer, &ids, counts);
+        }
+        let more = counts.iter().map(|count| count + 2).sum::<usize>();
+        let mut expanded = Vec::with_capacity(ids.len() + more);
+        let mut offsets = Vec::with_capacity(counts.len());
+        let mut rest = 0;
+        for (&place, &count) in places.iter().zip(counts) {
+            expanded.extend_from_slice(&ids[rest..place]);
+            offsets.push(expanded.len());
+            self.push(&mut expanded, count);
+            rest = place + 1;
+        }
+        expanded.extend_from_slice(&ids[rest..]);
+        Ok((expanded, offsets))
+    }
+
+    /// `_apply_prompt_updates_via_text`: truncation has cut placeholders off,
+    /// so the reference looks for them in the text of the prompt. It finds
+    /// some only if a message itself writes one out, and then makes tokens of
+    /// the whole text again.
+    fn expand_text(
+        &self,
+        tokenizer: &Tokenizer,
+        ids: &[u32],
+        counts: &[usize],
+    ) -> Result<(Vec<u32>, Vec<usize>), Failure> {
+        let text = tokenizer
+            .decode(ids)
+            .map_err(|id| Failure::Internal(format!("token id {id}")))?;
+        let [start, end] = self.names.frame.unwrap_or_default();
+        let mut parts = text.splitn(counts.len() + 1, self.names.token);
+        let mut expanded = parts.next().unwrap_or_default().to_owned();
+        for (item, &count) in counts.iter().enumerate() {
+            let Some(part) = parts.next() else {
+                return Err(Failure::Internal(format!(
+                    "Failed to apply prompt replacement for mm_items['image'][{item}]"
+                )));
+            };
+            expanded.push_str(start);
+            expanded.push_str(&self.names.token.repeat(count));
+            expanded.push_str(end);
+            expanded.push_str(part);
+        }
+        let ids = tokenizer.encode(&expanded, true)?;
+        // `_find_mm_placeholders`: the first place after the image before that
+        // has all tokens of the image.
+        let mut offsets = Vec::with_capacity(counts.len());
+        let mut next = 0;
+        for &count in counts {
+            let mut tokens = Vec::with_capacity(count + 2);
+            self.push(&mut tokens, count);
+            let mut places = ids[next..].windows(tokens.len().max(1));
+            let start = places.position(|place| place == tokens);
+            let start = next + start.unwrap_or(ids.len() - next);
+            offsets.push(start);
+            next = (start + tokens.len()).min(ids.len());
+        }
+        Ok((ids, offsets))
+    }
 }
 
 /// `_truncate_expanded_prompt`
@@ -345,7 +389,7 @@ fn truncate(
     };
     let limit = params.truncate_prompt_tokens().unwrap_or(0);
     for image in &mut *images {
-        let end = image.offset + image.tokens;
+        let end = image.end();
         if image.offset < kept.start || end > kept.end {
             return Err(ClientError::of(
                 "truncate_prompt_tokens",
@@ -407,6 +451,17 @@ mod tests {
     /// What is left of ten tokens, of which the image has those from 3 to 7,
     /// and where the image is then.
     fn truncated(keep: i64, side: TruncationSide) -> Result<(Vec<u32>, usize), String> {
+        let bare = truncated_with(0, keep, side);
+        assert_eq!(bare, truncated_with(1, keep, side));
+        bare
+    }
+
+    /// [`truncated`] for an image with `frame` of its tokens at each end.
+    fn truncated_with(
+        frame: usize,
+        keep: i64,
+        side: TruncationSide,
+    ) -> Result<(Vec<u32>, usize), String> {
         let params = TokenizeParams::new(TokenizeRequest {
             truncate_prompt_tokens: Some(keep),
             truncation_side: Some(side),
@@ -416,7 +471,8 @@ mod tests {
         let mut images = [PromptImage {
             identifier: "".into(),
             offset: 3,
-            tokens: 4,
+            tokens: 4 - 2 * frame,
+            frame,
             patches: Arc::new(Patches {
                 grid: [1, 4, 4],
                 pixels: Vec::new(),

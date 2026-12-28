@@ -81,8 +81,37 @@ pub struct PromptImage {
     pub identifier: Arc<str>,
     /// The place of the first of them.
     pub offset: usize,
+    /// How many of them stand for an embedding of the image.
     pub tokens: usize,
+    /// How many more there are at each end, as [`Placeholder::frame`] says.
+    pub frame: usize,
     pub patches: Arc<Patches>,
+}
+
+impl PromptImage {
+    /// All its tokens.
+    pub fn len(&self) -> usize {
+        self.tokens + 2 * self.frame
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The place after the last of them.
+    pub fn end(&self) -> usize {
+        self.offset + self.len()
+    }
+}
+
+/// How the prompt has an image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Placeholder {
+    /// The special token that the chat template writes for an image, and that
+    /// the prompt then has once for each embedding.
+    pub token: &'static str,
+    /// The special tokens that come with these: one before them, one after.
+    pub frame: Option<[&'static str; 2]>,
 }
 
 /// The image processor of a model family.
@@ -207,7 +236,21 @@ impl Processor {
         Ok(self)
     }
 
-    /// How many tokens stand for an image in the prompt.
+    /// What stands for an image in the prompt (`_get_prompt_updates`).
+    pub fn placeholder(&self) -> Placeholder {
+        match self.family {
+            Family::Qwen(_) => Placeholder {
+                token: "<|image_pad|>",
+                frame: None,
+            },
+            Family::Muse { .. } => Placeholder {
+                token: "<|patch|>",
+                frame: Some(["<|image_start|>", "<|image_end|>"]),
+            },
+        }
+    }
+
+    /// How many embeddings an image has.
     pub fn tokens(&self, patches: &Patches) -> usize {
         self.grid_tokens(patches.grid)
     }

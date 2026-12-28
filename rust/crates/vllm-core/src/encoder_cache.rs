@@ -100,10 +100,10 @@ impl EncoderCacheManager {
     /// `scheduled` others of this step, within the step's `budget`. Makes the
     /// space if need be (`can_allocate`).
     pub fn can_allocate(&mut self, image: &PromptSpan, budget: usize, scheduled: usize) -> bool {
-        if image.length > budget {
+        if image.embeds() > budget {
             return false;
         }
-        let needed = image.length + scheduled;
+        let needed = image.embeds() + scheduled;
         if needed <= self.free {
             return true;
         }
@@ -130,14 +130,14 @@ impl EncoderCacheManager {
             .cached
             .entry(image.identifier.clone())
             .or_insert_with(|| Entry {
-                embeds: image.length,
+                embeds: image.embeds(),
                 requests: BTreeSet::new(),
             });
-        debug_assert_eq!(entry.embeds, image.length);
-        debug_assert!(self.free >= image.length && self.reclaimable >= image.length);
+        debug_assert_eq!(entry.embeds, image.embeds());
+        debug_assert!(self.free >= image.embeds() && self.reclaimable >= image.embeds());
         entry.requests.insert(request.request_id.clone());
-        self.free -= image.length;
-        self.reclaimable -= image.length;
+        self.free -= image.embeds();
+        self.reclaimable -= image.embeds();
         self.refer(request, input);
     }
 
@@ -229,6 +229,7 @@ mod tests {
                 identifier: name.into(),
                 offset: at + 1,
                 length,
+                frame: 0,
             });
             at += 1 + length;
         }

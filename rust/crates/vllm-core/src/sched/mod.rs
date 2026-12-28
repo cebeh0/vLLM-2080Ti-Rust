@@ -338,10 +338,11 @@ impl Scheduler {
         // The engine's check of a new request (`_validate_model_input`): such
         // an image would never get its turn.
         let most = (self.config.encoder_cache_size).min(self.config.max_num_encoder_input_tokens);
-        if let Some(image) = req.images().iter().find(|image| image.length > most) {
+        if let Some(image) = req.images().iter().find(|image| image.embeds() > most) {
             return Err(invalid(format!(
                 "request {}: an image of {} embeddings exceeds the encoder cache of {most}",
-                req.request_id, image.length
+                req.request_id,
+                image.embeds()
             )));
         }
         req.draft_metrics = match &self.config.spec {

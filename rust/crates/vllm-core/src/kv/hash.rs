@@ -144,6 +144,7 @@ mod tests {
             identifier: identifier.into(),
             offset,
             length,
+            frame: 0,
         };
         let hash = |images: &[PromptSpan]| hasher.hash_new_blocks(&tokens, &[], images, None);
         let plain = hash(&[]);

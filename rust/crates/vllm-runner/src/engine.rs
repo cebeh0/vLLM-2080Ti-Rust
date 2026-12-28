@@ -535,7 +535,8 @@ impl<E: StepExecutor> EngineCore<E> {
         let images = request.images.iter().map(|image| PromptSpan {
             identifier: image.identifier.clone(),
             offset: image.offset,
-            length: image.tokens,
+            length: image.len(),
+            frame: image.frame,
         });
         let images = images.collect();
         let core = Request::new(
@@ -592,7 +593,7 @@ impl<E: StepExecutor> EngineCore<E> {
                     .map(|image| {
                         Ok(RequestImage {
                             identifier: image.identifier.clone(),
-                            offset: count(image.offset)?,
+                            offset: count(image.offset + image.frame)?,
                             grid: patch_grid(image.patches.grid)?,
                         })
                     })
