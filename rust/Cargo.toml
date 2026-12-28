@@ -10,7 +10,7 @@ members = ["crates/vllm-sys", "crates/vllm-loader", "crates/vllm-model", "crates
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-repository = "https://github.com/weicj/vLLM-2080Ti-Definitive"
+repository = "https://github.com/cebeh0/vLLM-2080Ti-Rust"
 rust-version = "1.80"
 
 [workspace.lints.rust]
