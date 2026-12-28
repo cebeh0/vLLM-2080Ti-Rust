@@ -223,3 +223,24 @@ Run `p8-eng-long`: `fast` with drafts and the ordered kernels, one request at a 
 The schedule is equal in all 9,202 steps and the drafts are equal in all 9,198 steps that have any. No request was preempted. Tokens and top-20 log probabilities are compared.
 
 **The second question reads the whole document again**, in the reference and in the port: only 128 of its 1,047,239 tokens come from the prefix cache. Each of the two prompts took 37 to 40 minutes on either side. The runs record every step, so this is no measurement of speed. Why the reference keeps so little of the document was not looked into; the port plans the same.
+
+## 16. Over HTTP
+
+Whole servers with drafts, images and prefix caching on, the same requests to both sides, the reference with the ordered kernels (section 3), 41,000 KV blocks on both sides. The reference runs once in `fast`, which stands for `normal` and `aggressive` too (section 1).
+
+| Step | `fast` | `normal` | `aggressive` |
+|---|---:|---:|---:|
+| Texts | 50 prompts, 13,248 tokens | 29, 9,856 | 29, 9,856 |
+| The same texts again, from the prefix cache | 48 prompts, 12,864 tokens | – | – |
+| Sampling with a seed | 20 prompts, 6,565 tokens | 20, 6,565 | 20, 6,565 |
+| Chats with images | 57 chats, 3,088 tokens | 35, 1,768 | 35, 1,768 |
+| The same chats again | 57 chats, 3,088 tokens | – | – |
+| Single requests: streams, tools, reasoning, errors | 61 | 61 | 61 |
+| Single requests with images | 27 | 27 | 27 |
+
+**All of it is bitwise equal:** every token, every top-20 log probability and every accepted draft (9,723 of 25,256 in the texts of `fast`). The longest text has 256,155 tokens. In `fast` the requests of the original's launcher after a start (smoke request, 4,096/128 and 32,768/512) go through on both sides.
+
+A first round found two differences outside the tokens. Both are corrected, each with a test:
+
+- **Usage of images.** The reference counts an image with the two tokens that frame it, the port counted the embeddings only.
+- **`thinking_token_budget`.** The reference refuses it for Muse with status 400, because its reasoning parser names no start and end of the reasoning. The port accepted it.
