@@ -156,6 +156,7 @@ The scheduler limits long prefills to 128 tokens next to other requests, with an
 |---|---|---|
 | `safe` with drafts | 10,335 | schedule and drafts equal in every step, 79 of 79 requests bitwise equal, the 2 unseeded ones equal up to where the tokens part |
 | `fast` with drafts | 10,340 | the same: schedule and drafts equal in every step, 79 of 79 requests bitwise equal, the 2 unseeded ones equal up to where the tokens part |
+| `safe` without drafts | 22,081 | schedule equal in every step, 79 of 79 requests bitwise equal, the 2 unseeded ones equal up to where the tokens part |
 
 Two errors showed up on the way:
 
