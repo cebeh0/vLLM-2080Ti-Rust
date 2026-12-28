@@ -7,7 +7,7 @@ As of: 2026-12-28. **Approved on 2026-12-28 with all five proposals of section 8
 - the fork at `v0.3.8` (`501f8c90a1`): Dockerfile, patches, launcher, `profiles/muse15-30b/` and the notes on them;
 - the Python files of Muse in the image `0.3.7-post3` on ki-rig (model, parsers, image processor);
 - the two checkpoints on ki-rig, their headers and configuration, and the log of one start with them on 2026-12-24;
-- the port at `163d038565`.
+- the port at `dca3cdeeb3`.
 
 Whatever is only inferred is marked "inferred". Speeds of the fork are the fork's own numbers from 2 × T10. There is no measurement of this project for Muse yet.
 

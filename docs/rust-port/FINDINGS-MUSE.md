@@ -76,7 +76,7 @@ Recorded with the ordered image, `fast` with drafts and `safe` without:
 
 The linear layers get FP16 inputs, also those of the MLP, whose checkpoint entries would allow 4-bit inputs.
 
-The recipe builds ahead of time as for Qwen4: all 78 Humming kernels and the 96 Triton variants of the first recording are byte by byte those of the reference.
+The recipe builds ahead of time as for Qwen4: all 78 Humming kernels and all 97 Triton variants are byte by byte those of the reference. It is checked in under `rust/kernels-aot/routes/muse15-30b/`.
 
 ## 5. Text front end
 
@@ -135,3 +135,45 @@ A checkpoint names its family (`model_type`): `qwen4_moe` or `muse_glimmer`. The
 - 996 tensors per card after loading: equal.
 - One prompt of 158 tokens, one prefill and three decode steps: the output of every module is bitwise equal, 876 outputs per step and card.
 - Three prompts of 158, 2,107 and 9,281 tokens: the greedy tokens are equal. The second begins behind a cached prefix, the third runs in five chunks across the window.
+
+## 10. Draft model
+
+`crates/vllm-model/src/dflash/`, with the shared embedding and head in `muse/model.rs`. The checkpoint is a DFlash2 model of 5 layers, like Qwen4's, but in the second style of the reference: residuals in FP32, no transport between the cards for SM75, dense NVFP4 layers.
+
+- **Embedding and head are the target's**, the head with its quantized weights. The embedding's norm is applied twice, once by the embedding and once by the draft.
+- **Each layer has its own KV cache group.**
+- **The candidates' scores are bounded** (`nan_to_num`), as in `v0.3.8`.
+- **Scales the checkpoint does not list** stay at −1.0 in FP16 in the reference. No kernel reads them. The port loads them the same way, so that the weights can be compared completely.
+- **Checked** against a recorded run on both cards: 110 tensors per card after loading, and 1,448 outputs per card in 14 steps, all bitwise equal.
+
+The scheduler limits long prefills to 128 tokens next to other requests, with and without drafts. Qwen4 has such a limit (2,560) only with drafts and several sequences. The route of Muse has one sequence, so the limit acts only while a second request waits.
+
+## 11. Whole runs through runner and scheduler
+
+`parity/run_engine.sh` records the reference's engine, `parity/run_engine_port.sh` sends the same 81 requests through the port's scheduler and runner: 37 with a context above 2,048 tokens, 42 within it, 2 sampled without a seed. The longest prompt has 256,155 tokens. Both sides with the ordered kernels, one request at a time, prefix caching on.
+
+| Run | Steps | Result |
+|---|---|---|
+| `safe` with drafts | 10,335 | schedule and drafts equal in every step, 79 of 79 requests bitwise equal, the 2 unseeded ones equal up to where the tokens part |
+
+Two errors showed up on the way:
+
+- **End of a text.** The port took the end token from the configuration. The reference takes it from the tokenizer (`<|end_of_text|>`) and adds the ones of `generation_config.json`.
+- **Limit of long prefills.** See section 10.
+
+## 12. Image processor
+
+`crates/vllm-media/`: the patches of 14 × 14 pixels in raster order, two frames, merged 2 × 2, at most 4,096 tokens per image. The resize is Lanczos with antialiasing.
+
+Checked against the reference's processor: the sizes for 20,000 random images, 9 batches of real images, and all 256 values of a byte after the normalization, in FP32 and FP16.
+
+## 13. Launcher
+
+The port's launcher reads the checkpoint's `model_type` and chooses the route. The profile of Muse lies in `rust/profiles/`, because v0.3.8 ships none for this card. `kernels-aot/golden/launcher.sh` ran weicj's launcher of v0.3.8 on 483 inputs. The port gives the server the same settings in 301 cases, both refuse 139, and the port alone refuses 40, for settings it does not have. Three it starts on the route's settings all the same.
+
+What differs on purpose, or was not expected:
+
+- **Tool parser.** v0.3.8 falls back to `qwen3_xml` for Muse. The port takes `muse_glimmer`, the format of the checkpoint's chat template.
+- **`QUANTIZATION` missing.** v0.3.8 then starts Muse without the kernels of the route. The port knows only the route and starts it.
+- **Allowed origins.** v0.3.8 allows no other origin for a server on this machine and all of them in the LAN. The port does the same for Muse. For Qwen4 it keeps the behavior of v0.3.5-post8.
+- **Page layout of the KV cache.** v0.3.8 asks for `BLHNC` only with drafts. Without them it uses `LBNHC`. The port has `BLHNC` in both cases. The layout decides where a value lies, not what it is.
