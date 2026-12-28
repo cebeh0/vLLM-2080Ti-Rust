@@ -5,7 +5,7 @@
 #
 # Engine parity run of the reference (Phase 5, building block 6): a route of
 # parity/routes.sh (RUSTPORT_ROUTE fp8kv4x, fp8kv3x or fp8kv2x with several
-# requests at a time, fp8kv1x with one), started like every parity reference
+# requests at a time, fp8kv1x and muse with one), started like every parity reference
 # (server.sh), driven with a load of engine_set.py. Writes
 # $RUSTPORT_BASE/parity/<run>/:
 #   requests.jsonl              what each request got (engine_load.py)
@@ -34,8 +34,8 @@
 #                     asks for parity runs (default 550, with speculative
 #                     decoding 399 and on fp8kv1x 510, FINDINGS-PHASE6.md
 #                     section 6: no multiple of 16, as Triton picks other
-#                     variants of the QSA kernels for one; "profile" leaves
-#                     the size to the profile's GPU_UTIL). A repeated run
+#                     variants of the QSA kernels for one; on muse "profile",
+#                     which leaves the size to the profile's GPU_UTIL). A repeated run
 #                     takes the earlier run's count.
 #                     The launcher refuses a count that cannot hold every
 #                     sequence at full length; the default with speculative
@@ -48,12 +48,14 @@ RUN=$1 LOAD=$2 SOURCE=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=server.sh
 source "$HERE/server.sh"
-[[ $ROUTE == fp8kv[1-4]x ]] || { echo "no engine run on route $ROUTE" >&2; exit 64; }
+[[ $ROUTE == fp8kv[1-4]x || $ROUTE == muse ]] || { echo "no engine run on route $ROUTE" >&2; exit 64; }
 OUT=$BASE/parity/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 DRAFT=${RUSTPORT_REF_DRAFT:-0}
 MODE=${RUSTPORT_REF_MODE:-safe}
-if [[ $DRAFT == 1 ]]; then
+if [[ $ROUTE == muse ]]; then
+  BLOCKS=${RUSTPORT_KV_BLOCKS:-profile}
+elif [[ $DRAFT == 1 ]]; then
   BLOCKS=399
   [[ $ROUTE != fp8kv1x ]] || BLOCKS=510
   BLOCKS=${RUSTPORT_KV_BLOCKS:-$BLOCKS}
@@ -65,6 +67,8 @@ fi
 # the schedule tape's config event).
 BLOCK_BYTES=12165120
 [[ $DRAFT != 1 ]] || BLOCK_BYTES=13271040
+# Muse: 64 tokens of 13 layers, with and without the draft.
+[[ $ROUTE != muse ]] || BLOCK_BYTES=212992
 if [[ $LOAD == repeat ]]; then
   SRC=$BASE/parity/$SOURCE
   [[ -f "$SRC/requests.jsonl" ]] || { echo "no run $SRC" >&2; exit 1; }
@@ -80,7 +84,7 @@ if [[ $BLOCKS != profile ]]; then
   # Half a block more: the count is the size divided by a block, rounded down.
   export RUSTPORT_VLLM_EXTRA="--kv-cache-memory-bytes $((BLOCKS * BLOCK_BYTES + BLOCK_BYTES / 2))"
 fi
-if [[ $BLOCKS != profile ]] && (( BLOCKS < 500 )); then
+if [[ $BLOCKS != profile && $ROUTE != muse ]] && (( BLOCKS < 500 )); then
   grep -q RUSTPORT_ALLOW_TIGHT_KV "$FORK/launcher.sh" ||
     { echo "$FORK lacks the small-cache opt-in (allow_tight_kv.sh)" >&2; exit 1; }
   export RUSTPORT_ALLOW_TIGHT_KV=1

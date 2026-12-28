@@ -129,6 +129,11 @@ def recorded_arrivals(source: str) -> list:
     return out
 
 
+def model_type(model_dir: str) -> str:
+    with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
+        return json.load(f)["model_type"]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model-dir", required=True)
@@ -165,7 +170,7 @@ def main() -> int:
         tok = AutoTokenizer.from_pretrained(a.model_dir, trust_remote_code=True)
         phases, skipped = engine_set.build(
             a.load, tok, lambda p: reference.tokenize(base, a.served_name, p), a.max_model_len,
-            a.speculative)
+            a.speculative, muse=model_type(a.model_dir) == "muse_glimmer")
         in_flight, spacing = a.in_flight, engine_set.SPACING.get(a.load, 0.0)
         for name, n in skipped:
             print(f"{name:>36}: {n:>7} tokens, skipped (max_model_len {a.max_model_len})", flush=True)

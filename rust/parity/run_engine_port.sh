@@ -18,12 +18,13 @@
 # With several requests at a time it can only be equal with --topk or if all of
 # its requests stay within the indexer budget (FINDINGS-PHASE6.md section 3.4).
 #
+# Muse has no block selections: there every request must be equal.
+#
 # RUSTPORT_AOT_MULTI  the routes' kernels (default $RUSTPORT_BASE/aot)
 set -euo pipefail
 NAME=$1 RUN=$2 TOPK=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
-DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2  # server.sh
 SRC=$BASE/parity/$RUN OUT=$BASE/parity/$NAME
 [[ -f "$SRC/requests.jsonl" ]] || { echo "no run $SRC" >&2; exit 1; }
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
@@ -34,8 +35,18 @@ case $ROUTE in
   fp8kv2x) SIZE=2x524K ;;
   fp8kv3x) SIZE=3x300K ;;
   fp8kv4x) SIZE=4x262K ;;
+  muse) SIZE=muse ;;
   *) echo "no route of an engine run in $SRC/env.txt" >&2; exit 1 ;;
 esac
+MODEL=()
+EXACT=${TOPK:+--exact}
+DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2  # routes.sh
+if [[ $ROUTE == muse ]]; then
+  [[ -z $TOPK ]] || { echo "Muse has no block selections" >&2; exit 64; }
+  EXACT=--exact
+  DRAFT_MODEL=/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+  MODEL=(--model-dir "${RUSTPORT_MODEL_DIR_MUSE:-/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-Uncensored}")
+fi
 # Runs before Phase 6 have no such line: safe, without drafts.
 LAUNCH=$(sed -n 's/^engine launch=//p' "$SRC/env.txt")
 DRAFT=()
@@ -65,10 +76,10 @@ rm -rf "$WORK"
 mkdir -p "$WORK"
 RC=0
 scripts/cargo-in-reference.sh run --release -p vllm-runner --bin rustport-engine -- \
-  --run "$SRC" --out "$WORK" --route "$ROUTE" --mode "$MODE" "${DRAFT[@]}" ${TOPK:+"$TOPK"} >"$OUT/port.log" 2>&1 || RC=$?
+  --run "$SRC" --out "$WORK" --route "$ROUTE" --mode "$MODE" "${MODEL[@]}" "${DRAFT[@]}" ${TOPK:+"$TOPK"} >"$OUT/port.log" 2>&1 || RC=$?
 cp -r "$WORK"/. "$OUT/"
 rm -rf "$WORK"
 echo "port status $RC: $OUT"
 [[ $RC == 0 ]] || { tail -n 20 "$OUT/port.log"; exit "$RC"; }
-python3 -I "$HERE/engine_compare.py" "$OUT" "$SRC" --unseeded ${TOPK:+--exact} 2>&1 | tee "$OUT/compare.log" || RC=$?
+python3 -I "$HERE/engine_compare.py" "$OUT" "$SRC" --unseeded ${EXACT:+"$EXACT"} 2>&1 | tee "$OUT/compare.log" || RC=$?
 exit "$RC"

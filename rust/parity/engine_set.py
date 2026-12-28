@@ -56,6 +56,9 @@ tokens instead of crossing it.
 With speculative decoding (Phase 6) a KV block holds 2,304 tokens instead of
 2,112, the reference refuses min_p, and a step looks at up to seven drafts
 past the last token, so the budget ends that much earlier.
+
+Muse Glimmer (Phase 8) has no such indexer, so nothing there ignores eos for
+that reason, and its KV blocks hold 64 tokens.
 """
 from __future__ import annotations
 
@@ -97,13 +100,15 @@ def greedy(max_tokens: int, ignore_eos: bool, **extra) -> dict:
 class Builder:
     """Numbers the requests of a load."""
 
-    def __init__(self, tokenizer, tokenize, max_model_len: int, speculative: bool):
+    def __init__(self, tokenizer, tokenize, max_model_len: int, speculative: bool, muse: bool):
         self.tok = tokenizer
         self.tokenize = tokenize  # request dict of prompts.py -> token ids
         self.max_model_len = max_model_len
         self.speculative = speculative
         self.budget = BUDGET - DRAFTS if speculative else BUDGET
         self.block = 2304 if speculative else 2112
+        if muse:
+            self.budget, self.block = max_model_len, 64
         self.src = prompts.Sources(tokenizer)
         self.out = []
         self.skipped = []
@@ -332,9 +337,10 @@ LOADS = {"main": main_load, "tight": tight_load, "preempt": preempt_load,
 SPACING = {"preempt": 0.3}
 
 
-def build(load: str, tokenizer, tokenize, max_model_len: int, speculative: bool = False):
+def build(load: str, tokenizer, tokenize, max_model_len: int, speculative: bool = False,
+          muse: bool = False):
     """(phases, skipped prompts) of a load."""
-    b = Builder(tokenizer, tokenize, max_model_len, speculative)
+    b = Builder(tokenizer, tokenize, max_model_len, speculative, muse)
     LOADS[load](b)
     ids = [r["id"] for _, reqs in b.out for r in reqs]
     if len(set(ids)) != len(ids):
