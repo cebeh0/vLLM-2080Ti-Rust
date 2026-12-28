@@ -88,11 +88,7 @@ pub const KEYS: &[Key] = &[
     key("MODEL_VARIANT", Used).profile(),
     key("QUANTIZATION", Used).profile(),
     key("KV_CACHE_DTYPE", Used).profile(),
-    key(
-        "KV_CACHE_MIB",
-        Refused("the reference does not use it for this model either; GPU_UTIL sets the KV cache"),
-    )
-    .profile(),
+    key("KV_CACHE_MIB", Refused("GPU_UTIL sets the KV cache")).profile(),
     key(
         "VLLM_KV_CACHE_LAYOUT",
         Only("BLNHC", "the KV pages have this layout"),
@@ -132,6 +128,8 @@ pub const KEYS: &[Key] = &[
         Refused("the port routes as the checkpoint says"),
     )
     .profile(),
+    // In a profile since v0.3.8.
+    key("SPECULATIVE_MODEL", Used).profile(),
     key("SPECULATIVE_TOKENS", Used).profile(),
     key("SPECULATIVE_DRAFT_SAMPLE_METHOD", Used).profile(),
     key("MESSAGE_TYPE", Used).profile(),
@@ -139,7 +137,6 @@ pub const KEYS: &[Key] = &[
     // The launch's.
     key("MODEL_DIR", Used).option(),
     key("SERVED_NAME", Used).option(),
-    key("SPECULATIVE_MODEL", Used).option(),
     key("PER_REQUEST_SPEC_DECODE_METRICS", Used).option(),
     key("PROFILE_DIR", Used).option(),
     key("PROFILE", Used).option(),
@@ -253,7 +250,7 @@ pub const KEYS: &[Key] = &[
     key("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", Only("1", NCCL)),
     key(
         "VLLM_SM75_PREFER_HUMMING",
-        Only("1", "the experts run in Humming kernels"),
+        Only("1", "the routes have Humming kernels"),
     ),
     key(
         "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB",
@@ -335,6 +332,6 @@ mod tests {
         assert!(of_flag("--GPU-UTIL").is_none());
         // Known, but with --set only, as in the reference.
         assert!(of_flag("--mtp-k").is_none());
-        assert_eq!(KEYS.iter().filter(|key| key.profile).count(), 23);
+        assert_eq!(KEYS.iter().filter(|key| key.profile).count(), 24);
     }
 }

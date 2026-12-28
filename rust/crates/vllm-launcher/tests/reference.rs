@@ -2,13 +2,14 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Replays the launches of `kernels-aot/golden/launcher.sh` (run
-//! `p7-launcher`): what the reference's launcher makes of the same options,
+//! Replays the launches of `kernels-aot/golden/launcher.sh` (runs
+//! `p7-launcher` of Qwen4 and `p8-launcher` of Muse Glimmer): what the reference's launcher makes of the same options,
 //! environment, profile and cards.
 //!
 //! The reference's command line is translated into the port's. Where that
 //! works, both have to agree; where it does not, the port has to refuse the
-//! launch. [`STRICTER`] has the launches the port refuses all the same.
+//! launch. [`STRICTER`] and the lists after it have the launches the port
+//! refuses all the same.
 //!
 //! Needs `RUSTPORT_GOLDEN_DIR` and the checkpoints
 //! (`scripts/cargo-in-reference.sh` mounts them where the goldens saw them).
@@ -17,8 +18,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
+use vllm_launcher::checkpoint::Family;
 use vllm_launcher::keys::{Rule, KEYS};
-use vllm_launcher::routes::{Route, ROUTES};
+use vllm_launcher::routes::{of, Route, ROUTES};
 use vllm_launcher::{table, Cards, Options, Settings};
 use vllm_server::args::ServerArgs;
 
@@ -27,26 +29,14 @@ use vllm_server::args::ServerArgs;
 /// part of the port's message.
 const STRICTER: &[(&str, &str)] = &[
     // No effect in the reference; the port says so instead of dropping it.
-    ("set/*/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
-    ("export/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
     ("set/*/REASONING_MODE/on", "REASONING_MODE=on"),
     ("export/REASONING_MODE/on", "REASONING_MODE=on"),
-    ("option/REASONING_MODE", "REASONING_MODE=on"),
-    ("option/KV_CACHE_MIB", "KV_CACHE_MIB=4096"),
-    (
-        "line/set-unknown",
-        "NO_SUCH_KEY: the launcher has no such setting",
-    ),
     (
         "set/*/VLLM_LOGGING_LEVEL/",
         "VLLM_LOGGING_LEVEL: the launcher has no such setting",
     ),
     (
         "unset/VLLM_LOGGING_LEVEL",
-        "VLLM_LOGGING_LEVEL: the launcher has no such setting",
-    ),
-    (
-        "unset-export/VLLM_LOGGING_LEVEL",
         "VLLM_LOGGING_LEVEL: the launcher has no such setting",
     ),
     // The reference overwrites these two if they come from the environment.
@@ -60,6 +50,37 @@ const STRICTER: &[(&str, &str)] = &[
         "export/CUDA_DEVICE_ORDER/",
         "CUDA_DEVICE_ORDER=FASTEST_FIRST",
     ),
+    // Values no server starts with, or that mean something else than they say.
+    ("set/*/PORT/", "PORT="),
+    ("export/PORT/", "PORT="),
+    ("set/*/SERVICE_SCOPE/wan", "SERVICE_SCOPE=wan"),
+    ("export/SERVICE_SCOPE/wan", "SERVICE_SCOPE=wan"),
+    ("set/*/GPU_UTIL/1.5", "GPU_UTIL=1.5"),
+    ("set/*/GPU_UTIL/high", "GPU_UTIL=high"),
+    ("export/GPU_UTIL/1.5", "GPU_UTIL=1.5"),
+    ("export/GPU_UTIL/high", "GPU_UTIL=high"),
+    ("set/*/SPECULATIVE_TOKENS/", "SPECULATIVE_TOKENS="),
+    ("export/SPECULATIVE_TOKENS/", "SPECULATIVE_TOKENS="),
+    ("set/*/SKIP_MM_PROFILING/true", "SKIP_MM_PROFILING=true"),
+    ("export/SKIP_MM_PROFILING/true", "SKIP_MM_PROFILING=true"),
+];
+
+/// Those of Qwen4 only.
+const STRICTER_QWEN4: &[(&str, &str)] = &[
+    // No effect in the reference; the port says so instead of dropping it.
+    ("set/*/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
+    ("export/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
+    ("option/REASONING_MODE", "REASONING_MODE=on"),
+    ("option/KV_CACHE_MIB", "KV_CACHE_MIB=4096"),
+    (
+        "line/set-unknown",
+        "NO_SUCH_KEY: the launcher has no such setting",
+    ),
+    (
+        "unset-export/VLLM_LOGGING_LEVEL",
+        "VLLM_LOGGING_LEVEL: the launcher has no such setting",
+    ),
+    // The reference overwrites these two if they come from the environment.
     (
         "option/CUDA_DEVICE_ORDER",
         "CUDA_DEVICE_ORDER=FASTEST_FIRST",
@@ -71,10 +92,6 @@ const STRICTER: &[(&str, &str)] = &[
     ("unset/MODEL_VARIANT", "MODEL_VARIANT is not given"),
     ("unset-export/MODEL_VARIANT", "MODEL_VARIANT is not given"),
     // Values no server starts with, or that mean something else than they say.
-    ("set/*/PORT/", "PORT="),
-    ("export/PORT/", "PORT="),
-    ("set/*/SERVICE_SCOPE/wan", "SERVICE_SCOPE=wan"),
-    ("export/SERVICE_SCOPE/wan", "SERVICE_SCOPE=wan"),
     (
         "set/*/API_ALLOWED_ORIGINS/nonsense",
         "API_ALLOWED_ORIGINS=nonsense",
@@ -83,14 +100,6 @@ const STRICTER: &[(&str, &str)] = &[
         "export/API_ALLOWED_ORIGINS/nonsense",
         "API_ALLOWED_ORIGINS=nonsense",
     ),
-    ("set/*/GPU_UTIL/1.5", "GPU_UTIL=1.5"),
-    ("set/*/GPU_UTIL/high", "GPU_UTIL=high"),
-    ("export/GPU_UTIL/1.5", "GPU_UTIL=1.5"),
-    ("export/GPU_UTIL/high", "GPU_UTIL=high"),
-    ("set/*/SPECULATIVE_TOKENS/", "SPECULATIVE_TOKENS="),
-    ("export/SPECULATIVE_TOKENS/", "SPECULATIVE_TOKENS="),
-    ("set/*/SKIP_MM_PROFILING/true", "SKIP_MM_PROFILING=true"),
-    ("export/SKIP_MM_PROFILING/true", "SKIP_MM_PROFILING=true"),
     (
         "both/images-limit-json",
         "MM_IMAGE_LIMIT=3: MM_LIMIT_JSON is given, too",
@@ -103,14 +112,63 @@ const STRICTER: &[(&str, &str)] = &[
     ("draft/", "SPECULATIVE_MODEL="),
 ];
 
+/// Those of Muse Glimmer only.
+const STRICTER_MUSE: &[(&str, &str)] = &[
+    // The profile's name of the draft model is one to download.
+    (
+        "nodraft/missing",
+        "SPECULATIVE_MODEL=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+    ),
+    // Cards the port has no kernels for or has not been run on.
+    ("cards/2ti-nop2p", "no direct access"),
+    ("cards/3090+2ti", "compute capability 8.6"),
+    // No effect in the reference.
+    ("set/*/PLE_PLACEMENT/", "PLE_PLACEMENT="),
+    ("export/PLE_PLACEMENT/", "PLE_PLACEMENT="),
+    (
+        "set/*/VLLM_SM75_PREFER_HUMMING/0",
+        "VLLM_SM75_PREFER_HUMMING=0",
+    ),
+    (
+        "export/VLLM_SM75_PREFER_HUMMING/0",
+        "VLLM_SM75_PREFER_HUMMING=0",
+    ),
+    (
+        "set/*/VLLM_SPARSE_INDEXER_MAX_LOGITS_MB/",
+        "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64",
+    ),
+    (
+        "export/VLLM_SPARSE_INDEXER_MAX_LOGITS_MB/",
+        "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64",
+    ),
+    // A checkpoint of Qwen4 the server would start with.
+    ("model/qwen4", "a checkpoint of qwen4_moe"),
+];
+
 /// Launches the port runs in another way than the reference, which drops the
 /// tuning of `fast` over the blanks and commas in `GPU_DEVICES`.
 const TUNED_ALL_THE_SAME: &[&str] = &["gpus/0, 1", "gpus/0,1,", "gpus-only/0, 1", "gpus-only/0,1,"];
 
-fn golden() -> PathBuf {
+/// Launches the reference runs without the kernels of the route, because it
+/// does not look into the checkpoint for the format.
+const ON_THE_ROUTE_ALL_THE_SAME: &[&str] = &[
+    "set/*/QUANTIZATION/empty",
+    "export/QUANTIZATION/empty",
+    "unset/QUANTIZATION",
+];
+
+/// The golden run of the launches of a model.
+fn run_of(family: Family) -> &'static str {
+    match family {
+        Family::Qwen4 => "p7-launcher",
+        Family::Muse => "p8-launcher",
+    }
+}
+
+fn golden(family: Family) -> PathBuf {
     let base = std::env::var_os("RUSTPORT_GOLDEN_DIR");
     let base = base.expect("RUSTPORT_GOLDEN_DIR (run through scripts/cargo-in-reference.sh)");
-    PathBuf::from(base).join("p7-launcher/out")
+    PathBuf::from(base).join(run_of(family)).join("out")
 }
 
 fn text(value: &Value) -> &str {
@@ -144,14 +202,15 @@ fn options(case: &Value) -> Result<Options, String> {
     Options::parse(texts(&case["args"]), env)
 }
 
-fn derive(case: &Value, sets: &Value) -> Result<Settings, Vec<String>> {
+fn derive(case: &Value, sets: &Value, family: Family) -> Result<Settings, Vec<String>> {
     let options = options(case).map_err(|problem| vec![problem])?;
-    let engram: Value = serde_json::from_str(&read("engram.json")).unwrap();
-    let ram = engram["available"].as_u64();
-    assert!(ram.is_some());
+    let ram = (family == Family::Qwen4).then(|| {
+        let engram: Value = serde_json::from_str(&read(family, "engram.json")).unwrap();
+        engram["available"].as_u64().unwrap()
+    });
     Settings::derive(
         &options,
-        &golden(),
+        &golden(family),
         &cards(&sets[text(&case["cards"])]),
         ram,
     )
@@ -191,7 +250,8 @@ fn environment(docker: &[String]) -> BTreeMap<String, Option<String>> {
 /// port has no way to run it.
 type Launch = (BTreeMap<String, String>, BTreeSet<String>);
 
-fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
+fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<Launch, String> {
+    let is_muse = family == Family::Muse;
     let mut flags = flags(&texts(&case["server"]));
     let docker = texts(&case["docker"]);
     let mut env = environment(&docker);
@@ -207,13 +267,29 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
         ("--tensor-parallel-size", "2"),
         ("--generation-config", "auto"),
         ("--enable-chunked-prefill", ""),
-        ("--trust-remote-code", ""),
-        ("--kernel-config.enable_jit_warmup=false", ""),
         ("--no-enable-extensible-kv-cache", ""),
         ("--kv-cache-dtype", "fp8"),
     ];
+    if is_muse {
+        let humming =
+            r#"{"linear_backend_per_quant":{"nvfp4_w4a16":"humming","nvfp4_w4a4":"humming"}}"#;
+        // The interval counts while another request decodes.
+        fixed.extend([
+            ("--kernel-config", humming),
+            ("--prefill-schedule-interval", "4"),
+        ]);
+    } else {
+        fixed.extend([
+            ("--trust-remote-code", ""),
+            ("--kernel-config.enable_jit_warmup=false", ""),
+        ]);
+    }
     match mode.as_str() {
         "safe" => fixed.push(("--enforce-eager", "")),
+        _ if is_muse => {
+            let graphs = r#"{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1]}"#;
+            fixed.push(("--compilation-config", graphs));
+        }
         "normal" => fixed.push(("--compilation-config", r#"{"cudagraph_mode":"PIECEWISE"}"#)),
         "fast" => {
             let graphs = r#"{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}"#;
@@ -229,7 +305,9 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
         fixed.push(("--no-enable-prefix-caching", ""));
     } else {
         fixed.push(("--enable-prefix-caching", ""));
-        fixed.push(("--mamba-cache-mode", "align"));
+        if !is_muse {
+            fixed.push(("--mamba-cache-mode", "align"));
+        }
     }
     let mut take = |flag: &str| flags.remove(flag);
     for (flag, wanted) in fixed {
@@ -242,7 +320,11 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
         return Err("pipeline parallelism".into());
     }
     let config = take("--additional-config").unwrap_or_default();
-    if config != r#"{"gdn_prefill_backend":"flashqla_legacy"}"# {
+    let own = match family {
+        Family::Qwen4 => r#"{"gdn_prefill_backend":"flashqla_legacy"}"#,
+        Family::Muse => "",
+    };
+    if config != own {
         return Err(format!("--additional-config {config}"));
     }
     let route: Vec<Option<String>> = [
@@ -260,7 +342,9 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
             route_of.max_batched_tokens.to_string(),
             route_of.max_num_seqs.to_string(),
         ];
-        own.iter().eq(route.iter().flatten()) && route_of.has_nvfp4_kv() == nvfp4_kv
+        own.iter().eq(route.iter().flatten())
+            && route_of.has_nvfp4_kv() == nvfp4_kv
+            && route_of.family == family
     };
     let route = ROUTES.iter().find(is_it).ok_or(format!("{route:?}"))?;
 
@@ -284,7 +368,7 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
     } else if mode != "safe" {
         return Err(format!("{mode} without drafts"));
     }
-    if !flags.contains_key("--engram-config") {
+    if !is_muse && !flags.contains_key("--engram-config") {
         return Err("not Qwen4-35B-A3B".into());
     }
 
@@ -314,19 +398,33 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
         let is_parser = matches!(flag.as_str(), "--reasoning-parser" | "--tool-call-parser");
         let bad_level = flag == "--per-request-spec-decode-metrics"
             && !["summary", "detailed"].contains(&value.as_str());
-        if !known || (is_parser && value != "qwen4") || bad_level {
+        // What v0.3.8 takes for the tools of Muse if nobody says otherwise; it
+        // does not know their format.
+        let is_default = is_muse && value == "qwen3_xml" && !says(case, "TOOL_CALL_PARSER");
+        if !known || (is_parser && value != family.parser() && !is_default) || bad_level {
             return Err(format!("{flag} {value}"));
         }
+    }
+    if let Some(parser) = flags.get_mut("--tool-call-parser") {
+        *parser = family.parser().into();
     }
     flags.insert("--route".into(), route.name.into());
     flags.insert("--mode".into(), mode);
 
     // The variables docker_runtime.sh sets for route and mode.
-    let mut own = vec![
-        ("VLLM_SM75_PREFER_HUMMING", "1"),
-        ("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "32"),
-        ("VLLM_KV_CACHE_LAYOUT", "BLNHC"),
-    ];
+    let mut own = match family {
+        Family::Qwen4 => vec![
+            ("VLLM_SM75_PREFER_HUMMING", "1"),
+            ("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "32"),
+            ("VLLM_KV_CACHE_LAYOUT", "BLNHC"),
+        ],
+        Family::Muse => vec![
+            ("SM75_MUSE_TP2", "1"),
+            ("VLLM_USE_FLASHINFER_SAMPLER", "0"),
+            ("VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE", "67108864"),
+            ("VLLM_KV_CACHE_LAYOUT", "BLHNC"),
+        ],
+    };
     if nvfp4_kv {
         own.extend([
             ("VLLM_QWEN_AUDIT_COMPACT_KV", "1"),
@@ -334,7 +432,7 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
             ("VLLM_USE_FLASHINFER_SAMPLER", "0"),
         ]);
     }
-    if fast && !tuned_all_the_same {
+    if fast && !is_muse && !tuned_all_the_same {
         own.extend([
             ("VLLM_QWEN4_SM75_TUNING", "1"),
             ("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC", "1"),
@@ -345,8 +443,16 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
             env.remove("VLLM_QWEN4_SM75_GDN_WARPS");
         }
     }
+    // Without a draft model v0.3.8 leaves Muse the attention backend's layout;
+    // the port has one, and the results are the same.
+    let is_auto = |name: &str| {
+        is_muse && name == "VLLM_KV_CACHE_LAYOUT" && !flags.contains_key("--speculative-config")
+    };
     let settings = &case["settings"];
     for (name, wanted) in own {
+        if is_auto(name) && !env.contains_key(name) {
+            continue;
+        }
         // An exported variable goes by name; the case has its value.
         let value = match env.remove(name) {
             Some(Some(value)) => value,
@@ -376,6 +482,8 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
         }
         match (name.as_str(), value.as_deref()) {
             ("VLLM_CACHE_ROOT" | "FLASHINFER_WORKSPACE_BASE", _) => {}
+            // It is Qwen4's.
+            ("VLLM_SM75_PREFER_HUMMING", _) if is_muse => {}
             // Compared with the cards.
             ("CUDA_VISIBLE_DEVICES", _) => {}
             ("NCCL_P2P_DISABLE", Some("0")) => {}
@@ -389,6 +497,12 @@ fn translate(case: &Value, tuned_all_the_same: bool) -> Result<Launch, String> {
         }
     }
     Ok((flags, handed_on))
+}
+
+/// Whether a case gives a setting a value.
+fn says(case: &Value, name: &str) -> bool {
+    let value = from_set(case, name).or(case["env"][name].as_str().map(str::to_owned));
+    value.is_some_and(|value| !value.is_empty())
 }
 
 /// The value of `--set NAME=...` or `--name ...` in a case.
@@ -419,18 +533,28 @@ fn matches(pattern: &str, name: &str) -> bool {
     }
 }
 
-fn read(file: &str) -> String {
-    let path = golden().join(file);
+fn read(family: Family, file: &str) -> String {
+    let path = golden(family).join(file);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 #[test]
 fn launches() {
-    let sets: Value = serde_json::from_str(&read("cards.json")).unwrap();
+    replay(Family::Qwen4, STRICTER_QWEN4);
+}
+
+#[test]
+fn launches_of_muse() {
+    replay(Family::Muse, STRICTER_MUSE);
+}
+
+fn replay(family: Family, own: &[(&str, &str)]) {
+    let stricter_than = [STRICTER, own].concat();
+    let sets: Value = serde_json::from_str(&read(family, "cards.json")).unwrap();
     let (mut same, mut refused, mut stricter) = (0, 0, 0);
     let mut used = BTreeSet::new();
     let mut wrong = Vec::new();
-    let cases = read("cases.jsonl");
+    let cases = read(family, "cases.jsonl");
     let cases: Vec<Value> = cases
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -438,7 +562,7 @@ fn launches() {
     // Every case reads the headers of the checkpoint.
     let ports: Vec<_> = std::thread::scope(|scope| {
         let parts = cases.chunks(cases.len().div_ceil(8)).map(|part| {
-            let derive = |case| derive(case, &sets);
+            let derive = |case| derive(case, &sets, family);
             scope.spawn(move || part.iter().map(derive).collect::<Vec<_>>())
         });
         let parts: Vec<_> = parts.collect();
@@ -450,7 +574,7 @@ fn launches() {
         let name = text(&case["name"]);
         let tuned = TUNED_ALL_THE_SAME.contains(&name);
         let reference = match case["exit"].as_i64() {
-            Some(0) => translate(case, tuned),
+            Some(0) => translate(case, tuned, family),
             _ => Err(text(&case["stderr"]).to_owned()),
         };
         match (port, reference) {
@@ -505,9 +629,13 @@ fn launches() {
                 refused += 1;
             }
             (Err(problems), Ok(_)) => {
-                let known = STRICTER.iter().enumerate().find(|(_, (pattern, part))| {
-                    matches(pattern, name) && problems.iter().all(|problem| problem.contains(part))
-                });
+                let known = stricter_than
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (pattern, part))| {
+                        matches(pattern, name)
+                            && problems.iter().all(|problem| problem.contains(part))
+                    });
                 match known {
                     Some((at, _)) => {
                         used.insert(at);
@@ -516,15 +644,19 @@ fn launches() {
                     None => wrong.push(format!("{name}: the port refuses: {problems:?}")),
                 }
             }
+            (Ok(_), Err(_))
+                if family == Family::Muse
+                    && (ON_THE_ROUTE_ALL_THE_SAME.iter()).any(|pattern| matches(pattern, name)) => {
+            }
             (Ok(_), Err(why)) => {
                 wrong.push(format!("{name}: the port starts, the reference: {why}"))
             }
         }
     }
     println!("{same} the same, {refused} refused by both, {stricter} by the port only");
-    for (at, (pattern, _)) in STRICTER.iter().enumerate() {
+    for (at, (pattern, _)) in stricter_than.iter().enumerate() {
         if !used.contains(&at) {
-            wrong.push(format!("{pattern} is in STRICTER for nothing"));
+            wrong.push(format!("{pattern} is among the stricter ones for nothing"));
         }
     }
     assert!(
@@ -556,10 +688,18 @@ fn summary(name: &str, port: &Settings, reference: &str) -> Vec<String> {
             (what.to_owned(), if off { "off" } else { parser }.to_owned())
         };
         let same = match label.as_str() {
+            // What v0.3.8 takes for Muse if nobody says otherwise.
+            "Tool calling" if other == "auto / parser=qwen3_xml" => {
+                value == "auto / parser=muse_glimmer"
+            }
             "Reasoning default" | "Tool calling" => parser(other) == parser(&value),
             // The reference names a draft model it does not load.
             "Draft model" if port.draft.is_none() => true,
             "GPU devices" => other.replace(' ', "").trim_end_matches(',') == value,
+            // v0.3.8 names data parallelism, too.
+            "Parallel layout" => other.strip_prefix("DP1 x ").unwrap_or(other) == value,
+            // The port has one layout, with a draft model and without.
+            "KV page layout" if port.draft.is_none() && other == "auto" => true,
             _ => *other == value,
         };
         if !same {
@@ -574,7 +714,7 @@ fn summary(name: &str, port: &Settings, reference: &str) -> Vec<String> {
 /// What the recording has no case for.
 #[test]
 fn beside_the_recording() {
-    let sets: Value = serde_json::from_str(&read("cards.json")).unwrap();
+    let sets: Value = serde_json::from_str(&read(Family::Qwen4, "cards.json")).unwrap();
     let model = std::env::var("RUSTPORT_MODEL_DIR").expect("RUSTPORT_MODEL_DIR");
     let draft = std::env::var("RUSTPORT_MODEL_DIR_DRAFT").expect("RUSTPORT_MODEL_DIR_DRAFT");
     let derive_on = |sets: &Value, set: &str, model: &str, more: &[&str], env: &[(&str, &str)]| {
@@ -585,7 +725,7 @@ fn beside_the_recording() {
             .chain(more);
         let env = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
         let options = Options::parse(args.map(|arg| (*arg).to_owned()), env).unwrap();
-        Settings::derive(&options, &golden(), &cards(&sets[set]), None)
+        Settings::derive(&options, &golden(Family::Qwen4), &cards(&sets[set]), None)
     };
     let derive = |set: &str, model: &str, more: &[&str], env: &[(&str, &str)]| {
         derive_on(&sets, set, model, more, env)
@@ -605,7 +745,7 @@ fn beside_the_recording() {
     assert!(!settings.server_args().concat().contains("secret"));
 
     // The table is as large as the reference finds it.
-    let engram: Value = serde_json::from_str(&read("engram.json")).unwrap();
+    let engram: Value = serde_json::from_str(&read(Family::Qwen4, "engram.json")).unwrap();
     let tables = engram["tables"].as_object().unwrap();
     assert_eq!(tables.len(), 2);
     for (dir, bytes) in tables {
@@ -681,13 +821,21 @@ fn beside_the_recording() {
 /// Every profile the fork ships leads to its route or is refused.
 #[test]
 fn profiles() {
-    let own = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../profiles");
+    let fork = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../profiles");
+    let own = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
     let model = PathBuf::from(std::env::var_os("RUSTPORT_MODEL_DIR").expect("RUSTPORT_MODEL_DIR"));
     let int4 = std::env::var("RUSTPORT_MODEL_DIR_INT4").expect("RUSTPORT_MODEL_DIR_INT4");
     let draft = std::env::var("RUSTPORT_MODEL_DIR_DRAFT").expect("RUSTPORT_MODEL_DIR_DRAFT");
-    let sets: Value = serde_json::from_str(&read("cards.json")).unwrap();
+    let muse = std::env::var("RUSTPORT_MODEL_DIR_MUSE").expect("RUSTPORT_MODEL_DIR_MUSE");
+    let sets: Value = serde_json::from_str(&read(Family::Qwen4, "cards.json")).unwrap();
     let cards = cards(&sets["2ti"]);
-    for (dir, count) in [(golden().join("profiles"), 76), (own, 82)] {
+    let golden = golden(Family::Qwen4).join("profiles");
+    let of_qwen4 = Some(Family::Qwen4);
+    for (dir, count, family) in [
+        (golden, 76, of_qwen4),
+        (fork, 82, of_qwen4),
+        (own, 1, Some(Family::Muse)),
+    ] {
         let mut files = Vec::new();
         let mut dirs = vec![dir.clone()];
         while let Some(dir) = dirs.pop() {
@@ -704,10 +852,10 @@ fn profiles() {
         let mut found = BTreeSet::new();
         for file in files {
             let name = file.strip_prefix(&dir).unwrap().to_str().unwrap();
-            let model = if name.contains("/int4/") {
-                &int4
-            } else {
-                model.to_str().unwrap()
+            let model = match family {
+                Some(Family::Muse) => &muse,
+                _ if name.contains("/int4/") => &int4,
+                _ => model.to_str().unwrap(),
             };
             let args = [
                 ["--profile-dir", dir.to_str().unwrap()],
@@ -717,7 +865,7 @@ fn profiles() {
             ];
             let args = args.concat().into_iter().map(str::to_owned);
             let options = Options::parse(args, []).unwrap();
-            match Settings::derive(&options, &golden(), &cards, None) {
+            match Settings::derive(&options, Path::new(""), &cards, None) {
                 Ok(settings) => {
                     assert_eq!(settings.route.profile, name);
                     found.insert(settings.route.name);
@@ -725,7 +873,7 @@ fn profiles() {
                 Err(problems) => println!("{name}: {}", problems[0].lines().next().unwrap()),
             }
         }
-        assert_eq!(found.len(), ROUTES.len(), "{found:?}");
+        assert_eq!(found.len(), of(family).count(), "{found:?}");
     }
 }
 

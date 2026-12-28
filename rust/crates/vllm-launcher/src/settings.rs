@@ -13,18 +13,15 @@ use std::str::FromStr;
 use serde_json::{json, Value};
 
 use crate::cards::{Card, Cards};
-use crate::checkpoint::{self, Checkpoint};
+use crate::checkpoint::{self, Checkpoint, Family};
 use crate::keys::{Rule, KEYS};
 use crate::options::{on_or_off, Given, Options};
 use crate::profile;
-use crate::routes::{Route, ROUTES};
+use crate::routes::{self, Route, ROUTES};
 use crate::table;
 
 /// `MODE`, with the names the server has for it.
 pub const MODES: [&str; 4] = ["safe", "normal", "fast", "aggressive"];
-
-/// The parser of the model, for reasoning and for tools.
-const PARSER: &str = "qwen4";
 
 /// Tokens the draft model proposes.
 const DRAFTS: &str = "7";
@@ -176,6 +173,21 @@ impl Values<'_> {
         Some(std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned()))
     }
 
+    /// The draft model's directory. A relative name that is no directory here
+    /// may be one beside the checkpoint's: `resolve_relative_speculative_model`
+    /// of v0.3.8, whose profiles name the draft model.
+    fn draft_directory(&self) -> Option<PathBuf> {
+        let name = Path::new(self.text("SPECULATIVE_MODEL")?);
+        if name.is_relative() && !name.is_dir() {
+            let checkpoint = self.directory("MODEL_DIR");
+            let beside = checkpoint.and_then(|dir| Some(dir.parent()?.join(name)));
+            if let Some(dir) = beside.filter(|dir| dir.is_dir()) {
+                return Some(dir);
+            }
+        }
+        self.directory("SPECULATIVE_MODEL")
+    }
+
     /// The text in force; not one that `fits`: a problem.
     fn checked(&mut self, name: &str, wanted: &str, fits: impl Fn(&str) -> bool) -> String {
         let value = self.text(name).unwrap_or_default().to_owned();
@@ -194,10 +206,11 @@ fn is_count(text: &str) -> bool {
     text.parse::<u64>().is_ok_and(|n| n > 0) && !text.starts_with(['0', '+'])
 }
 
-/// The directory with the profiles.
-pub fn profile_dir(options: &Options, home: &Path) -> PathBuf {
+/// The directories with the profiles: the reference's and the port's own.
+pub fn profile_dirs(options: &Options, home: &Path) -> Vec<PathBuf> {
     let given = options.value("PROFILE_DIR").filter(|dir| !dir.is_empty());
-    given.map_or_else(|| home.join("profiles"), PathBuf::from)
+    let own = || vec![home.join("profiles"), home.join("rust/profiles")];
+    given.map_or_else(own, |dir| vec![PathBuf::from(dir)])
 }
 
 impl Settings {
@@ -213,7 +226,7 @@ impl Settings {
         let one = |problem: String| vec![problem];
         let given = |name: &str| options.value(name).filter(|value| !value.is_empty());
 
-        let profile_dir = profile_dir(options, home);
+        let profile_dirs = profile_dirs(options, home);
         let (name, file) = match (given("PROFILE_FILE"), given("PROFILE")) {
             (Some(file), _) => {
                 let path = PathBuf::from(file);
@@ -223,7 +236,7 @@ impl Settings {
                 (file.to_owned(), Some(path))
             }
             (None, Some(name)) => {
-                let file = profile::resolve(&profile_dir, name).map_err(one)?;
+                let file = profile::resolve(&profile_dirs, name).map_err(one)?;
                 (name.to_owned(), Some(file))
             }
             (None, None) => (String::new(), None),
@@ -239,17 +252,19 @@ impl Settings {
         };
 
         // Another model: nothing else the profile says matters then.
-        if let Some(family) = values.text("MODEL_FAMILY") {
-            if family != checkpoint::FAMILY {
-                values.problem(
-                    "MODEL_FAMILY",
-                    "the port runs Qwen4-35B-A3B (qwen4_moe) only",
-                );
-                return Err(values.problems);
-            }
+        let named = values.text("MODEL_FAMILY").map(|name| {
+            let is_it = |family: &Family| family.name() == name;
+            Family::ALL.into_iter().find(is_it)
+        });
+        if named == Some(None) {
+            let why = format!("the port runs {} only", Family::all());
+            values.problem("MODEL_FAMILY", &why);
+            return Err(values.problems);
         }
+        let named = named.flatten();
         let model_dir = values.directory("MODEL_DIR");
-        let checkpoint = model_dir.as_deref().and_then(|dir| values.checkpoint(dir));
+        let checkpoint = (model_dir.as_deref()).and_then(|dir| values.checkpoint(dir, named));
+        let family = named.or(checkpoint.as_ref().and_then(|c| c.family));
         if model_dir.is_none() {
             let missing = "MODEL_DIR is required: the directory of the checkpoint";
             values.problems.push(missing.into());
@@ -257,17 +272,17 @@ impl Settings {
         // Nothing chosen yet: that says more than all the values missing.
         let mut of_route = ROUTES[0].values().into_iter();
         if name.is_empty() && of_route.all(|(name, _)| values.text(name).is_none()) {
-            let known = ROUTES
+            let known: String = routes::of(family)
                 .map(|route| format!("\n  {}", route.profile))
-                .concat();
+                .collect();
             values
                 .problems
                 .push(format!("PROFILE is required, one of{known}"));
             return Err(values.problems);
         }
         let cards = values.cards(cards);
-        let route = values.route(checkpoint.as_ref());
-        values.rules();
+        let route = values.route(checkpoint.as_ref(), family);
+        values.rules(family);
 
         let mode = values.mode();
         let draft = values.draft();
@@ -275,20 +290,28 @@ impl Settings {
         values.prefix_caching(route);
         let nvfp4_kv = route.is_some_and(Route::has_nvfp4_kv);
         let (media_limits, processor_kwargs, skip_mm_profiling) = values.images(nvfp4_kv);
-        let (reasoning_parser, tool_parser, auto_tool_choice) = values.parsers();
+        let (reasoning_parser, tool_parser, auto_tool_choice) = values.parsers(family);
         let ple_placement = values.checked("PLE_PLACEMENT", "auto, ssd or ram", |value| {
             matches!(value, "auto" | "ssd" | "ram")
         });
+        if family == Some(Family::Muse) && matches!(ple_placement.as_str(), "ssd" | "ram") {
+            values.problem("PLE_PLACEMENT", "this model has no N-gram table");
+        }
 
         let port = values.number("PORT", 8000, "not a port", |port| port > 0);
         let scope = values.checked("SERVICE_SCOPE", "local or lan", |value| {
             matches!(value, "local" | "lan")
         });
-        let allowed_origins = values.checked(
+        let mut allowed_origins = values.checked(
             "API_ALLOWED_ORIGINS",
             "not a JSON array of texts",
             |value| serde_json::from_str::<Vec<String>>(value).is_ok(),
         );
+        // `effective_api_allowed_origins` of v0.3.8; v0.3.5-post8, which the
+        // routes of Qwen4 follow, leaves it to the server.
+        if allowed_origins.is_empty() && family == Some(Family::Muse) {
+            allowed_origins = if scope == "lan" { r#"["*"]"# } else { "[]" }.into();
+        }
         let gpu_util = values.checked("GPU_UTIL", "more than 0 and at most 1", |value| {
             value
                 .parse()
@@ -350,8 +373,10 @@ impl Settings {
                 allowed_origins,
                 // `default_gpu_util`.
                 gpu_util: or(gpu_util, "0.90"),
-                // `apply_speculative_runtime_defaults`.
+                // `apply_speculative_runtime_defaults`; for Muse Glimmer
+                // `DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD` of v0.3.8.
                 long_prefill_token_threshold: match threshold.as_str() {
+                    "" if route.family == Family::Muse => "128".into(),
                     "" if draft.is_some() && several && by_default => "2560".into(),
                     _ => threshold,
                 },
@@ -421,10 +446,10 @@ impl Settings {
         give("--model", &self.model_dir.to_string_lossy());
         give("--served-model-name", &self.served_name);
         give("--gpu-memory-utilization", &self.gpu_util);
-        let engram = if self.table_in_ram {
-            r#"{"cpu_offload":true,"disk_offload":false}"#
-        } else {
-            r#"{"disk_offload":true}"#
+        let engram = match (self.route.family, self.table_in_ram) {
+            (Family::Qwen4, true) => r#"{"cpu_offload":true,"disk_offload":false}"#,
+            (Family::Qwen4, false) => r#"{"disk_offload":true}"#,
+            (Family::Muse, _) => "",
         };
         give("--engram-config", engram);
         give("--allowed-origins", &self.allowed_origins);
@@ -432,12 +457,13 @@ impl Settings {
             "--long-prefill-token-threshold",
             &self.long_prefill_token_threshold,
         );
+        let parser = self.route.family.parser();
         if self.reasoning_parser {
-            give("--reasoning-parser", PARSER);
+            give("--reasoning-parser", parser);
         }
         give("--default-chat-template-kwargs", &self.chat_template_kwargs);
         if self.tool_parser {
-            give("--tool-call-parser", PARSER);
+            give("--tool-call-parser", parser);
         }
         give("--limit-mm-per-prompt", &self.media_limits);
         give("--mm-processor-kwargs", &self.processor_kwargs);
@@ -478,19 +504,26 @@ impl Draft {
 }
 
 impl Values<'_> {
-    /// The checkpoint's kind, if it is one of the port's model.
-    fn checkpoint(&mut self, dir: &Path) -> Option<Checkpoint> {
+    /// The checkpoint's kind, if it is one of the port's models and the one
+    /// that is `named`.
+    fn checkpoint(&mut self, dir: &Path, named: Option<Family>) -> Option<Checkpoint> {
         if !dir.is_dir() {
             self.problem("MODEL_DIR", "no such directory");
             return None;
         }
         match Checkpoint::read(dir) {
-            Ok(checkpoint) if checkpoint.family == checkpoint::FAMILY => Some(checkpoint),
             Ok(checkpoint) => {
-                let why = format!(
-                    "a checkpoint of {}; the port runs Qwen4-35B-A3B (qwen4_moe) only",
-                    checkpoint.family
-                );
+                let model = &checkpoint.model;
+                let why = match (checkpoint.family, named) {
+                    (None, _) => format!(
+                        "a checkpoint of {model}; the port runs {} only",
+                        Family::all()
+                    ),
+                    (Some(own), Some(named)) if own != named => {
+                        format!("a checkpoint of {model}, MODEL_FAMILY is {}", named.name())
+                    }
+                    _ => return Some(checkpoint),
+                };
                 self.problem("MODEL_DIR", &why);
                 None
             }
@@ -566,7 +599,11 @@ impl Values<'_> {
     }
 
     /// The route with the values in force.
-    fn route(&mut self, checkpoint: Option<&Checkpoint>) -> Option<&'static Route> {
+    fn route(
+        &mut self,
+        checkpoint: Option<&Checkpoint>,
+        family: Option<Family>,
+    ) -> Option<&'static Route> {
         let of_checkpoint = checkpoint
             .map(|c| c.quantization.clone())
             .unwrap_or_default();
@@ -584,21 +621,23 @@ impl Values<'_> {
             let mut values = route.values().into_iter();
             values.all(|(name, wanted)| value(name) == wanted)
         };
-        let Some(route) = ROUTES.iter().find(fits) else {
+        let Some(route) = routes::of(family).find(fits) else {
             let values = ROUTES[0]
                 .values()
                 .map(|(name, _)| match value(name).as_str() {
                     "" => format!("{name} is not given"),
                     value => format!("{name}={value}"),
                 });
-            let known = ROUTES.map(|route| {
-                let values = route.values().map(|(_, value)| value).join(" ");
-                format!("\n  {values}  {}", route.profile)
-            });
+            let known: String = routes::of(family)
+                .map(|route| {
+                    let values = route.values().map(|(_, value)| value).join(" ");
+                    format!("\n  {values}  {}", route.profile)
+                })
+                .collect();
             self.problems.push(format!(
                 "{}: the port has no kernels for this; it has them for (in this order){}",
                 values.join(", "),
-                known.concat()
+                known
             ));
             return None;
         };
@@ -617,12 +656,17 @@ impl Values<'_> {
     }
 
     /// The settings with one value or none.
-    fn rules(&mut self) {
+    fn rules(&mut self, family: Option<Family>) {
         for key in KEYS {
             let Some(value) = self.text(key.name) else {
                 continue;
             };
-            match key.rule {
+            let layout = family.filter(|_| key.name == "VLLM_KV_CACHE_LAYOUT");
+            let rule = match (key.rule, layout) {
+                (Rule::Only(_, why), Some(family)) => Rule::Only(family.kv_page_layout(), why),
+                (rule, _) => rule,
+            };
+            match rule {
                 Rule::Only(only, why) if value != only => {
                     self.problem(key.name, &format!("{why} ({only})"));
                 }
@@ -677,7 +721,7 @@ impl Values<'_> {
                 |level| matches!(level, "none" | "summary" | "detailed"),
             ),
         };
-        let Some(dir) = self.directory("SPECULATIVE_MODEL") else {
+        let Some(dir) = self.draft_directory() else {
             let missing = "SPECULATIVE_MODEL is required: the directory of the DFlash2 draft model";
             self.problems.push(missing.into());
             return None;
@@ -735,10 +779,15 @@ impl Values<'_> {
         if on == nvfp4_kv {
             self.problem("ENABLE_PREFIX_CACHING", "KV_CACHE_DTYPE decides this");
         }
-        let only = if nvfp4_kv { "" } else { "align" };
+        let has_states = route.family == Family::Qwen4 && !nvfp4_kv;
+        let only = if has_states { "align" } else { "" };
         let mode = self.get("MAMBA_CACHE_MODE");
         if mode.is_some_and(|mode| mode != only) {
-            self.problem("MAMBA_CACHE_MODE", "prefix caching decides this");
+            let why = match route.family {
+                Family::Qwen4 => "prefix caching decides this",
+                Family::Muse => "this model has no Mamba states",
+            };
+            self.problem("MAMBA_CACHE_MODE", why);
         }
     }
 
@@ -779,22 +828,24 @@ impl Values<'_> {
     }
 
     /// `REASONING_PARSER`, `TOOL_CALL_PARSER`, `ENABLE_AUTO_TOOL_CHOICE`.
-    fn parsers(&mut self) -> (bool, bool, bool) {
+    fn parsers(&mut self, family: Option<Family>) -> (bool, bool, bool) {
+        let own = family.unwrap_or(Family::Qwen4).parser();
         let reasoning = match self.get("REASONING_PARSER") {
-            None | Some(PARSER) => true,
+            None => true,
+            Some(parser) if parser == own => true,
             Some("" | "off" | "none" | "disabled" | "disable") => false,
             Some(_) => {
-                self.problem("REASONING_PARSER", "qwen4 or off");
+                self.problem("REASONING_PARSER", &format!("{own} or off"));
                 false
             }
         };
         let auto = self.on("ENABLE_AUTO_TOOL_CHOICE", false);
         let tools = match self.get("TOOL_CALL_PARSER") {
             None => auto,
-            Some(PARSER) => true,
+            Some(parser) if parser == own => true,
             Some("") if !auto => false,
             Some(_) => {
-                self.problem("TOOL_CALL_PARSER", "qwen4");
+                self.problem("TOOL_CALL_PARSER", own);
                 false
             }
         };

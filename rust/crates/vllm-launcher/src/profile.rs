@@ -2,7 +2,8 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Route profiles: files of `KEY=VALUE` lines below `profiles/`
+//! Route profiles: files of `KEY=VALUE` lines below `profiles/`, the port's own
+//! below `rust/profiles/`
 //! (`resolve_profile_file`, `validate_profile_keys_for_launcher`,
 //! `read_profile_value`).
 
@@ -27,8 +28,8 @@ const RENAMED: [(&str, &str); 3] = [
     ),
 ];
 
-/// The file of `PROFILE` below `dir`, with or without `.env`.
-pub fn resolve(dir: &Path, name: &str) -> Result<PathBuf, String> {
+/// The file of `PROFILE` below one of `dirs`, with or without `.env`.
+pub fn resolve(dirs: &[PathBuf], name: &str) -> Result<PathBuf, String> {
     let bare = name.strip_suffix(".env").unwrap_or(name);
     let renamed = RENAMED.iter().find(|(old, _)| *old == bare);
     let candidates = [
@@ -36,10 +37,19 @@ pub fn resolve(dir: &Path, name: &str) -> Result<PathBuf, String> {
         Some(format!("{bare}.env")),
         renamed.map(|(_, new)| format!("{new}.env")),
     ];
-    let mut files = candidates.into_iter().flatten().map(|name| dir.join(name));
+    let candidates: Vec<String> = candidates.into_iter().flatten().collect();
+    let mut files = dirs
+        .iter()
+        .flat_map(|dir| candidates.iter().map(move |name| dir.join(name)));
     files
         .find(|file| file.is_file())
-        .ok_or_else(|| format!("Profile not found: {name} (below {})", dir.display()))
+        .ok_or_else(|| format!("Profile not found: {name} (below {})", shown(dirs)))
+}
+
+/// Directories in a message.
+pub fn shown(dirs: &[PathBuf]) -> String {
+    let dirs: Vec<String> = dirs.iter().map(|dir| dir.display().to_string()).collect();
+    dirs.join(" or ")
 }
 
 /// The settings of a profile. A line that is no setting is refused; the

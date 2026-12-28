@@ -4,12 +4,16 @@
 
 //! The routes the port has kernels for, by the values of their profiles.
 
+use crate::checkpoint::Family;
+
 /// A route of `rustport-server` and the values that lead to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
     /// `--route` of the server.
     pub name: &'static str,
-    /// The profile below `profiles/`.
+    pub family: Family,
+    /// The profile below `profiles/`, or below `rust/profiles/` if the
+    /// reference has none.
     pub profile: &'static str,
     pub model_variant: &'static str,
     pub quantization: &'static str,
@@ -23,6 +27,7 @@ pub struct Route {
 
 const FP8_KV_1X: Route = Route {
     name: "fp8kv1x",
+    family: Family::Qwen4,
     profile: "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env",
     model_variant: "nvfp4",
     quantization: "modelopt_mixed",
@@ -33,7 +38,7 @@ const FP8_KV_1X: Route = Route {
     limits: "",
 };
 
-pub const ROUTES: [Route; 6] = [
+pub const ROUTES: [Route; 7] = [
     FP8_KV_1X,
     Route {
         name: "fp8kv2x",
@@ -74,7 +79,20 @@ pub const ROUTES: [Route; 6] = [
         max_batched_tokens: 2048,
         ..FP8_KV_1X
     },
+    Route {
+        name: "muse",
+        family: Family::Muse,
+        profile: "muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env",
+        max_batched_tokens: 2048,
+        ..FP8_KV_1X
+    },
 ];
+
+/// The routes of a model, or all.
+pub fn of(family: Option<Family>) -> impl Iterator<Item = &'static Route> {
+    let is_it = move |route: &&Route| family.is_none() || family == Some(route.family);
+    ROUTES.iter().filter(is_it)
+}
 
 impl Route {
     /// The values a route is found by, with their settings' names.

@@ -9,10 +9,10 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::checkpoint::{is_dflash2, Checkpoint, FAMILY};
+use crate::checkpoint::{is_dflash2, Checkpoint};
 use crate::options::{Given, Options};
 use crate::profile;
-use crate::routes::{Route, ROUTES};
+use crate::routes::{self, Route};
 use crate::settings::MODES;
 
 /// Whoever answers.
@@ -97,22 +97,25 @@ impl<R: BufRead, W: Write> Dialog<R, W> {
 
     /// Asks for the four and puts the answers into `options`. Offered are
     /// the port's profiles that fit the checkpoint, and their modes.
-    pub fn settings(&mut self, options: &mut Options, profiles: &Path) -> Result<(), String> {
+    pub fn settings(&mut self, options: &mut Options, profiles: &[PathBuf]) -> Result<(), String> {
         let given = |options: &Options, name: &str| options.value(name).unwrap_or("").to_owned();
         let checkpoint = |dir: &Path| {
             let found = Checkpoint::read(dir)?;
-            let fits = ROUTES.iter().any(|r| r.quantization == found.quantization);
-            if found.family != FAMILY || !fits {
-                return Err(format!(
-                    "{}: not a checkpoint of Qwen4-35B-A3B in NVFP4 or INT4",
+            let fits = |r: &Route| r.quantization == found.quantization;
+            match found.family {
+                Some(family) if routes::of(Some(family)).any(fits) => {
+                    Ok((family, found.quantization))
+                }
+                _ => Err(format!(
+                    "{}: not a checkpoint of Qwen4-35B-A3B in NVFP4 or INT4 \
+                     or of Muse Glimmer 1.5 30B in NVFP4",
                     dir.display()
-                ));
+                )),
             }
-            Ok(found.quantization)
         };
         let default = given(options, "MODEL_DIR");
         let question = "Directory of the checkpoint";
-        let (model_dir, quantization) = self.directory(question, &default, checkpoint)?;
+        let (model_dir, (family, quantization)) = self.directory(question, &default, checkpoint)?;
 
         // Nothing but `safe` runs without it.
         let none = |dir: &Path| dir == Path::new("-");
@@ -129,11 +132,11 @@ impl<R: BufRead, W: Write> Dialog<R, W> {
                 && (drafts || !route.has_nvfp4_kv())
                 && profile::resolve(profiles, route.profile).is_ok()
         };
-        let routes: Vec<&Route> = ROUTES.iter().filter(is_offered).collect();
+        let routes: Vec<&Route> = routes::of(Some(family)).filter(is_offered).collect();
         if routes.is_empty() {
             return Err(format!(
                 "no profile for this checkpoint below {}",
-                profiles.display()
+                profile::shown(profiles)
             ));
         }
         let choices: Vec<String> = routes.iter().map(|r| described(r, drafts)).collect();
@@ -194,6 +197,7 @@ fn described(route: &Route, drafts: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::ROUTES;
     use std::fs;
 
     struct Dirs(PathBuf);
@@ -209,6 +213,8 @@ mod tests {
             let nvfp4 = r#"{"model_type": "qwen4_moe",
                 "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"}}"#;
             write("nvfp4/config.json", nvfp4);
+            let muse = nvfp4.replace("qwen4_moe", "muse_glimmer");
+            write("muse/config.json", &muse);
             write("other/config.json", r#"{"model_type": "llama"}"#);
             let draft = r#"{"architectures": ["DFlash2DraftModel"]}"#;
             write("draft/config.json", draft);
@@ -225,7 +231,7 @@ mod tests {
                 input: answers.as_bytes(),
                 output: Vec::new(),
             };
-            let done = dialog.settings(options, &self.0.join("profiles"));
+            let done = dialog.settings(options, &[self.0.join("profiles")]);
             (done, String::from_utf8(dialog.output).unwrap())
         }
     }
@@ -255,7 +261,19 @@ mod tests {
         // INT4 needs another checkpoint.
         assert!(screen.contains("5) 2xT10/qwen4-35b-a3b/nvfp4"), "{screen}");
         assert!(!screen.contains("int4"), "{screen}");
+        assert!(!screen.contains("6) "), "{screen}");
         assert!(screen.contains("not on 2 x 2080 Ti"), "{screen}");
+    }
+
+    #[test]
+    fn each_model_has_its_profiles() {
+        let dirs = Dirs::new("guided-muse");
+        let mut options = Options::default();
+        let (done, screen) = dirs.ask(&mut options, "TOP/muse\nTOP/draft\n1\n\n");
+        done.unwrap();
+        let profile = options.value("PROFILE").unwrap();
+        assert!(profile.starts_with("muse15-30b/"), "{profile}");
+        assert!(!screen.contains("qwen4"), "{screen}");
     }
 
     #[test]

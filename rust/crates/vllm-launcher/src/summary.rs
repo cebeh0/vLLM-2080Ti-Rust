@@ -8,6 +8,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use crate::checkpoint::Family;
 use crate::settings::Settings;
 
 fn last(path: &Path) -> String {
@@ -49,7 +50,8 @@ impl Settings {
             Ok(Some(false)) => "thinking off",
             Ok(None) => "custom kwargs",
         };
-        let parser = |on: bool| if on { "qwen4" } else { "off" };
+        let family = route.family;
+        let parser = |on: bool| if on { family.parser() } else { "off" };
         let on = |on: bool, yes: &str, no: &str| if on { yes } else { no }.to_owned();
         // The names only: one of them is the API key.
         let variables: Vec<&str> = self.environment.iter().map(|(name, _)| *name).collect();
@@ -67,7 +69,7 @@ impl Settings {
             ("Parallel layout", "TP2 x PP1".into()),
             ("TP/PP rank layout", format!("TP0=[{devices}]")),
             ("KV precision", route.kv_cache_dtype.into()),
-            ("KV page layout", "BLNHC".into()),
+            ("KV page layout", family.kv_page_layout().into()),
             (
                 "Prefix cache",
                 on(route.has_nvfp4_kv(), "disabled", "enabled"),
@@ -124,7 +126,10 @@ impl Settings {
             ("Variables handed on", or(&variables.join(", "), "none")),
         ];
         let mut text = String::from("Launch summary:\n");
-        for (name, value) in lines {
+        // Muse Glimmer has neither.
+        let of_qwen4 = ["PLE placement", "Mamba cache mode"];
+        let shown = |name: &str| family == Family::Qwen4 || !of_qwen4.contains(&name);
+        for (name, value) in lines.into_iter().filter(|(name, _)| shown(name)) {
             let _ = writeln!(text, "  {:<21} {value}", format!("{name}:"));
         }
         for note in &self.notes {

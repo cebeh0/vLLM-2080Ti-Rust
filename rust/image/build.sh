@@ -4,7 +4,7 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
 # Builds the runtime image rustport:VERSION: the server with its libraries and
-# the kernels of the six routes, without Python. Everything comes from the
+# the kernels of the seven routes, without Python. Everything comes from the
 # reference image and from this build; nothing is downloaded.
 #
 #   build.sh [KERNELS]
@@ -27,7 +27,7 @@ reference=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
 toolchain=${RUSTPORT_TOOLCHAIN:-$HOME/rustport/toolchain}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$workspace/Cargo.toml" | head -n 1)
 out=$workspace/target/image
-routes=(fp8kv1x fp8kv2x fp8kv3x fp8kv4x int4align nvfp4kv)
+routes=(fp8kv1x fp8kv2x fp8kv3x fp8kv4x int4align nvfp4kv muse)
 
 mounts=()
 for route in "${routes[@]}"; do

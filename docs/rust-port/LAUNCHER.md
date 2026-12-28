@@ -3,7 +3,7 @@
 
 # The launcher of the port
 
-`rustport-launcher` takes the settings of the reference's `launcher.sh` under their names, reads the same files in `profiles/`, starts `rustport-server` in the runtime image and returns when it answers. It needs Docker with the NVIDIA runtime and `nvidia-smi`, but neither Python nor libtorch.
+`rustport-launcher` takes the settings of the reference's `launcher.sh` under their names, reads the same files in `profiles/` and the port's own in `rust/profiles/`, starts `rustport-server` in the runtime image and returns when it answers. It needs Docker with the NVIDIA runtime and `nvidia-smi`, but neither Python nor libtorch.
 
 ```bash
 # The launcher and the image, once. It is linked statically and runs on the host.
@@ -63,7 +63,7 @@ The sensors are read only while a page is open, at most twice a second for all p
 
 ## The profiles it accepts
 
-A profile is found by its values, not by its name; a copy works. The port has kernels for these six:
+A profile is found by its values, not by its name; a copy works. The port has kernels for these seven:
 
 | Profile | `--route` of the server |
 |---|---|
@@ -73,8 +73,27 @@ A profile is found by its values, not by its name; a copy works. The port has ke
 | `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image` | `fp8kv4x` |
 | `2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image` | `int4align` |
 | `2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image` | `nvfp4kv`, only `fast` with drafts |
+| `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | `muse` |
 
-Which of them start on 2 × 2080 Ti, and what is measured, is in [STATUS.md](STATUS.md).
+The last one is for Muse Glimmer 1.5 30B and lies in `rust/profiles/`; the others are for Qwen4-35B-A3B. Which of them start on 2 × 2080 Ti, and what is measured, is in [STATUS.md](STATUS.md).
+
+## The two models
+
+The launcher follows the reference of each model: for Qwen4 the `launcher.sh` of `v0.3.5-post8`, for Muse the one of `v0.3.8`. It reads from the checkpoint which model it is; `MODEL_FAMILY` and the profile have to fit. They differ in this:
+
+| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+|---|---|---|
+| Parser for reasoning and tools | `qwen4` | `muse_glimmer` |
+| `API_ALLOWED_ORIGINS` without a value | `["*"]` | `[]`, with `SERVICE_SCOPE=lan` `["*"]` |
+| `LONG_PREFILL_TOKEN_THRESHOLD` without a value | 2560 with drafts and several requests, else none | 128 |
+| `VLLM_KV_CACHE_LAYOUT` | `BLNHC` | `BLHNC` |
+| `PLE_PLACEMENT` | `auto`, `ssd`, `ram` | only `auto`: the model has no N-gram table |
+| `MAMBA_CACHE_MODE` | `align` with prefix caching | none: the model has no Mamba states |
+
+For Muse the port differs from the reference on purpose in two places:
+
+- **Tool calling:** `ENABLE_AUTO_TOOL_CHOICE=1` alone takes the parser `muse_glimmer`. The reference takes `qwen3_xml`, which is not the format of this model.
+- **Without `QUANTIZATION`** the port reads the format from the checkpoint and runs the route. The reference then starts without the route's kernels.
 
 ## Settings
 
@@ -85,10 +104,10 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | Setting | Values | Default | Given as |
 |---|---|---|---|
 | `MODEL_DIR` | the directory of the checkpoint | required | option |
-| `SPECULATIVE_MODEL` | the directory of the DFlash2 draft model | required with `SPECULATIVE_METHOD=dflash` | option |
+| `SPECULATIVE_MODEL` | the directory of the DFlash2 draft model; a relative name may be one next to `MODEL_DIR` | required with `SPECULATIVE_METHOD=dflash` | option, profile |
 | `PROFILE` | a file below `PROFILE_DIR`, with or without `.env` | required | option |
 | `PROFILE_FILE` | any other profile file; goes before `PROFILE` | none | option |
-| `PROFILE_DIR` | where the profiles are | `profiles/` next to the program or above it | option |
+| `PROFILE_DIR` | where the profiles are | `profiles/` and `rust/profiles/` next to the program or above it | option |
 | `MODE` | `fast`, `normal`, `aggressive`, `safe`; `stable` means `safe`, `speed` means `normal` | `fast` | option, profile |
 | `GPU_DEVICES` | two cards as `nvidia-smi` counts them, `0,1` | the first two 2080 Ti, else `CUDA_VISIBLE_DEVICES`, else `0,1` | option |
 | `CUDA_VISIBLE_DEVICES` | read only without `GPU_DEVICES` and without two 2080 Ti | none | option |
@@ -96,8 +115,8 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `SERVED_NAME` | the model's name in the API | the name of `MODEL_DIR` | option |
 | `PORT` | 1 to 65535 | `8000` | option |
 | `SERVICE_SCOPE` | `local` answers this machine, `lan` others, too | `local` | option |
-| `API_ALLOWED_ORIGINS` | JSON array for CORS | `["*"]` (the server's) | option |
-| `MODEL_FAMILY` | `qwen4_moe` | from the profile | option, profile |
+| `API_ALLOWED_ORIGINS` | JSON array for CORS | as the model has it | option |
+| `MODEL_FAMILY` | `qwen4_moe`, `muse_glimmer` | from the profile, else the checkpoint's | option, profile |
 | `MODEL_VARIANT` | as in the profile | from the profile | option, profile |
 | `QUANTIZATION` | as in the profile | from the profile, else the checkpoint's | option, profile |
 | `KV_CACHE_DTYPE` | as in the profile | from the profile | option, profile |
@@ -105,24 +124,24 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `MAX_BATCHED_TOKENS` | as in the profile: the kernels are built for it | from the profile, else 2048 | option, profile |
 | `MAX_NUM_SEQS` | as in the profile: the kernels are built for it | from the profile, else 1 | option, profile |
 | `GPU_UTIL` | share of each card's memory, more than 0 and at most 1 | from the profile, else 0.90 | option, profile |
-| `LONG_PREFILL_TOKEN_THRESHOLD` | tokens of a prompt per step | 2560 with drafts and several requests, else none | option, profile |
+| `LONG_PREFILL_TOKEN_THRESHOLD` | tokens of a prompt per step while other requests run or wait | as the model has it | option, profile |
 | `SPECULATIVE_METHOD` | `dflash` (or `dflash2`), `none`; without drafts only `safe` | from the profile | option, profile |
 | `SPECULATIVE_TOKENS` | `7` | `7` | option, profile |
 | `SPECULATIVE_DRAFT_SAMPLE_METHOD` | `greedy` | `greedy` | option, profile |
 | `PER_REQUEST_SPEC_DECODE_METRICS` | `none`, `summary`, `detailed` | `detailed` | option |
-| `PLE_PLACEMENT` | where the N-gram table of the checkpoint (19 GiB) lies: `ssd` reads its rows from the file, `ram` holds it in memory, `auto` takes `ram` if 32 GiB then remain available | `auto` | option |
+| `PLE_PLACEMENT` | Qwen4: where the N-gram table of the checkpoint (19 GiB) lies: `ssd` reads its rows from the file, `ram` holds it in memory, `auto` takes `ram` if 32 GiB then remain available | `auto` | option |
 | `MESSAGE_TYPE` | `text+image` | from the profile | option, profile |
 | `MM_IMAGE_LIMIT` | images per request | 64, with NVFP4 KV 4 | option |
 | `MM_LIMIT_JSON` | the limits as JSON; instead of `MM_IMAGE_LIMIT` | none | option |
 | `MM_PROCESSOR_KWARGS` | JSON for the image processor; fixed with NVFP4 KV | from the profile | option, profile |
 | `SKIP_MM_PROFILING` | `1` leaves the vision tower out of the memory profile; fixed with NVFP4 KV | `0`, with NVFP4 KV `1` | `--set` |
-| `REASONING_PARSER` | `qwen4`, `off` | `qwen4` | option |
+| `REASONING_PARSER` | the model's, `off` | the model's | option |
 | `DEFAULT_CHAT_TEMPLATE_KWARGS` | JSON, for example `{"enable_thinking":false}` | none | option |
 | `ENABLE_AUTO_TOOL_CHOICE` | `1` turns tool calling on | `0` | option |
-| `TOOL_CALL_PARSER` | `qwen4` | `qwen4` with `ENABLE_AUTO_TOOL_CHOICE=1` | option |
+| `TOOL_CALL_PARSER` | the model's | the model's with `ENABLE_AUTO_TOOL_CHOICE=1` | option |
 | `ENABLE_PREFIX_CACHING` | on with FP8 KV, off with NVFP4 KV; another value is refused | as the profile needs it | option |
 | `DISABLE_PREFIX_CACHING` | the opposite | as the profile needs it | option |
-| `MAMBA_CACHE_MODE` | `align` with FP8 KV; another value is refused | as the profile needs it | option |
+| `MAMBA_CACHE_MODE` | Qwen4: `align` with FP8 KV; another value is refused | as the profile needs it | option |
 | `ENABLE_PROMPT_TOKENS_DETAILS` | cached tokens in the usage | `1` | option |
 | `DISABLE_LOG_STATS` | `1`: no lines with statistics in the log | `1`, in `safe` `0` | option |
 | `DASHBOARD` | `0`: without the status page at `/dashboard`; not in the reference | `1` | option |
@@ -163,7 +182,7 @@ The port behaves like this anyway. The launcher accepts the value and refuses an
 
 | Setting | Value | Reason |
 |---|---|---|
-| `VLLM_KV_CACHE_LAYOUT` | `BLNHC` | the KV pages have this layout |
+| `VLLM_KV_CACHE_LAYOUT` | `BLNHC` | the KV pages have this layout; those of Muse `BLHNC` |
 | `ENABLE_YARN` | `0` | the port does not stretch the context |
 | `NO_ASYNC_SCHEDULING` | `0` | the port schedules as the asynchronous way does |
 | `QWEN4_LOOP` | `0` | the port does not have Looped Qwen4 |
@@ -183,7 +202,7 @@ The port behaves like this anyway. The launcher accepts the value and refuses an
 | `VLLM_RUNTIME_BACKEND` | `docker` | the server runs in a container |
 | `NCCL_P2P_DISABLE` | `0` | the port picks the way between the cards itself |
 | `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC` | `1` | the port picks the way between the cards itself |
-| `VLLM_SM75_PREFER_HUMMING` | `1` | the experts run in Humming kernels |
+| `VLLM_SM75_PREFER_HUMMING` | `1` | the routes have Humming kernels |
 | `VLLM_SPARSE_INDEXER_MAX_LOGITS_MB` | `32` | the kernels are built for it |
 | `VLLM_ALLOW_LONG_MAX_MODEL_LEN` | `0` | the port does not stretch the context |
 | `VLLM_INT8KV_FA_CASCADE_DEQUANT` | `0` | the port has no such switch |
@@ -194,7 +213,7 @@ The port behaves like this anyway. The launcher accepts the value and refuses an
 
 | Setting | Reason |
 |---|---|
-| `KV_CACHE_MIB` | the reference does not use it for this model either; GPU_UTIL sets the KV cache |
+| `KV_CACHE_MIB` | GPU_UTIL sets the KV cache |
 | `DECODE_CONTEXT_PARALLEL_SIZE` | routes on four cards are not in the port |
 | `QWEN4_MOE_TOP_K` | the port routes as the checkpoint says |
 | `QWEN4_MOE_NORM_CALIBRATION` | the port routes as the checkpoint says |

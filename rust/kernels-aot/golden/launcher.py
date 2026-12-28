@@ -134,6 +134,140 @@ MADE_MODELS = {
 }
 
 
+# One setting at a time, with these values.
+VALUES = {
+    "SERVED_NAME": ["qwen4", "with space", ""],
+    "PORT": ["8001", "0", "http", "70000", ""],
+    "SERVICE_SCOPE": ["local", "lan", "wan", ""],
+    "API_ALLOWED_ORIGINS": ["[]", '["https://example.org"]', "nonsense", ""],
+    "GPU_UTIL": ["0.9", "1.5", "high", ""],
+    "MAX_MODEL_LEN": ["131072", "2000000", ""],
+    "MAX_NUM_SEQS": ["1", "2", ""],
+    "MAX_BATCHED_TOKENS": ["2048", ""],
+    "LONG_PREFILL_TOKEN_THRESHOLD": ["0", "1024", ""],
+    "KV_CACHE_DTYPE": ["fp8", "nvfp4", "fp16", "int8", ""],
+    "KV_CACHE_MIB": ["4096", ""],
+    "VLLM_KV_CACHE_LAYOUT": ["BLNHC", "LBNHC", ""],
+    "DECODE_CONTEXT_PARALLEL_SIZE": ["1", "2", ""],
+    "ENABLE_YARN": ["0", "1"],
+    "MODEL_FAMILY": ["qwen4_moe", "qwen35", "qwen", ""],
+    "MODEL_VARIANT": ["nvfp4", "w4a16", ""],
+    "QUANTIZATION": ["modelopt_mixed", "fp8", ""],
+    "MESSAGE_TYPE": ["text+image", "text-only", "video", ""],
+    "MM_IMAGE_LIMIT": ["1", "8", "0", "many", ""],
+    "MM_LIMIT_JSON": ['{"image":2,"video":0,"audio":0}', '{"image":1,"video":0,"audio":0}', ""],
+    "MM_PROCESSOR_KWARGS": ['{"size":{"shortest_edge":65536,"longest_edge":262144}}', ""],
+    "LANGUAGE_MODEL_ONLY": ["0", "1"],
+    "SKIP_MM_PROFILING": ["0", "1", "true"],
+    "DEFAULT_CHAT_TEMPLATE_KWARGS": ['{"enable_thinking":false}', ""],
+    "REASONING_PARSER": ["qwen4", "qwen3", "off", "none", "disabled", ""],
+    "REASONING_MODE": ["on"],
+    "REASONING_BUDGET": ["100", ""],
+    "ENABLE_AUTO_TOOL_CHOICE": ["1", "0", "true", "no", ""],
+    "TOOL_CALL_PARSER": ["qwen4", "hermes", ""],
+    "TOOL_PARSER_PLUGIN": ["/plugin.py"],
+    "VLLM_ENFORCE_STRICT_TOOL_CALLING": ["0", "1", ""],
+    "ENABLE_PREFIX_CACHING": ["1", "0", "off", ""],
+    "DISABLE_PREFIX_CACHING": ["1", "0", ""],
+    "MAMBA_CACHE_MODE": ["align", "none", "all", ""],
+    "ENABLE_PROMPT_TOKENS_DETAILS": ["1", "0", "yes", ""],
+    "PER_REQUEST_SPEC_DECODE_METRICS": ["none", "summary", "detailed", "full", ""],
+    "ENFORCE_EAGER": ["0", "1", ""],
+    "DISABLE_LOG_STATS": ["0", "1", ""],
+    "NO_ASYNC_SCHEDULING": ["0", "1"],
+    "DISABLE_HYBRID_KV_CACHE_MANAGER": ["0", "1"],
+    "CUSTOM_ALL_REDUCE_MODE": ["auto", "off", "fast", ""],
+    "DISABLE_CUSTOM_ALL_REDUCE": ["0", "1"],
+    "SPECULATIVE_METHOD": ["dflash", "dflash2", "DFlash2", "mtp", "none", "eagle"],
+    "SPECULATIVE_TOKENS": ["7", "3", "0", "x", ""],
+    "SPECULATIVE_DRAFT_SAMPLE_METHOD": ["greedy", "Greedy", "probabilistic", "other", ""],
+    "SPECULATIVE_ATTENTION_BACKEND": ["TRITON_ATTN", "FLASHINFER"],
+    "SPECULATIVE_KV_CACHE_DTYPE": ["float16", "fp8"],
+    "SPECULATIVE_DRAFT_TP_SIZE": ["2", "1"],
+    "SPECULATIVE_MAX_MODEL_LEN": ["8192"],
+    "SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION": ["0", "1"],
+    "SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH": ["0", "1"],
+    "MTP_K": ["0", "3"],
+    "PLE_PLACEMENT": ["auto", "ssd", "ram", "disk", ""],
+    "PP_SIZE": ["1", "2", ""],
+    "CHAT_TEMPLATE_FILE": ["/template.jinja", ""],
+    "CHAT_TEMPLATE_PRESET": ["qwen-froggeric-v22.5.jinja"],
+    "GENERATION_CONFIG": ["auto", "vllm"],
+    "ADDITIONAL_CONFIG_JSON": ['{"gdn_prefill_backend":"flashqla_legacy"}', "{}"],
+    "ATTENTION_BACKEND": ["FLASHINFER"],
+    "COMPILATION_CONFIG_JSON": ['{"mode":0}'],
+    "HF_OVERRIDES_JSON": ["{}"],
+    "KV_DISK_CACHE_DIR": ["/cache"],
+    "QWEN4_LOOP": ["0", "1"],
+    "QWEN4_MOE_TOP_K": ["8"],
+    "START_TIMEOUT": ["60", ""],
+    "CUDA_DEVICE_ORDER": ["FASTEST_FIRST"],
+    "CUDA_VISIBLE_DEVICES": ["1,0"],
+    "NCCL_P2P_DISABLE": ["0", "1"],
+    "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": ["0", "1"],
+    "VLLM_QWEN4_SM75_GDN_WARPS": ["1", "4"],
+    "VLLM_SM75_PREFER_HUMMING": ["0", "1"],
+    "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": ["64"],
+    "VLLM_IMAGE_FETCH_TIMEOUT": ["9"],
+    "VLLM_API_KEY": ["secret"],
+    "VLLM_LOGGING_LEVEL": ["DEBUG"],
+    "PYTORCH_ALLOC_CONF": ["expandable_segments:True"],
+    "PYTORCH_CUDA_ALLOC_CONF": ["expandable_segments:False"],
+}
+
+# Muse Glimmer: the port's own profile, below the reference's.
+MUSE = "muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env"
+MUSE_VALUES = {
+    **{key: options for key, options in VALUES.items() if "QWEN4" not in key},
+    "SERVED_NAME": ["muse", "with space", ""],
+    "VLLM_KV_CACHE_LAYOUT": ["BLHNC", "BLNHC", ""],
+    "MODEL_FAMILY": ["muse_glimmer", "qwen4_moe", ""],
+    "REASONING_PARSER": ["muse_glimmer", "qwen4", "off", ""],
+    "TOOL_CALL_PARSER": ["muse_glimmer", "qwen4", ""],
+    "MAX_BATCHED_TOKENS": ["4096", ""],
+}
+
+
+def muse_cases(model, other, draft):
+    """The launches of Muse Glimmer; `other` is a checkpoint of Qwen4."""
+    result = []
+
+    def start(*extra, model_dir=model, draft_dir=draft):
+        args = ["--non-interactive", "--model-dir", model_dir, "--profile", MUSE]
+        if draft_dir:
+            args += ["--speculative-model", draft_dir]
+        return [*args, "--gpu-devices", "0,1", "--tp-size", "2", *extra]
+
+    def add(name, args, env=None, cards="2ti"):
+        result.append({"name": name, "args": args, "env": env or {}, "cards": cards})
+
+    add("mode/default", start())
+    for mode in ("safe", "normal", "fast", "aggressive", "stable", "speed", "turbo"):
+        add(f"mode/{mode}", start("--mode", mode))
+    off = ["--set", "SPECULATIVE_METHOD=", "--set", "SPECULATIVE_TOKENS="]
+    add("nodraft/safe", start("--mode", "safe", *off, draft_dir=None))
+    add("nodraft/fast", start(*off, draft_dir=None))
+    add("nodraft/missing", start(draft_dir=None))
+    add("env", [], {
+        "MODEL_DIR": model, "PROFILE": MUSE, "SPECULATIVE_MODEL": draft, "MODE": "fast",
+        "GPU_DEVICES": "0,1", "TP_SIZE": "2", "NON_INTERACTIVE": "1"})
+    for cards in ("2ti-nop2p", "2t10", "3090+2ti"):
+        add(f"cards/{cards}", start(), cards=cards)
+    for key, options in MUSE_VALUES.items():
+        for index, value in enumerate(options):
+            shown = value if value and len(value) < 30 and "/" not in value else (
+                f"value{index}" if value else "empty")
+            add(f"set/1x/{key}/{shown}", start("--set", f"{key}={value}"))
+            add(f"export/{key}/{shown}", start(), {key: value})
+        add(f"unset/{key}", start("--unset", key))
+    add("both/tools", start("--enable-auto-tool-choice", "1",
+        "--tool-call-parser", "muse_glimmer"))
+    add("both/tools-default", start("--enable-auto-tool-choice", "1"))
+    add("both/kwargs", start("--default-chat-template-kwargs", '{"reasoning_effort":"low"}'))
+    add("model/qwen4", start(model_dir=other))
+    return result
+
+
 def cases(model, int4, draft, out):
     def start(profile, *extra, model_dir=None, draft_dir=draft):
         checkpoint = model_dir or (int4 if profile == PINT4 else model)
@@ -172,86 +306,7 @@ def cases(model, int4, draft, out):
 
     # One setting at a time, as an option, with --set, from the environment
     # and unset, on a profile with one request, one with four and NVFP4 KV.
-    values = {
-        "SERVED_NAME": ["qwen4", "with space", ""],
-        "PORT": ["8001", "0", "http", "70000", ""],
-        "SERVICE_SCOPE": ["local", "lan", "wan", ""],
-        "API_ALLOWED_ORIGINS": ["[]", '["https://example.org"]', "nonsense", ""],
-        "GPU_UTIL": ["0.9", "1.5", "high", ""],
-        "MAX_MODEL_LEN": ["131072", "2000000", ""],
-        "MAX_NUM_SEQS": ["1", "2", ""],
-        "MAX_BATCHED_TOKENS": ["2048", ""],
-        "LONG_PREFILL_TOKEN_THRESHOLD": ["0", "1024", ""],
-        "KV_CACHE_DTYPE": ["fp8", "nvfp4", "fp16", "int8", ""],
-        "KV_CACHE_MIB": ["4096", ""],
-        "VLLM_KV_CACHE_LAYOUT": ["BLNHC", "LBNHC", ""],
-        "DECODE_CONTEXT_PARALLEL_SIZE": ["1", "2", ""],
-        "ENABLE_YARN": ["0", "1"],
-        "MODEL_FAMILY": ["qwen4_moe", "qwen35", "qwen", ""],
-        "MODEL_VARIANT": ["nvfp4", "w4a16", ""],
-        "QUANTIZATION": ["modelopt_mixed", "fp8", ""],
-        "MESSAGE_TYPE": ["text+image", "text-only", "video", ""],
-        "MM_IMAGE_LIMIT": ["1", "8", "0", "many", ""],
-        "MM_LIMIT_JSON": ['{"image":2,"video":0,"audio":0}', '{"image":1,"video":0,"audio":0}', ""],
-        "MM_PROCESSOR_KWARGS": ['{"size":{"shortest_edge":65536,"longest_edge":262144}}', ""],
-        "LANGUAGE_MODEL_ONLY": ["0", "1"],
-        "SKIP_MM_PROFILING": ["0", "1", "true"],
-        "DEFAULT_CHAT_TEMPLATE_KWARGS": ['{"enable_thinking":false}', ""],
-        "REASONING_PARSER": ["qwen4", "qwen3", "off", "none", "disabled", ""],
-        "REASONING_MODE": ["on"],
-        "REASONING_BUDGET": ["100", ""],
-        "ENABLE_AUTO_TOOL_CHOICE": ["1", "0", "true", "no", ""],
-        "TOOL_CALL_PARSER": ["qwen4", "hermes", ""],
-        "TOOL_PARSER_PLUGIN": ["/plugin.py"],
-        "VLLM_ENFORCE_STRICT_TOOL_CALLING": ["0", "1", ""],
-        "ENABLE_PREFIX_CACHING": ["1", "0", "off", ""],
-        "DISABLE_PREFIX_CACHING": ["1", "0", ""],
-        "MAMBA_CACHE_MODE": ["align", "none", "all", ""],
-        "ENABLE_PROMPT_TOKENS_DETAILS": ["1", "0", "yes", ""],
-        "PER_REQUEST_SPEC_DECODE_METRICS": ["none", "summary", "detailed", "full", ""],
-        "ENFORCE_EAGER": ["0", "1", ""],
-        "DISABLE_LOG_STATS": ["0", "1", ""],
-        "NO_ASYNC_SCHEDULING": ["0", "1"],
-        "DISABLE_HYBRID_KV_CACHE_MANAGER": ["0", "1"],
-        "CUSTOM_ALL_REDUCE_MODE": ["auto", "off", "fast", ""],
-        "DISABLE_CUSTOM_ALL_REDUCE": ["0", "1"],
-        "SPECULATIVE_METHOD": ["dflash", "dflash2", "DFlash2", "mtp", "none", "eagle"],
-        "SPECULATIVE_TOKENS": ["7", "3", "0", "x", ""],
-        "SPECULATIVE_DRAFT_SAMPLE_METHOD": ["greedy", "Greedy", "probabilistic", "other", ""],
-        "SPECULATIVE_ATTENTION_BACKEND": ["TRITON_ATTN", "FLASHINFER"],
-        "SPECULATIVE_KV_CACHE_DTYPE": ["float16", "fp8"],
-        "SPECULATIVE_DRAFT_TP_SIZE": ["2", "1"],
-        "SPECULATIVE_MAX_MODEL_LEN": ["8192"],
-        "SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION": ["0", "1"],
-        "SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH": ["0", "1"],
-        "MTP_K": ["0", "3"],
-        "PLE_PLACEMENT": ["auto", "ssd", "ram", "disk", ""],
-        "PP_SIZE": ["1", "2", ""],
-        "CHAT_TEMPLATE_FILE": ["/template.jinja", ""],
-        "CHAT_TEMPLATE_PRESET": ["qwen-froggeric-v22.5.jinja"],
-        "GENERATION_CONFIG": ["auto", "vllm"],
-        "ADDITIONAL_CONFIG_JSON": ['{"gdn_prefill_backend":"flashqla_legacy"}', "{}"],
-        "ATTENTION_BACKEND": ["FLASHINFER"],
-        "COMPILATION_CONFIG_JSON": ['{"mode":0}'],
-        "HF_OVERRIDES_JSON": ["{}"],
-        "KV_DISK_CACHE_DIR": ["/cache"],
-        "QWEN4_LOOP": ["0", "1"],
-        "QWEN4_MOE_TOP_K": ["8"],
-        "START_TIMEOUT": ["60", ""],
-        "CUDA_DEVICE_ORDER": ["FASTEST_FIRST"],
-        "CUDA_VISIBLE_DEVICES": ["1,0"],
-        "NCCL_P2P_DISABLE": ["0", "1"],
-        "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC": ["0", "1"],
-        "VLLM_QWEN4_SM75_GDN_WARPS": ["1", "4"],
-        "VLLM_SM75_PREFER_HUMMING": ["0", "1"],
-        "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB": ["64"],
-        "VLLM_IMAGE_FETCH_TIMEOUT": ["9"],
-        "VLLM_API_KEY": ["secret"],
-        "VLLM_LOGGING_LEVEL": ["DEBUG"],
-        "PYTORCH_ALLOC_CONF": ["expandable_segments:True"],
-        "PYTORCH_CUDA_ALLOC_CONF": ["expandable_segments:False"],
-    }
-    for key, options in values.items():
+    for key, options in VALUES.items():
         for index, value in enumerate(options):
             shown = value if value and len(value) < 30 and "/" not in value else (
                 f"value{index}" if value else "empty")
@@ -383,16 +438,9 @@ def run(case, args, tools, scratch):
     return record
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    for name in ("--reference", "--out", "--model", "--int4", "--draft"):
-        parser.add_argument(name, type=Path, required=True)
-    parser.add_argument("--only", default="")
-    args = parser.parse_args()
-    out = args.out
-
-    shutil.copytree(args.reference / "profiles", out / "profiles", dirs_exist_ok=True)
-    first = (args.reference / "profiles" / P1X).read_text()
+def make_inputs(reference, out):
+    """The profiles and model directories made up here."""
+    first = (reference / "profiles" / P1X).read_text()
     (out / "made").mkdir(exist_ok=True)
     for name, text in MADE_PROFILES.items():
         if text is None:
@@ -404,8 +452,9 @@ def main():
             text = config if isinstance(config, str) else json.dumps(config)
             (out / "models" / name / "config.json").write_text(text)
 
-    (out / "cards.json").write_text(json.dumps(CARDS, indent=1) + "\n")
 
+def write_engram(args, out):
+    """What PLE_PLACEMENT=auto decides by."""
     sys.path.insert(0, str(args.reference / "tools"))
     sys.dont_write_bytecode = True
     import ple_placement
@@ -414,7 +463,32 @@ def main():
     engram["tables"] = {str(m): ple_placement.engram_bytes(m) for m in (args.model, args.int4)}
     (out / "engram.json").write_text(json.dumps(engram, indent=1) + "\n")
 
-    todo = cases(str(args.model), str(args.int4), str(args.draft), str(out))
+
+def main():
+    parser = argparse.ArgumentParser()
+    for name in ("--reference", "--out", "--model", "--int4", "--draft"):
+        parser.add_argument(name, type=Path, required=True)
+    parser.add_argument("--only", default="")
+    parser.add_argument("--muse", type=Path,
+                        help="the profile of Muse Glimmer: its launches instead; --int4 is then "
+                        "a checkpoint of Qwen4")
+    args = parser.parse_args()
+    out = args.out
+
+    shutil.copytree(args.reference / "profiles", out / "profiles", dirs_exist_ok=True)
+    if args.muse:
+        for profiles in (out / "profiles", args.reference / "profiles"):
+            (profiles / MUSE).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(args.muse, profiles / MUSE)
+    else:
+        make_inputs(args.reference, out)
+
+    (out / "cards.json").write_text(json.dumps(CARDS, indent=1) + "\n")
+    if args.muse:
+        todo = muse_cases(str(args.model), str(args.int4), str(args.draft))
+    else:
+        write_engram(args, out)
+        todo = cases(str(args.model), str(args.int4), str(args.draft), str(out))
     names = [case["name"] for case in todo]
     double = {name for name in names if names.count(name) > 1}
     if double:

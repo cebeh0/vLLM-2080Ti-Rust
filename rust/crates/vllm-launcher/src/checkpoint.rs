@@ -9,13 +9,67 @@ use std::path::Path;
 
 use serde_json::Value;
 
-/// The family of the port's model.
-pub const FAMILY: &str = "qwen4_moe";
+/// The models of the port.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Qwen4,
+    Muse,
+}
+
+impl Family {
+    pub const ALL: [Self; 2] = [Self::Qwen4, Self::Muse];
+
+    /// `MODEL_FAMILY`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Qwen4 => "qwen4_moe",
+            Self::Muse => "muse_glimmer",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Qwen4 => "Qwen4-35B-A3B",
+            Self::Muse => "Muse Glimmer 1.5 30B",
+        }
+    }
+
+    /// The parser of the model, for reasoning and for tools.
+    pub const fn parser(self) -> &'static str {
+        match self {
+            Self::Qwen4 => "qwen4",
+            Self::Muse => "muse_glimmer",
+        }
+    }
+
+    /// `VLLM_KV_CACHE_LAYOUT`.
+    pub const fn kv_page_layout(self) -> &'static str {
+        match self {
+            Self::Qwen4 => "BLNHC",
+            Self::Muse => "BLHNC",
+        }
+    }
+
+    /// The family with a name a config has for it.
+    fn of(name: &str) -> Option<Self> {
+        let compact = name.to_lowercase().replace(['-', '_', '.'], "");
+        let is_in = |family: &Self| compact.contains(&family.name().replace('_', ""));
+        Self::ALL.into_iter().find(is_in)
+    }
+
+    /// What the port runs, for messages.
+    pub fn all() -> String {
+        let all = Self::ALL.map(|family| format!("{} ({})", family.title(), family.name()));
+        all.join(" and ")
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checkpoint {
-    /// [`FAMILY`], or what the checkpoint calls itself.
-    pub family: String,
+    /// `None`: none of the port's.
+    pub family: Option<Family>,
+    /// What the checkpoint calls itself.
+    pub model: String,
     /// `modelopt_mixed`, `compressed-tensors` and so on; empty: none known.
     pub quantization: String,
 }
@@ -37,15 +91,6 @@ impl Checkpoint {
         let names = [&config["model_type"], &config["text_config"]["model_type"]];
         let names = names.into_iter().filter_map(Value::as_str);
         let names: Vec<&str> = names.chain(architectures(&config)).collect();
-        let is_family = names.iter().any(|name| {
-            let name = name.to_lowercase().replace('-', "_");
-            name.contains(FAMILY) || name.contains("qwen4moe")
-        });
-        let family = match (is_family, names.first()) {
-            (true, _) => FAMILY,
-            (false, Some(name)) => name,
-            (false, None) => "unknown",
-        };
         let quant = match &config["quantization_config"] {
             Value::Null => &config["text_config"]["quantization_config"],
             quant => quant,
@@ -61,7 +106,8 @@ impl Checkpoint {
             method => method.unwrap_or(""),
         };
         Ok(Self {
-            family: family.to_owned(),
+            family: names.iter().find_map(|name| Family::of(name)),
+            model: names.first().map_or("unknown", |name| name).to_owned(),
             quantization: quantization.to_owned(),
         })
     }

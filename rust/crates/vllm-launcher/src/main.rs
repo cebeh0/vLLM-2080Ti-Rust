@@ -14,7 +14,7 @@ use vllm_launcher::docker::Docker;
 use vllm_launcher::guided::Dialog;
 use vllm_launcher::launch::{self, End};
 use vllm_launcher::options::{Action, USAGE};
-use vllm_launcher::settings::profile_dir;
+use vllm_launcher::settings::profile_dirs;
 use vllm_launcher::summary::quoted;
 use vllm_launcher::{table, Cards, Options, Settings};
 
@@ -56,7 +56,7 @@ fn start(mut options: Options) -> Result<(), Stopped> {
         output: stdout(),
     });
     if let Some(dialog) = &mut dialog {
-        let profiles = profile_dir(&options, &home);
+        let profiles = profile_dirs(&options, &home);
         dialog.settings(&mut options, &profiles)?;
         println!();
     }
