@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 372" role="img" aria-label="Decode and prefill of port and original in the four modes, tokens per second" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<!-- SPDX-License-Identifier: Apache-2.0. Drawn by make.py -->
+
+<rect x="0" y="7" width="12" height="12" rx="3" fill="#c9501a"/>
+<text x="19" y="18" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">Rust port</text>
+<rect x="105" y="7" width="12" height="12" rx="3" fill="#8d8580"/>
+<text x="124" y="18" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">Original</text>
+<text x="876" y="18" font-size="14" font-weight="400" text-anchor="end" fill="#6b625c">Benchmark text: nearly every draft is right</text>
+<text x="190" y="58" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">Writing: decode, tokens/s</text>
+<text x="540" y="58" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">Reading: prefill, tokens/s</text>
+<text x="0" y="93" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">fast</text>
+<text x="0" y="113" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
+<path d="M190 76h229.2q4 0 4 4v12q0 4 -4 4h-229.2z" fill="#c9501a"/>
+<text x="430.183" y="91" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">412</text>
+<path d="M190 98h229.5q4 0 4 4v12q0 4 -4 4h-229.5z" fill="#8d8580"/>
+<text x="430.523" y="113" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">412</text>
+<path d="M540 76h239.0q4 0 4 4v12q0 4 -4 4h-239.0z" fill="#c9501a"/>
+<text x="789.982" y="91" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">6 185</text>
+<path d="M540 98h239.5q4 0 4 4v12q0 4 -4 4h-239.5z" fill="#8d8580"/>
+<text x="790.493" y="113" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">6 198</text>
+<text x="0" y="167" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">aggressive</text>
+<text x="0" y="187" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
+<path d="M190 150h225.1q4 0 4 4v12q0 4 -4 4h-225.1z" fill="#c9501a"/>
+<text x="426.103" y="165" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">404</text>
+<path d="M190 172h226.8q4 0 4 4v12q0 4 -4 4h-226.8z" fill="#8d8580"/>
+<text x="427.803" y="187" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">407</text>
+<path d="M540 150h130.9q4 0 4 4v12q0 4 -4 4h-130.9z" fill="#c9501a"/>
+<text x="681.946" y="165" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">3 435</text>
+<path d="M540 172h131.1q4 0 4 4v12q0 4 -4 4h-131.1z" fill="#8d8580"/>
+<text x="682.143" y="187" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">3 440</text>
+<text x="0" y="241" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">normal</text>
+<text x="0" y="261" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">decode 1.4 × as fast</text>
+<path d="M190 224h225.8q4 0 4 4v12q0 4 -4 4h-225.8z" fill="#c9501a"/>
+<text x="426.84" y="239" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">406</text>
+<path d="M190 246h163.9q4 0 4 4v12q0 4 -4 4h-163.9z" fill="#8d8580"/>
+<text x="364.903" y="261" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">296</text>
+<path d="M540 224h130.6q4 0 4 4v12q0 4 -4 4h-130.6z" fill="#c9501a"/>
+<text x="681.593" y="239" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">3 426</text>
+<path d="M540 246h131.0q4 0 4 4v12q0 4 -4 4h-131.0z" fill="#8d8580"/>
+<text x="682.025" y="261" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">3 437</text>
+<text x="0" y="315" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">safe</text>
+<text x="0" y="335" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">decode 3.4 × as fast</text>
+<path d="M190 298h170.5q4 0 4 4v12q0 4 -4 4h-170.5z" fill="#c9501a"/>
+<text x="371.477" y="313" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">308</text>
+<path d="M190 320h48.0q4 0 4 4v12q0 4 -4 4h-48.0z" fill="#8d8580"/>
+<text x="249.02" y="335" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">92</text>
+<path d="M540 298h130.4q4 0 4 4v12q0 4 -4 4h-130.4z" fill="#c9501a"/>
+<text x="681.357" y="313" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">3 420</text>
+<path d="M540 320h131.1q4 0 4 4v12q0 4 -4 4h-131.1z" fill="#8d8580"/>
+<text x="682.104" y="335" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">3 439</text>
+<path d="M190 70L190 346" stroke="#c9c0b9" stroke-width="1"/>
+<path d="M540 70L540 346" stroke="#c9c0b9" stroke-width="1"/>
+</svg>

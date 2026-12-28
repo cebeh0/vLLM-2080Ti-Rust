@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 366" role="img" aria-label="Start, first token, CPU time and RAM of port and original" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<!-- SPDX-License-Identifier: Apache-2.0. Drawn by make.py -->
+
+<rect x="0" y="5" width="12" height="12" rx="3" fill="#c9501a"/>
+<text x="19" y="16" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">Rust port</text>
+<rect x="105" y="5" width="12" height="12" rx="3" fill="#8d8580"/>
+<text x="124" y="16" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">Original</text>
+<text x="0" y="50" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">Start</text>
+<text x="0" y="70" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">warm page cache</text>
+<text x="0" y="112" font-size="36" font-weight="600" text-anchor="start" fill="#1f1a17">20<tspan font-size="18" font-weight="400" dx="5">s</tspan></text>
+<path d="M0 126h27.5q4 0 4 4v10q0 4 -4 4h-27.5z" fill="#c9501a"/>
+<path d="M0 146h122.0q4 0 4 4v10q0 4 -4 4h-122.0z" fill="#8d8580"/>
+<text x="133" y="160" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">80 s</text>
+<path d="M0 122L0 168" stroke="#c9c0b9" stroke-width="1"/>
+<text x="216" y="50" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">First token</text>
+<text x="216" y="70" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">prompt of 128 tokens</text>
+<text x="216" y="112" font-size="36" font-weight="600" text-anchor="start" fill="#1f1a17">36<tspan font-size="18" font-weight="400" dx="5">ms</tspan></text>
+<path d="M216 126h42.8q4 0 4 4v10q0 4 -4 4h-42.8z" fill="#c9501a"/>
+<path d="M216 146h122.0q4 0 4 4v10q0 4 -4 4h-122.0z" fill="#8d8580"/>
+<text x="349" y="160" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">97 ms</text>
+<path d="M216 122L216 168" stroke="#c9c0b9" stroke-width="1"/>
+<text x="0" y="222" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">CPU time per token</text>
+<text x="0" y="242" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">128 tokens in, 2 048 out</text>
+<text x="0" y="284" font-size="36" font-weight="600" text-anchor="start" fill="#1f1a17">0.5<tspan font-size="18" font-weight="400" dx="5">ms</tspan></text>
+<path d="M0 298h4.9q4 0 4 4v10q0 4 -4 4h-4.9z" fill="#c9501a"/>
+<path d="M0 318h122.0q4 0 4 4v10q0 4 -4 4h-122.0z" fill="#8d8580"/>
+<text x="133" y="332" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">7.1 ms</text>
+<path d="M0 294L0 340" stroke="#c9c0b9" stroke-width="1"/>
+<text x="216" y="222" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">RAM</text>
+<text x="216" y="242" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">all processes</text>
+<text x="216" y="284" font-size="36" font-weight="600" text-anchor="start" fill="#1f1a17">3.6<tspan font-size="18" font-weight="400" dx="5">GiB</tspan></text>
+<path d="M216 298h45.3q4 0 4 4v10q0 4 -4 4h-45.3z" fill="#c9501a"/>
+<path d="M216 318h122.0q4 0 4 4v10q0 4 -4 4h-122.0z" fill="#8d8580"/>
+<text x="349" y="332" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">9.2 GiB</text>
+<path d="M216 294L216 340" stroke="#c9c0b9" stroke-width="1"/>
+</svg>

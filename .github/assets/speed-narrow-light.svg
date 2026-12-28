@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 632" role="img" aria-label="Decode and prefill of port and original in the four modes, tokens per second" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<!-- SPDX-License-Identifier: Apache-2.0. Drawn by make.py -->
+
+<rect x="0" y="5" width="12" height="12" rx="3" fill="#c9501a"/>
+<text x="19" y="16" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">Rust port</text>
+<rect x="105" y="5" width="12" height="12" rx="3" fill="#8d8580"/>
+<text x="124" y="16" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">Original</text>
+<text x="0" y="42" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">Benchmark text: nearly every draft is right</text>
+<text x="0" y="80" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">Writing: decode, tokens/s</text>
+<text x="0" y="114" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">fast</text>
+<text x="0" y="132" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
+<path d="M104 98h224.6q4 0 4 4v10q0 4 -4 4h-224.6z" fill="#c9501a"/>
+<text x="338.611" y="112" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">412</text>
+<path d="M104 118h224.9q4 0 4 4v10q0 4 -4 4h-224.9z" fill="#8d8580"/>
+<text x="338.944" y="132" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">412</text>
+<text x="0" y="172" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">aggressive</text>
+<text x="0" y="190" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
+<path d="M104 156h220.6q4 0 4 4v10q0 4 -4 4h-220.6z" fill="#c9501a"/>
+<text x="334.611" y="170" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">404</text>
+<path d="M104 176h222.3q4 0 4 4v10q0 4 -4 4h-222.3z" fill="#8d8580"/>
+<text x="336.278" y="190" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">407</text>
+<text x="0" y="230" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">normal</text>
+<text x="0" y="248" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.4 ×</text>
+<path d="M104 214h221.3q4 0 4 4v10q0 4 -4 4h-221.3z" fill="#c9501a"/>
+<text x="335.333" y="228" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">406</text>
+<path d="M104 234h160.6q4 0 4 4v10q0 4 -4 4h-160.6z" fill="#8d8580"/>
+<text x="274.611" y="248" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">296</text>
+<text x="0" y="288" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">safe</text>
+<text x="0" y="306" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">3.4 ×</text>
+<path d="M104 272h167.1q4 0 4 4v10q0 4 -4 4h-167.1z" fill="#c9501a"/>
+<text x="281.056" y="286" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">308</text>
+<path d="M104 292h47.0q4 0 4 4v10q0 4 -4 4h-47.0z" fill="#8d8580"/>
+<text x="161" y="306" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">92</text>
+<path d="M104 92L104 316" stroke="#c9c0b9" stroke-width="1"/>
+<text x="0" y="370" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">Reading: prefill, tokens/s</text>
+<text x="0" y="404" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">fast</text>
+<text x="0" y="422" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
+<path d="M104 388h230.1q4 0 4 4v10q0 4 -4 4h-230.1z" fill="#c9501a"/>
+<text x="344.146" y="402" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">6 185</text>
+<path d="M104 408h230.6q4 0 4 4v10q0 4 -4 4h-230.6z" fill="#8d8580"/>
+<text x="344.639" y="422" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">6 198</text>
+<text x="0" y="462" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">aggressive</text>
+<text x="0" y="480" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
+<path d="M104 446h126.0q4 0 4 4v10q0 4 -4 4h-126.0z" fill="#c9501a"/>
+<text x="240.039" y="460" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">3 435</text>
+<path d="M104 466h126.2q4 0 4 4v10q0 4 -4 4h-126.2z" fill="#8d8580"/>
+<text x="240.229" y="480" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">3 440</text>
+<text x="0" y="520" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">normal</text>
+<text x="0" y="538" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
+<path d="M104 504h125.7q4 0 4 4v10q0 4 -4 4h-125.7z" fill="#c9501a"/>
+<text x="239.699" y="518" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">3 426</text>
+<path d="M104 524h126.1q4 0 4 4v10q0 4 -4 4h-126.1z" fill="#8d8580"/>
+<text x="240.115" y="538" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">3 437</text>
+<text x="0" y="578" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">safe</text>
+<text x="0" y="596" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
+<path d="M104 562h125.5q4 0 4 4v10q0 4 -4 4h-125.5z" fill="#c9501a"/>
+<text x="239.471" y="576" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">3 420</text>
+<path d="M104 582h126.2q4 0 4 4v10q0 4 -4 4h-126.2z" fill="#8d8580"/>
+<text x="240.191" y="596" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">3 439</text>
+<path d="M104 382L104 606" stroke="#c9c0b9" stroke-width="1"/>
+</svg>
