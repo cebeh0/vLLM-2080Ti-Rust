@@ -155,17 +155,24 @@ The scheduler limits long prefills to 128 tokens next to other requests, with an
 | Run | Steps | Result |
 |---|---|---|
 | `safe` with drafts | 10,335 | schedule and drafts equal in every step, 79 of 79 requests bitwise equal, the 2 unseeded ones equal up to where the tokens part |
+| `fast` with drafts | 10,340 | the same: schedule and drafts equal in every step, 79 of 79 requests bitwise equal, the 2 unseeded ones equal up to where the tokens part |
 
 Two errors showed up on the way:
 
 - **End of a text.** The port took the end token from the configuration. The reference takes it from the tokenizer (`<|end_of_text|>`) and adds the ones of `generation_config.json`.
 - **Limit of long prefills.** See section 10.
 
+The reference's first run in `fast` did not end: after 26 of 81 requests the driver reported Xid 119 on both cards, that is, their GSP processor no longer answered, and only a restart of the machine brought them back. The repetition with the same requests ran through, and so did the port's run. It is the only such error since the start of the project; the cause is unknown.
+
 ## 12. Image processor
 
 `crates/vllm-media/`: the patches of 14 × 14 pixels in raster order, two frames, merged 2 × 2, at most 4,096 tokens per image. The resize is Lanczos with antialiasing.
 
-Checked against the reference's processor: the sizes for 20,000 random images, 9 batches of real images, and all 256 values of a byte after the normalization, in FP32 and FP16.
+Checked against the reference's processor with generated pictures: the resized sizes for 20,000 combinations of picture size and token limit, the patches for 4,741 of them, and all 256 values of a byte after the normalization, in FP32 and FP16. The reference gives a picture the same patches in one call with others as by itself (9 pictures of equal and different sizes), so the port takes them one by one.
+
+**Whole runs with images.** Run `p8-b9-tape`, in `safe` without drafts: 17 chats with one to five pictures, from 40 × 40 to 6000 × 40 and 3000 × 2000 pixels, two equal pictures in one chat, and prompts of up to 7,014 tokens whose pictures do not fit into one step of the encoder. The port plans every step like the reference and gives the same bits on both ranks: for one chat all 561 recorded outputs of its first step, for the others the stages of the encoder and the end of the text model (`engine_answers_the_chats_with_images_of_muse`).
+
+**Vision encoder.** On the same 17 chats every compared output is bitwise equal on both ranks, for `image-full` all 559 of them (`vision_encoder_of_muse_matches_reference_on_both_ranks`). Five pictures of 1024 × 1024 in one chat run in three passes of two, two and one, two equal pictures are computed once.
 
 ## 13. Launcher
 
