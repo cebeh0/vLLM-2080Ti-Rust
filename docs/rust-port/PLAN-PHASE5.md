@@ -193,7 +193,7 @@ On 2026-12-21 the user decided all eight questions as proposed:
 - **On 7:** Phase 5 ports the tool parser, not decoding with a grammar. Requests that need it get an error.
   Addendum from building block 1: With `ENABLE_AUTO_TOOL_CHOICE=1` the launcher also sets `VLLM_ENFORCE_STRICT_TOOL_CALLING=1` (`launcher.sh:6662-6676`). A request then gets a grammar only with `tool_choice` `required` or a named function, or with a tool with `strict: true`. `tool_choice` `auto` without `strict` runs without a grammar (`parser/beam.py:156-172`; `tool_parsers/structural_tag_registry.py:175-197`). Only these three cases get an error in the port.
   Correction from building block 9: Authoritative for Qwen4 is not `parser/beam.py` but `DelegatingParser._apply_structural_tag` in `parser/abstract_parser.py:513`. There a fourth case is added: `tool_choice` `auto` with `parallel_tool_calls: false` ([FINDINGS-PHASE5](FINDINGS-PHASE5.md) §15.4).
-- **On 8:** part A, then B, then C. The branch `rust-port/phase5-server` begins at `da61382e6a`, the completion of Phase 4 (`94b474941d`) plus this plan draft. Each building block starts on explicit request.
+- **On 8:** part A, then B, then C. The branch `rust-port/phase5-server` begins at `f62d11c569`, the completion of Phase 4 (`5a956ec24f`) plus this plan draft. Each building block starts on explicit request.
 
 The questions verbatim:
 
@@ -207,4 +207,4 @@ The questions verbatim:
 5. **Block count.** Proposal: the port measures it from its own memory; the goal is at least the capacity of the reference (host target, Phase 6). For parity runs it is fixed on both sides, in the reference via `--kv-cache-memory-bytes`. This turns off the extensible KV cache there; according to Phase 4 (FINDINGS-PHASE4 §1.2) it changes only storage location and block count, not the computation (inferred).
 6. **Images and vision tower.** Proposal: as part C in Phase 5, after the text server. Alternative: a phase of its own afterwards. The profiles are all `text+image`; without part C the port serves only text.
 7. **Tool calls.** The launcher does not turn them on by default. Proposal: Phase 5 ports the tool parser for the output, but not grammar-constrained decoding (xgrammar, "strict tool calling"). Requests that need it get an error. Decoding with a grammar would come later, with its own approval.
-8. **Order and branch.** Proposal: part A, then B, then C, on the branch `rust-port/phase5-server` from `94b474941d`. Each building block starts, as before, on explicit request.
+8. **Order and branch.** Proposal: part A, then B, then C, on the branch `rust-port/phase5-server` from `5a956ec24f`. Each building block starts, as before, on explicit request.
