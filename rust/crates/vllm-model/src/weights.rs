@@ -44,7 +44,7 @@ use crate::config::{LayerType, TextConfig};
 use crate::embedding::{VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::hc::GatedResidualWeights;
 use crate::humming::{permute_group_scales, WeightRepack};
-use crate::linear::{Int4Weight, LinearWeight};
+use crate::linear::{Int4Weight, LinearWeight, Nvfp4Weight};
 use crate::ops;
 use crate::quant::{ExpertFormat, WeightQuant, FP8_BLOCK, INT4_GROUP_SIZE};
 
@@ -694,15 +694,26 @@ impl ModelWeights {
 /// The parameters of a linear layer: `weight`, for INT4 `weight_packed`
 /// and `weight_scale` (`convert_linear_layer_to_humming_standard` moves
 /// `weight_packed` to `weight`, which keeps the loader's name and lists
-/// `weight` as its alias).
-fn push_linear<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'a LinearWeight) {
+/// `weight` as its alias), for NVFP4 those of [`push_nvfp4`].
+pub(crate) fn push_linear<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'a LinearWeight) {
     match w {
         LinearWeight::Half(t) => out.push((format!("{p}weight"), t)),
         LinearWeight::Int4(q) => out.extend([
             (format!("{p}weight_packed"), &q.weight),
             (format!("{p}weight_scale"), &q.scale),
         ]),
+        LinearWeight::Nvfp4(q) => push_nvfp4(out, p, q),
     }
+}
+
+/// The parameters of an NVFP4 layer. The reference calls the packed codes
+/// `weight` and, as an alias, `weight_packed`.
+pub(crate) fn push_nvfp4<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'a Nvfp4Weight) {
+    out.extend([
+        (format!("{p}weight"), &w.weight),
+        (format!("{p}weight_scale"), &w.scale),
+        (format!("{p}weight_scale_2"), &w.scale_2),
+    ]);
 }
 
 fn push_hc<'a>(

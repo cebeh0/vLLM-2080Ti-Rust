@@ -53,16 +53,21 @@ pub enum LinearWeight {
     /// float16 `[N, K]`.
     Half(Tensor),
     Int4(Int4Weight),
+    Nvfp4(Nvfp4Weight),
 }
 
 impl LinearWeight {
-    /// The FP16 weight; an error for INT4 layers.
+    /// The FP16 weight; an error for quantized layers.
     pub fn half(&self) -> Result<&Tensor> {
         match self {
             Self::Half(w) => Ok(w),
             Self::Int4(w) => Err(Error::new(format!(
                 "INT4 layer [{}, {}] has no FP16 weight",
                 w.shape_n, w.shape_k
+            ))),
+            Self::Nvfp4(w) => Err(Error::new(format!(
+                "NVFP4 layer [{}, {}] has no FP16 weight",
+                w.outputs, w.shape_k
             ))),
         }
     }
@@ -92,12 +97,14 @@ pub enum Linear<'w> {
         configs: &'w Tensor,
         locks: Tensor,
     },
+    Nvfp4(Nvfp4Linear<'w>),
 }
 
 impl<'w> Linear<'w> {
     pub fn new(w: &'w LinearWeight, dense: &'w DenseDispatch, rt: &Runtime) -> Result<Self> {
         Ok(match w {
             LinearWeight::Half(t) => Self::Half(t),
+            LinearWeight::Nvfp4(w) => Self::Nvfp4(Nvfp4Linear::new(w, dense, rt)?),
             LinearWeight::Int4(w) => Self::Int4 {
                 w,
                 configs: dense.configs(w.shape_n, w.shape_k)?,
@@ -110,6 +117,7 @@ impl<'w> Linear<'w> {
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         match self {
             Self::Half(w) => ops::linear(x, w),
+            Self::Nvfp4(layer) => layer.forward(x),
             Self::Int4 { w, configs, locks } => {
                 dense_gemm(configs, x, [&w.weight, &w.scale], None, locks, w.shape_n)
             }

@@ -26,6 +26,7 @@ pub mod model;
 pub mod moe;
 pub mod muse;
 pub mod ngram;
+mod nvfp4;
 pub mod ops;
 pub mod pages;
 pub mod ple;

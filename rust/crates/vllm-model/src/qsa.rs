@@ -1584,6 +1584,7 @@ impl<'w> QsaLayer<'w> {
         let qkv_shape = match &w.qkv_proj {
             LinearWeight::Half(t) => t.sizes()?,
             LinearWeight::Int4(q) => vec![q.shape_n, q.shape_k],
+            LinearWeight::Nvfp4(q) => vec![q.outputs, q.shape_k],
         };
         if qkv_shape != [qkv_rows, dims.hidden] {
             return Err(Error::new(format!(

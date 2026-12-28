@@ -25,21 +25,13 @@ use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use super::MuseConfig;
 use crate::embedding::{VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
-use crate::humming::{permute_group_scales, WeightRepack};
+use crate::humming::WeightRepack;
 use crate::linear::Nvfp4Weight;
-use crate::ops;
+use crate::nvfp4::{self, Rows, GROUP};
 use crate::weights::{
-    announce_layers, expect_shape, require_repack_bits, rotary_cos_sin_cache, usize_of, zero_rows,
+    announce_layers, expect_shape, push_nvfp4, require_repack_bits, rotary_cos_sin_cache, usize_of,
     Source, TpRank, CKPT,
 };
-
-/// Input channels per group scale.
-const GROUP: usize = 16;
-/// `prepare_humming_linear_layer_config` pads the outputs to a multiple of
-/// this,
-const PAD_N: usize = 256;
-/// and the inputs to a multiple of this, which the model's sizes are.
-const PAD_K: usize = 128;
 
 /// The embedding as `PackedMuseEmbedding` keeps it: this rank's rows of the
 /// checkpoint, unchanged.
@@ -128,129 +120,6 @@ fn check_quantization_config(q: &Value, layers: usize) -> Result<()> {
     Ok(())
 }
 
-/// Rows of a checkpoint tensor that go into a layer: `(name, start, len)`.
-type Rows<'a> = (&'a str, usize, usize);
-
-/// The host bytes of an NVFP4 layer on this rank.
-struct HostNvfp4 {
-    /// uint8 `[N, K / 2]`.
-    codes: HostTensor,
-    /// float8_e4m3fn `[N, K / 16]`.
-    scale: HostTensor,
-    /// The largest `weight_scale_2` of the layer's parts.
-    global: f32,
-}
-
-/// Checks the types and shapes of `h`, `n` outputs of `k` inputs.
-fn check_nvfp4(name: &str, h: &HostNvfp4, n: usize, k: usize) -> Result<()> {
-    if h.codes.dtype != DType::U8 || h.scale.dtype != DType::F8E4M3 {
-        return Err(Error::new(format!(
-            "{name}: {:?} codes and {:?} scales, expected uint8 and float8_e4m3fn",
-            h.codes.dtype, h.scale.dtype
-        )));
-    }
-    expect_shape(&format!("{name}.weight"), &h.codes, &[n, k / 2])?;
-    expect_shape(&format!("{name}.weight_scale"), &h.scale, &[n, k / GROUP])
-}
-
-/// The global scale of a layer's parts (`KNvfp4Static.process`:
-/// `weight_scale_2.max()`).
-fn global_scale(src: &Source<'_>, names: &[&str]) -> Result<f32> {
-    let mut largest = f32::NEG_INFINITY;
-    for name in names {
-        let name = format!("{name}.weight_scale_2");
-        let host = src.read(&name)?;
-        let value: [u8; 4] = match (host.dtype, host.bytes.as_slice().try_into()) {
-            (DType::F32, Ok(bytes)) => bytes,
-            _ => {
-                return Err(Error::new(format!(
-                    "{name}: {:?} {:?}, expected one float32",
-                    host.dtype, host.shape
-                )))
-            }
-        };
-        largest = largest.max(f32::from_le_bytes(value));
-    }
-    Ok(largest)
-}
-
-/// The reference takes the reciprocal of the global scale twice on the way
-/// to the kernel (`HummingNvFp4LinearKernel.process_weights_after_loading`
-/// hands `1 / scale` to the compressed-tensors schema, which takes it
-/// back), so some scales change in the last bit.
-fn twice_inverted(scale: f32) -> f32 {
-    1.0 / (1.0 / scale)
-}
-
-/// A layer from rows of its parts, all with `k` inputs.
-fn read_rows(src: &Source<'_>, parts: &[Rows<'_>], k: usize) -> Result<HostNvfp4> {
-    let take = |suffix: &str| -> Result<HostTensor> {
-        let rows = parts
-            .iter()
-            .map(|&(name, start, len)| src.rows(&format!("{name}.{suffix}"), start, len))
-            .collect::<Result<Vec<_>>>()?;
-        HostTensor::cat_rows(&rows)
-    };
-    let names: Vec<&str> = parts.iter().map(|p| p.0).collect();
-    let host = HostNvfp4 {
-        codes: take("weight")?,
-        scale: take("weight_scale")?,
-        global: global_scale(src, &names)?,
-    };
-    let n = parts.iter().map(|p| p.2).sum();
-    check_nvfp4(names[0], &host, n, k)?;
-    Ok(host)
-}
-
-/// `h` with zero rows up to a multiple of [`PAD_N`]
-/// (`check_and_pad_tensors`), transformed for the Humming dense GEMM.
-fn to_humming(
-    src: &Source<'_>,
-    name: &str,
-    h: HostNvfp4,
-    repack: &WeightRepack,
-) -> Result<Nvfp4Weight> {
-    let (outputs, k) = (h.codes.shape[0], h.codes.shape[1] * 2);
-    if k % PAD_K != 0 {
-        return Err(Error::new(format!(
-            "{name}: {k} inputs, which would need padding"
-        )));
-    }
-    let n = outputs.next_multiple_of(PAD_N);
-    let padded = |host: HostTensor| -> Result<HostTensor> {
-        if n == outputs {
-            return Ok(host);
-        }
-        let zeros = zero_rows(&host, n - outputs);
-        HostTensor::cat_rows(&[host, zeros])
-    };
-    let (codes, scale) = (padded(h.codes)?, padded(h.scale)?);
-    // The codes of a row as words: a view on int32.
-    let words = src.raw(&HostTensor {
-        dtype: DType::I32,
-        shape: vec![1, n, k / 8],
-        bytes: codes.bytes,
-    })?;
-    let to_i64 = |v: usize| i64::try_from(v).map_err(|_| Error::new("size out of range"));
-    let weight = ops::view(&repack.repack(&words)?, &[to_i64(k / 16)?, to_i64(2 * n)?])?;
-    Ok(Nvfp4Weight {
-        weight,
-        scale: src.raw(&HostTensor {
-            dtype: DType::F8E4M3,
-            shape: vec![k / GROUP, n],
-            bytes: permute_group_scales(&scale.bytes, 1, n, k / GROUP, 1)?,
-        })?,
-        scale_2: src.raw(&HostTensor {
-            dtype: DType::F32,
-            shape: vec![1],
-            bytes: twice_inverted(h.global).to_le_bytes().to_vec(),
-        })?,
-        shape_n: to_i64(n)?,
-        shape_k: to_i64(k)?,
-        outputs: to_i64(outputs)?,
-    })
-}
-
 /// The model dimensions the loader needs, as sizes.
 #[derive(Debug)]
 struct Dims {
@@ -328,7 +197,7 @@ impl<'a> MuseWeightLoader<'a> {
     pub fn embed_tokens(&self) -> Result<PackedEmbedding> {
         let (start, len) = self.vocab_rows()?;
         let name = format!("{CKPT}embed_tokens");
-        let host = read_rows(&self.src, &[(&name, start, len)], self.d.hidden)?;
+        let host = nvfp4::read_rows(&self.src, &[(&name, start, len)], self.d.hidden)?;
         Ok(PackedEmbedding {
             weight: self.src.raw(&host.codes)?,
             weight_scale: self.src.raw(&host.scale)?,
@@ -366,21 +235,13 @@ impl<'a> MuseWeightLoader<'a> {
 
     /// A column-parallel layer of the given rows, `hidden` inputs.
     fn column(&self, parts: &[Rows<'_>]) -> Result<Nvfp4Weight> {
-        let host = read_rows(&self.src, parts, self.d.hidden)?;
-        to_humming(&self.src, parts[0].0, host, self.repack)
+        nvfp4::column(&self.src, parts, self.d.hidden, self.repack)
     }
 
     /// A row-parallel layer: `hidden` outputs of this rank's part of
     /// `inputs`.
     fn row(&self, name: &str, inputs: usize) -> Result<Nvfp4Weight> {
-        let host = HostNvfp4 {
-            codes: self.src.sharded(&format!("{name}.weight"), 1)?,
-            scale: self.src.sharded(&format!("{name}.weight_scale"), 1)?,
-            global: global_scale(&self.src, &[name])?,
-        };
-        let (_, k) = self.src.tp.shard(inputs)?;
-        check_nvfp4(name, &host, self.d.hidden, k)?;
-        to_humming(&self.src, name, host, self.repack)
+        nvfp4::row(&self.src, name, self.d.hidden, inputs, self.repack)
     }
 
     /// Decoder layer `l`.
@@ -440,11 +301,7 @@ impl MuseWeights {
     /// weights that is `weight`, which the reference calls `weight_packed` too.
     pub fn named_tensors(&self, config: &MuseConfig) -> Vec<(String, &Tensor)> {
         fn packed<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'a Nvfp4Weight) {
-            out.extend([
-                (format!("{p}.weight"), &w.weight),
-                (format!("{p}.weight_scale"), &w.scale),
-                (format!("{p}.weight_scale_2"), &w.scale_2),
-            ]);
+            push_nvfp4(out, &format!("{p}."), w);
         }
         let embed = &self.embed_tokens;
         let e = "model.embed_tokens.";
@@ -536,17 +393,5 @@ mod tests {
         let mut q = quantization(2);
         q["quant_method"] = json!("compressed-tensors");
         assert!(check_quantization_config(&q, 2).is_err());
-    }
-
-    #[test]
-    fn the_global_scale_changes_as_in_the_reference() {
-        // Layer 0 of the checkpoint: the attention's scale survives the two
-        // divisions; some others do not.
-        assert_eq!(twice_inverted(7.520_403e-5), 7.520_403e-5);
-        let changed = (1..10_000)
-            .map(|i| 1.0e-5 + i as f32 * 1.0e-9)
-            .filter(|&s| twice_inverted(s) != s)
-            .count();
-        assert!(changed > 0);
     }
 }
