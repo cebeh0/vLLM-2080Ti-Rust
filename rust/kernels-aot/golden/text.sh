@@ -12,8 +12,8 @@
 #   GOLDEN_SCRIPT=http_server.py the server goldens (http_server.sh),
 #   GOLDEN_SCRIPT=image.py the image goldens (image.sh),
 #   GOLDEN_SCRIPT=muse_text.py the text goldens of Muse, muse_output.py its
-#   output goldens and muse_parser.py its parser goldens, all from the image of
-#   its reference (v0.3.8).
+#   output goldens, muse_parser.py its parser goldens and muse_image.py those of
+#   its image processor, all from the image of its reference (v0.3.8).
 #   GOLDEN_GPUS=all lets the containers see the GPUs (no part uses their memory).
 #   GOLDEN_DRAFT=<dir> is the draft model, for the part serve-drafts.
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
@@ -33,6 +33,7 @@ case $SCRIPT in
   muse_text.py) ALL=(tokens encode chat) ;;
   muse_output.py) ALL=(text stop logprobs words) ;;
   muse_parser.py) ALL=(full stream lag request) ;;
+  muse_image.py) ALL=(resize batch values) ;;
   *) echo "unknown script $SCRIPT" >&2; exit 64 ;;
 esac
 (( ${#PARTS[@]} > 0 )) || PARTS=("${ALL[@]}")
@@ -42,7 +43,7 @@ IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
 FILES=(tiktoken.model tokenizer_config.json tokenization_qwen4.py encoding_qwen4.py)
 if [[ $SCRIPT == muse_* ]]; then
   IMAGE=vllm-2080ti:0.3.8-vllm0.34.0
-  FILES=(tokenizer.json tokenizer_config.json chat_template.jinja)
+  FILES=(tokenizer.json tokenizer_config.json chat_template.jinja processor_config.json)
 fi
 OUT=$BASE/golden/$RUN
 [[ -d "$MODEL" ]] || { echo "no model $MODEL" >&2; exit 64; }

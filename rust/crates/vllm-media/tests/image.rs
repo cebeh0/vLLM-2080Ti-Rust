@@ -4,6 +4,7 @@
 
 //! Images against the reference: every file of the goldens of
 //! `kernels-aot/golden/image.sh` must give the same pixels or the same error.
+//! The image processor of Muse Glimmer has its own (`muse_image.py`).
 
 use std::path::PathBuf;
 
@@ -13,16 +14,28 @@ use vllm_media::image::{decode, Image, ImageError};
 use vllm_media::processor::Processor;
 
 const RUN: &str = "p5-image";
+const MUSE: &str = "p8-image";
 
-fn golden(file: &str) -> PathBuf {
+fn golden(run: &str, file: &str) -> PathBuf {
     let base = std::env::var("RUSTPORT_GOLDEN_DIR")
         .expect("RUSTPORT_GOLDEN_DIR (run through scripts/cargo-in-reference.sh)");
-    PathBuf::from(base).join(RUN).join("out").join(file)
+    PathBuf::from(base).join(run).join("out").join(file)
 }
 
-fn read(file: &str) -> Vec<u8> {
-    let path = golden(file);
+fn read(run: &str, file: &str) -> Vec<u8> {
+    let path = golden(run, file);
     std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The lines of a file, of which there must be `count`.
+fn cases(run: &str, file: &str, count: usize) -> Vec<Json> {
+    let lines = String::from_utf8(read(run, file)).unwrap();
+    let cases: Vec<Json> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(cases.len(), count, "{file}");
+    cases
 }
 
 fn sha256(data: &[u8]) -> String {
@@ -38,16 +51,10 @@ struct Part {
 
 impl Part {
     fn new(name: &str, count: usize) -> Self {
-        let lines = String::from_utf8(read(&format!("{name}.jsonl"))).unwrap();
-        let cases: Vec<Json> = lines
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(cases.len(), count, "{name}");
         Self {
-            cases,
-            files: read(&format!("{name}.bin")),
-            pixels: read(&format!("{name}.rgb")),
+            cases: cases(RUN, &format!("{name}.jsonl"), count),
+            files: read(RUN, &format!("{name}.bin")),
+            pixels: read(RUN, &format!("{name}.rgb")),
         }
     }
 
@@ -250,13 +257,7 @@ fn pattern(width: usize, height: usize) -> Image {
 
 #[test]
 fn every_size_is_resized_as_in_the_reference() {
-    let lines = String::from_utf8(read("resize.jsonl")).unwrap();
-    let cases: Vec<Json> = lines
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    assert_eq!(cases.len(), 20000);
-    let check = |case: &Json| {
+    each_on_all_cores(&cases(RUN, "resize.jsonl", 20000), |case| {
         let [width, height] = [0, 1].map(|i| case["size"][i].as_u64().unwrap() as usize);
         let options = json!({"min_pixels": case["limits"][0], "max_pixels": case["limits"][1]});
         let processor = processor(&options);
@@ -268,12 +269,42 @@ fn every_size_is_resized_as_in_the_reference() {
             let made = processor.run(&pattern(width, height)).unwrap();
             assert_eq!(*sha, sha256(&made.pixels), "{case}");
         }
-    };
+    });
+}
+
+fn each_on_all_cores(cases: &[Json], check: impl Fn(&Json) + Copy + Send) {
     let threads = std::thread::available_parallelism().map_or(1, usize::from);
     std::thread::scope(|scope| {
         for part in 0..threads {
             let cases = cases.iter().skip(part).step_by(threads);
             scope.spawn(move || cases.for_each(check));
+        }
+    });
+}
+
+fn muse_processor(tokens: &Json) -> Processor {
+    let config = json!({"image_processor": {
+        "image_processor_type": "MuseGlimmerImageProcessor",
+        "max_image_tokens": 4096,
+        "merge_size": 2,
+        "patch_size": 14,
+        "resample": 1,
+        "temporal_patch_size": 2,
+    }});
+    let processor = Processor::from_config(&config).unwrap();
+    (processor.with_options(&json!({"max_image_tokens": tokens}))).unwrap()
+}
+
+#[test]
+fn muse_resizes_every_size_as_the_reference() {
+    each_on_all_cores(&cases(MUSE, "resize.jsonl", 20000), |case| {
+        let [width, height] = [0, 1].map(|i| case["size"][i].as_u64().unwrap() as usize);
+        let processor = muse_processor(&case["tokens"]);
+        let (h, w) = processor.size(height, width).unwrap();
+        assert_eq!(json!([h, w]), case["made"], "{case}");
+        if let Some(sha) = case.get("sha256") {
+            let made = processor.run(&pattern(width, height)).unwrap();
+            assert_eq!(*sha, sha256(&made.pixels), "{case}");
         }
     });
 }
