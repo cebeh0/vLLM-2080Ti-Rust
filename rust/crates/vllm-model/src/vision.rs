@@ -46,7 +46,7 @@ const ROPE_POSITIONS: i64 = 8192;
 const ROPE_THETA: f64 = 10000.0;
 /// `BLOCK_K` and `BLOCK_M` of `apply_rotary` for a rotary dimension from 65
 /// to 128.
-const ROTARY_BLOCK_K: i64 = 128;
+pub(crate) const ROTARY_BLOCK_K: i64 = 128;
 const ROTARY_BLOCK_M: i64 = 8;
 
 fn err(msg: impl Into<String>) -> Error {
@@ -764,90 +764,22 @@ impl<'w> VisionTower<'w> {
         // "b s two head head_dim -> (two b) s head head_dim"
         let qk = ops::permute(&qk, &[2, 0, 1, 3, 4])?;
         let qk = ops::contiguous(&ops::reshape(&qk, &[2, patches, heads, dim])?)?;
-        let rotated = self.apply_rotary(run, &qk)?;
+        let rotated = apply_rotary(rt, &qk, run.cos, run.sin)?;
         self.observe(rt, &format!("{name}.apply_rotary_emb"), &rotated)?;
         let rotated = ops::view(&rotated, &[2, 1, patches, heads, dim])?;
         let q = ops::select(&rotated, 0, 0)?;
         let k = ops::select(&rotated, 0, 1)?;
 
-        let scale = (dim as f64).powf(-0.5);
-        let [q, k, v] = [&q, &k, &v].map(|x| ops::split_with_sizes(x, run.lens, 1));
-        let outputs = q?
-            .iter()
-            .zip(&k?)
-            .zip(&v?)
-            .map(|((q, k), v)| {
-                let out = ops::scaled_dot_product_attention(
-                    &ops::transpose(q, 1, 2)?,
-                    &ops::transpose(k, 1, 2)?,
-                    &ops::transpose(v, 1, 2)?,
-                    scale,
-                )?;
-                ops::transpose(&out, 1, 2)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let context = ops::cat(&outputs.iter().collect::<Vec<_>>(), 1)?;
+        let context = attend([&q, &k, &v], run.lens, dim)?;
         self.observe(rt, &format!("{name}.attn"), &context)?;
         // "b s h d -> s b (h d)"
         let context = ops::reshape(&ops::transpose(&context, 0, 1)?, &[patches, 1, heads * dim])?;
         ops::contiguous(&context)
     }
 
-    /// `apply_rotary` of vLLM's flash attention over `x` `[2, patches,
-    /// heads, head_dim]`.
-    fn apply_rotary(&self, run: &Run<'_>, x: &Tensor) -> Result<Tensor> {
-        let sizes = x.sizes()?;
-        let (batch, seqlen, heads) = (sizes[0], sizes[1], sizes[2]);
-        let out = ops::empty_like(x)?;
-        let (cos, sin) = (ops::contiguous(run.cos)?, ops::contiguous(run.sin)?);
-        let mut args = vec![
-            TritonArg::Tensor(&out),
-            TritonArg::Tensor(x),
-            TritonArg::Tensor(&cos),
-            TritonArg::Tensor(&sin),
-            // cu_seqlens, seqlen_offsets
-            TritonArg::None,
-            TritonArg::Int(0),
-            TritonArg::Int(seqlen),
-            TritonArg::Int(self.config.head_dim()),
-            TritonArg::Int(cos.sizes()?[0]),
-        ];
-        args.extend(out.strides()?.into_iter().map(TritonArg::Int));
-        args.extend(x.strides()?.into_iter().map(TritonArg::Int));
-        args.extend([
-            TritonArg::Int(ROTARY_BLOCK_K),
-            // IS_SEQLEN_OFFSETS_TENSOR, IS_VARLEN, INTERLEAVED, CONJUGATE
-            TritonArg::Bool(false),
-            TritonArg::Bool(false),
-            TritonArg::Bool(false),
-            TritonArg::Bool(false),
-            TritonArg::Int(ROTARY_BLOCK_M),
-        ]);
-        run.rt.triton(
-            ROTARY,
-            [
-                grid_dim(cdiv(seqlen, ROTARY_BLOCK_M))?,
-                grid_dim(heads)?,
-                grid_dim(batch)?,
-            ],
-            &args,
-        )?;
-        Ok(out)
-    }
-
-    /// `RowParallelLinear`: the product with this rank's columns, summed
-    /// over the ranks; the first rank adds the bias.
+    /// [`row_parallel`] on this rank.
     fn row_parallel(&self, comm: &TpCommunicator, x: &Tensor, w: &Affine) -> Result<Tensor> {
-        let out = if self.adds_bias {
-            ops::linear_bias(x, &w.weight, &w.bias)?
-        } else {
-            ops::linear(x, &w.weight)?
-        };
-        if comm.world_size() > 1 {
-            comm.all_reduce(&out)
-        } else {
-            Ok(out)
-        }
+        row_parallel(comm, x, w, self.adds_bias)
     }
 
     /// `Qwen3_VisionPatchMerger`: four neighbouring patches to one token.
@@ -863,6 +795,94 @@ impl<'w> VisionTower<'w> {
         let out = self.row_parallel(comm, &act, &w.merger_fc2)?;
         self.observe(rt, "merger.linear_fc2", &out)?;
         self.observe(rt, "merger", &out)?;
+        Ok(out)
+    }
+}
+
+/// `torch_sdpa_wrapper`: the attention of `[q, k, v]`, each `[1, patches,
+/// heads, head_dim]`, in which only the patches of the same run of `lens`
+/// attend to each other.
+pub(crate) fn attend(qkv: [&Tensor; 3], lens: &[i64], head_dim: i64) -> Result<Tensor> {
+    let scale = (head_dim as f64).powf(-0.5);
+    let [q, k, v] = qkv.map(|x| ops::split_with_sizes(x, lens, 1));
+    let outputs = q?
+        .iter()
+        .zip(&k?)
+        .zip(&v?)
+        .map(|((q, k), v)| {
+            let out = ops::scaled_dot_product_attention(
+                &ops::transpose(q, 1, 2)?,
+                &ops::transpose(k, 1, 2)?,
+                &ops::transpose(v, 1, 2)?,
+                scale,
+            )?;
+            ops::transpose(&out, 1, 2)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    ops::cat(&outputs.iter().collect::<Vec<_>>(), 1)
+}
+
+/// `apply_rotary` of vLLM's flash attention over `x` `[batch, patches,
+/// heads, head_dim]`, with `cos` and `sin` `[patches, head_dim / 2]` of the
+/// dtype of `x`.
+pub(crate) fn apply_rotary(rt: &Runtime, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    let sizes = x.sizes()?;
+    let [batch, seqlen, heads, head_dim] = sizes[..] else {
+        return Err(err(format!("rotary embedding of a tensor {sizes:?}")));
+    };
+    let out = ops::empty_like(x)?;
+    let (cos, sin) = (ops::contiguous(cos)?, ops::contiguous(sin)?);
+    let mut args = vec![
+        TritonArg::Tensor(&out),
+        TritonArg::Tensor(x),
+        TritonArg::Tensor(&cos),
+        TritonArg::Tensor(&sin),
+        // cu_seqlens, seqlen_offsets
+        TritonArg::None,
+        TritonArg::Int(0),
+        TritonArg::Int(seqlen),
+        TritonArg::Int(head_dim),
+        TritonArg::Int(cos.sizes()?[0]),
+    ];
+    args.extend(out.strides()?.into_iter().map(TritonArg::Int));
+    args.extend(x.strides()?.into_iter().map(TritonArg::Int));
+    args.extend([
+        TritonArg::Int(ROTARY_BLOCK_K),
+        // IS_SEQLEN_OFFSETS_TENSOR, IS_VARLEN, INTERLEAVED, CONJUGATE
+        TritonArg::Bool(false),
+        TritonArg::Bool(false),
+        TritonArg::Bool(false),
+        TritonArg::Bool(false),
+        TritonArg::Int(ROTARY_BLOCK_M),
+    ]);
+    rt.triton(
+        ROTARY,
+        [
+            grid_dim(cdiv(seqlen, ROTARY_BLOCK_M))?,
+            grid_dim(heads)?,
+            grid_dim(batch)?,
+        ],
+        &args,
+    )?;
+    Ok(out)
+}
+
+/// `RowParallelLinear`: the product with this rank's columns, summed over
+/// the ranks; the first rank adds the bias.
+pub(crate) fn row_parallel(
+    comm: &TpCommunicator,
+    x: &Tensor,
+    w: &Affine,
+    adds_bias: bool,
+) -> Result<Tensor> {
+    let out = if adds_bias {
+        ops::linear_bias(x, &w.weight, &w.bias)?
+    } else {
+        ops::linear(x, &w.weight)?
+    };
+    if comm.world_size() > 1 {
+        comm.all_reduce(&out)
+    } else {
         Ok(out)
     }
 }

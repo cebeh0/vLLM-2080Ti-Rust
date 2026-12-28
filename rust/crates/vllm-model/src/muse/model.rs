@@ -34,7 +34,7 @@ pub const MUSE_LOGITS_PROCESSOR: &str = "logits_processor";
 
 /// `RMSNorm` over the last dimension with a weight of the input's dtype or
 /// none (`_C::rms_norm`).
-fn rms_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
+pub(super) fn rms_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     let out = ops::empty(&x.sizes()?, x.dtype()?, x.device()?)?;
     ops::call_void(
         "_C::rms_norm",
