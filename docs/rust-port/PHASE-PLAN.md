@@ -155,6 +155,10 @@ Plan of 2026-12-28, approved the same day: [PLAN-MUSE.md](PLAN-MUSE.md). One rou
 
 Agreed on 2026-12-28, after the basic version of Muse Glimmer. Not started. One command takes a machine with two 2080 Ti of 22 GB from nothing to the guided start of the launcher: it checks cards, driver, Docker and disk, fetches the repository, the fork's published image and the toolchain, asks for the checkpoints or offers to download them, builds the kernels of the chosen profile, the runtime image and the launcher. It uses no sudo, and running it again goes on where it stopped. There is still no ready-made image of the port, because it would hold NVIDIA's libraries.
 
+### Later – new releases of the original
+
+Proposed on 2026-12-28, not decided. Every new release of weicj's fork is looked through for what concerns the port's models: kernels, bug fixes, new models. Only that is taken over, and compared with the original again. Agreed so far is that v0.3.8, the reference for Muse Glimmer, comes into the fork's `main` after this phase. Open is a step of its own that moves Qwen4 from v0.3.5-post8 to v0.3.8.
+
 ### Later – new GPU kernels
 
 Agreed on 2026-12-27 as a phase of its own, after the basic version of Muse Glimmer 1.5 30B. Not started; it gets its own plan. Until then the rule of the assignment applies: the kernels stay those of the reference.
