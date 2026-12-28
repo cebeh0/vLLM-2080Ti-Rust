@@ -28,17 +28,21 @@ reference=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
 toolchain=${RUSTPORT_TOOLCHAIN:-$HOME/rustport/toolchain}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$workspace/Cargo.toml" | head -n 1)
 out=$workspace/target/image
-wanted=("${@:2}")
-routes=("${wanted[@]}")
-if (( ${#wanted[@]} == 0 )); then
-    for route in fp8kv1x fp8kv2x fp8kv3x fp8kv4x int4align nvfp4kv muse; do
-        if [[ -e $kernels/$route ]]; then routes+=("$route"); else echo "without $route: $kernels has no kernels of it" >&2; fi
+# As in vllm-launcher/src/routes.rs.
+routes=(fp8kv1x fp8kv2x fp8kv3x fp8kv4x int4align nvfp4kv muse)
+packed=("${@:2}")
+for route in "${packed[@]}"; do
+    [[ " ${routes[*]} " == *" $route "* ]] || { echo "no route $route" >&2; exit 64; }
+done
+if (( ${#packed[@]} == 0 )); then
+    for route in "${routes[@]}"; do
+        if [[ -e $kernels/$route ]]; then packed+=("$route"); else echo "without $route: $kernels has no kernels of it" >&2; fi
     done
 fi
-(( ${#routes[@]} )) || { echo "no kernels in $kernels, kernels.sh builds them" >&2; exit 2; }
+(( ${#packed[@]} )) || { echo "no kernels in $kernels, kernels.sh builds them" >&2; exit 2; }
 
 mounts=()
-for route in "${routes[@]}"; do
+for route in "${packed[@]}"; do
     if [[ ! -d $kernels/$route/triton || ! -d $kernels/$route/humming ]]; then
         echo "no kernels of $route in $kernels/$route (triton/ and humming/)" >&2
         exit 2
@@ -58,7 +62,7 @@ cargo metadata --format-version 1 --locked --offline \
 docker run --rm --network none --user "$(id -u):$(id -g)" \
     -v "$repo:/repo:ro" -v "$toolchain:/toolchain:ro" -v "$out:/out" "${mounts[@]}" \
     --entrypoint python3 "$reference" -I "/repo/$(basename "$workspace")/image/collect.py" \
-    --build /out/build.jsonl --metadata /out/metadata.json --repo /repo --out /out "${routes[@]}"
+    --build /out/build.jsonl --metadata /out/metadata.json --repo /repo --out /out "${packed[@]}"
 
 docker build --network none -t "rustport:$version" -f "$here/Dockerfile" \
     --label org.opencontainers.image.title=rustport \
