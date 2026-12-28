@@ -36,6 +36,7 @@ from text import Out, dump, error, load_tokenizer, random_text  # noqa: E402
 
 TOP = 248320
 STOP_TOKENS = (248046, 248044)
+DETOKENIZER = "SlowIncrementalDetokenizer"
 
 
 class Tokens:
@@ -287,10 +288,10 @@ def part_text(args):
 
 def deltas_of(tok, spec, ids):
     """The text each token adds, without stop strings."""
-    from vllm.v1.engine.detokenizer import IncrementalDetokenizer, SlowIncrementalDetokenizer
+    from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 
     detok = IncrementalDetokenizer.from_new_request(tok, make_request({**spec, "stop": []}, tok))
-    assert type(detok) is SlowIncrementalDetokenizer
+    assert type(detok).__name__ == DETOKENIZER
     deltas = []
     for t in ids:
         assert detok.update([t], False) is None
@@ -554,7 +555,7 @@ def part_words(args):
 
     tok = load_tokenizer(args.model)
     rng = random.Random(84)
-    specials = list(tok.special_tokens)
+    specials = Tokens(tok, rng).specials
 
     def encode(words):
         try:

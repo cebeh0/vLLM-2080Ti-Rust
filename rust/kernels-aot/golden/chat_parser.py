@@ -38,6 +38,7 @@ from output import Processor, spec_of, steps_of  # noqa: E402
 from text import Out, load_renderer, load_tokenizer, random_text  # noqa: E402
 
 EOS = 248046
+PARSER = "qwen4"
 CONFIGS = {
     # reasoning parser, tool parser
     "both": (True, True),
@@ -52,8 +53,8 @@ def parser_class(config, tok):
 
     reasoning, tools = CONFIGS[config]
     return ParserManager.get_parser(
-        tool_parser_name="qwen4" if tools else None,
-        reasoning_parser_name="qwen4" if reasoning else "",
+        tool_parser_name=PARSER if tools else None,
+        reasoning_parser_name=PARSER if reasoning else "",
         enable_auto_tools=tools, tokenizer=tok,
     )
 
@@ -683,7 +684,7 @@ def part_request(args):
     if args.strict is None:
         runs = [
             subprocess.Popen(
-                [sys.executable, __file__, "--part", "request", "--model", args.model, "--out", str(args.out),
+                [sys.executable, sys.argv[0], "--part", "request", "--model", args.model, "--out", str(args.out),
                  "--strict", strict],
                 env={**os.environ, "VLLM_ENFORCE_STRICT_TOOL_CALLING": strict})
             for strict in ("1", "0")
@@ -702,7 +703,7 @@ def part_request(args):
         config: OnlineRenderer(
             renderer.model_config, renderer, request_logger=None, chat_template=None,
             chat_template_content_format="auto", enable_auto_tools=tools,
-            tool_parser="qwen4" if tools else None, reasoning_parser="qwen4" if reasoning else None)
+            tool_parser=PARSER if tools else None, reasoning_parser=PARSER if reasoning else None)
         for config, (reasoning, tools) in CONFIGS.items()
     }
     out = Out(args.out / f"request-{args.strict}.jsonl")
@@ -739,7 +740,7 @@ def part_request(args):
                 case["after"] = [request.skip_special_tokens, request.spaces_between_special_tokens]
                 case["grammar"] = request.structured_outputs is not None
                 constrained += case["grammar"]
-                if CONFIGS[config][0]:
+                if CONFIGS[config][0] and PARSER == "qwen4":
                     case["thinking"] = parser.reasoning_parser._parser_engine.thinking_enabled
                 out.write(case)
 
