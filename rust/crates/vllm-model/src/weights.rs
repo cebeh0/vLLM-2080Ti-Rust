@@ -219,11 +219,11 @@ pub struct ModelWeights {
     pub rotary_cos_sin: Option<Tensor>,
 }
 
-fn usize_of(v: i64, what: &str) -> Result<usize> {
+pub(crate) fn usize_of(v: i64, what: &str) -> Result<usize> {
     usize::try_from(v).map_err(|_| Error::new(format!("{what} = {v} is negative")))
 }
 
-fn expect_shape(name: &str, host: &HostTensor, shape: &[usize]) -> Result<()> {
+pub(crate) fn expect_shape(name: &str, host: &HostTensor, shape: &[usize]) -> Result<()> {
     if host.shape != shape {
         return Err(Error::new(format!(
             "{name}: shape {:?}, expected {shape:?}",
@@ -234,7 +234,7 @@ fn expect_shape(name: &str, host: &HostTensor, shape: &[usize]) -> Result<()> {
 }
 
 /// `rows` zero rows of the dtype and row shape of `like`.
-fn zero_rows(like: &HostTensor, rows: usize) -> HostTensor {
+pub(crate) fn zero_rows(like: &HostTensor, rows: usize) -> HostTensor {
     let row_bytes = like.bytes.len() / like.shape[0].max(1);
     let mut shape = like.shape.clone();
     shape[0] = rows;
@@ -254,6 +254,44 @@ pub(crate) fn upload(host: &HostTensor, dtype: DType, device: Device) -> Result<
     Ok(dst)
 }
 
+/// `load` for each of the `count` decoder layers, in order. Reads of one
+/// small tensor after the other leave a cold disk at half its speed: a thread
+/// of its own announces a layer's.
+pub(crate) fn announce_layers<L>(
+    ckpt: &Checkpoint,
+    count: usize,
+    load: impl Fn(usize) -> Result<L>,
+) -> Result<Vec<L>> {
+    thread::scope(|scope| {
+        let (announced, next) = mpsc::sync_channel(LAYERS_AHEAD);
+        let announcer = scope.spawn(move || -> Result<()> {
+            for l in 0..count {
+                let p = format!("{CKPT}layers.{l}.");
+                // Qwen4's n-gram table stays on the disk.
+                let table = format!("{p}ple.ple_embedding.ngram_embedding.shard_");
+                ckpt.will_need(|name| name.starts_with(&p) && !name.starts_with(&table))?;
+                if announced.send(()).is_err() {
+                    break; // the loader gave up
+                }
+            }
+            Ok(())
+        });
+        let layers = (0..count)
+            .map(|l| {
+                // The announcer's own error takes the place of this one.
+                next.recv()
+                    .map_err(|_| Error::new("the reads of a layer are not announced"))?;
+                load(l)
+            })
+            .collect::<Result<Vec<_>>>();
+        drop(next);
+        match announcer.join() {
+            Ok(announced) => announced.and(layers),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 /// Reads checkpoint tensors for one rank and places them on its device.
 #[derive(Debug)]
 pub(crate) struct Source<'a> {
@@ -263,12 +301,21 @@ pub(crate) struct Source<'a> {
     pub(crate) quant: WeightQuant,
 }
 
-impl Source<'_> {
-    fn read(&self, name: &str) -> Result<HostTensor> {
+impl<'a> Source<'a> {
+    pub(crate) fn new(ckpt: &'a Checkpoint, tp: TpRank, device: Device) -> Result<Self> {
+        Ok(Self {
+            ckpt,
+            tp,
+            device,
+            quant: WeightQuant::from_checkpoint(ckpt.dir())?,
+        })
+    }
+
+    pub(crate) fn read(&self, name: &str) -> Result<HostTensor> {
         self.ckpt.read(name)
     }
 
-    fn rows(&self, name: &str, start: usize, len: usize) -> Result<HostTensor> {
+    pub(crate) fn rows(&self, name: &str, start: usize, len: usize) -> Result<HostTensor> {
         self.ckpt.read_narrow(name, 0, start, len)
     }
 
@@ -289,7 +336,7 @@ impl Source<'_> {
 
     /// A tensor of `dtype` on the device holding `host`: `param.copy_(loaded)`
     /// with `loaded` in host memory.
-    fn upload(&self, host: &HostTensor, dtype: DType) -> Result<Tensor> {
+    pub(crate) fn upload(&self, host: &HostTensor, dtype: DType) -> Result<Tensor> {
         upload(host, dtype, self.device)
     }
 
@@ -298,14 +345,14 @@ impl Source<'_> {
     }
 
     /// A replicated fp16 parameter of the given shape.
-    fn replicated(&self, name: &str, shape: &[usize]) -> Result<Tensor> {
+    pub(crate) fn replicated(&self, name: &str, shape: &[usize]) -> Result<Tensor> {
         let host = self.read(name)?;
         expect_shape(name, &host, shape)?;
         self.half(&host)
     }
 
     /// The bytes of `host` on the device, unchanged.
-    fn raw(&self, host: &HostTensor) -> Result<Tensor> {
+    pub(crate) fn raw(&self, host: &HostTensor) -> Result<Tensor> {
         host.to_tensor(self.device)
     }
 
@@ -397,12 +444,7 @@ impl<'a> WeightLoader<'a> {
         device: Device,
     ) -> Result<Self> {
         Ok(Self {
-            src: Source {
-                ckpt,
-                tp,
-                device,
-                quant: WeightQuant::from_checkpoint(ckpt.dir())?,
-            },
+            src: Source::new(ckpt, tp, device)?,
             config,
             d: Dims::new(config)?,
         })
@@ -501,35 +543,8 @@ impl ModelWeights {
         repack: &WeightRepack,
     ) -> Result<Self> {
         let loader = WeightLoader::new(ckpt, config, tp, device)?;
-        // Reads of one small tensor after the other leave a cold disk at
-        // half its speed: a thread of its own announces a layer's.
-        let layers = thread::scope(|scope| {
-            let (announced, next) = mpsc::sync_channel(LAYERS_AHEAD);
-            let announcer = scope.spawn(move || -> Result<()> {
-                for l in 0..config.layer_types.len() {
-                    let p = format!("{CKPT}layers.{l}.");
-                    let table = format!("{p}ple.ple_embedding.ngram_embedding.shard_");
-                    ckpt.will_need(|name| name.starts_with(&p) && !name.starts_with(&table))?;
-                    if announced.send(()).is_err() {
-                        break; // the loader gave up
-                    }
-                }
-                Ok(())
-            });
-            let layers = (0..config.layer_types.len())
-                .map(|l| {
-                    // The announcer's own error takes the place of this one.
-                    next.recv()
-                        .map_err(|_| Error::new("the reads of a layer are not announced"))?;
-                    loader.layer(l, repack)
-                })
-                .collect::<Result<Vec<_>>>();
-            drop(next);
-            match announcer.join() {
-                Ok(announced) => announced.and(layers),
-                Err(panic) => std::panic::resume_unwind(panic),
-            }
-        })?;
+        let count = config.layer_types.len();
+        let layers = announce_layers(ckpt, count, |l| loader.layer(l, repack))?;
         let has_qsa = layers
             .iter()
             .any(|l| matches!(l.mixer, MixerWeights::Qsa(_)));
@@ -1095,7 +1110,7 @@ fn load_experts(
 }
 
 /// Fails unless `repack` moves `bits`-bit codes.
-fn require_repack_bits(repack: &WeightRepack, bits: i64) -> Result<()> {
+pub(crate) fn require_repack_bits(repack: &WeightRepack, bits: i64) -> Result<()> {
     if repack.weight_bits() != bits {
         return Err(Error::new(format!(
             "the weights need the {bits}-bit repack kernel, got the {}-bit one",

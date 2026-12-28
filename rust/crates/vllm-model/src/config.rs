@@ -81,19 +81,54 @@ pub struct TextConfig {
     pub number_of_conv_states: i64,
 }
 
+const CLASS: &str = "Qwen4-Exp text config";
+
 fn err(msg: impl Into<String>) -> Error {
-    Error::new(format!("Qwen4-Exp text config: {}", msg.into()))
+    Error::new(format!("{CLASS}: {}", msg.into()))
 }
 
-/// Reads optional keys of one JSON object with typed defaults.
-struct Fields<'a>(&'a serde_json::Map<String, Value>);
+/// Reads a JSON file; errors name `class`, what it is read for.
+pub(crate) fn read_json(class: &str, path: &Path) -> Result<Value> {
+    let err = |e: String| Error::new(format!("{class}: {}: {e}", path.display()));
+    let text = std::fs::read_to_string(path).map_err(|e| err(e.to_string()))?;
+    serde_json::from_str(&text).map_err(|e| err(e.to_string()))
+}
 
-impl Fields<'_> {
-    fn get(&self, key: &str) -> Option<&Value> {
-        self.0.get(key).filter(|v| !v.is_null())
+/// Reads optional keys of one JSON object with typed defaults. Errors name
+/// `class`, the configuration the object belongs to.
+pub(crate) struct Fields<'a> {
+    class: &'a str,
+    object: &'a serde_json::Map<String, Value>,
+}
+
+impl<'a> Fields<'a> {
+    pub(crate) fn new(class: &'a str, json: &'a Value) -> Result<Self> {
+        let object = json
+            .as_object()
+            .ok_or_else(|| Error::new(format!("{class}: not an object")))?;
+        Ok(Self { class, object })
     }
 
-    fn int(&self, key: &str, default: i64) -> Result<i64> {
+    fn err(&self, msg: impl Into<String>) -> Error {
+        Error::new(format!("{}: {}", self.class, msg.into()))
+    }
+
+    pub(crate) fn get(&self, key: &str) -> Option<&'a Value> {
+        self.object.get(key).filter(|v| !v.is_null())
+    }
+
+    pub(crate) fn object(&self, key: &str) -> Result<Option<Self>> {
+        match self.get(key) {
+            None => Ok(None),
+            Some(Value::Object(object)) => Ok(Some(Self {
+                class: self.class,
+                object,
+            })),
+            Some(v) => Err(self.err(format!("{key} is not an object: {v}"))),
+        }
+    }
+
+    pub(crate) fn int(&self, key: &str, default: i64) -> Result<i64> {
         self.opt_int(key).map(|v| v.unwrap_or(default))
     }
 
@@ -103,50 +138,70 @@ impl Fields<'_> {
             Some(v) => v
                 .as_i64()
                 .map(Some)
-                .ok_or_else(|| err(format!("{key} is not an integer: {v}"))),
+                .ok_or_else(|| self.err(format!("{key} is not an integer: {v}"))),
         }
     }
 
-    fn float(&self, key: &str, default: f64) -> Result<f64> {
+    pub(crate) fn float(&self, key: &str, default: f64) -> Result<f64> {
         match self.get(key) {
             None => Ok(default),
             Some(v) => v
                 .as_f64()
-                .ok_or_else(|| err(format!("{key} is not a number: {v}"))),
+                .ok_or_else(|| self.err(format!("{key} is not a number: {v}"))),
         }
     }
 
-    fn boolean(&self, key: &str, default: bool) -> Result<bool> {
+    pub(crate) fn boolean(&self, key: &str, default: bool) -> Result<bool> {
         match self.get(key) {
             None => Ok(default),
             Some(v) => v
                 .as_bool()
-                .ok_or_else(|| err(format!("{key} is not a bool: {v}"))),
+                .ok_or_else(|| self.err(format!("{key} is not a bool: {v}"))),
         }
     }
 
-    fn opt_str(&self, key: &str) -> Result<Option<String>> {
+    pub(crate) fn opt_str(&self, key: &str) -> Result<Option<String>> {
         match self.get(key) {
             None => Ok(None),
             Some(v) => v
                 .as_str()
                 .map(|s| Some(s.to_owned()))
-                .ok_or_else(|| err(format!("{key} is not a string: {v}"))),
+                .ok_or_else(|| self.err(format!("{key} is not a string: {v}"))),
         }
     }
 
     fn int_list(&self, key: &str) -> Result<Option<Vec<i64>>> {
+        self.list(key, "integer", Value::as_i64)
+    }
+
+    pub(crate) fn float_list(&self, key: &str) -> Result<Option<Vec<f64>>> {
+        self.list(key, "number", Value::as_f64)
+    }
+
+    /// One integer or a list of them, as `eos_token_id` may be.
+    pub(crate) fn int_or_list(&self, key: &str) -> Result<Option<Vec<i64>>> {
+        match self.get(key) {
+            Some(Value::Array(_)) => self.int_list(key),
+            _ => Ok(self.opt_int(key)?.map(|id| vec![id])),
+        }
+    }
+
+    fn list<T>(
+        &self,
+        key: &str,
+        kind: &str,
+        item: impl Fn(&Value) -> Option<T>,
+    ) -> Result<Option<Vec<T>>> {
         match self.get(key) {
             None => Ok(None),
             Some(Value::Array(items)) => items
                 .iter()
                 .map(|v| {
-                    v.as_i64()
-                        .ok_or_else(|| err(format!("{key} has a non-integer entry {v}")))
+                    item(v).ok_or_else(|| self.err(format!("{key} has a non-{kind} entry {v}")))
                 })
                 .collect::<Result<Vec<_>>>()
                 .map(Some),
-            Some(v) => Err(err(format!("{key} is not a list: {v}"))),
+            Some(v) => Err(self.err(format!("{key} is not a list: {v}"))),
         }
     }
 }
@@ -155,10 +210,7 @@ impl TextConfig {
     /// Reads `text_config` of the checkpoint's `config.json`.
     pub fn from_checkpoint(dir: &Path) -> Result<Self> {
         let path = dir.join("config.json");
-        let text =
-            std::fs::read_to_string(&path).map_err(|e| err(format!("{}: {e}", path.display())))?;
-        let json: Value =
-            serde_json::from_str(&text).map_err(|e| err(format!("{}: {e}", path.display())))?;
+        let json = read_json(CLASS, &path)?;
         let text_config = json
             .get("text_config")
             .ok_or_else(|| err(format!("{} has no text_config", path.display())))?;
@@ -167,10 +219,7 @@ impl TextConfig {
 
     /// Reads a `text_config` object with the defaults of `Qwen4ExpTextConfig`.
     pub fn from_json(json: &Value) -> Result<Self> {
-        let obj = json
-            .as_object()
-            .ok_or_else(|| err("text_config is not an object"))?;
-        let f = Fields(obj);
+        let f = Fields::new(CLASS, json)?;
         let hidden_size = f.int("hidden_size", 2048)?;
         let num_hidden_layers = usize::try_from(f.int("num_hidden_layers", 40)?)
             .map_err(|_| err("num_hidden_layers is negative"))?;
@@ -211,25 +260,18 @@ impl TextConfig {
                 .collect::<Result<Vec<_>>>()?,
             Some(v) => return Err(err(format!("layer_types is not a list: {v}"))),
         };
-        let eos_token_id = match f.get("eos_token_id") {
-            None => Vec::new(),
-            Some(Value::Array(_)) => f.int_list("eos_token_id")?.unwrap_or_default(),
-            Some(_) => vec![f.int("eos_token_id", 0)?],
-        };
-        let rope_parameters = match f.get("rope_parameters") {
-            None => None,
-            Some(Value::Object(rope)) => {
-                let r = Fields(rope);
-                Some(RopeParameters {
+        let eos_token_id = f.int_or_list("eos_token_id")?.unwrap_or_default();
+        let rope_parameters = (f.object("rope_parameters")?)
+            .map(|r| {
+                Ok::<_, Error>(RopeParameters {
                     rope_type: r.opt_str("rope_type")?.unwrap_or_else(|| "default".into()),
                     rope_theta: r.float("rope_theta", 10_000.0)?,
                     partial_rotary_factor: r.float("partial_rotary_factor", 1.0)?,
                     mrope_section: r.int_list("mrope_section")?.unwrap_or_default(),
                     mrope_interleaved: r.boolean("mrope_interleaved", false)?,
                 })
-            }
-            Some(v) => return Err(err(format!("rope_parameters is not an object: {v}"))),
-        };
+            })
+            .transpose()?;
         let config = Self {
             vocab_size: f.int("vocab_size", 248_320)?,
             hidden_size,

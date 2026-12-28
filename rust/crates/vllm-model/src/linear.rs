@@ -7,7 +7,9 @@
 //! or INT4 W4A16 weights through the Humming dense GEMM
 //! (`CompressedTensorsWNA16` with `HummingLinearKernel`:
 //! `apply_humming_linear`, which calls `humming_forward` without input
-//! processing, since the activations stay FP16).
+//! processing, since the activations stay FP16). NVFP4 weights with FP16
+//! activations go through the same GEMM (`HummingNvFp4LinearKernel`,
+//! [`Nvfp4Linear`]).
 
 use vllm_sys::{Arg, DType, Error, Result, Tensor};
 
@@ -25,6 +27,24 @@ pub struct Int4Weight {
     pub scale: Tensor,
     pub shape_n: i64,
     pub shape_k: i64,
+}
+
+/// The parameters `HummingNvFp4LinearKernel.process_weights_after_loading`
+/// leaves of an NVFP4 layer: the repacked codes, the transposed, permuted
+/// group scales and the global scale.
+#[derive(Debug)]
+pub struct Nvfp4Weight {
+    /// int32 `[K / 16, 2 * N]` (`weight_repack_nk` of the packed codes).
+    pub weight: Tensor,
+    /// float8_e4m3fn `[K / 16, N]`, permuted per 64 channels.
+    pub scale: Tensor,
+    /// float32 `[1]`.
+    pub scale_2: Tensor,
+    /// The outputs, padded with zero rows to a multiple of 256.
+    pub shape_n: i64,
+    pub shape_k: i64,
+    /// The outputs without the padding: what the GEMM returns.
+    pub outputs: i64,
 }
 
 /// The weight of one linear layer on one rank.
@@ -91,38 +111,84 @@ impl<'w> Linear<'w> {
         match self {
             Self::Half(w) => ops::linear(x, w),
             Self::Int4 { w, configs, locks } => {
-                // apply_humming_linear: x.reshape(-1, x.size(-1)); no bias
-                // (skip_bias_add without a zero_bias buffer).
-                let inputs = ops::reshape(x, &[-1, w.shape_k])?;
-                let out = ops::call_tensor(
-                    "humming::launch_kernel",
-                    "",
-                    &[
-                        Arg::Tensor(configs),
-                        Arg::Tensor(&inputs),
-                        Arg::Tensor(&w.weight),
-                        Arg::Tensor(&w.scale),
-                        Arg::None,
-                        Arg::None,
-                        Arg::None,
-                        Arg::None,
-                        Arg::None,
-                        Arg::None,
-                        Arg::None,
-                        Arg::None,
-                        Arg::None,
-                        Arg::None,
-                        Arg::Tensor(locks),
-                        Arg::Int(1),
-                        Arg::Int(0),
-                        Arg::Bool(true),
-                    ],
-                )?;
-                let sizes = x.sizes()?;
-                let mut shape = sizes[..sizes.len() - 1].to_vec();
-                shape.push(w.shape_n);
-                ops::view(&out, &shape)
+                dense_gemm(configs, x, [&w.weight, &w.scale], None, locks, w.shape_n)
             }
         }
     }
+}
+
+/// An NVFP4 layer ready to run.
+#[derive(Debug)]
+pub struct Nvfp4Linear<'w> {
+    w: &'w Nvfp4Weight,
+    configs: &'w Tensor,
+    locks: Tensor,
+}
+
+impl<'w> Nvfp4Linear<'w> {
+    pub fn new(w: &'w Nvfp4Weight, dense: &'w DenseDispatch, rt: &Runtime) -> Result<Self> {
+        Ok(Self {
+            w,
+            configs: dense.configs(w.shape_n, w.shape_k)?,
+            locks: humming_locks(rt)?,
+        })
+    }
+
+    /// `x @ W.T` for `x` `[M, K]` float16: `[M, N]` without the padding.
+    pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let w = self.w;
+        dense_gemm(
+            self.configs,
+            x,
+            [&w.weight, &w.scale],
+            Some(&w.scale_2),
+            &self.locks,
+            w.outputs,
+        )
+    }
+}
+
+/// `apply_humming_linear` without input processing: the dense GEMM over the
+/// rows of `x` `[.., K]`, `[.., outputs]`. No bias (skip_bias_add without a
+/// zero_bias buffer).
+fn dense_gemm(
+    configs: &Tensor,
+    x: &Tensor,
+    weight: [&Tensor; 2],
+    scale_2: Option<&Tensor>,
+    locks: &Tensor,
+    outputs: i64,
+) -> Result<Tensor> {
+    let mut shape = x.sizes()?;
+    let Some(last) = shape.last_mut() else {
+        return Err(Error::new("a linear layer needs an input dimension"));
+    };
+    let inputs = ops::reshape(x, &[-1, *last])?;
+    *last = outputs;
+    let [codes, scale] = weight;
+    let out = ops::call_tensor(
+        "humming::launch_kernel",
+        "",
+        &[
+            Arg::Tensor(configs),
+            Arg::Tensor(&inputs),
+            Arg::Tensor(codes),
+            Arg::Tensor(scale),
+            scale_2.map_or(Arg::None, Arg::Tensor),
+            Arg::None,
+            Arg::None,
+            Arg::None,
+            Arg::None,
+            Arg::None,
+            Arg::None,
+            Arg::None,
+            Arg::None,
+            Arg::None,
+            Arg::Tensor(locks),
+            Arg::Int(1),
+            Arg::Int(0),
+            Arg::Bool(true),
+        ],
+    )?;
+    ops::view(&out, &shape)
 }

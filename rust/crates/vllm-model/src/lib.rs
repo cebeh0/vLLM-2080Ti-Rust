@@ -21,6 +21,7 @@ pub mod input_batch;
 pub mod linear;
 pub mod model;
 pub mod moe;
+pub mod muse;
 pub mod ngram;
 pub mod ops;
 pub mod pages;

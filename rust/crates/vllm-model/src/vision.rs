@@ -26,7 +26,6 @@ use vllm_sys::triton::TritonArg;
 use vllm_sys::{Device, Error, Result, Tensor};
 
 use crate::ops;
-use crate::quant::WeightQuant;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::weights::{rotary_cos_sin_cache, Source, TpRank, PARAM_DTYPE};
 
@@ -380,12 +379,7 @@ impl VisionWeights {
     ) -> Result<Self> {
         let c = config;
         let loader = Loader {
-            src: Source {
-                ckpt,
-                tp,
-                device,
-                quant: WeightQuant::from_checkpoint(ckpt.dir())?,
-            },
+            src: Source::new(ckpt, tp, device)?,
         };
         let (hidden, merged) = (c.hidden_size, c.merged_size());
         let blocks = (0..c.depth)
