@@ -204,7 +204,9 @@ else
     gpu_args=(--gpus "$gpus")
 fi
 
-exec docker run --rm "${gpu_args[@]}" --ipc=host --user "$(id -u):$(id -g)" \
+# --init: as process 1 cargo would ignore SIGTERM, and its tests would go on
+# behind a time limit, with the cards in use.
+exec docker run --rm --init "${gpu_args[@]}" --ipc=host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp \
     -e RUSTUP_HOME=/toolchain/rustup -e CARGO_HOME=/toolchain/cargo \
     -e PATH=/toolchain/cargo/bin:/usr/local/cuda/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
