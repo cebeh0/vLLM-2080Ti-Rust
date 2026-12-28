@@ -8,9 +8,10 @@
 
 use vllm_model::input_batch::InputBatch;
 use vllm_model::model::{ImageEmbeds, ModelOutput, TextModel};
-use vllm_model::muse::MuseModel;
+use vllm_model::muse::{MuseModel, MuseVisionEncoder};
 use vllm_model::rope::RequestPositions;
 use vllm_model::step_buffer::StepSignature;
+use vllm_model::vision::{VisionInput, VisionTower};
 use vllm_model::Runtime;
 use vllm_sys::dist::TpCommunicator;
 use vllm_sys::{Error, Result, Tensor};
@@ -77,6 +78,56 @@ impl TargetModel<'_, '_, '_> {
         match self {
             Self::Qwen4(model, _) => model.gather_logits(comm, local),
             Self::Muse(model) => model.gather_logits(rt, comm, local),
+        }
+    }
+}
+
+/// What makes the embeddings of images for the target model of a rank.
+#[derive(Debug, Clone, Copy)]
+pub enum VisionModel<'m, 'w> {
+    Qwen4(&'m VisionTower<'w>),
+    Muse(&'m MuseVisionEncoder<'w>),
+}
+
+impl VisionModel<'_, '_> {
+    /// How many embeddings an image of `grid` patches has.
+    pub fn tokens(&self, grid: [i64; 3]) -> i64 {
+        match self {
+            Self::Qwen4(tower) => tower.tokens(grid),
+            Self::Muse(encoder) => encoder.tokens(grid),
+        }
+    }
+
+    /// The bytes of a patch.
+    pub fn patch_bytes(&self) -> i64 {
+        match self {
+            Self::Qwen4(tower) => tower.config().patch_bytes(),
+            Self::Muse(encoder) => encoder.config().patch_bytes(),
+        }
+    }
+
+    /// How many positions down and across the tokens of an image of `grid`
+    /// patches have; none if they count on like those of text.
+    pub fn positions(&self, [_, height, width]: [i64; 3]) -> Option<[i64; 2]> {
+        match self {
+            Self::Qwen4(tower) => {
+                let merge = tower.config().spatial_merge_size;
+                Some([height / merge, width / merge])
+            }
+            Self::Muse(_) => None,
+        }
+    }
+
+    /// The embeddings `[tokens, hidden]` of each of `images`, made in one run.
+    pub fn embed(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        images: &[VisionInput<'_>],
+    ) -> Result<Vec<Tensor>> {
+        match self {
+            Self::Qwen4(tower) => tower.embed(rt, comm, images),
+            Self::Muse(encoder) => encoder.embed(rt, comm, images),
         }
     }
 }

@@ -22,7 +22,9 @@ use vllm_model::dflash::{
 };
 use vllm_model::humming::{DenseDispatch, HummingDispatch, HummingKernels, WeightRepack};
 use vllm_model::model::TextModel;
-use vllm_model::muse::{MuseConfig, MuseModel, MuseWeights};
+use vllm_model::muse::{
+    MuseConfig, MuseModel, MuseVisionConfig, MuseVisionEncoder, MuseVisionWeights, MuseWeights,
+};
 use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
 use vllm_model::vision::{VisionConfig, VisionTower, VisionWeights};
 use vllm_model::{ModelConfig, ModelWeights, Runtime, TextConfig, TpRank};
@@ -38,7 +40,7 @@ use crate::kv_cache::{DraftKv, KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
 use crate::request::RouteSampling;
 use crate::route::Route;
 use crate::runner::{profile_run_blocks, RankModel, Runner, RunnerConfig};
-use crate::target_model::{NgramContext, TargetModel};
+use crate::target_model::{NgramContext, TargetModel, VisionModel};
 
 /// The blocks of a rank's KV pool.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -397,7 +399,7 @@ impl RankSetup<'_> {
             .transpose()?;
         let on = RankModel {
             model: TargetModel::Qwen4(&model, NgramContext::new(config)?),
-            vision: vision.as_ref(),
+            vision: vision.as_ref().map(VisionModel::Qwen4),
             rt: &rt,
             comm,
             dcp: place.dcp,
@@ -413,9 +415,6 @@ impl RankSetup<'_> {
         blocks: KvBlockCount,
         f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
     ) -> Result<R> {
-        if self.images.is_some() {
-            return Err(Error::new("Muse Glimmer runs without images so far"));
-        }
         load_sm75_muse()?;
         let Place { comm, tp, .. } = place;
         let device = Device::Cuda(place.device_index);
@@ -427,9 +426,20 @@ impl RankSetup<'_> {
         let model = MuseModel::new(config, tp, &weights, &dense, &rt)?
             .with_aux_layers(&self.aux_layers())?;
         let draft = self.draft_parts(place, model.target_head(), Some((&repack, &dense)))?;
+        let vision = match self.images {
+            None => None,
+            Some(_) => {
+                let vision = MuseVisionConfig::from_checkpoint(&self.files.model_dir, config)?;
+                let weights = MuseVisionWeights::load(self.ckpt, &vision, tp, device)?;
+                Some((vision, weights))
+            }
+        };
+        let vision = (vision.as_ref())
+            .map(|(config, weights)| MuseVisionEncoder::new(config, tp, weights, device))
+            .transpose()?;
         let on = RankModel {
             model: TargetModel::Muse(&model),
-            vision: None,
+            vision: vision.as_ref().map(VisionModel::Muse),
             rt: &rt,
             comm,
             dcp: place.dcp,

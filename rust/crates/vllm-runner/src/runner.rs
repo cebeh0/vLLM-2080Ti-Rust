@@ -79,7 +79,6 @@ use vllm_model::sampler::logprob::{
 };
 use vllm_model::sampler::{Logprobs, Sampler, SamplerConfig, SamplingParams};
 use vllm_model::step_buffer::StepSignature;
-use vllm_model::vision::VisionTower;
 use vllm_model::Runtime;
 use vllm_sys::dist::{GraphInputs, GroupCommunicator, ProcessGroup, TpCommunicator};
 use vllm_sys::{cuda, DType, Error, GraphPool, Result, Stream, Tensor};
@@ -93,7 +92,7 @@ use crate::sampled::{HostCopy, HostTokens};
 use crate::step_metadata::{full_graph_requests, DraftTables, StepRequest};
 use crate::stop::stop_params;
 use crate::target_model::{
-    AddedRequest, On, Target, TargetBatch, TargetInputs, TargetModel, TargetRequest,
+    AddedRequest, On, Target, TargetBatch, TargetInputs, TargetModel, TargetRequest, VisionModel,
 };
 
 /// The request id under which [`Runner::generate`] runs its request.
@@ -514,7 +513,7 @@ impl Slots {
 pub struct RankModel<'m, 'w, 'c> {
     pub model: TargetModel<'m, 'w, 'c>,
     /// Without it the runner takes no images.
-    pub vision: Option<&'m VisionTower<'w>>,
+    pub vision: Option<VisionModel<'m, 'w>>,
     pub rt: &'m Runtime,
     pub comm: &'m TpCommunicator,
     /// This rank's DCP group, with decode context parallelism.

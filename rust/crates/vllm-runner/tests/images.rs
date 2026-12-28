@@ -2,23 +2,25 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Chats with images on both TP2 ranks against the tape run `p5-tape-image`
-//! (`parity/tape_image.py`, route fp8kv): rank 0's engine core gets the
-//! prompts and the picture files the reference was sent, one after the other
-//! on one engine, and plans, embeds and generates by itself.
+//! Chats with images on both TP2 ranks against the tape runs `p5-tape-image`
+//! (`parity/tape_image.py`, route fp8kv) and `p8-b9-tape` (Muse Glimmer):
+//! rank 0's engine core gets the prompts and the picture files the reference
+//! was sent, one after the other on one engine, and plans, embeds and
+//! generates by itself.
 //!
 //! Checked for every step with tokens:
 //! - the plan: the tokens of the step, the images it embeds, those whose
 //!   embeddings it drops, and that the runner keeps the others;
 //! - on both ranks each module output that the tape dumped, bit for bit: in
-//!   `image-full` every module of the tower and of the text model, else the
-//!   tower's stages, the text model's output and the logits.
+//!   `image-full` every module of the tower, with Qwen4 those of the text
+//!   model too, else the tower's stages, the text model's output and the
+//!   logits.
 //!
 //! Then the tokens and top logprobs of each chat must equal the served ones.
 //!
 //! The scenarios have two images in one run of the tower, an image that comes
 //! twice, more images than a step may embed, an image that the budget cuts in
-//! two, and twelve shapes. The reference selects QSA blocks
+//! two, and twelve shapes. With Qwen4 the reference selects QSA blocks
 //! nondeterministically once a context passes the indexer's budget, so the
 //! runner gets each step's recorded selections (`tests/replay.rs`) and must
 //! use them all.
@@ -46,7 +48,7 @@ use vllm_runner::images::ImageSettings;
 use vllm_runner::kv_cache::KvLayout;
 use vllm_runner::plan::{encode_shutdown, encode_step, RankMessage};
 use vllm_runner::rank::RankSetup;
-use vllm_runner::route::FP8_KV;
+use vllm_runner::route::{Route, FP8_KV, MUSE};
 use vllm_runner::runner::{Runner, SampledRow, StepPlan};
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
@@ -54,20 +56,46 @@ use vllm_sys::{Error, Result};
 
 use support::{replay_next, route_files, step_selections, Position, DEVICES, WORLD};
 
-const RUN: &str = "p5-tape-image";
-/// The scenario whose steps the run dumped every module of.
-const FULL: &str = "image-full";
+/// The chats of a model with images.
+#[derive(Debug, Clone, Copy)]
+struct ImageTape {
+    run: &'static str,
+    route: Route,
+    /// The scenario whose steps the run dumped every module of.
+    full_dumps: Option<&'static str>,
+    /// The checkpoint's file with the options of its image processor.
+    processor: &'static str,
+    /// The largest image: its patches down and across.
+    largest: [usize; 2],
+}
 
-fn run_dir() -> PathBuf {
-    common::tape_run_trace_dir(RUN)
+const QWEN4: ImageTape = ImageTape {
+    run: "p5-tape-image",
+    route: FP8_KV,
+    full_dumps: Some("image-full"),
+    processor: "preprocessor_config.json",
+    largest: [64, 64],
+};
+
+/// The steps of `image-full` have no dumps of the text model's layers.
+const MUSE_GLIMMER: ImageTape = ImageTape {
+    run: "p8-b9-tape",
+    route: MUSE,
+    full_dumps: None,
+    processor: "processor_config.json",
+    largest: [128, 128],
+};
+
+fn run_dir(run: &str) -> PathBuf {
+    common::tape_run_trace_dir(run)
         .parent()
         .expect("tape run directory")
         .to_path_buf()
 }
 
 /// The chats of the tape run, in order.
-fn chats() -> Vec<Json> {
-    let path = run_dir().join("requests.jsonl");
+fn chats(run: &str) -> Vec<Json> {
+    let path = run_dir(run).join("requests.jsonl");
     std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
         .lines()
@@ -97,8 +125,8 @@ struct TapeStep {
     plan: Json,
 }
 
-fn tape_steps(label: &str) -> Vec<TapeStep> {
-    let dir = common::tape_run_trace_dir(RUN).join("tape").join(label);
+fn tape_steps(run: &str, label: &str) -> Vec<TapeStep> {
+    let dir = common::tape_run_trace_dir(run).join("tape").join(label);
     let mut steps = Vec::new();
     for step in 1.. {
         let path = dir.join("rank0").join(format!("step{step}.jsonl"));
@@ -121,6 +149,7 @@ fn tape_steps(label: &str) -> Vec<TapeStep> {
 
 /// One rank's place in the tape, and what differed.
 struct Tape {
+    run: &'static str,
     rank: usize,
     steps: VecDeque<TapeStep>,
     position: Rc<RefCell<Position>>,
@@ -174,7 +203,7 @@ impl Tape {
             }
         }
         self.position.borrow_mut().begin(&label, step);
-        *self.selections.borrow_mut() = step_selections(RUN, &label, rank, step);
+        *self.selections.borrow_mut() = step_selections(self.run, &label, rank, step);
         let rows = runner.step(plan)?;
         self.problems.extend(self.position.borrow_mut().end());
         let left = self.selections.borrow().len();
@@ -227,24 +256,25 @@ struct Chat {
 impl Chat {
     /// Reads the chat's files and its first step, and notes in `steps` the
     /// identifiers of the images each step embeds.
-    fn new(chat: &Json, steps: &mut [TapeStep], processor: &Processor) -> Self {
+    fn new(run: &str, chat: &Json, steps: &mut [TapeStep], processor: &Processor) -> Self {
         let new = &steps[0].plan["new"][0];
         let id = text(&new["req"]).to_owned();
         let features = list(&new["mm"]).to_vec();
         let names = list(&chat["images"]);
         assert_eq!(features.len(), names.len());
         let images = features.iter().zip(names).map(|(feature, name)| {
-            let data = std::fs::read(run_dir().join("images").join(text(name))).unwrap();
+            let data = std::fs::read(run_dir(run).join("images").join(text(name))).unwrap();
             let patches = processor.run(&image::decode(&data).unwrap()).unwrap();
-            let tokens = processor.tokens(&patches);
-            assert_eq!(feature["length"], tokens, "{name}");
-            assert_eq!(feature["grid"], json!(patches.grid), "{name}");
-            PromptImage {
+            let image = PromptImage {
                 identifier: text(&feature["identifier"]).into(),
                 offset: usize::try_from(feature["offset"].as_u64().unwrap()).unwrap(),
-                tokens,
+                tokens: processor.tokens(&patches),
+                frame: processor.placeholder().frame.map_or(0, |_| 1),
                 patches: Arc::new(patches),
-            }
+            };
+            assert_eq!(feature["length"], image.len(), "{name}");
+            assert_eq!(feature["grid"], json!(image.patches.grid), "{name}");
+            image
         });
         let images = images.collect();
         let prompt = ints(&chat["prompt_token_ids"]);
@@ -279,23 +309,35 @@ impl Chat {
 
 #[test]
 fn engine_answers_the_chats_with_images_of_the_tape() {
+    replay(
+        "engine_answers_the_chats_with_images_of_the_tape",
+        QWEN4,
+        // The launcher's options.
+        &json!({"size": {"shortest_edge": 65_536, "longest_edge": 1_048_576}}),
+    );
+}
+
+#[test]
+fn engine_answers_the_chats_with_images_of_muse() {
+    let name = "engine_answers_the_chats_with_images_of_muse";
+    replay(name, MUSE_GLIMMER, &json!({}));
+}
+
+fn replay(name: &str, of: ImageTape, options: &Json) {
     let _gpus = support::gpus();
-    let name = "engine_answers_the_chats_with_images_of_the_tape";
     let problems = run_ranks(WORLD, &test_args(name), |group| {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
-        let route = FP8_KV;
+        let route = of.route;
         let files = route_files(&route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
         let config = ModelConfig::from_checkpoint(&files.model_dir)?;
-        // The launcher's options.
-        let options = json!({"size": {"shortest_edge": 65_536, "longest_edge": 1_048_576}});
-        let processor = std::fs::read(files.model_dir.join("preprocessor_config.json")).unwrap();
+        let processor = std::fs::read(files.model_dir.join(of.processor)).unwrap();
         let processor = Processor::from_config(&serde_json::from_slice(&processor).unwrap())
             .unwrap()
-            .with_options(&options)
+            .with_options(options)
             .unwrap();
         let images = ImageSettings::new(64, &processor, true)?;
-        assert_eq!(images.unwrap().largest, [1, 64, 64]);
+        assert_eq!(images.unwrap().largest[1..], of.largest);
         let setup = RankSetup {
             files: &files,
             ckpt: &ckpt,
@@ -309,14 +351,14 @@ fn engine_answers_the_chats_with_images_of_the_tape() {
         let sampling = setup.route_sampling()?;
         let mut steps = VecDeque::new();
         let mut chats: Vec<Chat> = Vec::new();
-        for chat in self::chats() {
-            let mut own = tape_steps(text(&chat["label"]));
-            chats.push(Chat::new(&chat, &mut own, &processor));
+        for chat in self::chats(of.run) {
+            let mut own = tape_steps(of.run, text(&chat["label"]));
+            chats.push(Chat::new(of.run, &chat, &mut own, &processor));
             steps.extend(own);
         }
         assert_eq!(chats.len(), 17);
         let rank = group.rank();
-        let position = Rc::new(RefCell::new(Position::new(rank, RUN, Some(FULL))));
+        let position = Rc::new(RefCell::new(Position::new(rank, of.run, of.full_dumps)));
         let selections = Rc::new(RefCell::new(VecDeque::new()));
         let problems = setup.with_runner(|runner| {
             let observer = Rc::clone(&position);
@@ -330,6 +372,7 @@ fn engine_answers_the_chats_with_images_of_the_tape() {
                 replay_next(&source, visible, out)
             })));
             let mut tape = Tape {
+                run: of.run,
                 rank,
                 steps,
                 position,
@@ -345,7 +388,8 @@ fn engine_answers_the_chats_with_images_of_the_tape() {
             } else {
                 let layout = KvLayout::new(&config, TpRank::new(0, WORLD)?, &route.kv_settings())?;
                 let (kv, manager) = kv_cache_config(&layout, route.kv_plan)?;
-                let settings = scheduler_config(&route, 0, setup.images.as_ref(), None)?;
+                let threshold = route.long_prefill_token_threshold(false, WORLD);
+                let settings = scheduler_config(&route, threshold, setup.images.as_ref(), None)?;
                 let max_model_len = manager.max_model_len;
                 let scheduler = Scheduler::new(settings, kv, &manager)
                     .map_err(|e| Error::new(e.to_string()))?;

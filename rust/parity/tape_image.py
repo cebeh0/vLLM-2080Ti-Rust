@@ -26,6 +26,10 @@ But for `full`, only the vision tower's stages, the text model's output and
 the logits are dumped, and the QSA block selections (above the indexer budget
 of 2048 tokens the reference does not select them deterministically).
 
+Muse Glimmer (Phase 8) gets the same pictures, which become more tokens each,
+but for `full`: one just larger than a window of its encoder, of which only the
+encoder's modules are dumped.
+
 Every request is greedy and asks for logprobs 5 with token ids. Output: one
 line per request with the scenario, the pictures, the prompt token ids (with
 the pictures' placeholders expanded), the output token ids and top logprobs.
@@ -46,6 +50,7 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import reference  # noqa: E402
+from engine_load import model_type  # noqa: E402
 
 LOGPROBS = 5
 # The blocks and the patch embedding have no hooks: `support_torch_compile`
@@ -53,6 +58,16 @@ LOGPROBS = 5
 STAGES = ["visual", "visual.input_norm", "visual.patch_embed.proj", "visual.blocks.0.mlp",
           "visual.blocks.13.mlp", "visual.blocks.26.mlp", "visual.merger",
           "language_model.model", "language_model.logits_processor"]
+MUSE_BLOCK = ["ln_1", "attn.qkv_proj", "attn.apply_rotary_emb", "attn.attn", "attn.o_proj", "attn",
+              "ln_2", "mlp.c_fc", "mlp.c_proj", "mlp"]
+# The text model runs no hooks: its output is the one of the module "".
+MUSE_STAGES = ["vision_encoder.conv1_linear", "vision_encoder.ln_pre",
+               *(f"vision_encoder.transformer.{b}" for b in (0, 3, 24, 48, 49)),
+               "vision_encoder.ln_post", "vision_encoder", "vision_adapter", "vision_projection",
+               "perception_emb_norm", "", "logits_processor"]
+MUSE_FULL = [*MUSE_STAGES, "vision_adapter.c_fc", "vision_adapter.c_proj",
+             *(f"vision_encoder.transformer.{b}" for b in range(50)),
+             *(f"vision_encoder.transformer.{b}.{m}" for b in range(50) for m in MUSE_BLOCK)]
 SIZES = ((256, 256), (40, 40), (500, 2000), (2000, 500), (1024, 1024), (1333, 777),
          (3000, 2000), (6000, 40), (40, 6000), (333, 1000), (700, 700), (1500, 160))
 
@@ -70,6 +85,12 @@ SCENARIOS = {
     **{f"size-{w}x{h}": ([(w, h, 30 + i), "What is it?"], 1, {})
        for i, (w, h) in enumerate(SIZES)},
 }
+
+
+MUSE_SCENARIOS = {name: (parts, max_tokens, {"dump_only": MUSE_STAGES})
+                  for name, (parts, max_tokens, _) in SCENARIOS.items()}
+MUSE_SCENARIOS["full"] = ([(500, 480, 1), "Describe the picture in one sentence."], 2,
+                          {"dump_only": MUSE_FULL, "values": True})
 
 
 def picture(w: int, h: int, seed: int) -> bytes:
@@ -122,19 +143,23 @@ def main() -> int:
     ap.add_argument("--scenarios", default=",".join(SCENARIOS))
     ap.add_argument("--port", type=int, default=8000)
     a = ap.parse_args()
+    muse = model_type(a.model_dir) == "muse_glimmer"
+    scenarios = MUSE_SCENARIOS if muse else SCENARIOS
     base = f"http://127.0.0.1:{a.port}"
     images_dir = os.path.join(os.path.dirname(a.out), "images")
     os.makedirs(images_dir, exist_ok=True)
     control = os.path.join(a.trace_dir, "TAPE")
     with open(a.out, "w", encoding="utf-8") as out:
         for name in a.scenarios.split(","):
-            parts, max_tokens, flags = SCENARIOS[name]
+            parts, max_tokens, flags = scenarios[name]
             content, images = build(parts, images_dir)
             body = {"model": a.served_name, "messages": [{"role": "user", "content": content}],
                     "max_tokens": max_tokens, "temperature": 0.0, "logprobs": True,
                     "top_logprobs": LOGPROBS, "return_token_ids": True,
-                    "return_tokens_as_token_ids": True,
-                    "chat_template_kwargs": {"enable_thinking": False}}
+                    "return_tokens_as_token_ids": True}
+            # Muse Glimmer's template writes the day into the prompt.
+            body["chat_template_kwargs"] = (
+                {"current_date": "2026-12-28"} if muse else {"enable_thinking": False})
             label = f"image-{name}"
             with open(control, "w") as f:
                 json.dump({"label": label, "skip": 0, "steps": 1000,

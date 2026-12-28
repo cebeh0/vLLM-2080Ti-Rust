@@ -17,12 +17,13 @@ use std::sync::Arc;
 use vllm_media::processor::{Patches, Processor};
 use vllm_model::model::ImageEmbeds;
 use vllm_model::rope::{ImagePlace, RequestPositions};
-use vllm_model::vision::{VisionInput, VisionTower};
+use vllm_model::vision::VisionInput;
 use vllm_model::{ops, Runtime};
 use vllm_sys::dist::TpCommunicator;
 use vllm_sys::{Error, Result, Tensor};
 
 use crate::route::Route;
+use crate::target_model::VisionModel;
 
 /// The images a server takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,7 +87,7 @@ impl ImageSettings {
 pub struct RequestImage {
     /// Images with the same one have the same embeddings.
     pub identifier: Arc<str>,
-    /// The token of the first of its placeholders.
+    /// The first token that stands for an embedding of it.
     pub offset: i64,
     /// `image_grid_thw`
     pub grid: [i64; 3],
@@ -125,19 +126,19 @@ pub(crate) struct RequestImages {
 /// The vision tower and the embeddings it made.
 #[derive(Debug)]
 pub(crate) struct Images<'m, 'w> {
-    tower: Option<&'m VisionTower<'w>>,
+    tower: Option<VisionModel<'m, 'w>>,
     embeds: HashMap<Arc<str>, Tensor>,
 }
 
 impl<'m, 'w> Images<'m, 'w> {
-    pub fn new(tower: Option<&'m VisionTower<'w>>) -> Self {
+    pub fn new(tower: Option<VisionModel<'m, 'w>>) -> Self {
         Self {
             tower,
             embeds: HashMap::new(),
         }
     }
 
-    fn tower(&self) -> Result<&'m VisionTower<'w>> {
+    fn tower(&self) -> Result<VisionModel<'m, 'w>> {
         self.tower
             .ok_or_else(|| Error::new("an image for a runner without the vision tower"))
     }
@@ -156,13 +157,10 @@ impl<'m, 'w> Images<'m, 'w> {
             ));
         }
         let tower = self.tower()?;
-        let merge = tower.config().spatial_merge_size;
         let mut placed = Vec::with_capacity(images.len());
         let mut places = Vec::with_capacity(images.len());
         for image in images {
-            let [_, height, width] = image.grid;
             let tokens = tower.tokens(image.grid);
-            // The order and the sizes are checked with the positions.
             if image.offset + tokens > prompt_len {
                 return Err(Error::new(format!(
                     "an image of {tokens} tokens at {} of a prompt of {prompt_len}",
@@ -174,11 +172,15 @@ impl<'m, 'w> Images<'m, 'w> {
                 offset: image.offset,
                 tokens,
             });
-            places.push(ImagePlace {
-                offset: image.offset,
-                height: height / merge,
-                width: width / merge,
-            });
+            places.extend(
+                tower
+                    .positions(image.grid)
+                    .map(|[height, width]| ImagePlace {
+                        offset: image.offset,
+                        height,
+                        width,
+                    }),
+            );
         }
         Ok((
             RequestImages { images: placed },
@@ -189,7 +191,7 @@ impl<'m, 'w> Images<'m, 'w> {
     /// An image of `grid` patches with nothing on it (`_get_dummy_images`).
     pub fn blank(&self, grid: [usize; 3]) -> Result<Patches> {
         let patches: usize = grid.iter().product();
-        let bytes = usize::try_from(self.tower()?.config().patch_bytes())
+        let bytes = usize::try_from(self.tower()?.patch_bytes())
             .map_err(|_| Error::new("negative bytes"))?;
         Ok(Patches {
             grid,

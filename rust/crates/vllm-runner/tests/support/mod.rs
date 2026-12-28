@@ -19,6 +19,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use vllm_loader::SafetensorsFile;
 use vllm_model::model::{EMBED_TOKENS, LOGITS_PROCESSOR, TEXT_MODEL};
+use vllm_model::muse::model::{MUSE_LOGITS_PROCESSOR, MUSE_TEXT_MODEL};
 use vllm_model::ops;
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::{
@@ -212,8 +213,9 @@ pub fn replay_next(
     Ok(true)
 }
 
-/// The root module's dump, which no module output is compared with: it is the
-/// text model's.
+/// The root module's dump: it is the text model's. With Qwen4 no module output
+/// is compared with it, as the text model has a dump of its own. The one of
+/// Muse Glimmer has none, because nothing runs its hooks.
 const ROOT: &str = "";
 
 /// The recorded block selections of a step on a rank, in call order.
@@ -280,6 +282,10 @@ impl Position {
     /// Compares a module's outputs with their dump, right as the module
     /// returns them.
     pub fn observe(&mut self, module: &str, outputs: &[&Tensor]) {
+        let module = match module {
+            MUSE_TEXT_MODEL => ROOT,
+            module => module,
+        };
         let count = self.seen.entry(module.to_owned()).or_default();
         let occurrence = *count;
         *count += 1;
@@ -296,7 +302,7 @@ impl Position {
             ));
         }
         let (dumps, sample) = self.dumps.as_ref().expect("opened above");
-        let mut files = if module == LOGITS_PROCESSOR {
+        let mut files = if [LOGITS_PROCESSOR, MUSE_LOGITS_PROCESSOR].contains(&module) {
             sample.of(module)
         } else {
             dumps.of(module)
@@ -313,7 +319,8 @@ impl Position {
             return;
         }
         let file = files.remove(occurrence);
-        if module == TEXT_MODEL && file.tensors().len() != outputs.len() {
+        let is_model = [ROOT, TEXT_MODEL].contains(&module);
+        if is_model && file.tensors().len() != outputs.len() {
             self.problems.push(format!(
                 "{} {module}: {} outputs, the tape dumped {}",
                 self.what(),
@@ -326,7 +333,7 @@ impl Position {
             // The text model returns its hidden states and, with a draft
             // model, the list of the auxiliary ones.
             let key = match i {
-                1.. if module == TEXT_MODEL => format!("out.1.{}", i - 1),
+                1.. if is_model => format!("out.1.{}", i - 1),
                 _ => format!("out.{i}"),
             };
             let what = format!("{} {module} {key}", self.what());
@@ -354,6 +361,8 @@ impl Position {
                 }
             }
             Some((dumps, sample)) => {
+                let mut compared: Vec<&str> = self.compared.iter().map(String::as_str).collect();
+                let is_muse = compared.contains(&ROOT);
                 // The draft model runs after the sampling and embeds its
                 // tokens with the target's embedding.
                 let sample = (sample.files.iter())
@@ -363,10 +372,9 @@ impl Position {
                     .iter()
                     .chain(sample)
                     .map(|(_, module, _)| module.as_str())
-                    .filter(|m| *m != TOPK_DUMP && *m != ROOT)
+                    .filter(|m| *m != TOPK_DUMP && (*m != ROOT || is_muse))
                     .collect();
                 expected.sort_unstable();
-                let mut compared: Vec<&str> = self.compared.iter().map(String::as_str).collect();
                 compared.sort_unstable();
                 if compared != expected {
                     let missing: Vec<&&str> = expected
@@ -381,7 +389,7 @@ impl Position {
                         expected.len()
                     ));
                 }
-                if !compared.contains(&TEXT_MODEL) {
+                if !is_muse && !compared.contains(&TEXT_MODEL) {
                     self.problems
                         .push(format!("{}: no {TEXT_MODEL} output", self.what()));
                 }
