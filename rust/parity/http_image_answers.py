@@ -124,6 +124,7 @@ def main() -> int:
     threading.Thread(target=files.serve_forever, daemon=True).start()
     with open(a.out, "w", encoding="utf-8") as out:
         for name, method, path, body in cases(a.served_name, a.image_limit):
+            body = http_answers.with_kwargs(body)
             start = time.perf_counter()
             if name in TWO_SEQUENCES:
                 answer = http_answers.ask_behind(a.port, a.served_name, method, path, body)

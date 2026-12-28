@@ -108,6 +108,7 @@ client() {
   shift 2
   docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
     -e "RUSTPORT_CHAT_KWARGS=${RUSTPORT_CHAT_KWARGS:-}" \
+    -e "RUSTPORT_QUIET_KWARGS=${RUSTPORT_QUIET_KWARGS:-}" \
     --mount "type=bind,source=$HERE,target=/rp-parity,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
     --mount "type=bind,source=$out,target=$out" \

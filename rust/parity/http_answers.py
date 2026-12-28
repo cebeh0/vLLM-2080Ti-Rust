@@ -23,15 +23,20 @@ starts one or two steps after the first, as its arrival falls: on a route
 that serves several requests at a time every step computes another batch
 then, and the reference itself gives different answers.
 
+RUSTPORT_CHAT_KWARGS adds chat template arguments to every chat, as in
+reference.py, RUSTPORT_QUIET_KWARGS to those that are to think as little as the
+model can: Qwen4 not at all, Muse Glimmer with a low effort.
+
 Left out is what the port rejects (FINDINGS-PHASE5.md section 16.5): beam search
 and whatever needs a grammar. http_image_answers.py asks about images.
 
 Usage: http_answers.py --model-dir DIR --served-name NAME --out FILE
-                       --max-model-len N [--port 8000]
+                       --max-model-len N [--port 8000] [--end TEXT]
 """
 import argparse
 import http.client
 import json
+import os
 import sys
 import threading
 import time
@@ -71,13 +76,22 @@ TURNS = [
 TWO_SEQUENCES = ("text-two-prompts", "text-n2", "text-n2-stream", "chat-n2")
 # The request before them: its prefill takes a few hundred milliseconds.
 AHEAD = {"prompt": [1000 + i for i in range(1500)], "max_tokens": 1, "temperature": 0}
-QUIET = {"chat_template_kwargs": {"enable_thinking": False}}
+CHAT_KWARGS = json.loads(os.environ.get("RUSTPORT_CHAT_KWARGS") or "{}")
+QUIET = {"chat_template_kwargs": json.loads(os.environ.get("RUSTPORT_QUIET_KWARGS") or '{"enable_thinking": false}')}
 USAGE = {"stream": True, "stream_options": {"include_usage": True}}
 EACH_USAGE = {"stream": True, "stream_options": {"include_usage": True, "continuous_usage_stats": True}}
 
 
-def cases(model: str, max_model_len: int):
-    """(id, method, path, body) of every request, in order."""
+def with_kwargs(body):
+    """A request, if it is a chat, with the arguments of RUSTPORT_CHAT_KWARGS."""
+    if not CHAT_KWARGS or not isinstance(body, dict) or "messages" not in body:
+        return body
+    return {**body, "chat_template_kwargs": CHAT_KWARGS | body.get("chat_template_kwargs", {})}
+
+
+def cases(model: str, max_model_len: int, end: str):
+    """(id, method, path, body) of every request, in order. `end` is the text
+    of the token that ends a turn."""
     greedy = {"model": model, "temperature": 0}
 
     def complete(prompt, max_tokens, **more):
@@ -119,7 +133,7 @@ def cases(model: str, max_model_len: int):
                                     min_p=0.02, presence_penalty=0.3, frequency_penalty=0.2,
                                     repetition_penalty=1.05)
     yield "text-bias", *complete(france, 8, logit_bias={"11751": -100})
-    yield "text-ignore-eos", *complete("Answer: yes.<|im_end|>", 16, ignore_eos=True, skip_special_tokens=False)
+    yield "text-ignore-eos", *complete("Answer: yes." + end, 16, ignore_eos=True, skip_special_tokens=False)
 
     yield "chat", *chat(SUM, 300)
     yield "chat-stream", *chat(SUM, 300, **USAGE)
@@ -199,9 +213,11 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--max-model-len", type=int, required=True)
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--end", default="<|im_end|>", help="the token that ends a turn")
     a = ap.parse_args()
     with open(a.out, "w", encoding="utf-8") as out:
-        for name, method, path, body in cases(a.served_name, a.max_model_len):
+        for name, method, path, body in cases(a.served_name, a.max_model_len, a.end):
+            body = with_kwargs(body)
             start = time.perf_counter()
             if name in TWO_SEQUENCES:
                 answer = ask_behind(a.port, a.served_name, method, path, body)

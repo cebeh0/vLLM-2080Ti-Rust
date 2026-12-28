@@ -7,7 +7,7 @@
 # MODEL, SERVED and MAX_NUM_SEQS. RUSTPORT_SERVER_AOT names other kernels than aot_dir's.
 # RUSTPORT_REF_DRAFT=1 gives the port the draft model of server.sh, too,
 # RUSTPORT_REF_MODE its mode and RUSTPORT_PLE_PLACEMENT the place of the N-gram
-# table.
+# table, which Muse Glimmer does not have.
 
 # What the launcher gives the reference for images (profiles with text and
 # images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
@@ -16,6 +16,8 @@ IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge"
 if [[ $ROUTE == nvfp4kv ]]; then
   IMAGE_LIMIT=4
   IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":50176,"longest_edge":50176}}' --skip-mm-profiling)
+elif [[ $ROUTE == muse ]]; then
+  IMAGE_ARGS=()
 fi
 IMAGE_ARGS+=(--limit-mm-per-prompt "{\"image\":$IMAGE_LIMIT,\"video\":0,\"audio\":0}")
 
@@ -28,6 +30,7 @@ aot_dir() {
     fp8kv4x) echo "$BASE/aot/route-4x262K" ;;
     int4align) echo "$target/aot-int4" ;;
     nvfp4kv) echo "$target/aot-nvfp4kv" ;;
+    muse) echo "$BASE/aot/route-muse" ;;
     *) echo "rustport-server has no route $ROUTE" >&2; return 1 ;;
   esac
 }
@@ -64,9 +67,15 @@ start_port() {
     (( MAX_NUM_SEQS <= 1 )) || draft+=(--long-prefill-token-threshold 2560)
     export RUSTPORT_MODEL_DIR_DRAFT=$DRAFT_MODEL
   fi
-  local engram='{"disk_offload":true}'
-  if [[ ${RUSTPORT_PLE_PLACEMENT:-ssd} == ram ]]; then
-    engram='{"cpu_offload":true,"disk_offload":false}'
+  local parser=qwen4
+  local -a model=()
+  if [[ $ROUTE == muse ]]; then
+    parser=muse_glimmer
+    model=(--long-prefill-token-threshold 128)
+  elif [[ ${RUSTPORT_PLE_PLACEMENT:-ssd} == ram ]]; then
+    model=(--engram-config '{"cpu_offload":true,"disk_offload":false}')
+  else
+    model=(--engram-config '{"disk_offload":true}')
   fi
   # apply_mode of the launcher.
   [[ ${RUSTPORT_REF_MODE:-safe} == safe ]] || draft+=(--disable-log-stats)
@@ -76,8 +85,8 @@ start_port() {
   port_cargo run --release -p vllm-server --bin rustport-server -- \
     --route "$ROUTE" --mode "${RUSTPORT_REF_MODE:-safe}" \
     --model "$MODEL" --served-model-name "$SERVED" \
-    --engram-config "$engram" --host 127.0.0.1 --port 8000 --reasoning-parser qwen4 \
-    --tool-call-parser qwen4 --enable-auto-tool-choice --enable-prompt-tokens-details \
+    "${model[@]}" --host 127.0.0.1 --port 8000 --reasoning-parser "$parser" \
+    --tool-call-parser "$parser" --enable-auto-tool-choice --enable-prompt-tokens-details \
     "${draft[@]}" "$@" "${IMAGE_ARGS[@]}" >"$out/port.log" 2>&1 </dev/null &
   PORT_PID=$!
   local _

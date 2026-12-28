@@ -143,6 +143,8 @@ select_route() {
       PARITY_SETS=(--set TOOL_CALL_PARSER=muse_glimmer)
       install -D -m 0644 "$(dirname "${BASH_SOURCE[0]}")/../profiles/$PROFILE" "$fork/profiles/$PROFILE" || return 1
       export RUSTPORT_CHAT_KWARGS='{"current_date": "2026-12-28"}'
+      # http_answers.py: the model always thinks, at least a little.
+      export RUSTPORT_QUIET_KWARGS='{"reasoning_effort": "low"}'
       ;;
     *) echo "unknown route $ROUTE" >&2; return 1 ;;
   esac

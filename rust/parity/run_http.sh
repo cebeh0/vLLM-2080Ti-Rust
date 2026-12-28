@@ -35,10 +35,11 @@
 #             runtime image (launched.sh). RUSTPORT_KV_BLOCKS has no effect: the
 #             KV cache is as large as the profile makes it.
 #
-# RUSTPORT_ROUTE      a route of routes.sh: fp8kv1x to fp8kv4x, int4align, nvfp4kv
+# RUSTPORT_ROUTE      a route of routes.sh: fp8kv1x to fp8kv4x, int4align, nvfp4kv,
+#                     muse
 # RUSTPORT_KV_BLOCKS  the KV cache's block count on both sides (decision 5 of
 #                     PLAN-PHASE5.md), default 550, with drafts 510 on fp8kv1x
-#                     and 399 elsewhere. Without effect on nvfp4kv, whose plan
+#                     and 399 elsewhere, for Muse 41,000. Without effect on nvfp4kv, whose plan
 #                     fixes the blocks of every group.
 # RUSTPORT_REF_DRAFT  1 runs both sides with DFlash2 (Phase 6). With several
 #                     requests at a time such a pool holds fewer than all of
@@ -69,11 +70,18 @@ OUT=$BASE/parity/$RUN
   { echo "reference, port or launcher, not $SIDE" >&2; exit 64; }
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 # Tokens and bytes of a block of the FP8-KV routes on TP2 (the port's
-# KvLayout::page_bytes).
+# KvLayout::page_bytes), here of Qwen4.
 BLOCK_TOKENS=2112 BLOCK_BYTES=12165120 BLOCKS=550
 if [[ ${RUSTPORT_REF_DRAFT:-0} == 1 ]]; then
   BLOCK_TOKENS=2304 BLOCK_BYTES=13271040 BLOCKS=399
   [[ $ROUTE != fp8kv1x ]] || BLOCKS=510
+fi
+END="<|im_end|>"
+if [[ $ROUTE == muse ]]; then
+  # Muse Glimmer: small blocks, the same with and without drafts, and nearly as
+  # many as the profile makes with them (41,124).
+  BLOCK_TOKENS=64 BLOCK_BYTES=212992 BLOCKS=41000
+  END="<|eot|>"
 fi
 BUDGET=2048
 LONGEST=$MAX_MODEL_LEN
@@ -137,7 +145,7 @@ if [[ $STEPS == *2* ]] && (( ${#PARITY_PREFIX_SETS[@]} == 0 )); then
   metrics pass-2
 fi
 if [[ $STEPS == *3* ]]; then
-  client "$OUT" http_answers.py --out "$OUT/answers.jsonl" --max-model-len "$MAX_MODEL_LEN" 2>&1 |
+  client "$OUT" http_answers.py --out "$OUT/answers.jsonl" --max-model-len "$MAX_MODEL_LEN" --end "$END" 2>&1 |
     tee "$OUT/client-3.log"
   metrics answers
 fi

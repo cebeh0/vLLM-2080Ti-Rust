@@ -46,8 +46,8 @@ sys.path.insert(0, __file__.rsplit("/", 1)[0])
 import prompts  # noqa: E402
 import reference  # noqa: E402
 import tape_image  # noqa: E402
+from http_answers import QUIET, with_kwargs  # noqa: E402
 
-QUIET = {"chat_template_kwargs": {"enable_thinking": False}}
 FILES = {  # in the packages of the reference image
     "workflow.jpg": "vllm/distributed/kv_transfer/disagg_prefill_workflow.jpg",
     "simulate.png": "lmcache/tools/cache_simulator/docs/simulate_example.png",
@@ -264,7 +264,7 @@ def long_texts(tokenizer, block_tokens: int):
 def ask(base: str, served: str, messages: list, max_tokens: int, more: dict) -> dict:
     body = {"model": served, "messages": messages, "max_tokens": max_tokens, "temperature": 0.0, "logprobs": True,
             "top_logprobs": reference.TOP_LOGPROBS, "return_token_ids": True, "return_tokens_as_token_ids": True, **more}
-    answer = reference.post(f"{base}/v1/chat/completions", body)
+    answer = reference.post(f"{base}/v1/chat/completions", with_kwargs(body))
     choice = answer["choices"][0]
     top = [[[reference.token_id(t["token"]), t["logprob"]] for t in place["top_logprobs"]]
            for place in choice["logprobs"]["content"]]
@@ -305,7 +305,7 @@ def main() -> int:
                     print(f"{name:>22}: skipped, {count} images", flush=True)
                     continue
                 if a.max_model_len:
-                    request = {"model": a.served_name, "messages": messages, **more}
+                    request = with_kwargs({"model": a.served_name, "messages": messages, **more})
                     length = reference.post(f"{base}/tokenize", request)["count"]
                     if length + max_tokens > a.max_model_len:
                         print(f"{name:>22}: skipped, {length} tokens", flush=True)
