@@ -90,9 +90,9 @@ pub struct TargetStep<'a> {
     pub temperature: &'a Tensor,
     /// int64 `[max_num_reqs]`.
     pub seeds: &'a Tensor,
-    /// int32 `[requests, width]`: the draft group's blocks, 0 for a block
-    /// the window has left.
-    pub block_table: &'a Tensor,
+    /// int32 `[requests, width]` of each of the draft's KV groups: its
+    /// blocks, 0 for a block the window has left.
+    pub block_tables: &'a [Tensor],
 }
 
 impl TargetStep<'_> {
@@ -105,7 +105,7 @@ impl TargetStep<'_> {
     }
 
     /// Checks every tensor the kernel indexes.
-    fn check(&self, limits: &DraftLimits) -> Result<()> {
+    fn check(&self, limits: &DraftLimits, groups: usize) -> Result<()> {
         let n = self.num_reqs()?;
         let (max, tokens) = (limits.max_num_reqs, self.total_tokens());
         let bad = |what: &str| Err(Error::new(format!("DFlash2 step: {what}")));
@@ -145,9 +145,17 @@ impl TargetStep<'_> {
         {
             return bad("temperatures and seeds");
         }
-        let table = self.block_table.sizes()?;
-        if table.len() != 2 || table[0] < n || self.block_table.dtype()? != DType::I32 {
-            return bad(&format!("block table {table:?}"));
+        if self.block_tables.len() != groups {
+            return bad(&format!(
+                "{} block tables for {groups} KV groups",
+                self.block_tables.len()
+            ));
+        }
+        for block_table in self.block_tables {
+            let table = block_table.sizes()?;
+            if table.len() != 2 || table[0] < n || block_table.dtype()? != DType::I32 {
+                return bad(&format!("block table {table:?}"));
+            }
         }
         Ok(())
     }
@@ -169,14 +177,14 @@ pub struct DraftInputs {
     /// int32 `[max requests]`: tokens the attention may see, the pass's own
     /// included.
     pub seq_lens: Tensor,
-    /// int64 `[max tokens]`.
-    pub query_slots: Tensor,
+    /// int64 `[max tokens]` of each of the draft's KV groups.
+    pub query_slots: Vec<Tensor>,
     /// int64 `[max tokens]`: positions of the target step's tokens, 0 for
     /// rejected drafts.
     pub context_positions: Tensor,
-    /// int64 `[max tokens]`: their slots, -1 for rejected drafts and blocks
-    /// the window has left.
-    pub context_slots: Tensor,
+    /// int64 `[max tokens]` of each group: their slots, -1 for rejected drafts
+    /// and blocks the window has left.
+    pub context_slots: Vec<Tensor>,
     /// int64 `[max requests * drafts]`: the mask tokens' rows.
     pub sample_indices: Tensor,
     pub sample_pos: Tensor,
@@ -187,16 +195,27 @@ pub struct DraftInputs {
 }
 
 impl DraftInputs {
+    /// For a draft whose K/V lie in `groups` groups of blocks of
+    /// `block_size` tokens.
     pub fn new(
         rt: &Runtime,
         limits: DraftLimits,
         mask_token_id: i64,
         block_size: i64,
+        groups: usize,
     ) -> Result<Self> {
         limits.check()?;
+        if groups == 0 {
+            return Err(Error::new("DFlash2: a draft without KV groups"));
+        }
         let (reqs, tokens) = (limits.max_num_reqs, limits.max_num_tokens);
         let samples = reqs * limits.num_drafts;
         let filled = |len, value, dtype| ops::full(&[len], value, dtype, rt.device());
+        let slots = || -> Result<Vec<Tensor>> {
+            (0..groups)
+                .map(|_| filled(tokens, 0.0, DType::I64))
+                .collect()
+        };
         Ok(Self {
             limits,
             mask_token_id,
@@ -206,9 +225,9 @@ impl DraftInputs {
             is_padding: filled(tokens, 0.0, DType::Bool)?,
             query_start_loc: filled(reqs + 1, 0.0, DType::I32)?,
             seq_lens: filled(reqs, 0.0, DType::I32)?,
-            query_slots: filled(tokens, 0.0, DType::I64)?,
+            query_slots: slots()?,
             context_positions: filled(tokens, 0.0, DType::I64)?,
-            context_slots: filled(tokens, 0.0, DType::I64)?,
+            context_slots: slots()?,
             sample_indices: filled(samples, 0.0, DType::I64)?,
             sample_pos: filled(samples, 0.0, DType::I64)?,
             sample_idx_mapping: filled(samples, PAD_SLOT_ID as f64, DType::I64)?,
@@ -217,9 +236,24 @@ impl DraftInputs {
         })
     }
 
-    /// `prepare_dflash_inputs` without decode context parallelism.
+    /// `prepare_dflash_inputs` without decode context parallelism, once for
+    /// each KV group: only the slots differ between them.
     pub fn prepare(&self, rt: &Runtime, step: &TargetStep<'_>) -> Result<()> {
-        step.check(&self.limits)?;
+        step.check(&self.limits, self.query_slots.len())?;
+        for (group, block_table) in step.block_tables.iter().enumerate() {
+            self.prepare_group(rt, step, group, block_table)?;
+        }
+        Ok(())
+    }
+
+    fn prepare_group(
+        &self,
+        rt: &Runtime,
+        step: &TargetStep<'_>,
+        group: usize,
+        block_table: &Tensor,
+    ) -> Result<()> {
+        let (query_slots, context_slots) = (&self.query_slots[group], &self.context_slots[group]);
         let limits = &self.limits;
         let num_reqs = step.num_reqs()?;
         let longest = step.num_tokens.iter().copied().max().unwrap_or(0);
@@ -237,9 +271,9 @@ impl DraftInputs {
                 TritonArg::Tensor(&self.is_padding),
                 TritonArg::Tensor(&self.query_start_loc),
                 TritonArg::Tensor(&self.seq_lens),
-                TritonArg::Tensor(&self.query_slots),
+                TritonArg::Tensor(query_slots),
                 TritonArg::Tensor(&self.context_positions),
-                TritonArg::Tensor(&self.context_slots),
+                TritonArg::Tensor(context_slots),
                 TritonArg::Tensor(&self.sample_indices),
                 TritonArg::Tensor(&self.sample_pos),
                 TritonArg::Tensor(&self.sample_idx_mapping),
@@ -254,8 +288,8 @@ impl DraftInputs {
                 TritonArg::Tensor(step.num_rejected),
                 TritonArg::Tensor(step.temperature),
                 TritonArg::Tensor(step.seeds),
-                TritonArg::Tensor(step.block_table),
-                TritonArg::Int(step.block_table.strides()?[0]),
+                TritonArg::Tensor(block_table),
+                TritonArg::Int(block_table.strides()?[0]),
                 TritonArg::Int(self.mask_token_id),
                 TritonArg::Int(self.block_size),
                 TritonArg::Int(limits.query_len()),
@@ -286,9 +320,9 @@ impl DraftInputs {
                 &self.is_padding,
                 &self.query_start_loc,
                 &self.seq_lens,
-                &self.query_slots,
+                query_slots,
                 &tokens(&self.context_positions)?,
-                &tokens(&self.context_slots)?,
+                &tokens(context_slots)?,
                 &self.sample_indices,
                 &self.sample_pos,
                 &self.sample_idx_mapping,

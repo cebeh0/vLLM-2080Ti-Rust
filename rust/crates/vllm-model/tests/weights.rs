@@ -17,7 +17,7 @@
 //! processes on two GPUs).
 //!
 //! Muse Glimmer: its NVFP4 checkpoint against the tape run `p8-b5-tape` of
-//! v0.3.8.
+//! v0.3.8, its draft model's against `p8-b7-tape`.
 //!
 //! TP4 (Phase 4, building block 2): both checkpoints against the golden runs
 //! `tp4-nvfp4` and `tp4-int4` of `kernels-aot/golden/tp_weights.py`, which
@@ -33,6 +33,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use vllm_loader::Checkpoint;
+use vllm_model::dflash::{DraftConfig, DraftWeights};
 use vllm_model::humming::{HummingKernels, WeightRepack};
 use vllm_model::muse::{MuseConfig, MuseWeights};
 use vllm_model::{ModelWeights, TextConfig, TpRank, VisionConfig, VisionWeights};
@@ -251,35 +252,20 @@ const MUSE_RETIRED: [&str; 5] = [
 /// port.
 const MUSE_KV_SCALES: [&str; 4] = ["_k_scale", "_v_scale", "_q_scale", "_prob_scale"];
 
-/// The text model of Muse Glimmer against the tape of its route. The vision
-/// tower is not part of these weights.
-#[test]
-fn muse_weights_match_reference() {
-    let dir = common::muse_model_dir();
-    let ckpt = Checkpoint::open(&dir).unwrap();
-    let config = MuseConfig::from_checkpoint(&dir).unwrap();
+/// The problems `check` finds on each of the two ranks, given the rank, its
+/// device and the kernel that repacks NVFP4 weights there.
+fn on_muse_ranks(check: impl Fn(TpRank, Device, &WeightRepack) -> Vec<String> + Sync) {
     let problems: Vec<String> = std::thread::scope(|s| {
         let ranks: Vec<_> = (0..GPUS)
             .map(|rank| {
-                let (ckpt, config) = (&ckpt, &config);
+                let check = &check;
                 s.spawn(move || {
                     let device = i32::try_from(rank).unwrap();
                     let kernels =
                         HummingKernels::open(&common::muse_aot_dir().join("humming")).unwrap();
                     let repack = WeightRepack::load(&kernels, device, 4).unwrap();
                     let tp = TpRank::new(rank, GPUS).unwrap();
-                    let device = Device::Cuda(device);
-                    let weights = MuseWeights::load(ckpt, config, tp, device, &repack).unwrap();
-                    let manifest = common::weight_manifest_of(common::MUSE_TAPE, rank);
-                    let one = sha256_hex(&Tensor::from_slice(&[1f32], &[1], Device::Cpu).unwrap());
-                    compare(rank, &weights.named_tensors(config), &manifest, |name| {
-                        let kv_scale = MUSE_KV_SCALES
-                            .iter()
-                            .any(|s| name.ends_with(&format!(".self_attn.attn.{s}")));
-                        name.starts_with("vision_")
-                            || MUSE_RETIRED.iter().any(|r| name.ends_with(r))
-                            || kv_scale && manifest[name].sha256 == one
-                    })
+                    check(tp, Device::Cuda(device), &repack)
                 })
             })
             .collect();
@@ -291,4 +277,68 @@ fn muse_weights_match_reference() {
         problems.len(),
         problems.join("\n")
     );
+}
+
+/// Whether `name` is a scale of an attention's K/V or queries that is 1.0, or
+/// the parameter for one from the checkpoint that still has its first value,
+/// -1.0: the checkpoint has none (`KVCacheScaleParameter`).
+fn is_unit_kv_scale(name: &str, entry: &common::ManifestEntry) -> bool {
+    const HALF_MINUS_ONE: u16 = 0xbc00;
+    let Some((_, scale)) = name.split_once(".self_attn.attn.") else {
+        return false;
+    };
+    let expected = if MUSE_KV_SCALES.contains(&scale) {
+        Tensor::from_slice(&[1f32], &[1], Device::Cpu)
+    } else if MUSE_KV_SCALES.contains(&format!("_{scale}").as_str()) {
+        Tensor::from_bytes(&HALF_MINUS_ONE.to_le_bytes(), &[1], DType::F16, Device::Cpu)
+    } else {
+        return false;
+    };
+    entry.sha256 == sha256_hex(&expected.unwrap())
+}
+
+/// The text model of Muse Glimmer against the tape of its route. The vision
+/// tower is not part of these weights.
+#[test]
+fn muse_weights_match_reference() {
+    let dir = common::muse_model_dir();
+    let ckpt = Checkpoint::open(&dir).unwrap();
+    let config = MuseConfig::from_checkpoint(&dir).unwrap();
+    on_muse_ranks(|tp, device, repack| {
+        let weights = MuseWeights::load(&ckpt, &config, tp, device, repack).unwrap();
+        let manifest = common::weight_manifest_of(common::MUSE_TAPE, tp.rank);
+        compare(
+            tp.rank,
+            &weights.named_tensors(&config),
+            &manifest,
+            |name| {
+                name.starts_with("vision_")
+                    || MUSE_RETIRED.iter().any(|r| name.ends_with(r))
+                    || is_unit_kv_scale(name, &manifest[name])
+            },
+        )
+    });
+}
+
+/// The draft model of Muse Glimmer against the tape of its route. Embedding
+/// and head are the target's, and the mask embedding is zeros the reference
+/// allocates and never reads, since the checkpoint has none.
+#[test]
+fn muse_draft_weights_match_reference() {
+    const NOT_THE_DRAFTS: [&str; 3] = ["model.embed_tokens.", "lm_head.", "model.mask_embedding"];
+    let dir = common::muse_draft_dir();
+    let ckpt = Checkpoint::open(&dir).unwrap();
+    let config = DraftConfig::from_dir(&dir).unwrap();
+    on_muse_ranks(|tp, device, repack| {
+        let weights = DraftWeights::load(&ckpt, &config, tp, device, Some(repack)).unwrap();
+        let path = common::tape_run_trace_dir(common::MUSE_DRAFT_TAPE)
+            .join("weights-draft")
+            .join(format!("rank{}.jsonl", tp.rank));
+        let manifest = common::weight_manifest_at(&path);
+        compare(tp.rank, &weights.named_tensors(), &manifest, |name| {
+            NOT_THE_DRAFTS.iter().any(|n| name.starts_with(n))
+                || MUSE_RETIRED.iter().any(|r| name.ends_with(r))
+                || is_unit_kv_scale(name, &manifest[name])
+        })
+    });
 }

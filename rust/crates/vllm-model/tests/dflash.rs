@@ -55,6 +55,7 @@ fn weight_problems(rank: usize) -> Vec<String> {
         &config,
         TpRank::new(rank, WORLD).unwrap(),
         Device::Cuda(DEVICE),
+        None,
     )
     .unwrap();
     let manifest = common::weight_manifest_at(
@@ -105,15 +106,16 @@ fn weight_problems(rank: usize) -> Vec<String> {
         assert!(held.insert(name.clone()), "{name} named twice");
     }
     for (l, w) in weights.layers.iter().enumerate() {
+        let l2_bound = w.down_proj_l2_bound.unwrap();
         let mlp = Mlp::new(
             String::new(),
-            &w.gate_up_proj,
-            &w.down_proj,
-            w.down_proj_l2_bound,
+            w.gate_up_proj.half().unwrap(),
+            w.down_proj.half().unwrap(),
+            l2_bound,
             WORLD,
         );
         let bounds = [
-            ("down_projection_l2_bound", w.down_proj_l2_bound),
+            ("down_projection_l2_bound", l2_bound),
             ("accumulation_limit", mlp.accumulation_limit()),
         ];
         for (bound, ours) in bounds {
@@ -331,7 +333,7 @@ fn inputs_kernel_matches_a_model_on_the_host() {
     let triton = common::multi_aot_dir("4x262K").join("triton");
     let rt = Runtime::new(DEVICE, &triton).unwrap();
     let device = rt.device();
-    let inputs = DraftInputs::new(&rt, LIMITS, MASK_TOKEN, BLOCK_SIZE).unwrap();
+    let inputs = DraftInputs::new(&rt, LIMITS, MASK_TOKEN, BLOCK_SIZE, 1).unwrap();
     let mut random = Random(0x5eed_0b06);
     let (mut temperatures, mut seeds) = (vec![0f32; 4], vec![0i64; 4]);
     // Whether the cases met what they are for: limits of the text, missing
@@ -387,7 +389,7 @@ fn inputs_kernel_matches_a_model_on_the_host() {
             next_prefill_tokens: &Tensor::from_slice(&next_prefill, &[1, 4], device).unwrap(),
             temperature: &Tensor::from_slice(&temperature, &[4], device).unwrap(),
             seeds: &Tensor::from_slice(&seed, &[4], device).unwrap(),
-            block_table: &Tensor::from_slice(&table, &[n, TABLE_WIDTH], device).unwrap(),
+            block_tables: &[Tensor::from_slice(&table, &[n, TABLE_WIDTH], device).unwrap()],
         };
         inputs.prepare(&rt, &step).unwrap();
 
@@ -408,9 +410,9 @@ fn inputs_kernel_matches_a_model_on_the_host() {
                 .collect(),
             query_start_loc: inputs.query_start_loc.to_vec().unwrap(),
             seq_lens: inputs.seq_lens.to_vec().unwrap(),
-            query_slots: inputs.query_slots.to_vec().unwrap(),
+            query_slots: inputs.query_slots[0].to_vec().unwrap(),
             context_positions: context(&inputs.context_positions),
-            context_slots: context(&inputs.context_slots),
+            context_slots: context(&inputs.context_slots[0]),
             sample_indices: inputs.sample_indices.to_vec().unwrap(),
             sample_pos: inputs.sample_pos.to_vec().unwrap(),
             sample_idx_mapping: inputs.sample_idx_mapping.to_vec().unwrap(),

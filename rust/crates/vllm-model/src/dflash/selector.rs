@@ -14,7 +14,7 @@ use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::tvm::{TvmArg, TvmFunction};
 use vllm_sys::{DType, Error, Result, Tensor};
 
-use super::config::DraftConfig;
+use super::config::{DraftConfig, DraftKind};
 use super::inputs::{DraftInputs, DraftLimits};
 use super::weights::SelectorWeights;
 use super::TargetHead;
@@ -25,6 +25,10 @@ use crate::sampler::flashinfer::ROW_STATES_NBYTES;
 const SCORE_EDGES: &str = "vllm.model_executor.models.qwen3_dflash2._dflash2_score_edges_kernel";
 const SELECTOR_WALK: &str =
     "vllm.v1.worker.gpu.spec_decode.dflash2.speculator._selector_walk_kernel";
+
+/// What the scores of a draft are kept within in v0.3.8 of the reference
+/// (`torch.nan_to_num`), whose walk must see no NaN.
+const SCORE_LIMIT: f64 = 1e4;
 
 /// `flashinfer.top_k(x, k, dim=-1, sorted=True, deterministic=True,
 /// backend="auto")`, which takes the radix kernel for these inputs.
@@ -79,6 +83,8 @@ pub struct Selector<'w> {
     topk: RadixTopk,
     top_k: i64,
     rank: i64,
+    /// Whether the reference that runs the draft bounds its scores.
+    bounded: bool,
     limits: DraftLimits,
     /// int64 `[max requests, drafts]`.
     draft_tokens: Tensor,
@@ -109,6 +115,7 @@ impl<'w> Selector<'w> {
             topk: RadixTopk::new(rt)?,
             top_k: config.selector_top_k,
             rank: config.selector_rank,
+            bounded: config.kind == DraftKind::WideResidual,
             limits,
             draft_tokens: ops::full(&drafts, 0.0, DType::I64, rt.device())?,
             scores: ops::empty(
@@ -147,14 +154,17 @@ impl<'w> Selector<'w> {
             num_reqs * self.limits.query_len(),
             self.limits.query_len(),
         )?;
-        let scores = self.score_edges(rt, &ids, &unary, &hidden, &anchors)?;
+        let mut scores = self.score_edges(rt, &ids, &unary, &hidden, &anchors)?;
+        if self.bounded {
+            scores = ops::nan_to_num(&scores, 0.0, SCORE_LIMIT, -SCORE_LIMIT)?;
+        }
         self.walk(rt, inputs, &scores, &ids, num_reqs)
     }
 
     /// `get_top_k_tokens`: the best tokens of each row over the whole
     /// vocabulary (int64) and their logits (float32).
     fn candidates(&self, comm: &TpCommunicator, hidden: &Tensor) -> Result<(Tensor, Tensor)> {
-        let logits = ops::linear(hidden, self.head.lm_head)?;
+        let logits = self.head.local_logits(hidden)?;
         let (values, ids) = self.topk.top_k(&logits, self.top_k)?;
         let ids = ops::add_int(&ids, self.head.vocab.org_vocab_start_index)?;
         let (values, ids) = if comm.world_size() > 1 {

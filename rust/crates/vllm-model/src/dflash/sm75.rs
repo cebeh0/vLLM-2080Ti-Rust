@@ -13,6 +13,7 @@ use vllm_sys::dist::TpCommunicator;
 use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{DType, Error, Result, Tensor};
 
+use super::config::DraftKind;
 use crate::ops;
 use crate::runtime::{grid_dim, next_power_of_2, Runtime};
 
@@ -58,16 +59,23 @@ fn rows_of(what: &str, x: &Tensor) -> Result<(i64, i64)> {
     }
 }
 
-/// `Sm75DFlash2ResidualNorm`.
+/// `Sm75DFlash2ResidualNorm`, and `WideResidualNorm` of a draft whose
+/// layers' outputs are not scaled down.
 #[derive(Debug)]
 pub struct ResidualNorm<'w> {
     weight: &'w Tensor,
     eps: f64,
+    /// What the layers' outputs were divided by.
+    gain: f64,
 }
 
 impl<'w> ResidualNorm<'w> {
-    pub fn new(weight: &'w Tensor, eps: f64) -> Self {
-        Self { weight, eps }
+    pub fn new(weight: &'w Tensor, eps: f64, kind: DraftKind) -> Self {
+        let gain = match kind {
+            DraftKind::Sm75Transport => RESIDUAL_GAIN,
+            DraftKind::WideResidual => 1.0,
+        };
+        Self { weight, eps, gain }
     }
 
     /// The norm of `x`, float16, without a residual.
@@ -124,7 +132,7 @@ impl<'w> ResidualNorm<'w> {
                 TritonArg::Tensor(self.weight),
                 TritonArg::Int(width),
                 TritonArg::Float(self.eps),
-                TritonArg::Float(RESIDUAL_GAIN),
+                TritonArg::Float(self.gain),
                 TritonArg::Bool(writes_state),
                 TritonArg::Int(block),
             ],

@@ -4,24 +4,49 @@
 
 //! The configuration of a DFlash2 draft checkpoint (`config.json`), as far
 //! as `DFlash2Qwen3ForCausalLM` and its speculator read it. The port runs
-//! the drafts the routes ship: causal sliding-window layers, BF16 weights
-//! carried on FP16 tensor cores (the SM75 transport), embedding and head
-//! shared with the target. What would take another path of the reference is
-//! refused instead of ignored.
+//! the drafts the routes ship ([`DraftKind`]): layers with a sliding window
+//! that share embedding and head with the target. What would take another
+//! path of the reference is refused instead of ignored.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde_json::{Map, Value};
 use vllm_sys::{Error, Result};
 
+use crate::nvfp4::GROUP as NVFP4_GROUP;
 use crate::weights::TpRank;
 
 /// `conv_kernel_size` the grouped convolution's kernel is compiled for.
 const CONV_TAPS: i64 = 2;
 
+/// The layers of the draft the reference leaves in BF16 when the others are
+/// NVFP4 (`exclude_modules`).
+const NOT_QUANTIZED: [&str; 5] = [
+    "candidate_selector*",
+    "*attention_conv*",
+    "*mlp_conv*",
+    "*embed_tokens*",
+    "*lm_head*",
+];
+
+/// How a draft trained in BF16 runs on FP16 tensor cores, which decides the
+/// path through its layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftKind {
+    /// Qwen4's: BF16 weights, everything scaled down (`use_sm75_transport`),
+    /// and attention that is causal within a pass.
+    Sm75Transport,
+    /// Muse Glimmer's: NVFP4 weights, of which only the residual stream is
+    /// wider than FP16 (`use_wide_residual`), and attention over all tokens
+    /// of a pass.
+    WideResidual,
+}
+
 /// The fields of a DFlash2 draft's `config.json` the port uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DraftConfig {
+    pub kind: DraftKind,
     pub hidden_size: i64,
     pub vocab_size: i64,
     pub num_hidden_layers: usize,
@@ -79,6 +104,29 @@ fn require(map: &Map<String, Value>, key: &str, allowed: &[Value]) -> Result<()>
     }
 }
 
+/// Fails unless every layer but [`NOT_QUANTIZED`] is NVFP4 with FP16
+/// activations.
+fn check_quantization(q: &Value) -> Result<()> {
+    if q["quant_method"] != "modelopt"
+        || q["quant_algo"] != "W4A16_NVFP4"
+        || q["group_size"] != NVFP4_GROUP
+        || !q["kv_cache_quant_algo"].is_null()
+    {
+        return Err(err(format!(
+            "quantization {} {} in groups of {} with {} KV, the port implements modelopt \
+             W4A16_NVFP4 in groups of {NVFP4_GROUP}",
+            q["quant_method"], q["quant_algo"], q["group_size"], q["kv_cache_quant_algo"]
+        )));
+    }
+    let excluded: BTreeSet<&str> = (q["exclude_modules"].as_array().into_iter().flatten())
+        .filter_map(Value::as_str)
+        .collect();
+    if excluded != BTreeSet::from(NOT_QUANTIZED) {
+        return Err(err(format!("exclude_modules = {}", q["exclude_modules"])));
+    }
+    Ok(())
+}
+
 impl DraftConfig {
     /// Reads `config.json` in the checkpoint directory `dir`.
     pub fn from_dir(dir: &Path) -> Result<Self> {
@@ -96,8 +144,8 @@ impl DraftConfig {
             .and_then(Value::as_object)
             .ok_or_else(|| err("dflash_config is missing"))?;
 
-        // `should_enable_dflash2_sm75`: BF16 weights with the runtime dtype
-        // FP16 on Turing. The generic FP16 path is another one.
+        // `should_enable_dflash2_sm75`: trained in BF16, run in FP16 on
+        // Turing. The generic FP16 path is another one.
         let dtype = get(map, "torch_dtype").or_else(|| get(map, "dtype"));
         if dtype != Some(&Value::from("bfloat16")) {
             return Err(err(format!(
@@ -109,8 +157,19 @@ impl DraftConfig {
         require(map, "attention_bias", &[false.into()])?;
         require(map, "attention_sink_bias", &[false.into()])?;
         require(map, "has_embed_tokens", &[false.into()])?;
-        if get(map, "is_causal") != Some(&true.into()) {
-            return Err(err("the draft's attention is not causal"));
+        let kind = match get(map, "quantization_config") {
+            None => DraftKind::Sm75Transport,
+            Some(q) => {
+                check_quantization(q)?;
+                DraftKind::WideResidual
+            }
+        };
+        let causal = kind == DraftKind::Sm75Transport;
+        if get(map, "is_causal") != Some(&causal.into()) {
+            let is = if causal { "not " } else { "" };
+            return Err(err(format!(
+                "the draft's attention is {is}causal, which no {kind:?} draft was recorded with"
+            )));
         }
         require(dflash, "attention_sink_bias", &[false.into()])?;
         require(dflash, "attention_value_scale", &[])?;
@@ -159,6 +218,7 @@ impl DraftConfig {
             None => number(map, "rope_theta")?,
         };
         let config = Self {
+            kind,
             hidden_size: positive(map, "hidden_size")?,
             vocab_size: positive(map, "vocab_size")?,
             num_hidden_layers,
@@ -258,9 +318,45 @@ mod tests {
         })
     }
 
+    /// Muse Glimmer's draft, for whose fields the same holds.
+    fn quantized() -> Value {
+        json!({
+            "architectures": ["DFlash2DraftModel"], "model_type": "qwen3",
+            "hidden_size": 6656, "vocab_size": 202048, "num_hidden_layers": 5,
+            "max_position_embeddings": 1048576, "intermediate_size": 19968,
+            "hidden_act": "silu", "rms_norm_eps": 1e-05, "num_attention_heads": 32,
+            "attention_bias": false, "is_causal": false, "num_key_value_heads": 8,
+            "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention",
+                            "sliding_attention", "sliding_attention"],
+            "sliding_window": 2048, "head_dim": 128,
+            "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
+            "dflash_config": {
+                "block_size": 16, "target_layer_ids": [1, 13, 25, 37, 49],
+                "mask_token_id": 201818, "conv_kernel_size": 2, "conv_group_size": 16,
+                "selector_rank": 256, "selector_top_k": 16
+            },
+            "dtype": "bfloat16",
+            "quantization_config": {
+                "quant_method": "modelopt", "quant_algo": "W4A16_NVFP4", "group_size": 16,
+                "kv_cache_quant_algo": null,
+                "exclude_modules": ["candidate_selector*", "*attention_conv*", "*mlp_conv*",
+                                    "*embed_tokens*", "*lm_head*"]
+            }
+        })
+    }
+
+    #[test]
+    fn reads_the_quantized_draft() {
+        let c = DraftConfig::from_json(&quantized()).unwrap();
+        assert_eq!(c.kind, DraftKind::WideResidual);
+        assert_eq!((c.conv_groups(), c.rope_theta), (416, 5e5));
+        assert_eq!(c.kv_heads_per_rank(TpRank::new(1, 2).unwrap()).unwrap(), 4);
+    }
+
     #[test]
     fn reads_the_published_draft() {
         let c = DraftConfig::from_json(&published()).unwrap();
+        assert_eq!(c.kind, DraftKind::Sm75Transport);
         assert_eq!(c.num_hidden_layers, 5);
         assert_eq!(c.rope_theta, 1e7);
         assert_eq!(c.conv_groups(), 128);
@@ -271,7 +367,7 @@ mod tests {
     fn refuses_what_takes_another_path_in_the_reference() {
         let cases: [(&[&str], Value, &str); 9] = [
             (&["torch_dtype"], "float16".into(), "no SM75 transport"),
-            (&["is_causal"], false.into(), "not causal"),
+            (&["is_causal"], false.into(), "is not causal"),
             (&["has_embed_tokens"], true.into(), "has_embed_tokens"),
             (
                 &["layer_types"],
@@ -300,8 +396,27 @@ mod tests {
                 "rope_type",
             ),
         ];
-        for (path, value, expected) in cases {
-            let mut json = published();
+        let quantized_cases: [(&[&str], Value, &str); 4] = [
+            (&["is_causal"], true.into(), "is causal"),
+            (
+                &["quantization_config", "quant_algo"],
+                "NVFP4".into(),
+                "quantization",
+            ),
+            (
+                &["quantization_config", "group_size"],
+                32.into(),
+                "groups of 32",
+            ),
+            (
+                &["quantization_config", "exclude_modules"],
+                json!(["*fc*"]),
+                "exclude_modules",
+            ),
+        ];
+        let cases = (cases.into_iter().map(|case| (published(), case)))
+            .chain(quantized_cases.into_iter().map(|case| (quantized(), case)));
+        for (mut json, (path, value, expected)) in cases {
             let mut slot = &mut json;
             for key in path {
                 slot = &mut slot[*key];

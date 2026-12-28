@@ -24,7 +24,11 @@
 //!   group; steps inside a prompt ask for no drafts and store the context
 //!   only.
 //!
-//! The draft model computes the same on every route: the recordings also run
+//! - `p8-b7-tape`: Muse Glimmer's draft, whose layers have a KV group each.
+//!   Its embedding and head are the target's modules, so the target is
+//!   loaded, but does not run.
+//!
+//! Qwen4's draft model computes the same on every route: the recordings also run
 //! with the kernels and the KV layout of the routes fp8kv2x, fp8kv3x and
 //! int4align, and must give the same bits.
 
@@ -40,15 +44,20 @@ use std::rc::Rc;
 
 use vllm_loader::Checkpoint;
 use vllm_model::dflash::{
-    DraftConfig, DraftLimits, DraftModel, DraftWeights, TargetHead, TargetStep,
+    DraftConfig, DraftLimits, DraftModel, DraftShared, DraftWeights, SharedLayers, TargetHead,
+    TargetStep,
 };
 use vllm_model::embedding::VocabShard;
+use vllm_model::humming::{DenseDispatch, HummingKernels, WeightRepack};
+use vllm_model::muse::{MuseModel, MuseWeights};
 use vllm_model::weights::WeightLoader;
-use vllm_model::{ops, ModelConfig, Runtime, TpRank};
-use vllm_runner::kv_cache::{DraftKv, GroupRole, KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
-use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, NVFP4_KV};
+use vllm_model::{ops, ModelConfig, ModelFamily, Runtime, TpRank};
+use vllm_runner::kv_cache::{DraftKv, KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
+use vllm_runner::route::{
+    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, NVFP4_KV,
+};
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
-use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
+use vllm_sys::library::{load_reference_libraries, load_sm75_muse, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, Device, Result, Tensor};
 
 use support::draft::DraftDumps;
@@ -98,6 +107,22 @@ const ALONE_NVFP4: DraftTape = DraftTape {
     scenarios: &["draft-alone"],
     without_drafts: 2,
 };
+
+/// With the blocks of one request of the route's length, fewer than the route
+/// has: the target's weights are on the cards as well.
+const MUSE_ALONE: DraftTape = DraftTape {
+    tape: common::MUSE_DRAFT_TAPE,
+    route: MUSE,
+    plan: KvPlan::Shared { num_blocks: 17_161 },
+    max_num_reqs: 1,
+    scenarios: &["muse-draft"],
+    without_drafts: 2,
+};
+
+#[test]
+fn draft_model_of_muse_follows_one_request() {
+    replay("draft_model_of_muse_follows_one_request", MUSE_ALONE);
+}
 
 #[test]
 fn draft_model_follows_several_requests() {
@@ -172,12 +197,16 @@ fn recorded_steps(tape: &str, scenario: &str, rank: usize) -> Vec<usize> {
     steps
 }
 
-/// The draft model's part of `RankSetup::with_sized_runner`, without the
-/// target model. `f` also gets the width of the draft group's block table.
+/// What [`with_draft_model`] hands on: the draft model and the columns of
+/// its block tables.
+type Draft<'a> = (&'a DraftModel<'a>, i64);
+
+/// The draft model's part of `RankSetup::with_sized_runner`, without a
+/// target model that runs.
 fn with_draft_model<R>(
     group: &ProcessGroup,
     run: &DraftTape,
-    f: impl FnOnce(&Runtime, &TpCommunicator, &DraftModel<'_>, i64) -> Result<R>,
+    f: impl FnOnce(&Runtime, &TpCommunicator, Draft<'_>) -> Result<R>,
 ) -> Result<R> {
     let rank = group.rank();
     let device_index = DEVICES[rank];
@@ -186,71 +215,102 @@ fn with_draft_model<R>(
     let comm = TpCommunicator::new(group, &DEVICES)?;
     let tp = TpRank::new(rank, WORLD)?;
     let rt = Runtime::new(device_index, &triton_dir(&run.route))?;
-
-    let target_dir = common::model_dir();
+    let (target_dir, draft_dir) = match run.route.family {
+        ModelFamily::Muse => (common::muse_model_dir(), common::muse_draft_dir()),
+        ModelFamily::Qwen4 => (common::model_dir(), common::draft_model_dir()),
+    };
     let target_ckpt = Checkpoint::open(&target_dir)?;
     let target = ModelConfig::from_checkpoint(&target_dir)?;
+    let draft_ckpt = Checkpoint::open(&draft_dir)?;
+    let config = DraftConfig::from_dir(&draft_dir)?;
+    let load = |repack| DraftWeights::load(&draft_ckpt, &config, tp, device, repack);
+    let run_draft = |shared: DraftShared<'_>| -> Result<R> {
+        let kv = draft_kv(&rt, run, &target, &config, tp)?;
+        let limits = DraftLimits {
+            max_num_reqs: run.max_num_reqs,
+            max_num_tokens: run.route.max_num_batched_tokens,
+            max_model_len: run.route.max_model_len,
+            num_drafts: NUM_SPEC,
+        };
+        let model = DraftModel::new(&rt, &config, shared, tp, limits, kv.draft_caches()?)?
+            .for_graphs(&rt)?;
+        let layout = kv.layout();
+        let widths: BTreeSet<usize> = (layout.draft_groups())
+            .map(|g| layout.table_width_of(g))
+            .collect();
+        assert_eq!(widths.len(), 1, "block tables of {widths:?} columns");
+        f(
+            &rt,
+            &comm,
+            (&model, widths.into_iter().next().unwrap() as i64),
+        )
+    };
+    if let ModelConfig::Muse(muse) = &target {
+        load_sm75_muse()?;
+        let aot = common::muse_aot_dir().join("humming");
+        let kernels = HummingKernels::open(&aot)?;
+        let repack = WeightRepack::for_checkpoint(&kernels, device_index, target_ckpt.dir())?;
+        let dense = DenseDispatch::open(&kernels, &aot)?;
+        let target_weights = MuseWeights::load(&target_ckpt, muse, tp, device, &repack)?;
+        let target_model = MuseModel::new(muse, tp, &target_weights, &dense, &rt)?;
+        return run_draft(DraftShared {
+            weights: &load(Some(&repack))?,
+            head: target_model.target_head(),
+            dense: Some(&dense),
+        });
+    }
     let loader = WeightLoader::new(&target_ckpt, target.qwen4()?, tp, device)?;
     let (embed_tokens, lm_head) = (loader.embed_tokens()?, loader.lm_head()?);
+    run_draft(DraftShared {
+        weights: &load(None)?,
+        head: TargetHead {
+            layers: SharedLayers::Half {
+                embed_tokens: &embed_tokens,
+                lm_head: &lm_head,
+            },
+            vocab: VocabShard::new(target.vocab_size(), 64, rank as i64, WORLD as i64)?,
+            vocab_size: target.vocab_size(),
+        },
+        dense: None,
+    })
+}
 
-    let draft_dir = common::draft_model_dir();
-    let config = DraftConfig::from_dir(&draft_dir)?;
-    let weights = DraftWeights::load(&Checkpoint::open(&draft_dir)?, &config, tp, device)?;
-
-    let route = &run.route;
+/// The KV cache of the run's route with the draft's keys and values, checked
+/// for where they lie: the replay would not notice views that lie elsewhere
+/// in the buffer, where the target's layers have theirs.
+fn draft_kv(
+    rt: &Runtime,
+    run: &DraftTape,
+    target: &ModelConfig,
+    config: &DraftConfig,
+    tp: TpRank,
+) -> Result<KvCache> {
     let settings = KvSettings {
         spec: Some(SpecKv {
             num_tokens: NUM_SPEC,
-            draft: DraftKv::new(&config, tp)?,
+            draft: DraftKv::new(config, tp)?,
         }),
-        ..route.kv_settings()
+        ..run.route.kv_settings()
     };
-    let kv = KvCache::new(&rt, KvLayout::new(&target, tp, &settings)?, run.plan)?;
-    // The replay would not notice views that lie elsewhere in the buffer,
-    // where the target's layers have theirs.
+    let kv = KvCache::new(rt, KvLayout::new(target, tp, &settings)?, run.plan)?;
     let layout = kv.layout();
-    let group_id = (0..layout.groups.len())
-        .find(|&g| layout.groups[g] == GroupRole::Draft)
-        .unwrap();
+    let groups: Vec<usize> = layout.draft_groups().collect();
     let caches = kv.draft_caches()?;
     assert_eq!(caches.len(), layout.draft_layers.len());
+    let row = layout.spec.unwrap().draft.row_bytes();
     for (cache, place) in caches.iter().zip(&layout.draft_layers) {
-        assert_eq!(place.group, group_id);
-        let start = kv.buffer().data_ptr()? + (kv.pools()[group_id].base + place.offset) as u64;
-        let value = start + layout.spec.unwrap().draft.row_bytes() as u64 / 2;
+        assert_eq!(groups[cache.group], place.group);
+        let pool = &kv.pools()[place.group];
+        let start = kv.buffer().data_ptr()? + (pool.base + place.offset) as u64;
+        let value = start + 2 * config.head_dim as u64;
         assert_eq!(
             (cache.key.data_ptr()?, cache.value.data_ptr()?),
             (start, value)
         );
-        let page = kv.pools()[group_id].page_bytes / 2;
-        assert_eq!(cache.key.strides()?, [page, 256, 256, 1]);
+        let strides = [pool.page_bytes / 2, row / 2, 2 * config.head_dim, 1];
+        assert_eq!(cache.key.strides()?, strides);
     }
-    let model = DraftModel::new(
-        &rt,
-        &config,
-        &weights,
-        TargetHead {
-            embed_tokens: &embed_tokens,
-            lm_head: &lm_head,
-            vocab: VocabShard::new(target.vocab_size(), 64, rank as i64, WORLD as i64)?,
-            vocab_size: target.vocab_size(),
-        },
-        tp,
-        DraftLimits {
-            max_num_reqs: run.max_num_reqs,
-            max_num_tokens: route.max_num_batched_tokens,
-            max_model_len: route.max_model_len,
-            num_drafts: NUM_SPEC,
-        },
-        caches,
-    )?
-    .for_graphs(&rt)?;
-    f(
-        &rt,
-        &comm,
-        &model,
-        kv.layout().table_width_of(group_id) as i64,
-    )
+    Ok(kv)
 }
 
 /// The graph of the draft model follows eight tokens of each request. In a
@@ -264,11 +324,11 @@ fn a_graph_writes_no_rows_behind_a_short_step() {
     run_ranks(WORLD, &test_args(name), |group| {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let rank = group.rank();
-        with_draft_model(group, &SEVERAL, |rt, _, model, table_width| {
+        with_draft_model(group, &SEVERAL, |rt, _, (model, table_width)| {
             let mut dumps = DraftDumps::default();
             let slots_of = |step: &TargetStep<'_>, rows: Range<usize>| -> Result<Vec<i64>> {
                 model.prepare_graph(rt, step)?;
-                Ok(model.inputs().context_slots.to_vec::<i64>()?[rows].to_vec())
+                Ok(model.inputs().context_slots[0].to_vec::<i64>()?[rows].to_vec())
             };
             // Steps whose last tokens a shorter one leaves behind its own.
             let mut left = 0;
@@ -317,11 +377,18 @@ fn replay(name: &str, run: DraftTape) {
     let problems = run_ranks(WORLD, &test_args(name), |group| {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let rank = group.rank();
-        with_draft_model(group, &run, |rt, comm, model, table_width| {
+        with_draft_model(group, &run, |rt, comm, (model, table_width)| {
             let dumps = Rc::new(RefCell::new(DraftDumps::default()));
             let observer = Rc::clone(&dumps);
             rt.set_observer(Some(Box::new(move |module, outputs| {
-                observer.borrow_mut().observe(module, outputs);
+                // The embedding is a module of Muse Glimmer's, and the rotary
+                // embedding, with the parameters of the draft's, the same
+                // object: the tape has both under the target's names.
+                let shared = run.route.family == ModelFamily::Muse
+                    && module.ends_with(".self_attn.rotary_emb");
+                if module.starts_with("draft.") && !shared {
+                    observer.borrow_mut().observe(module, outputs);
+                }
                 Ok(())
             })));
             let mut covered = Covered::default();
@@ -333,7 +400,7 @@ fn replay(name: &str, run: DraftTape) {
                         what,
                         common::StepDumps::open_in(run.tape, scenario, rank, &step),
                     );
-                    replay_step(rt, comm, model, table_width, &dumps, &mut covered)?;
+                    replay_step(rt, comm, (model, table_width), &dumps, &mut covered)?;
                 }
             }
             rt.set_observer(None);
@@ -381,6 +448,8 @@ struct Recorded {
     aux_hidden_states: Vec<Tensor>,
     /// The other inputs, by the names of the dump.
     given: HashMap<&'static str, Tensor>,
+    /// Of each of the draft's KV groups.
+    block_tables: Vec<Tensor>,
 }
 
 impl Recorded {
@@ -390,8 +459,10 @@ impl Recorded {
         table_width: i64,
         device: Device,
     ) -> Result<Self> {
-        let (inputs, hidden) = (dumps.file("draft.inputs"), dumps.file("draft.combine"));
-        let read = |key: &str| common::dump_tensor(&inputs, &format!("in.{key}"), device);
+        // The reference prepares the inputs once for each KV group.
+        let groups = dumps.all("draft.inputs");
+        let (inputs, hidden) = (&groups[0], dumps.file("draft.combine"));
+        let read = |key: &str| common::dump_tensor(inputs, &format!("in.{key}"), device);
         let width = model.config().hidden_size;
         let joined = common::dump_tensor(&hidden, "in.hidden_states", device);
         let aux = model.config().target_layer_ids.len() as i64;
@@ -403,7 +474,7 @@ impl Recorded {
             .into_iter()
             .map(i64::from)
             .collect();
-        let mut given: HashMap<_, _> = [
+        let given: HashMap<_, _> = [
             "positions",
             "query_start_loc",
             "idx_mapping",
@@ -417,14 +488,17 @@ impl Recorded {
         .into_iter()
         .map(|key| (key, read(key)))
         .collect();
-        given.insert(
-            "block_table",
-            with_width(&read("block_table"), table_width)?,
-        );
+        let block_tables = (groups.iter())
+            .map(|inputs| {
+                let table = common::dump_tensor(inputs, "in.block_table", device);
+                with_width(&table, table_width)
+            })
+            .collect::<Result<_>>()?;
         Ok(Self {
             num_tokens,
             aux_hidden_states,
             given,
+            block_tables,
         })
     }
 
@@ -468,7 +542,7 @@ impl Recorded {
             next_prefill_tokens: &self.given["next_prefill_tokens"],
             temperature: &self.given["temperature"],
             seeds: &self.given["seeds"],
-            block_table: &self.given["block_table"],
+            block_tables: &self.block_tables,
         }
     }
 }
@@ -478,8 +552,7 @@ impl Recorded {
 fn replay_step(
     rt: &Runtime,
     comm: &TpCommunicator,
-    model: &DraftModel<'_>,
-    table_width: i64,
+    (model, table_width): Draft<'_>,
     dumps: &RefCell<DraftDumps>,
     covered: &mut Covered,
 ) -> Result<()> {
@@ -500,8 +573,7 @@ fn replay_step(
             covered.rejected.insert(rejected);
         }
     }
-    covered.behind_window += step
-        .block_table
+    covered.behind_window += step.block_tables[0]
         .to_vec::<i32>()?
         .chunks(table_width as usize)
         .filter(|row| row[0] == 0 && row.iter().any(|&b| b != 0))

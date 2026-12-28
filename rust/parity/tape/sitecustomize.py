@@ -550,13 +550,17 @@ def _draft_names(model) -> dict:
 
 
 def _draft_derived(model):
-    """What the draft derives from its weights after loading."""
+    """What the draft derives from its weights after loading. Packed weights
+    have no fused K/V projection, and the bounds are the SM75 transport's."""
     trunk = model.model
-    yield "fused_kv_weight", trunk._fused_kv_weight
+    if trunk._fused_kv_weight is not None:
+        yield "fused_kv_weight", trunk._fused_kv_weight
     yield "k_norm_weights", trunk._k_norm_weights
     for n, layer in enumerate(trunk.layers):
-        yield f"layers.{n}.mlp.down_projection_l2_bound", layer.mlp._down_projection_l2_bound
-        yield f"layers.{n}.mlp.accumulation_limit", layer.mlp._accumulation_limit
+        for bound in ("down_projection_l2_bound", "accumulation_limit"):
+            value = getattr(layer.mlp, "_" + bound, None)
+            if value is not None:
+                yield f"layers.{n}.mlp.{bound}", value
 
 
 def _dump_model(model, rank, suffix="", derived=()):

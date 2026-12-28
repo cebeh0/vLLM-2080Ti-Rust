@@ -21,7 +21,7 @@ use vllm_model::step_buffer::{StepBuffer, StepSignature};
 use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::kv_cache::{DraftKv, GroupRole, KvLayout, KvSettings, SpecKv};
 use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, NVFP4_KV};
-use vllm_runner::step_metadata::{full_graph_requests, DraftTable, MetadataBuffers, StepRequest};
+use vllm_runner::step_metadata::{full_graph_requests, DraftTables, MetadataBuffers, StepRequest};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{DType, Device, Result, Tensor};
 
@@ -303,10 +303,8 @@ fn the_draft_table_pads_each_request_with_null_blocks() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     let layout = layout(&config, &FP8_KV_4X);
-    let draft = DraftTable::new(&layout, 4, Device::Cpu).unwrap().unwrap();
-    let group = (layout.groups.iter())
-        .position(|&r| r == GroupRole::Draft)
-        .unwrap();
+    let draft = DraftTables::new(&layout, 4, Device::Cpu).unwrap().unwrap();
+    let group = layout.draft_groups().next().unwrap();
     let width = layout.table_width_of(group);
     let of = |blocks: &[i32]| {
         let mut all = vec![Vec::new(); layout.groups.len()];
@@ -314,14 +312,19 @@ fn the_draft_table_pads_each_request_with_null_blocks() {
         all
     };
     let (a, b) = (of(&[5, 6, 7]), of(&[9]));
-    let table = draft.put(&[&a, &b]).unwrap();
+    let put = |requests: &[&[Vec<i32>]]| -> Tensor {
+        let mut tables = draft.put(requests).unwrap();
+        assert_eq!(tables.len(), 1);
+        tables.remove(0)
+    };
+    let table = put(&[&a, &b]);
     assert_eq!(table.sizes().unwrap(), [2, width as i64]);
     let mut expected = vec![0; 2 * width];
     expected[..3].copy_from_slice(&[5, 6, 7]);
     expected[width] = 9;
     assert_eq!(table.to_vec::<i32>().unwrap(), expected);
     // The next step writes to the same place, with nothing left of this one.
-    let again = draft.put(&[&b, &b]).unwrap();
+    let again = put(&[&b, &b]);
     assert_eq!(again.data_ptr().unwrap(), table.data_ptr().unwrap());
     expected[..3].copy_from_slice(&[9, 0, 0]);
     assert_eq!(again.to_vec::<i32>().unwrap(), expected);

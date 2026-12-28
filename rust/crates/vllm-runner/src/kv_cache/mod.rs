@@ -330,6 +330,11 @@ impl KvLayout {
         }
     }
 
+    /// The groups of the draft model's layers.
+    pub fn draft_groups(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.groups.len()).filter(|&g| self.groups[g] == GroupRole::Draft)
+    }
+
     /// The row length of group `g`'s block table on the worker
     /// (`max_num_blocks_per_req`). A state in mode align lies in the column
     /// of its token's block, null blocks before it; the blocks of a sliding
@@ -767,8 +772,12 @@ impl KvCache {
                 let blocks = i64::try_from(pool.blocks)
                     .map_err(|_| Error::new(format!("{} blocks", pool.blocks)))?;
                 let pages = Pages::new(&self.buffer, pool.base, pool.page_bytes, blocks)?;
+                let group = (self.layout.draft_groups())
+                    .position(|g| g == layer.group)
+                    .ok_or_else(|| Error::new("a draft layer in a group of the target"))?;
                 DraftCache::in_pages(
                     &pages,
+                    group,
                     layer.offset,
                     self.layout.block_size,
                     heads,

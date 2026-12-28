@@ -124,6 +124,14 @@ pub fn muse_model_dir() -> PathBuf {
     )
 }
 
+/// Its DFlash2 draft checkpoint (`RUSTPORT_MODEL_DIR_MUSE_DRAFT`).
+pub fn muse_draft_dir() -> PathBuf {
+    PathBuf::from(
+        std::env::var("RUSTPORT_MODEL_DIR_MUSE_DRAFT")
+            .expect("RUSTPORT_MODEL_DIR_MUSE_DRAFT (run through scripts/cargo-in-reference.sh)"),
+    )
+}
+
 /// The kernels-aot output of the Muse route: `$RUSTPORT_AOT_MULTI/route-muse`.
 pub fn muse_aot_dir() -> PathBuf {
     multi_aot_dir("muse")
@@ -132,6 +140,8 @@ pub fn muse_aot_dir() -> PathBuf {
 /// The tape run of the Muse route without drafts, recorded with the ordered
 /// reference image.
 pub const MUSE_TAPE: &str = "p8-b5-tape";
+/// The tape run of the Muse route with its draft model.
+pub const MUSE_DRAFT_TAPE: &str = "p8-b7-tape";
 
 /// The tape run of the FP8-KV route.
 pub const P2_TAPE: &str = "p2-tape";

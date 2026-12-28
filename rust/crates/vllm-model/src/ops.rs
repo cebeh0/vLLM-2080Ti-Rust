@@ -655,6 +655,20 @@ pub fn rsqrt(x: &Tensor) -> Result<Tensor> {
     call_tensor("aten::rsqrt", "", &[Arg::Tensor(x)])
 }
 
+/// `torch.nan_to_num(x, nan=, posinf=, neginf=)`.
+pub fn nan_to_num(x: &Tensor, nan: f64, posinf: f64, neginf: f64) -> Result<Tensor> {
+    call_tensor(
+        "aten::nan_to_num",
+        "",
+        &[
+            Arg::Tensor(x),
+            Arg::Double(nan),
+            Arg::Double(posinf),
+            Arg::Double(neginf),
+        ],
+    )
+}
+
 /// `torch.tanh(x)`.
 pub fn tanh(x: &Tensor) -> Result<Tensor> {
     call_tensor("aten::tanh", "", &[Arg::Tensor(x)])

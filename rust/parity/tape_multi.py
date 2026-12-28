@@ -102,6 +102,9 @@ of spec-blocks, for the runner that drafts by itself:
                  blocks behind the window given back.
   draft-alone    for a route of one request: a short prompt, then one of 4600
                  tokens.
+  muse-draft     the requests of draft-alone for Muse Glimmer, which has no
+                 states and no block selections: with the text model's output
+                 and the logits.
 
 Mode fast (Phase 6, block 12: RUSTPORT_REF_MODE=fast). Steps in a CUDA graph
 record no module output and no block selections, only the plan, the drafts, the
@@ -151,6 +154,8 @@ CHUNKED_DUMPS = ["language_model.logits_processor", "language_model.model"]
 GREEDY = {"temperature": 0.0, "ignore_eos": True}
 SPEC_LONG = {"values": True, "dump_only": CHUNKED_DUMPS, "dump_topk": True, "states": True}
 DRAFT = {**SPEC_LONG, "draft": True}
+# Muse Glimmer's text model is the root module.
+MUSE_DRAFT = {"values": True, "dump_only": ["", "logits_processor"], "draft": True}
 SCENARIOS = {
     "multi-short": {
         "control": {"dump": True, "values": True},
@@ -326,6 +331,7 @@ SCENARIOS |= {
     },
 }
 SCENARIOS["draft-short"] = {**SCENARIOS["spec-short"], "control": DRAFT}
+SCENARIOS["muse-draft"] = {**SCENARIOS["draft-alone"], "control": MUSE_DRAFT}
 
 
 class Progress:

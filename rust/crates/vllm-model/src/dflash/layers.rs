@@ -8,17 +8,22 @@
 //! convolution over the block of a request (anchor and mask tokens) whose
 //! kernel is predicted per token.
 //!
-//! The attention is vLLM's Triton backend (`TRITON_ATTN`) in its split-K
-//! form: every query head's window is cut into 16 segments whose partial
-//! softmax sums a second kernel combines.
+//! The attention is vLLM's Triton backend (`TRITON_ATTN`), for a causal draft
+//! in its split-K form: every query head's window is cut into 16 segments
+//! whose partial softmax sums a second kernel combines. A draft that is not
+//! causal takes the form with two dimensions, one program per query block
+//! and K/V head.
 
 use vllm_sys::dist::TpCommunicator;
 use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{Arg, DType, Error, Result, Tensor};
 
-use super::config::DraftConfig;
+use super::config::{DraftConfig, DraftKind};
 use super::sm75::{Mlp, ResidualNorm, RESIDUAL_GAIN};
 use super::weights::{ConvWeights, DraftLayerWeights};
+use crate::humming::DenseDispatch;
+use crate::linear::{Linear, LinearWeight};
+use crate::moe::silu_and_mul;
 use crate::ops;
 use crate::pages::Pages;
 use crate::rope::rotary_embedding;
@@ -35,7 +40,9 @@ const REDUCE_SEGMENTS: &str = "vllm.v1.attention.ops.triton_unified_attention.re
 /// `NUM_PAR_SOFTMAX_SEGMENTS`.
 const SEGMENTS: i64 = 16;
 /// `TILE_SIZE_DECODE`: K/V rows a split-K tile loads.
-const TILE_SIZE: i64 = 16;
+const SPLIT_K_TILE: i64 = 16;
+/// `TILE_SIZE_PREFILL`: K/V rows a tile of the other form loads.
+const TILE: i64 = 32;
 /// `BLOCK_M`: rows of (query token, head) pairs a program computes.
 const BLOCK_M: i64 = 16;
 /// The query blocks up to which the backend splits K
@@ -60,12 +67,16 @@ pub struct DraftCache {
     pub key: Tensor,
     pub value: Tensor,
     pub block_size: i64,
+    /// The layer's KV-cache group among the draft's, counted from 0.
+    pub group: usize,
 }
 
 impl DraftCache {
-    /// The layer whose rows begin at byte `offset` of each page.
+    /// The layer whose rows begin at byte `offset` of each page of the
+    /// draft's KV-cache group `group`.
     pub fn in_pages(
         pages: &Pages<'_>,
+        group: usize,
         offset: i64,
         block_size: i64,
         kv_heads: i64,
@@ -83,6 +94,7 @@ impl DraftCache {
             key: ops::as_strided(&elements, &sizes, &strides, start)?,
             value: ops::as_strided(&elements, &sizes, &strides, start + head_dim)?,
             block_size,
+            group,
         })
     }
 
@@ -190,16 +202,23 @@ pub struct AttentionBatch<'a> {
     pub num_reqs: i64,
     /// int64 `[tokens]`: the query tokens' positions.
     pub positions: &'a Tensor,
-    /// int64 `[tokens]`: where their K/V go, -1 for nowhere.
-    pub slots: &'a Tensor,
-    /// int32 `[requests, width]`: the draft group's blocks.
-    pub block_table: &'a Tensor,
+    /// int64 `[tokens]` of each of the draft's KV groups: where their K/V go,
+    /// -1 for nowhere.
+    pub slots: &'a [Tensor],
+    /// int32 `[requests, width]` of each group: its blocks.
+    pub block_tables: &'a [Tensor],
     /// int32 `[requests]`: tokens before and in the pass.
     pub seq_lens: &'a Tensor,
     /// int32 `[requests + 1]`.
     pub query_start_loc: &'a Tensor,
     pub scales: &'a KvScales,
-    pub scratch: &'a SplitKScratch,
+    /// For a causal draft.
+    pub scratch: Option<&'a SplitKScratch>,
+}
+
+/// The entry of a layer's KV group in `list`, which has one for each.
+pub(super) fn of_group(list: &[Tensor], group: usize) -> Result<&Tensor> {
+    (list.get(group)).ok_or_else(|| err(format!("KV group {group} of {}", list.len())))
 }
 
 /// `_C::rms_norm` over the last dimension; with a 2-D weight, one row per
@@ -322,8 +341,9 @@ impl<'w> GroupedConv<'w> {
 #[derive(Debug)]
 pub struct DraftAttention<'w> {
     name: String,
-    qkv_proj: &'w Tensor,
-    o_proj: &'w Tensor,
+    kind: DraftKind,
+    qkv_proj: Linear<'w>,
+    o_proj: Linear<'w>,
     q_norm: &'w Tensor,
     k_norm: &'w Tensor,
     cos_sin: &'w Tensor,
@@ -340,6 +360,13 @@ impl DraftAttention<'_> {
         &self.cache
     }
 
+    /// The keys and values of `x`, side by side: `[tokens, 2 * kv size]`.
+    pub(super) fn project_kv(&self, rt: &Runtime, x: &Tensor) -> Result<Tensor> {
+        let qkv = self.qkv_proj.forward(x)?;
+        rt.observe(&format!("{}.qkv_proj", self.name), &[&qkv])?;
+        ops::slice(&qkv, 1, Some(self.heads * self.head_dim), None)
+    }
+
     fn forward(
         &self,
         rt: &Runtime,
@@ -349,7 +376,7 @@ impl DraftAttention<'_> {
     ) -> Result<Tensor> {
         let name = &self.name;
         let (q_size, kv_size) = (self.heads * self.head_dim, self.kv_heads * self.head_dim);
-        let qkv = ops::linear(x, self.qkv_proj)?;
+        let qkv = self.qkv_proj.forward(x)?;
         rt.observe(&format!("{name}.qkv_proj"), &[&qkv])?;
         let parts = ops::split_with_sizes(&qkv, &[q_size, kv_size, kv_size], -1)?;
         let [q, k, v] = &parts[..] else {
@@ -377,21 +404,25 @@ impl DraftAttention<'_> {
             rt,
             &k,
             &by_head(v, self.kv_heads)?,
-            batch.slots,
+            of_group(batch.slots, self.cache.group)?,
             batch.scales,
         )?;
         self.attend(rt, batch, &q, &by_head(&attended, self.heads)?)?;
         rt.observe(&format!("{name}.attn"), &[&attended])?;
         // `output_input_scale`: into the range of FP16's residual parts.
-        let scaled = ops::div_scalar(&attended, RESIDUAL_GAIN)?;
-        let out = comm.all_reduce(&ops::linear(&scaled, self.o_proj)?)?;
+        let scaled = match self.kind {
+            DraftKind::Sm75Transport => ops::div_scalar(&attended, RESIDUAL_GAIN)?,
+            DraftKind::WideResidual => attended,
+        };
+        let out = comm.all_reduce(&self.o_proj.forward(&scaled)?)?;
         rt.observe(&format!("{name}.o_proj"), &[&out])?;
         rt.observe(name, &[&out])?;
         Ok(out)
     }
 
-    /// `unified_attention`: `kernel_unified_attention` in its split-K form,
-    /// then `reduce_segments`.
+    /// `unified_attention`: for a causal draft `kernel_unified_attention` in
+    /// its split-K form, then `reduce_segments`; else the kernel's form with
+    /// two dimensions alone.
     fn attend(
         &self,
         rt: &Runtime,
@@ -408,29 +439,39 @@ impl DraftAttention<'_> {
         }
         // Every request has as many query tokens. With more of them, more
         // query blocks than the threshold, or more rows than the scratch,
-        // the reference takes the kernel's 2-D form, which no route is
-        // built with.
+        // the reference takes the kernel's 2-D form for a causal draft, too,
+        // which no route is built with.
         let blocks = n * cdiv(rows / n, block_q);
-        if blocks > SPLIT_K_BLOCKS / self.kv_heads
-            || rows / n > SPLIT_K_QUERY_LEN
-            || batch.scratch.max.sizes()?[0] < rows
-            || batch.block_table.sizes()?[0] != n
-        {
+        let causal = self.kind == DraftKind::Sm75Transport;
+        let split = match batch.scratch {
+            Some(scratch) if causal => {
+                blocks <= SPLIT_K_BLOCKS / self.kv_heads
+                    && rows / n <= SPLIT_K_QUERY_LEN
+                    && scratch.max.sizes()?[0] >= rows
+            }
+            _ => !causal,
+        };
+        let block_table = of_group(batch.block_tables, self.cache.group)?;
+        if !split || block_table.sizes()?[0] != n {
             return Err(err(format!(
                 "attention of {n} requests with {rows} query tokens, block table {:?}",
-                batch.block_table.sizes()?
+                block_table.sizes()?
             )));
         }
+        let scratch = batch.scratch.filter(|_| causal);
+        let (tile, segments) = match scratch {
+            Some(_) => (SPLIT_K_TILE, SEGMENTS),
+            None => (TILE, 1),
+        };
         let descale = [n, self.kv_heads];
         let k_descale = ops::expand(&batch.scales.key, &descale)?;
         let v_descale = ops::expand(&batch.scales.value, &descale)?;
         let head_padded = next_power_of_2(self.head_dim);
-        let block_table_stride = batch.block_table.strides()?[0];
+        let block_table_stride = block_table.strides()?[0];
         let (qs, os) = (q.strides()?, out.strides()?);
         let (ks, vs) = (self.cache.key.strides()?, self.cache.value.strides()?);
         let no = TritonArg::Bool(false);
         let int = TritonArg::Int;
-        let scratch = batch.scratch;
 
         let mut args = vec![
             TritonArg::Tensor(out),
@@ -438,7 +479,7 @@ impl DraftAttention<'_> {
             TritonArg::Tensor(&self.cache.key),
             TritonArg::Tensor(&self.cache.value),
             TritonArg::None, // sinks
-            TritonArg::Tensor(batch.block_table),
+            TritonArg::Tensor(block_table),
             TritonArg::Tensor(batch.seq_lens),
             TritonArg::None, // ALiBi slopes
             TritonArg::None, // relative position bias
@@ -457,7 +498,7 @@ impl DraftAttention<'_> {
             int(os[1]),
             int(0), // bias stride
             int(self.cache.block_size),
-            int(TILE_SIZE),
+            int(tile),
             int(self.head_dim),
             int(head_padded),
             // ALiBi slopes, their square root, bias, softcap, sinks.
@@ -467,8 +508,8 @@ impl DraftAttention<'_> {
             no,
             no,
             int(self.window),
-            TritonArg::Bool(true), // causal
-            no,                    // causal per request
+            TritonArg::Bool(causal),
+            no, // causal per request
             TritonArg::None,
             no, // multimodal prefix
             int(0),
@@ -484,17 +525,23 @@ impl DraftAttention<'_> {
             int(block_q),
             int(n),
             int(BLOCK_M),
-            int(SEGMENTS),
-            no,                    // FP8 output
-            TritonArg::Bool(true), // split-K
-            TritonArg::Tensor(&scratch.output),
-            TritonArg::Tensor(&scratch.max),
-            TritonArg::Tensor(&scratch.exp_sum),
+            int(segments),
+            no, // FP8 output
+            TritonArg::Bool(scratch.is_some()),
         ]);
+        args.extend(match scratch {
+            Some(s) => [&s.output, &s.max, &s.exp_sum].map(TritonArg::Tensor),
+            None => [TritonArg::None; 3],
+        });
         // Scale caches of a quantized cache and their strides.
         args.extend([TritonArg::None; 8]);
+        args.push(int(0)); // KVQuantMode.NONE
+        if !causal {
+            // The kernel of the reference that runs these drafts, v0.3.8,
+            // has two constants more: INT4 K/V in groups of 32 and NVFP4.
+            args.extend([no, no]);
+        }
         args.extend([
-            int(0), // KVQuantMode.NONE
             TritonArg::Float(FP8_RANGE.0),
             TritonArg::Float(FP8_RANGE.1),
             int(-1), // chunked attention
@@ -510,10 +557,13 @@ impl DraftAttention<'_> {
             [
                 grid_dim(rows / block_q + n)?,
                 grid_dim(self.kv_heads)?,
-                grid_dim(SEGMENTS)?,
+                grid_dim(segments)?,
             ],
             &args,
         )?;
+        let Some(scratch) = scratch else {
+            return Ok(());
+        };
         rt.triton(
             REDUCE_SEGMENTS,
             [grid_dim(rows)?, grid_dim(self.heads)?, 1],
@@ -529,12 +579,12 @@ impl DraftAttention<'_> {
                 int(os[0]),
                 int(os[1]),
                 int(block_table_stride),
-                int(TILE_SIZE),
+                int(tile),
                 int(self.head_dim),
                 int(head_padded),
                 TritonArg::Tensor(batch.query_start_loc),
                 int(block_q),
-                int(SEGMENTS),
+                int(segments),
                 no,
                 TritonArg::Float(FP8_RANGE.0),
                 TritonArg::Float(FP8_RANGE.1),
@@ -544,7 +594,67 @@ impl DraftAttention<'_> {
     }
 }
 
-/// `DFlash2Qwen3DecoderLayer` with the SM75 transport.
+/// `Qwen3MLP`: SwiGLU in FP16.
+#[derive(Debug)]
+struct PlainMlp<'w> {
+    /// The reference's module path under `draft.`.
+    name: String,
+    gate_up_proj: Linear<'w>,
+    down_proj: Linear<'w>,
+}
+
+impl PlainMlp<'_> {
+    fn forward(&self, rt: &Runtime, comm: &TpCommunicator, x: &Tensor) -> Result<Tensor> {
+        let name = &self.name;
+        let gate_up = self.gate_up_proj.forward(x)?;
+        rt.observe(&format!("{name}.gate_up_proj"), &[&gate_up])?;
+        let x = silu_and_mul(&gate_up)?;
+        rt.observe(&format!("{name}.act_fn"), &[&x])?;
+        let x = comm.all_reduce(&self.down_proj.forward(&x)?)?;
+        rt.observe(&format!("{name}.down_proj"), &[&x])?;
+        rt.observe(name, &[&x])?;
+        Ok(x)
+    }
+}
+
+#[derive(Debug)]
+enum DraftMlp<'w> {
+    Sm75(Mlp<'w>),
+    Plain(PlainMlp<'w>),
+}
+
+impl DraftMlp<'_> {
+    fn forward(&self, rt: &Runtime, comm: &TpCommunicator, x: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::Sm75(mlp) => mlp.forward(rt, comm, x),
+            Self::Plain(mlp) => mlp.forward(rt, comm, x),
+        }
+    }
+}
+
+/// What the layers of a draft are made with.
+pub(super) struct LayerParts<'a, 'w> {
+    pub rt: &'a Runtime,
+    pub config: &'a DraftConfig,
+    pub tp: TpRank,
+    pub cos_sin: &'w Tensor,
+    /// The Humming kernels of NVFP4 projections.
+    pub dense: Option<&'w DenseDispatch>,
+    /// Tokens per request and pass.
+    pub block_size: i64,
+}
+
+impl<'w> LayerParts<'_, 'w> {
+    pub fn linear(&self, w: &'w LinearWeight) -> Result<Linear<'w>> {
+        match (w, self.dense) {
+            (LinearWeight::Half(t), _) => Ok(Linear::Half(t)),
+            (_, Some(dense)) => Linear::new(w, dense, self.rt),
+            (_, None) => Err(err("quantized weights without the Humming kernels")),
+        }
+    }
+}
+
+/// `DFlash2Qwen3DecoderLayer`.
 #[derive(Debug)]
 pub struct DraftLayer<'w> {
     name: String,
@@ -553,20 +663,18 @@ pub struct DraftLayer<'w> {
     self_attn: DraftAttention<'w>,
     post_attention_layernorm: ResidualNorm<'w>,
     mlp_conv: GroupedConv<'w>,
-    mlp: Mlp<'w>,
+    mlp: DraftMlp<'w>,
 }
 
 impl<'w> DraftLayer<'w> {
-    /// Layer `l`; `block_size` tokens per request and pass.
+    /// Layer `l` over `w` and `cache`.
     pub(super) fn new(
+        parts: &LayerParts<'_, 'w>,
         l: usize,
         w: &'w DraftLayerWeights,
-        cos_sin: &'w Tensor,
-        c: &DraftConfig,
-        tp: TpRank,
-        block_size: i64,
         cache: DraftCache,
     ) -> Result<Self> {
+        let (c, tp) = (parts.config, parts.tp);
         let name = format!("draft.layers.{l}");
         let world = i64::try_from(tp.world).map_err(|_| err("TP size"))?;
         let heads = c.num_attention_heads / world;
@@ -584,21 +692,37 @@ impl<'w> DraftLayer<'w> {
                 )));
             }
         }
+        let norm = |w| ResidualNorm::new(w, c.rms_norm_eps, c.kind);
+        let conv =
+            |module: &str, w| GroupedConv::new(format!("{name}.{module}"), w, c, parts.block_size);
+        let mlp = match (c.kind, w.down_proj_l2_bound) {
+            (DraftKind::Sm75Transport, Some(l2_bound)) => DraftMlp::Sm75(Mlp::new(
+                format!("{name}.mlp"),
+                w.gate_up_proj.half()?,
+                w.down_proj.half()?,
+                l2_bound,
+                tp.world,
+            )),
+            (DraftKind::Sm75Transport, None) => {
+                return Err(err(format!("layer {l}: no bound of its down projection")))
+            }
+            (DraftKind::WideResidual, _) => DraftMlp::Plain(PlainMlp {
+                name: format!("{name}.mlp"),
+                gate_up_proj: parts.linear(&w.gate_up_proj)?,
+                down_proj: parts.linear(&w.down_proj)?,
+            }),
+        };
         Ok(Self {
-            input_layernorm: ResidualNorm::new(&w.input_layernorm, c.rms_norm_eps),
-            attention_conv: GroupedConv::new(
-                format!("{name}.attention_conv"),
-                &w.attention_conv,
-                c,
-                block_size,
-            )?,
+            input_layernorm: norm(&w.input_layernorm),
+            attention_conv: conv("attention_conv", &w.attention_conv)?,
             self_attn: DraftAttention {
                 name: format!("{name}.self_attn"),
-                qkv_proj: &w.qkv_proj,
-                o_proj: &w.o_proj,
+                kind: c.kind,
+                qkv_proj: parts.linear(&w.qkv_proj)?,
+                o_proj: parts.linear(&w.o_proj)?,
                 q_norm: &w.q_norm,
                 k_norm: &w.k_norm,
-                cos_sin,
+                cos_sin: parts.cos_sin,
                 heads,
                 kv_heads,
                 head_dim: c.head_dim,
@@ -606,28 +730,15 @@ impl<'w> DraftLayer<'w> {
                 eps: c.rms_norm_eps,
                 cache,
             },
-            post_attention_layernorm: ResidualNorm::new(
-                &w.post_attention_layernorm,
-                c.rms_norm_eps,
-            ),
-            mlp_conv: GroupedConv::new(format!("{name}.mlp_conv"), &w.mlp_conv, c, block_size)?,
-            mlp: Mlp::new(
-                format!("{name}.mlp"),
-                &w.gate_up_proj,
-                &w.down_proj,
-                w.down_proj_l2_bound,
-                tp.world,
-            ),
+            post_attention_layernorm: norm(&w.post_attention_layernorm),
+            mlp_conv: conv("mlp_conv", &w.mlp_conv)?,
+            mlp,
             name,
         })
     }
 
     pub fn self_attn(&self) -> &DraftAttention<'w> {
         &self.self_attn
-    }
-
-    pub fn mlp(&self) -> &Mlp<'w> {
-        &self.mlp
     }
 
     /// The layer on `hidden` and, behind the first layer, the residual

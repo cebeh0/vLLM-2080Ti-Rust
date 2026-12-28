@@ -24,7 +24,7 @@ use vllm_sys::{DType, Device, Error, Result, Tensor};
 use crate::config::TextConfig;
 use crate::cores::{Core, CoreRecorder, Cores};
 use crate::decoder::{DecoderLayer, HcState, Mixer, MixerStep, PleStep};
-use crate::dflash::TargetHead;
+use crate::dflash::{SharedLayers, TargetHead};
 use crate::embedding::{vocab_parallel_embedding, VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::gdn::{GdnLayer, GdnMetadata, GdnState};
 use crate::hc::{GatedResidual, GatedResidualWeights};
@@ -783,8 +783,10 @@ impl<'w, 'c> TextModel<'w, 'c> {
     /// The embedding and the head as a draft model shares them.
     pub fn target_head(&self) -> TargetHead<'w> {
         TargetHead {
-            embed_tokens: self.embed_tokens,
-            lm_head: self.lm_head,
+            layers: SharedLayers::Half {
+                embed_tokens: self.embed_tokens,
+                lm_head: self.lm_head,
+            },
             vocab: self.vocab,
             vocab_size: self.vocab_size,
         }

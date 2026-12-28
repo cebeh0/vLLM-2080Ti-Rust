@@ -55,6 +55,8 @@
 #                       Muse Glimmer 1.5 30B NVFP4 checkpoint, mounted read-only
 #                       at the same path and passed on (default: the checkpoint
 #                       on the ki-rig host)
+#   RUSTPORT_MODEL_DIR_MUSE_DRAFT
+#                       its DFlash2 draft checkpoint, likewise
 #   RUSTPORT_AOT_FP8    kernels-aot output (humming/) of the FP8 expert golden
 #                       run, mounted likewise (default target/aot-fp8)
 #   RUSTPORT_AOT_QSA_DCP
@@ -142,6 +144,10 @@ fi
 muse_model_dir=${RUSTPORT_MODEL_DIR_MUSE:-/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-Uncensored}
 if [[ -d $muse_model_dir ]]; then
     cache_args+=(-v "$muse_model_dir:$muse_model_dir:ro" -e RUSTPORT_MODEL_DIR_MUSE="$muse_model_dir")
+fi
+muse_draft_dir=${RUSTPORT_MODEL_DIR_MUSE_DRAFT:-/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-assistant}
+if [[ -d $muse_draft_dir ]]; then
+    cache_args+=(-v "$muse_draft_dir:$muse_draft_dir:ro" -e RUSTPORT_MODEL_DIR_MUSE_DRAFT="$muse_draft_dir")
 fi
 fp8_aot=${RUSTPORT_AOT_FP8:-$workspace/target/aot-fp8}
 if [[ -d $fp8_aot ]]; then

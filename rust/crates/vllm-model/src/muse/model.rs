@@ -16,6 +16,7 @@ use vllm_sys::{Arg, DType, Error, Result, Tensor};
 use super::attention::{AttentionPages, AttentionPlanner, AttentionStep};
 use super::weights::{MuseLayerWeights, PackedEmbedding};
 use super::{MuseConfig, MuseWeights};
+use crate::dflash::{SharedLayers, TargetHead};
 use crate::embedding::{VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::humming::DenseDispatch;
 use crate::linear::Nvfp4Linear;
@@ -265,9 +266,23 @@ impl<'w> MuseModel<'w> {
     pub fn embed(&self, rt: &Runtime, comm: &TpCommunicator, input_ids: &Tensor) -> Result<Tensor> {
         let embeds = packed_embedding(comm, input_ids, &self.weights.embed_tokens, &self.vocab)?;
         rt.observe("model.embed_tokens", &[&embeds])?;
-        let normed = rms_norm(&embeds, self.dims.rms_norm_eps)?;
+        self.embed_norm(rt, &embeds)
+    }
+
+    /// `embed_norm`, which the draft model shares.
+    pub(crate) fn embed_norm(&self, rt: &Runtime, embeds: &Tensor) -> Result<Tensor> {
+        let normed = rms_norm(embeds, self.dims.rms_norm_eps)?;
         rt.observe("model.embed_norm", &[&normed])?;
         Ok(normed)
+    }
+
+    /// The embedding and the head as a draft model shares them.
+    pub fn target_head(&self) -> TargetHead<'_> {
+        TargetHead {
+            layers: SharedLayers::Muse(self),
+            vocab: self.vocab,
+            vocab_size: self.vocab_size,
+        }
     }
 
     /// `MuseGlimmerModel.forward` of one step, which writes its keys and

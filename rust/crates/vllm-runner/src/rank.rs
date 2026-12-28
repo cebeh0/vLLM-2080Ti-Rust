@@ -17,7 +17,9 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
 use vllm_loader::Checkpoint;
-use vllm_model::dflash::{DraftConfig, DraftLimits, DraftModel, DraftWeights, TargetHead};
+use vllm_model::dflash::{
+    DraftConfig, DraftLimits, DraftModel, DraftShared, DraftWeights, TargetHead,
+};
 use vllm_model::humming::{DenseDispatch, HummingDispatch, HummingKernels, WeightRepack};
 use vllm_model::model::TextModel;
 use vllm_model::muse::{MuseConfig, MuseModel, MuseWeights};
@@ -373,33 +375,14 @@ impl RankSetup<'_> {
         let weights = ModelWeights::load(self.ckpt, config, tp, device, &repack)?;
         let rt = Runtime::new(place.device_index, &self.files.triton_aot)?;
         let dispatch = HummingDispatch::open(&kernels, &self.files.humming_aot)?;
-        let aux_layers = self
-            .draft
-            .map_or_else(Vec::new, |draft| draft.config.aux_hidden_state_ids());
+        let aux_layers = self.aux_layers();
         let mut model = TextModel::new(config, tp, &weights, self.ckpt, &dispatch, &rt)?
             .with_aux_layers(&aux_layers)?;
         if self.route.sm75_tuning {
             model = model.with_sm75_tuning(self.route.kv_cache_dtype, tp.world, device)?;
         }
         model = model.with_ngram_rows(comm, self.route.ngram_rows)?;
-        let draft = self
-            .draft
-            .map(|draft| -> Result<DraftParts<'_>> {
-                Ok(DraftParts {
-                    config: &draft.config,
-                    weights: DraftWeights::load(&draft.ckpt, &draft.config, tp, device)?,
-                    head: model.target_head(),
-                    tp,
-                    limits: DraftLimits {
-                        max_num_reqs: i64::try_from(self.route.max_num_seqs)
-                            .map_err(|_| Error::new("max_num_seqs too large"))?,
-                        max_num_tokens: self.route.max_num_batched_tokens,
-                        max_model_len: self.route.max_model_len,
-                        num_drafts: draft.num_tokens,
-                    },
-                })
-            })
-            .transpose()?;
+        let draft = self.draft_parts(place, model.target_head(), None)?;
         let vision = match self.images {
             None => None,
             Some(_) => {
@@ -430,10 +413,8 @@ impl RankSetup<'_> {
         blocks: KvBlockCount,
         f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
     ) -> Result<R> {
-        if self.draft.is_some() || self.images.is_some() {
-            return Err(Error::new(
-                "Muse Glimmer runs without drafts and images so far",
-            ));
+        if self.images.is_some() {
+            return Err(Error::new("Muse Glimmer runs without images so far"));
         }
         load_sm75_muse()?;
         let Place { comm, tp, .. } = place;
@@ -443,7 +424,9 @@ impl RankSetup<'_> {
         let weights = MuseWeights::load(self.ckpt, config, tp, device, &repack)?;
         let rt = Runtime::new(place.device_index, &self.files.triton_aot)?;
         let dense = DenseDispatch::open(&kernels, &self.files.humming_aot)?;
-        let model = MuseModel::new(config, tp, &weights, &dense, &rt)?;
+        let model = MuseModel::new(config, tp, &weights, &dense, &rt)?
+            .with_aux_layers(&self.aux_layers())?;
+        let draft = self.draft_parts(place, model.target_head(), Some((&repack, &dense)))?;
         let on = RankModel {
             model: TargetModel::Muse(&model),
             vision: None,
@@ -451,7 +434,41 @@ impl RankSetup<'_> {
             comm,
             dcp: place.dcp,
         };
-        self.run_model(on, None, place, blocks, f)
+        self.run_model(on, draft.as_ref(), place, blocks, f)
+    }
+
+    /// The target's layers whose states the draft model reads.
+    fn aux_layers(&self) -> Vec<usize> {
+        (self.draft).map_or_else(Vec::new, |draft| draft.config.aux_hidden_state_ids())
+    }
+
+    /// The draft model for the target with `head`. One with NVFP4 weights
+    /// needs the Humming kernels: the one that repacks them and the GEMMs.
+    fn draft_parts<'a>(
+        &'a self,
+        place: Place<'_>,
+        head: TargetHead<'a>,
+        humming: Option<(&WeightRepack, &'a DenseDispatch)>,
+    ) -> Result<Option<DraftParts<'a>>> {
+        let Some(draft) = self.draft else {
+            return Ok(None);
+        };
+        let device = Device::Cuda(place.device_index);
+        let repack = humming.map(|(repack, _)| repack);
+        Ok(Some(DraftParts {
+            config: &draft.config,
+            weights: DraftWeights::load(&draft.ckpt, &draft.config, place.tp, device, repack)?,
+            head,
+            dense: humming.map(|(_, dense)| dense),
+            tp: place.tp,
+            limits: DraftLimits {
+                max_num_reqs: i64::try_from(self.route.max_num_seqs)
+                    .map_err(|_| Error::new("max_num_seqs too large"))?,
+                max_num_tokens: self.route.max_num_batched_tokens,
+                max_model_len: self.route.max_model_len,
+                num_drafts: draft.num_tokens,
+            },
+        }))
     }
 
     /// Runs `f` with a runner of the loaded models `on` and `draft`.
@@ -558,6 +575,7 @@ struct DraftParts<'a> {
     config: &'a DraftConfig,
     weights: DraftWeights,
     head: TargetHead<'a>,
+    dense: Option<&'a DenseDispatch>,
     tp: TpRank,
     limits: DraftLimits,
 }
@@ -568,8 +586,11 @@ impl DraftParts<'_> {
         DraftModel::new(
             rt,
             self.config,
-            &self.weights,
-            self.head,
+            DraftShared {
+                weights: &self.weights,
+                head: self.head,
+                dense: self.dense,
+            },
             self.tp,
             self.limits,
             kv.draft_caches()?,

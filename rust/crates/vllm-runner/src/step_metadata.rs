@@ -445,42 +445,48 @@ pub fn full_graph_requests<'a, 'b: 'a>(
     (n > 0).then_some(n)
 }
 
-/// The block table of the draft model's layers, int32 `[max_num_reqs,
-/// width]`.
+/// The block tables of the draft model's layers, one for each of its KV
+/// groups.
 #[derive(Debug)]
-pub struct DraftTable {
+pub struct DraftTables {
+    groups: Vec<GroupTable>,
+}
+
+/// The block table of one KV group, int32 `[max_num_reqs, width]`.
+#[derive(Debug)]
+struct GroupTable {
     group: usize,
     width: usize,
     buffer: StepBuffer,
 }
 
-impl DraftTable {
+impl DraftTables {
     /// For the steps of up to `max_num_reqs` requests on `layout`; None
     /// without a draft model.
     pub fn new(layout: &KvLayout, max_num_reqs: usize, device: Device) -> Result<Option<Self>> {
-        let groups: Vec<usize> = (0..layout.groups.len())
-            .filter(|&g| layout.groups[g] == GroupRole::Draft)
-            .collect();
-        let group = match groups[..] {
-            [] => return Ok(None),
-            [group] => group,
-            _ => {
-                return Err(Error::new(format!(
-                    "a draft model whose layers are spread over the KV groups {groups:?}"
-                )))
-            }
-        };
-        let width = layout.table_width_of(group);
-        Ok(Some(Self {
-            group,
-            width,
-            buffer: StepBuffer::new((max_num_reqs * width) as i64, DType::I32, device)?,
-        }))
+        let groups = (layout.draft_groups())
+            .map(|group| {
+                let width = layout.table_width_of(group);
+                let buffer = StepBuffer::new((max_num_reqs * width) as i64, DType::I32, device)?;
+                Ok(GroupTable {
+                    group,
+                    width,
+                    buffer,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok((!groups.is_empty()).then_some(Self { groups }))
     }
 
-    /// The table of a step: int32 `[requests, width]`, from each request's
-    /// blocks of every group.
-    pub fn put(&self, requests: &[&[Vec<i32>]]) -> Result<Tensor> {
+    /// The tables of a step: int32 `[requests, width]` for each group, from
+    /// each request's blocks of every group.
+    pub fn put(&self, requests: &[&[Vec<i32>]]) -> Result<Vec<Tensor>> {
+        self.groups.iter().map(|g| g.put(requests)).collect()
+    }
+}
+
+impl GroupTable {
+    fn put(&self, requests: &[&[Vec<i32>]]) -> Result<Tensor> {
         let Self {
             group,
             width,

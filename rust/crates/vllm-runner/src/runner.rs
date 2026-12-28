@@ -90,7 +90,7 @@ use crate::images::{EncodeImage, Images, RequestImage, RequestImages};
 use crate::kv_cache::{KvCache, KvLayout};
 use crate::parity::FinishReason;
 use crate::sampled::{HostCopy, HostTokens};
-use crate::step_metadata::{full_graph_requests, DraftTable, StepRequest};
+use crate::step_metadata::{full_graph_requests, DraftTables, StepRequest};
 use crate::stop::stop_params;
 use crate::target_model::{
     AddedRequest, On, Target, TargetBatch, TargetInputs, TargetModel, TargetRequest,
@@ -544,8 +544,8 @@ pub struct Runner<'m, 'w, 'c> {
     kv: KvCache,
     /// The draft model, with speculative decoding. Its K/V are in `kv`.
     draft: Option<DraftModel<'w>>,
-    /// The block table of its layers.
-    draft_table: Option<DraftTable>,
+    /// The block tables of its layers.
+    draft_tables: Option<DraftTables>,
     inputs: InputBuffers,
     /// [`RunnerConfig::broken_graph_rows`].
     broken_rows: Vec<i64>,
@@ -717,7 +717,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         Ok(Self {
             graphs: None,
             draft,
-            draft_table: DraftTable::new(kv.layout(), config.sampler.max_num_reqs, rt.device())?,
+            draft_tables: DraftTables::new(kv.layout(), config.sampler.max_num_reqs, rt.device())?,
             inputs: InputBuffers::new(
                 config.sampler.max_num_reqs,
                 config.max_num_batched_tokens,
@@ -1414,8 +1414,8 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             let blocks = (batch[..n].iter())
                 .map(|r| Ok(&self.state(&r.id)?.blocks[..]))
                 .collect::<Result<Vec<_>>>()?;
-            let table = self.draft_table(&blocks)?;
-            capture.draft(|| draft.graph_pass(self.rt, self.comm, &table, n as i64))?;
+            let tables = self.draft_tables(&blocks)?;
+            capture.draft(|| draft.graph_pass(self.rt, self.comm, &tables, n as i64))?;
         }
         Ok(())
     }
@@ -1564,10 +1564,10 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         }
     }
 
-    /// The draft model's block table of a step, from each request's blocks.
-    fn draft_table(&self, blocks: &[&[Vec<i32>]]) -> Result<Tensor> {
-        (self.draft_table.as_ref())
-            .ok_or_else(|| Error::new("a draft model without its KV group"))?
+    /// The draft model's block tables of a step, from each request's blocks.
+    fn draft_tables(&self, blocks: &[&[Vec<i32>]]) -> Result<Vec<Tensor>> {
+        (self.draft_tables.as_ref())
+            .ok_or_else(|| Error::new("a draft model without its KV groups"))?
             .put(blocks)
     }
 
@@ -1752,7 +1752,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             next_prefill_tokens: requests.next_prefill_tokens(),
             temperature: self.sampler.states.temperature.gpu(),
             seeds: self.sampler.states.seeds.gpu(),
-            block_table: &self.draft_table(&blocks)?,
+            block_tables: &self.draft_tables(&blocks)?,
         };
         let drafts = if skip_drafts {
             draft.store_context(self.rt, &target)?;
@@ -1762,7 +1762,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             draft.prepare_graph(self.rt, &target)?;
             match &self.graphs {
                 Some(graphs) => graphs.run_draft(step.batch.len())?,
-                None => draft.graph_pass(self.rt, self.comm, target.block_table, rows)?,
+                None => draft.graph_pass(self.rt, self.comm, target.block_tables, rows)?,
             }
         } else {
             draft.propose(self.rt, self.comm, &target)?

@@ -56,13 +56,19 @@ impl DraftDumps {
         self.files.iter().any(|(m, _)| m == module)
     }
 
+    /// The dumps of every run of `module` in the step, at least one.
+    pub fn all(&self, module: &str) -> Vec<SafetensorsFile> {
+        let runs = self.files.iter().filter(|(m, _)| m == module);
+        let files: Vec<_> = runs
+            .map(|(_, path)| SafetensorsFile::open(path).unwrap())
+            .collect();
+        assert!(!files.is_empty(), "{}: no dump of {module}", self.what);
+        files
+    }
+
+    /// The dump of the first run of `module` in the step.
     pub fn file(&self, module: &str) -> SafetensorsFile {
-        let (_, path) = self
-            .files
-            .iter()
-            .find(|(m, _)| m == module)
-            .unwrap_or_else(|| panic!("{}: no dump of {module}", self.what));
-        SafetensorsFile::open(path).unwrap()
+        self.all(module).swap_remove(0)
     }
 
     pub fn observe(&mut self, module: &str, outputs: &[&Tensor]) {
