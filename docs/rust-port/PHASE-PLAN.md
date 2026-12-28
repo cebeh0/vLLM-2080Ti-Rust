@@ -184,6 +184,15 @@ The bound counts only the reading of the FP16 weights at the card's 616 GB/s and
 
 The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25 % of the kernel time, the FP16 matrices 24 %, GDN 16 % and the experts 14 %.
 
+**In which language.** Agreed on 2026-12-28: before the other kernels, one important kernel is written twice, in Rust with cuda-oxide and in CUDA C++, with the same algorithm, and both are measured on the two 2080 Ti. If Rust is as fast, the new kernels are written in Rust, otherwise in C++. The assignment had ruled out kernels in Rust; this trial is an exception from that for new kernels only. Which kernel it is follows from the new trace; a matrix product in FP16 for a few rows is the obvious candidate, as it has the largest share above.
+
+[cuda-oxide](https://github.com/NVIDIA/cuda-rust) is the part of NVIDIA's CUDA Rust that compiles Rust to PTX. Read on 2026-12-28 at release 0.5, nothing of it tried:
+
+- It supports SM75 with driver 580. Its catalog has the matrix instructions that Turing knows: FP16 `m16n8k8`, INT8 `m8n8k16`, INT4 `m8n8k32`. The overview in its book names the FP16 instruction `m16n8k16` for Turing, too; the source requires SM80 for it.
+- The source marks the FP16 instructions for `m16n8k8` as not yet executed on a card (`runtime_validation = "unexecuted"`), and there are no measurements on Turing.
+- It calls itself an early-stage research project. It pins Rust 1.99.1 with a compiler backend of its own and needs the CUDA Toolkit 13 and Clang 21, so it can only be a build tool next to the port's toolchain. The downloads need an approval.
+- The other half, cutile-rs, requires SM80 and is of no use here.
+
 **Conditions:**
 
 - Every kernel needs the user's approval before it is written.
