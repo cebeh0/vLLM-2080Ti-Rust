@@ -30,6 +30,10 @@ REPEAT_TEXT = " 1 2 3 4"
 # runs, up to 18 ms in mode aggressive. A request sent at once waits for it, and
 # how long depends on what the client does in between. So let the server idle.
 IDLE_S = 0.3
+# What keeps the reasoning short, and what else the template needs to write the
+# same prompt every day (rust/parity/routes.sh).
+CHAT_KWARGS = json.loads(os.environ.get("RUSTPORT_CHAT_KWARGS") or "{}") | json.loads(
+    os.environ.get("RUSTPORT_QUIET_KWARGS") or '{"enable_thinking": false}')
 
 
 def server_pids() -> list[tuple[int, str]]:
@@ -145,7 +149,7 @@ class Client:
             "temperature": 0.0,
             "stream": True,
             "stream_options": {"include_usage": True},
-            "chat_template_kwargs": {"enable_thinking": False},
+            "chat_template_kwargs": CHAT_KWARGS,
         }
         return self._run(label, "chat/completions", payload, n, 128, None)
 

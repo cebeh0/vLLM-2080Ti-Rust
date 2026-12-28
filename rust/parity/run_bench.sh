@@ -138,7 +138,8 @@ RC=0
 launcher_checks "$OUT" 2>&1 | tee "$OUT/launcher-checks.txt" || RC=$?
 if [[ -n $LANES ]]; then
   docker run --rm --network host --pid host --user "$(id -u):$(id -g)" -e HOME=/tmp \
-    -e RP_PIDS="$PIDS" \
+    -e RP_PIDS="$PIDS" -e "RUSTPORT_CHAT_KWARGS=${RUSTPORT_CHAT_KWARGS:-}" \
+    -e "RUSTPORT_QUIET_KWARGS=${RUSTPORT_QUIET_KWARGS:-}" \
     --mount "type=bind,source=$FORK/tools,target=/rp-tools,readonly" \
     --mount "type=bind,source=$CLIENT,target=/rp-bench/bench_client.py,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
