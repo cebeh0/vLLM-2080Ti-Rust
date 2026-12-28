@@ -331,7 +331,7 @@ impl AlignStates {
         // states of each layer.
         let mut states = Vec::new();
         for &g in &groups {
-            for layer in kv.layer_caches() {
+            for layer in kv.qwen4_caches()? {
                 if let MixerCache::Gdn { state, group } = &layer.mixer {
                     let abs = *gdn_groups
                         .get(*group)

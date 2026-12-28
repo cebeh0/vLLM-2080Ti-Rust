@@ -13,6 +13,7 @@
 
 use vllm_model::ngram::NgramRows;
 use vllm_model::qsa::KvCacheDtype;
+use vllm_model::ModelFamily;
 use vllm_sys::{Error, Result};
 
 use crate::kv_cache::{KvPlan, KvSettings};
@@ -60,6 +61,8 @@ impl Mode {
 pub struct Route {
     /// `RUSTPORT_ROUTE` of the parity scripts.
     pub name: &'static str,
+    /// Of the checkpoints it runs.
+    pub family: ModelFamily,
     pub kv_cache_dtype: KvCacheDtype,
     pub kv_plan: KvPlan,
     pub max_model_len: i64,
@@ -71,9 +74,9 @@ pub struct Route {
     pub flashinfer_sampler: bool,
     /// `MAX_NUM_SEQS` of the profile (1 if it has none).
     pub max_num_seqs: usize,
-    /// Prefix caching with `mamba_cache_mode=align`, as the launcher sets it
-    /// for FP8 KV.
-    pub mamba_align: bool,
+    /// Prefix caching, as the launcher sets it for FP8 KV; with Qwen4 with
+    /// `mamba_cache_mode=align`.
+    pub prefix_caching: bool,
     /// Whether the mode runs full CUDA graphs (`fast` and `aggressive`,
     /// [`crate::runner::RunnerConfig::full_graphs`]). Off here: the routes
     /// are those of mode `safe`.
@@ -89,6 +92,7 @@ pub struct Route {
     pub sm75_tuning: bool,
     /// Where the rows of the n-gram tables come from (`PLE_PLACEMENT` of the
     /// launcher). From the files here, as in all recordings of the reference.
+    /// Only Qwen4 has such tables.
     pub ngram_rows: NgramRows,
 }
 
@@ -97,6 +101,7 @@ pub struct Route {
 /// (server log of `p2-ref-a`).
 pub const FP8_KV: Route = Route {
     name: "fp8kv",
+    family: ModelFamily::Qwen4,
     kv_cache_dtype: KvCacheDtype::Fp8,
     kv_plan: KvPlan::Shared { num_blocks: 668 },
     max_model_len: 1_048_576,
@@ -104,7 +109,7 @@ pub const FP8_KV: Route = Route {
     dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 1,
-    mamba_align: false,
+    prefix_caching: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -117,7 +122,7 @@ pub const FP8_KV: Route = Route {
 /// how the groups fill their blocks.
 pub const FP8_KV_1X: Route = Route {
     name: "fp8kv1x",
-    mamba_align: true,
+    prefix_caching: true,
     ..FP8_KV
 };
 
@@ -129,6 +134,7 @@ pub const FP8_KV_1X: Route = Route {
 /// for mode `safe` (`rust/parity/allow_nvfp4kv_safe.sh`).
 pub const NVFP4_KV: Route = Route {
     name: "nvfp4kv",
+    family: ModelFamily::Qwen4,
     kv_cache_dtype: KvCacheDtype::Nvfp4,
     kv_plan: KvPlan::Compact,
     max_model_len: 208_896,
@@ -136,7 +142,7 @@ pub const NVFP4_KV: Route = Route {
     dcp_size: 1,
     flashinfer_sampler: false,
     max_num_seqs: 1,
-    mamba_align: false,
+    prefix_caching: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -152,6 +158,7 @@ pub const NVFP4_KV: Route = Route {
 /// 2080 Ti), which sets the block count.
 pub const INT4: Route = Route {
     name: "int4",
+    family: ModelFamily::Qwen4,
     kv_cache_dtype: KvCacheDtype::Fp8,
     kv_plan: KvPlan::Shared { num_blocks: 819 },
     max_model_len: 420_000,
@@ -159,7 +166,7 @@ pub const INT4: Route = Route {
     dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 1,
-    mamba_align: false,
+    prefix_caching: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -169,7 +176,7 @@ pub const INT4: Route = Route {
 /// [`INT4`] with prefix caching in mode `align`, as the launcher sets it.
 pub const INT4_ALIGN: Route = Route {
     name: "int4align",
-    mamba_align: true,
+    prefix_caching: true,
     ..INT4
 };
 
@@ -185,6 +192,7 @@ pub const INT4_ALIGN: Route = Route {
 /// not a validated one; the port needs feature `sim-tp` for it.
 pub const SIM_TP4: Route = Route {
     name: "simtp4",
+    family: ModelFamily::Qwen4,
     kv_cache_dtype: KvCacheDtype::Fp8,
     kv_plan: KvPlan::Shared { num_blocks: 154 },
     max_model_len: 262_144,
@@ -192,7 +200,7 @@ pub const SIM_TP4: Route = Route {
     dcp_size: 2,
     flashinfer_sampler: true,
     max_num_seqs: 1,
-    mamba_align: false,
+    prefix_caching: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -207,6 +215,7 @@ pub const SIM_TP4: Route = Route {
 /// 134 blocks per request in mode `align` x 262,144).
 pub const FP8_KV_4X: Route = Route {
     name: "fp8kv4x",
+    family: ModelFamily::Qwen4,
     kv_cache_dtype: KvCacheDtype::Fp8,
     kv_plan: KvPlan::Shared { num_blocks: 667 },
     max_model_len: 262_144,
@@ -214,7 +223,7 @@ pub const FP8_KV_4X: Route = Route {
     dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 4,
-    mamba_align: true,
+    prefix_caching: true,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -227,6 +236,7 @@ pub const FP8_KV_4X: Route = Route {
 /// cache size: 1,318,421 tokens", 668 / 152 blocks per request x 300,000).
 pub const FP8_KV_3X: Route = Route {
     name: "fp8kv3x",
+    family: ModelFamily::Qwen4,
     kv_cache_dtype: KvCacheDtype::Fp8,
     kv_plan: KvPlan::Shared { num_blocks: 668 },
     max_model_len: 300_000,
@@ -234,7 +244,7 @@ pub const FP8_KV_3X: Route = Route {
     dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 3,
-    mamba_align: true,
+    prefix_caching: true,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -247,6 +257,7 @@ pub const FP8_KV_3X: Route = Route {
 /// cache size: 1,357,458 tokens", 668 / 258 blocks per request x 524,288).
 pub const FP8_KV_2X: Route = Route {
     name: "fp8kv2x",
+    family: ModelFamily::Qwen4,
     kv_cache_dtype: KvCacheDtype::Fp8,
     kv_plan: KvPlan::Shared { num_blocks: 668 },
     max_model_len: 524_288,
@@ -254,16 +265,43 @@ pub const FP8_KV_2X: Route = Route {
     dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 2,
-    mamba_align: true,
+    prefix_caching: true,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
     ngram_rows: NgramRows::File,
 };
 
-pub const ROUTES: [Route; 9] = [
-    FP8_KV, NVFP4_KV, INT4, SIM_TP4, FP8_KV_4X, FP8_KV_3X, FP8_KV_2X, FP8_KV_1X, INT4_ALIGN,
+/// `2x2080Ti/muse15-30b/nvfp4_w4a16/dflash2-fp8kv-1x1M-text-image`: Muse
+/// Glimmer 1.5 30B with fp8 KV and prefix caching. `docker_runtime.sh` turns
+/// the FlashInfer sampler off. Without drafts the reference has 9.5 GiB for
+/// the KV cache ("GPU KV cache size: 3,012,101 tokens", 47,900 blocks / 16,675
+/// per request x 1,048,576).
+pub const MUSE: Route = Route {
+    name: "muse",
+    family: ModelFamily::Muse,
+    kv_cache_dtype: KvCacheDtype::Fp8,
+    kv_plan: KvPlan::Shared { num_blocks: 47_900 },
+    max_model_len: 1_048_576,
+    max_num_batched_tokens: 2048,
+    dcp_size: 1,
+    flashinfer_sampler: false,
+    max_num_seqs: 1,
+    prefix_caching: true,
+    full_graphs: false,
+    broken_graphs: false,
+    sm75_tuning: false,
+    ngram_rows: NgramRows::File,
+};
+
+pub const ROUTES: [Route; 10] = [
+    FP8_KV, NVFP4_KV, INT4, SIM_TP4, FP8_KV_4X, FP8_KV_3X, FP8_KV_2X, FP8_KV_1X, INT4_ALIGN, MUSE,
 ];
+
+/// The steps the engine has in flight at once (`max_concurrent_batches` with
+/// asynchronous scheduling); a sliding window of the KV cache holds their
+/// tokens beside its own.
+pub const STEPS_IN_FLIGHT: i64 = 2;
 
 /// The launcher's `LONG_PREFILL_TOKEN_THRESHOLD` with DFlash, unless the
 /// profile sets one: with more than one sequence a prefill gets at most this
@@ -284,8 +322,9 @@ impl Route {
             max_model_len: self.max_model_len,
             kv_dtype: self.kv_cache_dtype,
             dcp_size: self.dcp_size,
-            mamba_align: self.mamba_align,
+            prefix_caching: self.prefix_caching,
             max_num_seqs: self.max_num_seqs,
+            max_in_flight_tokens: STEPS_IN_FLIGHT * self.max_num_batched_tokens,
             spec: None,
         }
     }
@@ -306,6 +345,14 @@ impl Route {
                 self.name,
                 mode.name()
             )));
+        }
+        if self.family == ModelFamily::Muse {
+            // The launcher runs its three other modes with one command line:
+            // full graphs and nothing else.
+            return Ok(Self {
+                full_graphs: mode != Mode::Safe,
+                ..self
+            });
         }
         // The launcher runs NVFP4 KV in `fast` only, so no capture of the
         // modes with broken graphs exists and their kernels are not built.
@@ -367,6 +414,7 @@ mod tests {
         assert_eq!(Route::named("fp8kv4x").unwrap(), FP8_KV_4X);
         assert_eq!(Route::named("fp8kv3x").unwrap(), FP8_KV_3X);
         assert_eq!(Route::named("fp8kv2x").unwrap(), FP8_KV_2X);
+        assert_eq!(Route::named("muse").unwrap(), MUSE);
         assert!(Route::named("fp8").is_err());
     }
 
@@ -398,6 +446,11 @@ mod tests {
             // and `fast` with NVFP4 KV.
             assert!(INT4_ALIGN.in_mode(mode, true).is_ok());
             assert_eq!(NVFP4_KV.in_mode(mode, true).is_ok(), mode == Mode::Fast);
+            // The reference's launcher starts Muse alike in these modes.
+            let muse = MUSE.in_mode(mode, true).unwrap();
+            let sets = (muse.full_graphs, muse.broken_graphs, muse.sm75_tuning);
+            assert_eq!(sets, (true, false, false), "{mode:?}");
+            assert!(MUSE.in_mode(mode, false).is_err());
         }
     }
 

@@ -82,7 +82,7 @@ use vllm_loader::Checkpoint;
 use vllm_model::gdn::TUNED_GDN_PREFILL;
 use vllm_model::model::{MixerCache, EMBED_TOKENS};
 use vllm_model::qsa_prefill::{CUBLAS_INDEXER, PAGED_WMMA, SHORT_PREFILL};
-use vllm_model::{ops, Runtime, TextConfig, TpRank};
+use vllm_model::{ops, ModelConfig, Runtime, TpRank};
 use vllm_runner::align::{idx_mapping, AcceptedTokens, AlignStates};
 use vllm_runner::engine::{
     kv_cache_config, scheduler_config, serve_plans, EngineCore, EngineRequest, RankExecutor,
@@ -108,12 +108,11 @@ const NUM_SPEC: i64 = DFLASH_DRAFTS;
 /// than the host takes to the embeddings of the step.
 const BUSY_CYCLES: i64 = 60_000_000;
 
-/// The K/V of the draft model Qwen4-35B-A3B-Dflash2 on one of two ranks,
-/// with two steps in flight (the goldens of `tests/kv_draft.rs`).
-fn spec_kv(route: &Route) -> SpecKv {
+/// The K/V of the draft model Qwen4-35B-A3B-Dflash2 on one of two ranks (the
+/// goldens of `tests/kv_draft.rs`).
+fn spec_kv() -> SpecKv {
     SpecKv {
         num_tokens: NUM_SPEC,
-        max_in_flight_tokens: 2 * route.max_num_batched_tokens,
         draft: DraftKv {
             num_layers: 5,
             num_kv_heads: 1,
@@ -623,7 +622,7 @@ fn state_digests(
         )?)
     };
     let mut digests = HashMap::new();
-    for (l, layer) in kv.layer_caches().iter().enumerate() {
+    for (l, layer) in kv.qwen4_caches()?.iter().enumerate() {
         let name = format!("language_model.model.layers.{l}");
         if let MixerCache::Gdn { state, group } = &layer.mixer {
             let row = &blocks[gdn[*group]];
@@ -927,7 +926,7 @@ fn replay_tape(name: &str, run: DraftRun) {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let files = route_files(&run.route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
         let draft = DraftSetup::open(&common::draft_model_dir(), NUM_SPEC)?;
         let setup = RankSetup {
             files: &files,
@@ -1471,7 +1470,7 @@ fn run_engine_steps(name: &str, run: DraftRun) {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let files = route_files(&run.route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
         let draft = DraftSetup::open(&common::draft_model_dir(), NUM_SPEC)?;
         let setup = RankSetup {
             files: &files,
@@ -1658,7 +1657,7 @@ fn host_states(kv: &KvCache) -> Result<Vec<HostState>> {
         })
     };
     let mut states = Vec::new();
-    for layer in kv.layer_caches() {
+    for layer in kv.qwen4_caches()? {
         if let MixerCache::Gdn { state, group } = &layer.mixer {
             states.push(conv(&state.conv, gdn[*group])?);
             let (sizes, strides) = (state.ssm.sizes()?, state.ssm.strides()?);
@@ -1724,12 +1723,12 @@ impl CopyBench {
     fn new() -> Result<Self> {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let files = route_files(&FP8_KV_4X);
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
         let layout = KvLayout::new(
             &config,
             TpRank::new(0, WORLD)?,
             &KvSettings {
-                spec: Some(spec_kv(&FP8_KV_4X)),
+                spec: Some(spec_kv()),
                 ..FP8_KV_4X.kv_settings()
             },
         )?;

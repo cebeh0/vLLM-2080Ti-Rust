@@ -25,7 +25,7 @@
 //!
 //! One process per rank, as in `rustport-parity`.
 //!
-//! Usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x
+//! Usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x|muse
 //!            [--mode safe|fast|normal|aggressive] [--topk] [--draft-model-dir DIR] [--model-dir DIR]
 //!            [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
 //!
@@ -42,7 +42,7 @@ use std::time::Instant;
 
 use vllm_core::{DraftMetricsLevel, Scheduler, SpecDecoding};
 use vllm_loader::Checkpoint;
-use vllm_model::{TextConfig, TpRank};
+use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::engine::{
     kv_cache_config, scheduler_config, serve_plans, EngineCore, EngineRequest, RankExecutor,
 };
@@ -60,7 +60,7 @@ use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{Error, Result};
 
 const USAGE: &str =
-    "usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x \
+    "usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x|muse \
 [--mode safe|fast|normal|aggressive] [--topk] [--draft-model-dir DIR] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
 [--devices 0,1]";
 
@@ -311,7 +311,7 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
         None
     };
     let ckpt = Checkpoint::open(&args.files.model_dir)?;
-    let config = TextConfig::from_checkpoint(&args.files.model_dir)?;
+    let config = ModelConfig::from_checkpoint(&args.files.model_dir)?;
     let draft = (args.draft_model_dir.as_ref())
         .map(|dir| DraftSetup::open(dir, DFLASH_DRAFTS))
         .transpose()?;

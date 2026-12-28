@@ -29,7 +29,7 @@ use std::rc::Rc;
 
 use serde_json::json;
 use vllm_loader::Checkpoint;
-use vllm_model::TextConfig;
+use vllm_model::ModelConfig;
 use vllm_runner::rank::RankSetup;
 use vllm_runner::runner::{GenerateRequest, Generation};
 use vllm_sys::dist::{run_ranks, test_args};
@@ -84,7 +84,7 @@ fn replay(name: &str, tape: TapeRoute) {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let files = route_files(&tape.route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
         let requests: Vec<Served> = PROMPTS.into_iter().map(|p| served(tape.tape, p)).collect();
         let setup = RankSetup {
             files: &files,

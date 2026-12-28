@@ -20,7 +20,7 @@ use vllm_core::{Scheduler, SpecDecoding};
 use vllm_loader::Checkpoint;
 use vllm_media::processor::Processor;
 use vllm_model::ngram::NgramRows;
-use vllm_model::{TextConfig, TpRank};
+use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::engine::{
     engine_channels, kv_cache_config, scheduler_config, serve_plans, EngineCore, RankExecutor,
 };
@@ -195,7 +195,7 @@ fn serve(
         route.max_num_seqs,
         route.max_model_len,
         layout.capacity_tokens(sizing.plan)?,
-        if route.mamba_align { "on" } else { "off" },
+        if route.prefix_caching { "on" } else { "off" },
     );
     let max_model_len = manager.max_model_len;
     let scheduler =
@@ -259,7 +259,7 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
         println!("expandable segments {state}");
     }
     let ckpt = Checkpoint::open(&args.files.model_dir)?;
-    let config = TextConfig::from_checkpoint(&args.files.model_dir)?;
+    let config = ModelConfig::from_checkpoint(&args.files.model_dir)?;
     let draft = (args.draft.as_ref())
         .map(|draft| {
             let num_tokens = i64::try_from(draft.num_tokens)

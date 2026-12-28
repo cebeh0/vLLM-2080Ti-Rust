@@ -42,7 +42,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use vllm_loader::Checkpoint;
-use vllm_model::TextConfig;
+use vllm_model::ModelConfig;
 use vllm_runner::rank::RankSetup;
 use vllm_runner::route::FP8_KV_4X;
 use vllm_runner::runner::{CachedRequest, NewRequest, StepPlan};
@@ -101,7 +101,7 @@ fn replay_tape(name: &str, run: TapeRun) {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let files = route_files(&FP8_KV_4X);
         let ckpt = Checkpoint::open(&files.model_dir)?;
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
         let setup = RankSetup {
             files: &files,
             ckpt: &ckpt,

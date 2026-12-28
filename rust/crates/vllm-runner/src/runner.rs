@@ -72,29 +72,29 @@ use vllm_core::sched::check_stop;
 use vllm_core::{Request, RequestStatus};
 use vllm_model::dflash::{DraftModel, TargetStep};
 use vllm_model::input_batch::{BatchEntry, InputBatch, InputBuffers, StepResult};
-use vllm_model::model::{EmbedBuffers, ModelOutput, ModelStep, StepEmbeds, StepTokens, TextModel};
-use vllm_model::ngram::ngram_context;
+use vllm_model::model::ModelOutput;
 use vllm_model::ops;
-use vllm_model::rope::{RopeBuffer, SlotPositions, StepPositions};
 use vllm_model::sampler::logprob::{
     compute_prompt_logprobs_with_chunking, prompt_logprobs_token_ids,
 };
 use vllm_model::sampler::{Logprobs, Sampler, SamplerConfig, SamplingParams};
-use vllm_model::step_buffer::{StepBuffer, StepSignature};
+use vllm_model::step_buffer::StepSignature;
 use vllm_model::vision::VisionTower;
 use vllm_model::Runtime;
 use vllm_sys::dist::{GraphInputs, GroupCommunicator, ProcessGroup, TpCommunicator};
 use vllm_sys::{cuda, DType, Error, GraphPool, Result, Stream, Tensor};
 
-use crate::align::{AcceptedTokens, AlignStates};
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
-use crate::graphs::{Capture, Graphs};
+use crate::graphs::{Capture, Graphs, StepGraph};
 use crate::images::{EncodeImage, Images, RequestImage, RequestImages};
 use crate::kv_cache::{KvCache, KvLayout};
 use crate::parity::FinishReason;
 use crate::sampled::{HostCopy, HostTokens};
-use crate::step_metadata::{MetadataBuffers, StepMetadata, StepRequest};
+use crate::step_metadata::{full_graph_requests, DraftTable, StepRequest};
 use crate::stop::stop_params;
+use crate::target_model::{
+    AddedRequest, On, Target, TargetBatch, TargetInputs, TargetModel, TargetRequest,
+};
 
 /// The request id under which [`Runner::generate`] runs its request.
 const GENERATE_ID: &str = "generate";
@@ -120,13 +120,9 @@ pub struct RunnerConfig {
     pub max_num_batched_tokens: i64,
     /// `max_model_len`: prompt and output together.
     pub max_model_len: i64,
-    /// The eos the n-gram context pads with (`text_config.eos_token_id`).
-    pub ngram_eos_token_id: i64,
-    /// The tokens of the n-gram context (`ngram_size - 1`).
-    pub ngram_context_len: usize,
-    /// Whether the GDN and PLE states are kept in mode `align` (prefix
-    /// caching on, see the module docs).
-    pub mamba_align: bool,
+    /// Whether a request may start from a prefix-cache hit. Qwen4's GDN and
+    /// PLE states are then kept in mode `align` (see the module docs).
+    pub prefix_caching: bool,
     /// Whether the mode runs steps in full CUDA graphs
     /// (`cudagraph_mode.has_full_cudagraphs()`: `fast` and `aggressive`).
     /// The steps then have the shapes of the reference's graphs, and those
@@ -169,11 +165,6 @@ fn capture_sizes(step: i64, max_num_batched_tokens: i64) -> Vec<i64> {
         .chain((256..=512).step_by(16))
         .take_while(|&rows| rows <= most)
         .collect()
-}
-
-/// `is_padding`: which of `rows` rows no token of the step takes.
-fn padding_mask(num_tokens: i64, rows: i64) -> Vec<u8> {
-    (0..rows).map(|row| u8::from(row >= num_tokens)).collect()
 }
 
 /// One sampled position as the port's sampler saw it.
@@ -232,7 +223,7 @@ pub struct NewRequest {
     /// Each KV-cache group's blocks, in table order.
     pub block_ids: Vec<Vec<i32>>,
     /// The tokens the scheduler counts as computed: a prefix-cache hit of
-    /// whole blocks in mode `align`, else 0.
+    /// whole blocks, else 0.
     pub num_computed_tokens: i64,
     /// Teacher forcing: output tokens to commit instead of the sampled
     /// ones, with their logprobs; past its end the sampled tokens are used.
@@ -378,38 +369,11 @@ struct BatchRequest {
 #[derive(Debug)]
 struct StepInputs {
     input: InputBatch,
-    positions: Tensor,
-    meta: StepMetadata,
-    embeds: StepEmbeds,
-    /// `is_padding` of a step for a broken graph.
-    padding: Option<Tensor>,
+    target: TargetInputs,
     /// The step's tokens.
     num_tokens: i64,
     /// The CUDA graph that can run the step.
     graph: Option<StepGraph>,
-}
-
-/// Which CUDA graph runs a step.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum StepGraph {
-    /// A full one of so many requests, which all verify their drafts.
-    Full(usize),
-    /// A broken one of so many rows.
-    Broken(i64),
-}
-
-impl StepInputs {
-    fn model_step<'a>(&'a self, dcp: Option<&'a GroupCommunicator>) -> ModelStep<'a> {
-        ModelStep {
-            embeds: &self.embeds,
-            positions: &self.positions,
-            padding: self.padding.as_ref(),
-            gdn: &self.meta.gdn,
-            ple: self.meta.ple.as_ref(),
-            qsa: self.meta.qsa.as_ref(),
-            dcp,
-        }
-    }
 }
 
 /// A step between its forward and its sampling.
@@ -548,7 +512,7 @@ impl Slots {
 /// What a rank's runners run on.
 #[derive(Debug, Clone, Copy)]
 pub struct RankModel<'m, 'w, 'c> {
-    pub model: &'m TextModel<'w, 'c>,
+    pub model: TargetModel<'m, 'w, 'c>,
     /// Without it the runner takes no images.
     pub vision: Option<&'m VisionTower<'w>>,
     pub rt: &'m Runtime,
@@ -557,7 +521,7 @@ pub struct RankModel<'m, 'w, 'c> {
     pub dcp: Option<&'m GroupCommunicator>,
 }
 
-/// What the runner keeps per slot on the GPU, read back (for tests).
+/// What the runner keeps per slot of Qwen4 on the GPU, read back (for tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SlotCounters {
     pub computed: Vec<i32>,
@@ -572,23 +536,19 @@ pub struct Runner<'m, 'w, 'c> {
     /// The captured graphs. First, so that they are gone before the buffers
     /// they use.
     graphs: Option<Graphs>,
-    model: &'m TextModel<'w, 'c>,
+    model: TargetModel<'m, 'w, 'c>,
+    target: Target<'m, 'w, 'c>,
     rt: &'m Runtime,
     comm: &'m TpCommunicator,
     dcp: Option<&'m GroupCommunicator>,
     kv: KvCache,
     /// The draft model, with speculative decoding. Its K/V are in `kv`.
     draft: Option<DraftModel<'w>>,
+    /// The block table of its layers.
+    draft_table: Option<DraftTable>,
     inputs: InputBuffers,
-    /// int32 `[max_num_reqs, ngram_size - 1]`.
-    ngram_context: StepBuffer,
-    rope: RopeBuffer,
-    embeds: EmbedBuffers,
-    metadata: MetadataBuffers,
     /// [`RunnerConfig::broken_graph_rows`].
     broken_rows: Vec<i64>,
-    /// `is_padding` for a step in a broken graph.
-    padding: StepBuffer,
     /// Of each graph the step it was captured in, or without graphs the first
     /// step it could run, and how many such steps ran.
     graph_steps: RefCell<BTreeMap<StepGraph, (StepSignature, usize)>>,
@@ -599,11 +559,6 @@ pub struct Runner<'m, 'w, 'c> {
     requests: HashMap<String, RequestState>,
     slots: Slots,
     images: Images<'m, 'w>,
-    /// The per-slot state of mode `align`.
-    align: Option<AlignStates>,
-    accepted: AcceptedTokens,
-    /// The prompt positions of each slot, also those of requests before.
-    positions: Vec<SlotPositions>,
 }
 
 /// The prompt logprobs of the memory profile's requests: the server's
@@ -632,7 +587,7 @@ pub fn profile_request_lens(config: &RunnerConfig, layout: &KvLayout) -> Result<
     for len in &mut lens[first_extra..] {
         *len += 1;
     }
-    if config.mamba_align {
+    if layout.has_aligned_states() {
         let block = layout.block_size * layout.dcp_size;
         for len in &mut lens {
             *len = (*len).min(block);
@@ -726,10 +681,10 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 layout.dcp_rank, layout.dcp_size
             )));
         }
-        if layout.mamba_align != config.mamba_align {
+        if layout.prefix_caching != config.prefix_caching {
             return Err(Error::new(format!(
-                "a KV layout with mode align {} for a runner with {}",
-                layout.mamba_align, config.mamba_align
+                "a KV layout with prefix caching {} for a runner with {}",
+                layout.prefix_caching, config.prefix_caching
             )));
         }
         if config.sampler.max_num_reqs == 0
@@ -753,26 +708,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 draft.is_some()
             )));
         }
-        // compile_or_warm_up_model: the sampler's warm-up runs the model on
-        // min(max_num_seqs, max_num_batched_tokens) tokens before the first
-        // request; with DCP its correction kernels keep that run's variant.
-        if let Some(group) = dcp {
-            let max_num_seqs = i64::try_from(config.sampler.max_num_reqs)
-                .map_err(|_| Error::new("max_num_reqs too large"))?;
-            let warm_up = max_num_seqs.min(config.max_num_batched_tokens);
-            model.prime_dcp_contexts(rt, group, warm_up)?;
-        }
-        let align = config
-            .mamba_align
-            .then(|| {
-                AlignStates::new(
-                    &kv,
-                    config.max_model_len,
-                    config.sampler.max_num_reqs,
-                    rt.device(),
-                )
-            })
-            .transpose()?;
+        let target = Target::new(&rank, &kv, &config)?;
         let broken_rows = config.broken_graph_rows();
         let draft = match config.full_graphs {
             true => draft.map(|d| d.for_graphs(rt)).transpose()?,
@@ -780,43 +716,23 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         };
         Ok(Self {
             graphs: None,
-            align,
             draft,
+            draft_table: DraftTable::new(kv.layout(), config.sampler.max_num_reqs, rt.device())?,
             inputs: InputBuffers::new(
                 config.sampler.max_num_reqs,
                 config.max_num_batched_tokens,
                 config.sampler.num_spec_tokens,
                 rt.device(),
             )?,
-            ngram_context: StepBuffer::new(
-                (config.sampler.max_num_reqs * config.ngram_context_len) as i64,
-                DType::I32,
-                rt.device(),
-            )?,
-            rope: RopeBuffer::new(config.max_num_batched_tokens, rt.device())?,
-            embeds: model.embed_buffers(config.max_num_batched_tokens, rt.device())?,
-            metadata: MetadataBuffers::new(
-                kv.layout(),
-                config.sampler.max_num_reqs,
-                config.max_num_batched_tokens,
-                config.full_graphs,
-                rt.device(),
-            )?,
-            padding: StepBuffer::new(
-                broken_rows.last().copied().unwrap_or(0),
-                DType::Bool,
-                rt.device(),
-            )?,
             broken_rows,
             graph_steps: RefCell::default(),
-            accepted: AcceptedTokens::new(config.sampler.max_num_reqs, rt.device())?,
-            positions: vec![SlotPositions::default(); config.sampler.max_num_reqs],
             pools: kv.block_pools()?,
             sampler: Sampler::new(&config.sampler, rt.device())?,
             slots: Slots::new(config.sampler.max_num_reqs),
             requests: HashMap::new(),
             images: Images::new(vision),
             model,
+            target,
             rt,
             comm,
             dcp,
@@ -845,16 +761,11 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         self.kv.layout().spec.map_or(0, |spec| spec.num_tokens)
     }
 
-    /// What the runner keeps per slot on the GPU, read back (for tests).
+    /// What the runner keeps per slot of Qwen4 on the GPU, read back (for
+    /// tests).
     pub fn slot_counters(&self) -> Result<SlotCounters> {
-        let columns = (self.align.as_ref())
-            .map(AlignStates::state_columns)
-            .transpose()?;
-        Ok(SlotCounters {
-            computed: self.sampler.requests.num_computed_tokens().to_vec()?,
-            accepted: self.accepted.to_vec()?,
-            columns,
-        })
+        let computed = self.sampler.requests.num_computed_tokens();
+        self.target.qwen4()?.slot_counters(computed)
     }
 
     /// The drafts a running request verifies next, read back (for tests).
@@ -1038,10 +949,13 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let block_size = self.kv.layout().block_size;
         let hit = new.num_computed_tokens;
         let whole_blocks = hit % block_size == 0;
-        if hit < 0 || hit >= prefill_len || (hit > 0 && (self.align.is_none() || !whole_blocks)) {
+        if hit < 0
+            || hit >= prefill_len
+            || (hit > 0 && !(self.config.prefix_caching && whole_blocks))
+        {
             return Err(Error::new(format!(
                 "request {id}: {hit} tokens from the prefix cache of {prefill_len} to prefill; \
-                 hits are whole blocks of {block_size} in mode align, short of the end"
+                 hits are whole blocks of {block_size} with prefix caching, short of the end"
             )));
         }
         if new.block_ids.len() != kinds.len() {
@@ -1081,17 +995,16 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 zero.extend(ids.iter().skip(cached));
             }
         }
-        let mut seeded = self.accepted.reset(slot);
-        if let Some(align) = &self.align {
-            seeded = seeded
-                .and_then(|()| align.add_request(slot, hit))
-                .and_then(|()| align.write_tables(slot, &new.block_ids));
-        }
-        if let Err(e) = seeded {
+        let added = AddedRequest {
+            num_computed_tokens: hit,
+            prefill_len,
+            positions,
+            blocks: &new.block_ids,
+        };
+        if let Err(e) = self.target.add_request(slot, added) {
             self.slots.give_back(slot);
             return Err(e);
         }
-        self.positions[slot].write(prefill_len, positions);
         self.requests.insert(
             id.clone(),
             RequestState {
@@ -1157,9 +1070,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     zero.extend(ids);
                 }
             }
-            if let Some(align) = &self.align {
-                align.write_tables(state.slot, &state.blocks)?;
-            }
+            self.target.update_blocks(state.slot, &state.blocks)?;
         }
         Ok(())
     }
@@ -1236,7 +1147,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             self.finish_request(id);
         }
         self.slots = Slots::new(self.config.sampler.max_num_reqs);
-        self.positions.fill(SlotPositions::default());
+        self.target.forget_requests();
         self.pools = self.kv.block_pools()?;
         result
     }
@@ -1433,15 +1344,14 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                     query_len: rows,
                     num_drafts: 0,
                 }])?;
-                let step = inputs.model_step(runner.dcp);
-                runner.check_graph_step(StepGraph::Broken(rows), &step)?;
-                let (model, rt, comm) = (runner.model, runner.rt, runner.comm);
-                let caches = runner.kv.layer_caches();
+                runner.check_graph_step(StepGraph::Broken(rows), &inputs.target)?;
+                let (on, target) = (runner.on(), runner.target.qwen4()?);
+                let inputs = inputs.target.qwen4()?;
                 cuda::without_expandable_segments(|| {
                     capture.broken(
                         rows,
-                        || model.forward(rt, comm, caches, &step),
-                        |recorder| model.forward_in_pieces(rt, comm, caches, &step, recorder),
+                        || target.forward(on, inputs),
+                        |recorder| target.forward_in_pieces(on, inputs, recorder),
                     )
                 })?;
             }
@@ -1495,17 +1405,16 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         let draft = (self.draft.as_ref()).ok_or_else(|| Error::new("no draft model"))?;
         for n in (1..=batch.len()).rev() {
             let inputs = self.prepare(&batch[..n])?;
-            let step = inputs.model_step(self.dcp);
-            self.check_graph_step(StepGraph::Full(n), &step)?;
+            self.check_graph_step(StepGraph::Full(n), &inputs.target)?;
             capture.target(inputs.num_tokens, || {
-                (self.model).forward(self.rt, self.comm, self.kv.layer_caches(), &step)
+                self.target.forward(self.on(), &inputs.target)
             })?;
         }
         for n in (1..=batch.len()).rev() {
             let blocks = (batch[..n].iter())
                 .map(|r| Ok(&self.state(&r.id)?.blocks[..]))
                 .collect::<Result<Vec<_>>>()?;
-            let table = self.metadata.draft_table(&blocks)?;
+            let table = self.draft_table(&blocks)?;
             capture.draft(|| draft.graph_pass(self.rt, self.comm, &table, n as i64))?;
         }
         Ok(())
@@ -1601,117 +1510,84 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             .inputs
             .prepare(self.rt, &self.sampler.requests, &entries, has_prefill)?;
 
-        // The n-gram embedding's context keeps max_num_seqs rows: unused
-        // ones are eos.
-        let context_len = self.config.ngram_context_len;
-        let eos = self.config.ngram_eos_token_id;
-        let eos_i32 = i32::try_from(eos).map_err(|_| Error::new(format!("eos token id {eos}")))?;
         let mut num_tokens = 0i64;
-        let mut context = Vec::with_capacity(max_reqs * context_len);
-        let mut positions = StepPositions::default();
         let mut images = Vec::new();
-        for &(state, query_len, _) in &requests {
+        let mut in_target = Vec::with_capacity(requests.len());
+        for &(state, query_len, num_drafts) in &requests {
             let computed = state.num_computed_tokens;
-            let first = usize::try_from(computed).map_err(|_| Error::new("negative position"))?;
-            self.positions[state.slot].extend(computed, query_len, &mut positions);
             self.images
                 .gather(&state.images, computed, query_len, num_tokens, &mut images)?;
             num_tokens += query_len;
-            context.extend(ngram_context(&state.tokens, first, context_len, eos)?);
+            in_target.push(TargetRequest {
+                slot: state.slot,
+                tokens: &state.tokens,
+                step: StepRequest {
+                    query_len,
+                    num_computed_tokens: computed,
+                    planned_computed_tokens: state.planned_computed_tokens,
+                    is_prefilling: state.is_prefilling(query_len, num_drafts),
+                    blocks: &state.blocks,
+                },
+            });
         }
-        context.resize(max_reqs * context_len, eos_i32);
-        let sizes = [max_reqs as i64, context_len as i64];
-        let ngram_context = self.ngram_context.put(&context, &sizes)?;
-        let positions = self.rope.put(&positions)?;
-
-        // preprocess_state: the states that change block move before the
-        // forward, and their accepted tokens become 1.
-        if let Some(align) = &self.align {
-            align.preprocess(
-                self.rt,
-                &self.accepted,
-                self.sampler.requests.num_computed_tokens(),
-                &input.idx_mapping,
-                &input.query_start_loc,
-            )?;
-        }
-
-        let step_requests: Vec<StepRequest<'_>> = requests
-            .iter()
-            .map(|&(state, query_len, num_drafts)| StepRequest {
-                query_len,
-                num_computed_tokens: state.num_computed_tokens,
-                planned_computed_tokens: state.planned_computed_tokens,
-                is_prefilling: state.is_prefilling(query_len, num_drafts),
-                blocks: &state.blocks,
-            })
-            .collect();
-        let num_accepted = match self.num_spec_tokens() {
-            0 => None,
-            _ => Some(self.accepted.of_batch(&input.idx_mapping)?),
-        };
-        let meta = self.metadata.build(
-            self.kv.layout(),
-            &step_requests,
-            &input.query_start_loc,
-            num_accepted.as_ref(),
-        )?;
-        let tokens = StepTokens {
-            input_ids: &input.input_ids,
-            query_start_loc: &input.query_start_loc,
-            ngram_context: &ngram_context,
-            images: &images,
-        };
-        let embeds = (self.model).embed(self.rt, self.comm, &tokens, &self.embeds)?;
-        let graph = match self.metadata.graph_requests(&step_requests) {
+        let full = (self.config.full_graphs)
+            .then(|| full_graph_requests(in_target.iter().map(|r| &r.step), self.num_spec_tokens()))
+            .flatten();
+        let graph = match full {
             Some(requests) => Some(StepGraph::Full(requests)),
             None => (self.broken_rows.iter().find(|&&rows| rows >= num_tokens))
                 .map(|&rows| StepGraph::Broken(rows)),
         };
-        let (embeds, positions, padding) = match graph {
-            Some(StepGraph::Broken(rows)) => {
-                // What earlier steps left behind the tokens stands for no
-                // token: the MoE leaves these rows out, and no other row
-                // reads them.
-                (
-                    self.embeds.with_rows(&embeds, rows)?,
-                    self.rope.front(rows)?,
-                    Some(
-                        self.padding
-                            .put_bytes(&padding_mask(num_tokens, rows), &[rows])?,
-                    ),
-                )
-            }
-            _ => (embeds, positions, None),
+        let batch = TargetBatch {
+            input: &input,
+            requests: &in_target,
+            images: &images,
+            num_computed_tokens: self.sampler.requests.num_computed_tokens(),
+            num_tokens,
+            graph,
         };
+        let target = self.target.prepare(self.on(), &batch)?;
         Ok(StepInputs {
             graph,
             input,
-            positions,
-            padding,
+            target,
             num_tokens,
-            meta,
-            embeds,
         })
+    }
+
+    /// What the target model runs on.
+    fn on(&self) -> On<'_> {
+        On {
+            rt: self.rt,
+            comm: self.comm,
+            kv: &self.kv,
+        }
+    }
+
+    /// The draft model's block table of a step, from each request's blocks.
+    fn draft_table(&self, blocks: &[&[Vec<i32>]]) -> Result<Tensor> {
+        (self.draft_table.as_ref())
+            .ok_or_else(|| Error::new("a draft model without its KV group"))?
+            .put(blocks)
     }
 
     /// One step's forward over `batch`, the requests in batch order.
     fn forward(&self, batch: Vec<BatchRequest>) -> Result<RunningStep> {
         let inputs = self.prepare(&batch)?;
-        let step = inputs.model_step(self.dcp);
         if let Some(graph) = inputs.graph {
-            self.check_graph_step(graph, &step)?;
+            self.check_graph_step(graph, &inputs.target)?;
         }
-        let caches = self.kv.layer_caches();
         let output = match (&self.graphs, inputs.graph) {
             (Some(graphs), Some(StepGraph::Full(requests))) if graphs.has_target() => {
                 graphs.run_target(requests)?
             }
-            (Some(graphs), Some(StepGraph::Broken(rows))) => graphs
-                .run_broken(rows, |layer, core| {
-                    (self.model).run_core(self.rt, self.comm, caches, &step, layer, core)
-                })?,
-            _ => (self.model).forward(self.rt, self.comm, caches, &step)?,
+            (Some(graphs), Some(StepGraph::Broken(rows))) => {
+                let (target, inputs) = (self.target.qwen4()?, inputs.target.qwen4()?);
+                graphs.run_broken(rows, |layer, core| {
+                    target.run_core(self.on(), inputs, layer, core)
+                })?
+            }
+            _ => self.target.forward(self.on(), &inputs.target)?,
         };
         let output = match inputs.graph {
             Some(StepGraph::Broken(_)) => output.first(inputs.num_tokens)?,
@@ -1726,15 +1602,8 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
 
     /// The step looks to `graph` like every other it is for: captured in one
     /// of them, it can run the step.
-    fn check_graph_step(&self, graph: StepGraph, step: &ModelStep<'_>) -> Result<()> {
-        let signature = match graph {
-            StepGraph::Full(requests) => step.signature()?.ok_or_else(|| {
-                Error::new(format!(
-                    "a step of {requests} requests that all verify drafts has metadata of its own"
-                ))
-            })?,
-            StepGraph::Broken(_) => step.piece_signature()?,
-        };
+    fn check_graph_step(&self, graph: StepGraph, inputs: &TargetInputs) -> Result<()> {
+        let signature = self.target.signature(graph, inputs)?;
         let mut seen = self.graph_steps.borrow_mut();
         let (first, steps) = seen.entry(graph).or_insert((signature.clone(), 0));
         let differences = first.differences(&signature);
@@ -1836,9 +1705,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
     }
 
     /// `postprocess_sampled`: the request state on the GPU goes on with the
-    /// sampled tokens. With speculative decoding the accepted tokens are
-    /// kept for the next step, and a state at a block boundary among them
-    /// for the prefix cache.
+    /// sampled tokens, and with it what the target model keeps.
     fn post_update(&self, input: &InputBatch, sampled: &Sampled) -> Result<()> {
         self.sampler.post_update(
             self.rt,
@@ -1850,20 +1717,12 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 num_rejected: &sampled.num_rejected,
             },
         )?;
-        if self.num_spec_tokens() == 0 {
-            return Ok(());
-        }
-        self.accepted
-            .store(self.rt, &input.idx_mapping, &sampled.num_sampled)?;
-        match &self.align {
-            None => Ok(()),
-            Some(align) => align.postprocess(
-                self.rt,
-                &self.accepted,
-                self.sampler.requests.num_computed_tokens(),
-                &input.idx_mapping,
-            ),
-        }
+        self.target.post_update(
+            self.rt,
+            input,
+            &sampled.num_sampled,
+            self.sampler.requests.num_computed_tokens(),
+        )
     }
 
     /// The draft model follows the step and proposes the drafts each request
@@ -1893,7 +1752,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             next_prefill_tokens: requests.next_prefill_tokens(),
             temperature: self.sampler.states.temperature.gpu(),
             seeds: self.sampler.states.seeds.gpu(),
-            block_table: &self.metadata.draft_table(&blocks)?,
+            block_table: &self.draft_table(&blocks)?,
         };
         let drafts = if skip_drafts {
             draft.store_context(self.rt, &target)?;
@@ -2011,7 +1870,7 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             &targets,
             &hidden,
             &mut |rows| model.local_logits(rt, rows),
-            &mut |local| model.gather_logits(comm, local),
+            &mut |local| model.gather_logits(rt, comm, local),
             max,
         )?;
         let columns = usize::try_from(token_ids.sizes()?[1])
@@ -2070,14 +1929,6 @@ mod tests {
         // very-long-64k: the last two chunks.
         assert_eq!(schedule(64_029, 57_344, 4096), 4096);
         assert_eq!(schedule(64_029, 61_440, 4096), 2589);
-    }
-
-    /// The outputs of a step do not show a wrong mask: every row is computed
-    /// by itself, also by the experts.
-    #[test]
-    fn rows_behind_the_tokens_are_padding() {
-        assert_eq!(padding_mask(5, 8), [0, 0, 0, 0, 0, 1, 1, 1]);
-        assert_eq!(padding_mask(8, 8), [0; 8]);
     }
 
     #[test]

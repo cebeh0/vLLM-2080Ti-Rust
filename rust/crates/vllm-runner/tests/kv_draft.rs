@@ -21,7 +21,7 @@ mod golden;
 use golden::{configs, golden_dir, group_counts, ids_of, read_json, usize_of};
 use serde_json::Value;
 use vllm_core::kv::KvCacheManager;
-use vllm_model::{TextConfig, TpRank};
+use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::engine::kv_cache_config;
 use vllm_runner::kv_cache::{
     DraftKv, GroupRole, KvLayout, KvPlan, KvSettings, MixerPlacement, SpecKv,
@@ -91,11 +91,11 @@ fn settings(route: &Route, cfg: &Value) -> KvSettings {
         .expect("a draft group");
     let spec = &window["spec"];
     KvSettings {
-        mamba_align: cfg["prefix_caching"].as_bool().unwrap(),
+        prefix_caching: cfg["prefix_caching"].as_bool().unwrap(),
         max_num_seqs: usize_of(&cfg["max_num_seqs"]),
+        max_in_flight_tokens: int(&cfg["max_in_flight_tokens"]),
         spec: Some(SpecKv {
             num_tokens: int(&cfg["num_speculative_tokens"]),
-            max_in_flight_tokens: int(&cfg["max_in_flight_tokens"]),
             draft: DraftKv {
                 num_layers: window["layers"].as_array().unwrap().len(),
                 num_kv_heads: int(&spec["num_kv_heads"]),
@@ -131,13 +131,15 @@ fn check_groups(name: &str, layout: &KvLayout, plan: &Value) {
             "{what}: blocks per row"
         );
         if roles[g] == GroupRole::QsaMain {
-            assert_eq!(layout.table_width, int(&group["table_width"]), "{what}");
+            let table_width = layout.qwen4().unwrap().table_width;
+            assert_eq!(table_width, int(&group["table_width"]), "{what}");
         }
     }
 }
 
 /// Every tensor's pool, and every layer's place in it.
 fn check_tensors(name: &str, layout: &KvLayout, plan: &Value, kv_plan: KvPlan) {
+    let qwen4 = layout.qwen4().unwrap();
     let groups = plan["groups"].as_array().unwrap();
     let group_of = |layer: &Value| {
         groups
@@ -170,9 +172,12 @@ fn check_tensors(name: &str, layout: &KvLayout, plan: &Value, kv_plan: KvPlan) {
             }
             let (l, kind) = layer_of(layer.as_str().unwrap());
             let offset = match kind {
-                "draft" => layout.draft_offsets[l],
-                "ple" => layout.layers[l].ple_offset.unwrap(),
-                _ => match (kind, layout.layers[l].mixer) {
+                "draft" => {
+                    assert_eq!(layout.draft_layers[l].group, g, "{what}: group");
+                    layout.draft_layers[l].offset
+                }
+                "ple" => qwen4.layers[l].ple_offset.unwrap(),
+                _ => match (kind, qwen4.layers[l].mixer) {
                     ("linear_attn", MixerPlacement::Gdn { group, offset }) => {
                         assert_eq!(gdn_groups[group], g, "{what}: group");
                         offset
@@ -231,8 +236,8 @@ fn check_scheduler_config(name: &str, layout: &KvLayout, cfg: &Value, kv_plan: K
 
 #[test]
 fn layout_with_a_draft_matches_the_reference_planner() {
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
-    assert_eq!(config.layer_types.len(), TARGET_LAYERS);
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
+    assert_eq!(config.qwen4().unwrap().layer_types.len(), TARGET_LAYERS);
     for (name, route) in ROUTES {
         let cfg = read_json(&golden_dir(RUN).join(name).join("config.json"));
         let plan = &cfg["plan"];
@@ -240,8 +245,9 @@ fn layout_with_a_draft_matches_the_reference_planner() {
         assert_eq!(settings.max_model_len, int(&cfg["max_model_len"]), "{name}");
         let layout = KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings).unwrap();
         assert_eq!(layout.block_size, int(&plan["block_size"]), "{name}: block");
+        let qwen4 = layout.qwen4().unwrap();
         assert_eq!(
-            layout.layer_page_bytes,
+            qwen4.layer_page_bytes,
             int(&plan["mamba_page_size_padded"]),
             "{name}: Mamba page"
         );
@@ -251,7 +257,7 @@ fn layout_with_a_draft_matches_the_reference_planner() {
             .position(|&r| r == GroupRole::QsaRing)
             .unwrap();
         assert_eq!(
-            layout.ring_size,
+            qwen4.ring_size,
             int(&cfg["groups"][ring]["block_size"]),
             "{name}: ring"
         );
@@ -285,7 +291,7 @@ fn layout_with_a_draft_matches_the_reference_planner() {
 /// start.
 #[test]
 fn capacity_is_what_the_reference_logs() {
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     let layout_of = |name: &str| {
         let route = ROUTES.iter().find(|(own, _)| *own == name).unwrap().1;
         let cfg = read_json(&golden_dir(RUN).join(name).join("config.json"));
@@ -326,7 +332,7 @@ fn capacity_is_what_the_reference_logs() {
 
 #[test]
 fn new_blocks_are_zeroed_with_the_draft_pages() {
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     let layout_of = |name: &str, route: &Route| {
         let cfg = read_json(&golden_dir(RUN).join(name).join("config.json"));
         KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings(route, &cfg)).unwrap()

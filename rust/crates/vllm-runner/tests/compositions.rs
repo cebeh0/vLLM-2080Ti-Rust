@@ -42,7 +42,7 @@ use std::path::Path;
 
 use serde_json::{json, Value as Json};
 use vllm_loader::Checkpoint;
-use vllm_model::TextConfig;
+use vllm_model::ModelConfig;
 use vllm_runner::kv_cache::GroupRole;
 use vllm_runner::rank::RankSetup;
 use vllm_runner::request::RouteSampling;
@@ -457,7 +457,9 @@ impl<'a, 'm, 'w, 'c> Sweep<'a, 'm, 'w, 'c> {
                                 b.push(source.blocks[g][whole - 1]);
                                 b
                             }
-                            GroupRole::Draft => unreachable!("the routes here have no draft"),
+                            GroupRole::Window | GroupRole::Full | GroupRole::Draft => {
+                                unreachable!("Qwen4's routes without a draft")
+                            }
                         };
                     }
                     hits.push(r);
@@ -497,7 +499,7 @@ fn sweep(name: &str, route: Route, long: bool) {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let files = route_files(&route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
         let setup = RankSetup {
             files: &files,
             ckpt: &ckpt,
@@ -510,7 +512,7 @@ fn sweep(name: &str, route: Route, long: bool) {
         };
         let sampling = setup.route_sampling()?;
         let summary = setup.with_runner(|runner| {
-            let mut sweep = Sweep::new(runner, &sampling, &route, config.vocab_size)?;
+            let mut sweep = Sweep::new(runner, &sampling, &route, config.vocab_size())?;
             let compositions = if long {
                 sweep.run_long(route.max_num_seqs)?
             } else {

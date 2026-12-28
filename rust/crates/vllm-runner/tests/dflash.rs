@@ -44,7 +44,7 @@ use vllm_model::dflash::{
 };
 use vllm_model::embedding::VocabShard;
 use vllm_model::weights::WeightLoader;
-use vllm_model::{ops, Runtime, TextConfig, TpRank};
+use vllm_model::{ops, ModelConfig, Runtime, TpRank};
 use vllm_runner::kv_cache::{DraftKv, GroupRole, KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
 use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, NVFP4_KV};
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
@@ -189,8 +189,8 @@ fn with_draft_model<R>(
 
     let target_dir = common::model_dir();
     let target_ckpt = Checkpoint::open(&target_dir)?;
-    let target = TextConfig::from_checkpoint(&target_dir)?;
-    let loader = WeightLoader::new(&target_ckpt, &target, tp, device)?;
+    let target = ModelConfig::from_checkpoint(&target_dir)?;
+    let loader = WeightLoader::new(&target_ckpt, target.qwen4()?, tp, device)?;
     let (embed_tokens, lm_head) = (loader.embed_tokens()?, loader.lm_head()?);
 
     let draft_dir = common::draft_model_dir();
@@ -201,7 +201,6 @@ fn with_draft_model<R>(
     let settings = KvSettings {
         spec: Some(SpecKv {
             num_tokens: NUM_SPEC,
-            max_in_flight_tokens: 2 * route.max_num_batched_tokens,
             draft: DraftKv::new(&config, tp)?,
         }),
         ..route.kv_settings()
@@ -214,9 +213,10 @@ fn with_draft_model<R>(
         .find(|&g| layout.groups[g] == GroupRole::Draft)
         .unwrap();
     let caches = kv.draft_caches()?;
-    assert_eq!(caches.len(), layout.draft_offsets.len());
-    for (cache, &offset) in caches.iter().zip(&layout.draft_offsets) {
-        let start = kv.buffer().data_ptr()? + (kv.pools()[group_id].base + offset) as u64;
+    assert_eq!(caches.len(), layout.draft_layers.len());
+    for (cache, place) in caches.iter().zip(&layout.draft_layers) {
+        assert_eq!(place.group, group_id);
+        let start = kv.buffer().data_ptr()? + (kv.pools()[group_id].base + place.offset) as u64;
         let value = start + layout.spec.unwrap().draft.row_bytes() as u64 / 2;
         assert_eq!(
             (cache.key.data_ptr()?, cache.value.data_ptr()?),
@@ -232,8 +232,8 @@ fn with_draft_model<R>(
         TargetHead {
             embed_tokens: &embed_tokens,
             lm_head: &lm_head,
-            vocab: VocabShard::new(target.vocab_size, 64, rank as i64, WORLD as i64)?,
-            vocab_size: target.vocab_size,
+            vocab: VocabShard::new(target.vocab_size(), 64, rank as i64, WORLD as i64)?,
+            vocab_size: target.vocab_size(),
         },
         tp,
         DraftLimits {

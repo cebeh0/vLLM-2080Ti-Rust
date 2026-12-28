@@ -38,7 +38,7 @@ use vllm_core::Scheduler;
 use vllm_loader::Checkpoint;
 use vllm_media::image;
 use vllm_media::processor::{Processor, PromptImage};
-use vllm_model::{TextConfig, TpRank};
+use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::engine::{
     kv_cache_config, scheduler_config, EngineCore, EngineRequest, NoHooks, StepExecutor,
 };
@@ -286,7 +286,7 @@ fn engine_answers_the_chats_with_images_of_the_tape() {
         let route = FP8_KV;
         let files = route_files(&route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
         // The launcher's options.
         let options = json!({"size": {"shortest_edge": 65_536, "longest_edge": 1_048_576}});
         let processor = std::fs::read(files.model_dir.join("preprocessor_config.json")).unwrap();

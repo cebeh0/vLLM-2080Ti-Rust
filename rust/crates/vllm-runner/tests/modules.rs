@@ -41,7 +41,7 @@ use std::rc::Rc;
 use serde_json::json;
 use vllm_loader::{Checkpoint, SafetensorsFile};
 use vllm_model::model::{LOGITS_PROCESSOR, TEXT_MODEL};
-use vllm_model::{ops, TextConfig};
+use vllm_model::{ops, ModelConfig};
 use vllm_runner::rank::RankSetup;
 use vllm_runner::runner::GenerateRequest;
 use vllm_sys::dist::{run_ranks, test_args};
@@ -154,7 +154,7 @@ fn modules_match(name: &str, tape: TapeRoute, inputs: Inputs) {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let files = route_files(&tape.route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
         let request = served(tape.tape, PROMPT);
         assert_eq!(request.skip, 0, "{PROMPT} was recorded from its first step");
         let setup = RankSetup {

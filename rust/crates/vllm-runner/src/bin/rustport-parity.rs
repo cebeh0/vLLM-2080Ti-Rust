@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use vllm_loader::Checkpoint;
-use vllm_model::TextConfig;
+use vllm_model::ModelConfig;
 use vllm_runner::kv_cache::KvPlan;
 use vllm_runner::parity::{read_requests, Check, ParityRequest, ParityResult};
 use vllm_runner::rank::{RankSetup, RouteFiles};
@@ -233,7 +233,7 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
         }
     }
     let ckpt = Checkpoint::open(&args.files.model_dir)?;
-    let config = TextConfig::from_checkpoint(&args.files.model_dir)?;
+    let config = ModelConfig::from_checkpoint(&args.files.model_dir)?;
     let setup = RankSetup {
         files: &args.files,
         ckpt: &ckpt,

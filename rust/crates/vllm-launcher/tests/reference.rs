@@ -796,7 +796,7 @@ fn routes() {
         assert_eq!(server.max_model_len, route.max_model_len);
         assert_eq!(server.max_num_batched_tokens, route.max_batched_tokens);
         assert_eq!(server.max_num_seqs, route.max_num_seqs);
-        assert_eq!(server.mamba_align, !route.has_nvfp4_kv());
+        assert_eq!(server.prefix_caching, !route.has_nvfp4_kv());
         let kv = format!("{:?}", server.kv_cache_dtype).to_lowercase();
         assert_eq!(kv, route.kv_cache_dtype);
     }

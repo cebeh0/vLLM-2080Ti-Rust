@@ -89,15 +89,16 @@ fn size(name: &str, v: i64) -> Result<usize> {
 /// the attention block, else `none` with one block of `max_model_len`),
 /// the QSA ring a circular buffer of its rows (never cached, not split by
 /// DCP), the QSA main keys full attention of `block_size * dcp_size`
-/// tokens, the draft's KV a sliding window. The layout knows whether the
-/// route caches prefixes (`mamba_align`). The scheduler's block is the LCM
+/// tokens, Muse Glimmer's groups full attention or a sliding window, the
+/// draft's KV a sliding window. The layout knows whether the route caches
+/// prefixes (`prefix_caching`). The scheduler's block is the LCM
 /// of the groups' blocks; the hash
 /// block the GCD of the cacheable ones with prefix caching, else the
-/// scheduler's. New attention blocks are reported for zeroing
-/// (`needs_kv_cache_zeroing`, set by the QSA layers), and no block spills
+/// scheduler's. New attention blocks are reported for zeroing if the layout
+/// wants it ([`KvLayout::zeroes_new_blocks`]), and no block spills
 /// to host memory (`qsa_gpu_block_limit` 0 on the routes).
 pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig, ManagerConfig)> {
-    let prefix_caching = layout.mamba_align;
+    let prefix_caching = layout.prefix_caching;
     let block = size("block_size", layout.block_size)?;
     let dcp = size("dcp_size", layout.dcp_size)?;
     let max_model_len = size("max_model_len", layout.max_model_len)?;
@@ -118,6 +119,25 @@ pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig
         prefix_cacheable: true,
         spec: spec.to_owned(),
     };
+    let window = |g: usize, spec: &str| -> Result<KvCacheGroup> {
+        let window = (layout.window_of(g))
+            .ok_or_else(|| Error::new(format!("KV group {g} has no sliding window")))?;
+        Ok(KvCacheGroup {
+            kind: CoreGroupKind::SlidingWindow {
+                window: size("sliding_window", window)?,
+                max_admission_blocks: layout.max_blocks_per_request(g),
+            },
+            block_size: block,
+            prefix_cacheable: true,
+            spec: spec.to_owned(),
+        })
+    };
+    let full = |spec: &str| KvCacheGroup {
+        kind: CoreGroupKind::FullAttention,
+        block_size: block * dcp,
+        prefix_cacheable: true,
+        spec: spec.to_owned(),
+    };
     let groups: Vec<KvCacheGroup> = layout
         .groups
         .iter()
@@ -128,30 +148,14 @@ pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig
                 GroupRole::Ple => mamba("ple"),
                 GroupRole::QsaRing => KvCacheGroup {
                     kind: CoreGroupKind::CircularBuffer,
-                    block_size: size("ring_size", layout.ring_size)?,
+                    block_size: size("ring_size", layout.qwen4()?.ring_size)?,
                     prefix_cacheable: false,
                     spec: "ring".to_owned(),
                 },
-                GroupRole::QsaMain => KvCacheGroup {
-                    kind: CoreGroupKind::FullAttention,
-                    block_size: block * dcp,
-                    prefix_cacheable: true,
-                    spec: "qsa".to_owned(),
-                },
-                GroupRole::Draft => {
-                    let spec = layout
-                        .spec
-                        .ok_or_else(|| Error::new("a draft group without a draft"))?;
-                    KvCacheGroup {
-                        kind: CoreGroupKind::SlidingWindow {
-                            window: size("sliding_window", spec.draft.sliding_window)?,
-                            max_admission_blocks: layout.max_blocks_per_request(g),
-                        },
-                        block_size: block,
-                        prefix_cacheable: true,
-                        spec: "draft".to_owned(),
-                    }
-                }
+                GroupRole::QsaMain => full("qsa"),
+                GroupRole::Full => full("full"),
+                GroupRole::Window => window(g, "window")?,
+                GroupRole::Draft => window(g, "draft")?,
             })
         })
         .collect::<Result<_>>()?;
@@ -180,7 +184,7 @@ pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig
             num_blocks,
             num_blocks_per_group,
             groups,
-            needs_kv_cache_zeroing: true,
+            needs_kv_cache_zeroing: layout.zeroes_new_blocks(),
             gpu_block_limit: 0,
         },
         ManagerConfig {

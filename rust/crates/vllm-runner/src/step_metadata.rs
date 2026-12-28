@@ -65,7 +65,7 @@ impl StepRequest<'_> {
         used: usize,
     ) -> Result<Vec<i32>> {
         let seq_len = self.num_computed_tokens + self.query_len;
-        let first = match layout.mamba_align {
+        let first = match layout.prefix_caching {
             true => state_column(seq_len, layout.block_size),
             false => 0,
         };
@@ -82,7 +82,8 @@ impl StepRequest<'_> {
         Ok(row)
     }
 
-    fn group(&self, g: usize) -> Result<&[i32]> {
+    /// Its blocks in group `g`.
+    pub(crate) fn group(&self, g: usize) -> Result<&[i32]> {
         self.blocks
             .get(g)
             .map(Vec::as_slice)
@@ -125,8 +126,6 @@ pub struct MetadataBuffers {
     ple_slots: StepBuffer,
     num_accepted: StepBuffer,
     qsa: Option<QsaBuffers>,
-    /// The draft group and its block table, int32 `[max_num_reqs, width]`.
-    draft: Option<(usize, usize, StepBuffer)>,
 }
 
 impl MetadataBuffers {
@@ -142,13 +141,14 @@ impl MetadataBuffers {
         full_graphs: bool,
         device: Device,
     ) -> Result<Self> {
+        let qwen4 = layout.qwen4()?;
         let state_groups: Vec<usize> = (0..layout.groups.len())
             .filter(|&g| matches!(layout.groups[g], GroupRole::Gdn | GroupRole::Ple))
             .collect();
         let states_per_request = 1 + layout.speculative_blocks();
         let int32 = |len: usize| StepBuffer::new(len as i64, DType::I32, device);
         let of_group = max_num_reqs * states_per_request;
-        let state_slots = match layout.mamba_align {
+        let state_slots = match layout.prefix_caching {
             true => StateSlots::Aligned(int32(state_groups.len() * of_group)?),
             false => StateSlots::PerGroup(
                 (state_groups.iter())
@@ -162,17 +162,10 @@ impl MetadataBuffers {
                 QsaBuffers::new(
                     max_num_reqs as i64,
                     max_num_tokens,
-                    layout.table_width,
-                    &layout.qsa_compressed_pages()?,
+                    qwen4.table_width,
+                    &qwen4.qsa_compressed_pages(layout.page_bytes)?,
                     device,
                 )
-            })
-            .transpose()?;
-        let draft = (layout.groups.iter())
-            .position(|&r| r == GroupRole::Draft)
-            .map(|g| {
-                let width = layout.table_width_of(g);
-                Ok::<_, Error>((g, width, int32(max_num_reqs * width)?))
             })
             .transpose()?;
         Ok(Self {
@@ -185,18 +178,7 @@ impl MetadataBuffers {
             ple_slots: int32(max_num_reqs)?,
             num_accepted: int32(max_num_reqs)?,
             qsa,
-            draft,
         })
-    }
-
-    /// The number of requests of a step that a full CUDA graph can run: all
-    /// its requests verify the same, full number of drafts.
-    pub fn graph_requests(&self, requests: &[StepRequest<'_>]) -> Option<usize> {
-        let full = self.states_per_request as i64;
-        let runs = self.full_graphs
-            && !requests.is_empty()
-            && (requests.iter()).all(|r| r.verifies(full - 1) && r.query_len == full);
-        runs.then_some(requests.len())
     }
 
     /// The state slots of each state group as the last step of `num_reqs`
@@ -332,8 +314,9 @@ impl MetadataBuffers {
                         }
                     });
                 }
-                // The draft model's K/V, which the target does not read.
-                GroupRole::QsaRing | GroupRole::Draft => {}
+                // The ring goes with the main group. The draft model's K/V the
+                // target does not read, the others another model has.
+                GroupRole::QsaRing | GroupRole::Draft | GroupRole::Window | GroupRole::Full => {}
                 GroupRole::QsaMain => {
                     meta.qsa = Some(self.qsa_metadata(layout, g, requests, num_spec)?);
                 }
@@ -419,8 +402,9 @@ impl MetadataBuffers {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let (qsa_layout, dims) = (layout.qsa_layout()?, layout.qsa_dims());
-        let pages = layout.qsa_compressed_pages()?;
+        let qwen4 = layout.qwen4()?;
+        let (qsa_layout, dims) = (qwen4.qsa_layout()?, qwen4.qsa_dims());
+        let pages = qwen4.qsa_compressed_pages(layout.page_bytes)?;
         if num_spec == 0 {
             return QsaMetadata::new(&qsa_requests, qsa_layout, dims, &pages, buffers);
         }
@@ -434,13 +418,74 @@ impl MetadataBuffers {
         };
         QsaMetadata::with_drafts(&qsa_requests, qsa_layout, dims, &pages, drafts, buffers)
     }
+}
 
-    /// The draft model's block table of a step: int32 `[requests, width]`,
-    /// from each request's blocks of every group.
-    pub fn draft_table(&self, requests: &[&[Vec<i32>]]) -> Result<Tensor> {
-        let Some((group, width, buffer)) = &self.draft else {
-            return Err(Error::new("a draft model without its KV group"));
+/// The state slots of a state group in a step.
+#[derive(Debug)]
+struct StateRows {
+    /// int32 `[requests, 1 + num_spec]`.
+    tensor: Tensor,
+    /// The first of each request.
+    first: Vec<i32>,
+}
+
+/// The number of requests of a step that a full CUDA graph can run: all its
+/// requests verify the same, full number of drafts.
+pub fn full_graph_requests<'a, 'b: 'a>(
+    requests: impl Iterator<Item = &'a StepRequest<'b>>,
+    num_spec: i64,
+) -> Option<usize> {
+    let mut n = 0;
+    for r in requests {
+        if !r.verifies(num_spec) || r.query_len != 1 + num_spec {
+            return None;
+        }
+        n += 1;
+    }
+    (n > 0).then_some(n)
+}
+
+/// The block table of the draft model's layers, int32 `[max_num_reqs,
+/// width]`.
+#[derive(Debug)]
+pub struct DraftTable {
+    group: usize,
+    width: usize,
+    buffer: StepBuffer,
+}
+
+impl DraftTable {
+    /// For the steps of up to `max_num_reqs` requests on `layout`; None
+    /// without a draft model.
+    pub fn new(layout: &KvLayout, max_num_reqs: usize, device: Device) -> Result<Option<Self>> {
+        let groups: Vec<usize> = (0..layout.groups.len())
+            .filter(|&g| layout.groups[g] == GroupRole::Draft)
+            .collect();
+        let group = match groups[..] {
+            [] => return Ok(None),
+            [group] => group,
+            _ => {
+                return Err(Error::new(format!(
+                    "a draft model whose layers are spread over the KV groups {groups:?}"
+                )))
+            }
         };
+        let width = layout.table_width_of(group);
+        Ok(Some(Self {
+            group,
+            width,
+            buffer: StepBuffer::new((max_num_reqs * width) as i64, DType::I32, device)?,
+        }))
+    }
+
+    /// The table of a step: int32 `[requests, width]`, from each request's
+    /// blocks of every group.
+    pub fn put(&self, requests: &[&[Vec<i32>]]) -> Result<Tensor> {
+        let Self {
+            group,
+            width,
+            buffer,
+        } = self;
         let mut table = Vec::with_capacity(requests.len() * width);
         for blocks in requests {
             let blocks = (blocks.get(*group))
@@ -456,13 +501,4 @@ impl MetadataBuffers {
         }
         buffer.put(&table, &[requests.len() as i64, *width as i64])
     }
-}
-
-/// The state slots of a state group in a step.
-#[derive(Debug)]
-struct StateRows {
-    /// int32 `[requests, 1 + num_spec]`.
-    tensor: Tensor,
-    /// The first of each request.
-    first: Vec<i32>,
 }

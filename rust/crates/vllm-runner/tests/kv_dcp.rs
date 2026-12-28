@@ -26,7 +26,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use vllm_model::qsa::{KvCacheDtype, QsaBuffers, QsaMetadata, QsaRequest};
-use vllm_model::{TextConfig, TpRank};
+use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::kv_cache::{GroupRole, KvLayout, KvPlan, KvSettings, MixerPlacement};
 use vllm_runner::route::{FP8_KV, SIM_TP4};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
@@ -69,7 +69,7 @@ fn role_of(layers: &[Value]) -> GroupRole {
     }
 }
 
-fn layout(config: &TextConfig, world: usize, dcp: usize, rank: usize) -> KvLayout {
+fn layout(config: &ModelConfig, world: usize, dcp: usize, rank: usize) -> KvLayout {
     let tp = TpRank::new(rank, world).unwrap();
     let settings = KvSettings {
         dcp_size: dcp,
@@ -80,7 +80,7 @@ fn layout(config: &TextConfig, world: usize, dcp: usize, rank: usize) -> KvLayou
 
 #[test]
 fn layout_matches_the_reference_planner() {
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     for (world, dcp, rank) in PLANS {
         let plan = plan(world, dcp, rank);
         let what = format!("TP{world} DCP{dcp} rank {rank}");
@@ -91,6 +91,7 @@ fn layout_matches_the_reference_planner() {
             int(&plan["block_size"]),
             "{what}: block size"
         );
+        let qwen4 = layout.qwen4().unwrap();
         assert_eq!(layout.dcp_size, dcp as i64, "{what}");
         assert_eq!(layout.dcp_rank, int(&plan["dcp_rank"]), "{what}: DCP rank");
         assert_eq!(
@@ -99,7 +100,7 @@ fn layout_matches_the_reference_planner() {
             "{what}"
         );
         assert_eq!(
-            layout.layer_page_bytes,
+            qwen4.layer_page_bytes,
             int(&plan["mamba_page_size_padded"]),
             "{what}: Mamba page"
         );
@@ -136,7 +137,7 @@ fn layout_matches_the_reference_planner() {
                     "{what}: scheduler block"
                 );
                 assert_eq!(
-                    layout.table_width,
+                    qwen4.table_width,
                     int(&group["table_width"]),
                     "{what}: width"
                 );
@@ -183,7 +184,7 @@ fn layout_matches_the_reference_planner() {
             for (k, name) in t["layers"].as_array().unwrap().iter().enumerate() {
                 let at = offset + k as i64 * stride;
                 let (l, kind) = layer_of(name.as_str().unwrap());
-                let placement = &layout.layers[l];
+                let placement = &qwen4.layers[l];
                 let got = match (kind, placement.mixer) {
                     ("linear_attn", MixerPlacement::Gdn { group, offset }) => {
                         assert_eq!(group, group_of(name.as_str().unwrap()), "{what}: {name}");
@@ -216,7 +217,7 @@ fn layout_matches_the_reference_planner() {
 #[test]
 fn slot_mappings_match_the_reference_kernel() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     let mut checked = 0;
     for (world, dcp, rank) in PLANS {
         let plan = plan(world, dcp, rank);
@@ -246,9 +247,10 @@ fn slot_mappings_match_the_reference_kernel() {
                 step["name"].as_str().unwrap()
             );
             let query_len = int(&step["query_len"]);
-            let pages = layout.qsa_compressed_pages().unwrap();
+            let qwen4 = layout.qwen4().unwrap();
+            let pages = qwen4.qsa_compressed_pages(layout.page_bytes).unwrap();
             let buffers =
-                QsaBuffers::new(1, query_len, layout.table_width, &pages, Device::Cpu).unwrap();
+                QsaBuffers::new(1, query_len, qwen4.table_width, &pages, Device::Cpu).unwrap();
             let meta = QsaMetadata::new(
                 &[QsaRequest {
                     query_len,
@@ -256,8 +258,8 @@ fn slot_mappings_match_the_reference_kernel() {
                     blocks: &blocks,
                     ring_block,
                 }],
-                layout.qsa_layout().unwrap(),
-                layout.qsa_dims(),
+                qwen4.qsa_layout().unwrap(),
+                qwen4.qsa_dims(),
                 &pages,
                 &buffers,
             )
@@ -276,7 +278,7 @@ fn slot_mappings_match_the_reference_kernel() {
             let n = ours.len();
             assert!((n / dcp..=n.div_ceil(dcp)).contains(&local), "{what}");
             let table: Vec<i32> = meta.block_table().to_vec().unwrap();
-            assert_eq!(table.len() as i64, layout.table_width, "{what}");
+            assert_eq!(table.len() as i64, qwen4.table_width, "{what}");
             assert_eq!(&table[..blocks.len()], &blocks[..], "{what}");
             assert!(table[blocks.len()..].iter().all(|&b| b == 0), "{what}");
             checked += 1;
@@ -296,13 +298,14 @@ fn slot_mappings_match_the_reference_kernel() {
 /// route's kernels run with `PAGE_SIZE` 528 (`kernels-aot/routes`).
 #[test]
 fn compressed_pages_match_the_simulated_server() {
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     for rank in 0..4 {
         let tp = TpRank::new(rank, 4).unwrap();
         let layout = KvLayout::new(&config, tp, &SIM_TP4.kv_settings()).unwrap();
-        let pages = layout.qsa_compressed_pages().unwrap();
+        let qwen4 = layout.qwen4().unwrap();
+        let pages = qwen4.qsa_compressed_pages(layout.page_bytes).unwrap();
         assert_eq!((pages.rows, pages.per_block), (272, 2), "rank {rank}");
-        assert_eq!(layout.table_width * pages.per_block, 244, "rank {rank}");
+        assert_eq!(qwen4.table_width * pages.per_block, 244, "rank {rank}");
         // kernel_block_stride: a block of the shared pool over a page of
         // 272 float16 keys of 128.
         assert_eq!(
@@ -319,7 +322,9 @@ fn compressed_pages_match_the_simulated_server() {
         assert_eq!(pages.num_pages(num_blocks), (num_blocks - 1) * 100 + 2);
     }
     let tp2 = KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &FP8_KV.kv_settings()).unwrap();
-    let pages = tp2.qsa_compressed_pages().unwrap();
+    let pages = (tp2.qwen4().unwrap())
+        .qsa_compressed_pages(tp2.page_bytes)
+        .unwrap();
     assert_eq!((pages.rows, pages.per_block, pages.stride), (528, 1, 0));
     assert_eq!(pages.table(&[5, 0]).unwrap(), [5, 0]);
     assert_eq!(pages.num_pages(668), 668);
@@ -330,7 +335,7 @@ fn compressed_pages_match_the_simulated_server() {
 /// plan, which serves only a route without DCP.
 #[test]
 fn dcp_is_refused_where_the_reference_refuses_it() {
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     let new = |world: usize, dcp: usize, dtype: KvCacheDtype| {
         let settings = KvSettings {
             dcp_size: dcp,
@@ -339,7 +344,7 @@ fn dcp_is_refused_where_the_reference_refuses_it() {
         };
         KvLayout::new(&config, TpRank::new(0, world).unwrap(), &settings)
     };
-    assert_eq!(config.num_key_value_heads, 2);
+    assert_eq!(config.qwen4().unwrap().num_key_value_heads, 2);
     // TP not above the KV heads.
     assert!(new(2, 2, KvCacheDtype::Fp8).is_err());
     // DCP above TP over the KV heads.

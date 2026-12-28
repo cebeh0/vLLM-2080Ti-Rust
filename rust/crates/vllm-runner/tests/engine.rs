@@ -60,7 +60,7 @@ use vllm_core::{
 };
 use vllm_loader::Checkpoint;
 use vllm_model::sampler::{SamplerConfig, SamplingParams};
-use vllm_model::{TextConfig, TpRank};
+use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::engine::{
     engine_channels, kv_cache_config, run_engine, scheduler_config, serve_plans, EngineClient,
     EngineCore, EngineEvent, EngineRequest, RankExecutor, RequestOutput, StepExecutor, StepHooks,
@@ -108,7 +108,7 @@ fn route_of(name: &str) -> (Route, bool) {
 /// a Mamba block each in align mode.
 #[test]
 fn profile_requests_spread_the_step_budget() {
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     let expected: [(Route, &[i64]); 5] = [
         (FP8_KV, &[4096]),
         (FP8_KV_1X, &[2112]),
@@ -122,22 +122,20 @@ fn profile_requests_spread_the_step_budget() {
         let runner = RunnerConfig {
             max_num_batched_tokens: route.max_num_batched_tokens,
             max_model_len: route.max_model_len,
-            ngram_eos_token_id: 0,
-            ngram_context_len: 0,
-            mamba_align: route.mamba_align,
+            prefix_caching: route.prefix_caching,
             full_graphs: route.full_graphs,
             broken_graphs: route.broken_graphs,
             sampler: SamplerConfig {
                 max_num_reqs: route.max_num_seqs,
                 max_model_len: route.max_model_len as usize,
-                vocab_size: config.vocab_size,
+                vocab_size: config.vocab_size(),
                 engine_seed: 0,
                 use_flashinfer: route.flashinfer_sampler,
                 reasoning: None,
                 num_spec_tokens: 0,
             },
         };
-        let name = format!("{} align {}", route.name, route.mamba_align);
+        let name = format!("{} align {}", route.name, route.prefix_caching);
         assert_eq!(
             profile_request_lens(&runner, &layout).unwrap(),
             lens,
@@ -154,7 +152,7 @@ fn profile_requests_spread_the_step_budget() {
 
 #[test]
 fn scheduler_settings_follow_the_runner_layout() {
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     let runs = ROUTES.iter().map(|&name| (RUN, name));
     // The route's own counts: the second golden plans two sequences.
     for (run, name) in runs.chain([(GROUP_POOL_RUN, GROUP_POOL_ROUTES[0])]) {
@@ -163,7 +161,7 @@ fn scheduler_settings_follow_the_runner_layout() {
         assert_eq!(cfg["prefix_caching"], caching, "{name}: prefix caching");
         let num_blocks = usize_of(&cfg["num_blocks"]);
         let settings = KvSettings {
-            mamba_align: caching,
+            prefix_caching: caching,
             ..route.kv_settings()
         };
         let layout = KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings).unwrap();
@@ -1093,7 +1091,7 @@ fn ranks_run_the_engine_without_prefix_caching() {
         "ranks_run_the_engine_without_prefix_caching",
         "4x262K-nocache",
         Route {
-            mamba_align: false,
+            prefix_caching: false,
             ..FP8_KV_4X
         },
         &RANK_SCENARIOS_NOCACHE,
@@ -1159,7 +1157,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
         cuda::default_to_expandable_segments()?;
         let files = route_files(&route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
         let setup = RankSetup {
             files: &files,
             ckpt: &ckpt,
@@ -1182,7 +1180,7 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
             let rdir = golden_dir(RUN).join(golden_route);
             let cfg = read_json(&rdir.join("config.json"));
             let caching = cfg["prefix_caching"].as_bool().unwrap();
-            assert_eq!(caching, route.mamba_align, "the runner's align mode");
+            assert_eq!(caching, route.prefix_caching, "the runner's align mode");
             let max_model_len = usize_of(&cfg["max_model_len"]);
             let tokens = tokens_of(&cfg);
             let layout = KvLayout::new(&config, TpRank::new(0, WORLD)?, &route.kv_settings())?;
@@ -1433,7 +1431,7 @@ fn measured_blocks(name: &str, what: Profiled) {
             let route = route.in_mode(mode, with_draft)?;
             let files = route_files(&route);
             let ckpt = Checkpoint::open(&files.model_dir)?;
-            let config = TextConfig::from_checkpoint(&files.model_dir)?;
+            let config = ModelConfig::from_checkpoint(&files.model_dir)?;
             let setup = RankSetup {
                 files: &files,
                 ckpt: &ckpt,

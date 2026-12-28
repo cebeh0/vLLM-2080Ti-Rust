@@ -20,7 +20,7 @@ use std::path::Path;
 
 use serde_json::json;
 use vllm_loader::Checkpoint;
-use vllm_model::{TextConfig, TpRank};
+use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::kv_cache::{GroupPool, GroupRole, KvLayout, MixerPlacement};
 use vllm_runner::parity::FinishReason;
 use vllm_runner::rank::RankSetup;
@@ -50,19 +50,20 @@ const RING_BYTES: i64 = 1120;
 
 #[test]
 fn layout_matches_the_tape_run() {
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     for rank in 0..WORLD {
         let tp = TpRank::new(rank, WORLD).unwrap();
         let layout = KvLayout::new(&config, tp, &FP8_KV.kv_settings()).unwrap();
         assert_eq!(layout.block_size, 2112);
+        let qwen4 = layout.qwen4().unwrap();
         assert_eq!(layout.page_bytes, PAGE_BYTES);
-        assert_eq!(layout.layer_page_bytes, LAYER_PAGE_BYTES);
-        assert_eq!(layout.ring_size, 4);
-        assert_eq!(layout.table_width, 498);
+        assert_eq!(qwen4.layer_page_bytes, LAYER_PAGE_BYTES);
+        assert_eq!(qwen4.ring_size, 4);
+        assert_eq!(qwen4.table_width, 498);
         use GroupRole::*;
         assert_eq!(layout.groups, [Gdn, Gdn, Gdn, Ple, QsaRing, QsaMain]);
-        assert_eq!(layout.layers.len(), 40);
-        for (l, placement) in layout.layers.iter().enumerate() {
+        assert_eq!(qwen4.layers.len(), 40);
+        for (l, placement) in qwen4.layers.iter().enumerate() {
             let j = (l / 4) as i64;
             match placement.mixer {
                 MixerPlacement::Gdn { group, offset } => {
@@ -107,14 +108,15 @@ fn layout_matches_the_tape_run() {
 #[test]
 fn compact_layout_matches_the_nvfp4_server_log() {
     const MAIN_PAGE: i64 = 2112 * 288;
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     for rank in 0..WORLD {
         let tp = TpRank::new(rank, WORLD).unwrap();
         let layout = KvLayout::new(&config, tp, &NVFP4_KV.kv_settings()).unwrap();
         // The block size still comes from the fp8 row of the platform.
         assert_eq!(layout.block_size, 2112);
-        assert_eq!(layout.layer_page_bytes, LAYER_PAGE_BYTES);
-        assert_eq!(layout.main_page_bytes, MAIN_PAGE);
+        let qwen4 = layout.qwen4().unwrap();
+        assert_eq!(qwen4.layer_page_bytes, LAYER_PAGE_BYTES);
+        assert_eq!(qwen4.main_page_bytes, MAIN_PAGE);
         use GroupRole::*;
         assert_eq!(
             layout.groups,
@@ -138,7 +140,7 @@ fn compact_layout_matches_the_nvfp4_server_log() {
         assert_eq!(pools[0].base, 0);
         assert_eq!(pools[6].base + 2 * 11_200, pools[7].base);
         let mut gdn = 0;
-        for (l, placement) in layout.layers.iter().enumerate() {
+        for (l, placement) in qwen4.layers.iter().enumerate() {
             match placement.mixer {
                 MixerPlacement::Gdn { group, offset } => {
                     // The GDN layers in order, dealt round-robin over five
@@ -240,10 +242,8 @@ fn reproduce(name: &str, tape: TapeRoute, reference: Reference) {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         let files = route_files(&tape.route);
         let ckpt = Checkpoint::open(&files.model_dir)?;
-        let config = TextConfig::from_checkpoint(&files.model_dir)?;
-        let budget = config
-            .indexer_budget
-            .expect("the route's QSA indexer budget");
+        let config = ModelConfig::from_checkpoint(&files.model_dir)?;
+        let budget = (config.qwen4()?.indexer_budget).expect("the route's QSA indexer budget");
         let requests: Vec<Served> = PROMPTS.into_iter().map(|p| served(tape.tape, p)).collect();
         let setup = RankSetup {
             files: &files,

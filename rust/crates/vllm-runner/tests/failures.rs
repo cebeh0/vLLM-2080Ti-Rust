@@ -21,7 +21,7 @@ use again::{case, run_case};
 use support::{route_files, DEVICES, WORLD};
 use vllm_loader::Checkpoint;
 use vllm_model::sampler::SamplingParams;
-use vllm_model::TextConfig;
+use vllm_model::ModelConfig;
 use vllm_runner::blocks::RequestBlocks;
 use vllm_runner::rank::{DraftSetup, RankSetup, DFLASH_DRAFTS};
 use vllm_runner::route::{Mode, FP8_KV, FP8_KV_1X};
@@ -41,7 +41,7 @@ fn fail(group: &ProcessGroup, failing: usize) -> Result<()> {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
     let files = route_files(&FP8_KV);
     let ckpt = Checkpoint::open(&files.model_dir)?;
-    let config = TextConfig::from_checkpoint(&files.model_dir)?;
+    let config = ModelConfig::from_checkpoint(&files.model_dir)?;
     let setup = RankSetup {
         files: &files,
         ckpt: &ckpt,
@@ -85,7 +85,7 @@ fn fail_in_graphs(group: &ProcessGroup, failing: usize) -> Result<()> {
     let route = FP8_KV_1X.in_mode(Mode::Aggressive, true)?;
     let files = route_files(&route);
     let ckpt = Checkpoint::open(&files.model_dir)?;
-    let config = TextConfig::from_checkpoint(&files.model_dir)?;
+    let config = ModelConfig::from_checkpoint(&files.model_dir)?;
     let draft = DraftSetup::open(&common::draft_model_dir(), DFLASH_DRAFTS)?;
     let setup = RankSetup {
         files: &files,

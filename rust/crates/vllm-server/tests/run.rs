@@ -22,7 +22,7 @@ use common::{config_of, env, lines, route};
 use serde_json::{json, Value as Json};
 use tokio::sync::oneshot;
 use vllm_core::Scheduler;
-use vllm_model::{TextConfig, TpRank};
+use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::engine::{
     engine_channels, kv_cache_config, scheduler_config, EngineCore, StepExecutor,
 };
@@ -113,7 +113,7 @@ impl Server {
         let (stop, stopped) = oneshot::channel::<()>();
         let own = broken.clone();
         let thread = thread::spawn(move || {
-            let config = TextConfig::from_checkpoint(&env("RUSTPORT_MODEL_DIR")).unwrap();
+            let config = ModelConfig::from_checkpoint(&env("RUSTPORT_MODEL_DIR")).unwrap();
             let layout = KvLayout::new(
                 &config,
                 TpRank::new(0, 2).unwrap(),

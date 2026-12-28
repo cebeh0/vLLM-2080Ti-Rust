@@ -18,10 +18,10 @@ use vllm_model::model::{ModelStep, StepEmbeds};
 use vllm_model::ops;
 use vllm_model::rope::RopeBuffer;
 use vllm_model::step_buffer::{StepBuffer, StepSignature};
-use vllm_model::{TextConfig, TpRank};
+use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::kv_cache::{DraftKv, GroupRole, KvLayout, KvSettings, SpecKv};
 use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, NVFP4_KV};
-use vllm_runner::step_metadata::{MetadataBuffers, StepRequest};
+use vllm_runner::step_metadata::{full_graph_requests, DraftTable, MetadataBuffers, StepRequest};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{DType, Device, Result, Tensor};
 
@@ -32,11 +32,10 @@ const ROUTES: [Route; 6] = [
     FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, NVFP4_KV,
 ];
 
-fn layout(config: &TextConfig, route: &Route) -> KvLayout {
+fn layout(config: &ModelConfig, route: &Route) -> KvLayout {
     let settings = KvSettings {
         spec: Some(SpecKv {
             num_tokens: NUM_SPEC,
-            max_in_flight_tokens: 2 * route.max_num_batched_tokens,
             draft: DraftKv {
                 num_layers: 5,
                 num_kv_heads: 1,
@@ -84,6 +83,7 @@ struct Buffers {
     embeds: StepBuffer,
     rope: RopeBuffer,
     metadata: MetadataBuffers,
+    full_graphs: bool,
 }
 
 impl Buffers {
@@ -101,6 +101,7 @@ impl Buffers {
                 Device::Cpu,
             )
             .unwrap(),
+            full_graphs,
         }
     }
 
@@ -147,14 +148,17 @@ impl Buffers {
             qsa: meta.qsa.as_ref(),
             dcp: None,
         };
-        Ok((self.metadata.graph_requests(&requests), step.signature()?))
+        let graph = (self.full_graphs)
+            .then(|| full_graph_requests(requests.iter(), NUM_SPEC))
+            .flatten();
+        Ok((graph, step.signature()?))
     }
 }
 
 #[test]
 fn verifying_steps_of_as_many_requests_look_the_same_to_a_graph() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     for route in ROUTES {
         let layout = layout(&config, &route);
         let max = route.max_num_seqs;
@@ -200,7 +204,7 @@ fn verifying_steps_of_as_many_requests_look_the_same_to_a_graph() {
 #[test]
 fn other_steps_do_not_pass_for_a_graph() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     let layout = layout(&config, &FP8_KV_4X);
     let verifying = |query_len, first| Request::new(&layout, query_len, 100, first);
     let prefilling = |query_len, computed, first| Request {
@@ -236,7 +240,7 @@ fn other_steps_do_not_pass_for_a_graph() {
 #[test]
 fn a_step_needs_a_state_block_for_each_of_its_tokens() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     for route in [FP8_KV_4X, NVFP4_KV] {
         let layout = layout(&config, &route);
         let buffers = Buffers::new(&layout, route.max_num_seqs, true);
@@ -253,6 +257,7 @@ fn a_step_needs_a_state_block_for_each_of_its_tokens() {
                 }
                 GroupRole::QsaRing => assert!(short(0).is_err()),
                 GroupRole::QsaMain | GroupRole::Draft => {}
+                GroupRole::Window | GroupRole::Full => unreachable!("not Qwen4's"),
             }
         }
     }
@@ -261,7 +266,7 @@ fn a_step_needs_a_state_block_for_each_of_its_tokens() {
 #[test]
 fn each_state_group_keeps_the_slots_of_its_own_blocks() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     for route in ROUTES {
         let layout = layout(&config, &route);
         let max = route.max_num_seqs;
@@ -296,9 +301,9 @@ fn each_state_group_keeps_the_slots_of_its_own_blocks() {
 #[test]
 fn the_draft_table_pads_each_request_with_null_blocks() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let config = TextConfig::from_checkpoint(&common::model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     let layout = layout(&config, &FP8_KV_4X);
-    let buffers = Buffers::new(&layout, 4, false).metadata;
+    let draft = DraftTable::new(&layout, 4, Device::Cpu).unwrap().unwrap();
     let group = (layout.groups.iter())
         .position(|&r| r == GroupRole::Draft)
         .unwrap();
@@ -309,16 +314,16 @@ fn the_draft_table_pads_each_request_with_null_blocks() {
         all
     };
     let (a, b) = (of(&[5, 6, 7]), of(&[9]));
-    let table = buffers.draft_table(&[&a, &b]).unwrap();
+    let table = draft.put(&[&a, &b]).unwrap();
     assert_eq!(table.sizes().unwrap(), [2, width as i64]);
     let mut expected = vec![0; 2 * width];
     expected[..3].copy_from_slice(&[5, 6, 7]);
     expected[width] = 9;
     assert_eq!(table.to_vec::<i32>().unwrap(), expected);
     // The next step writes to the same place, with nothing left of this one.
-    let again = buffers.draft_table(&[&b, &b]).unwrap();
+    let again = draft.put(&[&b, &b]).unwrap();
     assert_eq!(again.data_ptr().unwrap(), table.data_ptr().unwrap());
     expected[..3].copy_from_slice(&[9, 0, 0]);
     assert_eq!(again.to_vec::<i32>().unwrap(), expected);
-    assert!(buffers.draft_table(&[&of(&vec![1; width + 1])]).is_err());
+    assert!(draft.put(&[&of(&vec![1; width + 1])]).is_err());
 }

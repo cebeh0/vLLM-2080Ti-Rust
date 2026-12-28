@@ -18,16 +18,17 @@ use std::path::{Path, PathBuf};
 
 use vllm_loader::Checkpoint;
 use vllm_model::dflash::{DraftConfig, DraftLimits, DraftModel, DraftWeights, TargetHead};
-use vllm_model::humming::{HummingDispatch, HummingKernels, WeightRepack};
+use vllm_model::humming::{DenseDispatch, HummingDispatch, HummingKernels, WeightRepack};
 use vllm_model::model::TextModel;
-use vllm_model::ngram::ngram_eos_token_id;
+use vllm_model::muse::{MuseConfig, MuseModel, MuseWeights};
 use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
 use vllm_model::vision::{VisionConfig, VisionTower, VisionWeights};
-use vllm_model::{ModelWeights, Runtime, TextConfig, TpRank};
+use vllm_model::{ModelConfig, ModelWeights, Runtime, TextConfig, TpRank};
 use vllm_sys::cuda::MemInfo;
 use vllm_sys::dist::{
     dcp_group_ranks, GraphInputs, GroupCommunicator, ProcessGroup, TpCommunicator,
 };
+use vllm_sys::library::load_sm75_muse;
 use vllm_sys::{cuda, Device, Error, Result};
 
 use crate::images::ImageSettings;
@@ -35,6 +36,7 @@ use crate::kv_cache::{DraftKv, KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
 use crate::request::RouteSampling;
 use crate::route::Route;
 use crate::runner::{profile_run_blocks, RankModel, Runner, RunnerConfig};
+use crate::target_model::{NgramContext, TargetModel};
 
 /// The blocks of a rank's KV pool.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -95,11 +97,6 @@ pub struct RouteFiles {
 /// `num_speculative_tokens` of the launcher's routes with DFlash2.
 pub const DFLASH_DRAFTS: i64 = 7;
 
-/// The steps the engine has in flight at once (`max_concurrent_batches` with
-/// asynchronous scheduling); the draft model's KV holds their tokens beside
-/// its window.
-pub const STEPS_IN_FLIGHT: i64 = 2;
-
 /// The DFlash2 draft model of a route with speculative decoding.
 #[derive(Debug)]
 pub struct DraftSetup {
@@ -119,11 +116,10 @@ impl DraftSetup {
         })
     }
 
-    /// What the drafts add to the KV cache of `route` on rank `tp`.
-    pub fn kv(&self, route: &Route, tp: TpRank) -> Result<SpecKv> {
+    /// What the drafts add to the KV cache on rank `tp`.
+    pub fn kv(&self, tp: TpRank) -> Result<SpecKv> {
         Ok(SpecKv {
             num_tokens: self.num_tokens,
-            max_in_flight_tokens: STEPS_IN_FLIGHT * route.max_num_batched_tokens,
             draft: DraftKv::new(&self.config, tp)?,
         })
     }
@@ -134,7 +130,7 @@ impl DraftSetup {
 pub struct RankSetup<'a> {
     pub files: &'a RouteFiles,
     pub ckpt: &'a Checkpoint,
-    pub config: &'a TextConfig,
+    pub config: &'a ModelConfig,
     pub group: &'a ProcessGroup,
     /// The CUDA device of each rank.
     pub devices: &'a [i32],
@@ -177,22 +173,24 @@ impl RankSetup<'_> {
         Ok(RunnerConfig {
             max_num_batched_tokens: self.route.max_num_batched_tokens,
             max_model_len: self.route.max_model_len,
-            ngram_eos_token_id: ngram_eos_token_id(self.config)?,
-            ngram_context_len: usize::try_from(self.config.ngram_size - 1)
-                .map_err(|_| vllm_sys::Error::new("ngram_size 0"))?,
-            mamba_align: self.route.mamba_align,
+            prefix_caching: self.route.prefix_caching,
             full_graphs: self.route.full_graphs,
             broken_graphs: self.route.broken_graphs,
-            // A slot per sequence; the route's sampler; the reasoning parser
-            // of the launcher is qwen4.
+            // A slot per sequence; the route's sampler.
             sampler: SamplerConfig {
                 max_num_reqs: self.route.max_num_seqs,
                 max_model_len: usize::try_from(self.route.max_model_len)
                     .map_err(|_| vllm_sys::Error::new("negative max_model_len"))?,
-                vocab_size: self.config.vocab_size,
+                vocab_size: self.config.vocab_size(),
                 engine_seed: ENGINE_SEED,
                 use_flashinfer: self.route.flashinfer_sampler,
-                reasoning: Some(ReasoningMarkers::qwen4(&self.files.model_dir)?),
+                // Those of the launcher's reasoning parser. Muse Glimmer's
+                // names none (`Auto-initialization of reasoning token IDs
+                // failed`), and its thinking has no budget.
+                reasoning: match self.config {
+                    ModelConfig::Qwen4(_) => Some(ReasoningMarkers::qwen4(&self.files.model_dir)?),
+                    ModelConfig::Muse(_) => None,
+                },
                 num_spec_tokens: usize::try_from(self.draft.map_or(0, |d| d.num_tokens))
                     .map_err(|_| vllm_sys::Error::new("negative number of drafts"))?,
             },
@@ -203,10 +201,7 @@ impl RankSetup<'_> {
     /// model.
     pub fn kv_settings(&self, tp: TpRank) -> Result<KvSettings> {
         Ok(KvSettings {
-            spec: self
-                .draft
-                .map(|draft| draft.kv(&self.route, tp))
-                .transpose()?,
+            spec: self.draft.map(|draft| draft.kv(tp)).transpose()?,
             ..self.route.kv_settings()
         })
     }
@@ -215,7 +210,7 @@ impl RankSetup<'_> {
     pub fn route_sampling(&self) -> Result<RouteSampling> {
         RouteSampling::from_model_dir(
             &self.files.model_dir,
-            self.config.vocab_size,
+            self.config.vocab_size(),
             self.route.max_model_len,
         )
     }
@@ -332,7 +327,6 @@ impl RankSetup<'_> {
         blocks: KvBlockCount,
         f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
     ) -> Result<R> {
-        let rank = self.group.rank();
         // init_snapshot: after the communicators, with the cache emptied.
         let init = match blocks {
             KvBlockCount::Measured { .. } => {
@@ -342,17 +336,47 @@ impl RankSetup<'_> {
             }
             _ => None,
         };
-        let device = Device::Cuda(device_index);
-        let tp = TpRank::new(rank, self.devices.len())?;
+        if self.route.family != self.config.family() {
+            return Err(Error::new(format!(
+                "route {} is for {:?}, the checkpoint is of {:?}",
+                self.route.name,
+                self.route.family,
+                self.config.family()
+            )));
+        }
+        let tp = TpRank::new(self.group.rank(), self.devices.len())?;
+        let place = Place {
+            comm,
+            dcp,
+            device_index,
+            tp,
+            init,
+        };
+        match self.config {
+            ModelConfig::Qwen4(config) => self.run_qwen4(config, place, blocks, f),
+            ModelConfig::Muse(config) => self.run_muse(config, place, blocks, f),
+        }
+    }
+
+    /// [`RankSetup::run_with`] for a Qwen4 checkpoint.
+    fn run_qwen4<R>(
+        &self,
+        config: &TextConfig,
+        place: Place<'_>,
+        blocks: KvBlockCount,
+        f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
+    ) -> Result<R> {
+        let Place { comm, tp, .. } = place;
+        let device = Device::Cuda(place.device_index);
         let kernels = HummingKernels::open(&self.files.humming_aot)?;
-        let repack = WeightRepack::for_checkpoint(&kernels, device_index, self.ckpt.dir())?;
-        let weights = ModelWeights::load(self.ckpt, self.config, tp, device, &repack)?;
-        let rt = Runtime::new(device_index, &self.files.triton_aot)?;
+        let repack = WeightRepack::for_checkpoint(&kernels, place.device_index, self.ckpt.dir())?;
+        let weights = ModelWeights::load(self.ckpt, config, tp, device, &repack)?;
+        let rt = Runtime::new(place.device_index, &self.files.triton_aot)?;
         let dispatch = HummingDispatch::open(&kernels, &self.files.humming_aot)?;
         let aux_layers = self
             .draft
             .map_or_else(Vec::new, |draft| draft.config.aux_hidden_state_ids());
-        let mut model = TextModel::new(self.config, tp, &weights, self.ckpt, &dispatch, &rt)?
+        let mut model = TextModel::new(config, tp, &weights, self.ckpt, &dispatch, &rt)?
             .with_aux_layers(&aux_layers)?;
         if self.route.sm75_tuning {
             model = model.with_sm75_tuning(self.route.kv_cache_dtype, tp.world, device)?;
@@ -379,24 +403,75 @@ impl RankSetup<'_> {
         let vision = match self.images {
             None => None,
             Some(_) => {
-                let config =
-                    VisionConfig::from_checkpoint(&self.files.model_dir, self.config.rms_norm_eps)?;
-                let weights = VisionWeights::load(self.ckpt, &config, tp, device)?;
-                Some((config, weights))
+                let vision =
+                    VisionConfig::from_checkpoint(&self.files.model_dir, config.rms_norm_eps)?;
+                let weights = VisionWeights::load(self.ckpt, &vision, tp, device)?;
+                Some((vision, weights))
             }
         };
         let vision = (vision.as_ref())
             .map(|(config, weights)| VisionTower::new(config, tp, weights))
             .transpose()?;
-        let layout = KvLayout::new(self.config, tp, &self.kv_settings(tp)?)?;
-        let config = self.runner_config()?;
         let on = RankModel {
-            model: &model,
+            model: TargetModel::Qwen4(&model, NgramContext::new(config)?),
             vision: vision.as_ref(),
             rt: &rt,
             comm,
-            dcp,
+            dcp: place.dcp,
         };
+        self.run_model(on, draft.as_ref(), place, blocks, f)
+    }
+
+    /// [`RankSetup::run_with`] for a Muse Glimmer checkpoint.
+    fn run_muse<R>(
+        &self,
+        config: &MuseConfig,
+        place: Place<'_>,
+        blocks: KvBlockCount,
+        f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
+    ) -> Result<R> {
+        if self.draft.is_some() || self.images.is_some() {
+            return Err(Error::new(
+                "Muse Glimmer runs without drafts and images so far",
+            ));
+        }
+        load_sm75_muse()?;
+        let Place { comm, tp, .. } = place;
+        let device = Device::Cuda(place.device_index);
+        let kernels = HummingKernels::open(&self.files.humming_aot)?;
+        let repack = WeightRepack::for_checkpoint(&kernels, place.device_index, self.ckpt.dir())?;
+        let weights = MuseWeights::load(self.ckpt, config, tp, device, &repack)?;
+        let rt = Runtime::new(place.device_index, &self.files.triton_aot)?;
+        let dense = DenseDispatch::open(&kernels, &self.files.humming_aot)?;
+        let model = MuseModel::new(config, tp, &weights, &dense, &rt)?;
+        let on = RankModel {
+            model: TargetModel::Muse(&model),
+            vision: None,
+            rt: &rt,
+            comm,
+            dcp: place.dcp,
+        };
+        self.run_model(on, None, place, blocks, f)
+    }
+
+    /// Runs `f` with a runner of the loaded models `on` and `draft`.
+    fn run_model<R>(
+        &self,
+        on: RankModel<'_, '_, '_>,
+        draft: Option<&DraftParts<'_>>,
+        place: Place<'_>,
+        blocks: KvBlockCount,
+        f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
+    ) -> Result<R> {
+        let Place {
+            comm,
+            dcp,
+            device_index,
+            tp,
+            init,
+        } = place;
+        let layout = KvLayout::new(self.config, tp, &self.kv_settings(tp)?)?;
+        let config = self.runner_config()?;
         let (plan, profile) = match (self.route.kv_plan, blocks, init) {
             (plan, KvBlockCount::Route, _) => (plan, None),
             (KvPlan::Shared { .. }, KvBlockCount::Fixed(num_blocks), _) => {
@@ -412,7 +487,7 @@ impl RankSetup<'_> {
                 let inputs = MeasureInputs {
                     group: self.group,
                     rank: on,
-                    draft: draft.as_ref(),
+                    draft,
                     layout: &layout,
                     plan,
                     config: &config,
@@ -447,9 +522,9 @@ impl RankSetup<'_> {
                 )))
             }
         };
-        let kv = KvCache::new(&rt, layout, plan)?;
+        let kv = KvCache::new(on.rt, layout, plan)?;
         let sizing = KvSizing { plan, profile };
-        let draft = draft.as_ref().map(|d| d.model(&rt, &kv)).transpose()?;
+        let draft = draft.map(|d| d.model(on.rt, &kv)).transpose()?;
         let graphs = config.has_graphs();
         let mut runner = Runner::new(on, kv, draft, config)?;
         let work = |runner: &mut Runner<'_, '_, '_>| {
@@ -464,6 +539,17 @@ impl RankSetup<'_> {
         };
         self.in_group_with(comm, dcp, &mut runner, work, Runner::release_graphs)
     }
+}
+
+/// Where a rank's models are loaded.
+#[derive(Clone, Copy)]
+struct Place<'a> {
+    comm: &'a TpCommunicator,
+    dcp: Option<&'a GroupCommunicator>,
+    device_index: i32,
+    tp: TpRank,
+    /// The device's memory before, for a KV pool that is measured.
+    init: Option<MemInfo>,
 }
 
 /// The draft model of a rank without the K/V views each runner's KV cache

@@ -26,6 +26,15 @@ use vllm_model::cores::{Core, CoreRecorder};
 use vllm_model::model::ModelOutput;
 use vllm_sys::{cuda, Error, Graph, GraphPool, Pieces, Result, Tensor};
 
+/// Which CUDA graph runs a step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StepGraph {
+    /// A full one of so many requests, which all verify their drafts.
+    Full(usize),
+    /// A broken one of so many rows.
+    Broken(i64),
+}
+
 /// A graph with what it leaves behind, at the same place after every replay.
 #[derive(Debug)]
 struct Captured<G, T> {
