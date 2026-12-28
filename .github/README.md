@@ -3,7 +3,7 @@
 
 # vLLM 2080 Ti Rust
 
-A server for large language models in Rust, for two RTX 2080 Ti with 22 GB each. It runs **Qwen4-35B-A3B** with images, up to 1 048 576 tokens of context and an OpenAI-compatible API, and needs no Python at run time.
+A server for large language models in Rust, for two RTX 2080 Ti with 22 GB each. It runs **Qwen4-35B-A3B** with images, up to 1 048 576 tokens of context and an OpenAI-compatible API, and needs no Python at run time.
 
 It is a port of **[vLLM 2080 Ti Definitive Edition](https://github.com/weicj/vLLM-2080Ti-Definitive)** by [weicj](https://github.com/weicj), which is based on [vLLM](https://github.com/vllm-project/vllm). The GPU kernels are theirs. New is everything around them: server, scheduler, model code, tokenizer, image processing and launcher. This repository is a fork: the original is all here, its README is [`README.md`](../README.md), and the port is in [`rust/`](../rust/).
 
@@ -25,23 +25,23 @@ The original supports many more cards and models. If you have other cards or wan
 
 The port computes with the same kernels, so the goal was the same output at the same speed, with less work for the CPU.
 
-**Output:** up to 2 048 tokens of context the same tokens, bit for bit, with NVFP4 weights and greedy sampling or a seed. Above that, and with INT4, the reference does not repeat itself exactly; there the port stays within the reference's own spread.
+**Output:** up to 2 048 tokens of context the same tokens, bit for bit, with NVFP4 weights and greedy sampling or a seed. Above that, and with INT4, the reference does not repeat itself exactly; there the port stays within the reference's own spread.
 
 **Speed** in tokens/s, one request at a time, NVFP4 weights, FP8 KV, 1 × 1M profile, DFlash2 with 7 draft tokens, 260 W per card, median of six runs per side:
 
-| Mode | Prefill 4 096 tokens, port / reference | Decode 128 tokens | Prefill 32 768 tokens | Decode 512 tokens |
+| Mode | Prefill 4 096 tokens, port / reference | Decode 128 tokens | Prefill 32 768 tokens | Decode 512 tokens |
 |---|---:|---:|---:|---:|
-| `fast` | 6 185 / 6 198 | 411.5 / 412.1 | 5 638 / 5 600 | 403.8 / 405.3 |
-| `normal` | 3 426 / 3 437 | 405.6 / 296.3 | 3 347 / 3 364 | 397.8 / 301.6 |
-| `aggressive` | 3 435 / 3 440 | 404.3 / 407.3 | 3 348 / 3 360 | 397.0 / 396.4 |
-| `safe` | 3 420 / 3 439 | 307.9 / 91.8 | 3 357 / 3 360 | 314.1 / 91.8 |
+| `fast` | 6 185 / 6 198 | 411.5 / 412.1 | 5 638 / 5 600 | 403.8 / 405.3 |
+| `normal` | 3 426 / 3 437 | 405.6 / 296.3 | 3 347 / 3 364 | 397.8 / 301.6 |
+| `aggressive` | 3 435 / 3 440 | 404.3 / 407.3 | 3 348 / 3 360 | 397.0 / 396.4 |
+| `safe` | 3 420 / 3 439 | 307.9 / 91.8 | 3 357 / 3 360 | 314.1 / 91.8 |
 
 **Around the kernels**, same profile, `fast`:
 
 | | Port | Reference |
 |---|---:|---:|
 | Start with a warm page cache | 20 s | 80 s |
-| CPU time per token (128 tokens in, 2 048 out) | 0.5 ms | 7.1 ms |
+| CPU time per token (128 tokens in, 2 048 out) | 0.5 ms | 7.1 ms |
 | RAM of all processes, N-gram table on disk | 3.6 GiB | 9.2 GiB |
 | First token after an image of 448 × 224 | 85 ms | 126 ms |
 
@@ -75,7 +75,7 @@ A status page at `/dashboard` shows speed, requests, KV cache and the sensors of
 
 ## Questions and bugs
 
-Please report problems of the port here and not to weicj or vLLM. Include the output of `rustport-launcher --print-config` and the server's log. This is a spare-time project on one machine: other hardware cannot be tested here.
+Please report problems of the port here and not to weicj or vLLM. For security problems see [`SECURITY.md`](SECURITY.md). Include the output of `rustport-launcher --print-config` and the server's log. This is a spare-time project on one machine: other hardware cannot be tested here.
 
 The port was written with [Claude Code](https://claude.com/claude-code). The numbers above were all measured on the test machine.
 
