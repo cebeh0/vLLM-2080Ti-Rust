@@ -26,7 +26,7 @@ The image of the fork's `v0.3.8` was built from its Dockerfile. The route is the
 - **The chat template writes today's date into the prompt**, in UTC. Comparisons fix it with the template argument `current_date`.
 - **The threshold for long prefills has no effect** with one request at a time; it needs a second one that waits.
 - **Without drafts** (`safe`) the KV cache has 9.5 GiB per card: 47,900 blocks, 3,012,101 tokens, 2.87 requests of full length. The cards then hold 20,391 MiB.
-- A prompt of 262,144 tokens was served in `safe` without drafts. One close to the limit of 1,048,576 is not tried yet.
+- A prompt of 262,144 tokens was served in `safe` without drafts, one of 1,047,237 tokens in `fast` with drafts (section 15).
 
 ## 2. The reference does not repeat itself
 
@@ -208,3 +208,18 @@ What Muse brings along:
 - **Three of four layers have a window.** Their groups give blocks back while a request runs: a block behind the last 2,048 tokens is free as soon as no step in flight reads it. A prefix hit needs only the blocks the window still reads.
 - **Page sizes.** Without a draft every layer has the same page, and the reference counts a group's page per layer. With the draft, whose pages are eight times as large, it counts all layers of a group together. The memory is laid out alike in both cases.
 - **Without prefix caching a request gets no block hashes.** The recording script hashed them all the same at first, which the engine of the reference does not do (`v1/engine/core.py`). The script was corrected and the recording repeated.
+
+## 15. Full context
+
+Run `p8-eng-long`: `fast` with drafts and the ordered kernels, one request at a time, prefix caching on. Two prompts nearly fill the context of 1,048,576 tokens, and four short ones come before, between and after them.
+
+| Request | Prompt | Output | Result |
+|---|---:|---:|---|
+| Question about the whole document | 1,047,237 | 256 | bitwise equal |
+| Second question about the same document | 1,047,239 | 64 | bitwise equal |
+| Another document | 30,160 | 256 | bitwise equal |
+| Three chats | 258 to 261 | 160 each | bitwise equal |
+
+The schedule is equal in all 9,202 steps and the drafts are equal in all 9,198 steps that have any. No request was preempted. Tokens and top-20 log probabilities are compared.
+
+**The second question reads the whole document again**, in the reference and in the port: only 128 of its 1,047,239 tokens come from the prefix cache. Each of the two prompts took 37 to 40 minutes on either side. The runs record every step, so this is no measurement of speed. Why the reference keeps so little of the document was not looked into; the port plans the same.
