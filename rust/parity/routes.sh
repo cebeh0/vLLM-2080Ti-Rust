@@ -52,16 +52,49 @@
 #            fp8kv itself stays without it, so its goldens stay reproducible.
 #   int4align
 #            int4 with prefix caching as the launcher sets it, likewise.
+#   muse     muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
+#            (Phase 8), the port's own profile under rust/profiles, copied into
+#            the fork copy. Its reference is the fork's v0.3.8 and not
+#            v0.3.5-post8, and prefix caching stays as the launcher sets it: on.
+#            The chat template writes today's date into the prompt, so the
+#            clients fix it (RUSTPORT_CHAT_KWARGS, reference.py). The launcher
+#            would parse Muse's tool calls as qwen3_xml, so the route names the
+#            model's own parser. RUSTPORT_REF_ORDERED=1 takes the image of
+#            ordered/ instead, a reference that repeats itself: Humming's
+#            kernels in v0.3.8 add FP16 partial sums in no fixed order.
 #
 # Prefix caching: the routes of Phases 2 to 4 run their parity reference
 # without it (--set DISABLE_PREFIX_CACHING=1, PARITY_PREFIX_SETS), so their
 # goldens stay reproducible; the routes of Phase 5 leave it to the launcher.
+#
+# route_reference <base> sets FORK (the fork copy), IMAGE and DRAFT_MODEL of the
+# route's reference.
 #
 # select_route <fork-copy> sets ROUTE, MODEL, SERVED, PROFILE, MAX_MODEL_LEN
 # (the profile's, or the route's --set), MAX_NUM_SEQS (the profile's, 1 if it
 # has none), PARITY_TP (the TP size), PARITY_SETS
 # (launcher --set arguments the parity reference adds for the route) and
 # PARITY_PREFIX_SETS (the --set that turns prefix caching off, or nothing).
+route_reference() {
+  case ${RUSTPORT_ROUTE:-fp8kv} in
+    muse)
+      FORK=$1/ref-fork-0.3.8
+      IMAGE=vllm-2080ti:0.3.8-vllm0.34.0
+      if [[ ${RUSTPORT_REF_ORDERED:-0} == 1 ]]; then
+        IMAGE=vllm-2080ti-ordered:0.3.8-vllm0.34.0
+        # The launcher's way to name another image.
+        export VLLM_DOCKER_IMAGE=$IMAGE
+      fi
+      DRAFT_MODEL=/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+      ;;
+    *)
+      FORK=$1/ref-fork
+      IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
+      DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
+      ;;
+  esac
+}
+
 select_route() {
   local fork=$1
   ROUTE=${RUSTPORT_ROUTE:-fp8kv}
@@ -102,6 +135,14 @@ select_route() {
       PARITY_TP=4
       PARITY_SETS=(--set GPU_UTIL=0.47 --set MAX_MODEL_LEN=262144)
       export RUSTPORT_VLLM_EXTRA="--kv-cache-memory-bytes $((1024 * 1024 * 1024))"
+      ;;
+    muse)
+      MODEL=/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-Uncensored
+      PROFILE=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env
+      PARITY_PREFIX_SETS=()
+      PARITY_SETS=(--set TOOL_CALL_PARSER=muse_glimmer)
+      install -D -m 0644 "$(dirname "${BASH_SOURCE[0]}")/../profiles/$PROFILE" "$fork/profiles/$PROFILE" || return 1
+      export RUSTPORT_CHAT_KWARGS='{"current_date": "2026-12-28"}'
       ;;
     *) echo "unknown route $ROUTE" >&2; return 1 ;;
   esac

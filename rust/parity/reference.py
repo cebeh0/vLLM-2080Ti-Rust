@@ -22,11 +22,15 @@ With --max-model-len, a prompt whose tokens plus max_tokens exceed the
 route's context is skipped (and named on stdout): the NVFP4-KV route serves
 208896 tokens, less than very-long-256k needs.
 
+RUSTPORT_CHAT_KWARGS, a JSON object, adds chat template arguments to every chat
+prompt: Muse's template writes today's date into the prompt unless it gets one.
+
 Usage: reference.py --model-dir DIR --served-name NAME --out FILE
                     [--port 8000] [--only ID,...] [--max-model-len N]
 """
 import argparse
 import json
+import os
 import sys
 import time
 
@@ -49,8 +53,9 @@ def post(url: str, payload: dict) -> dict:
 def tokenize(base: str, served: str, p: dict) -> list[int]:
     if "messages" in p:
         payload = {"model": served, "messages": p["messages"], "add_generation_prompt": True}
-        if "chat_template_kwargs" in p:
-            payload["chat_template_kwargs"] = p["chat_template_kwargs"]
+        kwargs = json.loads(os.environ.get("RUSTPORT_CHAT_KWARGS") or "{}") | p.get("chat_template_kwargs", {})
+        if kwargs:
+            payload["chat_template_kwargs"] = kwargs
     else:
         payload = {"model": served, "prompt": p["text"], "add_special_tokens": True}
     return post(f"{base}/tokenize", payload)["tokens"]

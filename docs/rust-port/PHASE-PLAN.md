@@ -149,7 +149,7 @@ Agreed on 2026-12-27 as a building block of its own, after the acceptance of Pha
 
 ### Phase 8 – Muse Glimmer 1.5 30B, basic version
 
-Plan of 2026-12-28, waiting for approval: [PLAN-MUSE.md](PLAN-MUSE.md). One route on 2 × 2080 Ti 22 GB: NVFP4 weights, FP8 KV, DFlash2, text and images, compared with the fork's `v0.3.8`. Qwen4 stays unchanged.
+Plan of 2026-12-28, approved the same day: [PLAN-MUSE.md](PLAN-MUSE.md). One route on 2 × 2080 Ti 22 GB: NVFP4 weights, FP8 KV, DFlash2, text and images, compared with the fork's `v0.3.8`. Qwen4 stays unchanged.
 
 ### Later – new GPU kernels
 

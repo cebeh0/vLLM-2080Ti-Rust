@@ -17,6 +17,9 @@
 #                             humming/moe_tables.py
 #   humming/                  the Humming NVRTC cache of the run (kernel.cu,
 #                             signature.txt, kernel.cubin per kernel)
+#   flashinfer/               the libraries FlashInfer compiled for the route
+#                             (its JIT cache in the fork copy), one folder per
+#                             module, and SHA256SUMS
 #   trace/schedule/<pid>.jsonl the schedule tape of the engine core
 #                             (parity/probes/rp_schedule.py)
 #   trace/image/<pid>.jsonl   every resize of the image preprocessing
@@ -27,7 +30,7 @@
 #   requests.jsonl, server-full.log, launcher.log, env.txt
 #
 # Runs on the fork copy prepared by docs/rust-port/phase0/prepare_trace_fork.sh
-# ($RUSTPORT_BASE/ref-fork): it forwards RUSTPORT_TRACE_DIR into the server
+# ($RUSTPORT_BASE/ref-fork, for the route muse ref-fork-0.3.8): it forwards RUSTPORT_TRACE_DIR into the server
 # container and puts $RUSTPORT_TRACE_DIR/site on PYTHONPATH. The production
 # checkout and its caches are not touched. Stops the container afterwards.
 #
@@ -42,7 +45,8 @@
 # for a run that only adds cases to some phases. Default: with DFlash2 every
 # phase but long, in mode parity every phase but spec and end. Phase long never
 # reached a kernel variant of its own in the captures of Phases 1 to 5; phase
-# end fills the context once.
+# end fills the context once; the route muse leaves it out by default, too, as
+# its context has 1,048,576 tokens.
 #
 # RUSTPORT_PLE_PLACEMENT (ssd, ram; default ssd) says where the reference keeps
 # the N-gram table. With ram it has one kernel more, which reads the rows from
@@ -51,17 +55,16 @@ set -euo pipefail
 RUN=$1 MODE=$2 PHASES=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
-FORK=$BASE/ref-fork
-IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
-DRAFT=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
-PLE=${RUSTPORT_PLE_PLACEMENT:-ssd}
 # shellcheck source=../../parity/routes.sh
 source "$HERE/../../parity/routes.sh"
+route_reference "$BASE"
 select_route "$FORK"
+PLE_ARGS=(--ple-placement "${RUSTPORT_PLE_PLACEMENT:-ssd}") LAST=,end
+[[ $ROUTE != muse ]] || PLE_ARGS=() LAST=
 case $MODE in
   safe|normal|fast|aggressive)
-    ROUTE_ARGS=(--mode "$MODE" --speculative-model "$DRAFT" "${PARITY_SETS[@]}")
-    PHASES=${PHASES:-lengths,decode,prefix,sampling,chat,image,multi,spec,end} ;;
+    ROUTE_ARGS=(--mode "$MODE" --speculative-model "$DRAFT_MODEL" "${PARITY_SETS[@]}")
+    PHASES=${PHASES:-lengths,decode,prefix,sampling,chat,image,multi,spec$LAST} ;;
   parity) ROUTE_ARGS=(--mode safe --set SPECULATIVE_METHOD= --set SPECULATIVE_TOKENS=
                       "${PARITY_PREFIX_SETS[@]}" "${PARITY_SETS[@]}") ;;
   *) echo "unknown mode $MODE" >&2; exit 64 ;;
@@ -88,7 +91,7 @@ echo startup >"$TD/PHASE"
   echo "fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
   echo "image=$(docker image inspect -f '{{.Id}}' "$IMAGE")"
   echo "max_model_len=$MAX_MODEL_LEN max_num_seqs=$MAX_NUM_SEQS"
-  echo "launcher args: ${ROUTE_ARGS[*]} --ple-placement $PLE"
+  echo "launcher args: ${ROUTE_ARGS[*]} ${PLE_ARGS[*]}"
   echo "probes: $(cd "$TD/site" && ls rp_*.py | tr '\n' ' ')"
   echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
   nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
@@ -110,7 +113,7 @@ cd "$FORK"
 if ! ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
     "${ROUTE_ARGS[@]}" --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
     --service-scope local --port 8000 --start-timeout 2400 \
-    --set ENABLE_AUTO_TOOL_CHOICE=1 --ple-placement "$PLE" \
+    --set ENABLE_AUTO_TOOL_CHOICE=1 "${PLE_ARGS[@]}" \
     </dev/null >"$OUT/launcher.log" 2>&1; then
   echo "launcher failed" >&2; tail -n 40 "$OUT/launcher.log" >&2
   CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container" 2>/dev/null || true)
@@ -126,6 +129,7 @@ done
 
 RC=0
 docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  -e RUSTPORT_CHAT_KWARGS="${RUSTPORT_CHAT_KWARGS:-}" \
   --mount "type=bind,source=$HERE,target=/rp-capture,readonly" \
   --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
   --mount "type=bind,source=$OUT,target=$OUT" \
@@ -137,6 +141,12 @@ docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
 # Humming keeps its NVRTC cache in the container's /tmp.
 mkdir -p "$OUT/humming"
 docker exec "$CID" sh -c 'cd /tmp/.humming 2>/dev/null && tar -cf - cache' | tar -C "$OUT/humming" -xf - || true
+# FlashInfer keeps the modules it compiled in the fork copy's cache.
+for lib in "$FORK"/.cache/*/.cache/flashinfer/*/*/cached_ops/*/*.so; do
+  [[ -f $lib ]] || continue
+  install -D -m 0644 "$lib" "$OUT/flashinfer/$(basename "$(dirname "$lib")")/$(basename "$lib")"
+done
+[[ ! -d "$OUT/flashinfer" ]] || (cd "$OUT/flashinfer" && sha256sum -- */*.so >SHA256SUMS)
 docker logs "$CID" >"$OUT/server-full.log" 2>&1 || true
 echo "done: $OUT (client exit $RC)"
 exit "$RC"

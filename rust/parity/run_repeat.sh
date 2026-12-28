@@ -11,8 +11,11 @@
 #      budget (prompt plus max_tokens at most 2,048 tokens)      pass-2.jsonl
 #   3. sampling.py, the seeded requests up to that budget, without
 #      the two settings the reference refuses with speculative
-#      decoding (min_p, logit_bias)                              sampling.jsonl
+#      decoding (min_p, logit_bias), for Muse also without the
+#      thinking budget, which its launcher does not configure     sampling.jsonl
 #   4. http_answers.py                                           answers.jsonl
+#   5. salted.py, prefills of several lengths, each several
+#      times without the prefix cache                            salted.jsonl
 # After each it keeps the /metrics page (metrics-<step>.txt), whose
 # spec_decode counters give drafts and accepted tokens. Writes
 # $RUSTPORT_BASE/parity/<run>/. Start it twice with two run names and compare
@@ -25,6 +28,7 @@
 #                    example "rp_schedule rp_spec"; what they write is in
 #                    <run>/trace/. rp_topk writes 2 KiB per layer and token.
 # RUSTPORT_ONLY      ids of prompts.py, comma-separated: step 1 sends only these
+# RUSTPORT_REF_DRAFT 0 leaves the drafts out (default 1)
 set -euo pipefail
 RUN=$1 MODE=$2 STEPS=${3:-1234}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -33,7 +37,9 @@ source "$HERE/server.sh"
 [[ $MODE =~ ^(safe|fast|normal|aggressive)$ ]] || { echo "unknown mode $MODE" >&2; exit 64; }
 OUT=$BASE/parity/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
-export RUSTPORT_REF_MODE=$MODE RUSTPORT_REF_DRAFT=1
+export RUSTPORT_REF_MODE=$MODE RUSTPORT_REF_DRAFT=${RUSTPORT_REF_DRAFT:-1}
+SKIP=min-p-0.05,logit-bias
+[[ $ROUTE != muse ]] || SKIP+=,thinking-budget-32
 if [[ -n "${RUSTPORT_KV_BYTES:-}" ]]; then
   [[ $RUSTPORT_KV_BYTES =~ ^[0-9]+$ ]] || { echo "bad size $RUSTPORT_KV_BYTES" >&2; exit 64; }
   export RUSTPORT_VLLM_EXTRA="--kv-cache-memory-bytes $RUSTPORT_KV_BYTES"
@@ -52,7 +58,7 @@ if [[ -n "${RUSTPORT_PROBES:-}" ]]; then
   for probe in $RUSTPORT_PROBES; do cp "$HERE/probes/$probe.py" "$OUT/trace/site/"; done
   export RUSTPORT_TRACE_DIR=$OUT/trace
 fi
-write_env "$OUT" "run=$RUN repeat mode=$MODE draft=1 steps=$STEPS probes=${RUSTPORT_PROBES:-<none>}"
+write_env "$OUT" "run=$RUN repeat mode=$MODE draft=$RUSTPORT_REF_DRAFT steps=$STEPS probes=${RUSTPORT_PROBES:-<none>}"
 trap 'stop_server "$OUT"' EXIT
 start_server "$OUT"
 echo "server up after $SECONDS s"
@@ -69,12 +75,15 @@ if [[ $STEPS == *2* ]]; then
 fi
 if [[ $STEPS == *3* ]]; then
   client "$OUT" sampling.py --out "$OUT/sampling.jsonl" --only-check exact --max-model-len "$BUDGET" \
-    --skip-config min-p-0.05,logit-bias 2>&1 | tee "$OUT/client-3.log"
+    --skip-config "$SKIP" 2>&1 | tee "$OUT/client-3.log"
   metrics sampling
 fi
 if [[ $STEPS == *4* ]]; then
   client "$OUT" http_answers.py --out "$OUT/answers.jsonl" --max-model-len "$MAX_MODEL_LEN" 2>&1 |
     tee "$OUT/client-4.log"
   metrics answers
+fi
+if [[ $STEPS == *5* ]]; then
+  client "$OUT" salted.py --out "$OUT/salted.jsonl" 2>&1 | tee "$OUT/client-5.log"
 fi
 echo "done: $OUT ($SECONDS s)"

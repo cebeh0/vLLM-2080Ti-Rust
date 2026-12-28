@@ -9,17 +9,15 @@
 # 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image) in the same
 # image, mode `safe` (eager), without speculative decoding and without prefix
 # caching. Not a validated route. The server runs from the fork copy
-# $RUSTPORT_BASE/ref-fork (docs/rust-port/phase0/prepare_trace_fork.sh), so the
+# $RUSTPORT_BASE/ref-fork, for Muse ref-fork-0.3.8 (docs/rust-port/phase0/prepare_trace_fork.sh), so the
 # production checkout and its caches stay untouched; with RUSTPORT_TRACE_DIR set,
 # that copy loads $RUSTPORT_TRACE_DIR/site/sitecustomize.py in the container.
 
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
-FORK=$BASE/ref-fork
-IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
 # shellcheck source=routes.sh
 source "$(dirname "${BASH_SOURCE[0]}")/routes.sh"
+route_reference "$BASE"
 select_route "$FORK"
-DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
 CID=""
 
 # Fails unless the GPUs are free: llama-swap stopped, under 300 MiB in use.
@@ -82,12 +80,14 @@ start_server() {
   if [[ ${RUSTPORT_REF_DRAFT:-0} == 1 ]]; then
     spec=(--speculative-model "$DRAFT_MODEL")
   fi
+  local -a ple=()
+  [[ $ROUTE == muse ]] || ple=(--ple-placement "${RUSTPORT_PLE_PLACEMENT:-ssd}")
   export SKIP_STARTUP_SMOKE=1
   if ! (cd "$FORK" && ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
       --mode "$mode" --gpu-devices 0,1 --tp-size "$PARITY_TP" --pp-size 1 \
       --service-scope local --port 8000 --start-timeout 2400 \
       --set ENABLE_AUTO_TOOL_CHOICE=1 "${spec[@]}" \
-      "${PARITY_PREFIX_SETS[@]}" "${PARITY_SETS[@]}" --ple-placement "${RUSTPORT_PLE_PLACEMENT:-ssd}" \
+      "${PARITY_PREFIX_SETS[@]}" "${PARITY_SETS[@]}" "${ple[@]}" \
       </dev/null >"$out/launcher.log" 2>&1); then
     echo "launcher failed" >&2; tail -n 40 "$out/launcher.log" >&2
     CID=$(cat "$FORK/run-logs/vllm-$(basename "$MODEL").pid.container" 2>/dev/null || true)
@@ -107,6 +107,7 @@ client() {
   local out=$1 script=$2
   shift 2
   docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -e "RUSTPORT_CHAT_KWARGS=${RUSTPORT_CHAT_KWARGS:-}" \
     --mount "type=bind,source=$HERE,target=/rp-parity,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
     --mount "type=bind,source=$out,target=$out" \

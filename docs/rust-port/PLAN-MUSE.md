@@ -3,7 +3,7 @@
 
 # Phase 8 – Muse Glimmer 1.5 30B, basic version: plan
 
-As of: 2026-12-28. **Waiting for approval** (section 8). Written without GPU runs, downloads or builds. It is based on:
+As of: 2026-12-28. **Approved on 2026-12-28 with all five proposals of section 8.** Written without GPU runs, downloads or builds. It is based on:
 - the fork at `v0.3.8` (`501f8c90a1`): Dockerfile, patches, launcher, `profiles/muse15-30b/` and the notes on them;
 - the Python files of Muse in the image `0.3.7-post3` on ki-rig (model, parsers, image processor);
 - the two checkpoints on ki-rig, their headers and configuration, and the log of one start with them on 2026-12-24;

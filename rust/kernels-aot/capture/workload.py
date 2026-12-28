@@ -32,6 +32,7 @@ import argparse
 import base64
 import io
 import json
+import os
 import random
 import sys
 import threading
@@ -144,6 +145,10 @@ class Workload:
             "temperature": 0.0,
         }
         payload.update(extra)
+        # Template arguments of the route (parity/routes.sh): Muse's date.
+        kwargs = json.loads(os.environ.get("RUSTPORT_CHAT_KWARGS") or "{}") | payload.get("chat_template_kwargs", {})
+        if kwargs:
+            payload["chat_template_kwargs"] = kwargs
         return self.post(label, "chat/completions", payload)
 
     def run(self) -> None:
