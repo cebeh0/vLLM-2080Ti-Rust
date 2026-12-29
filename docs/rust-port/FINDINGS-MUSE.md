@@ -254,7 +254,6 @@ The same requests to the server as a user starts it: `rustport-launcher` with th
 - **Everything is equal bit for bit:** 50 texts, the same texts from the cache, sampling, both passes with images and all 61 and 27 single requests.
 - **An earlier run differed in the first text, and had to.** After a start the launcher sends a short test chat. The run was on the day whose date the recorded prompts carry, so the first 149 tokens of chat and first text were the same. 128 of them came from the prefix cache, while the recorded server computed the whole prompt. A prompt that comes from the cache is computed in other pieces, which changes the last bits. The answer is bit for bit the one the reference gives to this prompt when it comes from the cache.
 - **The image has all libraries that Muse needs.** Both processes together load 46 files of the image, 3 of the driver and 77 kernels, and nothing that is not on the list (`image/check.py`). The list is that of Qwen4, unchanged.
-
 - **The guided start** offers the profile of Muse for its checkpoint and refuses the draft model of Qwen4. Server, a chat, `--status` and `--stop` work, and the status page shows model, route and values of both cards.
 
 ## 18. Long run
