@@ -264,7 +264,8 @@ Run `p8-soak-fast`: launcher and runtime image in `fast` with drafts, the KV cac
 - **The first round differs in one answer**, a chat with one gray image. In the reference the same answer changes in the same way: its first three rounds (`p8-soak-ref`, ordered kernels) are bit for bit those of the port. The cause is the cache of image embeddings. In the first round the image is computed alone. A later chat of the round has it next to three others and computes the four together, which changes the last bits, and that result stays in the cache.
 - **The answer to the full context is that of the reference**, bit for bit. For this the ordered reference got the same prompt under the same conditions, alone and with nothing in the cache (`p8-soak-ref-full`).
 - **GPU memory** stays at 21,238 MiB per card from the second round to the end, with the full context, too.
-- **Open files and threads** do not grow: 151 files, 38 to 86 threads.
+- **Open files and threads** do not grow: 151 or 152 files, 38 to 86 threads.
+- **Host memory grows and then stops.** In this run the highest value of a round went from 3,996 to 4,413 MiB, in steps that came with the images. A second run settles whether that ends: `p8-soak-images`, with nothing but the 37 short chats with images, 72 rounds and 2,664 requests in 45 minutes. All processes together have 3,825 MiB in the first round, about 4,500 after 18 and 4,590 after 40; from there to the end it is the same value, with peaks of 60 MiB. It is no leak. The reference has 9,966 MiB in the benchmark. The answers are the same from the second round on here, too.
 
 ## 19. Speed
 
