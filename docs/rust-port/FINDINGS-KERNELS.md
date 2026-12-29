@@ -180,6 +180,8 @@ Qwen4 does not repeat itself in the three long texts: above 2,048 tokens the ori
 - *Apart* at most 0.075 for Qwen4 and 0.035 for Muse Glimmer. That is the largest distance between two valid variants plus a tenth.
 - *Worse* plus two standard errors at most 0.003 nats per token, which is 0.3 % in perplexity. Every pair above keeps this in both directions.
 
+**Cross-check, does the test notice a real loss?** The same weights with an NVFP4 KV cache, 4 bit instead of 8: 0.0936 apart, 95.0 % the same likeliest token, −0.0010 ± 0.0012 worse. The distance is over its limit, the mean is not. So the distance is the sharper of the two; the mean finds only a loss that all texts share.
+
 ### 2.3 GSM8K
 
 `gsm8k.py` puts the 1,319 test questions to a server, one at a time and greedy, with as little thinking as the model allows.
@@ -235,3 +237,15 @@ FlashInfer's attention kernel comes in two forms. The plain one gives every quer
 | First token at 4K and 32K | 2.56 s, 22.3 s | 2.56 s, 22.3 s |
 
 So M1 makes the decode 1.06 times as fast at 4K and 32K. It saves 1.6 to 1.7 ms per step; section 1.6 allowed 2.0 ms at most. With a short context there is less to split and less to gain.
+
+**GSM8K** (test 3), 1,319 questions in `fast`, against the original's kernels:
+
+| | Original | M1 |
+|---|---:|---:|
+| Right answers | 1,277 (96.82 %) | 1,278 (96.89 %) |
+| Accepted drafts per step, of 7 | 4.242 | 4.243 |
+| Time per step, short contexts | 27.05 ms | 26.81 ms |
+
+1,307 of 1,319 answers are the same token by token. One question changes sides, in favor of M1. The others differ because another number of accepted drafts gives the text model steps of another size, which it rounds differently. Test 2 does not apply: M1 changes the drafts, not the probabilities of the text model.
+
+**Result:** M1 keeps all limits that apply to it and makes the decode faster. It stays behind `--new-kernels draft-attention` until the acceptance of this phase.
