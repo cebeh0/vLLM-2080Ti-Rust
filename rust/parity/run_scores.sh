@@ -18,6 +18,8 @@
 #   RUSTPORT_REF_DRAFT  1 loads the draft model: the steps then read eight tokens
 #                       and not one. The drafts are the text's own tokens
 #   RUSTPORT_SERVER_AOT the port's kernels (default: see aot_dir in port.sh)
+#   RUSTPORT_NEW_KERNELS
+#                       the new kernels to use (--new-kernels; default: none)
 set -euo pipefail
 RUN=$1 TEXTS=$(realpath "$2")
 shift 2
@@ -40,10 +42,11 @@ if [[ ${RUSTPORT_REF_DRAFT:-0} == 1 ]]; then
   export RUSTPORT_MODEL_DIR_DRAFT=$DRAFT_MODEL
   DRAFT=(--draft-model-dir "$DRAFT_MODEL")
 fi
+[[ -z ${RUSTPORT_NEW_KERNELS:-} ]] || DRAFT+=(--new-kernels "$RUSTPORT_NEW_KERNELS")
 wait_free_gpus
 {
   echo "run=$RUN route=$ROUTE mode=${RUSTPORT_REF_MODE:-safe} draft=${RUSTPORT_REF_DRAFT:-0} args=$*"
-  echo "kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}") texts=$(sha256sum <"$TEXTS")"
+  echo "kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}") new=${RUSTPORT_NEW_KERNELS:-none} texts=$(sha256sum <"$TEXTS")"
 } | tee "$OUT.log"
 # port_cargo ends in exec.
 (port_cargo run --release -p vllm-runner --bin rustport-score -- --route "$ROUTE" --mode "${RUSTPORT_REF_MODE:-safe}" \

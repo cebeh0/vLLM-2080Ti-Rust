@@ -31,6 +31,8 @@
 #   RUSTPORT_ROUTE      route of routes.sh (default fp8kv1x)
 #   RUSTPORT_REF_MODE   safe (default), normal, fast or aggressive
 #   RUSTPORT_REF_DRAFT  1 runs the profile's DFlash2 draft
+#   RUSTPORT_NEW_KERNELS
+#                       the port's own GPU kernels to use, none, all or names
 #   RUSTPORT_ALLOW_TIGHT_KV
 #                       1 starts a route whose KV cache cannot hold all its
 #                       requests at full length, too (allow_tight_kv.sh)
@@ -130,8 +132,9 @@ fi
 [[ -n $PIDS ]] || { echo "found no process of the server" >&2; exit 6; }
 awk -v a="$start" -v b="$up" -v route="$ROUTE" -v side="$SIDE" -v mode="$MODE" \
   -v draft="${RUSTPORT_REF_DRAFT:-0}" -v cold="${RUSTPORT_COLD:-0}" -v pids="$PIDS" \
-  'BEGIN { printf "{\"route\": \"%s\", \"side\": \"%s\", \"mode\": \"%s\", \"draft\": %s, \"cold\": %s, \"health_s\": %.1f, \"processes\": %d}\n",
-           route, side, mode, draft, cold, b - a, gsub(/;/, "", pids) }' >"$OUT/bench.json"
+  -v kernels="${RUSTPORT_NEW_KERNELS:-none}" \
+  'BEGIN { printf "{\"route\": \"%s\", \"side\": \"%s\", \"mode\": \"%s\", \"draft\": %s, \"kernels\": \"%s\", \"cold\": %s, \"health_s\": %.1f, \"processes\": %d}\n",
+           route, side, mode, draft, kernels, cold, b - a, gsub(/;/, "", pids) }' >"$OUT/bench.json"
 cat "$OUT/bench.json"
 
 RC=0

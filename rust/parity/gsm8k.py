@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""Puts the test questions of GSM8K to a running server, one after the other and
-greedy (Phase 9, building block 2; run_http.sh, step g). The questions are
-test.jsonl of github.com/openai/grade-school-math (MIT). Per question one line
-with the answer's text and tokens, its number and whether it is right.
-quality.py compares two such runs.
+"""Puts the test questions of GSM8K to a running server, greedy and one after the
+other, with --at-once several at a time (Phase 9, building block 2;
+run_http.sh, step g). The questions are test.jsonl of
+github.com/openai/grade-school-math (MIT). Per question one line with the
+answer's text and tokens, its number and whether it is right. quality.py
+compares two such runs.
 
 RUSTPORT_CHAT_KWARGS adds chat template arguments as in reference.py,
 RUSTPORT_QUIET_KWARGS those with which the model thinks as little as it can
@@ -18,6 +19,7 @@ import os
 import re
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 QUESTIONS_SHA256 = "3730d312f6e3440559ace48831e51066acaca737f6eabec99bccb9e4b3c39d14"
@@ -57,6 +59,7 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--max-tokens", type=int, default=2048)
     p.add_argument("--first", type=int, help="only the first so many questions")
+    p.add_argument("--at-once", type=int, default=1, help="so many questions at a time")
     a = p.parse_args()
     with open(a.questions, "rb") as f:
         data = f.read()
@@ -67,10 +70,10 @@ def main():
     kwargs |= json.loads(os.environ.get("RUSTPORT_QUIET_KWARGS") or '{"enable_thinking": false}')
     right = tokens = 0
     start = time.monotonic()
-    with open(a.out, "x", encoding="utf-8") as out:
-        for i, q in enumerate(questions):
+    with open(a.out, "x", encoding="utf-8") as out, ThreadPoolExecutor(a.at_once) as pool:
+        answers = pool.map(lambda q: ask(a, q["question"], kwargs), questions)
+        for i, (q, got) in enumerate(zip(questions, answers)):
             expected = number(q["answer"].rsplit("####", 1)[1].strip())
-            got = ask(a, q["question"], kwargs)
             choice = got["choices"][0]
             text = choice["message"].get("content") or ""
             found = result(text) if choice["finish_reason"] == "stop" else None

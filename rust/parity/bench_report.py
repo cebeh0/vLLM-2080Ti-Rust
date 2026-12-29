@@ -4,11 +4,12 @@
 """Markdown tables of the runs of run_bench.sh (Phase 5, building block 15;
 Phase 6, building block 18).
 
-Runs of the same route, side, mode and draft setting count as repeats: their
-samples are pooled. A cell shows the median and, with several samples, the
+Runs of the same route, side, mode, draft setting and choice of the port's own
+GPU kernels count as repeats: their samples are pooled. A cell shows the median and, with several samples, the
 range. Where port and reference ran the same setting, a table under the launcher's
 test gives the port's median over the reference's and marks where it misses a
-target of docs/rust-port/PHASE-PLAN.md. Runs with a cold start
+target of docs/rust-port/PHASE-PLAN.md. Another one compares runs with the port's
+own GPU kernels to those with the original's. Runs with a cold start
 (RUSTPORT_COLD=1) only count for the time of the start. A failed request, a
 text that does not continue the prompt's pattern or a run without the
 launcher's four samples ends the report with an error. An answer that does not
@@ -108,11 +109,12 @@ def read_run(path: Path) -> dict:
 
 
 def name_of(key: tuple) -> str:
-    _, side, mode, draft = key
+    _, side, mode, draft, kernels = key
     # The port's runs of Phase 5 name no mode: safe was the only one.
     if side == "port" and mode == "port":
         return "Port"
-    return f"{SIDES[side]} `{mode}`" + (" with DFlash2" if draft else "")
+    name = f"{SIDES[side]} `{mode}`" + (" with DFlash2" if draft else "")
+    return name + {"none": "", "all": ", new kernels"}.get(kernels, f", {kernels}")
 
 
 def samples(runs: list[dict]) -> dict[str, list[float]]:
@@ -141,11 +143,12 @@ def resident(run: dict) -> float:
 def against_targets(groups: dict[tuple, list[dict]]) -> None:
     """The port's medians over the reference's, next to the targets."""
     rows = []
-    for (route, side, mode, draft), runs in groups.items():
-        reference = groups.get((route, "reference", mode, draft))
+    for key, runs in groups.items():
+        route, side, mode, draft, _ = key
+        reference = groups.get((route, "reference", mode, draft, "none"))
         if side == "reference" or not reference:
             continue
-        row = [route, name_of((route, side, mode, draft))]
+        row = [route, name_of(key)]
         ours, theirs = samples(runs), samples(reference)
         for name, (at_least, bound) in TARGETS.items():
             if not ours[name] or not theirs[name]:
@@ -165,6 +168,22 @@ def against_targets(groups: dict[tuple, list[dict]]) -> None:
             + ". The throughput counts in `fast`.\n")
 
 
+def against_original_kernels(groups: dict[tuple, list[dict]]) -> None:
+    """The medians with the port's own kernels over those with the original's."""
+    rows = []
+    for key, runs in groups.items():
+        before = groups.get((*key[:4], "none"))
+        if key[4] == "none" or not before:
+            continue
+        ours, theirs = samples(runs), samples(before)
+        medians = [(ours[name], theirs[name]) for name in TARGETS]
+        rows.append([key[0], name_of(key)] + [
+            f"{statistics.median(a) / statistics.median(b):.3f}" if a and b else "–" for a, b in medians])
+    if rows:
+        print("Median with new kernels divided by that with the original's:\n")
+        table(["Route", "Side", *TARGETS], rows)
+
+
 def table(head: list[str], rows: list[list[str]]) -> None:
     print("| " + " | ".join(head) + " |")
     print("|---|---|" + "---:|" * (len(head) - 2))
@@ -179,7 +198,8 @@ def main() -> None:
     for arg in sys.argv[1:]:
         run = read_run(Path(arg))
         into = cold if run.get("cold") else groups
-        into.setdefault((run["route"], run["side"], run["mode"], run["draft"]), []).append(run)
+        key = (run["route"], run["side"], run["mode"], run["draft"], run.get("kernels", "none"))
+        into.setdefault(key, []).append(run)
     if not groups and not cold:
         raise SystemExit(__doc__)
 
@@ -197,6 +217,7 @@ def main() -> None:
         ],
     )
     against_targets(groups)
+    against_original_kernels(groups)
     if cold:
         print("Cold start (s):\n")
         table(["Route", "Side", "Runs", "Start to /health"],

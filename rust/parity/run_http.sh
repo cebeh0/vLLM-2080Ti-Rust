@@ -29,7 +29,8 @@
 #   g. gsm8k.py, the 1,319 test questions of GSM8K (Phase 9): the quality test
 #      of new kernels. Compare two runs with quality.py. It needs the questions
 #      in RUSTPORT_GSM8K, of which it asks the first RUSTPORT_GSM8K_FIRST
-#      if that is set                      gsm8k.jsonl, dashboard.json (port)
+#      if that is set, RUSTPORT_GSM8K_AT_ONCE at a time (default 1)
+#                                          gsm8k.jsonl, dashboard.json (port)
 # The steps run in this order. With drafts every record of a single request
 # holds the accepted drafts of each of its steps.
 # After each step it keeps the /metrics page (metrics-<step>.txt). Writes
@@ -184,7 +185,8 @@ if [[ $STEPS == *9* ]]; then
 fi
 if [[ $STEPS == *g* ]]; then
   client "$OUT" gsm8k.py --out "$OUT/gsm8k.jsonl" --questions "$OUT/questions.jsonl" \
-    ${RUSTPORT_GSM8K_FIRST:+--first "$RUSTPORT_GSM8K_FIRST"} 2>&1 | tee "$OUT/client-g.log"
+    ${RUSTPORT_GSM8K_FIRST:+--first "$RUSTPORT_GSM8K_FIRST"} \
+    ${RUSTPORT_GSM8K_AT_ONCE:+--at-once "$RUSTPORT_GSM8K_AT_ONCE"} 2>&1 | tee "$OUT/client-g.log"
   metrics gsm8k
   # Also without --disable-log-stats: the steps and their drafts.
   [[ $SIDE != port ]] || curl -fsS http://127.0.0.1:8000/dashboard/data -o "$OUT/dashboard.json"
