@@ -176,7 +176,7 @@ Proposed on 2026-12-28, not decided. Every new release of weicj's fork is looked
 
 ### Later – new GPU kernels
 
-Agreed on 2026-12-27 as a phase of its own, after the basic version of Muse Glimmer 1.5 30B. Not started; it gets its own plan. Until then the rule of the assignment applies: the kernels stay those of the reference.
+Agreed on 2026-12-27 as a phase of its own, after the basic version of Muse Glimmer 1.5 30B. The plan is in [PLAN-KERNELS.md](PLAN-KERNELS.md), a draft of 2026-12-29 that is not approved yet; nothing of it is started. This section holds what was agreed and read before it. Until then the rule of the assignment applies: the kernels stay those of the reference.
 
 **What is to be expected for Qwen4** (1×1M in `fast`, computed from the trace `r2-trace-fast` of Phase 0, not measured with new kernels):
 
@@ -205,7 +205,7 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 
 - It supports SM75 with driver 580. Its catalog has the matrix instructions that Turing knows: FP16 `m16n8k8`, INT8 `m8n8k16`, INT4 `m8n8k32`. The overview in its book names the FP16 instruction `m16n8k16` for Turing, too; the source requires SM80 for it.
 - The source marks the FP16 instructions for `m16n8k8` as not yet executed on a card (`runtime_validation = "unexecuted"`), and there are no measurements on Turing.
-- It calls itself an early-stage research project. It pins Rust 1.99.1 with a compiler backend of its own and needs the CUDA Toolkit 13 and Clang 21, so it can only be a build tool next to the port's toolchain. The downloads need an approval.
+- It calls itself an early-stage research project. It pins Rust 1.99.1 with a compiler backend of its own and needs the CUDA Toolkit 13 and Clang 21, so it can only be a build tool next to the port's toolchain. The toolkit is already in the build image (13.0.88, looked up on 2026-12-29); the other downloads need an approval.
 - The other half, cutile-rs, requires SM80 and is of no use here.
 
 **Projects to learn from.** All three were found on 2026-12-29 and only read, in part; nothing was built or measured.
