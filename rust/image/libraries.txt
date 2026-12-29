@@ -2,7 +2,8 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
-# The libraries that rustport-server maps on the six routes, apart from its own
+# The libraries that rustport-server maps on the six routes of Qwen4 (that of Muse
+# needs no others, FINDINGS-MUSE.md, section 17), apart from its own
 # and those of the NVIDIA driver, which the container gets from the host. Read
 # from /proc/PID/maps of both ranks with text, sampling, images and drafts
 # (docs/rust-port/FINDINGS-PHASE7.md, section 7). collect.py takes these files and

@@ -226,21 +226,29 @@ The schedule is equal in all 9,202 steps and the drafts are equal in all 9,198 s
 
 ## 16. Over HTTP
 
-Whole servers with drafts, images and prefix caching on, the same requests to both sides, the reference with the ordered kernels (section 3), 41,000 KV blocks on both sides. The reference runs once in `fast`, which stands for `normal` and `aggressive` too (section 1).
+Whole servers with drafts, images and prefix caching on, the same requests to both sides, the reference with the ordered kernels (section 3), 41,000 KV blocks on both sides. The reference runs once in `fast`, which stands for `normal` and `aggressive` too (section 1), and once in `safe`.
 
-| Step | `fast` | `normal` | `aggressive` |
-|---|---:|---:|---:|
-| Texts | 50 prompts, 13,248 tokens | 29, 9,856 | 29, 9,856 |
-| The same texts again, from the prefix cache | 48 prompts, 12,864 tokens | – | – |
-| Sampling with a seed | 20 prompts, 6,565 tokens | 20, 6,565 | 20, 6,565 |
-| Chats with images | 57 chats, 3,088 tokens | 35, 1,768 | 35, 1,768 |
-| The same chats again | 57 chats, 3,088 tokens | – | – |
-| Single requests: streams, tools, reasoning, errors | 61 | 61 | 61 |
-| Single requests with images | 27 | 27 | 27 |
+| Step | `fast` and `safe`, each | `normal` and `aggressive`, each |
+|---|---:|---:|
+| Texts | 50 prompts, 13,248 tokens | 29, 9,856 |
+| The same texts again, from the prefix cache | 48 prompts, 12,864 tokens | – |
+| Sampling with a seed | 20 prompts, 6,565 tokens | 20, 6,565 |
+| Chats with images | 57 chats, 3,088 tokens | 35, 1,768 |
+| The same chats again | 57 chats, 3,088 tokens | – |
+| Single requests: streams, tools, reasoning, errors | 61 | 61 |
+| Single requests with images | 27 | 27 |
 
-**All of it is bitwise equal:** every token, every top-20 log probability and every accepted draft (9,723 of 25,256 in the texts of `fast`). The longest text has 256,155 tokens. In `fast` the requests of the original's launcher after a start (smoke request, 4,096/128 and 32,768/512) go through on both sides.
+**All of it is bitwise equal:** every token, every top-20 log probability and every accepted draft (9,723 of 25,256 in the texts of `fast`, 9,736 of 25,200 in `safe`). In `safe`, where the servers count, the 20 counters of the engine are equal after every step, too. The longest text has 256,155 tokens. In `fast` and `safe` the requests of the original's launcher after a start (smoke request, 4,096/128 and 32,768/512) go through on both sides.
 
 A first round found two differences outside the tokens. Both are corrected, each with a test:
 
 - **Usage of images.** The reference counts an image with the two tokens that frame it, the port counted the embeddings only.
 - **`thinking_token_budget`.** The reference refuses it for Muse with status 400, because its reasoning parser names no start and end of the reasoning. The port accepted it.
+
+## 17. Launcher and runtime image
+
+The same requests to the server as a user starts it: `rustport-launcher` with the profile in `fast`, the runtime image without Python, the KV cache as large as the server measures it (41,093 blocks, 2,511,021 tokens). Compared with the recording of section 16.
+
+- **Equal bit for bit:** 49 of 50 texts, the same texts from the cache, sampling, both passes with images and all 61 and 27 single requests.
+- **The first text differs, and has to.** After a start the launcher sends a short test chat. With the date of that day its first 149 tokens are those of the first text, so 128 of them came from the prefix cache, while the recorded server computed the whole prompt. A prompt that comes from the cache is computed in other pieces, which changes the last bits. The answer is bit for bit the one the reference gives to this prompt when it comes from the cache.
+- **The image has all libraries that Muse needs.** Both processes together load 46 files of the image, 3 of the driver and 77 kernels, and nothing that is not on the list (`image/check.py`). The list is that of Qwen4, unchanged.
