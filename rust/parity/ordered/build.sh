@@ -4,7 +4,9 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
 # Builds the image of RUSTPORT_REF_ORDERED=1 (routes.sh) from the reference's
-# image and the patch in a checkout of the fork (Dockerfile). For tests only.
+# image and the patch in a checkout of the fork (Dockerfile). It is what Muse
+# Glimmer is compared with, and image/kernels.sh builds the kernels of its route
+# from it (docs/rust-port/FINDINGS-MUSE.md, sections 3 and 19).
 #
 # Usage: build.sh <fork checkout, v0.3.8> [reference image]
 set -euo pipefail
