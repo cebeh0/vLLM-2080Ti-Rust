@@ -155,7 +155,7 @@ Plan of 2026-12-28, approved the same day: [PLAN-MUSE.md](PLAN-MUSE.md). One rou
 
 Agreed on 2026-12-28, done on 2026-12-29: [`rust/setup.sh`](../../rust/setup.sh), described in [`rust/README.md`](../../rust/README.md#setup-in-one-line). It asks for the model and its directories and then starts the server with the launcher's defaults, so the launcher does not ask again. It offers the profiles of the two NVFP4 checkpoints that start on two 2080 Ti: 1×1M, 2×524K and 3×300K for Qwen4, and the one of Muse Glimmer. INT4 and NVFP4 KV stay with the steps by hand. There is still no ready-made image of the port, because it would hold NVIDIA's libraries.
 
-Tried on ki-rig, piped like `curl | bash`, with the repository from a local copy, the checkpoints already there and the build caches of Docker in place:
+Tried on ki-rig, piped like `curl | bash`, but for the published line with the repository from a local copy, the checkpoints already there and the build caches of Docker in place:
 
 | Run | Result |
 |---|---|
@@ -163,11 +163,12 @@ Tried on ki-rig, piped like `curl | bash`, with the repository from a local copy
 | Qwen4 1×1M, empty directory, the image weicj publishes, own Rust and CMake, draft model downloaded | first try stopped at the kernels, see below; the second one went on and the server ran after 10:16 min |
 | The same again while the server runs | 2 s, builds nothing, says that a server is running |
 | Muse Glimmer on top, with the image weicj publishes | server runs after 2:48 min, the image holds both routes |
+| The published line with its address on GitHub, Muse Glimmer, empty directory, the image built here | server runs after 5:31 min |
 | Downloads: continued, damaged, wrong checksum | go on, are loaded again, are refused |
 
-**Found on the way:** with any other build of the reference image than the one on ki-rig, `kernels.sh` refused its own kernels, because ptxas writes the dates of the source files into them ([FINDINGS-PHASE1](FINDINGS-PHASE1.md) §7). The version published on 2026-12-28 has this error: its quick start works only with the image from the test machine. All machine code is the same, and the comparison now leaves the dates out.
+**Found on the way:** with any other build of the reference image than the one on ki-rig, `kernels.sh` refused its own kernels, because ptxas writes the dates of the source files into them ([FINDINGS-PHASE1](FINDINGS-PHASE1.md) §7). The version published on 2026-12-28 had this error until the push of 2026-12-29: its quick start worked only with the image from the test machine. All machine code is the same, and the comparison now leaves the dates out.
 
-Not tried: a machine without Docker images (the whole 10 GB), the download of a whole checkpoint, another distribution, the line with the address on GitHub (it works only after the push).
+Not tried: a machine without Docker images (the whole 10 GB), the download of a whole checkpoint, another distribution.
 
 ### Later – new releases of the original
 
