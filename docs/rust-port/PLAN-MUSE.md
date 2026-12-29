@@ -9,7 +9,7 @@ As of: 2026-12-28. **Approved on 2026-12-28 with all five proposals of section 8
 - the two checkpoints on ki-rig, their headers and configuration, and the log of one start with them on 2026-12-24;
 - the port at `dca3cdeeb3`.
 
-**State on 2026-12-29:** all twelve building blocks are done. The evidence for the criteria of section 5 is in [FINDINGS-MUSE.md](FINDINGS-MUSE.md) §22. This page is the plan as it was approved; what turned out differently is in the findings.
+**State:** completed and accepted by the user on 2026-12-29, all twelve building blocks are done. The evidence for the criteria of section 5 is in [FINDINGS-MUSE.md](FINDINGS-MUSE.md) §22. This page is the plan as it was approved; what turned out differently is in the findings.
 
 Whatever is only inferred is marked "inferred". Speeds of the fork are the fork's own numbers from 2 × T10. When the plan was written, this project had no measurement for Muse.
 

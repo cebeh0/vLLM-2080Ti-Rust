@@ -367,7 +367,7 @@ If the port is one more sample like the others, it is the farthest from the rest
 
 ## 22. Acceptance
 
-Put before the user on 2026-12-29. The criteria from [PLAN-MUSE](PLAN-MUSE.md) §5 against the evidence:
+The user accepted Phase 8 on 2026-12-29, knowing the values below and what remains open. The criteria from [PLAN-MUSE](PLAN-MUSE.md) §5 against the evidence:
 
 | Criterion | Result | Evidence |
 |---|---|---|
