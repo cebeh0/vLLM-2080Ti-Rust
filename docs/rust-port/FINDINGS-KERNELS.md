@@ -220,6 +220,8 @@ Building block 3, 2026-12-29, card 0 of ki-rig at 260 W. One kernel, the same al
 
 **The new kernel against cuBLAS** (8 rows, C++): 1.4 × for the routing, 1.5 × for the shared expert, 1.13 × for the way up in a hyperconnection, 1.05 × or less for the others. So most of the gain has to come from fusing kernels, as section 1.6 assumes, and not from the product alone. AmaFloat's `df_gemv` is slower than cuBLAS at every size on these cards. attention.rs has no product of this kind; its `moe_gemm.cu` works per expert.
 
+**Decision,** by the user on 2026-12-29: the new kernels are written in CUDA C++. The Rust compiler for the cards and its image are deleted again, as planned; the trial's sources stay in the repository.
+
 ## 4. M1: the draft attention of Muse Glimmer in its split form
 
 FlashInfer's attention kernel comes in two forms. The plain one gives every query tile to one block, which walks through all keys alone. The split one gives the keys of a tile to several blocks and adds their sums up in a second kernel. The original rules the split form out for a draft model that attends in both directions, so the five layers of Muse's draft model run on 12 blocks of a card with 68 cores. M1 builds the split form for this model: tiles of 16, 16 segments, 192 blocks. The code for the card is FlashInfer's, unchanged.
