@@ -1,0 +1,6 @@
+# https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/162f0a55c9d0649a91eaf7d4514df15f6c5c95c8
+git:a6344aac8c09253b3b630fb776ae94478aa0275b 1519 .gitattributes
+git:b2daeb1fd1a7ba4cd3949be7a999338747fe97ee 2072 config.json
+git:df4616bf5a65f2316776e03518f2a2f56b6b5b31 3950 README.md
+git:1c378baa9a808a6b8bf85301a1d9ca2cc0565281 11539 LICENSE
+sha256:50dd263ecee4e8e8ec26c1a7c3d3b9630450305483c35cad2f4b60cb7ad3dc9d 790326352 model.safetensors

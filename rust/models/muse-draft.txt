@@ -1,0 +1,9 @@
+# https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/resolve/29586efd3008f8df8f0c6fd573ec283e3cd85e43
+git:2d7e1a2a31aad8745891337fcd314782b3398ff3 333 hf_quant_config.json
+git:7661cf79ca49ff3ffb973c0d9027e5bad9f75601 1473 config.json
+git:a6344aac8c09253b3b630fb776ae94478aa0275b 1519 .gitattributes
+git:10bbe6ff834157c48f0edfefa68ce29a50a95e88 5238 USAGE_POLICY.md
+git:bc0f1857be5f092c8401b8ca1c2acdaefb37b6e1 9831 model.safetensors.index.json
+git:d645695673349e3947e8e5ae42332d0ac3164cd7 11358 LICENSE
+git:88862d6aebffc65630666e161fd7dcdcf2dd159e 17584 README.md
+sha256:afc273ea55477d3a64e32082ad3b06f4b55004146d4f7e96e4f990eef0a07cfe 1870223840 model.safetensors

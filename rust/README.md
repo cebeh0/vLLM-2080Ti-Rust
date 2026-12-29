@@ -74,8 +74,8 @@ The second model takes the same steps, with other files:
 - **A second reference image.** The libraries of both models come from the image above. The kernels of Muse are built with the original's release `v0.3.8`, in an image with one more of its own patches, so that the same request gives the same answer every time ([FINDINGS-MUSE](../docs/rust-port/FINDINGS-MUSE.md) §2 and §3). In a checkout of the tag `v0.3.8`, here in `../vllm-0.3.8`:
 
   ```bash
-  (cd ../vllm-0.3.8 && ./build.sh)                 # vllm-2080ti:0.3.8-vllm0.34.0
-  rust/parity/ordered/build.sh ../vllm-0.3.8       # vllm-2080ti-ordered:0.3.8-vllm0.34.0
+  (cd ../vllm-0.3.8 && ./build.sh)    # vllm-2080ti:0.3.8-vllm0.34.0
+  rust/parity/ordered/build.sh        # vllm-2080ti-ordered:0.3.8-vllm0.34.0
   ```
 
 - **The checkpoint,** 17 GB. Measured is [Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored), an edited version of Meta's [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), which starts and gave the same answers as the original in a short test ([FINDINGS-MUSE](../docs/rust-port/FINDINGS-MUSE.md) §23).

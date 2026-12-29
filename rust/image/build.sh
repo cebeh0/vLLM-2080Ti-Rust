@@ -67,6 +67,8 @@ docker run --rm --network none --user "$(id -u):$(id -g)" \
 docker build --network none -t "rustport:$version" -f "$here/Dockerfile" \
     --label org.opencontainers.image.title=rustport \
     --label org.opencontainers.image.version="$version" \
+    --label rustport.routes="${packed[*]}" \
+    --label rustport.revision="$(git -C "$repo" describe --always --abbrev=40 --exclude '*' --dirty 2>/dev/null || echo unknown)" \
     --label rustport.reference-image="$reference" \
     --label rustport.reference-image-id="$(docker image inspect --format '{{.Id}}' "$reference")" \
     "$out"
