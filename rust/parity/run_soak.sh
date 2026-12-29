@@ -9,10 +9,11 @@
 # KV cache is as large as the profile makes it. No measurement of speed.
 #
 # Usage: run_soak.sh <reference|port|launcher> <run-name> <minutes> [engine-run]
-#   engine-run  a run of run_engine.sh with the load long: its longest request
-#               comes at the end, on the server that has worked for so long, and
-#               the answer must be the recorded one
+#   engine-run  a run of run_engine.sh with the load long: its longest prompt
+#               comes at the end, on the server that has worked for so long. To
+#               compare the answer, give the other side the same with 0 minutes
 # RUSTPORT_ROUTE, RUSTPORT_REF_MODE, RUSTPORT_REF_DRAFT as for run_http.sh.
+# RUSTPORT_SOAK_LONGEST: longest prompt in tokens, 0 for chats with images only (default 50000)
 # Writes $RUSTPORT_BASE/parity/<run>/; print it with soak.py --report.
 set -euo pipefail
 SIDE=$1 RUN=$2 MINUTES=$3 FULL=${4:-}
@@ -68,7 +69,8 @@ esac
 memory >"$OUT/memory.csv" &
 SAMPLER=$!
 RC=0
-client "$OUT" soak.py --out "$OUT/rounds.jsonl" --minutes "$MINUTES" "${FULL_ARGS[@]}" 2>&1 |
+client "$OUT" soak.py --out "$OUT/rounds.jsonl" --minutes "$MINUTES" \
+  --longest "${RUSTPORT_SOAK_LONGEST:-50000}" "${FULL_ARGS[@]}" 2>&1 |
   tee "$OUT/client.log" || RC=$?
 kill "$SAMPLER"
 SAMPLER=
