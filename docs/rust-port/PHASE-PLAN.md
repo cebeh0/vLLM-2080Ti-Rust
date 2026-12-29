@@ -211,6 +211,12 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 - Its speeds are from newer cards and say nothing about the 2080 Ti.
 - Code that is taken over keeps its origin and license note.
 
+**More from the draft model of Muse Glimmer.** Proposed on 2026-12-29, not decided. The idea comes from [glimmer-rs-5090](https://github.com/jbrower95/glimmer-rs-5090), a Rust and CUDA server for this one model on one RTX 5090, named by the user. It names no license, so no code can be taken from it, and its kernels need instructions that only the newest cards have. What does not depend on the card is how it uses the draft model:
+
+- **Longer drafts.** The draft model of Muse Glimmer is made for blocks of 16, that is up to 15 drafts per step. The original sets 7 on every DFlash2 route, and so does the port; the draft model of Qwen4 cannot do more. Counted in the reference's recordings (`fast`, 50 texts, greedy): 19 % of the steps accept all seven drafts, and only there more of them can help. At best that saves 12 % of the steps, 25 % for the group with the longest runs and 7 % with sampling, while every step gets more expensive. Texts that repeat, like the benchmark's, would gain more.
+- **A tree instead of a chain.** 45 % of the steps accept one draft or none. There glimmer-rs-5090 lets the model check several alternatives at once, 31 guesses in one step up to 32,768 tokens of context. This aims at the most frequent case, but it needs an attention kernel in which every row sees only its own branch. The gain is not estimated.
+- Both change the shape of a step and with it the rounding, so the answers are no longer bitwise those of the reference. Its speeds are from an RTX 5090 and say nothing about the 2080 Ti.
+
 **Conditions:**
 
 - Every kernel needs the user's approval before it is written.
