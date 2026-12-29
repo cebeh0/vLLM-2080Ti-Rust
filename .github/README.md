@@ -5,7 +5,7 @@
   <img src="assets/hero.svg" width="100%" alt="vLLM 2080 Ti Rust: large language models on two RTX 2080 Ti">
 </p>
 
-A server for large language models in Rust, for two RTX 2080 Ti with 22 GB each. It runs **Qwen4-35B-A3B** with text and images, up to 1 048 576 tokens of context and an OpenAI-compatible API, and needs no Python at run time.
+A server for large language models in Rust, for two RTX 2080 Ti with 22 GB each. It runs **Qwen4-35B-A3B** and **Muse Glimmer 1.5 30B** with text and images, up to 1 048 576 tokens of context and an OpenAI-compatible API, and needs no Python at run time.
 
 <p align="center">
   <a href="#speed">Speed</a> ·
@@ -21,18 +21,18 @@ It is a port of **[vLLM 2080 Ti Definitive Edition](https://github.com/weicj/vLL
 
 ## Speed
 
-In `fast`, the quickest mode, the port is as quick as the original. `normal` records only parts of the work as GPU graphs and `safe` nothing. There the original starts the kernels one by one from Python and the cards wait for it, so the port is ahead.
+In `fast`, the quickest mode, the port is as quick as the original. `normal` records only parts of the work as GPU graphs and `safe` nothing. There the original starts the kernels one by one from Python and the cards wait for it, so the port is ahead. For Muse Glimmer `normal` and `aggressive` are the same as `fast`.
 
 <p><picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/speed-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="assets/speed-narrow-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-  <img src="assets/speed-light.svg" width="100%" alt="Bar chart of port and original in four modes. Decode in tokens per second: fast 412 and 412, aggressive 404 and 407, normal 406 and 296, safe 308 and 92. Prefill is the same on both sides, about 6 190 in fast and 3 430 in the other modes.">
+  <img src="assets/speed-light.svg" width="100%" alt="Bar chart of port and original. Decode of Qwen4-35B-A3B in tokens per second: fast 412 and 412, aggressive 404 and 407, normal 406 and 296, safe 308 and 92. Decode of Muse Glimmer 1.5 30B: fast 265 and 255, safe 263 and 134. Prefill is the same on both sides: for Qwen4 about 6 190 in fast and 3 430 in the other modes, for Muse about 1 600.">
 </picture></p>
 
 **Real chats are slower than this chart, on the original too.** The draft model guesses the next seven tokens, and every right guess saves a step. The benchmark's prompts repeat a short text, so nearly every guess is right. In the chats on the [status page](#status-page) below it was about one in four, and the server wrote 100 to 200 tokens per second.
 
-Less work for the CPU also shows around the kernels, here in `fast`:
+Less work for the CPU also shows around the kernels, here with Qwen4 in `fast`:
 
 <p><picture>
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/around-narrow-dark.svg">
@@ -41,14 +41,16 @@ Less work for the CPU also shows around the kernels, here in `fast`:
   <img src="assets/around-light.svg" width="100%" alt="Port and original: start 20 and 80 seconds, first token after a prompt of 128 tokens 36 and 97 milliseconds, CPU time per token 0.5 and 7.1 milliseconds, RAM 3.6 and 9.2 GiB.">
 </picture></p>
 
-**The output stays the same.** Up to 2 048 tokens of context the port gives the same tokens as the original, bit for bit, with NVFP4 weights and greedy sampling or a seed. Above that, and with INT4, the original does not repeat itself exactly; there the port stays within the original's own spread.
+**The output stays the same.** Up to 2 048 tokens of context the port gives the same tokens as the original, bit for bit, with NVFP4 weights and greedy sampling or a seed. Above that, and with INT4, the original does not repeat itself exactly; there the port stays within the original's own spread. With Muse Glimmer the original does not repeat itself at any length. The port uses kernels with one more of the original's patches, which fixes that, and gives the same tokens as the original with this patch, up to the full context. Compared with the unpatched original it stays within that one's own spread.
 
 <details>
 <summary><b>All numbers, and how they were measured</b></summary>
 
 <br>
 
-Tokens per second, port / original, one request at a time:
+Tokens per second, port / original, one request at a time.
+
+**Qwen4-35B-A3B:**
 
 | Mode | Prefill 4 096 tokens | Decode 128 tokens | Prefill 32 768 tokens | Decode 512 tokens |
 |---|---:|---:|---:|---:|
@@ -57,24 +59,31 @@ Tokens per second, port / original, one request at a time:
 | `normal` | 3 426 / 3 437 | 405.6 / 296.3 | 3 347 / 3 364 | 397.8 / 301.6 |
 | `safe` | 3 420 / 3 439 | 307.9 / 91.8 | 3 357 / 3 360 | 314.1 / 91.8 |
 
-Around the kernels, `fast`:
+**Muse Glimmer 1.5 30B:**
 
-| | Port | Original |
+| Mode | Prefill 4 096 tokens | Decode 128 tokens | Prefill 32 768 tokens | Decode 512 tokens |
+|---|---:|---:|---:|---:|
+| `fast` | 1 593 / 1 598 | 265.2 / 254.6 | 1 492 / 1 498 | 273.0 / 262.5 |
+| `safe` | 1 596 / 1 599 | 262.9 / 133.6 | 1 493 / 1 498 | 270.5 / 135.9 |
+
+Around the kernels, `fast`, port / original:
+
+| | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---:|---:|
-| Start with a warm page cache | 20 s | 80 s |
-| First token, prompt of 128 tokens | 36 ms | 97 ms |
-| First token, prompt of 4 096 tokens | 618 ms | 622 ms |
-| First token after an image of 448 × 224 | 85 ms | 126 ms |
-| CPU time per token (128 tokens in, 2 048 out) | 0.5 ms | 7.1 ms |
-| RAM of all processes, N-gram table on disk | 3.6 GiB | 9.2 GiB |
+| Start with a warm page cache | 20 / 80 s | 27 / 94 s |
+| First token, prompt of 128 tokens | 36 / 97 ms | 87 / 92 ms |
+| First token, prompt of 4 096 tokens | 618 / 622 ms | 2 539 / 2 542 ms |
+| First token after an image of 448 × 224 | 85 / 126 ms | 348 / 368 ms |
+| CPU time per token (128 tokens in, 2 048 out) | 0.5 / 7.1 ms | 0.6 / 10.9 ms |
+| RAM of all processes | 3.6 / 9.2 GiB | 3.5 / 9.7 GiB |
 
-- **Model:** the checkpoint [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI with the DFlash2 draft model, 7 draft tokens, FP8 KV cache, 1 × 1M profile.
+- **Models:** the checkpoints [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI, with the N-gram table on disk, and [Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) by Bzzimmy, each with its DFlash2 draft model, 7 draft tokens, FP8 KV cache, 1 × 1M profile.
 - **Machine:** two RTX 2080 Ti with 22 GB and an NVLink bridge, 260 W per card, Ryzen 5 5600X, 64 GB RAM.
-- **Original:** release v0.3.5-post8, on the same machine with the same prompts, in turns with the port.
+- **Original:** release v0.3.5-post8 for Qwen4 and v0.3.8 for Muse Glimmer, on the same machine with the same prompts, in turns with the port.
 - **Text:** the launcher's benchmark, whose short text repeats. It shows what the cards can do and compares both sides; it does not predict the speed of a chat.
-- **Values:** the median of six runs per side for the first table, of three for the second.
+- **Values:** the median of six runs per side for the speed of Qwen4 and all of Muse in `fast`, of three for the rest.
 
-Method and all other profiles: [`STATUS.md`](../docs/rust-port/STATUS.md) and [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §24.
+Method and all other profiles: [`STATUS.md`](../docs/rust-port/STATUS.md), [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §24 and [`FINDINGS-MUSE.md`](../docs/rust-port/FINDINGS-MUSE.md) §19.
 
 </details>
 
@@ -95,7 +104,7 @@ Every model takes the same way into the port. It is released when it gives the o
   <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/models-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="assets/models-narrow-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/models-dark.svg">
-  <img src="assets/models-light.svg" width="100%" alt="Seven stations: record, text, match, full speed, images, measure, release. Qwen4-35B-A3B has passed all of them and is ready to use. Muse Glimmer 1.5 30B is in progress: record, text and match are done, full speed and images are being worked on. The next model is planned.">
+  <img src="assets/models-light.svg" width="100%" alt="Seven stations: record, text, match, full speed, images, measure, release. Qwen4-35B-A3B and Muse Glimmer 1.5 30B have passed all of them and are ready to use. The next model is planned.">
 </picture></p>
 
 | | Station | What happens there |
@@ -108,7 +117,7 @@ Every model takes the same way into the port. It is released when it gives the o
 | 6 | **Measure** | Speed, memory and start against the original on the same cards |
 | 7 | **Release** | Profile, kernels, launcher and documents |
 
-**Muse Glimmer 1.5 30B** is being ported now. It is not in this branch yet and cannot be started.
+**Muse Glimmer 1.5 30B** has one profile: NVFP4 weights, FP8 KV cache, one request of up to 1M tokens. Its kernels are built from a newer release of the original, so it needs [a few steps more](../rust/README.md#muse-glimmer-15-30b).
 
 **New models** are meant to follow as they come out. The port checks itself against the original, so a model has to run there first.
 
@@ -127,8 +136,8 @@ One process per card, no Python, no compiler: the kernels are built once, ahead 
 |---|---|
 | Cards | **2 × RTX 2080 Ti with 22 GB** (modified cards). Nothing else is supported |
 | System | Linux with Docker and the NVIDIA runtime. Tested on one machine: Ubuntu 26.04, driver 580.196.07, NVLink bridge, 64 GB RAM |
-| Disk | about 100 GB: 46 GB for the models, the rest for the original's image, the port's image, kernels and build |
-| Model | Qwen4-35B-A3B in NVFP4 or INT4, with the DFlash2 draft model |
+| Disk | about 100 GB for Qwen4: 46 GB for the models, the rest for the original's image, the port's image, kernels and build. Muse Glimmer has 19 GB of models and needs a newer image of the original on top, 36 GB |
+| Model | Qwen4-35B-A3B in NVFP4 or INT4, or Muse Glimmer 1.5 30B in NVFP4, with the DFlash2 draft model that belongs to it |
 
 The way from the checkout to the first chat is the **[quick start](../rust/README.md#quick-start)**. It takes about 40 minutes plus downloads, most of it for compiling the kernels once. **There is no ready-made image:** it would contain NVIDIA's CUDA libraries, so you build it on your own machine, and it must not be published.
 
@@ -139,10 +148,11 @@ By default only your own machine reaches the server. If you open it with `SERVIC
 The original supports many more cards and models. If you have other cards or want another model, use the original.
 
 - **Other models of the original:** Qwen3.8-27B, Qwen3.6-35B-A3B, Inkling and the rest are not ported, nor are MTP and TurboQuant.
-- **Newer releases of the original:** the counterpart for Qwen4 is v0.3.5-post8.
+- **Newer releases of the original:** the counterpart for Qwen4 is v0.3.5-post8, for Muse Glimmer v0.3.8.
 - **Four cards:** parts are built, but nothing has run on four cards and the server cannot start there.
-- **T10 cards:** two of the six profiles are the original's T10 profiles. They were measured on 2080 Ti only.
+- **T10 cards:** two of the six profiles of Qwen4 are the original's T10 profiles. They were measured on 2080 Ti only.
 - **Several requests at full length:** with DFlash2, 4 × 262K does not fit into the memory and does not start in any mode. 2 × 524K starts in `fast` and `safe`, 3 × 300K in all four modes.
+- **Muse Glimmer:** only the one profile above, not the original's 18 with INT4, INT8 or FP8 weights and INT4 or NVFP4 KV cache. Meta's own checkpoint has not been tried, only the edited one named above.
 - **API:** beam search, enforced grammars (JSON schema, regex) and video are refused with an error.
 
 ## Documents
@@ -166,6 +176,7 @@ The port was written with [Claude Code](https://claude.com/claude-code). The num
 
 - **[weicj](https://github.com/weicj)** and the contributors of vLLM 2080 Ti Definitive Edition: the kernels and patches for these cards, the profiles and the launcher that this port follows.
 - **[vLLM](https://github.com/vllm-project/vllm)**: the engine whose behavior the port reproduces, and its kernels.
-- The Qwen team at Alibaba Cloud for the model, RadixArk for the DFlash2 draft model, DealignAI for the checkpoint of the measurements.
+- The Qwen team at Alibaba Cloud for Qwen4, RadixArk for its DFlash2 draft model, DealignAI for its checkpoint of the measurements.
+- Meta for Muse Glimmer and its draft model, Bzzimmy for its checkpoint of the measurements.
 
 Apache License 2.0, see [`LICENSE`](../LICENSE). Files that derive from other projects name their origin; further license texts are in [`licenses/`](../licenses/).

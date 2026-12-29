@@ -5,7 +5,7 @@
 
     python .github/assets/make.py
 
-A new model gets a line in MODELS, a new measurement its numbers in MODES and
+A new model gets a line in MODELS, a new measurement its numbers in SPEED and
 AROUND. Everything here is drawn by this file; it needs nothing but Python.
 """
 from pathlib import Path
@@ -13,19 +13,27 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 FONT = "system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif"
 
-# What the numbers of MODES are, for whoever sees the picture alone.
+# What the numbers of SPEED are, for whoever sees the picture alone.
 BENCHMARK = "Benchmark text: nearly every draft is right"
 
-# 1 x 1M profile, NVFP4 weights, FP8 KV, DFlash2 with 7 draft tokens, 2 x 260 W:
-# docs/rust-port/FINDINGS-PHASE6.md, section 24.3. Port, then original.
-MODES = [
+# 1 x 1M profiles, NVFP4 weights, FP8 KV, DFlash2 with 7 draft tokens, 2 x 260 W:
+# docs/rust-port/FINDINGS-PHASE6.md, section 24.3, and FINDINGS-MUSE.md, section
+# 19. Port, then original.
+SPEED = [
     # mode, remark, decode of 128 tokens, prefill of 4 096 tokens
-    ("fast", "on par", (411.5, 412.1), (6185, 6198)),
-    ("aggressive", "on par", (404.3, 407.3), (3435, 3440)),
-    ("normal", "decode 1.4 × as fast", (405.6, 296.3), (3426, 3437)),
-    ("safe", "decode 3.4 × as fast", (307.9, 91.8), (3420, 3439)),
+    ("Qwen4-35B-A3B", [
+        ("fast", "on par", (411.5, 412.1), (6185, 6198)),
+        ("aggressive", "on par", (404.3, 407.3), (3435, 3440)),
+        ("normal", "decode 1.4 × as fast", (405.6, 296.3), (3426, 3437)),
+        ("safe", "decode 3.4 × as fast", (307.9, 91.8), (3420, 3439)),
+    ]),
+    # `aggressive` and `normal` are the same as `fast` for this model.
+    ("Muse Glimmer 1.5 30B", [
+        ("fast", "on par", (265.2, 254.6), (1593, 1598)),
+        ("safe", "decode 2.0 × as fast", (262.9, 133.6), (1596, 1599)),
+    ]),
 ]
-# The same profile in `fast`: sections 24.4 and 24.5.
+# Qwen4 in `fast`: sections 24.4 and 24.5.
 AROUND = [
     ("Start", "warm page cache", 20, 80, "s"),
     ("First token", "prompt of 128 tokens", 36, 97, "ms"),
@@ -37,7 +45,7 @@ AROUND = [
 STATIONS = ["Record", "Text", "Match", "Full speed", "Images", "Measure", "Release"]
 MODELS = [
     ("Qwen4-35B-A3B", "NVFP4 and INT4, up to 1M tokens", "Ready to use", 7, ()),
-    ("Muse Glimmer 1.5 30B", "NVFP4", "In progress", 3, (3, 4)),
+    ("Muse Glimmer 1.5 30B", "NVFP4, up to 1M tokens", "Ready to use", 7, ()),
     ("The next model", "when it comes out", "Planned", 0, ()),
 ]
 
@@ -158,48 +166,60 @@ def hero():
 
 
 def speed(theme, colors):
-    d = Drawing(880, 372, "Decode and prefill of port and original in the four modes, tokens per second", colors)
+    modes = sum(len(modes) for _, modes in SPEED)
+    d = Drawing(880, 66 + modes * 74 + len(SPEED) * 42, "Decode and prefill of port and original in each mode, tokens per second", colors)
     d.legend(0, 18)
     d.text(876, 18, BENCHMARK, 14, "ink2", anchor="end")
     panels = [(190, "Writing: decode, tokens/s", 2, 450, 255), (540, "Reading: prefill, tokens/s", 3, 7000, 275)]
     for x, title, *_ in panels:
         d.text(x, 58, title, 15, weight=600)
-    for row, mode in enumerate(MODES):
-        y = 76 + row * 74
-        d.text(0, y + 17, mode[0], 17, weight=600)
-        d.text(0, y + 37, mode[1], 14, "ink2")
-        for x, _, column, most, width in panels:
-            for side, color in enumerate(("port", "other")):
-                value = mode[column][side]
-                length = value / most * width
-                d.bar(x, y + side * 22, length, 20, color)
-                d.text(x + length + 7, y + side * 22 + 15, f"{value:,.0f}".replace(",", "\u202f"), 14,
-                       "ink" if side == 0 else "ink2", 600 if side == 0 else 400)
-    for x, *_ in panels:
-        d.line(x, 70, x, 76 + 4 * 74 - 26)
+    y = 70
+    for model, modes in SPEED:
+        d.line(0, y, 880, y)
+        d.text(0, y + 24, model, 15, "ink2", 600)
+        y += 42
+        for x, *_ in panels:
+            d.line(x, y - 4, x, y + len(modes) * 74 - 26)
+        for mode in modes:
+            d.text(0, y + 17, mode[0], 17, weight=600)
+            d.text(0, y + 37, mode[1], 14, "ink2")
+            for x, _, column, most, width in panels:
+                for side, color in enumerate(("port", "other")):
+                    value = mode[column][side]
+                    length = value / most * width
+                    d.bar(x, y + side * 22, length, 20, color)
+                    d.text(x + length + 7, y + side * 22 + 15, f"{value:,.0f}".replace(",", "\u202f"), 14,
+                           "ink" if side == 0 else "ink2", 600 if side == 0 else 400)
+            y += 74
     d.save(f"speed-{theme}.svg")
 
 
 def speed_narrow(theme, colors):
-    d = Drawing(420, 632, "Decode and prefill of port and original in the four modes, tokens per second", colors)
+    part = 48 + sum(len(modes) * 58 + 34 for _, modes in SPEED)
+    d = Drawing(420, 52 + 2 * part, "Decode and prefill of port and original in each mode, tokens per second", colors)
     d.legend(0, 16)
     d.text(0, 42, BENCHMARK, 14, "ink2")
     for at, (title, column, most, width) in enumerate((("Writing: decode, tokens/s", 2, 450, 250),
                                                        ("Reading: prefill, tokens/s", 3, 7000, 265))):
-        top = 62 + at * 290
-        d.text(0, top + 18, title, 16, weight=600)
-        for row, mode in enumerate(MODES):
-            y = top + 36 + row * 58
-            ratio = mode[column][0] / mode[column][1]
-            d.text(0, y + 16, mode[0], 16, weight=600)
-            d.text(0, y + 34, f"{ratio:.1f} ×" if ratio > 1.05 else "on par", 14, "ink2")
-            for side, color in enumerate(("port", "other")):
-                value = mode[column][side]
-                length = value / most * width
-                d.bar(104, y + side * 20, length, 18, color)
-                d.text(104 + length + 6, y + side * 20 + 14, f"{value:,.0f}".replace(",", "\u202f"), 15,
-                       "ink" if side == 0 else "ink2", 600 if side == 0 else 400)
-        d.line(104, top + 30, 104, top + 254)
+        y = 62 + at * part
+        d.text(0, y + 18, title, 16, weight=600)
+        y += 30
+        for model, modes in SPEED:
+            d.line(0, y, 420, y)
+            d.text(0, y + 21, model, 14, "ink2", 600)
+            y += 34
+            d.line(104, y, 104, y + len(modes) * 58 - 14)
+            for mode in modes:
+                ratio = mode[column][0] / mode[column][1]
+                d.text(0, y + 16, mode[0], 16, weight=600)
+                d.text(0, y + 34, f"{ratio:.1f} ×" if ratio > 1.05 else "on par", 14, "ink2")
+                for side, color in enumerate(("port", "other")):
+                    value = mode[column][side]
+                    length = value / most * width
+                    d.bar(104, y + side * 20, length, 18, color)
+                    d.text(104 + length + 6, y + side * 20 + 14, f"{value:,.0f}".replace(",", "\u202f"), 15,
+                           "ink" if side == 0 else "ink2", 600 if side == 0 else 400)
+                y += 58
     d.save(f"speed-narrow-{theme}.svg")
 
 

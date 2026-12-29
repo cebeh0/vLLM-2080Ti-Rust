@@ -23,17 +23,17 @@
 <circle cx="834" cy="79" r="12" fill="#e8693a"/><path d="M829 79.5l3.6 3.8 6.6 -7.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 <rect x="0" y="132" width="880" height="78" rx="12" fill="#1f1714"/>
 <text x="18" y="157" font-size="17" font-weight="600" text-anchor="start" fill="#ece7e3">Muse Glimmer 1.5 30B</text>
-<text x="18" y="177" font-size="13" font-weight="400" text-anchor="start" fill="#a39b95">NVFP4</text>
-<text x="18" y="197" font-size="13" font-weight="600" text-anchor="start" fill="#ece7e3">In progress</text>
+<text x="18" y="177" font-size="13" font-weight="400" text-anchor="start" fill="#a39b95">NVFP4, up to 1M tokens</text>
+<text x="18" y="197" font-size="13" font-weight="600" text-anchor="start" fill="#ece7e3">Ready to use</text>
 <path d="M306 171L834 171" stroke="#474d55" stroke-width="3"/>
-<path d="M306 171L658 171" stroke="#e8693a" stroke-width="3"/>
+<path d="M306 171L834 171" stroke="#e8693a" stroke-width="3"/>
 <circle cx="306" cy="171" r="12" fill="#e8693a"/><path d="M301 171.5l3.6 3.8 6.6 -7.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 <circle cx="394" cy="171" r="12" fill="#e8693a"/><path d="M389 171.5l3.6 3.8 6.6 -7.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 <circle cx="482" cy="171" r="12" fill="#e8693a"/><path d="M477 171.5l3.6 3.8 6.6 -7.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-<circle cx="570" cy="171" r="11" fill="#0d1117" stroke="#e8693a" stroke-width="2.5"/><circle class="now" cx="570" cy="171" r="5" fill="#e8693a"/>
-<circle cx="658" cy="171" r="11" fill="#0d1117" stroke="#e8693a" stroke-width="2.5"/><circle class="now" cx="658" cy="171" r="5" fill="#e8693a"/>
-<circle cx="746" cy="171" r="9" fill="#0d1117" stroke="#474d55" stroke-width="2.5"/>
-<circle cx="834" cy="171" r="9" fill="#0d1117" stroke="#474d55" stroke-width="2.5"/>
+<circle cx="570" cy="171" r="12" fill="#e8693a"/><path d="M565 171.5l3.6 3.8 6.6 -7.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="658" cy="171" r="12" fill="#e8693a"/><path d="M653 171.5l3.6 3.8 6.6 -7.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="746" cy="171" r="12" fill="#e8693a"/><path d="M741 171.5l3.6 3.8 6.6 -7.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="834" cy="171" r="12" fill="#e8693a"/><path d="M829 171.5l3.6 3.8 6.6 -7.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
 <rect x="0" y="224" width="880" height="78" rx="12" fill="#1f1714"/>
 <text x="18" y="249" font-size="17" font-weight="600" text-anchor="start" fill="#ece7e3">The next model</text>
 <text x="18" y="269" font-size="13" font-weight="400" text-anchor="start" fill="#a39b95">when it comes out</text>
