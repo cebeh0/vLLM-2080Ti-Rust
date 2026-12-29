@@ -145,6 +145,7 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `ENABLE_PROMPT_TOKENS_DETAILS` | cached tokens in the usage | `1` | option |
 | `DISABLE_LOG_STATS` | `1`: no lines with statistics in the log | `1`, in `safe` `0` | option |
 | `DASHBOARD` | `0`: without the status page at `/dashboard`; not in the reference | `1` | option |
+| `NEW_KERNELS` | `none`, `all` or names with commas between them: GPU kernels of the port in the place of the original's ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md)); not in the reference | `none` | option |
 | `ENFORCE_EAGER` | `1` in `safe`, else `0`; another value is refused | as the mode has it | option |
 | `LOG_DIR` | the directory of the logs | `run-logs/` next to `profiles/` | option |
 | `START_TIMEOUT` | seconds until the server has to answer | `900` | option |

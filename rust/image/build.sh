@@ -59,10 +59,13 @@ cargo build --release --locked --offline -p vllm-server --bin rustport-server \
 cargo metadata --format-version 1 --locked --offline \
     --filter-platform x86_64-unknown-linux-gnu >"$out/metadata.json"
 
+# This port's own kernels are the same for all routes. nvcc is in the reference image.
+RUSTPORT_IMAGE=$reference bash "$workspace/kernels/build.sh" "$out/kernels"
+
 docker run --rm --network none --user "$(id -u):$(id -g)" \
     -v "$repo:/repo:ro" -v "$toolchain:/toolchain:ro" -v "$out:/out" "${mounts[@]}" \
     --entrypoint python3 "$reference" -I "/repo/$(basename "$workspace")/image/collect.py" \
-    --build /out/build.jsonl --metadata /out/metadata.json --repo /repo --out /out "${packed[@]}"
+    --build /out/build.jsonl --metadata /out/metadata.json --repo /repo --own /out/kernels/own --out /out "${packed[@]}"
 
 docker build --network none -t "rustport:$version" -f "$here/Dockerfile" \
     --label org.opencontainers.image.title=rustport \

@@ -178,6 +178,7 @@ pub const KEYS: &[Key] = &[
     key("DISABLE_LOG_STATS", Used).switch().option(),
     // Not in the reference.
     key("DASHBOARD", Used).switch().option(),
+    key("NEW_KERNELS", Used).option(),
     key("CUSTOM_ALL_REDUCE_MODE", Only("auto", NCCL)).option(),
     key("MM_IMAGE_LIMIT", Used).option(),
     key("MM_LIMIT_JSON", Used).option(),

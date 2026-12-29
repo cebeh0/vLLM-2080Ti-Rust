@@ -123,6 +123,7 @@ impl Settings {
                 or(&self.allowed_origins, "vLLM default"),
             ),
             ("Status page", on(self.dashboard, "/dashboard", "disabled")),
+            ("New GPU kernels", or(&self.new_kernels, "server default")),
             ("Variables handed on", or(&variables.join(", "), "none")),
         ];
         let mut text = String::from("Launch summary:\n");

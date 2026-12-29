@@ -23,6 +23,17 @@ use crate::table;
 /// `MODE`, with the names the server has for it.
 pub const MODES: [&str; 4] = ["safe", "normal", "fast", "aggressive"];
 
+/// The names of `rustport-server --new-kernels`
+/// (`NewKernels` in `vllm-model/src/kernels.rs`).
+pub const NEW_KERNELS: [&str; 6] = [
+    "draft-attention",
+    "expert-block",
+    "hyper-connection",
+    "gated-delta-net",
+    "sparse-attention",
+    "decoder-layer",
+];
+
 /// Tokens the draft model proposes.
 const DRAFTS: &str = "7";
 
@@ -63,6 +74,9 @@ pub struct Settings {
     pub disable_log_stats: bool,
     /// `DASHBOARD`: the server's status page.
     pub dashboard: bool,
+    /// `NEW_KERNELS`: the port's own GPU kernels in the place of the
+    /// original's; empty: the server's default.
+    pub new_kernels: String,
     pub reasoning_parser: bool,
     pub tool_parser: bool,
     pub auto_tool_choice: bool,
@@ -344,6 +358,13 @@ impl Settings {
         let prompt_tokens_details = values.on("ENABLE_PROMPT_TOKENS_DETAILS", true);
         let disable_log_stats = values.on_exactly("DISABLE_LOG_STATS", mode != "safe");
         let dashboard = values.on("DASHBOARD", true);
+        let new_kernels = values.checked(
+            "NEW_KERNELS",
+            "none, all or names of rustport-server's --new-kernels",
+            |list| {
+                matches!(list, "none" | "all") || list.split(',').all(|n| NEW_KERNELS.contains(&n))
+            },
+        );
         let log_dir = values.directory("LOG_DIR");
         // `show_logs`; after a failure the reference always shows 120.
         let log_tail_lines = values.number(
@@ -393,6 +414,7 @@ impl Settings {
                 prompt_tokens_details,
                 disable_log_stats,
                 dashboard,
+                new_kernels,
                 reasoning_parser,
                 tool_parser,
                 auto_tool_choice,
@@ -475,6 +497,7 @@ impl Settings {
         if self.tool_parser {
             give("--tool-call-parser", parser);
         }
+        give("--new-kernels", &self.new_kernels);
         give("--limit-mm-per-prompt", &self.media_limits);
         give("--mm-processor-kwargs", &self.processor_kwargs);
         if let Some(draft) = &self.draft {

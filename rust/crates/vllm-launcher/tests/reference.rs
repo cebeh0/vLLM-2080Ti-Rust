@@ -22,7 +22,7 @@ use vllm_launcher::checkpoint::Family;
 use vllm_launcher::keys::{Rule, KEYS};
 use vllm_launcher::profile::resolve;
 use vllm_launcher::routes::{of, Route, ROUTES};
-use vllm_launcher::settings::{home, profile_dirs};
+use vllm_launcher::settings::{home, profile_dirs, NEW_KERNELS};
 use vllm_launcher::{table, Cards, Options, Settings};
 use vllm_server::args::ServerArgs;
 
@@ -784,6 +784,25 @@ fn beside_the_recording() {
     let problems = derive("2ti", &model, &["--dashboard", "maybe"], &[]).unwrap_err();
     assert!(problems[0].contains("DASHBOARD=maybe"), "{problems:?}");
 
+    // So are its GPU kernels.
+    let settings = derive("2ti", &model, &[], &[]).unwrap();
+    assert!(!flags(&settings.server_args()).contains_key("--new-kernels"));
+    for list in ["none", "all", "expert-block,gated-delta-net"] {
+        for (more, env) in [
+            (&["--new-kernels", list][..], &[][..]),
+            (&[], &[("NEW_KERNELS", list)]),
+        ] {
+            let settings = derive("2ti", &model, more, env).unwrap();
+            assert_eq!(flags(&settings.server_args())["--new-kernels"], list);
+            assert!(settings.summary().contains(&format!(" {list}\n")));
+        }
+    }
+    let problems = derive("2ti", &model, &["--new-kernels", "expert_block"], &[]).unwrap_err();
+    assert!(
+        problems[0].contains("NEW_KERNELS=expert_block"),
+        "{problems:?}"
+    );
+
     // Directories are the same in the container.
     let here = std::env::current_dir().unwrap();
     let up = "../".repeat(here.components().count() - 1);
@@ -1005,9 +1024,15 @@ fn documented() {
     }
 }
 
-/// The launcher's table is the server's.
+/// The launcher's tables are the server's.
 #[test]
 fn routes() {
+    let args = ["--route", "fp8kv1x", "--model", "m", "--triton-aot", "t"];
+    let args = args
+        .into_iter()
+        .chain(["--humming-aot", "h", "--new-kernels", "all"]);
+    let all = ServerArgs::parse(args.map(str::to_owned), |_| None).unwrap();
+    assert_eq!(all.files.new_kernels.to_string(), NEW_KERNELS.join(","));
     for route in ROUTES {
         let server = vllm_runner::route::Route::named(route.name).unwrap();
         assert_eq!(server.max_model_len, route.max_model_len);

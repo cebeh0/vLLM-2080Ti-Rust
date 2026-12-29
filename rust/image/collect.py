@@ -4,12 +4,13 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 """Packs the contents of the runtime image. build.sh runs it in the reference image.
 
-    collect.py --build BUILD.jsonl --metadata METADATA.json --repo DIR --out DIR ROUTE...
+    collect.py --build BUILD.jsonl --metadata METADATA.json --repo DIR --own DIR --out DIR ROUTE...
 
 BUILD.jsonl is what `cargo build --message-format=json` says about the server,
 METADATA.json is `cargo metadata`. The kernels of a route are mounted at
-/kernels/ROUTE. Three archives come out, each the same for the same input, so
-that Docker keeps the layers that did not change:
+/kernels/ROUTE; every route also gets the cubins of rust/kernels from --own.
+Three archives come out, each the same for the same input, so that Docker keeps
+the layers that did not change:
 
 libraries.tar  the libraries of libraries.txt, each checked against its
                SHA-256, and the few files a container needs in /etc
@@ -126,26 +127,31 @@ def pack_libraries(path):
     return archive.sums
 
 
-def pack_kernels(path, routes):
-    """Returns the lines of KERNELS: route, files, bytes, SHA-256 of its list of files."""
+def pack_kernels(path, routes, own):
+    """Returns the lines of KERNELS: route, files, bytes, SHA-256 of its list of files.
+    `own` has the cubins of rust/kernels, which every route gets as own/."""
     archive = Archive(path)
     first = {}  # content -> its first name
     lines = []
     files_all = bytes_all = bytes_kept = 0
     for route in routes:
         top = Path("/kernels", route)
-        files = sorted(
-            file for part in ("humming", "triton") for file in (top / part).rglob("*") if file.is_file()
-        )
+        files = {
+            file.relative_to(top): file
+            for part in ("humming", "triton")
+            for file in (top / part).rglob("*")
+            if file.is_file()
+        }
+        files |= {Path("own", file.name): file for file in own}
         if not (top / "triton/kernels.jsonl").is_file() or not (top / "humming/manifest.jsonl").is_file():
             sys.exit(f"the kernels of {route} are not complete: triton/ and humming/ of kernels-aot/build.sh")
         listing = hashlib.sha256()
         size = 0
         with ThreadPoolExecutor(8) as pool:
-            for file, data in zip(files, pool.map(Path.read_bytes, files)):
+            for place, data in zip(sorted(files), pool.map(lambda place: files[place].read_bytes(), sorted(files))):
                 digest = sha256(data)
-                name = f"{ROOT}/kernels/{route}/{file.relative_to(top)}"
-                listing.update(f"{digest}  {file.relative_to(top)}\n".encode())
+                name = f"{ROOT}/kernels/{route}/{place}"
+                listing.update(f"{digest}  {place}\n".encode())
                 size += len(data)
                 if digest in first:
                     archive.link(name, first[digest], tarfile.LNKTYPE)
@@ -269,11 +275,12 @@ def main():
     parser.add_argument("--build", required=True)
     parser.add_argument("--metadata", required=True)
     parser.add_argument("--repo", type=Path, required=True)
+    parser.add_argument("--own", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("routes", nargs="+")
     args = parser.parse_args()
     sums = pack_libraries(args.out / "libraries.tar")
-    kernels = pack_kernels(args.out / "kernels.tar", args.routes)
+    kernels = pack_kernels(args.out / "kernels.tar", args.routes, sorted(args.own.glob("*.cubin")))
     print("\n".join(kernels))
     pack_server(args.out / "server.tar", args, sums, kernels)
 
