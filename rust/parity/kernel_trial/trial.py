@@ -172,13 +172,14 @@ def main():
     for label in SIZES:
         for rows in ROWS:
             of = {(r["version"], r["warps"]): r for r in results if (r["matrix"], r["rows"]) == (label, rows)}
-            best = min(WARPS, key=lambda n: of["cpp", n]["us"])
+            # Each version with the number of warps that suits it best.
+            best, rust = (min(WARPS, key=lambda n: of[v, n]["us"]) for v in ("cpp", "rust"))
             print(f"{label:>21} {rows:4} {of['cublas', 0]['us']:8.2f} "
                   + (f"{of['amafloat', 0]['us']:8.2f} " if ("amafloat", 0) in of else f"{'-':>8} ")
                   + " ".join(f"{of['cpp', n]['us']:7.2f} {of['rust', n]['us']:7.2f}" for n in WARPS)
-                  + f" {of['cpp', best]['gb_per_s']:4.0f}GB/s {of['rust', best]['us'] / of['cpp', best]['us']:8.3f}  "
-                  + " ".join(f"{of[v]['error']:.2e}" for v in (("cublas", 0), ("cpp", best), ("rust", best)))
-                  + f" {'equal' if of['rust', best]['equal_to_cpp'] else 'DIFFERENT'}")
+                  + f" {of['cpp', best]['gb_per_s']:4.0f}GB/s {of['rust', rust]['us'] / of['cpp', best]['us']:8.3f}  "
+                  + " ".join(f"{of[v]['error']:.2e}" for v in (("cublas", 0), ("cpp", best), ("rust", rust)))
+                  + f" {'equal' if of['rust', rust]['equal_to_cpp'] else 'DIFFERENT'}")
 
 
 if __name__ == "__main__":

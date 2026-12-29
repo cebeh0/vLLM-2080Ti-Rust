@@ -19,4 +19,9 @@ nvcc -O3 -std=c++17 -arch=sm_75 -ptx -o "$OUT/few_rows_cpp.ptx" "$HERE/few_rows.
 cd "$HERE/oxide"
 CARGO_TARGET_DIR=$OUT/target cargo oxide build --arch sm_75
 find . "$OUT/target" -name "few_rows*.ptx" -newer "$OUT/few_rows_cpp.ptx" -exec cp {} "$OUT/few_rows_rust.ptx" \;
-ptxas -O3 -arch=sm_75 -v -o "$OUT/few_rows_rust.cubin" "$OUT/few_rows_rust.ptx"
+ptxas -O3 -arch=sm_75 -v -o "$OUT/few_rows_rust.cubin" "$OUT/few_rows_rust.ptx" 2>&1 | tee "$OUT/ptxas.log"
+# The compiler puts what it does not unroll on the stack without a word.
+if grep "stack frame" "$OUT/ptxas.log" | grep -qv "^ *0 bytes stack frame"; then
+  echo "a kernel uses the stack" >&2
+  exit 1
+fi

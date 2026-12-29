@@ -23,6 +23,29 @@ const LANES: usize = 32;
 const UNIT: usize = 8;
 const STEP_UNITS: usize = UNROLL * CHUNK / UNIT;
 
+/// A loop of four turns, written out. There is no `#pragma unroll` here, and a
+/// step that is read in a loop ends up on the stack, which is slow.
+macro_rules! four_times {
+    ($i:ident, $body:block) => {{
+        {
+            const $i: usize = 0;
+            $body
+        }
+        {
+            const $i: usize = 1;
+            $body
+        }
+        {
+            const $i: usize = 2;
+            $body
+        }
+        {
+            const $i: usize = 3;
+            $body
+        }
+    }};
+}
+
 /// What a lane reads for one step.
 #[derive(Clone, Copy)]
 struct Step<const TILES: usize> {
@@ -37,7 +60,10 @@ struct Source<const TILES: usize> {
     upper: *const U32x4,
     lower: *const U32x4,
     x: [*const U32x4; TILES],
-    used: [bool; TILES],
+    /// The lane's row in a tile, and how many rows there are. An array that
+    /// says which tiles have the row would end up on the stack.
+    row: usize,
+    rows: usize,
 }
 
 /// # Safety
@@ -50,16 +76,18 @@ unsafe fn load<const TILES: usize>(source: &Source<TILES>, at: usize) -> Step<TI
         lower: [[0; 4]; UNROLL],
         x: [[[0; 4]; UNROLL]; TILES],
     };
-    for u in 0..UNROLL {
-        // SAFETY: the caller's promise.
-        unsafe {
-            step.upper[u] = (*source.upper.add(at + 4 * u)).0;
-            step.lower[u] = (*source.lower.add(at + 4 * u)).0;
-        }
+    // SAFETY: the caller's promise.
+    unsafe {
+        four_times!(U, {
+            step.upper[U] = (*source.upper.add(at + 4 * U)).0;
+            step.lower[U] = (*source.lower.add(at + 4 * U)).0;
+        });
         for t in 0..TILES {
-            if source.used[t] {
-                // SAFETY: the caller's promise, and row 8 * t + i exists.
-                step.x[t][u] = unsafe { (*source.x[t].add(at + 4 * u)).0 };
+            // Whether the lane's row in this tile exists.
+            if 8 * t + source.row < source.rows {
+                four_times!(U, {
+                    step.x[t][U] = (*source.x[t].add(at + 4 * U)).0;
+                });
             }
         }
     }
@@ -73,9 +101,28 @@ unsafe fn load<const TILES: usize>(source: &Source<TILES>, at: usize) -> Step<TI
 /// Every lane of the warp has to come here together.
 #[inline(always)]
 unsafe fn multiply(sums: &mut [f32; 4], upper: [u32; 4], lower: [u32; 4], x: [u32; 4]) {
-    for q in 0..4 {
-        // SAFETY: the caller's promise; these cards are sm_75.
-        *sums = unsafe { mma_m16n8k8_f32_f16(*sums, [upper[q], lower[q]], x[q]) };
+    // SAFETY: the caller's promise; these cards are sm_75.
+    unsafe {
+        four_times!(Q, {
+            *sums = mma_m16n8k8_f32_f16(*sums, [upper[Q], lower[Q]], x[Q]);
+        });
+    }
+}
+
+/// Adds the products of a step.
+///
+/// # Safety
+///
+/// As [`multiply`].
+#[inline(always)]
+unsafe fn add_step<const TILES: usize>(sums: &mut [[f32; 4]; TILES], step: &Step<TILES>) {
+    // SAFETY: the caller's promise.
+    unsafe {
+        four_times!(U, {
+            for t in 0..TILES {
+                multiply(&mut sums[t], step.upper[U], step.lower[U], step.x[t][U]);
+            }
+        });
     }
 }
 
@@ -110,36 +157,40 @@ unsafe fn few_rows<const TILES: usize, const WARPS: usize>(
             upper,
             lower: upper.add(8 * row_units),
             x: [x.cast::<U32x4>(); TILES],
-            used: [false; TILES],
+            row: i,
+            rows,
         }
     };
     for t in 0..TILES {
         source.x[t] = source.x[t].wrapping_add((8 * t + i) * row_units + j);
-        source.used[t] = 8 * t + i < rows;
     }
 
+    // The next inputs are on their way while a step is multiplied. The loop has
+    // two of these turns, with the steps in swapped roles: a copy of the next
+    // step into the current one would wait for its loads. nvcc finds that by
+    // itself, this compiler does not.
     let mut sums = [[0.0_f32; 4]; TILES];
     let mut at = warp * STEP_UNITS;
     if at < row_units {
-        // SAFETY: `at` is a step of the inputs.
-        let mut next = unsafe { load(&source, at) };
-        loop {
-            let now = next;
-            at += WARPS * STEP_UNITS;
-            let more = at < row_units;
-            if more {
-                // The next inputs are on their way while these are multiplied.
-                // SAFETY: as above.
-                next = unsafe { load(&source, at) };
-            }
-            for u in 0..UNROLL {
-                for t in 0..TILES {
-                    // SAFETY: `at` depends on the warp alone.
-                    unsafe { multiply(&mut sums[t], now.upper[u], now.lower[u], now.x[t][u]) };
+        // SAFETY: every step that is loaded lies within the inputs, and `at`
+        // depends on the warp alone.
+        unsafe {
+            let mut even = load(&source, at);
+            loop {
+                at += WARPS * STEP_UNITS;
+                if at >= row_units {
+                    add_step(&mut sums, &even);
+                    break;
                 }
-            }
-            if !more {
-                break;
+                let odd = load(&source, at);
+                add_step(&mut sums, &even);
+                at += WARPS * STEP_UNITS;
+                if at >= row_units {
+                    add_step(&mut sums, &odd);
+                    break;
+                }
+                even = load(&source, at);
+                add_step(&mut sums, &odd);
             }
         }
     }

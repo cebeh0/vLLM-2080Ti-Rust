@@ -123,3 +123,54 @@ For M1 the 82 µs of Qwen4's draft model are the measure instead of the rule. M2
 **Prefill:** sums in FP16 for Muse Glimmer are building block 4 and approved as a trial. Three kernels for Qwen4 are not proposed yet: attention of QSA for long prompts, recurrence of GDN, own large FP16 products with sums in FP16. The last one depends on what building block 4 shows about the quality.
 
 **Proposed order:** M1 first, because it is no new code for the card, only another build of the reference's kernel. Then K1 to K3, which carry most of Qwen4's target, then K4 to K6, M3 and M2. The plan has no target for the decode of Muse Glimmer; proposed is 1.15 ×, as for Qwen4.
+
+## 2. The three quality tests
+
+Building block 2, 2026-12-29, same machine and routes as in section 1. The original's kernels stay the default. `--new-kernels` of the server, `rustport-engine` and `rustport-score` puts kernels of this port in their place, by name (`draft-attention,...`) or `all`.
+
+### 2.1 The kernel alone
+
+`rust/crates/vllm-model/tests/accuracy.rs` gives today's kernel and the new one the same inputs and compares both with the same computation in FP64. The error is relative to the root mean square of the exact output.
+
+**Limit:** the mean error (root mean square) of a new kernel is at most 1.02 times that of today's, the largest error at most 1.25 times. The plan said "not larger"; the two margins are there because two kernels that add the same numbers up in another order never have the same error to the last digit. They were set on 2026-12-29 before the first new kernel ran.
+
+Today's kernels on recorded hidden states of Qwen4 with 1, 8 and 16 rows, the chains in layers 1, 16 and 31, the single products in the last hyperconnection:
+
+| | Mean error | Largest error |
+|---|---:|---:|
+| One FP16 product (cuBLAS) | 1.9–2.3 × 10⁻⁴ | 0.7–1.9 × 10⁻³ |
+| Mix of a hyperconnection, 5 kernels | 2.6–4.0 × 10⁻⁴ | 2.8–12.0 × 10⁻³ |
+| Injection of a hyperconnection | 2.0–3.2 × 10⁻⁴ | 0.4–1.2 × 10⁻³ |
+| Shared expert with its gate, 6 kernels | 4.8–7.9 × 10⁻⁴ | 5.1–18.2 × 10⁻³ |
+
+The chains lose more than a single product because every kernel rounds its result to FP16. One kernel for the whole chain leaves these roundings out.
+
+## 3. The trial: Rust against C++
+
+Building block 3, 2026-12-29, card 0 of ki-rig at 260 W. One kernel, the same algorithm in CUDA C++ (`rust/parity/kernel_trial/few_rows.cu`) and in Rust with cuda-oxide 0.5.0 (`oxide/src/main.rs`): an FP16 matrix product for 1 to 16 rows that reads every weight once and adds up in FP32. `trial.py` measures both with weights of Qwen4 that come from the card's memory and not from its cache, 200 or 400 calls per size and round, the versions in turns.
+
+**Result with 8 rows.** Microseconds per call, median of all rounds, each version with its best number of warps. The last four columns are Rust's time divided by that of C++ in the same round:
+
+| Matrix (out × in) | cuBLAS | AmaFloat | C++ | Rust, as written | no flags in an array | two turns per loop | all loops written out |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Routing, 256 × 2,048 | 8.0 | 17.4 | 5.7 | 0.96–0.97 | 0.96–0.99 | 0.94–0.96 | 0.99–1.01 |
+| Shared expert, 512 × 2,048 | 10.1 | 17.9 | 6.7 | **1.06** | **1.04–1.07** | 0.98–0.99 | **1.03–1.05** |
+| Hyperconnection down, 256 × 8,192 | 13.7 | 57.3 | 13.6 | 1.00–1.01 | 0.99–1.00 | 1.02 | **1.05** |
+| Hyperconnection up, 8,192 × 256 | 11.4 | 15.7 | 10.0 | 0.90–0.91 | 1.01–1.02 | 1.02–1.03 | 1.02 |
+| GDN out, 2,048 × 2,048 | 19.1 | 21.9 | 18.1 | 1.00–1.01 | 0.99–1.00 | 0.99–1.00 | 0.99–1.00 |
+| GDN in, 6,144 × 2,048 | 50.9 | 59.3 | 49.6 | 1.02 | 1.00 | 1.01 | 1.01 |
+| *Worst with 16 rows* | | | | *1.10* | *1.09* | ***3.52*** | *1.07* |
+
+- **Same numbers.** Rust and C++ give the same output bit for bit in all 54 combinations of size, rows and warps, in every round. Their error against FP64 is never above that of cuBLAS (2.0–2.1 × 10⁻⁴ against 2.1–3.2 × 10⁻⁴ with 8 rows).
+- **The criterion was "at most 3 % slower than C++ on every size with 8 rows".** The kernel as first written misses it at one size. The third version meets it, but is up to 3.5 times slower with 16 rows. The fourth is good with 16 rows and misses it with 8 at two sizes. Two versions side by side, one for 8 rows and one for 16, would meet it.
+- **The limit is finer than the measurement for kernels this short.** The byte-identical C++ kernel takes 11.2 µs for "hyperconnection up" in one program and 10.0 µs in another. Only the other code in the card's memory differs.
+
+**What the way there showed:**
+
+- cuda-oxide's compiler works for these cards. The FP16 matrix instruction, which by its own notes had never been run on such a card, gives the right results.
+- What it does not unroll it puts on the card's stack, without a warning. An array of flags cost 2 % on the largest matrix, reading a step of 16 rows in a loop up to a factor of 3.5. `#pragma unroll` has no counterpart, so loops have to be written out by a macro. `build.sh` now refuses a kernel that uses the stack.
+- nvcc turns the loop so that the next inputs load while the current ones are multiplied; in Rust this has to be written by hand.
+- The Rust kernel has 180 lines of code, the C++ one 105. All of its work is in `unsafe`: five functions and ten blocks. Pointers into the card's memory are as unchecked as in C++.
+- Rust needs a compiler of its own next to the port's: 6.8 GB on disk. nvcc is in the build image anyway.
+
+**The new kernel against cuBLAS** (8 rows, C++): 1.4 × for the routing, 1.5 × for the shared expert, 1.13 × for the way up in a hyperconnection, 1.05 × or less for the others. So most of the gain has to come from fusing kernels, as section 1.6 assumes, and not from the product alone. AmaFloat's `df_gemv` is slower than cuBLAS at every size on these cards. attention.rs has no product of this kind; its `moe_gemm.cu` works per expert.
