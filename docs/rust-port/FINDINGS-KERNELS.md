@@ -190,6 +190,8 @@ Qwen4 does not repeat itself in the three long texts: above 2,048 tokens the ori
 
 With the original's kernels in `fast`: Qwen4 solves 1,275 (96.66 %), Muse Glimmer 1,277 (96.82 %).
 
+**How far apart two valid runs are:** Qwen4 in `safe`, also with the original's kernels, solves 1,267 (96.06 %). In the paired comparison 19 questions are right only in `fast` and 11 only in `safe`, p = 0.20; 294 of 1,319 answers are the same letter by letter. So a difference of this size says nothing about a kernel.
+
 ## 3. The trial: Rust against C++
 
 Building block 3, 2026-12-29, card 0 of ki-rig at 260 W. One kernel, the same algorithm in CUDA C++ (`rust/parity/kernel_trial/few_rows.cu`) and in Rust with cuda-oxide 0.5.0 (`oxide/src/main.rs`): an FP16 matrix product for 1 to 16 rows that reads every weight once and adds up in FP32. `trial.py` measures both with weights of Qwen4 that come from the card's memory and not from its cache, 200 or 400 calls per size and round, the versions in turns.
@@ -251,3 +253,247 @@ So M1 makes the decode 1.06 times as fast at 4K and 32K. It saves 1.6 to 1.7 ms 
 1,307 of 1,319 answers are the same token by token. One question changes sides, in favor of M1. The others differ because another number of accepted drafts gives the text model steps of another size, which it rounds differently. Test 2 does not apply: M1 changes the drafts, not the probabilities of the text model.
 
 **Result:** M1 keeps all limits that apply to it and makes the decode faster. It stays behind `--new-kernels draft-attention` until the acceptance of this phase.
+
+## 5. K1 to K6: the decode of Qwen4
+
+The kernels are in `rust/kernels/qwen4.cu`, 15 in one file of 386 KB. `rust/kernels/build.sh` builds them with nvcc of the reference image; the server loads them from the directory `own` next to that of the Triton kernels. They serve steps of 1 to 16 rows, which are one token, one with seven drafts and two of those. Longer steps, a KV cache in another format and every size the kernels are not made for take the original's kernels as before.
+
+### 5.1 What they do
+
+| | Switch | In place of |
+|---|---|---|
+| K1 | `expert-block` | the shared expert with its gate: 6 kernels in 2; the routing with its softmax and the choice of the experts: up to 5 in the same 2 |
+| K2 | `hyper-connection` | the mix of a hyperconnection and the injection before it: up to 6 kernels in 2 |
+| K3 | `gated-delta-net` | everything before and after the recurrence: 14 kernels in 2 |
+| K4 | `sparse-attention` | the attention to the chosen tokens: 2 kernels in 2, with the cards' matrix instruction |
+| K5 | `sparse-attention` | norms, rotation, FP8 cache and index ring between the projection and the choice: 17 kernels in 1 |
+
+They share three ideas:
+
+- **Read every weight once.** With few rows the memory is the limit, not the computation. A block takes 32 inputs of all rows at a time and adds up in FP32.
+- **Keep in FP32 what stays inside a kernel.** The original rounds to FP16 between its kernels.
+- **Cut the work so that all 68 processors have some.** K4 cuts a row's list of up to 2,051 tokens into 17 parts, 136 blocks for 8 rows; a second kernel joins the parts.
+
+### 5.2 The kernels alone (test 1)
+
+Recorded hidden states and pages of Qwen4, 1, 8 and 16 rows, three layers each; mean error, the range over all cases:
+
+| | Original | New |
+|---|---:|---:|
+| K1: shared expert with its gate | 4.8–7.9 × 10⁻⁴ | 2.5–3.8 × 10⁻⁴ |
+| K1: weights of the chosen experts | 3–7 × 10⁻⁴ | 5 × 10⁻⁷ |
+| K2: mix | 2.6–4.0 × 10⁻⁴ | 2.2–2.8 × 10⁻⁴ |
+| K2: mix of the sum with the block before | 3.3–3.9 × 10⁻⁴ | 2.2–3.0 × 10⁻⁴ |
+| K3: output | 3.9–7.4 × 10⁻⁴ | 3.6–6.3 × 10⁻⁴ |
+| K3: state of the recurrence | 2.2–3.1 × 10⁻⁴ | 1.6–2.4 × 10⁻⁴ |
+| K4: attention | 2.8–3.3 × 10⁻⁴ | 2.0–2.1 × 10⁻⁴ |
+| K5: queries | 2.2–2.4 × 10⁻⁴ | 2.1 × 10⁻⁴ |
+| K5: queries of the index | 2.5–2.8 × 10⁻⁴ | 2.1 × 10⁻⁴ |
+| K5: compressed keys of the index | 2.9–3.6 × 10⁻⁴ | 2.0–2.2 × 10⁻⁴ |
+
+- All cases keep both limits. The routing chooses the same experts in every row.
+- K5 writes the values into the FP8 cache bit for bit as the original does; its keys have the original's error, which is that of FP8 itself. No other byte of the pages changes.
+- **The test found three real defects first,** all in K2 and K3: places where a sum lost digits before it was complete. The kernels were changed, the limits were not.
+
+### 5.3 Settings
+
+The number of warps per block, chosen by the time of 200 calls on a free card, median in µs:
+
+| 8 rows (16 rows) | 2 warps | 4 warps | 8 warps |
+|---|---:|---:|---:|
+| K1, products in | 6.5 (9.1) | **5.9 (7.9)** | 5.7 (8.5) |
+| K2, down | 11.9 (15.3) | 12.6 (13.4) | **11.9 (13.7)** |
+| K3, before the recurrence | **52.7 (56.1)** | 53.9 (60.8) | 59.0 (75.0) |
+| K3, after it | 28.8 (49.6) | **25.3 (34.7)** | 26.0 (39.6) |
+| K4, attention and joining | 35.2 | 27.3 | **23.1 (40.5)** |
+
+K1's product out runs with 1 warp (5.0 µs), K2's way up with 4 (13.8 µs). For K4 the original takes 176 µs in the same test with 8 rows, 353 µs with 16 and 38 µs with one.
+
+### 5.4 Not worth a kernel: K6
+
+K6 was the matrix product of the trial for the large products of GDN and QSA. The part of GDN is in K3 now. What is left is the projection into the attention of QSA, which reads its weights at 92 % of what the memory gives already, and the one out of it, which could only be joined with the last kernel of K4. That would save about 0.07 ms per step, 0.4 %. So K6 is not built.
+
+### 5.5 All of them together
+
+**Time.** Traced runs on 2 × 2080 Ti at 260 W, `fast`, NVFP4 weights, FP8 KV, drafts of 7 tokens, one request. A trace is not a benchmark, the ratio counts:
+
+| | Original | K1 to K3 | K1 to K5 | |
+|---|---:|---:|---:|---:|
+| Kernels per decode step | 2,240 | 1,226 | 1,056 | |
+| Decode step at 4K | 19.42 ms | 17.03 ms | 15.37 ms | 1.26 × |
+| Decode step at 32K | 20.18 ms | 17.71 ms | 16.12 ms | 1.25 × |
+| Decode step, 2,048 tokens after a short prompt | 18.8 ms | – | 15.1 ms | 1.24 × |
+| First token at 4K | 615–617 ms | 618–624 ms | 624–625 ms | |
+| First token at 32K | 5.71–5.72 s | 5.78–5.81 s | 5.80–5.82 s | |
+| Card 0 under load, median | 59 °C, 1,860 MHz | 68 °C, 1,830 MHz | 71 °C, 1,815 MHz | |
+
+- **The target of 1.15 × is met in the trace.** The new kernels save 4.1 ms per step, of the 5.9 ms that section 1.6 gave as the limit.
+- K4 takes 20 µs per layer instead of 130. K5 takes 4.3 µs; the 21 small kernels of a QSA layer, 17 of which it replaces, took 57 µs together.
+- **The later first token is the card's temperature, not the kernels.** A prompt runs the same kernels, 2,729 per chunk in all three runs. The five that compute most are 1.9 to 2.3 % slower, like the clock (2.4 %); those that wait for the memory take the same time to 0.1 %. The runs were made one after the other, the last one after an hour of load. The measurement for the acceptance has to take turns.
+
+**Probabilities** (test 2), 30 texts against the original's kernels in the same mode and shape:
+
+| | Limit | K1 to K3 | K1 to K5 |
+|---|---:|---:|---:|
+| Apart | 0.075 | 0.0645 | 0.0650 |
+| Worse, plus two standard errors | 0.003 | −0.0003 + 0.0017 | −0.0013 + 0.0020 |
+| Same likeliest token | – | 96.7 % | 96.5 % |
+
+**GSM8K** (test 3), 1,319 questions in `fast`, against the original's kernels:
+
+| | Original | K1 to K5 |
+|---|---:|---:|
+| Right answers | 1,275 (96.66 %) | 1,275 (96.66 %) |
+| Right only here | 8 | 8 |
+| McNemar's p | | 1.0 |
+
+492 of the answers are the same token by token.
+
+**Result:** K1 to K5 keep the limits of all three tests and make the decode faster. They stay behind `--new-kernels` until the acceptance of this phase.
+
+## 6. M2 and M3: a decoder layer of Muse Glimmer
+
+M2 (the NVFP4 product) and M3 (the small kernels around it) became one set of kernels in `rust/kernels/muse.cu`, ten in one file of 376 KB. The switch is `decoder-layer`. They serve steps of 1 to 16 rows, as those of Qwen4 do.
+
+### 6.1 What they do
+
+A layer takes six kernels around the attention itself, where the original has up to 18:
+
+| Kernel | Does |
+|---|---|
+| `attention_in` | q, k, v and the gate in one product; norm of the heads, factor and rotation; keys and values into the FP8 cache; sigmoid of the gate |
+| `attention_out` | gate times attention, and the output product |
+| `norms`, twice | norm behind attention or MLP, sum with the hidden states, norm in front of the next product |
+| `mlp_in` | gate and up, with their activation |
+| `mlp_out` | down |
+
+- **Codes are used as they are.** A 4-bit code (E2M1) becomes FP16 with two bit operations, its FP8 scale with one multiplication; the product of both is exact in FP16. The sums are in FP32, the matrix instruction does the rest.
+- **Rows come sorted.** Every kernel writes its result in the order in which the next one reads it. So no kernel turns rows around.
+- **Two blocks finish a result together** where it needs both, as gate and up do. The one that comes last computes it, a counter on the card tells which. Nothing waits.
+- The weights are those of Humming's packing, so nothing is loaded twice. A weight with a negative scale, which no known checkpoint has, is refused at the start.
+
+### 6.2 The kernels alone (test 1)
+
+Recorded hidden states of layers 1, 26 and 51 (the last without rotation), 1, 8 and 16 rows; mean error, the range over all nine cases:
+
+| Result | Original | New |
+|---|---:|---:|
+| Sum with the hidden states | 1.06 to 2.04e-4 | 0.97 to 1.90e-4 |
+| Norm of the sum | 2.11 to 3.17e-4 | 1.53 to 2.28e-4 |
+| Norm in front of the first layer | 1.35 to 2.05e-4 | 1.35 to 2.05e-4 |
+| Queries | 3.95 to 5.96e-4 | 1.72 to 2.62e-4 |
+| Keys | 2.13 to 2.64e-2 | 2.13 to 2.64e-2 |
+| Values | 2.58 to 3.20e-2 | 2.58 to 3.20e-2 |
+| Gate | 2.81 to 4.35e-4 | 2.03 to 2.10e-4 |
+| Attention, output | 4.08 to 6.68e-4 | 2.87 to 4.43e-4 |
+| MLP, gate × up | 3.46 to 6.31e-4 | 1.28 to 2.36e-4 |
+| MLP, output | 2.48 to 3.30e-4 | 2.01 to 2.33e-4 |
+
+All cases keep both limits. Keys and values have the original's error, which is that of FP8 itself.
+
+### 6.3 Settings and time
+
+200 calls per setting on a free card, median in µs with 8 rows, in brackets with 16. "Memory" is reading the weights once at 531 GB/s:
+
+| Kernel | 2 warps | 4 warps | 8 warps | 16 warps | Memory | Original, 8 rows |
+|---|---:|---:|---:|---:|---:|---:|
+| `attention_in` | 63.8 (69.5) | 48.6 (53.8) | **43.2 (54.5)** | 43.5 | 30.7 | 74.9 in 10 kernels |
+| `attention_out` | 26.4 (31.7) | **20.1 (24.9)** | 19.7 (29.4) | 23.3 | 14.4 | 24.4 in 2 |
+| `mlp_in` | **150.1 (160.1)** | 150.1 (180.7) | 154.0 (185.9) | 159.5 | 140.8 | 163.0 in 2 |
+| `mlp_out` | 110.8 (132.8) | 75.2 (78.8) | **73.8 (80.9)** | 77.6 | 70.4 | 81 in 1 |
+| `norms`, both | | | | | | 24.4 in 4 |
+
+`norms` runs with 32 warps, one block per row, 5.5 µs per call. The kernels of a layer take 298 µs together instead of 368. The MLP is at 94 to 95 % of what the memory gives, so nothing is left there with these weights.
+
+### 6.4 M1, M2 and M3 together
+
+Traced runs as in section 5.5, with the profile of section 1 for Muse Glimmer:
+
+| Time per decode step | Original | M1 | M1 to M3 | |
+|---|---:|---:|---:|---:|
+| At 4K | 28.8 ms | 27.1 ms | 23.3 ms | 1.24 × |
+| At 32K | 29.6 ms | 27.9 ms | 24.1 ms | 1.23 × |
+| 2,048 tokens after a short prompt | 27.8 ms | 26.9 ms | 23.1 ms | 1.21 × |
+| Image, 448 × 224 | 27.1 ms | 26.7 ms | 22.8 ms | 1.19 × |
+
+- All three runs take the same number of steps for the same prompt. The first token comes at the same time: 2.54 to 2.56 s at 4K, 22.1 to 22.4 s at 32K, 87 to 88 ms after a short prompt.
+- The 1.15 × that section 1.6 proposed for the decode of Muse Glimmer is met in the trace.
+- With these kernels the layers of a step do not use Humming's any more. Sums in FP16 (section 7) then change the prompts and the draft model only.
+
+### 6.5 Probabilities (test 2)
+
+30 texts, against the original's kernels in the same mode and shape:
+
+| | Limit | M2 and M3 |
+|---|---:|---:|
+| Apart | 0.035 | 0.0281 |
+| Worse, plus two standard errors | 0.003 | −0.0007 + 0.0009 |
+| Same likeliest token | – | 98.5 % |
+
+That is closer to the original than its own variants are to each other (0.031 to 0.032 in section 2.2).
+
+### 6.6 GSM8K (test 3)
+
+1,319 questions in `fast`, against the original's kernels:
+
+| | Original | M1 to M3 |
+|---|---:|---:|
+| Right answers | 1,277 (96.82 %) | 1,280 (97.04 %) |
+| Right only here | 3 | 6 |
+| McNemar's p | | 0.51 |
+| Accepted drafts per step, of 7 | 4.242 | 4.266 |
+
+808 of the answers are the same token by token.
+
+**Result:** M1 to M3 keep the limits of all three tests and make the decode faster. They stay behind `--new-kernels` until the acceptance of this phase.
+
+## 7. Muse Glimmer with sums in FP16
+
+Building block 4, the trial of the plan's proposal 6. It needs no new code: Humming, whose kernels compute the NVFP4 products of the original, has a switch for sums in FP16, `VLLM_HUMMING_USE_F16_ACCUM`. It is off in every recipe of the original. The set of kernels that the port generates with it is bitwise that of the original with its own switch, all 78 of them. Everything else is as before; M1 is off.
+
+**Time,** traced runs, no benchmark, one request, `fast`, NVFP4 weights, FP8 KV, drafts of 7 tokens:
+
+| | Sums in FP32 | Sums in FP16 | |
+|---|---:|---:|---:|
+| First token at 4K | 2.56 s | 1.84 s | 0.72 |
+| First token at 32K | 22.2–22.4 s | 16.3–16.4 s | 0.73 |
+| First token after a short prompt | 87–88 ms | 64–65 ms | 0.74 |
+| First token after an image, 448 × 224 | 352–359 ms | 270 ms | 0.77 |
+| Decode at 4K | 259 tokens/s | 267 tokens/s | 1.03 |
+| Decode at 32K | 266 tokens/s | 271 tokens/s | 1.02 |
+
+So this is the one change here that makes the prefill faster. The target for the first token after an image, 0.8 of the original's time, is met in the trace.
+
+**Quality.** Test 1 does not apply, because the kernels are the original's with another setting. Test 2 ran in both shapes, each against sums in FP32 in the same shape:
+
+| | Limit | Decode steps | Prompt |
+|---|---:|---:|---:|
+| Test 2: apart | 0.035 | 0.0343 | **0.0366** |
+| Test 2: worse, plus two standard errors | 0.003 | −0.0007 + 0.0011 | +0.0007 + 0.0011 |
+| Test 2: same likeliest token | – | 98.1 % | 98.1 % |
+
+| | Limit | Sums in FP32 | Sums in FP16 |
+|---|---:|---:|---:|
+| Test 3: right answers of 1,319 | ≥ 95.82 % | 1,277 (96.82 %) | 1,280 (97.04 %) |
+| Test 3: McNemar's p | ≥ 0.05 | | 0.55 |
+
+- **On prompts the distance is over the limit,** by 0.0016. So sums in FP16 do not pass test 2. The limit stays: it was fixed before, and the prompts are where this setting has its effect.
+- **No loss shows.** The mean of test 2 stays within its limit in both shapes. In GSM8K 7 questions are right only with sums in FP16 and 4 only with sums in FP32. The probabilities move a little farther from the original's than those of its own variants do (0.031 to 0.032), in no direction.
+
+**With M1 to M3** the decode steps no longer use these sums, except for the draft model. The gains add up: first token 0.72 to 0.73 of the original's time, after an image 266 to 270 instead of 352 ms (0.76 to 0.77), a decode step at 4K 23.3 instead of 28.8 ms.
+
+**Open:** whether they become the default for Muse Glimmer, an option or neither is the user's decision.
+
+## 8. Under compute-sanitizer
+
+NVIDIA's compute-sanitizer 13.0.85 watched the tests of sections 5.2 and 6.2 while all 25 new kernels ran:
+
+| Tool | Looks for | Qwen4, 15 kernels | Muse Glimmer, 10 kernels |
+|---|---|---:|---:|
+| memcheck | reads and writes outside of the buffers | 0 | 0 |
+| racecheck | two threads at the same shared memory without order | 0 | 0 |
+| synccheck | wrong use of barriers | 0 | 0 |
+
+- **The test of the test:** a copy of `attention_out` that writes 64 numbers behind its place was reported at once, with the block and the thread.
+- PyTorch's cache of the cards' memory was off, so every buffer is an allocation of its own and a step over its end is seen.
+- The tool also lists calls to the driver that fail. The port reads the sizes of a kernel's parameters by asking until the driver says no; those calls are expected and left out.
