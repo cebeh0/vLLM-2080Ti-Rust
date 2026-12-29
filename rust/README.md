@@ -51,7 +51,7 @@ The same by hand, from the checkout to the first chat, on a machine with two con
   ```
 
   Everything here was built and measured with an image from `build.sh`. The published one has not been tried; its list of layers begins with the same 40, which are the official vLLM image.
-- **The checkpoint,** 45 GB. Measured is [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI. The profiles of the original name [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), which has not been tried with the port.
+- **The checkpoint,** 48 GB. Measured is [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI. The profiles of the original name [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), which has not been tried with the port.
 - **The draft model** [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 0.8 GB.
 
 The scripts may note that a cache and a checkpoint under `/opt/ki-server` were not found. These are paths of the test machine; the quick start does not need them.
@@ -92,6 +92,8 @@ The second model takes the same steps, with other files:
   (cd ../vllm-0.3.8 && ./build.sh)    # vllm-2080ti:0.3.8-vllm0.34.0
   rust/parity/ordered/build.sh        # vllm-2080ti-ordered:0.3.8-vllm0.34.0
   ```
+
+  Or take the published `ghcr.io/weicj/vllm-2080ti-definitive:v0.3.8` and name it like the first line's image. It shares its large layers with the image above and needs only about 60 MB more.
 
 - **The checkpoint,** 17 GB. Measured is [Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored), an edited version of Meta's [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), which starts and gave the same answers as the original in a short test ([FINDINGS-MUSE](../docs/rust-port/FINDINGS-MUSE.md) §23).
 - **The draft model** [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), 1.8 GB.

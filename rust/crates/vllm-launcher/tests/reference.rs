@@ -925,6 +925,49 @@ fn kernels_of_every_route() {
     }
 }
 
+/// `setup.sh` offers routes under their own names and profiles, and its lists of
+/// the models' files name a hash and a size for each.
+#[test]
+fn setup_script() {
+    let rust = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let text = std::fs::read_to_string(rust.join("setup.sh")).unwrap();
+    let offered = text.lines().filter_map(|line| {
+        let case = line.trim().strip_suffix(" ;;")?;
+        case.split_once(") profile=")
+    });
+    let mut names = Vec::new();
+    for (case, profile) in offered {
+        let (_, name) = case.split_once(':').expect(case);
+        let route = ROUTES.iter().find(|r| r.name == name).expect(name);
+        assert_eq!(route.profile.strip_suffix(".env"), Some(profile));
+        names.push(name);
+    }
+    assert_eq!(names, ["fp8kv1x", "fp8kv2x", "fp8kv3x", "muse"]);
+
+    for model in ["qwen4", "qwen4-draft", "muse", "muse-draft"] {
+        let list = std::fs::read_to_string(rust.join(format!("models/{model}.txt"))).unwrap();
+        let (head, files) = list.split_once('\n').unwrap();
+        assert!(head.starts_with("# https://huggingface.co/"), "{head}");
+        let revision = head.rsplit_once("/resolve/").unwrap().1;
+        assert_eq!(revision.len(), 40, "{revision}");
+        for file in files.lines() {
+            let fields: Vec<&str> = file.split(' ').collect();
+            let [hash, size, name] = fields[..] else {
+                panic!("{model}: {file}");
+            };
+            let digits = match hash.split_once(':') {
+                Some(("sha256", digest)) if digest.len() == 64 => digest,
+                // git's own name of a small file
+                Some(("git", digest)) if digest.len() == 40 => digest,
+                _ => panic!("{model}: {file}"),
+            };
+            assert!(digits.bytes().all(|c| c.is_ascii_hexdigit()), "{file}");
+            assert!(size.parse::<u64>().is_ok(), "{file}");
+            assert!(!name.starts_with('/') && !name.contains(".."), "{file}");
+        }
+    }
+}
+
 /// The lists of settings in the documentation are the program's.
 #[test]
 fn documented() {

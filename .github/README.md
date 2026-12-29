@@ -136,7 +136,7 @@ One process per card, no Python, no compiler: the kernels are built once, ahead 
 |---|---|
 | Cards | **2 × RTX 2080 Ti with 22 GB** (modified cards). Nothing else is supported |
 | System | Linux with Docker and the NVIDIA runtime. Tested on one machine: Ubuntu 26.04, driver 580.196.07, NVLink bridge, 64 GB RAM |
-| Disk | about 100 GB for Qwen4: 46 GB for the models, the rest for the original's image, the port's image, kernels and build. Muse Glimmer has 19 GB of models and needs a newer image of the original on top, 36 GB |
+| Disk | about 100 GB for Qwen4: 49 GB for the models, the rest for the original's image, the port's image, kernels and build. About 70 GB for Muse Glimmer, which has 19 GB of models |
 | Model | Qwen4-35B-A3B in NVFP4 or INT4, or Muse Glimmer 1.5 30B in NVFP4, with the DFlash2 draft model that belongs to it |
 
 ```bash

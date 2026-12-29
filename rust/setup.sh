@@ -288,6 +288,7 @@ is_whole() {
 # download LIST DIRECTORY: whole files stay, a part of one is continued.
 download() {
     local url hash size file
+    local -a progress
     url=$(list_url "$1")
     mkdir -p "$2"
     while read -r hash size file; do
@@ -297,10 +298,14 @@ download() {
             rm "$2/$file"
         fi
         mkdir -p "$(dirname "$2/$file")"
-        say "  $file, $((size / 1000000)) MB"
+        progress=(-sS)
+        if (( size >= 1000000 )); then
+            say "  $file, $((size / 1000000)) MB"
+            progress=(--progress-bar)
+        fi
         # A part that is as long as the file has all of it, or is damaged.
         if [[ ! -f $2/$file.part || $(stat -c %s "$2/$file.part") -lt $size ]]; then
-            curl -fL --progress-bar --retry 8 --retry-delay 5 --retry-all-errors -C - \
+            curl -fL "${progress[@]}" --retry 8 --retry-delay 5 --retry-all-errors -C - \
                 -o "$2/$file.part" "$url/$file" </dev/null || die "$url/$file: not loaded. Another run goes on from here."
         fi
         if ! is_whole "$2/$file.part" "$hash" "$size"; then
@@ -336,6 +341,19 @@ get_cmake() {
         docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$home/toolchain:/toolchain" \
             --entrypoint pip "$REFERENCE" install --no-cache-dir --no-deps --only-binary :all: \
             --require-hashes --target /toolchain/py -r /toolchain/cmake.txt
+}
+
+# Kernels stay until an update of the repository brings another recipe for them.
+# Those without a note of theirs were not built here and are left alone.
+get_kernels() {
+    local recipe built=$home/kernels/$route
+    recipe=$(git rev-parse --verify --quiet "HEAD:rust/kernels-aot/routes/$profile") || recipe=unknown
+    if [[ -f $built.recipe && $(<"$built.recipe") != "$recipe" ]]; then
+        rm -r "$built" "$built.recipe"
+    fi
+    if [[ -e $built ]]; then return; fi
+    step "The kernels of $route, about 5 minutes" rust/image/kernels.sh "$home/kernels" "$route"
+    echo "$recipe" >"$built.recipe"
 }
 
 # The runtime image is up to date if it was built from this checkout with this route.
@@ -463,7 +481,7 @@ build() {
     export RUSTPORT_TOOLCHAIN=$tools RUSTPORT_GPUS=none RUSTPORT_IMAGE=$REFERENCE RUSTPORT_IMAGE_MUSE=$ORDERED
     cd "$repository"
     step "The packages of the port" rust/scripts/cargo-in-reference.sh fetch --locked
-    step "The kernels of $route, about 5 minutes" rust/image/kernels.sh "$home/kernels" "$route"
+    get_kernels
     runtime=rustport:$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/Cargo.toml | head -n 1)
     revision=$(git describe --always --abbrev=40 --exclude '*' --dirty 2>/dev/null || echo unknown)
     has_runtime || step "The server and its image, about 10 minutes" rust/image/build.sh "$home/kernels"
