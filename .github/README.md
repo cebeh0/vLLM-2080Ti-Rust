@@ -152,7 +152,7 @@ The original supports many more cards and models. If you have other cards or wan
 - **Four cards:** parts are built, but nothing has run on four cards and the server cannot start there.
 - **T10 cards:** two of the six profiles of Qwen4 are the original's T10 profiles. They were measured on 2080 Ti only.
 - **Several requests at full length:** with DFlash2, 4 × 262K does not fit into the memory and does not start in any mode. 2 × 524K starts in `fast` and `safe`, 3 × 300K in all four modes.
-- **Muse Glimmer:** only the one profile above, not the original's 18 with INT4, INT8 or FP8 weights and INT4 or NVFP4 KV cache. Meta's own checkpoint has not been tried, only the edited one named above.
+- **Muse Glimmer:** only the one profile above, not the original's 18 with INT4, INT8 or FP8 weights and INT4 or NVFP4 KV cache. Measured is the edited checkpoint named above; Meta's own one starts and gave the same answers as the original in a short test.
 - **API:** beam search, enforced grammars (JSON schema, regex) and video are refused with an error.
 
 ## Documents

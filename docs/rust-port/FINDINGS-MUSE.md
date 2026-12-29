@@ -3,7 +3,7 @@
 
 # Findings phase 8 – Muse Glimmer 1.5 30B, basic version
 
-As of: 2026-12-29. The plan is [PLAN-MUSE.md](PLAN-MUSE.md). The reference is in §1 to §4, the parts of the port in §5 to §14, the comparison of the answers in §15 to §17, the long run in §18, the speed in §19, the counter-check of Qwen4 in §20, the spread of the unchanged reference in §21, the acceptance criteria in §22.
+As of: 2026-12-29. The plan is [PLAN-MUSE.md](PLAN-MUSE.md). The reference is in §1 to §4, the parts of the port in §5 to §14, the comparison of the answers in §15 to §17, the long run in §18, the speed in §19, the counter-check of Qwen4 in §20, the spread of the unchanged reference in §21, the acceptance criteria in §22, Meta's own checkpoint in §23.
 
 Everything here was run on 2 × RTX 2080 Ti 22 GB with NVLink, with the checkpoint "Uncensored", an edited version of the NVFP4 release, and its NVFP4 draft. The original checkpoint is not tried.
 
@@ -383,9 +383,20 @@ The user accepted Phase 8 on 2026-12-29, knowing the values below and what remai
 
 **What remains open:**
 
-- **Only one checkpoint is tried,** the edited version "Uncensored", not Meta's original.
+- **Only one checkpoint is measured,** the edited version "Uncensored". Meta's original was tried briefly after the acceptance (§23).
 - **Only one route.** INT4 weights with their faster prefill are the natural next step, and need a download of about 17 GB.
 - **The driver error** (Xid 119, §11) occurred once, in the reference, and not again since. Its cause is unknown.
 - **Decode in real chats** is lower than in the benchmark on both sides and was not measured (§19).
 - **0.8 for the first token after an image** is a goal of the phase with new kernels ([PHASE-PLAN](PHASE-PLAN.md)).
 - **Agreed for afterwards:** the check of the foreign packages, directly after the acceptance.
+
+## 23. Meta's own checkpoint
+
+After the acceptance, on 2026-12-29, the user asked to load Meta's original, too, and to test that it starts, without a benchmark: [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), revision `10be8b0a`, 17.4 GB. All files have the checksums of the repository. Configuration and chat template are byte for byte those of the version "Uncensored", so only the weights differ.
+
+- **It starts** with the launcher and the runtime image like the other one, in `fast`, in 27 s with a warm page cache. It has the same KV cache of 2,557,462 tokens, ends with exit code 0, and there was no driver error.
+- **It answers** text, code, one and two images, a tool call, a streamed request and a prompt of 17,354 tokens.
+- **The answers are those of the reference.** Eight requests, greedy and one with a seed, went to the port as shipped and to the ordered v0.3.8 with the same checkpoint, both in `fast`: the thinking, the answers, the tool call and the token counts are equal in all eight. Two of them end at the limit of 2,500 tokens.
+- **The model thinks at length,** on both sides. For a simple question in German it takes about 1,700 tokens, and for a question about a long list it first copies the list. A small `max_tokens` therefore often ends before the answer begins; `reasoning_effort` in `chat_template_kwargs` shortens the thinking.
+
+Speed, `safe` and the whole parity set were not run with this checkpoint.

@@ -78,7 +78,7 @@ The second model takes the same steps, with other files:
   rust/parity/ordered/build.sh ../vllm-0.3.8       # vllm-2080ti-ordered:0.3.8-vllm0.34.0
   ```
 
-- **The checkpoint,** 17 GB. Measured is [Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored), an edited version of Meta's [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), which has not been tried with the port.
+- **The checkpoint,** 17 GB. Measured is [Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored), an edited version of Meta's [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), which starts and gave the same answers as the original in a short test ([FINDINGS-MUSE](../docs/rust-port/FINDINGS-MUSE.md) §23).
 - **The draft model** [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), 1.8 GB.
 
 With the second image there, step 3 builds the kernels of both models. For Muse alone it is `rust/image/kernels.sh ~/rustport/kernels muse`. After step 4 the start is:
