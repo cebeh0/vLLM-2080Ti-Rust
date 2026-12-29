@@ -25,7 +25,10 @@ mod weights;
 
 pub use config::{DraftConfig, DraftKind};
 pub use inputs::{DraftInputs, DraftLimits, TargetStep};
-pub use layers::{DraftAttention, DraftCache, DraftLayer};
+pub use layers::{
+    unified_attention, AttentionBatch, AttentionShape, DraftAttention, DraftCache, DraftLayer,
+    KvScales, SplitKScratch,
+};
 pub use sm75::Mlp;
 pub use weights::{ConvWeights, DraftLayerWeights, DraftWeights, SelectorWeights};
 
@@ -43,7 +46,7 @@ use crate::rope::rotary_embedding;
 use crate::runtime::Runtime;
 use crate::weights::TpRank;
 use inputs::PAD_SLOT_ID;
-use layers::{of_group, rms_norm, AttentionBatch, KvScales, LayerParts, SplitKScratch};
+use layers::{of_group, rms_norm, LayerParts};
 use selector::Selector;
 use sm75::ResidualNorm;
 
@@ -121,7 +124,7 @@ pub struct DraftModel<'w> {
     selector: Selector<'w>,
     inputs: DraftInputs,
     scales: KvScales,
-    /// For a causal draft.
+    /// For the attention in parts.
     scratch: Option<SplitKScratch>,
     /// `_aux_staging`: float16 `[tokens of a full step, hidden states]`, from
     /// where a graph reads the target's hidden states. Only for graphs.
@@ -174,15 +177,17 @@ impl<'w> DraftModel<'w> {
         let layers = (weights.layers.iter().zip(caches).enumerate())
             .map(|(l, (w, cache))| DraftLayer::new(&parts, l, w, cache))
             .collect::<Result<Vec<_>>>()?;
-        let scratch = match config.kind {
-            DraftKind::Sm75Transport => Some(SplitKScratch::new(
-                rt,
-                limits.max_num_reqs * limits.query_len(),
-                config.num_attention_heads / world,
-                config.head_dim,
-            )?),
-            DraftKind::WideResidual => None,
-        };
+        let split = config.kind == DraftKind::Sm75Transport || rt.new_kernels().draft_attention;
+        let scratch = split
+            .then(|| {
+                SplitKScratch::new(
+                    rt,
+                    limits.max_num_reqs * limits.query_len(),
+                    config.num_attention_heads / world,
+                    config.head_dim,
+                )
+            })
+            .transpose()?;
         Ok(Self {
             fc: parts.linear(&weights.fc)?,
             norm: ResidualNorm::new(&weights.norm, config.rms_norm_eps, config.kind),

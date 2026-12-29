@@ -27,7 +27,7 @@ use vllm_model::muse::{
 };
 use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
 use vllm_model::vision::{VisionConfig, VisionTower, VisionWeights};
-use vllm_model::{ModelConfig, ModelWeights, Runtime, TextConfig, TpRank};
+use vllm_model::{ModelConfig, ModelWeights, NewKernels, Runtime, TextConfig, TpRank};
 use vllm_sys::cuda::MemInfo;
 use vllm_sys::dist::{
     dcp_group_ranks, GraphInputs, GroupCommunicator, ProcessGroup, TpCommunicator,
@@ -96,6 +96,8 @@ pub struct RouteFiles {
     /// The kernels-aot outputs of the route.
     pub triton_aot: PathBuf,
     pub humming_aot: PathBuf,
+    /// This port's own kernels that take the place of the original's.
+    pub new_kernels: NewKernels,
 }
 
 /// `num_speculative_tokens` of the launcher's routes with DFlash2.
@@ -375,7 +377,8 @@ impl RankSetup<'_> {
         let kernels = HummingKernels::open(&self.files.humming_aot)?;
         let repack = WeightRepack::for_checkpoint(&kernels, place.device_index, self.ckpt.dir())?;
         let weights = ModelWeights::load(self.ckpt, config, tp, device, &repack)?;
-        let rt = Runtime::new(place.device_index, &self.files.triton_aot)?;
+        let rt = Runtime::new(place.device_index, &self.files.triton_aot)?
+            .with_new_kernels(self.files.new_kernels);
         let dispatch = HummingDispatch::open(&kernels, &self.files.humming_aot)?;
         let aux_layers = self.aux_layers();
         let mut model = TextModel::new(config, tp, &weights, self.ckpt, &dispatch, &rt)?
@@ -421,7 +424,8 @@ impl RankSetup<'_> {
         let kernels = HummingKernels::open(&self.files.humming_aot)?;
         let repack = WeightRepack::for_checkpoint(&kernels, place.device_index, self.ckpt.dir())?;
         let weights = MuseWeights::load(self.ckpt, config, tp, device, &repack)?;
-        let rt = Runtime::new(place.device_index, &self.files.triton_aot)?;
+        let rt = Runtime::new(place.device_index, &self.files.triton_aot)?
+            .with_new_kernels(self.files.new_kernels);
         let dense = DenseDispatch::open(&kernels, &self.files.humming_aot)?;
         let model = MuseModel::new(config, tp, &weights, &dense, &rt)?
             .with_aux_layers(&self.aux_layers())?;

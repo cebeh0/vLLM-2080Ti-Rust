@@ -212,7 +212,7 @@ pub struct AttentionBatch<'a> {
     /// int32 `[requests + 1]`.
     pub query_start_loc: &'a Tensor,
     pub scales: &'a KvScales,
-    /// For a causal draft.
+    /// For the attention in parts: always for a causal draft.
     pub scratch: Option<&'a SplitKScratch>,
 }
 
@@ -336,6 +336,204 @@ impl<'w> GroupedConv<'w> {
     }
 }
 
+/// The heads of a rank and what they see of the context.
+#[derive(Debug, Clone, Copy)]
+pub struct AttentionShape {
+    pub heads: i64,
+    pub kv_heads: i64,
+    pub head_dim: i64,
+    /// Tokens to each side.
+    pub window: i64,
+    /// Whether a token sees only those before it.
+    pub causal: bool,
+}
+
+/// `unified_attention` of the queries `q`, `[tokens, heads, head size]`, over
+/// the keys and values in `cache`: with `batch.scratch`
+/// `kernel_unified_attention` in its split-K form, then `reduce_segments`;
+/// else the kernel's form with two dimensions alone, which no causal draft of
+/// a route needs.
+///
+/// The original takes the split-K form for a causal draft alone. The kernel
+/// itself has it for the other kind, too, and
+/// [`NewKernels`](crate::NewKernels)`::draft_attention` makes use of that.
+pub fn unified_attention(
+    rt: &Runtime,
+    shape: AttentionShape,
+    cache: &DraftCache,
+    batch: &AttentionBatch<'_>,
+    q: &Tensor,
+    out: &Tensor,
+) -> Result<()> {
+    let AttentionShape {
+        heads,
+        kv_heads,
+        head_dim,
+        window,
+        causal,
+    } = shape;
+    let rows = q.sizes()?[0];
+    let n = batch.num_reqs;
+    let queries_per_kv = heads / kv_heads;
+    let block_q = BLOCK_M / queries_per_kv;
+    if BLOCK_M % queries_per_kv != 0 {
+        return Err(err(format!("{queries_per_kv} query heads per K/V head")));
+    }
+    // Every request has as many query tokens. With more of them, more
+    // query blocks than the threshold, or more rows than the scratch,
+    // the reference takes the kernel's 2-D form for a causal draft, too,
+    // which no route is built with.
+    let blocks = n * cdiv(rows / n, block_q);
+    let split = match batch.scratch {
+        Some(scratch) => {
+            blocks <= SPLIT_K_BLOCKS / kv_heads
+                && rows / n <= SPLIT_K_QUERY_LEN
+                && scratch.max.sizes()?[0] >= rows
+        }
+        None => !causal,
+    };
+    let block_table = of_group(batch.block_tables, cache.group)?;
+    if !split || block_table.sizes()?[0] != n {
+        return Err(err(format!(
+            "attention of {n} requests with {rows} query tokens, block table {:?}",
+            block_table.sizes()?
+        )));
+    }
+    let scratch = batch.scratch;
+    let (tile, segments) = match scratch {
+        Some(_) => (SPLIT_K_TILE, SEGMENTS),
+        None => (TILE, 1),
+    };
+    let descale = [n, kv_heads];
+    let k_descale = ops::expand(&batch.scales.key, &descale)?;
+    let v_descale = ops::expand(&batch.scales.value, &descale)?;
+    let head_padded = next_power_of_2(head_dim);
+    let block_table_stride = block_table.strides()?[0];
+    let (qs, os) = (q.strides()?, out.strides()?);
+    let (ks, vs) = (cache.key.strides()?, cache.value.strides()?);
+    let no = TritonArg::Bool(false);
+    let int = TritonArg::Int;
+
+    let mut args = vec![
+        TritonArg::Tensor(out),
+        TritonArg::Tensor(q),
+        TritonArg::Tensor(&cache.key),
+        TritonArg::Tensor(&cache.value),
+        TritonArg::None, // sinks
+        TritonArg::Tensor(block_table),
+        TritonArg::Tensor(batch.seq_lens),
+        TritonArg::None, // ALiBi slopes
+        TritonArg::None, // relative position bias
+        TritonArg::Float((head_dim as f64).powf(-0.5)),
+        TritonArg::None, // q descale
+        TritonArg::Tensor(&k_descale),
+        TritonArg::Tensor(&v_descale),
+        TritonArg::Float(1.0),
+        int(0), // softcap
+        int(heads),
+        int(queries_per_kv),
+        int(block_table_stride),
+        int(qs[0]),
+        int(qs[1]),
+        int(os[0]),
+        int(os[1]),
+        int(0), // bias stride
+        int(cache.block_size),
+        int(tile),
+        int(head_dim),
+        int(head_padded),
+        // ALiBi slopes, their square root, bias, softcap, sinks.
+        no,
+        no,
+        no,
+        no,
+        no,
+        int(window),
+        TritonArg::Bool(causal),
+        no, // causal per request
+        TritonArg::None,
+        no, // multimodal prefix
+        int(0),
+        TritonArg::None,
+        // Prefix lengths of R-SWA, which is off.
+        TritonArg::Tensor(batch.seq_lens),
+        int(0),
+        no,
+    ];
+    args.extend(ks.iter().chain(&vs).map(|&s| int(s)));
+    args.extend([
+        TritonArg::Tensor(batch.query_start_loc),
+        int(block_q),
+        int(n),
+        int(BLOCK_M),
+        int(segments),
+        no, // FP8 output
+        TritonArg::Bool(scratch.is_some()),
+    ]);
+    args.extend(match scratch {
+        Some(s) => [&s.output, &s.max, &s.exp_sum].map(TritonArg::Tensor),
+        None => [TritonArg::None; 3],
+    });
+    // Scale caches of a quantized cache and their strides.
+    args.extend([TritonArg::None; 8]);
+    args.push(int(0)); // KVQuantMode.NONE
+    if !causal {
+        // The kernel of the reference that runs these drafts, v0.3.8,
+        // has two constants more: INT4 K/V in groups of 32 and NVFP4.
+        args.extend([no, no]);
+    }
+    args.extend([
+        TritonArg::Float(FP8_RANGE.0),
+        TritonArg::Float(FP8_RANGE.1),
+        int(-1), // chunked attention
+        int(-1),
+        // Tensor descriptors (2), FP8 queries, multimodal prefix clamp.
+        no,
+        no,
+        no,
+        no,
+    ]);
+    rt.triton(
+        UNIFIED_ATTENTION,
+        [
+            grid_dim(rows / block_q + n)?,
+            grid_dim(kv_heads)?,
+            grid_dim(segments)?,
+        ],
+        &args,
+    )?;
+    let Some(scratch) = scratch else {
+        return Ok(());
+    };
+    rt.triton(
+        REDUCE_SEGMENTS,
+        [grid_dim(rows)?, grid_dim(heads)?, 1],
+        &[
+            TritonArg::Tensor(out),
+            TritonArg::Tensor(&scratch.output),
+            TritonArg::Tensor(&scratch.max),
+            TritonArg::Tensor(&scratch.exp_sum),
+            TritonArg::Tensor(batch.seq_lens),
+            int(n),
+            int(heads),
+            TritonArg::Float(1.0),
+            int(os[0]),
+            int(os[1]),
+            int(block_table_stride),
+            int(tile),
+            int(head_dim),
+            int(head_padded),
+            TritonArg::Tensor(batch.query_start_loc),
+            int(block_q),
+            int(segments),
+            no,
+            TritonArg::Float(FP8_RANGE.0),
+            TritonArg::Float(FP8_RANGE.1),
+            int(window),
+        ],
+    )
+}
+
 /// `DFlashQwen3Attention` of one layer: the query tokens of a pass over the
 /// draft's K/V, which hold the context's already.
 #[derive(Debug)]
@@ -407,7 +605,15 @@ impl DraftAttention<'_> {
             of_group(batch.slots, self.cache.group)?,
             batch.scales,
         )?;
-        self.attend(rt, batch, &q, &by_head(&attended, self.heads)?)?;
+        let shape = AttentionShape {
+            heads: self.heads,
+            kv_heads: self.kv_heads,
+            head_dim: self.head_dim,
+            window: self.window,
+            causal: self.kind == DraftKind::Sm75Transport,
+        };
+        let out = by_head(&attended, self.heads)?;
+        unified_attention(rt, shape, &self.cache, batch, &q, &out)?;
         rt.observe(&format!("{name}.attn"), &[&attended])?;
         // `output_input_scale`: into the range of FP16's residual parts.
         let scaled = match self.kind {
@@ -418,179 +624,6 @@ impl DraftAttention<'_> {
         rt.observe(&format!("{name}.o_proj"), &[&out])?;
         rt.observe(name, &[&out])?;
         Ok(out)
-    }
-
-    /// `unified_attention`: for a causal draft `kernel_unified_attention` in
-    /// its split-K form, then `reduce_segments`; else the kernel's form with
-    /// two dimensions alone.
-    fn attend(
-        &self,
-        rt: &Runtime,
-        batch: &AttentionBatch<'_>,
-        q: &Tensor,
-        out: &Tensor,
-    ) -> Result<()> {
-        let rows = q.sizes()?[0];
-        let n = batch.num_reqs;
-        let queries_per_kv = self.heads / self.kv_heads;
-        let block_q = BLOCK_M / queries_per_kv;
-        if BLOCK_M % queries_per_kv != 0 {
-            return Err(err(format!("{queries_per_kv} query heads per K/V head")));
-        }
-        // Every request has as many query tokens. With more of them, more
-        // query blocks than the threshold, or more rows than the scratch,
-        // the reference takes the kernel's 2-D form for a causal draft, too,
-        // which no route is built with.
-        let blocks = n * cdiv(rows / n, block_q);
-        let causal = self.kind == DraftKind::Sm75Transport;
-        let split = match batch.scratch {
-            Some(scratch) if causal => {
-                blocks <= SPLIT_K_BLOCKS / self.kv_heads
-                    && rows / n <= SPLIT_K_QUERY_LEN
-                    && scratch.max.sizes()?[0] >= rows
-            }
-            _ => !causal,
-        };
-        let block_table = of_group(batch.block_tables, self.cache.group)?;
-        if !split || block_table.sizes()?[0] != n {
-            return Err(err(format!(
-                "attention of {n} requests with {rows} query tokens, block table {:?}",
-                block_table.sizes()?
-            )));
-        }
-        let scratch = batch.scratch.filter(|_| causal);
-        let (tile, segments) = match scratch {
-            Some(_) => (SPLIT_K_TILE, SEGMENTS),
-            None => (TILE, 1),
-        };
-        let descale = [n, self.kv_heads];
-        let k_descale = ops::expand(&batch.scales.key, &descale)?;
-        let v_descale = ops::expand(&batch.scales.value, &descale)?;
-        let head_padded = next_power_of_2(self.head_dim);
-        let block_table_stride = block_table.strides()?[0];
-        let (qs, os) = (q.strides()?, out.strides()?);
-        let (ks, vs) = (self.cache.key.strides()?, self.cache.value.strides()?);
-        let no = TritonArg::Bool(false);
-        let int = TritonArg::Int;
-
-        let mut args = vec![
-            TritonArg::Tensor(out),
-            TritonArg::Tensor(q),
-            TritonArg::Tensor(&self.cache.key),
-            TritonArg::Tensor(&self.cache.value),
-            TritonArg::None, // sinks
-            TritonArg::Tensor(block_table),
-            TritonArg::Tensor(batch.seq_lens),
-            TritonArg::None, // ALiBi slopes
-            TritonArg::None, // relative position bias
-            TritonArg::Float((self.head_dim as f64).powf(-0.5)),
-            TritonArg::None, // q descale
-            TritonArg::Tensor(&k_descale),
-            TritonArg::Tensor(&v_descale),
-            TritonArg::Float(1.0),
-            int(0), // softcap
-            int(self.heads),
-            int(queries_per_kv),
-            int(block_table_stride),
-            int(qs[0]),
-            int(qs[1]),
-            int(os[0]),
-            int(os[1]),
-            int(0), // bias stride
-            int(self.cache.block_size),
-            int(tile),
-            int(self.head_dim),
-            int(head_padded),
-            // ALiBi slopes, their square root, bias, softcap, sinks.
-            no,
-            no,
-            no,
-            no,
-            no,
-            int(self.window),
-            TritonArg::Bool(causal),
-            no, // causal per request
-            TritonArg::None,
-            no, // multimodal prefix
-            int(0),
-            TritonArg::None,
-            // Prefix lengths of R-SWA, which is off.
-            TritonArg::Tensor(batch.seq_lens),
-            int(0),
-            no,
-        ];
-        args.extend(ks.iter().chain(&vs).map(|&s| int(s)));
-        args.extend([
-            TritonArg::Tensor(batch.query_start_loc),
-            int(block_q),
-            int(n),
-            int(BLOCK_M),
-            int(segments),
-            no, // FP8 output
-            TritonArg::Bool(scratch.is_some()),
-        ]);
-        args.extend(match scratch {
-            Some(s) => [&s.output, &s.max, &s.exp_sum].map(TritonArg::Tensor),
-            None => [TritonArg::None; 3],
-        });
-        // Scale caches of a quantized cache and their strides.
-        args.extend([TritonArg::None; 8]);
-        args.push(int(0)); // KVQuantMode.NONE
-        if !causal {
-            // The kernel of the reference that runs these drafts, v0.3.8,
-            // has two constants more: INT4 K/V in groups of 32 and NVFP4.
-            args.extend([no, no]);
-        }
-        args.extend([
-            TritonArg::Float(FP8_RANGE.0),
-            TritonArg::Float(FP8_RANGE.1),
-            int(-1), // chunked attention
-            int(-1),
-            // Tensor descriptors (2), FP8 queries, multimodal prefix clamp.
-            no,
-            no,
-            no,
-            no,
-        ]);
-        rt.triton(
-            UNIFIED_ATTENTION,
-            [
-                grid_dim(rows / block_q + n)?,
-                grid_dim(self.kv_heads)?,
-                grid_dim(segments)?,
-            ],
-            &args,
-        )?;
-        let Some(scratch) = scratch else {
-            return Ok(());
-        };
-        rt.triton(
-            REDUCE_SEGMENTS,
-            [grid_dim(rows)?, grid_dim(self.heads)?, 1],
-            &[
-                TritonArg::Tensor(out),
-                TritonArg::Tensor(&scratch.output),
-                TritonArg::Tensor(&scratch.max),
-                TritonArg::Tensor(&scratch.exp_sum),
-                TritonArg::Tensor(batch.seq_lens),
-                int(n),
-                int(self.heads),
-                TritonArg::Float(1.0),
-                int(os[0]),
-                int(os[1]),
-                int(block_table_stride),
-                int(tile),
-                int(self.head_dim),
-                int(head_padded),
-                TritonArg::Tensor(batch.query_start_loc),
-                int(block_q),
-                int(segments),
-                no,
-                TritonArg::Float(FP8_RANGE.0),
-                TritonArg::Float(FP8_RANGE.1),
-                int(self.window),
-            ],
-        )
     }
 }
 

@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use vllm_core::DraftMetricsLevel;
 use vllm_media::load::Settings;
 use vllm_model::ngram::NgramRows;
+use vllm_model::NewKernels;
 use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS};
 use vllm_runner::route::{Mode, Route};
 use vllm_text::parser::ParserConfig;
@@ -29,6 +30,7 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--mm-processor-kwargs JSON] [--skip-mm-profiling] [--allowed-media-domains DOMAIN...]
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
     [--engram-config JSON] [--disable-log-stats] [--allow-tight-kv] [--disable-dashboard]
+    [--new-kernels none|all|NAME,...]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
 The mode is MODE of the launcher, safe by default; the others need a speculative config.
@@ -39,6 +41,8 @@ the checkpoint, {\"cpu_offload\":true} loads it into RAM (about 19 GiB) before t
 Without it they come from the checkpoint; the reference would load the table.
 A route with more than one request at a time starts only if the KV cache holds all of them at
 full length, unless --allow-tight-kv is given.
+With --new-kernels, GPU kernels of this port take the place of the original's: draft-attention.
+The answers are then no longer those of the original bit for bit.
 The status page of the server and the cards is at /dashboard, unless --disable-dashboard is
 given.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT.
@@ -175,6 +179,7 @@ struct Given {
     model: Option<String>,
     triton_aot: Option<String>,
     humming_aot: Option<String>,
+    new_kernels: NewKernels,
     devices: Option<Vec<i32>>,
     host: String,
     port: Option<u16>,
@@ -227,6 +232,11 @@ impl Given {
             "--model" => self.model = Some(first()?),
             "--triton-aot" => self.triton_aot = Some(first()?),
             "--humming-aot" => self.humming_aot = Some(first()?),
+            "--new-kernels" => {
+                self.new_kernels = first()?
+                    .parse()
+                    .map_err(|e: vllm_sys::Error| e.to_string())?
+            }
             "--devices" => {
                 let text = first()?;
                 let devices = text.split(',').map(|device| number(flag, device.trim()));
@@ -367,6 +377,7 @@ impl Given {
                 model_dir: PathBuf::from(&model),
                 triton_aot: triton_aot.into(),
                 humming_aot: humming_aot.into(),
+                new_kernels: self.new_kernels,
             },
             devices,
             host: self.host,

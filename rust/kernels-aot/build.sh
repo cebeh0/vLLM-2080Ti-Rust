@@ -12,8 +12,10 @@
 #
 #   1. triton/enumerate.py completes routes/<route>/triton/specs.jsonl with
 #      routes/<route>/triton/rules.json;
-#   2. triton/build.py compiles every specialization; captured ones are checked
-#      against the reference cubin recorded in specs.jsonl ("expected");
+#   2. triton/build.py compiles every specialization, also those for this
+#      port's new kernels in routes/<route>/triton/own.jsonl, if there is one;
+#      captured ones are checked against the reference cubin recorded in
+#      specs.jsonl ("expected");
 #   3. triton/params.py writes the parameter list of every kernel
 #      (kernels.jsonl), which vllm_sys::triton::TritonCache needs to pick a
 #      variant at launch;
@@ -54,7 +56,9 @@ run() {
 
 run python3 /tools/triton/enumerate.py --rules /route/triton/rules.json \
   --out /out/triton-enumerated.jsonl /route/triton/specs.jsonl
+own=()
+[[ ! -f $route/triton/own.jsonl ]] || own=(/route/triton/own.jsonl)
 run python3 /tools/triton/build.py --out /out/triton --jobs "$jobs" \
-  /route/triton/specs.jsonl /out/triton-enumerated.jsonl
+  /route/triton/specs.jsonl /out/triton-enumerated.jsonl "${own[@]}"
 run python3 /tools/triton/params.py /out/triton
 run python3 /tools/humming/build.py --out /out/humming --jobs "$jobs" /route/humming

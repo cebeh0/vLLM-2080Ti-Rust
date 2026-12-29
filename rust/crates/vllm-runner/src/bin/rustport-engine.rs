@@ -27,7 +27,7 @@
 //!
 //! Usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x|muse
 //!            [--mode safe|fast|normal|aggressive] [--topk] [--draft-model-dir DIR] [--model-dir DIR]
-//!            [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
+//!            [--triton-aot DIR] [--humming-aot DIR] [--new-kernels LIST] [--devices 0,1]
 //!
 //! The directories default as in `rustport-parity`.
 
@@ -42,7 +42,7 @@ use std::time::Instant;
 
 use vllm_core::{DraftMetricsLevel, Scheduler, SpecDecoding};
 use vllm_loader::Checkpoint;
-use vllm_model::{ModelConfig, TpRank};
+use vllm_model::{ModelConfig, NewKernels, TpRank};
 use vllm_runner::engine::{
     kv_cache_config, scheduler_config, serve_plans, EngineCore, EngineRequest, RankExecutor,
 };
@@ -61,7 +61,7 @@ use vllm_sys::{Error, Result};
 
 const USAGE: &str =
     "usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x|muse \
-[--mode safe|fast|normal|aggressive] [--topk] [--draft-model-dir DIR] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
+[--mode safe|fast|normal|aggressive] [--topk] [--draft-model-dir DIR] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] [--new-kernels LIST] \
 [--devices 0,1]";
 
 #[derive(Debug)]
@@ -81,6 +81,7 @@ fn parse_args() -> Result<Args> {
     let mut model_dir = env_dir("RUSTPORT_MODEL_DIR");
     let mut triton_aot = env_dir("RUSTPORT_TRITON_AOT");
     let mut humming_aot = env_dir("RUSTPORT_HUMMING_AOT");
+    let mut new_kernels = NewKernels::NONE;
     let mut devices = vec![0, 1];
     let mut mode = Mode::default();
     let mut topk = false;
@@ -101,6 +102,7 @@ fn parse_args() -> Result<Args> {
             "--model-dir" => model_dir = Some(PathBuf::from(value()?)),
             "--triton-aot" => triton_aot = Some(PathBuf::from(value()?)),
             "--humming-aot" => humming_aot = Some(PathBuf::from(value()?)),
+            "--new-kernels" => new_kernels = value()?.parse()?,
             "--devices" => {
                 devices = value()?
                     .split(',')
@@ -125,6 +127,7 @@ fn parse_args() -> Result<Args> {
             model_dir: need(model_dir, "--model-dir (or RUSTPORT_MODEL_DIR)")?,
             triton_aot: need(triton_aot, "--triton-aot (or RUSTPORT_TRITON_AOT)")?,
             humming_aot: need(humming_aot, "--humming-aot (or RUSTPORT_HUMMING_AOT)")?,
+            new_kernels,
         },
         devices,
         route: route

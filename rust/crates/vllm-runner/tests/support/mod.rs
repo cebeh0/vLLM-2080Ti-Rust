@@ -20,7 +20,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use vllm_loader::SafetensorsFile;
 use vllm_model::model::{EMBED_TOKENS, LOGITS_PROCESSOR, TEXT_MODEL};
 use vllm_model::muse::model::{MUSE_LOGITS_PROCESSOR, MUSE_TEXT_MODEL};
-use vllm_model::ops;
+use vllm_model::{ops, NewKernels};
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::{
     Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, MUSE, NVFP4_KV,
@@ -74,6 +74,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
             model_dir: common::int4_model_dir(),
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
+            new_kernels: NewKernels::NONE,
         };
     }
     let multi = [
@@ -88,6 +89,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
             model_dir: common::model_dir(),
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
+            new_kernels: NewKernels::NONE,
         };
     }
     if route.name == MUSE.name {
@@ -96,6 +98,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
             model_dir: common::muse_model_dir(),
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
+            new_kernels: NewKernels::NONE,
         };
     }
     if route.name == NVFP4_KV.name {
@@ -104,6 +107,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
             model_dir: common::model_dir(),
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
+            new_kernels: NewKernels::NONE,
         };
     }
     assert_eq!(
@@ -115,6 +119,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
         model_dir: common::model_dir(),
         triton_aot: common::triton_aot_dir(),
         humming_aot: common::humming_aot_dir(),
+        new_kernels: NewKernels::NONE,
     }
 }
 

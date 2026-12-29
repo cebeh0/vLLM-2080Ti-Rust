@@ -13,6 +13,8 @@ use std::sync::OnceLock;
 use vllm_sys::triton::{TritonArg, TritonCache, TritonOptions};
 use vllm_sys::{cuda, library, Device, Error, Event, EventOptions, Result, Stream, Tensor};
 
+use crate::kernels::NewKernels;
+
 /// Receives module outputs as the forward produces them, under the
 /// reference's module path (`language_model.model.layers.0.linear_attn`, as
 /// in the tape's module dumps): what parity tests and diagnosis compare.
@@ -31,6 +33,7 @@ pub struct Runtime {
     device: i32,
     multi_processor_count: i64,
     triton: TritonCache,
+    new_kernels: NewKernels,
     observer: RefCell<Option<Observer>>,
     topk_replay: RefCell<Option<TopkReplay>>,
 }
@@ -41,6 +44,7 @@ impl fmt::Debug for Runtime {
             .field("device", &self.device)
             .field("multi_processor_count", &self.multi_processor_count)
             .field("triton", &self.triton)
+            .field("new_kernels", &self.new_kernels)
             .field("observing", &self.observing())
             .field(
                 "replaying_topk",
@@ -60,9 +64,20 @@ impl Runtime {
             device,
             multi_processor_count: i64::from(cuda::multi_processor_count(device)?),
             triton: TritonCache::open(triton_dir)?,
+            new_kernels: NewKernels::NONE,
             observer: RefCell::new(None),
             topk_replay: RefCell::new(None),
         })
+    }
+
+    /// The runtime with `kernels` in the place of the original's.
+    pub fn with_new_kernels(mut self, kernels: NewKernels) -> Self {
+        self.new_kernels = kernels;
+        self
+    }
+
+    pub fn new_kernels(&self) -> NewKernels {
+        self.new_kernels
     }
 
     /// Installs (or with `None` removes) a replay of QSA block selections.

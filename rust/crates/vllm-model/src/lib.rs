@@ -21,6 +21,7 @@ pub mod gdn;
 pub mod hc;
 pub mod humming;
 pub mod input_batch;
+pub mod kernels;
 pub mod linear;
 pub mod model;
 pub mod moe;
@@ -43,6 +44,7 @@ pub mod weights;
 
 pub use config::{LayerType, RopeParameters, TextConfig};
 pub use family::{ModelConfig, ModelFamily};
+pub use kernels::NewKernels;
 pub use runtime::Runtime;
 pub use vision::{VisionConfig, VisionTower, VisionWeights};
 pub use weights::{ModelWeights, TpRank, WeightLoader};

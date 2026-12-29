@@ -18,6 +18,7 @@ vllm-sys = { path = "../vllm-sys" }
 vllm-text = { path = "../vllm-text" }
 
 [dev-dependencies]
+half = "2"
 sha2 = "0.10"
 # Decodes the pictures of the vision tower's test.
 vllm-media = { path = "../vllm-media" }

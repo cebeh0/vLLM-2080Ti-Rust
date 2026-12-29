@@ -57,6 +57,9 @@ The launcher gives the server the same command line in `fast`, `normal` and
   there, which the port does not use.
 
 `kernels-aot/build.sh` builds from it 133 Triton variants (2026-12-28, 15 MB of
-cubins, 22 seconds with 5 processes): the 97 captured ones and 36 added ones.
+cubins, 22 seconds with 5 processes): the 97 captured ones and 36 added ones. The
+two of `triton/own.jsonl` came later: the draft model's attention computed in
+16 parts and the kernel that adds these up, for `--new-kernels draft-attention`
+(`docs/rust-port/FINDINGS-KERNELS.md`).
 The Humming kernels take as long and have 30 MB. All captured ones are
 byte-identical to those of the reference.

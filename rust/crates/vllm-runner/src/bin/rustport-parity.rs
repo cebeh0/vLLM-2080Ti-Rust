@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use vllm_loader::Checkpoint;
-use vllm_model::ModelConfig;
+use vllm_model::{ModelConfig, NewKernels};
 use vllm_runner::kv_cache::KvPlan;
 use vllm_runner::parity::{read_requests, Check, ParityRequest, ParityResult};
 use vllm_runner::rank::{RankSetup, RouteFiles};
@@ -142,6 +142,7 @@ fn parse_args() -> Result<Args> {
             model_dir: need(model_dir, "--model-dir (or RUSTPORT_MODEL_DIR)")?,
             triton_aot: need(triton_aot, "--triton-aot (or RUSTPORT_TRITON_AOT)")?,
             humming_aot: need(humming_aot, "--humming-aot (or RUSTPORT_HUMMING_AOT)")?,
+            new_kernels: NewKernels::NONE,
         },
         devices,
         route,
