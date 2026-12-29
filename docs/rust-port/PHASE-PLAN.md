@@ -193,7 +193,18 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 - It calls itself an early-stage research project. It pins Rust 1.99.1 with a compiler backend of its own and needs the CUDA Toolkit 13 and Clang 21, so it can only be a build tool next to the port's toolchain. The downloads need an approval.
 - The other half, cutile-rs, requires SM80 and is of no use here.
 
-**A project to learn from.** [pegainfer](https://github.com/pegainfer-project/pegainfer) is an inference engine in Rust and CUDA without PyTorch and Python (Apache-2.0, active, found on 2026-12-29 through awesome-rust). It has kernels of its own for Qwen3.8-Flash-Next, whose architecture has the parts of Qwen4-35B-A3B that cost time above: hyperconnections, QSA with its block selection, the routing of the experts, the n-gram layer. Only the headers of these files and part of its report were read, nothing was built:
+**Projects to learn from.** Both were found on 2026-12-29 and only read, in part; nothing was built or measured.
+
+[attention.rs](https://github.com/guoqingbao/attention.rs) (MIT, named by the user) is a library of CUDA kernels for Rust and the closer one of the two. The server built on it, [xInfer](https://github.com/guoqingbao/xinfer), lists Qwen4-35B-A3B with DFlash2 and Muse Glimmer 1.5 30B among its models.
+
+- It names SM75 as supported, with FP16 and the matrix instruction `m16n8k8`. The cards it lists as tested are V100, A100, Hopper and RTX 5090, no Turing card.
+- It has kernels for the hyperconnections and QSA of Qwen4 and for GDN, attention over an FP8 KV cache, and NVFP4 matrix products with a path for cards before SM80. The hyperconnection kernel does norm, projections and mixing in one step and also takes FP16; its faster variants for single tokens take BF16 only.
+- It adds up in FP32 where the reference uses cuBLAS or rounds in between, so its results will not be bitwise equal.
+- Its attention for FP8 KV on SM75 is of interest for the prefill of Muse Glimmer.
+
+**Proposed, not decided:** before a kernel is written, the matching one from attention.rs is built for SM75 and measured on the 2080 Ti against the present one. If it is faster, it is the starting point, also as the C++ side of the trial above. This needs a download of its sources, about 2 MB.
+
+[pegainfer](https://github.com/pegainfer-project/pegainfer) is an inference engine in Rust and CUDA without PyTorch and Python (Apache-2.0, found through awesome-rust). It has kernels of its own for Qwen3.8-Flash-Next, whose architecture has the parts of Qwen4-35B-A3B that cost time above: hyperconnections, QSA with its block selection, the routing of the experts, the n-gram layer. Only the headers of these files and part of its report were read, nothing was built:
 
 - Several steps are fused into one kernel that rounds at the same places as the original. Where that works here, a new kernel could stay bitwise equal to the reference, and the comparison would not be lost.
 - They are written for BF16 and cards from SM80 on. Turing has no BF16, so nothing runs here as it is. Most of them state that they use only plain instructions and would have to be rewritten for FP16; the grouped matrix product of the experts uses CUTLASS with an SM80 setting and is no candidate.
