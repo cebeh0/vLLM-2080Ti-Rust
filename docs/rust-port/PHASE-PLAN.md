@@ -193,9 +193,9 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 - It calls itself an early-stage research project. It pins Rust 1.99.1 with a compiler backend of its own and needs the CUDA Toolkit 13 and Clang 21, so it can only be a build tool next to the port's toolchain. The downloads need an approval.
 - The other half, cutile-rs, requires SM80 and is of no use here.
 
-**Projects to learn from.** Both were found on 2026-12-29 and only read, in part; nothing was built or measured.
+**Projects to learn from.** All three were found on 2026-12-29 and only read, in part; nothing was built or measured.
 
-[attention.rs](https://github.com/guoqingbao/attention.rs) (MIT, named by the user) is a library of CUDA kernels for Rust and the closer one of the two. The server built on it, [xInfer](https://github.com/guoqingbao/xinfer), lists Qwen4-35B-A3B with DFlash2 and Muse Glimmer 1.5 30B among its models.
+[attention.rs](https://github.com/guoqingbao/attention.rs) (MIT, named by the user) is a library of CUDA kernels for Rust and the closest one of the three. The server built on it, [xInfer](https://github.com/guoqingbao/xinfer), lists Qwen4-35B-A3B with DFlash2 and Muse Glimmer 1.5 30B among its models.
 
 - It names SM75 as supported, with FP16 and the matrix instruction `m16n8k8`. The cards it lists as tested are V100, A100, Hopper and RTX 5090, no Turing card.
 - It has kernels for the hyperconnections and QSA of Qwen4 and for GDN, attention over an FP8 KV cache, and NVFP4 matrix products with a path for cards before SM80. The hyperconnection kernel does norm, projections and mixing in one step and also takes FP16; its faster variants for single tokens take BF16 only.
@@ -211,11 +211,17 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 - Its speeds are from newer cards and say nothing about the 2080 Ti.
 - Code that is taken over keeps its origin and license note.
 
+[AmaFloat](https://github.com/AmaLS367/AmaFloat) (Apache-2.0, named by the user) keeps BF16 weights losslessly compressed on the card and unpacks them while computing. It reports speeds on a Tesla T4, which is SM75 like the 2080 Ti:
+
+- The compression itself is of no use for the speed here: where a model also fits uncompressed, the T4 is 10 to 23 % slower with it by the project's own numbers, because Turing has little compute per byte read. The experts are in 4 bit already.
+- One small kernel is of interest, `df_gemv` in `crates/amafloat-engine/kernels/dflash.cu`: a matrix product for a few rows that reads every weight once. The project replaced cuBLAS with it on the T4 for products with 8 rows, and a draft went from 78 to 18 ms. That factor does not carry over: its cuBLAS calls were in BF16 and reached 30 to 55 GB/s, those of the port are in FP16 and reach 200 to 370 GB/s for small matrices. But the shape is that of the largest item in the table above. If all FP16 matrices reached the 531 GB/s of the LM head, a step of Qwen4 would take about 17.3 instead of 18.7 ms. The kernel adds up in FP32, so the results would not be bitwise equal.
+
 **More from the draft model of Muse Glimmer.** Proposed on 2026-12-29, not decided. The idea comes from [glimmer-rs-5090](https://github.com/jbrower95/glimmer-rs-5090), a Rust and CUDA server for this one model on one RTX 5090, named by the user. It names no license, so no code can be taken from it, and its kernels need instructions that only the newest cards have. What does not depend on the card is how it uses the draft model:
 
 - **Longer drafts.** The draft model of Muse Glimmer is made for blocks of 16, that is up to 15 drafts per step. The original sets 7 on every DFlash2 route, and so does the port; the draft model of Qwen4 cannot do more. Counted in the reference's recordings (`fast`, 50 texts, greedy): 19 % of the steps accept all seven drafts, and only there more of them can help. At best that saves 12 % of the steps, 25 % for the group with the longest runs and 7 % with sampling, while every step gets more expensive. Texts that repeat, like the benchmark's, would gain more.
 - **A tree instead of a chain.** 45 % of the steps accept one draft or none. There glimmer-rs-5090 lets the model check several alternatives at once, 31 guesses in one step up to 32,768 tokens of context. This aims at the most frequent case, but it needs an attention kernel in which every row sees only its own branch. The gain is not estimated.
-- Both change the shape of a step and with it the rounding, so the answers are no longer bitwise those of the reference. Its speeds are from an RTX 5090 and say nothing about the 2080 Ti.
+- **Longer only where it pays.** [RustingStrata](https://github.com/RustingStudio/RustingStrata), a server in Rust for GGUF models, named by the user, changes the length while it runs: the block doubles after a full match and shrinks after misses. Counted in the same recordings with 15 drafts only in the step after a full one: 7 % fewer steps, 4 % with sampling, 1 % with images. Only 13 % of the steps are long ones, and it pays as long as such a step takes less than 1.56 times as long as a normal one; with 15 drafts in every step the limit is 1.13 times. This assumes that the longer draft guesses as well as two short ones, so it is an upper bound. RustingStrata's license asks that copies keep that license, so only the idea can be used, no code.
+- All three change the shape of a step and with it the rounding, so the answers are no longer bitwise those of the reference. The speeds of glimmer-rs-5090 are from an RTX 5090 and say nothing about the 2080 Ti.
 
 **Conditions:**
 
