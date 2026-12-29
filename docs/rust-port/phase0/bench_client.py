@@ -156,9 +156,11 @@ class Client:
     def _run(self, label, endpoint, payload, prompt_tokens, gen_tokens, expected) -> dict:
         time.sleep(IDLE_S)
         cpu0 = cpu_times(self.pids)
+        started = time.time_ns()  # to find the request in a trace (rust/parity/trace)
         wall0 = time.perf_counter()
         res = pr.stream_request(f"{self.base}/v1", payload, endpoint, self.args.read_timeout)
         wall = time.perf_counter() - wall0
+        ended = time.time_ns()
         cpu1 = cpu_times(self.pids)
         text = res.pop("text")
         ids = res.pop("completion_token_ids")
@@ -193,6 +195,7 @@ class Client:
             "decode_tokens": delivered,
             "decode_tok_s": decode_tok_s,
             "wall_s": wall,
+            "unix_ns": [started, ended],
             "server_cpu_s": {k: round(cpu1[k] - cpu0[k], 3) for k in cpu1 if k in cpu0},
             "server_mem_mib": memory_mib(self.pids),
             "content_sample": text[:300],

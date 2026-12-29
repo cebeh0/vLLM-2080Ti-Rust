@@ -245,6 +245,7 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 - `run_texts.sh` measures the time to first token with real texts, once right after the checkpoint has left the page cache and once afterwards (`text_ttft.py`). The prompts of the benchmark repeat themselves and therefore need hardly any rows of the N-gram table.
 - `load_time.sh` measures how long `rustport-server` including libtorch takes to load, without a GPU.
 - `cpu_profile.py` measures on a running server the CPU time of every thread per step and per token.
+- `trace/run_trace.sh <run>` runs the benchmark with a recorder for every kernel and copy on the cards (`trace/recorder.cpp`, on NVIDIA's CUPTI; the server itself stays unchanged). `trace/kernels.py` lists the kernels of a request, `trace/groups.py` adds them up by their part in the model, and `trace/card_limits.py` measures what a card can do at most. Results are in [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md).
 
 Results are in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §17, §20 and §21, with DFlash2 in [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §15, §21, §23 and §24.
 

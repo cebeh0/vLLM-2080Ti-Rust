@@ -176,7 +176,7 @@ Proposed on 2026-12-28, not decided. Every new release of weicj's fork is looked
 
 ### Later – new GPU kernels
 
-Agreed on 2026-12-27 as a phase of its own, after the basic version of Muse Glimmer 1.5 30B. The plan is in [PLAN-KERNELS.md](PLAN-KERNELS.md), approved on 2026-12-29 with all seven proposals; building block 1 is in progress. This section holds what was agreed and read before it. Until then the rule of the assignment applies: the kernels stay those of the reference.
+Agreed on 2026-12-27 as a phase of its own, after the basic version of Muse Glimmer 1.5 30B. The plan is in [PLAN-KERNELS.md](PLAN-KERNELS.md), approved on 2026-12-29 with all seven proposals; building block 1 is done ([FINDINGS-KERNELS.md](FINDINGS-KERNELS.md)), its list of kernels waits for approval. This section holds what was agreed and read before it. Until then the rule of the assignment applies: the kernels stay those of the reference.
 
 **What is to be expected for Qwen4** (1×1M in `fast`, computed from the trace `r2-trace-fast` of Phase 0, not measured with new kernels):
 
