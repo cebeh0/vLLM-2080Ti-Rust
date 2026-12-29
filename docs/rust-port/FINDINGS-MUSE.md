@@ -3,7 +3,7 @@
 
 # Findings phase 8 – Muse Glimmer 1.5 30B, basic version
 
-As of: 2026-12-28, work in progress. The plan is [PLAN-MUSE.md](PLAN-MUSE.md). Building block 1 (reference) is in §1 to §4, building block 2 (text front end) in §5, building block 3 (configuration, weights, second model family) in §6 and §8, building block 4 (kernels) in §7, building block 5 (text model) in §9.
+As of: 2026-12-29. The plan is [PLAN-MUSE.md](PLAN-MUSE.md). The reference is in §1 to §4, the parts of the port in §5 to §14, the comparison of the answers in §15 to §17, the long run in §18, the speed in §19, the counter-check of Qwen4 in §20.
 
 Everything here was run on 2 × RTX 2080 Ti 22 GB with NVLink, with the checkpoint "Uncensored", an edited version of the NVFP4 release, and its NVFP4 draft. The original checkpoint is not tried.
 
@@ -294,7 +294,7 @@ Port divided by reference, medians, ordered kernels:
 | Prefill 4,096 and 32,768 (≥ 0.99, in `fast`) | 0.997, 0.996 | 0.998, 0.996 |
 | Decode 4,096/128 and 32,768/512 (≥ 0.99, in `fast`) | 1.041, 1.040 | 1.969, 1.991 |
 | First token, 4,096 tokens (≤ 1.0) | 0.999 (2,539 / 2,542 ms) | 1.000 (2,539 / 2,539 ms) |
-| **First token, image 448 × 224 (≤ 0.8)** | **0.946, missed** (348 / 368 ms) | **0.867, missed** (348 / 401 ms) |
+| First token, image 448 × 224 (≤ 1.0 for the time being, was ≤ 0.8, see 19.2) | 0.946 (348 / 368 ms) | 0.867 (348 / 401 ms) |
 | Server CPU per token, 128/2,048 (≤ 0.5) | 0.052 (0.6 / 10.9 ms) | 0.160 (3.6 / 22.2 ms) |
 | Start with warm caches (≤ 0.8) | 0.290 (27.3 / 94.0 s) | 0.304 (27.3 / 89.9 s) |
 | Start with all files read from disk | 56.6 / 141.0 s, one start each | – |
@@ -315,7 +315,7 @@ The target of 0.8 comes from Qwen4, where the reference spends much time on the 
 
 - **The prefill decides.** In the port the step with the 518 new tokens takes 355 ms when the embeddings are there. The host has launched all of it after 90 ms, the rest is waiting for the GPU. The first text follows one or two steps later, because the answer begins with tokens of its format.
 - **What an image adds** is 20 ms in the port and 33 ms in the reference. Even if it cost nothing, the port would be at 406 of 437 ms, 0.93.
-- With the same kernels the target cannot be reached.
+- With the same kernels the target cannot be reached. On 2026-12-29 the user set "not slower than the reference" for Muse Glimmer for the time being, which is met. The 0.8 becomes a goal of the phase with new kernels.
 
 ### 19.3 The size of the KV cache
 
@@ -324,3 +324,22 @@ In the measurement above the port's cache was 0.1 % smaller than the reference's
 - **Cause:** In the port's image encoder intermediate results lived until the end of their function. The trial run peaked 1,009 MiB above what stays in memory, and it was the image that set the peak: without one it is 287 MiB lower.
 - **Change:** They go as soon as nothing needs them. The peak is 855 MiB, the cache has 41,853 blocks, 2,557,462 tokens, in `safe` 42,220 blocks, 2,579,888 tokens. The GPU memory in the table is from before the change; the larger cache adds about 150 MiB, which leaves it below the reference. The computation is the same: the encoder's test against the reference is bit for bit equal, image sizes, budgets and repeats included.
 - **Not taken:** Multiplying the interpolated position embeddings in place would have given another 73 MiB. The product is then rounded to the table's float16, and the test fails from the first layer on.
+
+## 20. Qwen4 is unchanged
+
+Checked on 2026-12-29 with the code and the image of this phase, in `fast` with DFlash2.
+
+**Answers.** All six routes start through launcher and runtime image. They got the requests of [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §15 and §21, 1×1M the whole set, the others the short one, and are compared with the reference's recordings from there:
+
+| Route | Texts | Sampling with seed | Image chats | Single requests |
+|---|---|---|---|---|
+| FP8-KV 1×1M | 50, within the criterion | 25/25 equal | 57, within the criterion | 61 and 27 equal |
+| FP8-KV 2×524K | 32/32 equal | 25/25 equal | 37/37 equal | 61 and 27 equal |
+| FP8-KV 3×300K | 32/32 equal | no recording | 37/37 equal | 61 equal, with images no recording |
+| FP8-KV 4×262K | 32/32 equal | 25/25 equal | 37/37 equal | 61 and 27 equal |
+| NVFP4-KV 1×208K | 32/32 equal | 25/25 equal | 40/40 equal | 61 and 27 equal |
+| INT4 1×420K | 32, within the spread | 25, within the spread | 37, within the spread | 37 of 61 and 17 of 27 equal |
+
+"Equal" is bit for bit, drafts included. The criterion for 1×1M is that of Phase 6: equal up to 2 048 tokens, above that within the reference's own spread. INT4 has only the spread, because the reference does not repeat itself there: the port is the farthest from the others in 10 of 32 texts (16 expected), 15 of 25 with sampling (12.5) and 18 of 37 with images (18.5). Of its single requests 30 vary between the reference's runs, too, and four differ from all of them; in Phase 6, §21.2, there were four without images and one with. The launcher starts 4×262K only with the check for its tight KV cache turned off, as before.
+
+**Speed.** 1×1M, six runs per side at 260 W, port / reference: prefill 6,208 / 6,206 and decode 413.8 / 412.1 tokens/s at 4,096/128, 5,652 / 5,624 and 402.1 / 402.0 at 32,768/512. All host targets are met: first token 0.992, after an image 0.669, server CPU 0.068, start 0.253, KV cache 1.019, GPU memory 0.977, host memory 0.400.

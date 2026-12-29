@@ -3,7 +3,7 @@
 
 # State of the Rust port per profile
 
-As of: 2026-12-27, Phase 7 completed. All six profiles for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
+As of: 2026-12-29. Phase 7 is completed, Phase 8 adds a second model. All six profiles of Qwen4 for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
 
 The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). The assignment named all documented routes; on 2026-12-19 the user chose this family first. The other 53 validated profiles of the tag (Inkling 2 Mini, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next) are not ported ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §20). The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
 
@@ -87,7 +87,7 @@ Phase 8, in progress ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FINDINGS-MUSE.m
 | `fast` | 6 | 1 593 / 265.2 | 1 598 / 254.6 | 1 492 / 273.0 | 1 498 / 262.5 |
 | `safe` | 3 | 1 596 / 262.9 | 1 599 / 133.6 | 1 493 / 270.5 | 1 498 / 135.9 |
 
-Decode needs the caveat from above here, too: the benchmark's text takes 7.8 tokens per step, the texts of the parity set 3.7. One host target is missed, the first token after an image: 0.946 of the reference's time in `fast` and 0.867 in `safe` instead of 0.8. It cannot be reached with these kernels, because the reference prepares an image for this model in a few milliseconds and the rest is the same work on the GPU.
+Decode needs the caveat from above here, too: the benchmark's text takes 7.8 tokens per step, the texts of the parity set 3.7. All host targets are met, one of them a weaker one: the first token after an image takes 0.946 of the reference's time in `fast` and 0.867 in `safe`. The target of 0.8 cannot be reached with these kernels, because the reference prepares an image for this model in a few milliseconds and the rest is the same work on the GPU. For the time being the user set "not slower than the reference" on 2026-12-29.
 
 **Ordered kernels:** The unchanged reference does not repeat its own answers with this model, so nothing can be compared with it bit by bit. The comparison uses v0.3.8 with one more patch of the original, which fixes the order in which partial sums are added ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2, §3).
 

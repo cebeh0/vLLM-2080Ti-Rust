@@ -32,7 +32,7 @@ The basis is the reference `fast` on `ki-rig` at 260 W (run `r1-baseline-fast`).
 | Decode tok/s (4K/128, 32K/512) | 416.5 / 408.8 | ≥ reference |
 | Prefill tok/s (4K/128, 32K/512) | 6 545 / 5 769 | ≥ reference |
 | TTFT text (4K) | 0.626 s | ≤ reference |
-| TTFT image (448 × 224) | 0.406 s (`r1`) / 0.532 s (`r6`), n = 1 per run | ≤ 0.8 × reference, measured as the median over several repetitions of both sides. In `normal`, `aggressive` and `safe` with DFlash2 the user accepted 0.81 to 0.82 on 2026-12-27 ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §24.4) |
+| TTFT image (448 × 224) | 0.406 s (`r1`) / 0.532 s (`r6`), n = 1 per run | ≤ 0.8 × reference, measured as the median over several repetitions of both sides. In `normal`, `aggressive` and `safe` with DFlash2 the user accepted 0.81 to 0.82 on 2026-12-27 ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §24.4). For Muse Glimmer the target is ≤ reference for the time being, set by the user on 2026-12-29: with the reference's kernels 0.8 cannot be reached there ([FINDINGS-MUSE.md](FINDINGS-MUSE.md) §19.2). It stays a goal of the phase with new kernels |
 | Server CPU per generated token (128/2048) | 7.04 ms (≈ 3 cores permanently busy) | ≤ 0.5 × reference |
 | Startup time to `/health`, warm cache | 167 s | ≤ 0.8 × reference |
 | Startup time to `/health`, cold cache | 387 s (measured only with Python trace, run `r2`; measure anew without trace) | equal to the warm value, because there is no JIT |
@@ -149,7 +149,7 @@ Agreed on 2026-12-27 as a building block of its own, after the acceptance of Pha
 
 ### Phase 8 – Muse Glimmer 1.5 30B, basic version
 
-Plan of 2026-12-28, approved the same day: [PLAN-MUSE.md](PLAN-MUSE.md). One route on 2 × 2080 Ti 22 GB: NVFP4 weights, FP8 KV, DFlash2, text and images, compared with the fork's `v0.3.8`. Qwen4 stays unchanged.
+Plan of 2026-12-28, approved the same day: [PLAN-MUSE.md](PLAN-MUSE.md). One route on 2 × 2080 Ti 22 GB: NVFP4 weights, FP8 KV, DFlash2, text and images, compared with the fork's `v0.3.8`. Qwen4 stays unchanged. Results: [FINDINGS-MUSE.md](FINDINGS-MUSE.md).
 
 ### Later – setup in one line
 
@@ -197,7 +197,23 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 
 - Every kernel needs the user's approval before it is written.
 - With new kernels the bitwise comparison with the reference is lost. The phase needs another criterion first, for example the spread of the reference plus a quality test.
+- A goal for Muse Glimmer is the first token after an image in 0.8 of the reference's time, which this phase takes over from Phase 8. Today it is 0.95 in `fast`. Roughly estimated the prefill of a short prompt has to become 1.2 times as fast for that; whether it can is not examined.
 - The first step is a new trace of the port itself, for Muse as well. For the INT4 variant of Muse the fork has a proposal with a new attention kernel ([weicj/vLLM-2080Ti-Definitive#345](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/345)); its author reports 111 instead of 18 tokens/s at 132K context on 2 × 2080 Ti. This is not checked here.
+
+### Later – more checks of the code
+
+On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustoria) into account, a collection of rules and checklists for Rust code written by AI agents (MIT, release of October 2026). It is guidance and no library, so nothing of it is copied or installed. Its lists for unsafe code, audits, production, tests and performance were compared with the port:
+
+- **Already so:** unsafe code only in `vllm-sys`, one operation per block with its reason, enforced by lints; no `todo!`; blocking work off the async threads; few dependencies, each approved. The places outside of tests that panic on purpose (`expect`, `unreachable!`, `panic!`) were looked through in server, parsers and image code: they rest on a check shortly before them, and none was found that a request reaches. Indexing and arithmetic were not looked at.
+- **Missing, proposed:**
+  1. a check of the foreign packages in `Cargo.lock` for known vulnerabilities and licenses (cargo-audit or cargo-deny). It was never done;
+  2. random and damaged input for everything that reads foreign data: chat and tool parsers, JSON, image formats, the HTTP client. Until now they are compared with recordings of the reference;
+  3. deliberate errors in the code that the tests have to notice, before the phase with new kernels;
+  4. a check on GitHub for formatting and the tests that need neither cards nor models;
+  5. its list for unsafe code as a checklist in the phase with new kernels, which brings new calls of foreign code.
+- **Not taken over:** more crates for logging, errors and secrets, and compiler settings for speed. The server needs a twentieth of the reference's CPU time, and the cards decide the rest.
+
+Tools and data for 1 to 3 are downloads and need an approval.
 
 ## Questions for approval
 
