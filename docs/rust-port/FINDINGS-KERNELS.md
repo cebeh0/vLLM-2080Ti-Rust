@@ -91,6 +91,8 @@ A step takes **28.6 ms** at 4K: 22.9 ms for the text model with 8 tokens and 5.7
 
 ### 1.6 The kernels proposed for approval
 
+**All nine were approved on 2026-12-29.** Each still has to pass the tests of the plan's section 3 and to make the whole faster.
+
 "Saves at most" follows one rule: the time of the replaced kernels with their gaps, minus reading their weights or cache once at 531 GB/s, minus 3 µs for every new kernel. It is a limit and no forecast; nothing of it has been tried.
 
 **Qwen4, decode step of 19.6 ms**
