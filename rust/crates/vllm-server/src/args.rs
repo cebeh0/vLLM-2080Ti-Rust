@@ -41,8 +41,10 @@ the checkpoint, {\"cpu_offload\":true} loads it into RAM (about 19 GiB) before t
 Without it they come from the checkpoint; the reference would load the table.
 A route with more than one request at a time starts only if the KV cache holds all of them at
 full length, unless --allow-tight-kv is given.
-With --new-kernels, GPU kernels of this port take the place of the original's: draft-attention.
-The answers are then no longer those of the original bit for bit.
+With --new-kernels, GPU kernels of this port take the place of the original's: draft-attention
+and decoder-layer (Muse), expert-block, hyper-connection, gated-delta-net and sparse-attention
+(Qwen4). Their cubins are in the directory own next to that of the Triton kernels. The answers
+are then no longer those of the original bit for bit.
 The status page of the server and the cards is at /dashboard, unless --disable-dashboard is
 given.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT.

@@ -28,7 +28,9 @@
 #                       (default ~/rustport/parity)
 #   RUSTPORT_TRITON_AOT kernels-aot Triton output of the route, mounted
 #                       read-only at the same path and passed on (default
-#                       target/aot-route/triton of this workspace)
+#                       target/aot-route/triton of this workspace); the new
+#                       kernels (kernels/build.sh) are mounted from the
+#                       directory own next to it
 #   RUSTPORT_HUMMING_AOT
 #                       kernels-aot Humming output of the route, mounted
 #                       read-only at the same path and passed on (default
@@ -120,6 +122,10 @@ fi
 triton_aot=${RUSTPORT_TRITON_AOT:-$workspace/target/aot-route/triton}
 if [[ -d $triton_aot ]]; then
     cache_args+=(-v "$triton_aot:$triton_aot:ro" -e RUSTPORT_TRITON_AOT="$triton_aot")
+fi
+own_kernels=$(dirname "$triton_aot")/own
+if [[ -d $own_kernels ]]; then
+    cache_args+=(-v "$own_kernels:$own_kernels:ro")
 fi
 humming_aot=${RUSTPORT_HUMMING_AOT:-$workspace/target/aot-route/humming}
 if [[ -d $humming_aot ]]; then

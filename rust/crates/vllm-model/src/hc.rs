@@ -10,12 +10,16 @@
 //! outer, hidden inner). On SM75 with FP16 parameters the reference takes the
 //! unfused paths: the CuTe-DSL down+SiLU GEMM needs BF16 on SM90, the fused
 //! up+gate+mix kernel BF16 on SM100. So `mix` is grouped Gemma RMSNorm ->
-//! down(+inject) GEMM -> `hc_silu` -> up GEMM -> `hc_gate_mix`.
+//! down(+inject) GEMM -> `hc_silu` -> up GEMM -> `hc_gate_mix`. In decode
+//! steps two kernels of this port can do all of it, and the combine before it
+//! ([`NewKernels`](crate::NewKernels)`::hyper_connection`).
 
+use vllm_sys::cubin::KernelArg;
 use vllm_sys::triton::TritonArg;
-use vllm_sys::{Error, Result, Tensor};
+use vllm_sys::{DType, Error, Result, Tensor};
 
 use crate::ops;
+use crate::own::{self, OwnKernels};
 use crate::runtime::{cdiv, grid_dim, Runtime};
 
 const GROUPED_GEMMA_RMSNORM: &str =
@@ -32,6 +36,18 @@ const LAUNCH_PDL: bool = false;
 /// The `BLOCK_SIZE` the wrappers of `hc_gate_mix`, `hc_combine` and
 /// `hc_combine_norm` pass.
 const HC_BLOCK_SIZE: i64 = 512;
+
+/// The streams and the rank of the mix that `rust/kernels/qwen4.cu` is made
+/// for.
+const OWN_STREAMS: i64 = 4;
+const OWN_LOWRANK: i64 = 256;
+/// Between the rows of the logits that `mix_up` writes: the kernels of the
+/// original that read them are compiled for a multiple of 16.
+const OWN_INJECTION_STRIDE: i64 = 16;
+/// Warps per thread block of `mix_down`, the fastest of those tried
+/// (`docs/rust-port/FINDINGS-KERNELS.md`), and of `mix_up`, one per stream.
+const MIX_DOWN_WARPS: u32 = 8;
+const MIX_UP_WARPS: u32 = 4;
 
 fn dims2(x: &Tensor, what: &str) -> Result<(i64, i64)> {
     match x.sizes()?.as_slice() {
@@ -388,8 +404,122 @@ impl GatedResidual {
         hc_gate_mix(rt, xn, &gate, self.hc_count)
     }
 
+    /// Whether `mix_down` and `mix_up` of `rust/kernels/qwen4.cu` can compute
+    /// the mix of `state`.
+    fn fits_own_kernels(&self, state: &Tensor) -> Result<bool> {
+        let (rows, dim) = dims2(state, "hyperconnection")?;
+        let outputs = self.w.down.sizes()?[0];
+        Ok((1..=own::MAX_ROWS).contains(&rows)
+            && self.hc_count == OWN_STREAMS
+            && self.hc_lowrank == OWN_LOWRANK
+            && dim % (128 * OWN_STREAMS) == 0
+            && outputs % 16 == 0
+            && own::is_plain(state, &[rows, dim])?
+            && own::is_plain(&self.w.hc_norm, &[dim])?
+            && own::is_plain(&self.w.down, &[outputs, dim])?
+            && own::is_plain(&self.w.up, &[dim, OWN_LOWRANK])?)
+    }
+
+    /// The mix in two kernels, for up to [`own::MAX_ROWS`] rows. With the
+    /// output of the block before and its injection logits, the kernels add it
+    /// to the state first, which is new then.
+    fn own_mix(
+        &self,
+        own: &OwnKernels,
+        state: &Tensor,
+        block: Option<(&Tensor, Option<&Tensor>)>,
+    ) -> Result<Mixed> {
+        let (rows, dim) = dims2(state, "hyperconnection")?;
+        let (hidden, outputs) = (dim / OWN_STREAMS, self.w.down.sizes()?[0]);
+        let device = state.device()?;
+        let mut injection_stride = 0;
+        if let Some((block, injection)) = block {
+            injection_stride = check_combine_inputs(state, block, injection, self.hc_count)?.2;
+            if !own::is_plain(block, &[rows, hidden])? {
+                return Err(Error::new("hyperconnection: block output"));
+            }
+        }
+        let combined = block
+            .map(|_| ops::empty(&[rows, dim], DType::F16, device))
+            .transpose()?;
+        let scales = ops::empty(&[rows, OWN_STREAMS], DType::F32, device)?;
+        let parts = ops::empty(&[OWN_STREAMS, rows, outputs], DType::F32, device)?;
+        own.launch(
+            "mix_down",
+            rows,
+            MIX_DOWN_WARPS,
+            OWN_STREAMS * outputs / 16,
+            &[
+                KernelArg::Tensor(state),
+                own::optional(block.map(|(block, _)| block)),
+                own::optional(block.and_then(|(_, injection)| injection)),
+                KernelArg::Tensor(&self.w.hc_norm),
+                KernelArg::Tensor(&self.w.down),
+                own::optional(combined.as_ref()),
+                KernelArg::Tensor(&scales),
+                KernelArg::Tensor(&parts),
+                own::int(injection_stride)?,
+                own::int(hidden)?,
+                own::int(outputs)?,
+                own::int(rows)?,
+                KernelArg::F32(self.eps as f32),
+            ],
+        )?;
+        let block_input = ops::empty(&[rows, hidden], DType::F16, device)?;
+        let injection = (self.use_combine)
+            .then(|| {
+                let wide = ops::empty(&[rows, OWN_INJECTION_STRIDE], DType::F16, device)?;
+                ops::narrow(&wide, 1, 0, OWN_STREAMS)
+            })
+            .transpose()?;
+        own.launch(
+            "mix_up",
+            rows,
+            MIX_UP_WARPS,
+            hidden / 16 + i64::from(self.use_combine),
+            &[
+                KernelArg::Tensor(state),
+                own::optional(block.map(|(block, _)| block)),
+                own::optional(block.and_then(|(_, injection)| injection)),
+                KernelArg::Tensor(&self.w.hc_norm),
+                KernelArg::Tensor(&self.w.up),
+                KernelArg::Tensor(&scales),
+                KernelArg::Tensor(&parts),
+                KernelArg::Tensor(&block_input),
+                own::optional(injection.as_ref()),
+                own::int(injection_stride)?,
+                own::int(OWN_INJECTION_STRIDE)?,
+                own::int(hidden)?,
+                own::int(outputs)?,
+                own::int(rows)?,
+            ],
+        )?;
+        let hidden_states = match combined {
+            Some(combined) => combined,
+            None => state.shallow_clone()?,
+        };
+        Ok(Mixed {
+            hidden_states,
+            block_input,
+            injection,
+        })
+    }
+
+    /// The kernels of this port, if they are in use and can mix `state`.
+    fn own_kernels<'r>(&self, rt: &'r Runtime, state: &Tensor) -> Result<Option<&'r OwnKernels>> {
+        match rt.qwen4_kernels() {
+            Some(own) if rt.new_kernels().hyper_connection && self.fits_own_kernels(state)? => {
+                Ok(Some(own))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// `mix(hidden_states)`.
     pub fn mix(&self, rt: &Runtime, hidden_states: Tensor) -> Result<Mixed> {
+        if let Some(own) = self.own_kernels(rt, &hidden_states)? {
+            return self.own_mix(own, &hidden_states, None);
+        }
         let xn =
             grouped_gemma_rmsnorm(rt, &hidden_states, &self.w.hc_norm, self.eps, self.hc_count)?;
         let (lowrank, injection) = self.down_and_inject(rt, &xn)?;
@@ -409,6 +539,13 @@ impl GatedResidual {
         prev_block_output: &Tensor,
         prev_injection: Option<&Tensor>,
     ) -> Result<Mixed> {
+        if let Some(own) = self.own_kernels(rt, hidden_states)? {
+            return self.own_mix(
+                own,
+                hidden_states,
+                Some((prev_block_output, prev_injection)),
+            );
+        }
         let (hidden_states, xn) = hc_combine_norm(
             rt,
             hidden_states,

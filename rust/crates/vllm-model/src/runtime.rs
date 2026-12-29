@@ -14,6 +14,7 @@ use vllm_sys::triton::{TritonArg, TritonCache, TritonOptions};
 use vllm_sys::{cuda, library, Device, Error, Event, EventOptions, Result, Stream, Tensor};
 
 use crate::kernels::NewKernels;
+use crate::own::OwnKernels;
 
 /// Receives module outputs as the forward produces them, under the
 /// reference's module path (`language_model.model.layers.0.linear_attn`, as
@@ -34,6 +35,8 @@ pub struct Runtime {
     multi_processor_count: i64,
     triton: TritonCache,
     new_kernels: NewKernels,
+    qwen4_kernels: Option<OwnKernels>,
+    muse_kernels: Option<OwnKernels>,
     observer: RefCell<Option<Observer>>,
     topk_replay: RefCell<Option<TopkReplay>>,
 }
@@ -65,19 +68,39 @@ impl Runtime {
             multi_processor_count: i64::from(cuda::multi_processor_count(device)?),
             triton: TritonCache::open(triton_dir)?,
             new_kernels: NewKernels::NONE,
+            qwen4_kernels: None,
+            muse_kernels: None,
             observer: RefCell::new(None),
             topk_replay: RefCell::new(None),
         })
     }
 
-    /// The runtime with `kernels` in the place of the original's.
-    pub fn with_new_kernels(mut self, kernels: NewKernels) -> Self {
+    /// The runtime with `kernels` in the place of the original's; the cubins
+    /// of those that are no Triton kernels are in `dir`.
+    pub fn with_new_kernels(mut self, kernels: NewKernels, dir: &Path) -> Result<Self> {
         self.new_kernels = kernels;
-        self
+        let load = |wanted: bool, name| {
+            wanted
+                .then(|| OwnKernels::load(self.device, dir, name))
+                .transpose()
+        };
+        self.qwen4_kernels = load(kernels.of_qwen4(), "qwen4")?;
+        self.muse_kernels = load(kernels.decoder_layer, "muse")?;
+        Ok(self)
     }
 
     pub fn new_kernels(&self) -> NewKernels {
         self.new_kernels
+    }
+
+    /// The kernels of `rust/kernels/qwen4.cu`, if any of them is in use.
+    pub(crate) fn qwen4_kernels(&self) -> Option<&OwnKernels> {
+        self.qwen4_kernels.as_ref()
+    }
+
+    /// The kernels of `rust/kernels/muse.cu`, if they are in use.
+    pub(crate) fn muse_kernels(&self) -> Option<&OwnKernels> {
+        self.muse_kernels.as_ref()
     }
 
     /// Installs (or with `None` removes) a replay of QSA block selections.

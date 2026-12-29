@@ -7,15 +7,19 @@
 //! (`Qwen2MoeMLP` with its sigmoid gate, split across the ranks), the router
 //! (`GateLinear`, a plain `F.linear` on SM75), `topk_softmax`, the routed
 //! NVFP4 experts through the Humming launcher, `moe_fused_mul_sum`, the sum
-//! with the shared output and one all-reduce.
+//! with the shared output and one all-reduce. In decode steps two kernels of
+//! this port can do the part up to the routed experts
+//! ([`NewKernels`](crate::NewKernels)`::expert_block`).
 
+use vllm_sys::cubin::KernelArg;
 use vllm_sys::dist::TpCommunicator;
 use vllm_sys::triton::{TritonArg, TritonOptions};
-use vllm_sys::{Arg, DType, Error, Result, Tensor};
+use vllm_sys::{Arg, DType, Device, Error, Result, Tensor};
 
 use crate::cores::rows_of_tokens;
 use crate::humming::{LauncherTable, MoeDispatch};
 use crate::ops;
+use crate::own::{self, OwnKernels};
 use crate::quant::ExpertFormat;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::weights::MoeWeights;
@@ -28,6 +32,20 @@ const MUL_SUM: &str =
 const WORKSPACE_ALIGN: i64 = 256;
 /// `create_humming_locks`: this many locks per SM.
 const LOCKS_PER_SM: i64 = 8;
+
+/// Warps per thread block of `expert_in` and `expert_out`, the fastest of
+/// those tried (`docs/rust-port/FINDINGS-KERNELS.md`).
+const EXPERT_IN_WARPS: u32 = 4;
+const EXPERT_OUT_WARPS: u32 = 1;
+
+/// `forward_context.is_padding[:tokens]`, false for every token without a
+/// mask.
+fn padding_mask(padding: Option<&Tensor>, tokens: i64, device: Device) -> Result<Tensor> {
+    match padding {
+        Some(padding) => rows_of_tokens(padding, 0, tokens),
+        None => ops::full(&[tokens], 0.0, DType::Bool, device),
+    }
+}
 
 /// Sizes of the MoE block on one rank.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,10 +240,7 @@ impl<'w> MoeBlock<'w> {
         let weights = ops::empty(&shape, DType::F32, device)?;
         let ids = ops::empty(&shape, DType::I32, device)?;
         let token_expert_indices = ops::empty(&shape, DType::I32, device)?;
-        let is_padding = match padding {
-            Some(padding) => rows_of_tokens(padding, 0, tokens)?,
-            None => ops::full(&[tokens], 0.0, DType::Bool, device)?,
-        };
+        let is_padding = padding_mask(padding, tokens, device)?;
         ops::call_void(
             "_moe_C::topk_softmax",
             "",
@@ -240,6 +255,114 @@ impl<'w> MoeBlock<'w> {
             ],
         )?;
         Ok(Routing { weights, ids })
+    }
+
+    /// The output of the shared expert and the routed experts of the rows `x`
+    /// with their weights.
+    pub fn shared_expert_and_routing(
+        &self,
+        rt: &Runtime,
+        x: &Tensor,
+        padding: Option<&Tensor>,
+    ) -> Result<(Tensor, Routing)> {
+        if rt.new_kernels().expert_block {
+            if let Some(own) = rt.qwen4_kernels() {
+                if self.fits_own_kernels(x)? {
+                    return self.own_shared_expert_and_routing(rt, own, x, padding);
+                }
+            }
+        }
+        let shared = self.shared_expert(rt, x)?;
+        let logits = self.router_logits(rt, x)?;
+        Ok((shared, self.select_experts(&logits, padding)?))
+    }
+
+    /// Whether `expert_in` and `expert_out` of `rust/kernels/qwen4.cu` can
+    /// compute the block for the rows `x`.
+    fn fits_own_kernels(&self, x: &Tensor) -> Result<bool> {
+        let (d, w) = (&self.dims, self.w);
+        let (hidden, inner) = (d.hidden, d.shared_intermediate);
+        let rows = x.sizes()?[0];
+        Ok((1..=own::MAX_ROWS).contains(&rows)
+            && hidden % 128 == 0
+            && inner % 128 == 0
+            && d.num_experts % 16 == 0
+            && d.num_experts <= 256
+            && d.top_k <= 32
+            && own::is_plain(x, &[rows, hidden])?
+            && own::is_plain(&w.shared_gate_up, &[2 * inner, hidden])?
+            && own::is_plain(&w.shared_down, &[hidden, inner])?
+            && own::is_plain(&w.shared_expert_gate, &[1, hidden])?
+            && own::is_plain(&w.gate, &[d.num_experts, hidden])?)
+    }
+
+    /// [`Self::shared_expert_and_routing`] in two kernels, for up to
+    /// [`own::MAX_ROWS`] rows.
+    fn own_shared_expert_and_routing(
+        &self,
+        rt: &Runtime,
+        own: &OwnKernels,
+        x: &Tensor,
+        padding: Option<&Tensor>,
+    ) -> Result<(Tensor, Routing)> {
+        let MoeDims {
+            hidden,
+            num_experts: experts,
+            top_k,
+            shared_intermediate: inner,
+            renormalize,
+            ..
+        } = self.dims;
+        let (device, rows) = (x.device()?, x.sizes()?[0]);
+        let act = ops::empty(&[rows, inner], DType::F16, device)?;
+        let logits = ops::empty(&[rows, experts], DType::F32, device)?;
+        let gate = ops::empty(&[rows], DType::F32, device)?;
+        own.launch(
+            "expert_in",
+            rows,
+            EXPERT_IN_WARPS,
+            inner / 8 + experts / 16 + 1,
+            &[
+                KernelArg::Tensor(&self.w.shared_gate_up),
+                KernelArg::Tensor(&self.w.gate),
+                KernelArg::Tensor(&self.w.shared_expert_gate),
+                KernelArg::Tensor(x),
+                KernelArg::Tensor(&act),
+                KernelArg::Tensor(&logits),
+                KernelArg::Tensor(&gate),
+                own::int(hidden)?,
+                own::int(inner)?,
+                own::int(experts)?,
+                own::int(rows)?,
+            ],
+        )?;
+        let out = ops::empty(&[rows, hidden], DType::F16, device)?;
+        let weights = ops::empty(&[rows, top_k], DType::F32, device)?;
+        let ids = ops::empty(&[rows, top_k], DType::I32, device)?;
+        own.launch(
+            "expert_out",
+            rows,
+            EXPERT_OUT_WARPS,
+            hidden / 16 + rows,
+            &[
+                KernelArg::Tensor(&self.w.shared_down),
+                KernelArg::Tensor(&act),
+                KernelArg::Tensor(&logits),
+                KernelArg::Tensor(&gate),
+                KernelArg::Tensor(&padding_mask(padding, rows, device)?),
+                KernelArg::Tensor(&out),
+                KernelArg::Tensor(&weights),
+                KernelArg::Tensor(&ids),
+                own::int(hidden)?,
+                own::int(inner)?,
+                own::int(experts)?,
+                own::int(top_k)?,
+                KernelArg::I32(i32::from(renormalize)),
+                own::int(rows)?,
+            ],
+        )?;
+        self.observe(rt, "shared_expert", &[&out])?;
+        Ok((out, Routing { weights, ids }))
     }
 
     /// `moe_align_block_size(topk_ids, block_size, num_experts,
@@ -472,9 +595,7 @@ impl<'w> MoeBlock<'w> {
             )));
         }
         // MoERunner._forward_impl: shared expert, router, routed experts.
-        let shared = self.shared_expert(rt, x)?;
-        let logits = self.router_logits(rt, x)?;
-        let routing = self.select_experts(&logits, padding)?;
+        let (shared, routing) = self.shared_expert_and_routing(rt, x, padding)?;
         let routed = self.routed_experts(rt, x, &routing)?;
         // shared_output + fused_output, then the all-reduce of the block
         // (without it: `skip_final_all_reduce`).

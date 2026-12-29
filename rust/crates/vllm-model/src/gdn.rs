@@ -32,6 +32,7 @@
 //! The conv and SSM states live in the KV-cache pages (`GdnState`); a step's
 //! metadata (`GdnMetadata`) follows `GDNAttentionMetadataBuilder.build`.
 
+use vllm_sys::cubin::KernelArg;
 use vllm_sys::dist::TpCommunicator;
 use vllm_sys::triton::{TritonArg, TritonOptions};
 use vllm_sys::{library, Arg, DType, Device, Error, Result, Tensor};
@@ -42,6 +43,7 @@ use crate::drafts::{gather_rows, query_starts, rows_of, tokens_of, DraftStep};
 use crate::humming::DenseDispatch;
 use crate::linear::Linear;
 use crate::ops;
+use crate::own::{self, OwnKernels};
 use crate::pages::Pages;
 use crate::runtime::{
     cdiv, grid_dim, load_once, load_sm75_fork, next_power_of_2, LoadOnce, Runtime,
@@ -121,6 +123,14 @@ const GATING_MAX_BV: i64 = 32;
 const STATE_COPY_MAX_BLOCK: i64 = 1024;
 /// `max_fused_size = 65536 // x.element_size()` of the FLA layer norm.
 const LAYER_NORM_MAX_FUSED_BYTES: i64 = 65536;
+/// What `gdn_in` and `gdn_out` of `rust/kernels/qwen4.cu` are made for: the
+/// width of the convolution and the length of a head's values.
+const OWN_CONV_WIDTH: i64 = 4;
+const OWN_HEAD_DIM: i64 = 128;
+/// Their warps per thread block, the fastest of those tried
+/// (`docs/rust-port/FINDINGS-KERNELS.md`).
+const GDN_IN_WARPS: u32 = 2;
+const GDN_OUT_WARPS: u32 = 4;
 
 fn sizes_of<const N: usize>(x: &Tensor, what: &str) -> Result<[i64; N]> {
     let sizes = x.sizes()?;
@@ -750,12 +760,49 @@ impl<'w> GdnLayer<'w> {
         meta: &GdnMetadata,
         cores: &mut Cores<'_>,
     ) -> Result<Tensor> {
+        let partial = self.partial(rt, hidden, state, meta, cores)?;
+        let out = if self.reduce_results {
+            comm.all_reduce(&partial)?
+        } else {
+            partial
+        };
+        self.observe(rt, "out_proj", &[&out])?;
+        self.observe(rt, "", &[&out])?;
+        Ok(out)
+    }
+
+    /// This rank's part of [`Self::forward`]'s output.
+    pub fn partial_output(
+        &self,
+        rt: &Runtime,
+        hidden: &Tensor,
+        state: &GdnState,
+        meta: &GdnMetadata,
+    ) -> Result<Tensor> {
+        let mut cores = Cores {
+            layer: 0,
+            recorder: None,
+        };
+        self.partial(rt, hidden, state, meta, &mut cores)
+    }
+
+    fn partial(
+        &self,
+        rt: &Runtime,
+        hidden: &Tensor,
+        state: &GdnState,
+        meta: &GdnMetadata,
+        cores: &mut Cores<'_>,
+    ) -> Result<Tensor> {
         let [n, _] = sizes_of::<2>(hidden, "GDN input")?;
         if n < meta.num_tokens {
             return Err(Error::new(format!(
                 "GDN input of {n} tokens, metadata of {}",
                 meta.num_tokens
             )));
+        }
+        if let Some((own, verify)) = self.own_kernels(rt, hidden, state, meta, cores)? {
+            return self.own_partial(rt, own, hidden, state, verify);
         }
         let d = &self.dims;
         let mixed_qkvz = self.in_proj_qkvz.forward(hidden)?;
@@ -794,14 +841,133 @@ impl<'w> GdnLayer<'w> {
 
         let normed = self.gated_norm(rt, &core, &z)?;
         self.observe(rt, "norm", &[&normed])?;
-        let partial = self.out_proj.forward(&ops::flatten(&normed, -2, -1)?)?;
-        let out = if self.reduce_results {
-            comm.all_reduce(&partial)?
-        } else {
-            partial
+        self.out_proj.forward(&ops::flatten(&normed, -2, -1)?)
+    }
+
+    /// The kernels of this port, if they are in use and can compute this step:
+    /// up to [`own::MAX_ROWS`] tokens of requests that all verify drafts, in
+    /// one piece with the recurrence.
+    fn own_kernels<'a>(
+        &self,
+        rt: &'a Runtime,
+        hidden: &Tensor,
+        state: &GdnState,
+        meta: &'a GdnMetadata,
+        cores: &Cores<'_>,
+    ) -> Result<Option<(&'a OwnKernels, &'a VerifyMetadata)>> {
+        let (
+            Some(own),
+            GdnBatch::Verify {
+                verify,
+                beside: None,
+            },
+        ) = (rt.qwen4_kernels(), &meta.batch)
+        else {
+            return Ok(None);
         };
-        self.observe(rt, "out_proj", &[&out])?;
-        self.observe(rt, "", &[&out])?;
+        if !rt.new_kernels().gated_delta_net || cores.recorder.is_some() {
+            return Ok(None);
+        }
+        let (Linear::Half(qkvz), Linear::Half(out)) = (&self.in_proj_qkvz, &self.out_proj) else {
+            return Ok(None);
+        };
+        let d = &self.dims;
+        let (rows, dim) = (meta.num_tokens, hidden.sizes()?[1]);
+        let (value, conv) = (d.value_dim(), d.conv_dim());
+        let fits = (1..=own::MAX_ROWS).contains(&rows)
+            && dim % 128 == 0
+            && [d.key_dim(), value, 2 * d.num_v_heads]
+                .iter()
+                .all(|n| n % 16 == 0)
+            && d.conv_kernel == OWN_CONV_WIDTH
+            && d.head_v_dim == OWN_HEAD_DIM
+            && self.conv_silu
+            && self.gate_activation == "sigmoid"
+            && own::is_plain(hidden, &[rows, dim])?
+            && own::is_plain(qkvz, &[conv + value, dim])?
+            && own::is_plain(&self.w.in_proj_ba, &[2 * d.num_v_heads, dim])?
+            && own::is_plain(&self.conv_weights()?, &[conv, d.conv_kernel])?
+            && own::is_plain(&self.w.norm, &[d.head_v_dim])?
+            && own::is_plain(out, &[dim, value])?
+            && state.conv.dtype()? == DType::F16
+            && state.conv.strides()?[1..] == [1, conv];
+        Ok(fits.then_some((own, verify)))
+    }
+
+    /// [`Self::partial`] for requests that verify drafts: one kernel up to the
+    /// recurrence, one after it.
+    fn own_partial(
+        &self,
+        rt: &Runtime,
+        own: &OwnKernels,
+        hidden: &Tensor,
+        state: &GdnState,
+        verify: &VerifyMetadata,
+    ) -> Result<Tensor> {
+        let d = &self.dims;
+        let (rows, dim, device) = (hidden.sizes()?[0], hidden.sizes()?[1], rt.device());
+        let (key, value, heads) = (d.key_dim(), d.value_dim(), d.num_v_heads);
+        let [requests, _] = sizes_of::<2>(&verify.state_slots, "GDN state slots")?;
+        let half = |sizes: &[i64]| ops::empty(sizes, DType::F16, device);
+        let packed = half(&[rows * d.conv_dim()])?;
+        let (z, gates) = (half(&[rows, value])?, half(&[2, rows, heads])?);
+        own.launch(
+            "gdn_in",
+            rows,
+            GDN_IN_WARPS,
+            (d.conv_dim() + value + 2 * heads) / 16,
+            &[
+                KernelArg::Tensor(self.w.in_proj_qkvz.half()?),
+                KernelArg::Tensor(&self.w.in_proj_ba),
+                KernelArg::Tensor(hidden),
+                KernelArg::Tensor(&self.conv_weights()?),
+                KernelArg::Tensor(&state.conv),
+                KernelArg::Tensor(&verify.state_slots),
+                KernelArg::Tensor(&verify.query_start_loc),
+                KernelArg::Tensor(&verify.num_accepted),
+                KernelArg::Tensor(&packed),
+                KernelArg::Tensor(&z),
+                KernelArg::Tensor(&gates),
+                KernelArg::I64(stride(&state.conv, 0)?),
+                own::int(stride(&verify.state_slots, 0)?)?,
+                own::int(requests)?,
+                own::int(dim)?,
+                own::int(key)?,
+                own::int(value)?,
+                own::int(heads)?,
+                own::int(rows)?,
+            ],
+        )?;
+        let (q, k, v) = self.packed_qkv(&packed, rows)?;
+        let core = self.sigmoid_gating_decode(
+            rt,
+            &ops::select(&gates, 0, 1)?,
+            &ops::select(&gates, 0, 0)?,
+            [&q, &k, &v],
+            &state.ssm,
+            &verify.query_start_loc,
+            &verify.state_slots,
+            Some(&verify.num_accepted),
+            None,
+        )?;
+        let out = half(&[rows, dim])?;
+        own.launch(
+            "gdn_out",
+            rows,
+            GDN_OUT_WARPS,
+            dim / 16,
+            &[
+                KernelArg::Tensor(self.w.out_proj.half()?),
+                KernelArg::Tensor(&self.w.norm),
+                KernelArg::Tensor(&core),
+                KernelArg::Tensor(&z),
+                KernelArg::Tensor(&out),
+                own::int(heads)?,
+                own::int(dim)?,
+                own::int(rows)?,
+                KernelArg::F32(self.eps as f32),
+            ],
+        )?;
         Ok(out)
     }
 
@@ -829,8 +995,7 @@ impl<'w> GdnLayer<'w> {
                 verify,
                 beside: None,
             } => {
-                let out = self.verify_core(rt, mixed_qkv, b, a, state, verify)?;
-                ops::copy_(&core, &ops::squeeze_dim(&out, 0)?, false)?;
+                self.verify_core(rt, mixed_qkv, b, a, state, verify, Some(&core))?;
             }
             GdnBatch::Verify {
                 verify,
@@ -839,8 +1004,8 @@ impl<'w> GdnLayer<'w> {
                 // The two groups' states lie in different slots.
                 let tokens = &beside.verify_tokens;
                 let part = |t: &Tensor| ops::index_select(t, 0, tokens);
-                let verified =
-                    self.verify_core(rt, &part(mixed_qkv)?, &part(b)?, &part(a)?, state, verify)?;
+                let (qkv, b_part, a_part) = (part(mixed_qkv)?, part(b)?, part(a)?);
+                let verified = self.verify_core(rt, &qkv, &b_part, &a_part, state, verify, None)?;
                 let tokens = &beside.prefill_tokens;
                 let part = |t: &Tensor| ops::index_select(t, 0, tokens);
                 let prefilled = self.prefill_core(
@@ -911,6 +1076,7 @@ impl<'w> GdnLayer<'w> {
                 &ops::slice(&p.query_start_loc, 0, None, Some(p.num_decodes + 1))?,
                 &p.state_indices,
                 None,
+                None,
             )?)
         } else {
             None
@@ -979,7 +1145,9 @@ impl<'w> GdnLayer<'w> {
     /// `_forward_core` for the requests that verify drafts: the conv update
     /// in place on `mixed_qkv` and the fused gating recurrence, both from
     /// the state after the accepted tokens and with a state per token.
-    /// Returns `[1, tokens, HV, V]`.
+    /// Returns `[1, tokens, HV, V]`, in the memory of `output` if there is
+    /// one, `[tokens, HV, V]`.
+    #[allow(clippy::too_many_arguments)]
     fn verify_core(
         &self,
         rt: &Runtime,
@@ -988,6 +1156,7 @@ impl<'w> GdnLayer<'w> {
         a: &Tensor,
         state: &GdnState,
         v: &VerifyMetadata,
+        output: Option<&Tensor>,
     ) -> Result<Tensor> {
         self.causal_conv1d_update_tokens(rt, mixed_qkv, state, v)?;
         let (q, k, value) = self.rearrange_mixed_qkv(mixed_qkv)?;
@@ -1000,6 +1169,7 @@ impl<'w> GdnLayer<'w> {
             &v.query_start_loc,
             &v.state_slots,
             Some(&v.num_accepted),
+            output,
         )
     }
 
@@ -1016,11 +1186,16 @@ impl<'w> GdnLayer<'w> {
         };
         let flat = [q, k, v].map(|t| ops::reshape(t, &[-1]));
         let [q, k, v] = flat;
-        let fused = ops::cat(&[&q?, &k?, &v?], 0)?;
+        self.packed_qkv(&ops::cat(&[&q?, &k?, &v?], 0)?, tokens)
+    }
+
+    /// q, k and v in the buffer that has them one after the other.
+    fn packed_qkv(&self, fused: &Tensor, tokens: i64) -> Result<(Tensor, Tensor, Tensor)> {
+        let d = &self.dims;
         let (q_size, k_size) = (tokens * d.key_dim(), tokens * d.key_dim());
         let view = |start: i64, end: Option<i64>, head: i64| -> Result<Tensor> {
             ops::view(
-                &ops::slice(&fused, 0, Some(start), end)?,
+                &ops::slice(fused, 0, Some(start), end)?,
                 &[1, tokens, -1, head],
             )
         };
@@ -1036,7 +1211,8 @@ impl<'w> GdnLayer<'w> {
     /// ssm_state_indices=..., use_qk_l2norm_in_kernel=True)` for the leading
     /// decodes, or with `num_accepted_tokens` for the requests that verify
     /// drafts, `state_indices` then their slots `[requests, 1 + num_spec]`:
-    /// returns `o.squeeze(0)`, `[1, tokens, HV, V]`.
+    /// returns `o.squeeze(0)`, `[1, tokens, HV, V]`, in the memory of `output`
+    /// if there is one.
     #[allow(clippy::too_many_arguments)]
     fn sigmoid_gating_decode(
         &self,
@@ -1048,6 +1224,7 @@ impl<'w> GdnLayer<'w> {
         cu_seqlens: &Tensor,
         state_indices: &Tensor,
         num_accepted: Option<&Tensor>,
+        output: Option<&Tensor>,
     ) -> Result<Tensor> {
         let [batch, tokens, h, k_dim] = sizes_of::<4>(k, "gating k")?;
         let [_, _, hv, v_dim] = sizes_of::<4>(v, "gating v")?;
@@ -1069,10 +1246,14 @@ impl<'w> GdnLayer<'w> {
             ops::contiguous(v)?,
         );
         let (a, b) = (ops::contiguous(a)?, ops::contiguous(b)?);
-        // o = q.new_empty(NK, *v.shape)
-        let mut o_sizes = vec![1];
-        o_sizes.extend(v.sizes()?);
-        let o = ops::new_empty(&q, &o_sizes)?;
+        // o = q.new_empty(NK, *v.shape), which the caller copies to its output.
+        let o = match output {
+            Some(output) if output.dtype()? == q.dtype()? && output.is_contiguous()? => {
+                ops::view(output, &v.sizes()?)?
+            }
+            Some(_) => return Err(Error::new("sigmoid gating decode: output")),
+            None => ops::new_empty(&q, &v.sizes()?)?,
+        };
         let (indices_seq_stride, indices_tok_stride) = match num_accepted {
             Some(_) => (stride(state_indices, 0)?, stride(state_indices, 1)?),
             None => (stride(state_indices, 0)?, 1),
@@ -1131,7 +1312,7 @@ impl<'w> GdnLayer<'w> {
                 num_stages: 3,
             },
         )?;
-        ops::squeeze_dim(&o, 0)
+        Ok(o)
     }
 
     /// `causal_conv1d_fn(mixed_qkv.T, ...)` with the step's metadata; returns

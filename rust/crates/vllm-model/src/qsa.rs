@@ -41,7 +41,9 @@
 //! selects for itself.
 
 use std::cell::OnceCell;
+use std::f64::consts::LOG2_E;
 
+use vllm_sys::cubin::KernelArg;
 use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
 use vllm_sys::flashinfer::{self, FlashInferModule, SM75_ENABLE_PDL};
 use vllm_sys::triton::{TritonArg, TritonOptions};
@@ -54,6 +56,7 @@ use crate::dcp;
 use crate::humming::DenseDispatch;
 use crate::linear::{Linear, LinearWeight};
 use crate::ops;
+use crate::own::{self, OwnKernels};
 use crate::pages::Pages;
 use crate::qsa_prefill::{self, FastPrefill, Splits, CUBLAS_INDEXER};
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
@@ -99,6 +102,20 @@ const LONG_CONTEXT: i64 = 16384;
 /// `_prefill_logits_cublas`: the query rows and compressed columns of a tile.
 const CUBLAS_ROWS: i64 = 256;
 const CUBLAS_COLUMNS: i64 = 4096;
+
+/// What `rust/kernels/sparse_attention.cuh` is made for: the queries that
+/// share a key, and the length of each.
+const OWN_HEADS: i64 = 8;
+const OWN_HEAD_DIM: i64 = 256;
+/// What `rust/kernels/sparse_rows.cuh` is made for besides: the indexer's
+/// queries, the tokens of a compressed key, and its thread blocks per row.
+const OWN_INDEX_HEADS: i64 = 4;
+const OWN_INDEX_HEAD_DIM: i64 = 128;
+const OWN_COMPRESS_RATIO: i64 = 4;
+const OWN_BLOCKS_PER_ROW: i64 = OWN_HEADS + 1 + OWN_INDEX_HEADS / 2 + 1;
+/// The tokens a warp of the attention's first kernel scores, and its warps.
+const OWN_TOKENS_PER_WARP: i64 = 16;
+const OWN_WARPS: u32 = 8;
 
 /// The storage of the QSA main K/V cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1699,6 +1716,21 @@ impl<'w> QsaLayer<'w> {
         }
         let qkv = self.qkv_proj.forward(hidden)?;
         self.observe(rt, "qkv_proj", &[&qkv])?;
+        if cores.recorder.is_none() {
+            if let Some(own) = self.own_kernels(rt, &qkv, positions, cache, meta)? {
+                let prepared = self.own_rows(own, &qkv, positions, cache, meta)?;
+                let selected = self.choose_tokens(rt, comm, &prepared.index_query, cache, meta)?;
+                self.observe(rt, "indexer", &[&selected])?;
+                let output = ops::new_empty(&qkv, &[n, d.heads, d.head_dim])?;
+                if n > meta.num_tokens {
+                    ops::zero_(&ops::slice(&output, 0, Some(meta.num_tokens), None)?)?;
+                }
+                let attention = self.attention(&prepared.query, cache, &selected, meta);
+                let rows = rows_of_tokens(&output, 0, meta.num_tokens)?;
+                own_sparse_attention(own, &attention, &rows, &prepared.gate)?;
+                return self.project_output(rt, comm, &output);
+            }
+        }
         let (qkv_main, projected_qk) = match &self.index_qk_proj {
             None => two(
                 ops::split_with_sizes(
@@ -1734,7 +1766,18 @@ impl<'w> QsaLayer<'w> {
             || self.run_core(rt, comm, dcp, &inputs()?, positions, cache, meta),
         )?;
 
-        let flat = ops::view(&attn_output, &[n, -1])?;
+        self.project_output(rt, comm, &attn_output)
+    }
+
+    /// The layer's output from the gated output of the attention
+    /// `[n, heads, head_dim]`.
+    fn project_output(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        attn_output: &Tensor,
+    ) -> Result<Tensor> {
+        let flat = ops::flatten(attn_output, -2, -1)?;
         let partial = self.o_proj.forward(&flat)?;
         let out = if self.reduce_results {
             comm.all_reduce(&partial)?
@@ -1896,6 +1939,170 @@ impl<'w> QsaLayer<'w> {
         ))
     }
 
+    /// The attention of the step's tokens to the `selected` ones.
+    fn attention<'a>(
+        &'a self,
+        q: &'a Tensor,
+        cache: &'a QsaCache,
+        selected: &'a Tensor,
+        meta: &'a QsaMetadata,
+    ) -> SparseAttention<'a> {
+        SparseAttention {
+            q,
+            k_cache: &cache.key,
+            v_cache: &cache.value,
+            kv_dtype: cache.kv_dtype,
+            logical_indices: selected,
+            block_table: &meta.block_table,
+            token_to_req: &meta.token_to_req,
+            use_prefill_config: meta.max_query_len > meta.max_decode_query_len,
+            k_scale: self.k_scale,
+            v_scale: self.v_scale,
+            fast: self.fast.as_ref(),
+        }
+    }
+
+    /// Everything between the projection of a step's tokens, `qkv`, and the
+    /// indexer's choice: the queries, and the caches' new rows.
+    pub fn prepare(
+        &self,
+        rt: &Runtime,
+        qkv: &Tensor,
+        positions: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+    ) -> Result<QsaPrepared> {
+        if let Some(own) = self.own_kernels(rt, qkv, positions, cache, meta)? {
+            return self.own_rows(own, qkv, positions, cache, meta);
+        }
+        let d = &self.dims;
+        let main = 2 * d.q_size() + 2 * d.kv_size();
+        let parts = ops::split_with_sizes(qkv, &[main, d.index_qk_size()], -1)?;
+        let (qkv_main, projected_qk) = two(parts, "qkv")?;
+        let (query, key, value, gate) = self.project_qkv_gate(rt, &qkv_main, positions)?;
+        let index_query = self.index_rows(rt, &projected_qk, positions, cache, meta)?;
+        self.write_kv(rt, &key, &value, cache, &meta.slot_mapping)?;
+        Ok(QsaPrepared {
+            gate: ops::view(&gate, &query.sizes()?)?,
+            query,
+            index_query,
+        })
+    }
+
+    /// The kernels of this port, if they are in use and can compute the step
+    /// with the projection `qkv`: up to [`own::MAX_ROWS`] tokens, the FP8 cache
+    /// and a ring that keeps the keys before the step while the step writes its
+    /// own.
+    fn own_kernels<'a>(
+        &self,
+        rt: &'a Runtime,
+        qkv: &Tensor,
+        positions: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+    ) -> Result<Option<&'a OwnKernels>> {
+        let Some(own) = rt.qwen4_kernels() else {
+            return Ok(None);
+        };
+        if !rt.new_kernels().sparse_attention || cache.kv_dtype != KvCacheDtype::Fp8 {
+            return Ok(None);
+        }
+        let d = &self.dims;
+        let fits = (1..=own::MAX_ROWS).contains(&meta.num_tokens)
+            && self.index_qk_proj.is_none()
+            && meta.dcp() == (1, 0)
+            && [d.heads, d.kv_heads, d.head_dim] == [OWN_HEADS, 1, OWN_HEAD_DIM]
+            && [d.index_heads, d.index_head_dim] == [OWN_INDEX_HEADS, OWN_INDEX_HEAD_DIM]
+            && d.compress_ratio == OWN_COMPRESS_RATIO
+            && d.mrope_interleaved
+            && d.rotary_dim <= OWN_INDEX_HEAD_DIM
+            && size(&cache.ring_keys, 1)? >= meta.max_query_len + d.compress_ratio - 1
+            && qkv.dtype()? == DType::F16
+            && self.cos_sin_cache.dtype()? == DType::F16
+            && positions.dtype()? == DType::I64
+            && stride(positions, 1)? == 1
+            && fits_own_attention(&cache.key, &cache.value)?;
+        Ok(fits.then_some(own))
+    }
+
+    /// [`Self::prepare`] with `rust/kernels/sparse_rows.cuh`. The gates stay
+    /// where they are in the projection.
+    fn own_rows(
+        &self,
+        own: &OwnKernels,
+        qkv: &Tensor,
+        positions: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+    ) -> Result<QsaPrepared> {
+        let d = &self.dims;
+        let (rows, device) = (meta.num_tokens, qkv.device()?);
+        let query = ops::empty(&[rows, d.heads, d.head_dim], PARAM_DTYPE, device)?;
+        let index_sizes = [rows, d.index_heads, d.index_head_dim];
+        let index_query = ops::empty(&index_sizes, PARAM_DTYPE, device)?;
+        let (ring, ring_positions) = (&cache.ring_keys, &cache.ring_positions);
+        own.start(
+            "sparse_rows_",
+            8,
+            rows * OWN_BLOCKS_PER_ROW,
+            &[
+                KernelArg::Tensor(qkv),
+                KernelArg::Tensor(positions),
+                KernelArg::Tensor(&meta.slot_mapping),
+                KernelArg::Tensor(&meta.ring_slots),
+                KernelArg::Tensor(&meta.compressed_slots),
+                KernelArg::Tensor(&meta.logical_positions),
+                KernelArg::Tensor(&meta.token_to_req),
+                KernelArg::Tensor(&meta.query_start_loc),
+                KernelArg::Tensor(&meta.ring_block_table),
+                KernelArg::Tensor(&cache.key),
+                KernelArg::Tensor(&cache.value),
+                KernelArg::Tensor(&cache.compressed),
+                KernelArg::Tensor(ring),
+                KernelArg::Tensor(ring_positions),
+                KernelArg::Tensor(self.cos_sin_cache),
+                KernelArg::Tensor(&self.w.q_norm),
+                KernelArg::Tensor(&self.w.k_norm),
+                KernelArg::Tensor(&self.w.indexer_q_layernorm),
+                KernelArg::Tensor(&self.w.indexer_k_layernorm),
+                KernelArg::Tensor(&query),
+                KernelArg::Tensor(&index_query),
+                KernelArg::I64(stride(&cache.key, 0)?),
+                KernelArg::I64(stride(&cache.compressed, 0)?),
+                KernelArg::I64(stride(ring, 0)?),
+                KernelArg::I64(stride(ring_positions, 0)?),
+                KernelArg::F32(self.k_scale as f32),
+                KernelArg::F32(self.v_scale as f32),
+                KernelArg::F32(d.eps as f32),
+                own::int(stride(qkv, 0)?)?,
+                own::int(stride(positions, 0)?)?,
+                own::int(stride(&cache.key, 1)?)?,
+                own::int(size(&cache.key, 1)?)?,
+                own::int(size(&cache.compressed, 1)?)?,
+                own::int(size(ring, 0)?)?,
+                own::int(size(ring, 1)?)?,
+                own::int(stride(ring, 1)?)?,
+                own::int(stride(ring_positions, 1)?)?,
+                own::int(stride(self.cos_sin_cache, 0)?)?,
+                own::int(d.rotary_dim)?,
+                own::int(d.mrope_section[1])?,
+                own::int(d.mrope_section[2])?,
+            ],
+        )?;
+        let width = stride(qkv, 0)?;
+        let gate = ops::as_strided(
+            qkv,
+            &[rows, d.heads, d.head_dim],
+            &[width, 2 * d.head_dim, 1],
+            qkv.storage_offset()? + d.head_dim,
+        )?;
+        Ok(QsaPrepared {
+            query,
+            gate,
+            index_query,
+        })
+    }
+
     /// `apply_qsa_rope(rotary_emb, positions, x)` with 2-D positions: M-RoPE
     /// of `x` (`[n, heads, head]`) in place through `triton_mrope`.
     fn apply_rope(&self, rt: &Runtime, positions: &Tensor, x: &Tensor) -> Result<Tensor> {
@@ -1953,8 +2160,21 @@ impl<'w> QsaLayer<'w> {
         cache: &QsaCache,
         meta: &QsaMetadata,
     ) -> Result<Tensor> {
+        let q = self.index_rows(rt, projected_qk, positions, cache, meta)?;
+        self.choose_tokens(rt, comm, &q, cache, meta)
+    }
+
+    /// The first half of [`Self::indexer`]: writes the step's keys into the
+    /// indexer caches and returns the queries `[n, index_heads, index_head]`.
+    fn index_rows(
+        &self,
+        rt: &Runtime,
+        projected_qk: &Tensor,
+        positions: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+    ) -> Result<Tensor> {
         let d = &self.dims;
-        let n = meta.num_tokens;
         let ihd = d.index_head_dim;
         let (projected_q, raw_keys) = two(
             ops::split_with_sizes(projected_qk, &[d.index_heads * ihd, ihd], -1)?,
@@ -1985,7 +2205,20 @@ impl<'w> QsaLayer<'w> {
         store_rows(rt, &cache.compressed, &meta.compressed_slots, &compressed)?;
         store_rows(rt, &cache.ring_keys, &meta.ring_slots, &raw_rows)?;
         store_rows(rt, &cache.ring_positions, &meta.ring_slots, &position_rows)?;
+        Ok(q)
+    }
 
+    /// The second half of [`Self::indexer`]: the selection for the queries `q`.
+    fn choose_tokens(
+        &self,
+        rt: &Runtime,
+        comm: &TpCommunicator,
+        q: &Tensor,
+        cache: &QsaCache,
+        meta: &QsaMetadata,
+    ) -> Result<Tensor> {
+        let d = &self.dims;
+        let n = meta.num_tokens;
         let device = rt.device();
         let out = ops::empty(&[n, d.selection_width() + 1], DType::I32, device)?;
         let block_indices = ops::empty(&[n, d.block_topk()], DType::I32, device)?;
@@ -2000,7 +2233,7 @@ impl<'w> QsaLayer<'w> {
                 ));
             }
             let keys = IndexerKeys {
-                q: &rows_of(&q, 0, Some(decode_tokens))?,
+                q: &rows_of(q, 0, Some(decode_tokens))?,
                 k_cache: &cache.compressed,
                 page_table: &rows_of(&meta.compressed_table, 0, Some(decodes))?,
                 visible_blocks: &rows_of(&meta.visible_blocks, 0, Some(decode_tokens))?,
@@ -2015,7 +2248,7 @@ impl<'w> QsaLayer<'w> {
         }
         if decode_tokens < n {
             let keys = IndexerKeys {
-                q: &rows_of(&q, decode_tokens, Some(n))?,
+                q: &rows_of(q, decode_tokens, Some(n))?,
                 k_cache: &cache.compressed,
                 page_table: &rows_of(&meta.compressed_table, decodes, None)?,
                 visible_blocks: &rows_of(&meta.visible_blocks, decode_tokens, Some(n))?,
@@ -2122,19 +2355,7 @@ impl<'w> QsaLayer<'w> {
         out: &Tensor,
         gate: &Tensor,
     ) -> Result<()> {
-        let attention = SparseAttention {
-            q,
-            k_cache: &cache.key,
-            v_cache: &cache.value,
-            kv_dtype: cache.kv_dtype,
-            logical_indices: selected,
-            block_table: &meta.block_table,
-            token_to_req: &meta.token_to_req,
-            use_prefill_config: meta.max_query_len > meta.max_decode_query_len,
-            k_scale: self.k_scale,
-            v_scale: self.v_scale,
-            fast: self.fast.as_ref(),
-        };
+        let attention = self.attention(q, cache, selected, meta);
         // Qwen4ExpQSAImpl.forward: the DCP path with a DCP group of more
         // than one rank.
         match (meta.dcp(), dcp) {
@@ -2173,6 +2394,17 @@ impl<'w> QsaLayer<'w> {
     }
 }
 
+/// What a step's attention needs, made from its projection
+/// ([`QsaLayer::prepare`]).
+#[derive(Debug)]
+pub struct QsaPrepared {
+    /// fp16 `[n, heads, head_dim]`: the queries, and the logits of their gates.
+    pub query: Tensor,
+    pub gate: Tensor,
+    /// fp16 `[n, index_heads, index_head_dim]`: the indexer's queries.
+    pub index_query: Tensor,
+}
+
 /// The inputs of `qsa_sparse_paged_attention` (`nvidia/ops/qsa.py`).
 #[derive(Debug, Clone, Copy)]
 pub struct SparseAttention<'a> {
@@ -2207,7 +2439,110 @@ pub fn sparse_paged_attention_gated(
     gate: &Tensor,
 ) -> Result<()> {
     let gate_view = ops::view(gate, &a.q.sizes()?)?;
+    if let Some(own) = own_kernels(rt, a, out, &gate_view)? {
+        return own_sparse_attention(own, a, out, &gate_view);
+    }
     sparse_paged_attention(rt, a, out, None, &gate_view)
+}
+
+/// The kernels of this port, if they are in use and can compute this
+/// attention: up to [`own::MAX_ROWS`] rows, one key head, the FP8 cache.
+fn own_kernels<'a>(
+    rt: &'a Runtime,
+    a: &SparseAttention<'_>,
+    out: &Tensor,
+    gate: &Tensor,
+) -> Result<Option<&'a OwnKernels>> {
+    let Some(own) = rt.qwen4_kernels() else {
+        return Ok(None);
+    };
+    if !rt.new_kernels().sparse_attention || a.kv_dtype != KvCacheDtype::Fp8 {
+        return Ok(None);
+    }
+    let rows = size(a.q, 0)?;
+    let queries = [rows, OWN_HEADS, OWN_HEAD_DIM];
+    let mut fits = (1..=own::MAX_ROWS).contains(&rows) && fits_own_attention(a.k_cache, a.v_cache)?;
+    for t in [a.q, gate, out] {
+        fits &= own::is_plain(t, &queries)?;
+    }
+    for ints in [a.logical_indices, a.block_table, a.token_to_req] {
+        fits &= ints.dtype()? == DType::I32;
+    }
+    Ok(fits.then_some(own))
+}
+
+/// Whether [`own_sparse_attention`] can read these halves of an FP8 cache.
+fn fits_own_attention(k_cache: &Tensor, v_cache: &Tensor) -> Result<bool> {
+    let mut fits = k_cache.strides()? == v_cache.strides()?;
+    for cache in [k_cache, v_cache] {
+        fits &= cache.dtype()? == DType::U8
+            && cache.sizes()?[2..] == [1, OWN_HEAD_DIM]
+            && cache.data_ptr()? % 16 == 0
+            && stride(cache, 0)? % 16 == 0
+            && stride(cache, 1)? % 16 == 0;
+    }
+    Ok(fits)
+}
+
+/// The attention with the kernels of `rust/kernels/sparse_attention.cuh`, into
+/// `out` `[rows, heads, head_dim]` without gaps; `gate` may have gaps between
+/// its rows and heads.
+fn own_sparse_attention(
+    own: &OwnKernels,
+    a: &SparseAttention<'_>,
+    out: &Tensor,
+    gate: &Tensor,
+) -> Result<()> {
+    let (rows, device) = (size(a.q, 0)?, a.q.device()?);
+    let width = size(a.logical_indices, 1)? - 1;
+    let chunks = cdiv(width, OWN_TOKENS_PER_WARP * i64::from(OWN_WARPS));
+    let parts = [rows, chunks, OWN_HEADS, OWN_HEAD_DIM];
+    let parts = ops::empty(&parts, DType::F32, device)?;
+    let softmax = ops::empty(&[rows, chunks, OWN_HEADS, 2], DType::F32, device)?;
+    // The scores in units of log 2; both scales take the FP8 numbers as they
+    // are read, 1/256 the size.
+    let score_scale = (OWN_HEAD_DIM as f64).powf(-0.5) * a.k_scale * 256.0 * LOG2_E;
+    own.start(
+        "attend_",
+        OWN_WARPS,
+        rows * chunks,
+        &[
+            KernelArg::Tensor(a.q),
+            KernelArg::Tensor(a.k_cache),
+            KernelArg::Tensor(a.v_cache),
+            KernelArg::Tensor(a.logical_indices),
+            KernelArg::Tensor(a.block_table),
+            KernelArg::Tensor(a.token_to_req),
+            KernelArg::Tensor(&parts),
+            KernelArg::Tensor(&softmax),
+            KernelArg::F32(score_scale as f32),
+            KernelArg::I64(stride(a.k_cache, 0)?),
+            own::int(stride(a.k_cache, 1)?)?,
+            own::int(stride(a.logical_indices, 0)?)?,
+            own::int(stride(a.block_table, 0)?)?,
+            own::int(size(a.k_cache, 0)?)?,
+            own::int(size(a.block_table, 0)?)?,
+            own::int(size(a.k_cache, 1)?)?,
+            own::int(size(a.block_table, 1)?)?,
+            own::int(width)?,
+            own::int(chunks)?,
+        ],
+    )?;
+    own.start(
+        "attend_merge_",
+        8,
+        rows * OWN_HEADS,
+        &[
+            KernelArg::Tensor(&parts),
+            KernelArg::Tensor(&softmax),
+            KernelArg::Tensor(gate),
+            KernelArg::Tensor(out),
+            KernelArg::F32((a.v_scale * 256.0) as f32),
+            own::int(stride(gate, 0)?)?,
+            own::int(stride(gate, 1)?)?,
+            own::int(chunks)?,
+        ],
+    )
 }
 
 /// `qsa_sparse_paged_attention(..., return_lse=True)`: fp32 ungated output

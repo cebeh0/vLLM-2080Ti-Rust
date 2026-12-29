@@ -70,3 +70,13 @@ impl fmt::Display for KernelError {
 pub fn exact(x: &Tensor) -> Tensor {
     ops::to_dtype(x, DType::F64).unwrap()
 }
+
+/// The number that an FP8 value (e4m3) stands for.
+pub fn from_e4m3(bits: u8) -> f64 {
+    let (exponent, mantissa) = (i32::from(bits >> 3 & 15), f64::from(bits & 7));
+    let size = match exponent {
+        0 => mantissa / 512.0,
+        _ => (1.0 + mantissa / 8.0) * 2_f64.powi(exponent - 7),
+    };
+    size * if bits & 0x80 == 0 { 1.0 } else { -1.0 }
+}
