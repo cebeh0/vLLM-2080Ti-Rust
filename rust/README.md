@@ -22,9 +22,24 @@ Plan and architecture are in [`docs/rust-port/`](../docs/rust-port/), above all 
 
 `vllm-sys` loads vLLM `_C`, `_moe_C` and the Humming launcher from the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, for both models. Python is not needed for this. A library is loaded only if its SHA-256 matches the value in `src/library.rs`.
 
+## Setup in one line
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/setup.sh | bash
+```
+
+[`setup.sh`](setup.sh) does all steps of the quick start below, for Qwen4-35B-A3B or Muse Glimmer 1.5 30B, and ends with the running server. In a checkout it is `rust/setup.sh`.
+
+- **It checks first and says what is missing:** two connected 2080 Ti with 22 GB, the driver, Docker with the NVIDIA runtime, and the disk. It uses no sudo and installs nothing into the system; it names the command for what has to be mended. `--check` does only this.
+- **It asks for the model and its two directories.** Without a directory it downloads the checkpoint. Then it shows what it will download and how much disk that needs, and asks once more.
+- **Everything goes into `~/rustport`** (`--home` for another place), apart from the Docker images: the repository, Rust and CMake, the kernels, the models. The images are the original's, which weicj publishes, and the port's own.
+- **Everything it downloads has a fixed version and a checksum:** the original's image by its digest, Rust, CMake, the packages of `Cargo.lock` and every file of the models ([`models/`](models/)).
+- **Another run goes on where the last one stopped.** What is there is left alone, half a file is continued. With another `--model` it adds that model. To update, `git pull` in the checkout and run it again.
+- `--yes` asks nothing, `--help` shows the other options.
+
 ## Quick start
 
-From the checkout to the first chat, on a machine with two connected RTX 2080 Ti of 22 GB each and Docker with the NVIDIA runtime. The commands run in the repository's root. Every step but the last two is needed once.
+The same by hand, from the checkout to the first chat, on a machine with two connected RTX 2080 Ti of 22 GB each and Docker with the NVIDIA runtime. The commands run in the repository's root. Every step but the last two is needed once.
 
 **What has to be there first:**
 

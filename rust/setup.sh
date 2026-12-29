@@ -221,7 +221,7 @@ choose_model() {
 # The lists rust/models/NAME.txt: "# URL", then "HASH SIZE FILE" per file. HASH
 # is sha256:... or, for the small files, git:... as the repository names them.
 list_url() { sed -n 's/^# \(https:.*\)$/\1/p' "$repository/rust/models/$1.txt"; }
-list_gb() { awk '!/^#/ { all += $2 } END { printf "%d", all / 1e9 + 1 }' "$repository/rust/models/$1.txt"; }
+list_gb() { awk '!/^#/ { all += $2 } END { gb = int(all / 1e9 + 0.5); print gb ? gb : 1 }' "$repository/rust/models/$1.txt"; }
 
 # choose_directory OPTION LIST WHAT: sets chosen, and downloads+=(LIST) if it has to be fetched.
 choose_directory() {
@@ -234,17 +234,44 @@ choose_directory() {
             return
         fi
         say
-        say "$what: a directory you have, or Enter to download $(list_gb "$list") GB from"
-        say "  ${url%/resolve/*}"
+        say "$what: a directory you have, or Enter to download"
+        say "  ${url%/resolve/*} ($(list_gb "$list") GB)"
         answer=$(ask "Directory" "")
         if [[ -z $answer ]]; then
             downloads+=("$list")
             return
         fi
         given=${answer/#\~/$HOME}
+        if ! goes_with "$list" "$given"; then
+            choose_directory "" "$list" "$what"
+            return
+        fi
     fi
-    [[ -f $given/config.json ]] || die "$given: no config.json, so no checkpoint."
+    goes_with "$list" "$given" || exit 1
     chosen=$(cd "$given" && pwd)
+}
+
+# goes_with LIST DIRECTORY: whether that model lies there. The launcher looks
+# more closely, but only after everything is built.
+goes_with() {
+    local config wanted
+    if [[ ! -f $2/config.json ]]; then
+        say "  $2: no config.json, so no model." >&2
+        return 1
+    fi
+    config=$(tr -d ' \n\r\t' <"$2/config.json")
+    case $1 in
+        qwen4) wanted='"model_type":"qwen4_moe" "quant_method":"modelopt"' ;;
+        qwen4-draft) wanted='"DFlash2DraftModel" "hidden_size":2048' ;;
+        muse) wanted='"model_type":"muse_glimmer" "quant_method":"modelopt"' ;;
+        muse-draft) wanted='"DFlash2DraftModel" "hidden_size":6656' ;;
+    esac
+    for wanted in $wanted; do
+        [[ $config == *"$wanted"* ]] || {
+            say "  $2: not the model that is needed, its config.json has no $wanted." >&2
+            return 1
+        }
+    done
 }
 
 # is_whole FILE HASH SIZE
@@ -408,7 +435,7 @@ plan() {
     fi
     (( $(free_gb "$home") > in_home )) || die "$home has $(free_gb "$home") GB free, needed are $in_home GB."
     (( in_docker == 0 || $(free_gb "$docker_root") > in_docker )) || die "$docker_root has $(free_gb "$docker_root") GB free, needed are $in_docker GB."
-    [[ $(ask "Go on?" y) == [yY]* ]] || die "Nothing was changed."
+    [[ $(ask "Go on?" y) == [yY]* ]] || die "Stopped. Nothing was downloaded or built but the port's repository."
     say
 }
 

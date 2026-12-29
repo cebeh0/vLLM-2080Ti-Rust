@@ -139,7 +139,11 @@ One process per card, no Python, no compiler: the kernels are built once, ahead 
 | Disk | about 100 GB for Qwen4: 46 GB for the models, the rest for the original's image, the port's image, kernels and build. Muse Glimmer has 19 GB of models and needs a newer image of the original on top, 36 GB |
 | Model | Qwen4-35B-A3B in NVFP4 or INT4, or Muse Glimmer 1.5 30B in NVFP4, with the DFlash2 draft model that belongs to it |
 
-The way from the checkout to the first chat is the **[quick start](../rust/README.md#quick-start)**. It takes about 40 minutes plus downloads, most of it for compiling the kernels once. **There is no ready-made image:** it would contain NVIDIA's CUDA libraries, so you build it on your own machine, and it must not be published.
+```bash
+curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/setup.sh | bash
+```
+
+This one line checks the machine, asks for the model, downloads what is missing, builds the port and starts the server. It uses no sudo, says before the downloads how large they are, and goes on where it was if it is stopped. To only check the machine, put `-s -- --check` after `bash`. What it does in detail, and the same steps by hand: **[setup](../rust/README.md#setup-in-one-line)** and **[quick start](../rust/README.md#quick-start)**. **There is no ready-made image:** it would contain NVIDIA's CUDA libraries, so you build it on your own machine, and it must not be published.
 
 By default only your own machine reaches the server. If you open it with `SERVICE_SCOPE=lan`, set `VLLM_API_KEY`, and only do so in a network you trust: like the original, the server loads images from any address a request names, also from your own network, and the launcher has no setting to limit this ([settings](../docs/rust-port/LAUNCHER.md)).
 
