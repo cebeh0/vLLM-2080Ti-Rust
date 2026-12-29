@@ -235,7 +235,12 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustoria) into account, a collection of rules and checklists for Rust code written by AI agents (MIT, release of October 2026). It is guidance and no library, so nothing of it is copied or installed. Its lists for unsafe code, audits, production, tests and performance were compared with the port:
 
 - **Already so:** unsafe code only in `vllm-sys`, one operation per block with its reason, enforced by lints; no `todo!`; blocking work off the async threads; few dependencies, each approved. The places outside of tests that panic on purpose (`expect`, `unreachable!`, `panic!`) were looked through in server, parsers and image code: they rest on a check shortly before them, and none was found that a request reaches. Indexing and arithmetic were not looked at.
-- **Agreed on 2026-12-29, right after Muse Glimmer:** a check of the foreign packages in `Cargo.lock` for known vulnerabilities with cargo-audit, and of their licenses. It was never done. The tool and its database are about 60 MB.
+- **Done on 2026-12-29, right after Muse Glimmer:** the first check of the 94 foreign packages in `Cargo.lock`, 74 of which end up in the two programs.
+  - **Known vulnerabilities: none.** cargo-audit 0.23.0 with the RustSec database of that day (1,699 entries) reports no vulnerability and no warning, for example about packages that are no longer maintained. As a counter-check it does report an old `rustls` and an old `time`.
+  - **Origin:** all come from crates.io. None was withdrawn, and all checksums are those of the index.
+  - **Licenses:** all are permissive: MIT, Apache-2.0, BSD, ISC, Zlib, Unlicense or Unicode-3.0, often to choose from. None demands that the port's own code gets another license. The runtime image holds the texts of all 74.
+  - **Newer versions** of the same series exist for ten packages. None of them fixes a known vulnerability, so nothing was updated.
+  - **Not covered:** errors nobody has reported yet, and everything that is no Rust package, above all libtorch, NVIDIA's libraries and the system libraries in the runtime image. The check counts for this day; it has to be repeated before a release and when `Cargo.lock` changes.
 - **Missing, proposed:**
   1. a check on GitHub for formatting and the tests that need neither cards nor models;
   2. random and damaged input for everything that reads foreign data: chat and tool parsers, JSON, image formats, the HTTP client. Until now they are compared with recordings of the reference;
