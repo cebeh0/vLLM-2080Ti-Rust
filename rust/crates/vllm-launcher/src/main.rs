@@ -14,16 +14,13 @@ use vllm_launcher::docker::Docker;
 use vllm_launcher::guided::Dialog;
 use vllm_launcher::launch::{self, End};
 use vllm_launcher::options::{Action, USAGE};
-use vllm_launcher::settings::profile_dirs;
+use vllm_launcher::settings::{self, profile_dirs};
 use vllm_launcher::summary::quoted;
 use vllm_launcher::{table, Cards, Options, Settings};
 
-/// The directory with `profiles/`: the program's or the next above it.
 fn home() -> Result<PathBuf, String> {
     let program = std::env::current_exe().map_err(|e| format!("this program: {e}"))?;
-    let mut above = program.ancestors().skip(1);
-    let home = above.find(|dir| dir.join("profiles").is_dir());
-    home.map(PathBuf::from).ok_or_else(|| {
+    settings::home(&program).map(PathBuf::from).ok_or_else(|| {
         format!(
             "no profiles/ next to {} or above it: set PROFILE_DIR and LOG_DIR",
             program.display()

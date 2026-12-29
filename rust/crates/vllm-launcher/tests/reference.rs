@@ -20,7 +20,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use vllm_launcher::checkpoint::Family;
 use vllm_launcher::keys::{Rule, KEYS};
+use vllm_launcher::profile::resolve;
 use vllm_launcher::routes::{of, Route, ROUTES};
+use vllm_launcher::settings::{home, profile_dirs};
 use vllm_launcher::{table, Cards, Options, Settings};
 use vllm_server::args::ServerArgs;
 
@@ -877,6 +879,28 @@ fn profiles() {
         }
         assert_eq!(found.len(), of(family).count(), "{found:?}");
     }
+}
+
+/// The program finds the profiles of both models where cargo puts it, and its
+/// own ones where a user copies it.
+#[test]
+fn home_has_the_profiles() {
+    let rust = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let rust = rust.canonicalize().unwrap();
+    let repository = rust.parent().unwrap();
+    let built = rust.join("target/release/rustport-launcher");
+    let found = home(&built).unwrap();
+    assert_eq!(found, repository);
+    let dirs = profile_dirs(&Options::default(), found);
+    for route in &ROUTES {
+        assert!(resolve(&dirs, route.profile).is_ok(), "{}", route.profile);
+    }
+
+    let top = std::env::temp_dir().join(format!("launcher-home-{}", std::process::id()));
+    let copied = top.join("rust/bin/rustport-launcher");
+    std::fs::create_dir_all(top.join("rust/profiles")).unwrap();
+    assert_eq!(home(&copied), Some(&*top.join("rust")));
+    std::fs::remove_dir_all(&top).unwrap();
 }
 
 /// `image/kernels.sh` builds and `image/build.sh` packs the kernels of every

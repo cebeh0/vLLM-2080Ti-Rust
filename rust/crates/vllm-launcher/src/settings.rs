@@ -206,6 +206,16 @@ fn is_count(text: &str) -> bool {
     text.parse::<u64>().is_ok_and(|n| n > 0) && !text.starts_with(['0', '+'])
 }
 
+/// The directory with `profiles/`: the program's or the next above it. In the
+/// repository that is not `rust/`, which has the port's own profiles only, but
+/// the one above, which has all of them.
+pub fn home(program: &Path) -> Option<&Path> {
+    let has_profiles = |dir: &&Path| dir.join("profiles").is_dir();
+    let home = program.ancestors().skip(1).find(has_profiles)?;
+    let repository = home.parent().filter(|_| home.ends_with("rust"));
+    Some(repository.filter(has_profiles).unwrap_or(home))
+}
+
 /// The directories with the profiles: the reference's and the port's own.
 pub fn profile_dirs(options: &Options, home: &Path) -> Vec<PathBuf> {
     let given = options.value("PROFILE_DIR").filter(|dir| !dir.is_empty());

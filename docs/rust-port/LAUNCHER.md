@@ -107,7 +107,7 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `SPECULATIVE_MODEL` | the directory of the DFlash2 draft model; a relative name may be one next to `MODEL_DIR`. Each model has a draft model of its own: that of another one is refused | required with `SPECULATIVE_METHOD=dflash` | option, profile |
 | `PROFILE` | a file below `PROFILE_DIR`, with or without `.env` | required | option |
 | `PROFILE_FILE` | any other profile file; goes before `PROFILE` | none | option |
-| `PROFILE_DIR` | where the profiles are | `profiles/` and `rust/profiles/` next to the program or above it | option |
+| `PROFILE_DIR` | where the profiles are | `profiles/` and `rust/profiles/` in the repository, or `profiles/` next to the program or above it | option |
 | `MODE` | `fast`, `normal`, `aggressive`, `safe`; `stable` means `safe`, `speed` means `normal` | `fast` | option, profile |
 | `GPU_DEVICES` | two cards as `nvidia-smi` counts them, `0,1` | the first two 2080 Ti, else `CUDA_VISIBLE_DEVICES`, else `0,1` | option |
 | `CUDA_VISIBLE_DEVICES` | read only without `GPU_DEVICES` and without two 2080 Ti | none | option |
