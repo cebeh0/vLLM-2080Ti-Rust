@@ -1,0 +1,14 @@
+[package]
+name = "few_rows"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# The trial's Rust kernel (Phase 9, building block 3). It is built by
+# cuda-oxide's own compiler, see ../build.sh, and is no member of the port's
+# workspace.
+[workspace]
+
+[dependencies]
+cuda-device = { path = "/oxide/cuda-rust/cuda-oxide/crates/cuda-device" }
