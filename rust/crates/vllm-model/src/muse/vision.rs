@@ -657,6 +657,8 @@ impl<'w> MuseVisionEncoder<'w> {
         }
         let joined = |parts: &[Tensor]| ops::cat(&parts.iter().collect::<Vec<_>>(), 0);
         let (cos, sin) = (joined(&coses)?, joined(&sines)?);
+        let mut x = joined(&hidden)?;
+        drop((hidden, coses, sines));
         let run = Run {
             rt,
             comm,
@@ -665,7 +667,6 @@ impl<'w> MuseVisionEncoder<'w> {
             cos: &cos,
             sin: &sin,
         };
-        let mut x = joined(&hidden)?;
         for l in 0..self.weights.blocks.len() {
             x = self.block(&run, l, &x)?;
         }
@@ -781,21 +782,29 @@ impl<'w> MuseVisionEncoder<'w> {
         Ok((ops::cos(&angles)?, ops::sin(&angles)?))
     }
 
-    /// `MuseGlimmerVisionBlock` over `x` `[patches, hidden_size]`.
+    /// `MuseGlimmerVisionBlock` over `x` `[patches, hidden_size]`. Every
+    /// intermediate goes as soon as nothing needs it: the encoder over the
+    /// largest image is what a step needs most memory for, and the KV cache
+    /// gets only what that leaves.
     fn block(&self, run: &Run<'_>, l: usize, x: &Tensor) -> Result<Tensor> {
         let (rt, w) = (run.rt, &self.weights.blocks[l]);
         let name = |module: &str| format!("transformer.{l}{module}");
         let normed = ops::layer_norm(x, &w.ln_1.weight, &w.ln_1.bias, LAYER_NORM_EPS)?;
         self.observe(rt, &name(".ln_1"), &normed)?;
         let attn = self.attention(run, l, &normed)?;
+        drop(normed);
         let x = ops::add(x, &attn)?;
+        drop(attn);
 
         let normed = ops::layer_norm(&x, &w.ln_2.weight, &w.ln_2.bias, LAYER_NORM_EPS)?;
         self.observe(rt, &name(".ln_2"), &normed)?;
-        let up = ops::linear_bias(&normed, &w.c_fc.weight, &w.c_fc.bias)?;
+        let mut up = ops::linear_bias(&normed, &w.c_fc.weight, &w.c_fc.bias)?;
+        drop(normed);
         self.observe(rt, &name(".mlp.c_fc"), &up)?;
-        let up = ops::to_dtype(&ops::gelu(&up, "none")?, w.c_proj.weight.dtype()?)?;
+        up = ops::gelu(&up, "none")?;
+        up = ops::to_dtype(&up, w.c_proj.weight.dtype()?)?;
         let mlp = row_parallel(run.comm, &up, &w.c_proj, self.adds_bias)?;
+        drop(up);
         self.observe(rt, &name(".mlp.c_proj"), &mlp)?;
         self.observe(rt, &name(".mlp"), &mlp)?;
         // float32 behind the last block, whose MLP is
@@ -817,9 +826,10 @@ impl<'w> MuseVisionEncoder<'w> {
         self.observe(rt, &name(".qkv_proj"), &qkv)?;
         let qkv = ops::view(&qkv, &[patches, 3, heads, dim])?;
         let part = |i: i64| ops::select(&qkv, 1, i);
-        let qk = ops::contiguous(&ops::stack(&[&part(0)?, &part(1)?], 0)?)?;
-        let rotated = apply_rotary(rt, &ops::to_dtype(&qk, DType::F32)?, run.cos, run.sin)?;
-        let rotated = ops::to_dtype(&rotated, PARAM_DTYPE)?;
+        let mut rotated = ops::contiguous(&ops::stack(&[&part(0)?, &part(1)?], 0)?)?;
+        rotated = ops::to_dtype(&rotated, DType::F32)?;
+        rotated = apply_rotary(rt, &rotated, run.cos, run.sin)?;
+        rotated = ops::to_dtype(&rotated, PARAM_DTYPE)?;
         self.observe(rt, &name(".apply_rotary_emb"), &rotated)?;
         let batch = |t: Tensor| ops::unsqueeze(&t, 0);
         let q = batch(ops::select(&rotated, 0, 0)?)?;
