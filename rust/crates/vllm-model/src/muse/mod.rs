@@ -10,6 +10,7 @@
 pub mod attention;
 pub mod config;
 pub mod model;
+pub mod own;
 pub mod vision;
 pub mod weights;
 

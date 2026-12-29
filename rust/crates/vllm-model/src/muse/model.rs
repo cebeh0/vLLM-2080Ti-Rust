@@ -14,6 +14,7 @@ use vllm_sys::dist::TpCommunicator;
 use vllm_sys::{Arg, DType, Error, Result, Tensor};
 
 use super::attention::{AttentionPages, AttentionPlanner, AttentionStep};
+use super::own::{check_scales, FewRows, LayerSizes, Places};
 use super::weights::{MuseLayerWeights, PackedEmbedding};
 use super::{MuseConfig, MuseWeights};
 use crate::dflash::{SharedLayers, TargetHead};
@@ -34,7 +35,7 @@ pub const MUSE_LOGITS_PROCESSOR: &str = "logits_processor";
 
 /// `RMSNorm` over the last dimension with a weight of the input's dtype or
 /// none (`_C::rms_norm`).
-pub(super) fn rms_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
+pub fn rms_norm(x: &Tensor, eps: f64) -> Result<Tensor> {
     let out = ops::empty(&x.sizes()?, x.dtype()?, x.device()?)?;
     ops::call_void(
         "_C::rms_norm",
@@ -61,7 +62,12 @@ fn rms_norm_f32(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
 
 /// `vllm_sm75_muse.muse_fast.norm`: `(1 + weight) * x / rms(x)`, plus
 /// `residual` if there is one.
-fn muse_norm(x: &Tensor, weight: &Tensor, residual: Option<&Tensor>, eps: f64) -> Result<Tensor> {
+pub fn muse_norm(
+    x: &Tensor,
+    weight: &Tensor,
+    residual: Option<&Tensor>,
+    eps: f64,
+) -> Result<Tensor> {
     let out = ops::empty_like(x)?;
     ops::call_void(
         "sm75_muse::norm",
@@ -144,26 +150,13 @@ struct MuseLayer<'w> {
     use_rope: bool,
 }
 
-/// The sizes and factors every layer uses.
-#[derive(Debug)]
-struct LayerDims {
-    /// Query heads, key and value heads of this rank.
-    heads: i64,
-    kv_heads: i64,
-    head_dim: i64,
-    rms_norm_eps: f64,
-    post_norm_eps: f64,
-    qk_scale_factor: f64,
-}
-
 /// `MuseGlimmerForCausalLM` without the vision tower.
 #[derive(Debug)]
 pub struct MuseModel<'w> {
     weights: &'w MuseWeights,
     vocab: VocabShard,
     vocab_size: i64,
-    hidden_size: i64,
-    dims: LayerDims,
+    dims: LayerSizes,
     layers: Vec<MuseLayer<'w>>,
     lm_head: Nvfp4Linear<'w>,
     output_multiplier: f64,
@@ -178,7 +171,7 @@ pub struct MuseModel<'w> {
 impl<'w> MuseModel<'w> {
     /// The width of the hidden states.
     pub fn hidden_size(&self) -> i64 {
-        self.hidden_size
+        self.dims.hidden
     }
 
     /// The model of rank `tp` over `weights` with the Humming kernels of
@@ -201,6 +194,7 @@ impl<'w> MuseModel<'w> {
         let linear = |w| Nvfp4Linear::new(w, dense, rt);
         let layers = (weights.layers.iter().zip(&config.use_rope).enumerate())
             .map(|(l, (w, &use_rope))| {
+                check_scales(rt, w)?;
                 Ok(MuseLayer {
                     name: format!("{MUSE_TEXT_MODEL}.layers.{l}"),
                     weights: w,
@@ -222,8 +216,8 @@ impl<'w> MuseModel<'w> {
                 world,
             )?,
             vocab_size: config.vocab_size,
-            hidden_size: config.hidden_size,
-            dims: LayerDims {
+            dims: LayerSizes {
+                hidden: config.hidden_size,
                 heads: config.num_attention_heads / world,
                 kv_heads: config.num_key_value_heads / world,
                 head_dim: config.head_dim,
@@ -310,9 +304,20 @@ impl<'w> MuseModel<'w> {
         };
         let mut hidden_states = step.embeds.shallow_clone()?;
         keep(0, &hidden_states)?;
-        for (l, (layer, cache)) in self.layers.iter().zip(caches).enumerate() {
-            hidden_states = self.layer(rt, comm, layer, cache, step, &hidden_states)?;
-            keep(l + 1, &hidden_states)?;
+        let few = match self.layers.first() {
+            Some(first) if !rt.observing() => {
+                let rows = hidden_states.sizes()?[0];
+                FewRows::new(rt, self.dims, first.weights, rows)?
+            }
+            _ => None,
+        };
+        if let Some(few) = few {
+            hidden_states = self.few_rows(comm, &few, caches, step, hidden_states, keep)?;
+        } else {
+            for (l, (layer, cache)) in self.layers.iter().zip(caches).enumerate() {
+                hidden_states = self.layer(rt, comm, layer, cache, step, &hidden_states)?;
+                keep(l + 1, &hidden_states)?;
+            }
         }
         let normed = rms_norm_f32(&hidden_states, &self.weights.norm, self.dims.rms_norm_eps)?;
         if rt.observing() {
@@ -325,6 +330,47 @@ impl<'w> MuseModel<'w> {
             hidden_states: normed,
             aux_hidden_states: aux,
         })
+    }
+
+    /// All layers with this port's kernels for few rows. A norm in front of a
+    /// layer comes with the sum at the end of the layer before; `keep` gets
+    /// the hidden states behind every layer with their number.
+    fn few_rows(
+        &self,
+        comm: &TpCommunicator,
+        few: &FewRows<'_>,
+        caches: &[MuseLayerCache],
+        step: &MuseStep<'_>,
+        mut hidden: Tensor,
+        mut keep: impl FnMut(usize, &Tensor) -> Result<()>,
+    ) -> Result<Tensor> {
+        let missing = || Error::new("the norms of a layer gave no result");
+        let first = self.layers.first().map(|l| &l.weights.input_layernorm);
+        let (_, mut normed) = few.norms(None, &hidden, first)?;
+        for (l, (layer, cache)) in self.layers.iter().zip(caches).enumerate() {
+            let w = layer.weights;
+            let (planner, attention) = plan_of(layer, cache, step)?;
+            let to = Places {
+                pages: &cache.pages,
+                slots: attention.slot_mapping(),
+                positions: step.positions,
+                cos_sin: layer.use_rope.then_some(&self.weights.rotary_cos_sin),
+            };
+            let inputs = few.attention_in(w, &normed.ok_or_else(missing)?, &to)?;
+            let out = planner.attend(attention, &inputs.query, cache.pages.read())?;
+            let out = reduce(comm, few.attention_out(&w.o_proj, &out, &inputs.gate)?)?;
+            let behind = Some((&out, &w.post_attention_layernorm));
+            let (sum, x) = few.norms(behind, &hidden, Some(&w.pre_feedforward_layernorm))?;
+            let act = few.mlp_in(&w.gate_up_proj, &x.ok_or_else(missing)?)?;
+            let out = reduce(comm, few.mlp_out(&w.down_proj, &act)?)?;
+            let behind = Some((&out, &w.post_feedforward_layernorm));
+            let next = self.layers.get(l + 1).map(|l| &l.weights.input_layernorm);
+            let (sum, x) = few.norms(behind, &sum.ok_or_else(missing)?, next)?;
+            hidden = sum.ok_or_else(missing)?;
+            normed = x;
+            keep(l + 1, &hidden)?;
+        }
+        Ok(hidden)
     }
 
     /// `MuseGlimmerDecoderLayer.forward` with the norm kernel of
@@ -401,15 +447,7 @@ impl<'w> MuseModel<'w> {
             }
         };
         let d = &self.dims;
-        let (Some(planner), Some(attention)) = (
-            step.planners.get(cache.group),
-            step.attention.get(cache.group),
-        ) else {
-            return Err(Error::new(format!(
-                "{}: no plan of KV group {}",
-                layer.name, cache.group
-            )));
-        };
+        let (planner, attention) = plan_of(layer, cache, step)?;
         let (q_size, kv_size) = (d.heads * d.head_dim, d.kv_heads * d.head_dim);
         let qkv = layer.qkv_proj.forward(x)?;
         observe("qkv_proj", &[&qkv])?;
@@ -481,6 +519,17 @@ impl<'w> MuseModel<'w> {
         let logits = ops::mul_scalar(&logits, self.output_multiplier)?;
         ops::mul_scalar(&ops::tanh(&ops::div_scalar(&logits, cap)?)?, cap)
     }
+}
+
+/// The planner and the plan of a layer's KV group.
+fn plan_of<'a>(
+    layer: &MuseLayer<'_>,
+    cache: &MuseLayerCache,
+    step: &MuseStep<'a>,
+) -> Result<(&'a AttentionPlanner, &'a AttentionStep)> {
+    let group = cache.group;
+    (step.planners.get(group).zip(step.attention.get(group)))
+        .ok_or_else(|| Error::new(format!("{}: no plan of KV group {group}", layer.name)))
 }
 
 /// The sum of a row-parallel layer's output over the ranks.

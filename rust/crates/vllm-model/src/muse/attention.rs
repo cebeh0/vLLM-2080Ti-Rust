@@ -632,6 +632,12 @@ impl AttentionPages {
         reshape_and_cache_flash(key, value, keys, values, &step.slot_mapping, scale, scale)
     }
 
+    /// The views for writing keys and values.
+    pub fn stored(&self) -> [&Tensor; 2] {
+        let [keys, values] = &self.stored;
+        [keys, values]
+    }
+
     pub fn read(&self) -> [&Tensor; 2] {
         let [keys, values] = &self.read;
         [keys, values]
