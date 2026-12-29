@@ -7,6 +7,8 @@ As of: 2026-12-27, Phase 7 completed. All six profiles for two cards are measure
 
 The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). The assignment named all documented routes; on 2026-12-19 the user chose this family first. The other 53 validated profiles of the tag (Inkling 2 Mini, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next) are not ported ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §20). The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
 
+A second model is being added in Phase 8: **Muse Glimmer 1.5 30B**, with one profile of the port's own and the reference v0.3.8. It has [a section of its own](#muse-glimmer-15-30b); everything else on this page is about Qwen4.
+
 ## Terms
 
 - **Parity measured:** The port ran on the named hardware against the reference, with the parity set according to deviation A6 from [PHASE-PLAN.md](PHASE-PLAN.md): up to 2 048 tokens of context the same tokens under greedy and logits within dtype tolerance; above that, replay per module and end to end deviating no further than the reference from itself. For INT4 the spread of the reference applies at every length (decided on 2026-12-23, [PLAN-PHASE6.md](PLAN-PHASE6.md) §9). Measured on two cards without DFlash2 in mode `safe`, with DFlash2 in all four modes. The depth per route and mode is in [PLAN-PHASE6.md](PLAN-PHASE6.md) §4. With DFlash2 the accepted drafts of every step must be equal too.
@@ -69,6 +71,23 @@ The three profiles with several requests compute with the same weights and the s
 |---|---|---|---|---|---|
 | `nvfp4/dflash2-nvfp4kv-1x208K-text-image` | NVFP4 / NVFP4 | 1 × 208 896 | **Parity measured in `safe` without spec decode on 2 × 2080 Ti**; the reference's launcher does not allow this setting. 49 prompts, up to 2 048 tokens 32/32 bitwise equal, above that 17/17 within the spread; over HTTP the same result, 56 single requests equal. With images: 52 chats, up to 2 048 tokens 40/40 bitwise equal, above that within the spread; 27 single requests equal. **Not validated on 2 × T10**. **With DFlash2, in `fast`:** the same 49 prompts and 52 image chats over HTTP, 32/32 and 40/40 bitwise equal including drafts, above that within the spread; sampling with seed 25/25, 61 and 27 single requests equal. In `safe` the short set without images, with the same result | run on 2 × T10 | [FINDINGS-PHASE3](FINDINGS-PHASE3.md) building block 9, §8, [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §17, §20, [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §15, §21 |
 | `int4/dflash2-fp8kv-1x420K-text-image` | INT4 W4A16 / FP8 | 1 × 420 000 | **Parity measured on 2 × 2080 Ti**, according to the criterion for INT4: At every context length the port lies within the spread of the reference, which does not reproduce itself (measured with `GPU_UTIL` 0.95 instead of 0.9685); over HTTP with prefix caching the same result, likewise with 57 image chats. **Not validated on 2 × T10**. **With DFlash2, in `fast`:** 50 prompts, 25 with sampling and 57 image chats within the spread of the reference runs; in `safe`, `normal` and `aggressive` the short set without images likewise | run on 2 × T10 | [FINDINGS-PHASE3](FINDINGS-PHASE3.md) building block 10, §8, [FINDINGS-PHASE5](FINDINGS-PHASE5.md) §17, §20, [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §15, §21, §23 |
+
+## Muse Glimmer 1.5 30B
+
+Phase 8, in progress ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FINDINGS-MUSE.md)). The reference is the original's release v0.3.8. Its 18 profiles of this model are all for two or four cards with 16 GB, so the port brings its own for two with 22 GB, in `rust/profiles/`.
+
+| Profile | Weights / KV | Requests × context | State | Evidence |
+|---|---|---|---|---|
+| `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti, with DFlash2, over HTTP in all four modes, against the reference with ordered kernels: 50 prompts up to 256 155 tokens, the same from the prefix cache, sampling with seed 20/20, 57 image chats twice, 61 and 27 single requests, all bitwise equal including drafts (`normal` and `aggressive`: the short set). Engine with nearly the full context, 1 047 237 tokens: bitwise equal. Launcher and runtime image in `fast`: equal | [FINDINGS-MUSE](FINDINGS-MUSE.md) §15 to §17 |
+
+**Ordered kernels:** The unchanged reference does not repeat its own answers with this model, so nothing can be compared with it bit by bit. The comparison uses v0.3.8 with one more patch of the original, which fixes the order in which partial sums are added ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2, §3).
+
+What is not there, beyond the limits above:
+
+- only this one profile: one request at a time, two cards, `SPECULATIVE_TOKENS=7`, FP8 KV. None of the 18 profiles of the original is ported, with their INT4, INT8 and FP8 weights and their INT4 and NVFP4 KV;
+- `thinking_token_budget` is refused with HTTP 400, as in the reference;
+- videos, which the model could read, are refused with HTTP 400;
+- the original checkpoint by Meta is not tried, only an edited version of it.
 
 ## 4 × T10 (TP4, DCP2)
 

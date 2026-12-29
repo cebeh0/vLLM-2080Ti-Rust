@@ -67,6 +67,30 @@ rust/target/release/rustport-launcher --stop
 
 On a Ryzen 5 5600X the kernels take about 27 minutes and the image 6. The kernels need 2.4 GB, the image 6.4 GB in Docker. A start takes about a minute. Which profile starts on which cards is in [`STATUS.md`](../docs/rust-port/STATUS.md), every setting in [`LAUNCHER.md`](../docs/rust-port/LAUNCHER.md).
 
+### Muse Glimmer 1.5 30B
+
+The second model takes the same steps, with other files:
+
+- **A second reference image.** The libraries of both models come from the image above. The kernels of Muse are built with the original's release `v0.3.8`, in an image with one more of its own patches, so that the same request gives the same answer every time ([FINDINGS-MUSE](../docs/rust-port/FINDINGS-MUSE.md) §2 and §3). In a checkout of the tag `v0.3.8`, here in `../vllm-0.3.8`:
+
+  ```bash
+  (cd ../vllm-0.3.8 && ./build.sh)                 # vllm-2080ti:0.3.8-vllm0.34.0
+  rust/parity/ordered/build.sh ../vllm-0.3.8       # vllm-2080ti-ordered:0.3.8-vllm0.34.0
+  ```
+
+- **The checkpoint,** 17 GB. Measured is [Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored), an edited version of Meta's [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), which has not been tried with the port.
+- **The draft model** [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), 1.8 GB.
+
+With the second image there, step 3 builds the kernels of both models. For Muse alone it is `rust/image/kernels.sh ~/rustport/kernels muse`. After step 4 the start is:
+
+```bash
+rust/target/release/rustport-launcher --model-dir "$MODEL" --speculative-model "$DRAFT" \
+    --profile muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image --served-name muse \
+    --enable-auto-tool-choice
+```
+
+The last option lets the model call tools; without it the server refuses requests with `"tool_choice": "auto"`. The profile is the port's own and lies in `rust/profiles/`. It serves one request at a time with up to 1,048,576 tokens.
+
 ## Building and checking
 
 The build happens in the reference image. It provides libtorch, CUDA 13.0, gcc and ninja. Rust and CMake are outside the image in a toolchain directory and are mounted (default: `~/rustport/toolchain`).

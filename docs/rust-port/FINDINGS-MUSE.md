@@ -254,3 +254,12 @@ The same requests to the server as a user starts it: `rustport-launcher` with th
 - **Equal bit for bit:** 49 of 50 texts, the same texts from the cache, sampling, both passes with images and all 61 and 27 single requests.
 - **The first text differs, and has to.** After a start the launcher sends a short test chat. With the date of that day its first 149 tokens are those of the first text, so 128 of them came from the prefix cache, while the recorded server computed the whole prompt. A prompt that comes from the cache is computed in other pieces, which changes the last bits. The answer is bit for bit the one the reference gives to this prompt when it comes from the cache.
 - **The image has all libraries that Muse needs.** Both processes together load 46 files of the image, 3 of the driver and 77 kernels, and nothing that is not on the list (`image/check.py`). The list is that of Qwen4, unchanged.
+
+## 18. Long run
+
+Run `p8-soak-fast`: launcher and runtime image in `fast` with drafts, the KV cache of the profile. For 95 minutes the same round again and again, 84 requests with 14,920 answered tokens: the texts of the parity set up to 50,000 tokens, chats with images, and at the end of each round a request whose client leaves in the middle of the answer. Every round has a cache salt of its own, so it computes everything anew. Then the prompt that nearly fills the context, 1,047,239 tokens (`rust/parity/run_soak.sh`).
+
+- **19 rounds, 1,596 requests: from the second round on every answer is the same**, in tokens and top-20 log probabilities.
+- **The first round differs in one answer**, a chat with one gray image. In the reference the same answer changes in the same way: its first three rounds (`p8-soak-ref`, ordered kernels) are bit for bit those of the port. The cause is the cache of image embeddings. In the first round the image is computed alone. A later chat of the round has it next to three others and computes the four together, which changes the last bits, and that result stays in the cache.
+- **GPU memory** stays at 21,238 MiB per card from the second round to the end, with the full context, too.
+- **Open files and threads** do not grow: 151 files, 38 to 86 threads.
