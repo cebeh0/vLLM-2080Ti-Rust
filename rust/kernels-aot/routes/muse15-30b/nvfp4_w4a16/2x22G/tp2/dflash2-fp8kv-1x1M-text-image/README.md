@@ -25,7 +25,7 @@ RUSTPORT_IMAGE=vllm-2080ti-ordered:0.3.8-vllm0.34.0 kernels-aot/build.sh \
 
 ## Origin
 
-Captured on ki-rig on 2026-12-28 with `kernels-aot/capture/capture.sh` from the
+Captured on ki-rig on 2026-12-28 and 2026-12-29 with `kernels-aot/capture/capture.sh` from the
 image `vllm-2080ti-ordered:0.3.8-vllm0.34.0`: v0.3.8 with the fork's own patch
 `humming-stream-k-order.patch` (`rust/parity/ordered/`), so that the reference
 repeats itself (`docs/rust-port/FINDINGS-MUSE.md`, section 3).
@@ -34,6 +34,8 @@ repeats itself (`docs/rust-port/FINDINGS-MUSE.md`, section 3).
 |---|---|---|---|
 | c50 | `fast` | DFlash2 | 138 |
 | c51 | `safe` (listed as `parity`) | none | 110 |
+| c52 | `safe` | DFlash2 | 138 |
+| c53 | `fast`, from the unchanged image | DFlash2 | 91 |
 
 The launcher gives the server the same command line in `fast`, `normal` and
 `aggressive`, so c50 stands for all three.
@@ -43,13 +45,16 @@ The launcher gives the server the same command line in `fast`, `normal` and
 - `triton/specs.jsonl`: 97 specializations of 42 kernels. Every one carries
   under `expected` the cache key and SHA-256 of the reference cubin. All 97 were
   in the reference cache and byte-identical when rebuilt. c50 uses 96 of them,
-  c51 39; one occurs in c51 only.
+  c51 39; one occurs in c51 only. c52 and c53 use no others.
 - `triton/rules.json`: values for three kernels, with source location.
 - `humming/`: 78 Humming kernels, without `patch_cubin`, and the tables of the
   dense layers. The patch changes Humming's headers and not the generated
   sources. The same recipe therefore gives other cubins in the unchanged image:
   77 of 78 differ, all but that of the weight repacking. `expected.jsonl` has
-  those of the ordered image.
+  those of the ordered image. With `RUSTPORT_IMAGE=vllm-2080ti:0.3.8-vllm0.34.0`
+  `build.sh` therefore reports 77 differing kernels; what it builds then are byte
+  by byte the 78 kernels of c53. Humming names their directories by another hash
+  there, which the port does not use.
 
 `kernels-aot/build.sh` builds from it 133 Triton variants (2026-12-28, 15 MB of
 cubins, 22 seconds with 5 processes): the 97 captured ones and 36 added ones.

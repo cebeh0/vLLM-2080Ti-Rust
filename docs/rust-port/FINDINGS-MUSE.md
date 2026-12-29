@@ -52,7 +52,7 @@ The top-20 log probabilities differ from the first token on, the tokens part aft
 `rust/parity/ordered/` builds a second image: `v0.3.8` with that patch and nothing else. With it
 
 - all 17 prefill lengths of `salted.py` give the same bits five times in one start, and ten times across two starts;
-- 29 of 29 repeated prompts are bitwise equal across two starts, with drafts, in `fast`.
+- all 50 texts of the parity set, 27 of them once more from the prefix cache and 20 with a seed are bitwise equal across two starts, with drafts, in `fast` as in `safe`.
 
 **What still changes an answer** is the shape of a step, because it decides how the work is split:
 
@@ -65,7 +65,7 @@ So the bitwise comparison of the plan runs against this image. The unchanged ima
 
 ## 4. The kernels of the route
 
-Recorded with the ordered image, `fast` with drafts and `safe` without:
+Recorded with the ordered image, `fast` with drafts and `safe` with and without:
 
 | Library | Kernels |
 |---|---|
@@ -77,6 +77,8 @@ Recorded with the ordered image, `fast` with drafts and `safe` without:
 The linear layers get FP16 inputs, also those of the MLP, whose checkpoint entries would allow 4-bit inputs.
 
 The recipe builds ahead of time as for Qwen4: all 78 Humming kernels and all 97 Triton variants are byte by byte those of the reference. It is checked in under `rust/kernels-aot/routes/muse15-30b/`.
+
+From the same recipe the unchanged image builds the kernels of the unchanged reference: all 78 Humming cubins are byte by byte those of a recording with that image, in `fast` with drafts. That recording needs no other Triton variant either.
 
 ## 5. Text front end
 
