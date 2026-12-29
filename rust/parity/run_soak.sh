@@ -3,12 +3,12 @@
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
-# Runs one server of the port for a long time with the same requests again and
-# again (soak.py) and notes every 10 seconds what it holds: the memory of the
-# cards, that of its processes, their open files and threads. The KV cache is
-# as large as the profile makes it. No measurement of speed.
+# Runs one server for a long time with the same requests again and again
+# (soak.py) and notes every 10 seconds what it holds: the memory of the cards
+# and, for the port, that of its processes, their open files and threads. The
+# KV cache is as large as the profile makes it. No measurement of speed.
 #
-# Usage: run_soak.sh <port|launcher> <run-name> <minutes> [engine-run]
+# Usage: run_soak.sh <reference|port|launcher> <run-name> <minutes> [engine-run]
 #   engine-run  a run of run_engine.sh with the load long: its longest request
 #               comes at the end, on the server that has worked for so long, and
 #               the answer must be the recorded one
@@ -23,7 +23,7 @@ source "$HERE/server.sh"
 source "$HERE/port.sh"
 # shellcheck source=launched.sh
 source "$HERE/launched.sh"
-[[ $SIDE =~ ^(port|launcher)$ ]] || { echo "port or launcher, not $SIDE" >&2; exit 64; }
+[[ $SIDE =~ ^(reference|port|launcher)$ ]] || { echo "reference, port or launcher, not $SIDE" >&2; exit 64; }
 [[ $MINUTES =~ ^[0-9]+$ ]] || { echo "bad minutes $MINUTES" >&2; exit 64; }
 OUT=$BASE/parity/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
@@ -42,10 +42,11 @@ with open(sys.argv[1]) as f:
 fi
 
 memory() {
-  echo "time,card 0 MiB,card 1 MiB,resident MiB,open files,threads"
+  echo "time,card 0 MiB,card 1 MiB$([[ $SIDE == reference ]] || echo ",resident MiB,open files,threads")"
   local cards pids rss files threads pid
   while sleep 10; do
     cards=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | paste -sd,) || continue
+    [[ $SIDE != reference ]] || { echo "$(date +%s),$cards"; continue; }
     pids=$(pgrep -x rustport-server) || continue
     rss=0 files=0 threads=0
     for pid in $pids; do
@@ -58,8 +59,9 @@ memory() {
 }
 
 SAMPLER=
-trap '[[ -z $SAMPLER ]] || kill "$SAMPLER"; stop_launched "$OUT"; stop_port' EXIT
+trap '[[ -z $SAMPLER ]] || kill "$SAMPLER"; stop_launched "$OUT"; stop_port; stop_server "$OUT"' EXIT
 case $SIDE in
+  reference) start_server "$OUT" ;;
   port) start_port "$OUT" ;;
   launcher) start_launched "$OUT" ;;
 esac
