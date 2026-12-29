@@ -104,7 +104,7 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | Setting | Values | Default | Given as |
 |---|---|---|---|
 | `MODEL_DIR` | the directory of the checkpoint | required | option |
-| `SPECULATIVE_MODEL` | the directory of the DFlash2 draft model; a relative name may be one next to `MODEL_DIR` | required with `SPECULATIVE_METHOD=dflash` | option, profile |
+| `SPECULATIVE_MODEL` | the directory of the DFlash2 draft model; a relative name may be one next to `MODEL_DIR`. Each model has a draft model of its own: that of another one is refused | required with `SPECULATIVE_METHOD=dflash` | option, profile |
 | `PROFILE` | a file below `PROFILE_DIR`, with or without `.env` | required | option |
 | `PROFILE_FILE` | any other profile file; goes before `PROFILE` | none | option |
 | `PROFILE_DIR` | where the profiles are | `profiles/` and `rust/profiles/` next to the program or above it | option |

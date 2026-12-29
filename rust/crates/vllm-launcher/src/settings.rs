@@ -285,7 +285,7 @@ impl Settings {
         values.rules(family);
 
         let mode = values.mode();
-        let draft = values.draft();
+        let draft = values.draft(checkpoint.as_ref());
         values.mode_fits(mode, draft.is_some(), route);
         values.prefix_caching(route);
         let nvfp4_kv = route.is_some_and(Route::has_nvfp4_kv);
@@ -695,7 +695,7 @@ impl Values<'_> {
     }
 
     /// `SPECULATIVE_...`, without a draft model `None`.
-    fn draft(&mut self) -> Option<Draft> {
+    fn draft(&mut self, target: Option<&Checkpoint>) -> Option<Draft> {
         let method = self.text("SPECULATIVE_METHOD").unwrap_or_default();
         match method.to_lowercase().as_str() {
             "" | "none" | "off" | "disabled" => return None,
@@ -726,11 +726,10 @@ impl Values<'_> {
             self.problems.push(missing.into());
             return None;
         };
-        let why = match (dir.is_dir(), checkpoint::is_dflash2(&dir)) {
+        let why = match (dir.is_dir(), checkpoint::against_draft(&dir, target)) {
             (false, _) => Some("no such directory; the port downloads nothing".to_owned()),
             (true, Err(why)) => Some(why),
-            (true, Ok(false)) => Some("not a DFlash2 draft model".to_owned()),
-            (true, Ok(true)) => None,
+            (true, Ok(why)) => why,
         };
         if let Some(why) = why {
             self.problem("SPECULATIVE_MODEL", &why);

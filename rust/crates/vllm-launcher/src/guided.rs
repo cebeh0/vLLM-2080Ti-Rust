@@ -9,7 +9,7 @@
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 
-use crate::checkpoint::{is_dflash2, Checkpoint};
+use crate::checkpoint::{against_draft, Checkpoint};
 use crate::options::{Given, Options};
 use crate::profile;
 use crate::routes::{self, Route};
@@ -103,9 +103,7 @@ impl<R: BufRead, W: Write> Dialog<R, W> {
             let found = Checkpoint::read(dir)?;
             let fits = |r: &Route| r.quantization == found.quantization;
             match found.family {
-                Some(family) if routes::of(Some(family)).any(fits) => {
-                    Ok((family, found.quantization))
-                }
+                Some(family) if routes::of(Some(family)).any(fits) => Ok((family, found)),
                 _ => Err(format!(
                     "{}: not a checkpoint of Qwen4-35B-A3B in NVFP4 or INT4 \
                      or of Muse Glimmer 1.5 30B in NVFP4",
@@ -115,20 +113,23 @@ impl<R: BufRead, W: Write> Dialog<R, W> {
         };
         let default = given(options, "MODEL_DIR");
         let question = "Directory of the checkpoint";
-        let (model_dir, (family, quantization)) = self.directory(question, &default, checkpoint)?;
+        let (model_dir, (family, found)) = self.directory(question, &default, checkpoint)?;
 
         // Nothing but `safe` runs without it.
         let none = |dir: &Path| dir == Path::new("-");
-        let draft = |dir: &Path| match none(dir) || is_dflash2(dir)? {
-            true => Ok(!none(dir)),
-            false => Err(format!("{}: not a DFlash2 draft model", dir.display())),
+        let draft = |dir: &Path| match none(dir) {
+            true => Ok(false),
+            false => match against_draft(dir, Some(&found))? {
+                Some(why) => Err(format!("{}: {why}", dir.display())),
+                None => Ok(true),
+            },
         };
         let default = given(options, "SPECULATIVE_MODEL");
         let question = "Directory of the DFlash2 draft model (- for none, then only safe)";
         let (draft_dir, drafts) = self.directory(question, &default, draft)?;
 
         let is_offered = |route: &&Route| {
-            route.quantization == quantization
+            route.quantization == found.quantization
                 && (drafts || !route.has_nvfp4_kv())
                 && profile::resolve(profiles, route.profile).is_ok()
         };
@@ -211,13 +212,16 @@ mod tests {
                 fs::write(file, text).unwrap();
             };
             let nvfp4 = r#"{"model_type": "qwen4_moe",
+                "text_config": {"hidden_size": 2048, "vocab_size": 248320},
                 "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"}}"#;
             write("nvfp4/config.json", nvfp4);
             let muse = nvfp4.replace("qwen4_moe", "muse_glimmer");
-            write("muse/config.json", &muse);
+            write("muse/config.json", &muse.replace("2048", "6656"));
             write("other/config.json", r#"{"model_type": "llama"}"#);
-            let draft = r#"{"architectures": ["DFlash2DraftModel"]}"#;
+            let draft = r#"{"architectures": ["DFlash2DraftModel"],
+                "hidden_size": 2048, "vocab_size": 248320}"#;
             write("draft/config.json", draft);
+            write("muse-draft/config.json", &draft.replace("2048", "6656"));
             for route in ROUTES {
                 write(&format!("profiles/{}", route.profile), "");
             }
@@ -269,10 +273,14 @@ mod tests {
     fn each_model_has_its_profiles() {
         let dirs = Dirs::new("guided-muse");
         let mut options = Options::default();
-        let (done, screen) = dirs.ask(&mut options, "TOP/muse\nTOP/draft\n1\n\n");
+        // Each has a draft model of its own, too.
+        let answers = "TOP/muse\nTOP/draft\nTOP/muse-draft\n1\n\n";
+        let (done, screen) = dirs.ask(&mut options, answers);
         done.unwrap();
         let profile = options.value("PROFILE").unwrap();
         assert!(profile.starts_with("muse15-30b/"), "{profile}");
+        let refused = "/draft: the draft model of another checkpoint: hidden size 2048";
+        assert!(screen.contains(refused), "{screen}");
         assert!(!screen.contains("qwen4"), "{screen}");
     }
 

@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! What `config.json` says about a checkpoint (`model_family_from_config`,
-//! `guess_quantization`, `is_dflash2_draft`).
+//! `guess_quantization`, `is_dflash2_draft`), and whether a draft model fits it.
 
 use std::path::Path;
 
@@ -72,6 +72,8 @@ pub struct Checkpoint {
     pub model: String,
     /// `modelopt_mixed`, `compressed-tensors` and so on; empty: none known.
     pub quantization: String,
+    /// Hidden size and vocabulary, if the config names them.
+    pub sizes: Option<[u64; 2]>,
 }
 
 fn config(dir: &Path) -> Result<Value, String> {
@@ -83,6 +85,15 @@ fn config(dir: &Path) -> Result<Value, String> {
 fn architectures(config: &Value) -> impl Iterator<Item = &str> {
     let list = config["architectures"].as_array().into_iter().flatten();
     list.filter_map(Value::as_str)
+}
+
+/// Hidden size and vocabulary of the text model.
+fn sizes(config: &Value) -> Option<[u64; 2]> {
+    let text = match &config["text_config"] {
+        Value::Null => config,
+        text => text,
+    };
+    Some([text["hidden_size"].as_u64()?, text["vocab_size"].as_u64()?])
 }
 
 impl Checkpoint {
@@ -109,13 +120,25 @@ impl Checkpoint {
             family: names.iter().find_map(|name| Family::of(name)),
             model: names.first().map_or("unknown", |name| name).to_owned(),
             quantization: quantization.to_owned(),
+            sizes: sizes(&config),
         })
     }
 }
 
-/// Whether the directory holds a DFlash2 draft model.
-pub fn is_dflash2(dir: &Path) -> Result<bool, String> {
+/// What is wrong with the directory as the DFlash2 draft model of `target`, or
+/// `None`. The draft reads the hidden states of its target and proposes the
+/// target's tokens, so both sizes are the same.
+pub fn against_draft(dir: &Path, target: Option<&Checkpoint>) -> Result<Option<String>, String> {
     let config = config(dir)?;
-    let mut names = architectures(&config);
-    Ok(names.any(|name| name == "DFlash2DraftModel"))
+    if !architectures(&config).any(|name| name == "DFlash2DraftModel") {
+        return Ok(Some("not a DFlash2 draft model".into()));
+    }
+    let (Some(theirs), Some(its)) = (target.and_then(|t| t.sizes), sizes(&config)) else {
+        return Ok(None);
+    };
+    Ok((theirs != its).then(|| {
+        let shown = |[hidden, tokens]: [u64; 2]| format!("hidden size {hidden}, {tokens} tokens");
+        let (its, theirs) = (shown(its), shown(theirs));
+        format!("the draft model of another checkpoint: {its}, MODEL_DIR has {theirs}")
+    }))
 }

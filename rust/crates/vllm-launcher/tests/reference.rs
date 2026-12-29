@@ -827,6 +827,8 @@ fn profiles() {
     let int4 = std::env::var("RUSTPORT_MODEL_DIR_INT4").expect("RUSTPORT_MODEL_DIR_INT4");
     let draft = std::env::var("RUSTPORT_MODEL_DIR_DRAFT").expect("RUSTPORT_MODEL_DIR_DRAFT");
     let muse = std::env::var("RUSTPORT_MODEL_DIR_MUSE").expect("RUSTPORT_MODEL_DIR_MUSE");
+    let muse_draft =
+        std::env::var("RUSTPORT_MODEL_DIR_MUSE_DRAFT").expect("RUSTPORT_MODEL_DIR_MUSE_DRAFT");
     let sets: Value = serde_json::from_str(&read(Family::Qwen4, "cards.json")).unwrap();
     let cards = cards(&sets["2ti"]);
     let golden = golden(Family::Qwen4).join("profiles");
@@ -852,16 +854,16 @@ fn profiles() {
         let mut found = BTreeSet::new();
         for file in files {
             let name = file.strip_prefix(&dir).unwrap().to_str().unwrap();
-            let model = match family {
-                Some(Family::Muse) => &muse,
-                _ if name.contains("/int4/") => &int4,
-                _ => model.to_str().unwrap(),
+            let (model, draft) = match family {
+                Some(Family::Muse) => (muse.as_str(), &muse_draft),
+                _ if name.contains("/int4/") => (int4.as_str(), &draft),
+                _ => (model.to_str().unwrap(), &draft),
             };
             let args = [
                 ["--profile-dir", dir.to_str().unwrap()],
                 ["--profile", name],
                 ["--model-dir", model],
-                ["--speculative-model", &draft],
+                ["--speculative-model", draft],
             ];
             let args = args.concat().into_iter().map(str::to_owned);
             let options = Options::parse(args, []).unwrap();
