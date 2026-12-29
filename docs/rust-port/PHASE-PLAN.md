@@ -228,10 +228,11 @@ On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustor
   1. a check on GitHub for formatting and the tests that need neither cards nor models;
   2. random and damaged input for everything that reads foreign data: chat and tool parsers, JSON, image formats, the HTTP client. Until now they are compared with recordings of the reference;
   3. deliberate errors in the code that the tests have to notice, before the phase with new kernels (cargo-mutants);
-  4. its list for unsafe code as a checklist in the phase with new kernels, which brings new calls of foreign code.
+  4. its list for unsafe code as a checklist in the phase with new kernels, which brings new calls of foreign code;
+  5. new kernels run once under NVIDIA's compute-sanitizer, which finds wrong memory accesses and races on the card. The idea comes from [CuRust](https://github.com/hasheramin5-cyber/CuRust), a library the user named on 2026-12-29, which does the memory part on two T4, cards of the same generation. The tool belongs to the CUDA Toolkit and was not found in the usual places of the reference's image. CuRust itself is of no further use here: its only kernels add vectors.
 - **Not taken over:** more crates for logging, errors and secrets, and compiler settings for speed. The server needs a twentieth of the reference's CPU time, and the cards decide the rest.
 
-Tools for 2 and 3 are downloads and need an approval. [awesome-rust](https://github.com/rust-unofficial/awesome-rust), a list of Rust projects the user named the same day, was searched for more: the tools for this section are in it, and one project that matters for the new kernels, see above.
+Tools for 2, 3 and probably 5 are downloads and need an approval. [awesome-rust](https://github.com/rust-unofficial/awesome-rust), a list of Rust projects the user named the same day, was searched for more: the tools for this section are in it, and one project that matters for the new kernels, see above.
 
 ## Questions for approval
 
