@@ -80,6 +80,15 @@ Phase 8, in progress ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FINDINGS-MUSE.m
 |---|---|---|---|---|
 | `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti, with DFlash2, over HTTP in all four modes, against the reference with ordered kernels: 50 prompts up to 256 155 tokens, the same from the prefix cache, sampling with seed 20/20, 57 image chats twice, 61 and 27 single requests, all bitwise equal including drafts (`normal` and `aggressive`: the short set). Engine with nearly the full context, 1 047 237 tokens: bitwise equal. Launcher and runtime image in `fast`: equal | [FINDINGS-MUSE](FINDINGS-MUSE.md) §15 to §17 |
 
+**Speed**, the launcher's benchmark at 260 W as [above](#speed), against the unchanged v0.3.8, in tokens/s as prefill / decode ([FINDINGS-MUSE](FINDINGS-MUSE.md) §19):
+
+| Mode | Runs per side | 4 096/128 port | reference | 32 768/512 port | reference |
+|---|---:|---|---|---|---|
+| `fast` | 6 | 1 593 / 265.2 | 1 598 / 254.6 | 1 492 / 273.0 | 1 498 / 262.5 |
+| `safe` | 3 | 1 596 / 262.9 | 1 599 / 133.6 | 1 493 / 270.5 | 1 498 / 135.9 |
+
+Decode needs the caveat from above here, too: the benchmark's text takes 7.8 tokens per step, the texts of the parity set 3.7. One host target is missed, the first token after an image: 0.946 of the reference's time in `fast` and 0.867 in `safe` instead of 0.8. It cannot be reached with these kernels, because the reference prepares an image for this model in a few milliseconds and the rest is the same work on the GPU.
+
 **Ordered kernels:** The unchanged reference does not repeat its own answers with this model, so nothing can be compared with it bit by bit. The comparison uses v0.3.8 with one more patch of the original, which fixes the order in which partial sums are added ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2, §3).
 
 What is not there, beyond the limits above:

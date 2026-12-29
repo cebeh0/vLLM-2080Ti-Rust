@@ -249,11 +249,13 @@ A first round found two differences outside the tokens. Both are corrected, each
 
 ## 17. Launcher and runtime image
 
-The same requests to the server as a user starts it: `rustport-launcher` with the profile in `fast`, the runtime image without Python, the KV cache as large as the server measures it (41,093 blocks, 2,511,021 tokens). Compared with the recording of section 16.
+The same requests to the server as a user starts it: `rustport-launcher` with the profile in `fast`, the runtime image without Python, the KV cache as large as the server measures it. Compared with the recording of section 16. The last run, `p8-http-fast-image3`, is with the image after all changes of this phase (41,853 blocks, 2,557,462 tokens).
 
-- **Equal bit for bit:** 49 of 50 texts, the same texts from the cache, sampling, both passes with images and all 61 and 27 single requests.
-- **The first text differs, and has to.** After a start the launcher sends a short test chat. With the date of that day its first 149 tokens are those of the first text, so 128 of them came from the prefix cache, while the recorded server computed the whole prompt. A prompt that comes from the cache is computed in other pieces, which changes the last bits. The answer is bit for bit the one the reference gives to this prompt when it comes from the cache.
+- **Everything is equal bit for bit:** 50 texts, the same texts from the cache, sampling, both passes with images and all 61 and 27 single requests.
+- **An earlier run differed in the first text, and had to.** After a start the launcher sends a short test chat. The run was on the day whose date the recorded prompts carry, so the first 149 tokens of chat and first text were the same. 128 of them came from the prefix cache, while the recorded server computed the whole prompt. A prompt that comes from the cache is computed in other pieces, which changes the last bits. The answer is bit for bit the one the reference gives to this prompt when it comes from the cache.
 - **The image has all libraries that Muse needs.** Both processes together load 46 files of the image, 3 of the driver and 77 kernels, and nothing that is not on the list (`image/check.py`). The list is that of Qwen4, unchanged.
+
+- **The guided start** offers the profile of Muse for its checkpoint and refuses the draft model of Qwen4. Server, a chat, `--status` and `--stop` work, and the status page shows model, route and values of both cards.
 
 ## 18. Long run
 
@@ -261,5 +263,64 @@ Run `p8-soak-fast`: launcher and runtime image in `fast` with drafts, the KV cac
 
 - **19 rounds, 1,596 requests: from the second round on every answer is the same**, in tokens and top-20 log probabilities.
 - **The first round differs in one answer**, a chat with one gray image. In the reference the same answer changes in the same way: its first three rounds (`p8-soak-ref`, ordered kernels) are bit for bit those of the port. The cause is the cache of image embeddings. In the first round the image is computed alone. A later chat of the round has it next to three others and computes the four together, which changes the last bits, and that result stays in the cache.
+- **The answer to the full context is that of the reference**, bit for bit. For this the ordered reference got the same prompt under the same conditions, alone and with nothing in the cache (`p8-soak-ref-full`).
 - **GPU memory** stays at 21,238 MiB per card from the second round to the end, with the full context, too.
 - **Open files and threads** do not grow: 151 files, 38 to 86 threads.
+
+## 19. Speed
+
+Measured on 2026-12-29 at 260 W with `rust/parity/run_bench.sh`: the launcher's benchmark, single requests, images and long answers, prefix caching and DFlash2 as in the profile, each side with its own number of KV blocks. The reference is the unchanged `v0.3.8`. In `fast` six rounds with three starts each, in changing order: the reference, the port with the ordered kernels (section 3), the port with the kernels of the unchanged reference. In `safe` three rounds with two starts each.
+
+Median in tokens/s, smallest and largest value in brackets:
+
+| Mode | Side | Prefill 4,096 | Decode 4,096/128 | Prefill 32,768 | Decode 32,768/512 |
+|---|---|---:|---:|---:|---:|
+| `fast` | Reference | 1,598 (1,594–1,609) | 254.6 (251.8–255.2) | 1,498 (1,496–1,498) | 262.5 (262.3–263.3) |
+| | Port, ordered kernels | 1,593 (1,590–1,603) | 265.2 (264.7–265.5) | 1,492 (1,491–1,494) | 273.0 (272.8–273.0) |
+| | Port, unchanged kernels | 1,593 (1,587–1,605) | 264.3 (264.1–264.7) | 1,489 (1,488–1,491) | 272.2 (272.0–272.2) |
+| `safe` | Reference | 1,599 (1,596–1,611) | 133.6 (130.0–135.4) | 1,498 (1,498–1,499) | 135.9 (135.2–138.8) |
+| | Port, ordered kernels | 1,596 (1,589–1,602) | 262.9 (262.5–263.6) | 1,493 (1,492–1,493) | 270.5 (270.4–270.6) |
+
+**These decode rates need a text that repeats itself.** In the benchmark the target model accepts nearly every draft: 512 tokens take 66 steps, 7.8 tokens each. In the 50 texts of the parity set (section 16, `safe`) it accepts 39 % of the drafts, which makes 3.7 tokens per step. Decode in real chats is lower on both sides accordingly; it was not measured here.
+
+**The port ships the ordered kernels.** They repeat their answers bit for bit and are not slower than the unchanged ones: prefill the same, decode 0.3 % faster.
+
+### 19.1 Host targets
+
+Port divided by reference, medians, ordered kernels:
+
+| Target of [PHASE-PLAN](PHASE-PLAN.md) | `fast` | `safe` |
+|---|---:|---:|
+| Prefill 4,096 and 32,768 (≥ 0.99, in `fast`) | 0.997, 0.996 | 0.998, 0.996 |
+| Decode 4,096/128 and 32,768/512 (≥ 0.99, in `fast`) | 1.041, 1.040 | 1.969, 1.991 |
+| First token, 4,096 tokens (≤ 1.0) | 0.999 (2,539 / 2,542 ms) | 1.000 (2,539 / 2,539 ms) |
+| **First token, image 448 × 224 (≤ 0.8)** | **0.946, missed** (348 / 368 ms) | **0.867, missed** (348 / 401 ms) |
+| Server CPU per token, 128/2,048 (≤ 0.5) | 0.052 (0.6 / 10.9 ms) | 0.160 (3.6 / 22.2 ms) |
+| Start with warm caches (≤ 0.8) | 0.290 (27.3 / 94.0 s) | 0.304 (27.3 / 89.9 s) |
+| Start with all files read from disk | 56.6 / 141.0 s, one start each | – |
+| Host memory, all processes (≤ 1.0) | 0.357 (3,558 / 9,966 MiB) | 0.353 (3,466 / 9,820 MiB) |
+| GPU memory per card, highest value (≤ 1.0) | 0.979 (20,642 / 21,092 MiB) | 0.979 (20,646 / 21,080 MiB) |
+| KV cache in tokens (≥ 1.0), after the change in 19.3 | 1.018 (2,557,462 / 2,512,916) | 1.015 (2,579,888 / 2,541,819) |
+
+### 19.2 The first token after an image
+
+The target of 0.8 comes from Qwen4, where the reference spends much time on the host. With Muse Glimmer it does not, and the rest is the same GPU work on both sides. A probe on 2026-12-29 (`fast`, 646 prompt tokens, 128 of them cached, 12 requests of each kind, median in ms):
+
+| Request | Port | Reference |
+|---|---:|---:|
+| Tokenizing the prompt with an image, which prepares the image (`/tokenize`) | 1.3 | 6.0 |
+| First token, new image | 426 | 437 |
+| First token, image whose embeddings are in the cache | 406 | 405 |
+| First token, text of the same length | 415 | 416 |
+
+- **The prefill decides.** In the port the step with the 518 new tokens takes 355 ms when the embeddings are there. The host has launched all of it after 90 ms, the rest is waiting for the GPU. The first text follows one or two steps later, because the answer begins with tokens of its format.
+- **What an image adds** is 20 ms in the port and 33 ms in the reference. Even if it cost nothing, the port would be at 406 of 437 ms, 0.93.
+- With the same kernels the target cannot be reached.
+
+### 19.3 The size of the KV cache
+
+In the measurement above the port's cache was 0.1 % smaller than the reference's: 41,093 instead of 41,124 blocks per card, 6 MiB. Both sides embed the largest image once at the start and give the KV cache what the peak of that leaves.
+
+- **Cause:** In the port's image encoder intermediate results lived until the end of their function. The trial run peaked 1,009 MiB above what stays in memory, and it was the image that set the peak: without one it is 287 MiB lower.
+- **Change:** They go as soon as nothing needs them. The peak is 855 MiB, the cache has 41,853 blocks, 2,557,462 tokens, in `safe` 42,220 blocks, 2,579,888 tokens. The GPU memory in the table is from before the change; the larger cache adds about 150 MiB, which leaves it below the reference. The computation is the same: the encoder's test against the reference is bit for bit equal, image sizes, budgets and repeats included.
+- **Not taken:** Multiplying the interpolated position embeddings in place would have given another 73 MiB. The product is then rounded to the table's float16, and the test fails from the first layer on.
