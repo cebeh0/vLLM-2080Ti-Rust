@@ -193,10 +193,17 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 - It calls itself an early-stage research project. It pins Rust 1.99.1 with a compiler backend of its own and needs the CUDA Toolkit 13 and Clang 21, so it can only be a build tool next to the port's toolchain. The downloads need an approval.
 - The other half, cutile-rs, requires SM80 and is of no use here.
 
+**A project to learn from.** [pegainfer](https://github.com/pegainfer-project/pegainfer) is an inference engine in Rust and CUDA without PyTorch and Python (Apache-2.0, active, found on 2026-12-29 through awesome-rust). It has kernels of its own for Qwen3.8-Flash-Next, whose architecture has the parts of Qwen4-35B-A3B that cost time above: hyperconnections, QSA with its block selection, the routing of the experts, the n-gram layer. Only the headers of these files and part of its report were read, nothing was built:
+
+- Several steps are fused into one kernel that rounds at the same places as the original. Where that works here, a new kernel could stay bitwise equal to the reference, and the comparison would not be lost.
+- They are written for BF16 and cards from SM80 on. Turing has no BF16, so nothing runs here as it is. Most of them state that they use only plain instructions and would have to be rewritten for FP16; the grouped matrix product of the experts uses CUTLASS with an SM80 setting and is no candidate.
+- Its speeds are from newer cards and say nothing about the 2080 Ti.
+- Code that is taken over keeps its origin and license note.
+
 **Conditions:**
 
 - Every kernel needs the user's approval before it is written.
-- With new kernels the bitwise comparison with the reference is lost. The phase needs another criterion first, for example the spread of the reference plus a quality test.
+- With new kernels the bitwise comparison with the reference is lost, except where a kernel only fuses steps and keeps their rounding. For the others the phase needs another criterion first, for example the spread of the reference plus a quality test.
 - A goal for Muse Glimmer is the first token after an image in 0.8 of the reference's time, which this phase takes over from Phase 8. Today it is 0.95 in `fast`. Roughly estimated the prefill of a short prompt has to become 1.2 times as fast for that; whether it can is not examined.
 - The first step is a new trace of the port itself, for Muse as well. For the INT4 variant of Muse the fork has a proposal with a new attention kernel ([weicj/vLLM-2080Ti-Definitive#345](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/345)); its author reports 111 instead of 18 tokens/s at 132K context on 2 × 2080 Ti. This is not checked here.
 
@@ -205,15 +212,15 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustoria) into account, a collection of rules and checklists for Rust code written by AI agents (MIT, release of October 2026). It is guidance and no library, so nothing of it is copied or installed. Its lists for unsafe code, audits, production, tests and performance were compared with the port:
 
 - **Already so:** unsafe code only in `vllm-sys`, one operation per block with its reason, enforced by lints; no `todo!`; blocking work off the async threads; few dependencies, each approved. The places outside of tests that panic on purpose (`expect`, `unreachable!`, `panic!`) were looked through in server, parsers and image code: they rest on a check shortly before them, and none was found that a request reaches. Indexing and arithmetic were not looked at.
+- **Agreed on 2026-12-29, right after Muse Glimmer:** a check of the foreign packages in `Cargo.lock` for known vulnerabilities with cargo-audit, and of their licenses. It was never done. The tool and its database are about 60 MB.
 - **Missing, proposed:**
-  1. a check of the foreign packages in `Cargo.lock` for known vulnerabilities and licenses (cargo-audit or cargo-deny). It was never done;
+  1. a check on GitHub for formatting and the tests that need neither cards nor models;
   2. random and damaged input for everything that reads foreign data: chat and tool parsers, JSON, image formats, the HTTP client. Until now they are compared with recordings of the reference;
-  3. deliberate errors in the code that the tests have to notice, before the phase with new kernels;
-  4. a check on GitHub for formatting and the tests that need neither cards nor models;
-  5. its list for unsafe code as a checklist in the phase with new kernels, which brings new calls of foreign code.
+  3. deliberate errors in the code that the tests have to notice, before the phase with new kernels (cargo-mutants);
+  4. its list for unsafe code as a checklist in the phase with new kernels, which brings new calls of foreign code.
 - **Not taken over:** more crates for logging, errors and secrets, and compiler settings for speed. The server needs a twentieth of the reference's CPU time, and the cards decide the rest.
 
-Tools and data for 1 to 3 are downloads and need an approval.
+Tools for 2 and 3 are downloads and need an approval. [awesome-rust](https://github.com/rust-unofficial/awesome-rust), a list of Rust projects the user named the same day, was searched for more: the tools for this section are in it, and one project that matters for the new kernels, see above.
 
 ## Questions for approval
 
