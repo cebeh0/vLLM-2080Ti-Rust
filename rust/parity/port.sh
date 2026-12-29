@@ -7,7 +7,8 @@
 # MODEL, SERVED and MAX_NUM_SEQS. RUSTPORT_SERVER_AOT names other kernels than aot_dir's.
 # RUSTPORT_REF_DRAFT=1 gives the port the draft model of server.sh, too,
 # RUSTPORT_REF_MODE its mode and RUSTPORT_PLE_PLACEMENT the place of the N-gram
-# table, which Muse Glimmer does not have.
+# table, which Muse Glimmer does not have. RUSTPORT_NEW_KERNELS is the server's
+# --new-kernels, by default none.
 
 # What the launcher gives the reference for images (profiles with text and
 # images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
@@ -79,7 +80,8 @@ start_port() {
   fi
   # apply_mode of the launcher.
   [[ ${RUSTPORT_REF_MODE:-safe} == safe ]] || draft+=(--disable-log-stats)
-  echo "port kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}")" >>"$out/env.txt"
+  [[ -z ${RUSTPORT_NEW_KERNELS:-} ]] || draft+=(--new-kernels "$RUSTPORT_NEW_KERNELS")
+  echo "port kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}") new=${RUSTPORT_NEW_KERNELS:-none}" >>"$out/env.txt"
   # exec in port_cargo keeps the PID that of cargo-in-reference.sh, which
   # becomes docker run and hands SIGTERM on to the server.
   port_cargo run --release -p vllm-server --bin rustport-server -- \

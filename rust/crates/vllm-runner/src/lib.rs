@@ -20,6 +20,7 @@ pub mod route;
 pub mod runner;
 pub mod sample;
 mod sampled;
+pub mod score;
 pub mod step_metadata;
 pub mod stop;
 pub mod target_model;

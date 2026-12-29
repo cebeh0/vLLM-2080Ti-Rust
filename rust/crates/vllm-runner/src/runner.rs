@@ -558,6 +558,8 @@ pub struct Runner<'m, 'w, 'c> {
     requests: HashMap<String, RequestState>,
     slots: Slots,
     images: Images<'m, 'w>,
+    /// [`Runner::draft_forced_outputs`].
+    drafts_forced: bool,
 }
 
 /// The prompt logprobs of the memory profile's requests: the server's
@@ -737,7 +739,16 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             dcp,
             kv,
             config,
+            drafts_forced: false,
         })
+    }
+
+    /// Lets the drafts of a request with a forced output be its next tokens
+    /// and no longer the draft model's. Every draft then holds, and the steps
+    /// read a given text in the shape of a decode ([`crate::score`]). Every
+    /// rank has to do the same.
+    pub fn draft_forced_outputs(&mut self) {
+        self.drafts_forced = true;
     }
 
     /// The rank's kernels (for observers and replays).
@@ -1815,6 +1826,9 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
                 })
                 .collect::<Result<_>>()?;
             state.advance(r, &tokens)?;
+            if self.drafts_forced {
+                self.draft_forced(&r.id)?;
+            }
             rows.push(SampledRow {
                 id: r.id.clone(),
                 tokens,
@@ -1825,6 +1839,18 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             });
         }
         Ok(rows)
+    }
+
+    /// The next tokens of the forced output of request `id` become the
+    /// drafts that its next step verifies.
+    fn draft_forced(&self, id: &str) -> Result<()> {
+        let state = self.state(id)?;
+        let Some(forced) = &state.forced_output else {
+            return Ok(());
+        };
+        let rest = forced.get(state.num_outputs()..).unwrap_or(&[]);
+        let n = rest.len().min(self.config.sampler.num_spec_tokens);
+        (self.sampler.requests).write_drafts(state.slot, &rest[..n])
     }
 
     /// `compute_prompt_logprobs` (with `prompt_logprob_start` 0, which the

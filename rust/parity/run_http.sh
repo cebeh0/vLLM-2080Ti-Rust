@@ -26,6 +26,10 @@
 #      drafts without the two settings the reference refuses then (min_p,
 #      logit_bias), for Muse without the thinking budget, which it refuses
 #      always                                         sampling.jsonl
+#   g. gsm8k.py, the 1,319 test questions of GSM8K (Phase 9): the quality test
+#      of new kernels. Compare two runs with quality.py. It needs the questions
+#      in RUSTPORT_GSM8K, of which it asks the first RUSTPORT_GSM8K_FIRST
+#      if that is set                      gsm8k.jsonl, dashboard.json (port)
 # The steps run in this order. With drafts every record of a single request
 # holds the accepted drafts of each of its steps.
 # After each step it keeps the /metrics page (metrics-<step>.txt). Writes
@@ -55,6 +59,8 @@
 #                     which the runs must agree bitwise ("kurz" in
 #                     PLAN-PHASE6.md section 4); default "full"
 # RUSTPORT_SERVER_AOT the port's kernels (default: see aot_dir)
+# RUSTPORT_GSM8K      test.jsonl of github.com/openai/grade-school-math (default
+#                     $RUSTPORT_BASE/gsm8k/test.jsonl)
 set -euo pipefail
 SIDE=$1 RUN=$2 STEPS=${3:-1234}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -125,6 +131,7 @@ fi
 wait_free_gpus
 [[ $SIDE != launcher ]] || RUSTPORT_PLE_PLACEMENT=${RUSTPORT_PLE_PLACEMENT:-auto}
 mkdir -p "$OUT"
+[[ $STEPS != *g* ]] || cp "${RUSTPORT_GSM8K:-$BASE/gsm8k/test.jsonl}" "$OUT/questions.jsonl"
 write_env "$OUT" "run=$RUN http side=$SIDE steps=$STEPS depth=${RUSTPORT_DEPTH:-full}"
 echo "http route=$ROUTE kv args=${KV_ARGS[*]:-<none>}" >>"$OUT/env.txt"
 trap 'stop_launched "$OUT"; stop_port; stop_server "$OUT"' EXIT
@@ -174,6 +181,13 @@ if [[ $STEPS == *9* ]]; then
   client "$OUT" sampling.py --out "$OUT/sampling.jsonl" --only-check exact --max-model-len "$BUDGET" \
     --skip-config "$SKIP" 2>&1 | tee "$OUT/client-9.log"
   metrics sampling
+fi
+if [[ $STEPS == *g* ]]; then
+  client "$OUT" gsm8k.py --out "$OUT/gsm8k.jsonl" --questions "$OUT/questions.jsonl" \
+    ${RUSTPORT_GSM8K_FIRST:+--first "$RUSTPORT_GSM8K_FIRST"} 2>&1 | tee "$OUT/client-g.log"
+  metrics gsm8k
+  # Also without --disable-log-stats: the steps and their drafts.
+  [[ $SIDE != port ]] || curl -fsS http://127.0.0.1:8000/dashboard/data -o "$OUT/dashboard.json"
 fi
 echo "done: $OUT (status $RC, $SECONDS s)"
 exit "$RC"

@@ -134,6 +134,14 @@ impl RequestTokens {
         ops::index_copy_(&self.draft_tokens, 0, idx_mapping, drafts)
     }
 
+    /// Puts `drafts` in place of those of `slot`; the slot's other places
+    /// become 0.
+    pub fn write_drafts(&self, slot: usize, drafts: &[i64]) -> Result<()> {
+        let mut row = drafts.to_vec();
+        row.resize(self.draft_tokens.sizes()?[1] as usize, 0);
+        ops::narrow(&self.draft_tokens, 0, len_i64(slot)?, 1)?.write(&row)
+    }
+
     pub fn prompt_len(&self, slot: usize) -> i32 {
         self.prompt_len.host[slot]
     }
