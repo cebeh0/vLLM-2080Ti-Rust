@@ -3,7 +3,7 @@
 
 # Phase 9 – new GPU kernels: plan
 
-As of: 2026-12-29. **Draft, not approved.** Written without GPU runs, downloads or builds. It is based on:
+As of: 2026-12-29. **Approved on 2026-12-29 with all seven proposals of section 9.** Written without GPU runs, downloads or builds. It is based on:
 - the traces of the *reference* with Qwen4 from Phase 0 (`r2-trace-fast`, rank 0), evaluated again for this plan;
 - the speeds of Muse Glimmer in [FINDINGS-MUSE.md](FINDINGS-MUSE.md) §19 and the sizes in the headers of its checkpoint;
 - the source of Humming and vLLM in the image of `v0.3.8`, and the tools present in the build image;
