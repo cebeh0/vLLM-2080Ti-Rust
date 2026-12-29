@@ -3,11 +3,11 @@
 
 # State of the Rust port per profile
 
-As of: 2026-12-29. Phase 7 is completed, Phase 8 adds a second model. All six profiles of Qwen4 for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
+As of: 2026-12-29. Phase 7 is completed, Phase 8 added a second model. All six profiles of Qwen4 for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
 
 The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). The assignment named all documented routes; on 2026-12-19 the user chose this family first. The other 53 validated profiles of the tag (Inkling 2 Mini, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next) are not ported ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §20). The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
 
-A second model is being added in Phase 8: **Muse Glimmer 1.5 30B**, with one profile of the port's own and the reference v0.3.8. It has [a section of its own](#muse-glimmer-15-30b); everything else on this page is about Qwen4.
+Phase 8 added a second model: **Muse Glimmer 1.5 30B**, with one profile of the port's own and the reference v0.3.8. It has [a section of its own](#muse-glimmer-15-30b); everything else on this page is about Qwen4.
 
 ## Terms
 
@@ -74,11 +74,11 @@ The three profiles with several requests compute with the same weights and the s
 
 ## Muse Glimmer 1.5 30B
 
-Phase 8, in progress ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FINDINGS-MUSE.md)). The reference is the original's release v0.3.8. Its 18 profiles of this model are all for two or four cards with 16 GB, so the port brings its own for two with 22 GB, in `rust/profiles/`.
+Phase 8 ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FINDINGS-MUSE.md), the acceptance criteria in its §22). The reference is the original's release v0.3.8. Its 18 profiles of this model are all for two or four cards with 16 GB, so the port brings its own for two with 22 GB, in `rust/profiles/`.
 
 | Profile | Weights / KV | Requests × context | State | Evidence |
 |---|---|---|---|---|
-| `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti, with DFlash2, over HTTP in all four modes, against the reference with ordered kernels: 50 prompts up to 256 155 tokens, the same from the prefix cache, sampling with seed 20/20, 57 image chats twice, 61 and 27 single requests, all bitwise equal including drafts (`normal` and `aggressive`: the short set). Engine with nearly the full context, 1 047 237 tokens: bitwise equal. Launcher and runtime image in `fast`: equal | [FINDINGS-MUSE](FINDINGS-MUSE.md) §15 to §17 |
+| `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti, with DFlash2, over HTTP in all four modes, against the reference with ordered kernels: 50 prompts up to 256 155 tokens, the same from the prefix cache, sampling with seed 20/20, 57 image chats twice, 61 and 27 single requests, all bitwise equal including drafts (`normal` and `aggressive`: the short set). Engine with nearly the full context, 1 047 237 tokens: bitwise equal. Launcher and runtime image in `fast`: equal | [FINDINGS-MUSE](FINDINGS-MUSE.md) §15 to §18, §21 |
 
 **Speed**, the launcher's benchmark at 260 W as [above](#speed), against the unchanged v0.3.8, in tokens/s as prefill / decode ([FINDINGS-MUSE](FINDINGS-MUSE.md) §19):
 
@@ -89,7 +89,7 @@ Phase 8, in progress ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FINDINGS-MUSE.m
 
 Decode needs the caveat from above here, too: the benchmark's text takes 7.8 tokens per step, the texts of the parity set 3.7. All host targets are met, one of them a weaker one: the first token after an image takes 0.946 of the reference's time in `fast` and 0.867 in `safe`. The target of 0.8 cannot be reached with these kernels, because the reference prepares an image for this model in a few milliseconds and the rest is the same work on the GPU. For the time being the user set "not slower than the reference" on 2026-12-29.
 
-**Ordered kernels:** The unchanged reference does not repeat its own answers with this model, so nothing can be compared with it bit by bit. The comparison uses v0.3.8 with one more patch of the original, which fixes the order in which partial sums are added ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2, §3).
+**Ordered kernels:** The unchanged reference does not repeat its own answers with this model, so nothing can be compared with it bit by bit. The comparison uses v0.3.8 with one more patch of the original, which fixes the order in which partial sums are added ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2, §3). Against the unchanged v0.3.8 the port lies within the spread of three starts, in `fast` and `safe` (§21).
 
 What is not there, beyond the limits above:
 

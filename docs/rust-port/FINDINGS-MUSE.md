@@ -3,7 +3,7 @@
 
 # Findings phase 8 – Muse Glimmer 1.5 30B, basic version
 
-As of: 2026-12-29. The plan is [PLAN-MUSE.md](PLAN-MUSE.md). The reference is in §1 to §4, the parts of the port in §5 to §14, the comparison of the answers in §15 to §17, the long run in §18, the speed in §19, the counter-check of Qwen4 in §20.
+As of: 2026-12-29. The plan is [PLAN-MUSE.md](PLAN-MUSE.md). The reference is in §1 to §4, the parts of the port in §5 to §14, the comparison of the answers in §15 to §17, the long run in §18, the speed in §19, the counter-check of Qwen4 in §20, the spread of the unchanged reference in §21, the acceptance criteria in §22.
 
 Everything here was run on 2 × RTX 2080 Ti 22 GB with NVLink, with the checkpoint "Uncensored", an edited version of the NVFP4 release, and its NVFP4 draft. The original checkpoint is not tried.
 
@@ -61,7 +61,7 @@ The top-20 log probabilities differ from the first token on, the tokens part aft
 
 A comparison therefore needs the same prompts in the same order with the same settings.
 
-So the bitwise comparison of the plan runs against this image. The unchanged image stays the reference for speed, and the port has to lie within its spread when it uses the unchanged kernels. Both cases are what section 5 of the plan names.
+So the bitwise comparison of the plan runs against this image. The unchanged image stays the reference for speed, and the port has to lie within its spread when it uses the unchanged kernels. Both cases are what section 5 of the plan names; the second one is in section 21.
 
 ## 4. The kernels of the route
 
@@ -343,3 +343,49 @@ Checked on 2026-12-29 with the code and the image of this phase, in `fast` with 
 "Equal" is bit for bit, drafts included. The criterion for 1×1M is that of Phase 6: equal up to 2 048 tokens, above that within the reference's own spread. INT4 has only the spread, because the reference does not repeat itself there: the port is the farthest from the others in 10 of 32 texts (16 expected), 15 of 25 with sampling (12.5) and 18 of 37 with images (18.5). Of its single requests 30 vary between the reference's runs, too, and four differ from all of them; in Phase 6, §21.2, there were four without images and one with. The launcher starts 4×262K only with the check for its tight KV cache turned off, as before.
 
 **Speed.** 1×1M, six runs per side at 260 W, port / reference: prefill 6,208 / 6,206 and decode 413.8 / 412.1 tokens/s at 4,096/128, 5,652 / 5,624 and 402.1 / 402.0 at 32,768/512. All host targets are met: first token 0.992, after an image 0.669, server CPU 0.068, start 0.253, KV cache 1.019, GPU memory 0.977, host memory 0.400.
+
+## 21. Within the spread of the unchanged reference
+
+Sections 11 and 15 to 18 compare with the ordered reference. The unchanged v0.3.8 does not repeat itself (section 2), so here only its spread counts, as for INT4 with Qwen4. On 2026-12-29 it was started three times in `fast` and three times in `safe`, each time with the short set of `run_http.sh`: everything up to 2,048 tokens (`p8-stock-*`). The port ran with the same requests, once with the kernels of the unchanged reference and once with the ordered ones it ships.
+
+If the port is one more sample like the others, it is the farthest from the rest in half of the prompts. The distance is the largest difference of the log probabilities at the first token (`spread.py`):
+
+| Set | Prompts | Port, unchanged kernels | Port as shipped | Expected |
+|---|---:|---:|---:|---:|
+| Texts, `fast` | 29 | 15 | 15 | 14.5 |
+| Sampling with a seed, `fast` | 20 | 11 | 10 | 10 |
+| Chats with images, `fast` | 35 | 15 | 17 | 17.5 |
+| Texts, `safe` | 29 | 11 | 11 | 14.5 |
+| Sampling with a seed, `safe` | 20 | 8 | 6 | 10 |
+| Chats with images, `safe` | 35 | 18 | 18 | 17.5 |
+| **All** | **168** | **78** | **77** | **84** |
+
+- **The port lies within the spread**, with both sets of kernels. The first token is the same in all 168 prompts, and the accepted share of the drafts lies between those of the reference's starts or, with the unchanged kernels, at most 0.24 points beside them.
+- **Above 2,048 tokens** there are two older starts in `fast` with all 50 texts (`p8-b1-fast-a`, `-b`). The shipped port is the farthest in 32 of 50, expected are 33.3.
+- **Single requests** (61 and 27): 69 to 73 of the 88 answers are those of one of the starts. In 13 to 17 the reference's own starts disagree, too. At most one answer per run is another one although the three starts agree, always about a picture, and only its wording: "K with box X?" instead of "K with a box X". In `safe` the ordered reference words it like the port. Measured in the same way, the reference's third start differs from its first two in 5 answers in `fast` and in 8 in `safe`.
+- As shipped in `fast` is the run `p8-http-normal-port`: the server does the same work in `normal` (section 1).
+
+## 22. Acceptance
+
+Put before the user on 2026-12-29. The criteria from [PLAN-MUSE](PLAN-MUSE.md) §5 against the evidence:
+
+| Criterion | Result | Evidence |
+|---|---|---|
+| `cargo clippy -- -D warnings`, `cargo fmt --check`, `cargo test` | met: clean; all 571 tests of the workspace passed in one run on the final state, those on the cards one at a time, none ignored | run of 2026-12-29, 56 minutes |
+| No `todo!`, `unimplemented!` or stub | met: no hits in `rust/crates` | search on 2026-12-29 |
+| Up to 2,048 tokens bitwise equal to v0.3.8 where it repeats itself | met with the ordered v0.3.8 in all four modes: texts, sampling with a seed, images, single requests. Beyond the criterion also above 2,048 tokens, up to nearly the full context | §3, §11, §15 to §17 |
+| Within its spread where it does not repeat itself | met with the unchanged v0.3.8 in `fast` and `safe` | §21 |
+| Prefill and decode in `fast` at most 1 % below the reference | met: prefill 0.997 and 0.996, decode 1.041 and 1.040 | §19 |
+| Host targets | met. One of them is weaker than planned: the first token after an image takes 0.946 of the reference's time in `fast`, 0.867 in `safe`. The plan said 0.8; on 2026-12-29 the user set "not slower than the reference" for the time being | §19.1, §19.2 |
+| No Python at run time, start and stop through launcher and image | met: the image holds neither Python nor a shell | §17 |
+| Qwen4: all six routes start, the parity set on 1×1M is unchanged | met | §20 |
+| Qwen4: the speed is not lower | met: 1.000 to 1.005 of the reference, measured side by side. Compared with Phase 6 three of the four values are higher and the decode at 32,768 tokens is 0.4 % lower; the reference's is 0.8 % lower than on that day, too | §20, [FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24.3 |
+
+**What remains open:**
+
+- **Only one checkpoint is tried,** the edited version "Uncensored", not Meta's original.
+- **Only one route.** INT4 weights with their faster prefill are the natural next step, and need a download of about 17 GB.
+- **The driver error** (Xid 119, §11) occurred once, in the reference, and not again since. Its cause is unknown.
+- **Decode in real chats** is lower than in the benchmark on both sides and was not measured (§19).
+- **0.8 for the first token after an image** is a goal of the phase with new kernels ([PHASE-PLAN](PHASE-PLAN.md)).
+- **Agreed for afterwards:** the check of the foreign packages, directly after the acceptance.
