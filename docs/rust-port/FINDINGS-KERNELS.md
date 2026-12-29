@@ -497,3 +497,42 @@ NVIDIA's compute-sanitizer 13.0.85 watched the tests of sections 5.2 and 6.2 whi
 - **The test of the test:** a copy of `attention_out` that writes 64 numbers behind its place was reported at once, with the block and the thread.
 - PyTorch's cache of the cards' memory was off, so every buffer is an allocation of its own and a step over its end is seen.
 - The tool also lists calls to the driver that fail. The port reads the sizes of a kernel's parameters by asking until the driver says no; those calls are expected and left out.
+
+## 9. In the product
+
+`build.sh` of the runtime image builds the kernels and packs them into every route, so the one-line setup has them, too. The launcher hands `NEW_KERNELS` on to the server ([LAUNCHER.md](LAUNCHER.md)). All runs of this section went through launcher and image on 2026-12-29, with drafts; the image has all 7 routes, and `check.py` found each of its 112,385 files as it should be.
+
+**All routes** in `fast`, the first 200 questions of GSM8K, with as many at a time as the route allows:
+
+| Route | At a time | Right, original's kernels | Right, new kernels | Only one side right |
+|---|---:|---:|---:|---:|
+| 2×524K | 2 | 196 | 197 | 1 / 2 |
+| 3×300K | 3 | 197 | 196 | 1 / 0 |
+| 4×262K | 4 | 197 | 196 | 2 / 1 |
+| INT4 | 1 | 197 | 195 | 2 / 0 |
+| NVFP4-KV | 1 | 196 | 196 | 1 / 1 |
+| **Together** | | **983** | **980** | **7 / 4** |
+
+McNemar's test gives p = 0.55 for all of them together. The two large routes have their full test in sections 5 and 6.
+
+**All modes** with the new kernels, the same 200 questions: Qwen4 1×1M in `safe`, `normal` and `aggressive` 196 each, Muse Glimmer 196 each.
+
+**The same request again.** 50 prompts from a few to 256,000 tokens, asked in two starts of the server, tokens and top-20 log probabilities compared:
+
+| | The same bit for bit |
+|---|---|
+| Muse Glimmer | all 50 |
+| Qwen4, up to 2,048 tokens | all 32 |
+| Qwen4, above | none of 18 |
+
+Above 2,048 tokens Qwen4 does not repeat itself with the original's kernels either: `persistent_topk`, which chooses the blocks to attend to, returns them in another order each time (deviation A6). It stays the original's.
+
+**A long run** per model (`run_soak.sh`), the same 84 requests again and again:
+
+| | Rounds | Requests | Answers that change after the first round | Card memory at the end | Open files |
+|---|---:|---:|---|---:|---:|
+| Muse Glimmer, new kernels | 5 in 24 min | 420 | none | 21,286 MiB, since round 2 | 151 throughout |
+| Qwen4, new kernels | 11 in 20 min | 924 | the 15 prompts above 2,048 tokens | 20,920 MiB, since round 3 | 163 throughout |
+| Qwen4, original's kernels | 3 in 6 min | 252 | the same 15 | 20,900 MiB | 164 throughout |
+
+Every other answer of Qwen4 stays the same bit for bit. The third row is the counter-check: the original's kernels change the same prompts, so the new ones are not the cause. In both models the first round differs in one or two chats with images as well, which FINDINGS-MUSE.md, section 18, explains with the cache of image embeddings.
