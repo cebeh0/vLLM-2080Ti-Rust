@@ -48,6 +48,10 @@
 # end fills the context once; the route muse leaves it out by default, too, as
 # its context has 1,048,576 tokens.
 #
+# RUSTPORT_SERVER_ENV holds NAME=VALUE pairs with spaces between them, which the
+# server gets in its environment and the launcher does not know (Phase 9:
+# VLLM_HUMMING_USE_F16_ACCUM=1).
+#
 # RUSTPORT_PLE_PLACEMENT (ssd, ram; default ssd) says where the reference keeps
 # the N-gram table. With ram it has one kernel more, which reads the rows from
 # pinned host memory (Phase 7, building block 5).
@@ -84,6 +88,7 @@ TD=$OUT/trace
 mkdir -p "$TD/site"
 cp "$HERE/sitecustomize.py" "$HERE"/../../parity/probes/rp_*.py "$TD/site/"
 echo startup >"$TD/PHASE"
+[[ -z ${RUSTPORT_SERVER_ENV:-} ]] || tr ' ' '\n' <<<"$RUSTPORT_SERVER_ENV" >"$TD/ENV"
 {
   date -Is
   echo "run=$RUN mode=$MODE fork=$FORK phases=${PHASES:-all}"
@@ -93,6 +98,7 @@ echo startup >"$TD/PHASE"
   echo "max_model_len=$MAX_MODEL_LEN max_num_seqs=$MAX_NUM_SEQS"
   echo "launcher args: ${ROUTE_ARGS[*]} ${PLE_ARGS[*]}"
   echo "probes: $(cd "$TD/site" && ls rp_*.py | tr '\n' ' ')"
+  echo "server_env=${RUSTPORT_SERVER_ENV:-<unset>}"
   echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
   nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
 } >"$OUT/env.txt" 2>&1

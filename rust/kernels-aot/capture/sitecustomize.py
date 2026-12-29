@@ -42,6 +42,10 @@
 # container and puts $RUSTPORT_TRACE_DIR/site on PYTHONPATH; that directory
 # is used when RUSTPORT_CAPTURE_DIR is not set.
 #
+# A file ENV in that directory holds NAME=VALUE lines. They are set here,
+# before the reference reads its environment: the launcher forwards only the
+# variables it knows (capture.sh, RUSTPORT_SERVER_ENV).
+#
 # Neither Triton nor Humming is imported here: each hook is installed right
 # after the process itself has executed the module it patches, so import order
 # and environment handling of the reference stay as they are.
@@ -58,6 +62,9 @@ import time
 
 _DIR = os.environ.get("RUSTPORT_CAPTURE_DIR") or os.environ.get("RUSTPORT_TRACE_DIR")
 
+if _DIR and os.path.exists(os.path.join(_DIR, "ENV")):
+    with open(os.path.join(_DIR, "ENV"), encoding="utf-8") as _f:
+        os.environ.update(line.rstrip("\n").split("=", 1) for line in _f)
 
 _LOCK = threading.Lock()
 
