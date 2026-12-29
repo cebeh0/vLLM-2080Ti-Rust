@@ -213,6 +213,8 @@ Status taken over from the reference: the route rejects `min_p` and `logit_bias`
 
 `triton/build.py` rebuilt all 249 in the reference image without a GPU device. Cache keys and bytes are identical to the Triton cache of the reference. This yields 11.5 MB of cubins. `routes/…/triton/specs.jsonl` holds the specializations with key and SHA-256 of the reference cubin. Later builds check against it, without the reference cache.
 
+**Addition of 2026-12-29: another build of the image.** With the image that weicj publishes, 189 of the 305 recorded kernels of 1×1M had another checksum, and the build refused them. ptxas writes the modification times of the source files into `.debug_line`, and the files the fork adds or changes get theirs when the image is built. Over all 8,459 variants of the route nothing but `.debug_line` differs, and all machine code is the same. The recipes now hold a second checksum without these times (`undated_sha256`), derived from kernels whose whole checksum is the recorded one. A single changed bit elsewhere is still found (1,525 of 1,525 trials).
+
 **Additions beyond the capture.** A capture only hits the variants that its requests reach. `triton/enumerate.py` therefore adds two kinds:
 
 1. *Runtime-specialized arguments.* An argument counts as such if it occurred in several states at the same call site (same constexpr values, pointer types and launch options). Triton specializes an integer on 1, on divisible by 16 or on neither of the two, a pointer on 16-byte alignment. All combinations are added.

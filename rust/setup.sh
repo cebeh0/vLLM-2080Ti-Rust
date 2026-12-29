@@ -360,7 +360,7 @@ get_kernels() {
 has_runtime() {
     local labels
     labels=$(docker image inspect --format '{{index .Config.Labels "rustport.revision"}} {{index .Config.Labels "rustport.routes"}} ' "$runtime" 2>/dev/null) || return 1
-    [[ $labels == "$revision "* && $labels == *" $route "* && $revision != *-dirty ]]
+    [[ $labels == "$revision "* && $labels == *" $route "* && $revision != *-dirty && $revision != unknown ]]
 }
 
 main() {
@@ -429,10 +429,13 @@ main() {
 plan() {
     local list
     # In GB, as measured; Docker's part and the rest may lie on two disks.
-    local in_docker=0 in_home=0 fetched=0
+    local in_docker=0 in_home=0 fetched=0 building=0
     if ! has_image "$REFERENCE"; then in_docker=37 fetched=10; fi
     if [[ $model == muse ]] && ! has_image "$ORDERED" && ! has_image "$REFERENCE_MUSE"; then in_docker=$((in_docker + 1)); fi
-    has_runtime_any || in_docker=$((in_docker + 8))
+    runtime=rustport:$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repository/rust/Cargo.toml" | head -n 1)
+    revision=$(git -C "$repository" describe --always --abbrev=40 --exclude '*' --dirty 2>/dev/null || echo unknown)
+    has_image "$runtime" || in_docker=$((in_docker + 8))
+    if [[ ! -e $home/kernels/$route ]] || ! has_runtime; then building=1; fi
     [[ -x $home/toolchain/cargo/bin/cargo ]] || { in_home=$((in_home + 1)) fetched=$((fetched + 1)); }
     [[ -d $repository/rust/target/release ]] || in_home=$((in_home + 2))
     for list in "${downloads[@]}"; do
@@ -444,9 +447,9 @@ plan() {
     say "The plan:"
     say "  model     $name, $model_dir"
     say "  profile   $profile"
-    say "  download  about $fetched GB"
-    say "  disk      about $in_docker GB for Docker, $in_home GB in $home"
-    say "  time      about 15 minutes of building, after the downloads"
+    if (( fetched )); then say "  download  about $fetched GB"; else say "  download  nothing large"; fi
+    if (( in_docker + in_home )); then say "  disk      about $in_docker GB for Docker, $in_home GB in $home"; fi
+    if (( building )); then say "  time      about 15 minutes of building"; else say "  time      nothing to build"; fi
     local docker_root
     docker_root=$(docker info --format '{{.DockerRootDir}}')
     if [[ $(device_of "$docker_root") == "$(device_of "$home")" ]]; then
@@ -457,8 +460,6 @@ plan() {
     [[ $(ask "Go on?" y) == [yY]* ]] || die "Stopped. Nothing was downloaded or built but the port's repository."
     say
 }
-
-has_runtime_any() { has_image "rustport:$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repository/rust/Cargo.toml" | head -n 1)"; }
 
 build() {
     local tools=$home/toolchain list cores memory
@@ -482,8 +483,6 @@ build() {
     cd "$repository"
     step "The packages of the port" rust/scripts/cargo-in-reference.sh fetch --locked
     get_kernels
-    runtime=rustport:$(sed -n 's/^version = "\(.*\)"$/\1/p' rust/Cargo.toml | head -n 1)
-    revision=$(git describe --always --abbrev=40 --exclude '*' --dirty 2>/dev/null || echo unknown)
     has_runtime || step "The server and its image, about 10 minutes" rust/image/build.sh "$home/kernels"
     step "The launcher" rust/scripts/cargo-in-reference.sh rustc -p vllm-launcher --release --locked \
         --bin rustport-launcher -- -C target-feature=+crt-static

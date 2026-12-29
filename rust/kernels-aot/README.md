@@ -22,7 +22,10 @@ here (approval from Phase 0).
 - `triton/specs.jsonl`: every Triton specialization that a captured reference
   run reached. This includes module, kernel, source file and line, cache
   environment, Triton's specialization data and, under `expected`, the cache
-  key and SHA-256 of the reference cubin.
+  key and SHA-256 of the reference cubin. `undated_sha256` is the same without
+  the modification times of the source files, which ptxas writes into
+  `.debug_line`. They tell when the image was built, so another build of the
+  same reference image has others.
 - `triton/rules.json`: constexpr values that the reference code computes from
   run-time quantities, widths and strides that go with them, and element types
   of pointers that it takes from different tensors depending on the situation.
@@ -49,7 +52,8 @@ container runtime only provides the driver library, because
    - the values and pointer types from `rules.json`.
 2. `triton/build.py` compiles every specialization the way
    `JITFunction.preload()` would. Target and cache environment come from the
-   captured data. Captured variants must hit the reference's key and bytes.
+   captured data. Captured variants must hit the reference's key and bytes,
+   apart from those times (`redated` in the summary).
 3. `humming/build.py` replays Humming's `nvrtc_compile` call at the same
    paths. Then it applies the patches in the same order and checks the
    SHA-256.

@@ -50,7 +50,7 @@ The same by hand, from the checkout to the first chat, on a machine with two con
   docker tag ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post8 vllm-2080ti:0.3.5-post8-vllm0.34.0
   ```
 
-  Everything here was built and measured with an image from `build.sh`. The published one has not been tried; its list of layers begins with the same 40, which are the official vLLM image.
+  Everything here was measured with an image from `build.sh`. With the published one the kernels have the same machine code, and the server starts and answers.
 - **The checkpoint,** 48 GB. Measured is [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI. The profiles of the original name [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), which has not been tried with the port.
 - **The draft model** [RadixArk/Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2), 0.8 GB.
 
@@ -132,6 +132,8 @@ rust/scripts/cargo-in-reference.sh clippy --all-targets -- -D warnings
 export RUSTPORT_AOT_MULTI=~/rustport/aot
 rust/scripts/cargo-in-reference.sh test --release -- --test-threads=1
 ```
+
+One test needs the very image the port was developed with: `fork_ops` in `vllm-sys` compares with extensions that the reference compiles while its image is built, and nvcc puts process ids into them. With another build of the image their checksums differ. The server does not load them.
 
 The tests need the GPUs of the reference host. There is no CPU fallback. They have to run one at a time (`--test-threads=1`): side by side, two tests that load the model do not fit onto the cards, and a graph capture fails and waits for the other rank forever. `RUSTPORT_AOT_MULTI` names the directory with the kernels of the routes for several requests (`route-<size>/`). They occupy the GPUs for the better part of an hour. As long as `llama-swap` uses the GPUs, they should still not run. `RUSTPORT_GPUS` changes the GPU selection (value for `docker --gpus`), `RUSTPORT_JOBS` the number of compile jobs (default 8; ki-rig has 12 cores and 64 GB RAM).
 
