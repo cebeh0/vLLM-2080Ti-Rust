@@ -38,11 +38,12 @@ EOF
 REPOSITORY=${RUSTPORT_REPOSITORY:-https://github.com/cebeh0/vLLM-2080Ti-Rust.git}
 BRANCH=${RUSTPORT_BRANCH:-main}
 PUBLISHED=ghcr.io/weicj/vllm-2080ti-definitive
-REFERENCE=vllm-2080ti:0.3.5-post8-vllm0.34.0
+# The names the build scripts expect, or those of their variables.
+REFERENCE=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
 REFERENCE_DIGEST=sha256:17cfa8b05e53894943d7bec549c628661cf3faf3ba374a946149c88035568dbc
-REFERENCE_MUSE=vllm-2080ti:0.3.8-vllm0.34.0
+ORDERED=${RUSTPORT_IMAGE_MUSE:-vllm-2080ti-ordered:0.3.8-vllm0.34.0}
+REFERENCE_MUSE=${ORDERED/-ordered:/:}
 REFERENCE_MUSE_DIGEST=sha256:331df5d2a17b4950e986e4ecec307f5fff34961ec3447b1fb599ed2437b123eb
-ORDERED=vllm-2080ti-ordered:0.3.8-vllm0.34.0
 RUST=1.100.1
 RUSTUP=1.29.4
 RUSTUP_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
@@ -415,7 +416,7 @@ plan() {
     if [[ $model == muse ]] && ! has_image "$ORDERED" && ! has_image "$REFERENCE_MUSE"; then in_docker=$((in_docker + 1)); fi
     has_runtime_any || in_docker=$((in_docker + 8))
     [[ -x $home/toolchain/cargo/bin/cargo ]] || { in_home=$((in_home + 1)) fetched=$((fetched + 1)); }
-    [[ -d $repository/rust/target/release ]] || in_home=$((in_home + 3))
+    [[ -d $repository/rust/target/release ]] || in_home=$((in_home + 2))
     for list in "${downloads[@]}"; do
         in_home=$((in_home + $(list_gb "$list")))
         fetched=$((fetched + $(list_gb "$list")))
@@ -450,7 +451,7 @@ build() {
     get_image "$REFERENCE" "$REFERENCE_DIGEST"
     if [[ $model == muse ]] && ! has_image "$ORDERED"; then
         get_image "$REFERENCE_MUSE" "$REFERENCE_MUSE_DIGEST"
-        step "The image that builds the kernels of Muse" "$repository/rust/parity/ordered/build.sh"
+        step "The image that builds the kernels of Muse" "$repository/rust/parity/ordered/build.sh" "$REFERENCE_MUSE"
     fi
     [[ -x $tools/cargo/bin/cargo ]] || step "Rust $RUST, only in $home" get_rust
     [[ -x $tools/py/cmake/data/bin/cmake ]] || step "CMake, likewise" get_cmake
@@ -459,7 +460,7 @@ build() {
     cores=$(nproc)
     memory=$(awk '/^MemAvailable/ { print int($2 / 3000000) }' /proc/meminfo)
     export RUSTPORT_JOBS=$((memory < 1 ? 1 : memory < cores ? memory : cores))
-    export RUSTPORT_TOOLCHAIN=$tools RUSTPORT_GPUS=none
+    export RUSTPORT_TOOLCHAIN=$tools RUSTPORT_GPUS=none RUSTPORT_IMAGE=$REFERENCE RUSTPORT_IMAGE_MUSE=$ORDERED
     cd "$repository"
     step "The packages of the port" rust/scripts/cargo-in-reference.sh fetch --locked
     step "The kernels of $route, about 5 minutes" rust/image/kernels.sh "$home/kernels" "$route"
@@ -471,9 +472,13 @@ build() {
 }
 
 start_command() {
-    printf '%q ' "$repository/rust/target/release/rustport-launcher" --model-dir "$model_dir" \
+    local word
+    for word in "$repository/rust/target/release/rustport-launcher" --model-dir "$model_dir" \
         --speculative-model "$draft_dir" --profile "$profile" --gpu-devices "${cards[0]},${cards[1]}" \
-        --served-name "$model" --enable-auto-tool-choice
+        --served-name "$model" --enable-auto-tool-choice; do
+        # %q would quote the comma, too.
+        if [[ $word =~ ^[a-zA-Z0-9_./,-]+$ ]]; then printf '%s ' "$word"; else printf '%q ' "$word"; fi
+    done
 }
 
 launch() {
