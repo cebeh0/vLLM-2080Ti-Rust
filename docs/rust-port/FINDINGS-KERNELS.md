@@ -145,6 +145,49 @@ Today's kernels on recorded hidden states of Qwen4 with 1, 8 and 16 rows, the ch
 
 The chains lose more than a single product because every kernel rounds its result to FP16. One kernel for the whole chain leaves these roundings out.
 
+### 2.2 The probabilities of recorded texts
+
+`rustport-score` lets the model read a text and notes the probability of every token of it. It can do so in the steps of a decode, with the text's own tokens as drafts, in steps of one row, or as a prompt. `score_texts.py` made 130 texts per model, which stay the same for all comparisons:
+
+| Kind | Texts | Scored tokens |
+|---|---:|---:|
+| `answer`: the model's own answers to GSM8K | 100 | Qwen4 19,892, Muse Glimmer 24,292 |
+| `english`, `chinese`: documents of the original | 9, 6 | 8,640, 5,760 |
+| `python`, `cuda`: sources of the original | 6, 6 | 5,760, 5,760 |
+| `long`: 1,024 tokens behind 30,000 | 3 | 3,072 |
+
+The files' SHA-256: Qwen4 `5263567fc6acac9cc4c758eb10dea1986ea929bf9a78f69faa39b29ff3621f52`, Muse Glimmer `cfe7822801ea47723e16406fe2af47eac53fa86d654c080ba52495d7363dff01`.
+
+Only the 30 texts that the model did not write count for the limits. Its answers are the likeliest tokens of the very kernels that wrote them, so every other variant finds them less likely, by 0.0026 nats with Qwen4, without being worse.
+
+**The yardstick:** the original's kernels in variants that all count as valid. 30 texts, 28,962 tokens; "worse" is the mean loss of log probability with its standard error, "apart" the mean distance either way:
+
+| | Worse, nats per token | Apart | Same likeliest token |
+|---|---:|---:|---:|
+| Qwen4, `fast` twice | 0.0000 | 0.0023 | 99.87 % |
+| Qwen4, `fast` and `safe` | −0.0007 ± 0.0008 | 0.0572 | 97.0 % |
+| Qwen4, decode steps and prompt | −0.0009 ± 0.0008 | 0.0676 | 96.5 % |
+| Qwen4, `safe` and prompt | −0.0002 ± 0.0010 | 0.0685 | 96.4 % |
+| Muse Glimmer, `fast` twice | 0 | 0 | 100 % |
+| Muse Glimmer, decode steps and prompt | −0.0003 ± 0.0004 | 0.0314 | 98.4 % |
+| Muse Glimmer, ordered and unordered Humming kernels | −0.0005 ± 0.0006 | 0.0311 | 98.5 % |
+| Muse Glimmer, prompt and unordered | −0.0002 ± 0.0006 | 0.0321 | 98.4 % |
+
+Qwen4 does not repeat itself in the three long texts: above 2,048 tokens the original's choice of attention blocks is not repeatable (deviation A6). All shorter texts repeat bit for bit.
+
+**Limits,** set on 2026-12-29 before a new kernel was judged by them. On the 30 texts, against the original's kernels in the same mode and shape:
+
+- *Apart* at most 0.075 for Qwen4 and 0.035 for Muse Glimmer. That is the largest distance between two valid variants plus a tenth.
+- *Worse* plus two standard errors at most 0.003 nats per token, which is 0.3 % in perplexity. Every pair above keeps this in both directions.
+
+### 2.3 GSM8K
+
+`gsm8k.py` puts the 1,319 test questions to a server, one at a time and greedy, with as little thinking as the model allows.
+
+**Limit,** as planned: at most 1.0 percentage point worse, and no significant difference in the paired comparison (McNemar's exact test, p < 0.05).
+
+With the original's kernels in `fast`: Qwen4 solves 1,275 (96.66 %), Muse Glimmer 1,277 (96.82 %).
+
 ## 3. The trial: Rust against C++
 
 Building block 3, 2026-12-29, card 0 of ki-rig at 260 W. One kernel, the same algorithm in CUDA C++ (`rust/parity/kernel_trial/few_rows.cu`) and in Rust with cuda-oxide 0.5.0 (`oxide/src/main.rs`): an FP16 matrix product for 1 to 16 rows that reads every weight once and adds up in FP32. `trial.py` measures both with weights of Qwen4 that come from the card's memory and not from its cache, 200 or 400 calls per size and round, the versions in turns.
@@ -174,3 +217,21 @@ Building block 3, 2026-12-29, card 0 of ki-rig at 260 W. One kernel, the same al
 - Rust needs a compiler of its own next to the port's: 6.8 GB on disk. nvcc is in the build image anyway.
 
 **The new kernel against cuBLAS** (8 rows, C++): 1.4 × for the routing, 1.5 × for the shared expert, 1.13 × for the way up in a hyperconnection, 1.05 × or less for the others. So most of the gain has to come from fusing kernels, as section 1.6 assumes, and not from the product alone. AmaFloat's `df_gemv` is slower than cuBLAS at every size on these cards. attention.rs has no product of this kind; its `moe_gemm.cu` works per expert.
+
+## 4. M1: the draft attention of Muse Glimmer in its split form
+
+FlashInfer's attention kernel comes in two forms. The plain one gives every query tile to one block, which walks through all keys alone. The split one gives the keys of a tile to several blocks and adds their sums up in a second kernel. The original rules the split form out for a draft model that attends in both directions, so the five layers of Muse's draft model run on 12 blocks of a card with 68 cores. M1 builds the split form for this model: tiles of 16, 16 segments, 192 blocks. The code for the card is FlashInfer's, unchanged.
+
+**The kernel alone** (test 1, 15 cases from 9 to 5,000 tokens of context and three widths of the attention): mean error equal to the original's or up to 7 % smaller, largest error equal or smaller. Within the limit. The reason is that shorter sums are added up.
+
+**Time.** Traced runs one after the other, card 0, `fast`, 2 × 2080 Ti at 260 W, NVFP4 weights, FP8 KV, drafts of 7 tokens; the same number of steps in both. A trace is not a benchmark, the difference counts:
+
+| | Original | M1 |
+|---|---:|---:|
+| Draft attention, per call | 499 µs | 136 µs |
+| Decode step at 4K | 28.8 ms | 27.2 ms |
+| Decode step at 32K | 29.5 ms | 27.8 ms |
+| Decode, 2,048 tokens after a short prompt | 27.7 ms | 26.8 ms |
+| First token at 4K and 32K | 2.56 s, 22.3 s | 2.56 s, 22.3 s |
+
+So M1 makes the decode 1.06 times as fast at 4K and 32K. It saves 1.6 to 1.7 ms per step; section 1.6 allowed 2.0 ms at most. With a short context there is less to split and less to gain.

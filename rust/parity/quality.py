@@ -14,7 +14,10 @@ of a text is left out: its prompt's prefill gave it, whatever the shape.
 - `worse by`: the mean of A - B in nats, positive if B finds the texts less
   likely, with its standard error from the means of the texts;
 - `apart`: the mean of |A - B|, how far the two are from each other either way;
-- `top`: the share of places where both have the same likeliest token."""
+- `top`: the share of places where both have the same likeliest token.
+The row `others` leaves out the answers, which the model wrote itself: they are
+the likeliest tokens of the kernels that wrote them, so all others find them a
+little less likely. `worse by` counts there."""
 import json
 import math
 import sys
@@ -39,7 +42,7 @@ def scores(a, b):
     for x, y in pairs(read(a), read(b), "token_ids"):
         diffs = [p - q for p, q in zip(x["logprobs"][1:], y["logprobs"][1:])]
         same = sum(p == q for p, q in zip(x["top"][1:], y["top"][1:]))
-        for kind in (x["kind"], "all"):
+        for kind in (x["kind"], "all") + (("others",) if x["kind"] != "answer" else ()):
             kinds.setdefault(kind, []).append((diffs, same, sum(x["logprobs"][1:])))
     print(f"{'kind':>8} {'texts':>5} {'tokens':>6} {'logprob A':>9} {'worse by':>9} {'+-':>8} {'apart':>8} "
           f"{'99 %':>7} {'most':>7} {'equal':>7} {'top':>8}")
