@@ -13,8 +13,10 @@ use vllm_sys::{Error, Result};
 
 use crate::ModelFamily;
 
-/// The new kernels in use, by default none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// The new kernels in use. The server has all of them by default, since the
+/// user accepted them on 2026-12-30; the tools that compare with the original
+/// have none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewKernels {
     /// `draft-attention`: the attention of a draft model that looks in both
     /// directions computes its window in 16 parts at the same time, as the
@@ -149,7 +151,6 @@ mod tests {
             assert_eq!(kernels.to_string().parse::<NewKernels>().unwrap(), kernels);
         }
         assert_eq!("all".parse::<NewKernels>().unwrap(), NewKernels::ALL);
-        assert_eq!(NewKernels::default(), NewKernels::NONE);
         let one: NewKernels = "expert-block".parse().unwrap();
         assert!(one.expert_block && !one.draft_attention && !one.hyper_connection);
         assert_eq!(one.to_string(), "expert-block");

@@ -75,8 +75,10 @@ pub struct Settings {
     /// `DASHBOARD`: the server's status page.
     pub dashboard: bool,
     /// `NEW_KERNELS`: the port's own GPU kernels in the place of the
-    /// original's; empty: the server's default.
+    /// original's; empty: the server's default, all of them.
     pub new_kernels: String,
+    /// `FP16_SUMS`: the matrix products of Muse Glimmer add up in FP16.
+    pub fp16_sums: bool,
     pub reasoning_parser: bool,
     pub tool_parser: bool,
     pub auto_tool_choice: bool,
@@ -365,6 +367,10 @@ impl Settings {
                 matches!(list, "none" | "all") || list.split(',').all(|n| NEW_KERNELS.contains(&n))
             },
         );
+        let fp16_sums = values.on("FP16_SUMS", false);
+        if fp16_sums && family == Some(Family::Qwen4) {
+            values.problem("FP16_SUMS", "only Muse Glimmer has kernels for it");
+        }
         let log_dir = values.directory("LOG_DIR");
         // `show_logs`; after a failure the reference always shows 120.
         let log_tail_lines = values.number(
@@ -415,6 +421,7 @@ impl Settings {
                 disable_log_stats,
                 dashboard,
                 new_kernels,
+                fp16_sums,
                 reasoning_parser,
                 tool_parser,
                 auto_tool_choice,
@@ -510,6 +517,7 @@ impl Settings {
             (self.skip_mm_profiling, "--skip-mm-profiling"),
             (self.disable_log_stats, "--disable-log-stats"),
             (!self.dashboard, "--disable-dashboard"),
+            (self.fp16_sums, "--fp16-sums"),
         ];
         args.extend(
             switches

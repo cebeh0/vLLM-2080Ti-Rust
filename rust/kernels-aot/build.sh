@@ -20,7 +20,8 @@
 #      (kernels.jsonl), which vllm_sys::triton::TritonCache needs to pick a
 #      variant at launch;
 #   4. humming/build.py replays every Humming kernel of routes/<route>/humming
-#      and checks it against humming/expected.jsonl.
+#      and checks it against humming/expected.jsonl, and likewise those that add
+#      up in FP16 in routes/<route>/humming-fp16-sums, if the route has them.
 #
 #   kernels-aot/build.sh <route-dir> <out-dir>
 #
@@ -45,7 +46,7 @@ out=$(cd "$2" && pwd)
 for f in triton/specs.jsonl triton/rules.json humming/expected.jsonl; do
   [[ -f $route/$f ]] || { echo "$route/$f missing" >&2; exit 2; }
 done
-rm -rf "$out/triton" "$out/humming" "$out/triton-enumerated.jsonl"
+rm -rf "$out/triton" "$out/humming" "$out/humming-fp16-sums" "$out/triton-enumerated.jsonl"
 
 run() {
   docker run --rm --runtime nvidia -e NVIDIA_VISIBLE_DEVICES=none -e CUDA_VISIBLE_DEVICES= \
@@ -61,4 +62,6 @@ own=()
 run python3 /tools/triton/build.py --out /out/triton --jobs "$jobs" \
   /route/triton/specs.jsonl /out/triton-enumerated.jsonl "${own[@]}"
 run python3 /tools/triton/params.py /out/triton
-run python3 /tools/humming/build.py --out /out/humming --jobs "$jobs" /route/humming
+for set in humming humming-fp16-sums; do
+  [[ ! -d $route/$set ]] || run python3 /tools/humming/build.py --out "/out/$set" --jobs "$jobs" "/route/$set"
+done

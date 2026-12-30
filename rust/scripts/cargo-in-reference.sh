@@ -34,7 +34,8 @@
 #   RUSTPORT_HUMMING_AOT
 #                       kernels-aot Humming output of the route, mounted
 #                       read-only at the same path and passed on (default
-#                       target/aot-route/humming of this workspace)
+#                       target/aot-route/humming of this workspace), with
+#                       the directory humming-fp16-sums next to it
 #   RUSTPORT_AOT_NVFP4KV
 #                       kernels-aot output (triton/, humming/) of the NVFP4-KV
 #                       route, mounted read-only at the same path and passed
@@ -130,6 +131,10 @@ fi
 humming_aot=${RUSTPORT_HUMMING_AOT:-$workspace/target/aot-route/humming}
 if [[ -d $humming_aot ]]; then
     cache_args+=(-v "$humming_aot:$humming_aot:ro" -e RUSTPORT_HUMMING_AOT="$humming_aot")
+fi
+fp16_sums=$(dirname "$humming_aot")/humming-fp16-sums
+if [[ -d $fp16_sums ]]; then
+    cache_args+=(-v "$fp16_sums:$fp16_sums:ro")
 fi
 nvfp4kv_aot=${RUSTPORT_AOT_NVFP4KV:-$workspace/target/aot-nvfp4kv}
 if [[ -d $nvfp4kv_aot ]]; then

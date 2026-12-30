@@ -179,6 +179,7 @@ pub const KEYS: &[Key] = &[
     // Not in the reference.
     key("DASHBOARD", Used).switch().option(),
     key("NEW_KERNELS", Used).option(),
+    key("FP16_SUMS", Used).switch().option(),
     key("CUSTOM_ALL_REDUCE_MODE", Only("auto", NCCL)).option(),
     key("MM_IMAGE_LIMIT", Used).option(),
     key("MM_LIMIT_JSON", Used).option(),

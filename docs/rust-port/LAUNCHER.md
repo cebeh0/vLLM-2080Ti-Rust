@@ -145,7 +145,8 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `ENABLE_PROMPT_TOKENS_DETAILS` | cached tokens in the usage | `1` | option |
 | `DISABLE_LOG_STATS` | `1`: no lines with statistics in the log | `1`, in `safe` `0` | option |
 | `DASHBOARD` | `0`: without the status page at `/dashboard`; not in the reference | `1` | option |
-| `NEW_KERNELS` | `none`, `all` or names with commas between them: GPU kernels of the port in the place of the original's ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md)); not in the reference | `none` | option |
+| `NEW_KERNELS` | `all`, `none` or names with commas between them: GPU kernels of the port in the place of the original's ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md)). They are faster and round differently; `none` gives the original's answers bit for bit; not in the reference | `all` | option |
+| `FP16_SUMS` | Muse Glimmer: `1` adds up in FP16 in its matrix products. Prompts are read in about three quarters of the time, a little less exactly ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md), section 7); not in the reference | `0` | option |
 | `ENFORCE_EAGER` | `1` in `safe`, else `0`; another value is refused | as the mode has it | option |
 | `LOG_DIR` | the directory of the logs | `run-logs/` next to `profiles/` | option |
 | `START_TIMEOUT` | seconds until the server has to answer | `900` | option |

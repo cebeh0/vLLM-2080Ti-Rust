@@ -36,6 +36,8 @@ repeats itself (`docs/rust-port/FINDINGS-MUSE.md`, section 3).
 | c51 | `safe` (listed as `parity`) | none | 110 |
 | c52 | `safe` | DFlash2 | 138 |
 | c53 | `fast`, from the unchanged image | DFlash2 | 91 |
+| c54 | `fast`, with `VLLM_HUMMING_USE_F16_ACCUM=1`, from the unchanged image | DFlash2 | 91 |
+| c55 | as c54, from the ordered image | DFlash2 | 91 |
 
 The launcher gives the server the same command line in `fast`, `normal` and
 `aggressive`, so c50 stands for all three.
@@ -55,11 +57,14 @@ The launcher gives the server the same command line in `fast`, `normal` and
   `build.sh` therefore reports 77 differing kernels; what it builds then are byte
   by byte the 78 kernels of c53. Humming names their directories by another hash
   there, which the port does not use.
+- `humming-fp16-sums/`: the 78 Humming kernels of c55 with their tables, for
+  `--fp16-sums`. The recipe of c54, built in the ordered image, gives the same 78
+  cubins under other names.
 
 `kernels-aot/build.sh` builds from it 133 Triton variants (2026-12-28, 15 MB of
 cubins, 22 seconds with 5 processes): the 97 captured ones and 36 added ones. The
 two of `triton/own.jsonl` came later: the draft model's attention computed in
-16 parts and the kernel that adds these up, for `--new-kernels draft-attention`
+16 parts and the kernel that adds these up, for the port's own `draft-attention`
 (`docs/rust-port/FINDINGS-KERNELS.md`).
 The Humming kernels take as long and have 30 MB. All captured ones are
 byte-identical to those of the reference.

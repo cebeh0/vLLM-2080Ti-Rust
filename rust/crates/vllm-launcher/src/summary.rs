@@ -123,13 +123,16 @@ impl Settings {
                 or(&self.allowed_origins, "vLLM default"),
             ),
             ("Status page", on(self.dashboard, "/dashboard", "disabled")),
-            ("New GPU kernels", or(&self.new_kernels, "server default")),
+            ("New GPU kernels", or(&self.new_kernels, "all")),
+            ("Sums in FP16", on(self.fp16_sums, "1", "0")),
             ("Variables handed on", or(&variables.join(", "), "none")),
         ];
         let mut text = String::from("Launch summary:\n");
-        // Muse Glimmer has neither.
-        let of_qwen4 = ["PLE placement", "Mamba cache mode"];
-        let shown = |name: &str| family == Family::Qwen4 || !of_qwen4.contains(&name);
+        let of_the_other = match family {
+            Family::Qwen4 => &["Sums in FP16"][..],
+            Family::Muse => &["PLE placement", "Mamba cache mode"],
+        };
+        let shown = |name: &str| !of_the_other.contains(&name);
         for (name, value) in lines.into_iter().filter(|(name, _)| shown(name)) {
             let _ = writeln!(text, "  {:<21} {value}", format!("{name}:"));
         }

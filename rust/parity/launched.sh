@@ -9,8 +9,8 @@
 #
 # The settings are those that server.sh gives the reference's launcher, so both
 # launchers derive the rest from the same input. RUSTPORT_REF_DRAFT,
-# RUSTPORT_REF_MODE, RUSTPORT_PLE_PLACEMENT and RUSTPORT_NEW_KERNELS count here,
-# too.
+# RUSTPORT_REF_MODE, RUSTPORT_PLE_PLACEMENT, RUSTPORT_NEW_KERNELS (by default
+# none, as in port.sh) and RUSTPORT_FP16_SUMS count here, too.
 #
 #   RUSTPORT_LAUNCHER        the program (default: target/release/rustport-launcher)
 #   RUSTPORT_RUNTIME_IMAGE   the image, read by the launcher (default: its own)
@@ -27,8 +27,8 @@ launcher_args() {
   # Muse has no N-gram table.
   local -a ple=()
   [[ $ROUTE == muse ]] || ple=(--ple-placement "$RUSTPORT_PLE_PLACEMENT")
-  local -a new=()
-  [[ -z ${RUSTPORT_NEW_KERNELS:-} ]] || new=(--new-kernels "$RUSTPORT_NEW_KERNELS")
+  local -a new=(--new-kernels "${RUSTPORT_NEW_KERNELS:-none}")
+  [[ ${RUSTPORT_FP16_SUMS:-0} != 1 ]] || new+=(--fp16-sums)
   launcher_cmd=("${RUSTPORT_LAUNCHER:-$HERE/../target/release/rustport-launcher}"
     --non-interactive --model-dir "$MODEL" --profile "$PROFILE" --mode "${RUSTPORT_REF_MODE:-safe}"
     --gpu-devices 0,1 --tp-size "$PARITY_TP" --service-scope local --port 8000

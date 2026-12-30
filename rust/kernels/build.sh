@@ -9,7 +9,7 @@
 #   kernels/build.sh <out-dir>
 #
 # writes <out-dir>/own/<name>.cubin for every <name>.cu here. The server uses
-# them only with --new-kernels.
+# them unless --new-kernels none is given.
 #
 # Environment:
 #   RUSTPORT_IMAGE  reference image (default vllm-2080ti:0.3.5-post8-vllm0.34.0)

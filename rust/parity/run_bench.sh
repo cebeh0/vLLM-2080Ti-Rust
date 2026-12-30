@@ -33,6 +33,8 @@
 #   RUSTPORT_REF_DRAFT  1 runs the profile's DFlash2 draft
 #   RUSTPORT_NEW_KERNELS
 #                       the port's own GPU kernels to use, none, all or names
+#                       (default none; the server's own default is all)
+#   RUSTPORT_FP16_SUMS  1: Muse's matrix products add up in FP16
 #   RUSTPORT_ALLOW_TIGHT_KV
 #                       1 starts a route whose KV cache cannot hold all its
 #                       requests at full length, too (allow_tight_kv.sh)
@@ -132,9 +134,9 @@ fi
 [[ -n $PIDS ]] || { echo "found no process of the server" >&2; exit 6; }
 awk -v a="$start" -v b="$up" -v route="$ROUTE" -v side="$SIDE" -v mode="$MODE" \
   -v draft="${RUSTPORT_REF_DRAFT:-0}" -v cold="${RUSTPORT_COLD:-0}" -v pids="$PIDS" \
-  -v kernels="${RUSTPORT_NEW_KERNELS:-none}" \
-  'BEGIN { printf "{\"route\": \"%s\", \"side\": \"%s\", \"mode\": \"%s\", \"draft\": %s, \"kernels\": \"%s\", \"cold\": %s, \"health_s\": %.1f, \"processes\": %d}\n",
-           route, side, mode, draft, kernels, cold, b - a, gsub(/;/, "", pids) }' >"$OUT/bench.json"
+  -v kernels="${RUSTPORT_NEW_KERNELS:-none}" -v sums="${RUSTPORT_FP16_SUMS:-0}" \
+  'BEGIN { printf "{\"route\": \"%s\", \"side\": \"%s\", \"mode\": \"%s\", \"draft\": %s, \"kernels\": \"%s\", \"fp16_sums\": %s, \"cold\": %s, \"health_s\": %.1f, \"processes\": %d}\n",
+           route, side, mode, draft, kernels, sums, cold, b - a, gsub(/;/, "", pids) }' >"$OUT/bench.json"
 cat "$OUT/bench.json"
 
 RC=0

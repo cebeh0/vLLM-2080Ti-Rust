@@ -787,6 +787,7 @@ fn beside_the_recording() {
     // So are its GPU kernels.
     let settings = derive("2ti", &model, &[], &[]).unwrap();
     assert!(!flags(&settings.server_args()).contains_key("--new-kernels"));
+    assert!(settings.summary().contains("New GPU kernels:      all\n"));
     for list in ["none", "all", "expert-block,gated-delta-net"] {
         for (more, env) in [
             (&["--new-kernels", list][..], &[][..]),
@@ -837,6 +838,40 @@ fn beside_the_recording() {
         .filter_map(|p| p.split('=').next())
         .collect();
     assert_eq!(problems, ["MODE", "PORT", "GPU_UTIL"]);
+}
+
+/// Only Muse Glimmer has kernels that add up in FP16, and they are off.
+#[test]
+fn sums_in_fp16() {
+    let of = |family: Family, model: &str, draft: &str, more: &[&str]| {
+        let sets: Value = serde_json::from_str(&read(family, "cards.json")).unwrap();
+        let dir = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+        let (model, draft) = (dir(model), dir(draft));
+        let route = ROUTES.iter().find(|route| route.family == family).unwrap();
+        let args = ["--model-dir", &model, "--speculative-model", &draft];
+        let profile = ["--profile", route.profile];
+        let args = args.iter().chain(&profile).chain(more);
+        let options = Options::parse(args.map(|arg| (*arg).to_owned()), None).unwrap();
+        Settings::derive(&options, &golden(family), &cards(&sets["2ti"]), None)
+    };
+    let muse = ["RUSTPORT_MODEL_DIR_MUSE", "RUSTPORT_MODEL_DIR_MUSE_DRAFT"];
+    let qwen4 = ["RUSTPORT_MODEL_DIR", "RUSTPORT_MODEL_DIR_DRAFT"];
+    for (more, on) in [
+        (&[][..], false),
+        (&["--fp16-sums", "0"], false),
+        (&["--fp16-sums"], true),
+        (&["--set", "FP16_SUMS=1"], true),
+    ] {
+        let settings = of(Family::Muse, muse[0], muse[1], more).unwrap();
+        let given = settings.server_args().iter().any(|a| a == "--fp16-sums");
+        assert_eq!(given, on, "{more:?}");
+        let line = format!("  {:<21} {}\n", "Sums in FP16:", u8::from(on));
+        assert!(settings.summary().contains(&line), "{}", settings.summary());
+    }
+    let settings = of(Family::Qwen4, qwen4[0], qwen4[1], &["--fp16-sums", "0"]).unwrap();
+    assert!(!settings.summary().contains("Sums in FP16"));
+    let problems = of(Family::Qwen4, qwen4[0], qwen4[1], &["--fp16-sums"]).unwrap_err();
+    assert!(problems[0].contains("FP16_SUMS=1"), "{problems:?}");
 }
 
 /// Every profile the fork ships leads to its route or is refused.

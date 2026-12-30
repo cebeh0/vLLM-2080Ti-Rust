@@ -8,7 +8,8 @@
 # RUSTPORT_REF_DRAFT=1 gives the port the draft model of server.sh, too,
 # RUSTPORT_REF_MODE its mode and RUSTPORT_PLE_PLACEMENT the place of the N-gram
 # table, which Muse Glimmer does not have. RUSTPORT_NEW_KERNELS is the server's
-# --new-kernels, by default none.
+# --new-kernels, here by default none: only the original's kernels give its
+# numbers. RUSTPORT_FP16_SUMS=1 is its --fp16-sums.
 
 # What the launcher gives the reference for images (profiles with text and
 # images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
@@ -80,8 +81,9 @@ start_port() {
   fi
   # apply_mode of the launcher.
   [[ ${RUSTPORT_REF_MODE:-safe} == safe ]] || draft+=(--disable-log-stats)
-  [[ -z ${RUSTPORT_NEW_KERNELS:-} ]] || draft+=(--new-kernels "$RUSTPORT_NEW_KERNELS")
-  echo "port kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}") new=${RUSTPORT_NEW_KERNELS:-none}" >>"$out/env.txt"
+  draft+=(--new-kernels "${RUSTPORT_NEW_KERNELS:-none}")
+  [[ ${RUSTPORT_FP16_SUMS:-0} != 1 ]] || draft+=(--fp16-sums)
+  echo "port kernels=$(realpath "${RUSTPORT_SERVER_AOT:-$(aot_dir)}") new=${RUSTPORT_NEW_KERNELS:-none} fp16-sums=${RUSTPORT_FP16_SUMS:-0}" >>"$out/env.txt"
   # exec in port_cargo keeps the PID that of cargo-in-reference.sh, which
   # becomes docker run and hands SIGTERM on to the server.
   port_cargo run --release -p vllm-server --bin rustport-server -- \

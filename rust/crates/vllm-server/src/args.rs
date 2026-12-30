@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use vllm_core::DraftMetricsLevel;
 use vllm_media::load::Settings;
 use vllm_model::ngram::NgramRows;
-use vllm_model::NewKernels;
+use vllm_model::{ModelFamily, NewKernels};
 use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS};
 use vllm_runner::route::{Mode, Route};
 use vllm_text::parser::ParserConfig;
@@ -30,7 +30,7 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--mm-processor-kwargs JSON] [--skip-mm-profiling] [--allowed-media-domains DOMAIN...]
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
     [--engram-config JSON] [--disable-log-stats] [--allow-tight-kv] [--disable-dashboard]
-    [--new-kernels none|all|NAME,...]
+    [--new-kernels all|none|NAME,...] [--fp16-sums]
 ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
 does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
 The mode is MODE of the launcher, safe by default; the others need a speculative config.
@@ -41,10 +41,13 @@ the checkpoint, {\"cpu_offload\":true} loads it into RAM (about 19 GiB) before t
 Without it they come from the checkpoint; the reference would load the table.
 A route with more than one request at a time starts only if the KV cache holds all of them at
 full length, unless --allow-tight-kv is given.
-With --new-kernels, GPU kernels of this port take the place of the original's: draft-attention
-and decoder-layer (Muse), expert-block, hyper-connection, gated-delta-net and sparse-attention
-(Qwen4). Their cubins are in the directory own next to that of the Triton kernels. The answers
-are then no longer those of the original bit for bit.
+GPU kernels of this port take the place of the original's: draft-attention and decoder-layer
+(Muse), expert-block, hyper-connection, gated-delta-net and sparse-attention (Qwen4). They are
+faster and round differently; --new-kernels none gives the answers of the original bit for bit.
+Their cubins are in the directory own next to that of the Triton kernels.
+With --fp16-sums, the matrix products of Muse add up in FP16: a prompt is read in about three
+quarters of the time, a little less exactly. The kernels for it are in the directory
+humming-fp16-sums next to humming.
 The status page of the server and the cards is at /dashboard, unless --disable-dashboard is
 given.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT.
@@ -118,6 +121,14 @@ impl ServerArgs {
     /// Whether the route's kernels are there: an image may have those of some
     /// routes only.
     pub fn check_kernels(&self) -> Result<(), String> {
+        let own = self.files.own_kernels();
+        if self.files.new_kernels != NewKernels::NONE && !own.is_dir() {
+            return Err(format!(
+                "no kernels of this port: there is no directory {}. rust/kernels/build.sh builds \
+                 them, --new-kernels none (NEW_KERNELS=none) does without",
+                own.display()
+            ));
+        }
         for dir in [&self.files.triton_aot, &self.files.humming_aot] {
             if !dir.is_dir() {
                 return Err(format!(
@@ -181,7 +192,9 @@ struct Given {
     model: Option<String>,
     triton_aot: Option<String>,
     humming_aot: Option<String>,
-    new_kernels: NewKernels,
+    /// Without the option all of them.
+    new_kernels: Option<NewKernels>,
+    fp16_sums: bool,
     devices: Option<Vec<i32>>,
     host: String,
     port: Option<u16>,
@@ -218,6 +231,7 @@ impl Given {
             "--disable-log-stats" => self.disable_log_stats = true,
             "--allow-tight-kv" => self.allow_tight_kv = true,
             "--disable-dashboard" => self.disable_dashboard = true,
+            "--fp16-sums" => self.fp16_sums = true,
             _ => return false,
         }
         true
@@ -235,9 +249,8 @@ impl Given {
             "--triton-aot" => self.triton_aot = Some(first()?),
             "--humming-aot" => self.humming_aot = Some(first()?),
             "--new-kernels" => {
-                self.new_kernels = first()?
-                    .parse()
-                    .map_err(|e: vllm_sys::Error| e.to_string())?
+                let kernels = first()?.parse();
+                self.new_kernels = Some(kernels.map_err(|e: vllm_sys::Error| e.to_string())?);
             }
             "--devices" => {
                 let text = first()?;
@@ -341,7 +354,16 @@ impl Given {
             })
         };
         let triton_aot = kernels_in(self.triton_aot, "triton")?;
-        let humming_aot = kernels_in(self.humming_aot, "humming")?;
+        let mut humming_aot = PathBuf::from(kernels_in(self.humming_aot, "humming")?);
+        if self.fp16_sums {
+            if route.family != ModelFamily::Muse {
+                return Err(format!(
+                    "--fp16-sums is for Muse Glimmer, not for route {}",
+                    route.name
+                ));
+            }
+            humming_aot.set_file_name("humming-fp16-sums");
+        }
         let mut served_model_names = self.served_model_names;
         if served_model_names.is_empty() {
             served_model_names.push(model.clone());
@@ -378,8 +400,8 @@ impl Given {
             files: RouteFiles {
                 model_dir: PathBuf::from(&model),
                 triton_aot: triton_aot.into(),
-                humming_aot: humming_aot.into(),
-                new_kernels: self.new_kernels,
+                humming_aot,
+                new_kernels: self.new_kernels.unwrap_or(NewKernels::ALL),
             },
             devices,
             host: self.host,
@@ -636,6 +658,7 @@ mod tests {
         assert_eq!(args.long_prefill_token_threshold, 0);
         assert_eq!(args.draft, None);
         assert!(!args.disable_log_stats && !args.allow_tight_kv && args.dashboard);
+        assert_eq!(args.files.new_kernels, NewKernels::ALL);
         assert!(args.api_keys.is_empty());
         assert!(!args.parsers.reasoning && !args.parsers.tools);
         assert!(args.parsers.strict_tools);
@@ -799,11 +822,28 @@ mod tests {
     }
 
     #[test]
+    fn sums_in_fp16_are_a_directory_of_their_own() {
+        let env = [("RUSTPORT_MODEL_DIR", "/m"), ("RUSTPORT_KERNELS", "/k")];
+        let of = |line: &str| parse(line, &env).map(|args| args.files.humming_aot);
+        let muse = "--route muse --fp16-sums";
+        assert_eq!(of("--route muse"), Ok("/k/muse/humming".into()));
+        assert_eq!(of(muse), Ok("/k/muse/humming-fp16-sums".into()));
+        let beside = of(&format!("{muse} --humming-aot /h/humming"));
+        assert_eq!(beside, Ok("/h/humming-fp16-sums".into()));
+        assert!(of("--route fp8kv1x --fp16-sums").is_err());
+    }
+
+    #[test]
     fn a_route_without_kernels_is_named() {
         let here = env!("CARGO_MANIFEST_DIR");
-        let there = format!("{DIRS} --triton-aot {here}/src --humming-aot {here}/tests");
+        let there =
+            format!("{DIRS} --triton-aot {here}/src --humming-aot {here}/tests --new-kernels none");
         assert_eq!(parse(&there, &[]).unwrap().check_kernels(), Ok(()));
-        let part = format!("{DIRS} --triton-aot {here}/src --humming-aot {here}/none");
+        let own = parse(&there.replace(" --new-kernels none", ""), &[]).unwrap();
+        let refused = own.check_kernels().unwrap_err();
+        assert!(refused.starts_with("no kernels of this port"), "{refused}");
+        assert!(refused.contains("/own"), "{refused}");
+        let part = there.replace("/tests", "/none");
         let refused = parse(&part, &[]).unwrap().check_kernels().unwrap_err();
         assert!(refused.starts_with("no kernels of route "), "{refused}");
         assert!(refused.contains("/none"), "{refused}");

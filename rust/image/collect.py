@@ -138,7 +138,7 @@ def pack_kernels(path, routes, own):
         top = Path("/kernels", route)
         files = {
             file.relative_to(top): file
-            for part in ("humming", "triton")
+            for part in ("humming", "humming-fp16-sums", "triton")
             for file in (top / part).rglob("*")
             if file.is_file()
         }
@@ -246,7 +246,9 @@ rustport-server, the Rust port of vLLM 2080 Ti Definitive Edition
 The libraries and compiled kernels are those of the reference image
 vllm-2080ti:0.3.5-post8-vllm0.34.0 or were built with its compilers; the
 kernels of Muse Glimmer were built with those of v0.3.8 of the same project.
-Their licenses are in python/ and debian/, those of the Rust crates in rust/.
+The kernels in the directories own/ are this port's own, under Apache-2.0, too.
+The licenses of the libraries are in python/ and debian/, those of the Rust
+crates in rust/.
 NVIDIA's libraries are under NVIDIA's own terms: this image is for the machine
 it was built on and must not be published.
 """
