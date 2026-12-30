@@ -204,7 +204,8 @@ def commits(_):
             where = line[7:]
         elif line.startswith("+") and not line.startswith("+++"):
             for what, pattern in wiki.PRIVATE.items():
-                for found in pattern.finditer(line):
+                # Without the diff's own "+", which would make an address of a decorator.
+                for found in pattern.finditer(line[1:]):
                     if not PUBLIC_MAIL.fullmatch(found[0]):
                         problems.append(f"{where}: names {what}: {found[0]}")
     return problems
