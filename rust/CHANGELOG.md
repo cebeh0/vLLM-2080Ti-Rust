@@ -28,7 +28,7 @@ The first version. It runs on two RTX 2080 Ti with 22 GB and an NVLink bridge, a
 The counterpart is release v0.3.5-post8 for Qwen4, and v0.3.8 for Muse Glimmer and the two Qwen4 profiles with NVFP4 KV cache on 2 × 22 GB.
 
 - **The same answers:** with the original's kernels (`--new-kernels none`) bit for bit up to 2 048 tokens of context, above that within the original's own spread ([status of every profile](../docs/rust-port/STATUS.md)).
-- **Kernels of its own,** on by default: answers come 1.25 times as fast with Qwen4 and 1.26 times with Muse Glimmer. They round differently; the quality is the same in the [tests](../docs/rust-port/FINDINGS-KERNELS.md).
+- **Kernels of its own,** on by default: answers come 1.25 times as fast with Qwen4, 1.12 times with its NVFP4 KV cache, and 1.26 times with Muse Glimmer. They round differently; the quality is the same in the [tests](../docs/rust-port/FINDINGS-KERNELS.md).
 - **No Python at run time:** 0.4 to 0.5 ms of CPU time per token instead of 7 to 11, about 3.5 GiB of RAM instead of 9 to 10 (with the n-gram table of Qwen4 on disk), a start in 20 to 27 seconds instead of 80 to 96.
 
 ### Around it
@@ -39,5 +39,4 @@ The counterpart is release v0.3.5-post8 for Qwen4, and v0.3.8 for Muse Glimmer a
 
 ### Not in it
 
-- A measured speed of the two Qwen4 profiles with NVFP4 KV cache on 2 × 22 GB.
 - Four cards, MTP, TurboQuant, other models, enforced formats, video. More is under [limits](../.github/README.md#what-it-does-not-do).

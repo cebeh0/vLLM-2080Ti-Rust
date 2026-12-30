@@ -3,7 +3,7 @@
 
 # Findings on the profiles with NVFP4 KV cache for 2 × 22 GB
 
-weicj's v0.3.8 brought two profiles of Qwen4-35B-A3B that keep the KV cache in NVFP4 on two cards with 22 GB, contributed by @JohnieBraaf ([weicj/vLLM-2080Ti-Definitive#302](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302)): one request of 1 048 576 tokens (`dflash2-nvfp4kv-1x1M-text-image`, here `nvfp4kv1x`) or two of 524 288 (`dflash2-nvfp4kv-2x524K-text-image`, here `nvfp4kv2x`). The port had only the profile with NVFP4 KV for T10 cards, 1 × 208 896. As of 2026-12-30 both run in the port and are compared with v0.3.8: up to 2 048 tokens of context the answers are bitwise equal, above that they lie within the original's own spread. Their speed is not measured yet.
+weicj's v0.3.8 brought two profiles of Qwen4-35B-A3B that keep the KV cache in NVFP4 on two cards with 22 GB, contributed by @JohnieBraaf ([weicj/vLLM-2080Ti-Definitive#302](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302)): one request of 1 048 576 tokens (`dflash2-nvfp4kv-1x1M-text-image`, here `nvfp4kv1x`) or two of 524 288 (`dflash2-nvfp4kv-2x524K-text-image`, here `nvfp4kv2x`). The port had only the profile with NVFP4 KV for T10 cards, 1 × 208 896. As of 2026-12-30 both run in the port and are compared with v0.3.8: up to 2 048 tokens of context the answers are bitwise equal, above that they lie within the original's own spread. They read prompts as fast as the original and write their answers 1.12 times as fast (section 7).
 
 ## 1. The two releases
 
@@ -98,7 +98,44 @@ The port's own kernels round less often, so their answers are not bitwise equal 
 
 The tests of the four crates that this work changed (`vllm-core`, `vllm-launcher`, `vllm-server`, `vllm-runner`) pass, those with the cards included.
 
-## 7. What is open
+## 7. Speed at 260 W
 
-- **Speed.** None of these runs measures it. A measurement at 260 W on both sides, as for the other routes, is still to come; until then no document names a speed for these two profiles.
+Measured on 2026-12-30 with `run_bench.sh`, four rounds in changing order: the original (v0.3.8), the port with the original's kernels and with its own, the port through launcher and image. `fast`, drafts of 7 tokens, table of n-grams in RAM on every side. Medians, no failed request. How the other routes were measured in the same evening is in [FINDINGS-KERNELS](FINDINGS-KERNELS.md) §13.
+
+Tokens per second of the launcher's benchmark:
+
+| | | Original | Port, original's kernels | Port, new kernels | New kernels against the original |
+|---|---|---:|---:|---:|---:|
+| 1×1M | prefill 4K | 6,214 | 6,254 | 6,270 | 1.009 |
+| | decode 4K | 405.2 | 403.8 | 456.2 | **1.126** |
+| | prefill 32K | 5,996 | 6,018 | 6,014 | 1.003 |
+| | decode 32K | 391.9 | 390.0 | 439.1 | **1.120** |
+| 2×524K | prefill 4K | 6,180 | 6,322 | 6,279 | 1.016 |
+| | decode 4K | 408.6 | 406.0 | 459.1 | **1.123** |
+| | prefill 32K | 5,981 | 6,022 | 6,012 | 1.005 |
+| | decode 32K | 397.6 | 394.9 | 445.5 | **1.121** |
+
+The new kernels gain less than with an FP8 KV cache (1.25), as on the T10 profile (1.13): reading the NVFP4 cache takes a larger share of a step, and that is left to the original's kernels.
+
+| | Original | Port, new kernels | |
+|---|---:|---:|---:|
+| First token, prompt of 128 tokens, 1×1M / 2×524K | 94 / 92 ms | 35 / 35 ms | 0.38 |
+| First token after an image of 448 × 224 | 121 / 121 ms | 74 / 74 ms | 0.61 |
+| CPU time per token, 128 in, 2,048 out | 7.1 / 7.1 ms | 0.4 / 0.4 ms | 0.06 |
+| KV cache, tokens | 1,048,576 | 1,048,576 | 1.000 |
+| Memory of a card at its peak | 18,570 / 18,940 MiB | 17,931 / 18,326 MiB | 0.97 |
+
+**The RAM** is no fair comparison here. With the table of n-grams in it, the port's processes hold 22.7 GiB in every run, the original's 27.6 GiB in four of its eight. In the other four they hold 15.7 to 24.2 GiB, probably because the system had moved a part of them to the swap area; that was not recorded. The medians, 0.82 on 1×1M and 1.07 on 2×524K, therefore say little. The target of at most 1.0 counts as not met on 2×524K.
+
+**Two requests at a time on 2×524K,** output of both together in tokens per second:
+
+| | Original | Port, original's kernels | Port, new kernels | New kernels against the original |
+|---|---:|---:|---:|---:|
+| Prompts of 4,096 tokens, 128 out | 93.3 | 123.4 | 125.0 | **1.34** |
+| Short chats, 256 out | 273.8 | 288.3 | 312.0 | **1.14** |
+
+With two long prompts the port is ahead with the same kernels, too. The pace of long prompts (section 1) is the likely reason: beside a request that decodes, a prompt is read in pieces of 128 tokens, and such a short step costs the original about 58 ms more than the port, as the first token of a prompt of 128 tokens shows. That it is this and nothing else was not traced.
+
+## 8. What is open
+
 - **T10.** The profile for these cards, 1 × 208 896, stays compared with v0.3.5-post8.

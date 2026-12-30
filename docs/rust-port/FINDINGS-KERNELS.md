@@ -602,7 +602,7 @@ A decode step has 8 rows per request, and these kernels take up to 16. So with t
 | New kernels selected: the three tests within their limits | met, sections 5 and 6 |
 | The same request gives the same answer again, as before | met, section 9. Qwen4 above 2,048 tokens does not, as before |
 | Qwen4 1×1M `fast`, decode at least 1.15 × the port's before | met: 1.258 at 4K, 1.248 at 32K |
-| Muse Glimmer, first token after an image at most 0.8 of the original's time | **not met: 0.94.** The user accepted "not slower than the original" for the time being on 2026-12-29. Sums in FP16 reach 0.76 to 0.77 in the trace, but miss one limit of test 2 (section 7) |
+| Muse Glimmer, first token after an image at most 0.8 of the original's time | **not met: 0.94.** The user accepted "not slower than the original" for the time being on 2026-12-29. Sums in FP16 reach it, 0.72 in the benchmark (section 13), but miss one limit of test 2 (section 7) |
 | No shipped route slower in any mode | met, see 10.2 |
 | KV cache not smaller | met |
 | Every new kernel once under compute-sanitizer without a finding | met, section 8 |
@@ -655,7 +655,7 @@ The numbers of warps that are the fastest for 8 and 16 rows (section 5.3) are so
 | 3 | 24 | 25.4 ms | 22.6 ms | **1.13 ×** |
 | 4 | 32 | 30.0 ms | 26.5 ms | **1.13 ×** |
 
-Before this extension the last two rows had no gain. A benchmark at 260 W has not been run.
+Before this extension the last two rows had no gain. The benchmark is in section 13.
 
 ### 11.3 Probabilities (test 2)
 
@@ -705,7 +705,7 @@ The runtime image has these kernels since 2026-12-30 (section 12.3).
 
 ### 12.2 Sums in FP16 for Muse Glimmer
 
-`FP16_SUMS=1` (`--fp16-sums`) lets the server take the Humming kernels from the directory `humming-fp16-sums` next to `humming`. The launcher refuses it for Qwen4. It works together with the new kernels, and by itself. Time and quality are those of section 7: prompts in about three quarters of the time, one limit of test 2 missed narrowly, no loss in GSM8K. A benchmark at 260 W has not been run.
+`FP16_SUMS=1` (`--fp16-sums`) lets the server take the Humming kernels from the directory `humming-fp16-sums` next to `humming`. The launcher refuses it for Qwen4. It works together with the new kernels, and by itself. Time and quality are those of section 7: prompts in about three quarters of the time, one limit of test 2 missed narrowly, no loss in GSM8K. The benchmark is in section 13.
 
 **The recipe was captured again.** The run for section 7 (c54) had used the unchanged image of v0.3.8 and not the ordered one, which showed when its recipe was built from the repository: 77 of 78 kernels differed from the recorded ones. Run c55 captured them from the ordered image, and all 78 are now bitwise those of the original. The tests of section 7 stay valid: their kernels had been *built* in the ordered image already, and all 78 are the same byte by byte as those of c55, only under other names.
 
@@ -732,3 +732,46 @@ The runtime image has these kernels since 2026-12-30 (section 12.3).
 | Qwen4 3×300K with the new kernels, three at a time, the first 200 questions of GSM8K | 198 right |
 
 **All tests** with this code: 586 passed, none failed or left out (`vllm-model` 114, `vllm-runner` 121, `vllm-sys` 93, `vllm-server` and `vllm-launcher` 90, the other four crates 168). The replay tests against the original's recordings run with the original's kernels. Clippy and fmt are clean.
+
+## 13. Measured again: three and four requests, and sums in FP16
+
+What sections 7 and 11 knew from traces only, measured on 2026-12-30 with `run_bench.sh` at 260 W: 56 runs, four rounds in changing order, those of the port through launcher and image (`rustport:0.1.0` of that day), all in `fast` with drafts, the table of n-grams of Qwen4 in RAM. Medians, no failed request. The two profiles with NVFP4 KV cache were part of it, their numbers are in [FINDINGS-NVFP4KV](FINDINGS-NVFP4KV.md) §7.
+
+With DFlash2 the KV cache for four requests of full length does not fit, so 4×262K ran with `--allow-tight-kv`, which only the server has. The original does not start there.
+
+**Several requests at a time,** output of all together in tokens per second:
+
+| Route | At a time | | Original | Port, original's kernels | Port, new kernels | against the original's kernels | against the original |
+|---|---:|---|---:|---:|---:|---:|---:|
+| 3×300K | 3 | short chats, 256 out | 326.6 | 345.4 | 401.1 | **1.16** | **1.23** |
+| | | prompts of 4,096, 128 out | 154.3 | 154.9 | 159.7 | 1.03 | 1.03 |
+| 4×262K | 4 | short chats, 256 out | – | 396.0 | 440.3 | **1.11** | – |
+| | | prompts of 4,096, 128 out | – | 150.6 | 163.5 | 1.09 | – |
+
+Before the extension of section 11 the same chats gave 349.9 and 405.1 with the new kernels (section 10.2). With long prompts most of the time goes into reading them, where nothing has changed.
+
+**One request at a time,** tokens per second of the launcher's benchmark:
+
+| Route | | Original | Port, original's kernels | Port, new kernels | New kernels against the original |
+|---|---|---:|---:|---:|---:|
+| 3×300K | prefill 4K / 32K | 6,210 / 5,631 | 6,223 / 5,669 | 6,250 / 5,667 | 1.006 / 1.006 |
+| | decode 4K / 32K | 428.2 / 422.4 | 425.6 / 419.6 | 537.3 / 531.6 | **1.255 / 1.258** |
+| 4×262K | prefill 4K / 32K | – | 6,284 / 5,675 | 6,275 / 5,672 | – |
+| | decode 4K / 32K | – | 425.9 / 419.9 | 535.9 / 526.8 | – |
+
+On 3×300K the port holds more RAM than the original in the median, 22.7 against 13.9 GiB. The original's value runs from 8.8 to 25.6 GiB there, probably because a part of its processes was in the swap area ([FINDINGS-NVFP4KV](FINDINGS-NVFP4KV.md) §7). All other targets are reached on this route.
+
+**Muse Glimmer with sums in FP16,** new kernels in both columns of the port:
+
+| | Original | Port | Port, sums in FP16 | FP16 against the original |
+|---|---:|---:|---:|---:|
+| Prefill 4K | 1,600 | 1,601 | 2,219 | **1.387** |
+| Prefill 32K | 1,496 | 1,493 | 2,014 | **1.346** |
+| Decode 4K | 254.9 | 321.1 | 328.0 | 1.287 |
+| Decode 32K | 262.7 | 331.9 | 334.4 | 1.273 |
+| First token, prompt of 128 tokens | 92 ms | 88 ms | 64 ms | 0.70 |
+| First token, prompt of 4,096 tokens | 2,544 ms | 2,540 ms | 1,837 ms | 0.72 |
+| First token after an image of 448 × 224 | 369 ms | 344 ms | 264 ms | **0.72** |
+
+- **With sums in FP16 the first token after an image keeps the target of 0.8** that is missed without them (section 10.3). They stay an option for the reason in section 7: one limit of test 2.
+- The cards run slower with them, at 1,676 instead of 1,785 MHz, because at 260 W the power is what holds them back. It is still the faster way.

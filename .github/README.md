@@ -35,11 +35,13 @@ What the port has over the original, and what each model gains from it on two RT
 | | Start | 80 → **20 s** | 96 → **27 s** |
 | **Both together, in the other modes** ² | Answers in `safe`, tokens/s | 92 → **516** | 134 → **319** |
 | | Answers in `normal`, tokens/s | 296 → **484** | the same as `fast` |
+| **Both together, several requests at a time** | Three short chats on 3&nbsp;×&nbsp;300K, tokens/s of all | 327 → **401** (1.23&nbsp;×) | one request only |
 | **More room on the cards** | KV cache, tokens | 1.12M → **1.15M** | 2.51M → **2.56M** |
 | | In how many of the four modes a profile for several requests starts ³ | 2&nbsp;×&nbsp;524K: 0 → **2**<br>3&nbsp;×&nbsp;300K: 2 → **4** | one request only |
 | **Profile for these cards** | 1M tokens on 2 × 22 GB | both have one | **only the port** ⁴ |
 | **Answers that repeat** | Same request, same answer | both, up to 2 048 tokens | **only the port** |
-| **Sums in FP16**, an&nbsp;option&nbsp;⁵ | Time to read a prompt | not for this model | **about a quarter less** |
+| **Sums in FP16**, an&nbsp;option&nbsp;⁵ | Reading a prompt, tokens/s | not for this model | 1 600 → **2 219** (1.39&nbsp;×) |
+| | First token after an image | | 369 → **264 ms** |
 | **[Status page](#status-page)** | Speed and sensors in the browser | **yes** | **yes** |
 
 **What stays the same:** long prompts are read as quickly as by the original, and the [quality of the answers](#same-quality) is the same. What the original can do and the port cannot is under [limits](#what-it-does-not-do).
@@ -48,7 +50,7 @@ What the port has over the original, and what each model gains from it on two RT
 <sub>² The original's values are from an earlier measurement than the port's, see [all numbers](#all-numbers).</sub><br>
 <sub>³ With the draft model and an FP8 KV cache, on the test machine. 4 × 262K does not start on either side. With an NVFP4 KV cache 2 × 524K starts on both, in `fast`, the only mode it has.</sub><br>
 <sub>⁴ The original's 18 profiles for this model are for cards with 16 GB.</sub><br>
-<sub>⁵ `FP16_SUMS=1`, off by default because it computes a little less exactly. The value is from traced runs, not from the benchmark.</sub>
+<sub>⁵ `FP16_SUMS=1`, off by default because it computes a little less exactly.</sub>
 
 ## Speed
 
@@ -118,15 +120,41 @@ For Muse Glimmer `normal` and `aggressive` are the same as `fast`.
 
 The other profiles of Qwen4 in `fast`, decode after 4 096 / 32 768 tokens, one request at a time:
 
-| | Port, original's kernels | Port, new kernels |
-|---|---:|---:|
-| 2 × 524K | 423.5 / 416.3 | 534.3 / 521.3 |
-| 3 × 300K | 424.9 / 419.6 | 535.9 / 531.1 |
-| 4 × 262K | 425.2 / 419.5 | 535.8 / 530.9 |
-| INT4 weights, 1 × 420K | 470.6 / 465.0 | 559.4 / 551.4 |
-| NVFP4 KV cache, 1 × 208K | 408.9 / 399.1 | 462.8 / 450.4 |
+| | Original | Port, original's kernels | Port, new kernels |
+|---|---:|---:|---:|
+| 2 × 524K | does not start | 423.5 / 416.3 | 534.3 / 521.3 |
+| 3 × 300K | 428.2 / 422.4 | 425.6 / 419.6 | 537.3 / 531.6 |
+| 4 × 262K ⁶ | does not start | 425.9 / 419.9 | 535.9 / 526.8 |
+| NVFP4 KV cache, 1 × 1M | 405.2 / 391.9 | 403.8 / 390.0 | 456.2 / 439.1 |
+| NVFP4 KV cache, 2 × 524K | 408.6 / 397.6 | 406.0 / 394.9 | 459.1 / 445.5 |
+| NVFP4 KV cache, 1 × 208K | not in this measurement | 408.9 / 399.1 | 462.8 / 450.4 |
+| INT4 weights, 1 × 420K | not in this measurement | 470.6 / 465.0 | 559.4 / 551.4 |
 
-With several requests at a time the new kernels gain less: a step is 1.16 times as fast with two of them and 1.13 times with three or four, taken from traced runs.
+All of them read prompts about as quickly as 1 × 1M, and with an NVFP4 KV cache long ones a little quicker: 6 000 instead of 5 650 tokens per second.
+
+Several requests at a time, Qwen4 in `fast`, tokens per second of all together:
+
+| | | Original | Port, original's kernels | Port, new kernels |
+|---|---|---:|---:|---:|
+| 2 × 524K, NVFP4 KV cache | two short chats | 273.8 | 288.3 | **312.0** |
+| | two prompts of 4 096 tokens | 93.3 | 123.4 | **125.0** |
+| 3 × 300K | three short chats | 326.6 | 345.4 | **401.1** |
+| | three prompts of 4 096 tokens | 154.3 | 154.9 | **159.7** |
+| 4 × 262K ⁶ | four short chats | does not start | 396.0 | **440.3** |
+| | four prompts of 4 096 tokens | does not start | 150.6 | **163.5** |
+
+The new kernels gain less here than with one request, because a step has more to compute and the time to read the prompts stays the same.
+
+<sub>⁶ As a benchmark only: the port was told to start although four requests of full length do not fit into the memory. As shipped it does not start with the draft model, on either side.</sub>
+
+Muse Glimmer with sums in FP16 (`FP16_SUMS=1`), `fast`, new kernels:
+
+| | Original | Port | Port, sums in FP16 |
+|---|---:|---:|---:|
+| Prefill 4 096 / 32 768 tokens | 1 600 / 1 496 | 1 601 / 1 493 | **2 219 / 2 014** |
+| Decode after them | 254.9 / 262.7 | 321.1 / 331.9 | 328.0 / 334.4 |
+| First token, prompt of 4 096 tokens | 2 544 ms | 2 540 ms | **1 837 ms** |
+| First token after an image of 448 × 224 | 369 ms | 344 ms | **264 ms** |
 
 Around the kernels, `fast`, original / port:
 
@@ -142,11 +170,11 @@ Around the kernels, `fast`, original / port:
 
 - **Models:** the checkpoints [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI, with its table of n-grams in RAM where nothing else is said, and [Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) by Bzzimmy, each with its DFlash2 draft model, 7 draft tokens, FP8 KV cache, 1 × 1M profile. The two T10 profiles, INT4 and NVFP4 KV, ran on the same cards.
 - **Machine:** two RTX 2080 Ti with 22 GB and an NVLink bridge, 260 W per card, Ryzen 5 5600X, 64 GB RAM.
-- **Original:** release v0.3.5-post8 for Qwen4 and v0.3.8 for Muse Glimmer, on the same machine with the same prompts, in turns with the port.
+- **Original:** release v0.3.5-post8 for Qwen4 and v0.3.8 for Muse Glimmer and Qwen4's profiles with NVFP4 KV cache on 2 × 22 GB, on the same machine with the same prompts, in turns with the port.
 - **Text:** the launcher's benchmark, whose short text repeats. It shows what the cards can do and compares both sides; it does not predict the speed of a chat.
-- **Values:** the median of four runs per side in `fast` for the two large profiles and of two for everything else of the port; three to six runs in the earlier measurement, which the other modes of the original and Qwen4's start and RAM are from.
+- **Values:** the median of four runs per side in `fast`, and of two for the port's other modes, for 2 × 524K with FP8 KV cache, for 1 × 208K and for INT4; three to six runs in the earlier measurement, which the other modes of the original and Qwen4's start and RAM are from.
 
-Method and details: [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md) §10 and §11, for the earlier measurement [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §24 and [`FINDINGS-MUSE.md`](../docs/rust-port/FINDINGS-MUSE.md) §19.
+Method and details: [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md) §10, §11 and §13, for the earlier measurement [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §24 and [`FINDINGS-MUSE.md`](../docs/rust-port/FINDINGS-MUSE.md) §19.
 
 </details>
 
