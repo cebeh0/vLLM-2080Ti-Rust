@@ -58,13 +58,13 @@ The setup keeps its checkout in `~/rustport/vLLM-2080Ti-Rust`. Stop the server, 
 ```bash
 cd ~/rustport/vLLM-2080Ti-Rust
 rust/target/release/rustport-launcher --stop
-git pull
+git pull origin main
 rust/setup.sh
 ```
 
 It builds again what has changed and starts the server. The models stay as they are.
 
-That is the newest state. The versions, and how to install a certain one, are in the [changelog](../../../rust/CHANGELOG.md).
+That is the newest state. The versions, how to install a certain one and how to change to it are in the [changelog](../../../rust/CHANGELOG.md).
 
 ## Removing it
 

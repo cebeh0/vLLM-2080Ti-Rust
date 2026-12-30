@@ -35,7 +35,14 @@ has_runtime_set_up() { [[ -e $MACHINE/runtime ]]; }
 docker_is_snap() { [[ -e $MACHINE/snap ]]; }
 has_terminal() { [[ -n $ANSWER ]]; }
 ask() { if (( yes )); then printf '%s' "$2"; else printf '%s' "$ANSWER"; fi; }
+if [[ -n $ONLY_FETCHES ]]; then choose_model() { say "goes on"; exit 0; }; fi
 main "$@"
+"""
+
+# In the place of the stand-in, for the tests of what is fetched.
+REAL_GIT = """#!/usr/bin/env bash
+PATH=${PATH#*:}
+exec git "$@"
 """
 
 PROGRAMS = {
@@ -143,6 +150,7 @@ class Setup(unittest.TestCase):
             "FAILS": "",
             "NO_DRIVER": "",
             "RUSTPORT_REGROUPED": "",
+            "ONLY_FETCHES": "",
             **settings,
         }
         done = subprocess.run(
@@ -242,6 +250,71 @@ class Setup(unittest.TestCase):
         status, output, calls = self.run_setup("--yes", RUSTPORT_REGROUPED="1")
         self.assertEqual((status, calls), (1, []), output)
         self.assertIn("Log in again.", output)
+
+    def test_versions(self):
+        """A tag instead of the newest state, on a new and on an old installation."""
+        source, there = self.at / "source", self.at / "home" / "vLLM-2080Ti-Rust"
+        nobody = ["-c", "user.name=nobody", "-c", "user.email=nobody", "-c", "commit.gpgsign=false"]
+
+        def git(*arguments, at=source):
+            done = subprocess.run(
+                ["git", *nobody, *arguments], cwd=at, capture_output=True, text=True, check=True
+            )
+            return done.stdout.strip()
+
+        def commit(text):
+            (source / "rust" / "state").write_text(text)
+            git("add", ".")
+            git("commit", "-q", "-m", text)
+
+        def state():
+            return (there / "rust" / "state").read_text()
+
+        (source / "rust").mkdir(parents=True)
+        git("init", "-q", "-b", "main")
+        commit("first")
+        git("tag", "rust-v0.1.0")
+        commit("second")
+        git("tag", "-a", "-m", "with a text of its own", "rust-v0.2.0")
+        commit("newest")
+
+        self.machine(COMPLETE, "service", "session", "runtime")
+        (self.at / "bin" / "git").write_text(REAL_GIT, encoding="utf-8", newline="\n")
+
+        def fetches(branch):
+            settings = {"RUSTPORT_BRANCH": branch} if branch else {}
+            address = source.resolve().as_uri()
+            return self.run_setup(
+                "--yes", "--home", "home", ONLY_FETCHES="1", RUSTPORT_REPOSITORY=address, **settings
+            )[:2]
+
+        status, output = fetches("rust-v0.1.0")
+        self.assertEqual((status, state()), (0, "first"), output)
+        self.assertIn("goes on", output)
+        # The same line again, and the one without a version: what is there stays.
+        for branch in ("rust-v0.1.0", None):
+            status, output = fetches(branch)
+            self.assertEqual((status, state()), (0, "first"), output)
+
+        # Another version is not taken for the one that is there.
+        status, output = fetches("rust-v0.2.0")
+        self.assertEqual((status, state()), (1, "first"), output)
+        self.assertNotIn("goes on", output)
+        # What it says then, word for word.
+        command = next(line for line in output.splitlines() if line.startswith("  git fetch"))
+        for part in command.split("&&"):
+            git(*part.split()[1:], at=there)
+        status, output = fetches("rust-v0.2.0")
+        self.assertEqual((status, state()), (0, "second"), output)
+
+        # The documented way to the newest state, from a version and from main.
+        git("pull", "-q", "origin", "main", at=there)
+        self.assertEqual(state(), "newest")
+        shutil.rmtree(there, onerror=lambda remove, path, _: (os.chmod(path, 0o700), remove(path)))
+        fetches(None)
+        commit("newer still")
+        git("pull", "-q", "origin", "main", at=there)
+        self.assertEqual(state(), "newer still")
 
     def test_only_what_is_lacking(self):
         self.machine(COMPLETE, "service", "runtime")

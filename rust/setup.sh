@@ -340,8 +340,7 @@ Then run the same line again, it goes on from here."
 go_on_in_group() {
     local word line=
     open_log
-    find_checkout
-    [[ -e $repository ]] || step "Fetching the port into $repository" fetch_checkout
+    get_checkout
     for word in "$repository/rust/setup.sh" "$@"; do line+="'${word//\'/\'\\\'\'}' "; done
     say
     say "This session is not in the group docker yet. The setup goes on in it:"
@@ -358,6 +357,29 @@ find_checkout() {
         repository=$home/vLLM-2080Ti-Rust
     fi
 }
+
+# get_checkout: fetches the port, or takes what is there as it is. If a version
+# was asked for, that has to be it.
+get_checkout() {
+    find_checkout
+    if [[ ! -e $repository ]]; then
+        say
+        step "Fetching the port into $repository" fetch_checkout
+    elif [[ $BRANCH != main ]] && ! is_at "$BRANCH"; then
+        die "The port is in $repository already, but not as $BRANCH. Change it there, for a version with
+  git fetch --depth 1 origin tag $BRANCH && git checkout $BRANCH
+and start the setup again, or take another directory with --home."
+    fi
+}
+
+# is_at NAME: whether the checkout is at this tag or on this branch.
+is_at() {
+    local head
+    head=$(git -C "$repository" rev-parse -q --verify HEAD) || return 1
+    [[ $(git -C "$repository" symbolic-ref -q --short HEAD) == "$1" ||
+        $(git -C "$repository" rev-parse -q --verify "refs/tags/$1^{commit}") == "$head" ]]
+}
+
 fetch_checkout() {
     rm -rf "$repository.part" &&
         git clone --quiet --depth 1 --branch "$BRANCH" "$REPOSITORY" "$repository.part" &&
@@ -589,11 +611,7 @@ main() {
     (( ! regroup )) || go_on_in_group "${arguments[@]}"
 
     open_log
-    find_checkout
-    if [[ ! -e $repository ]]; then
-        say
-        step "Fetching the port into $repository" fetch_checkout
-    fi
+    get_checkout
 
     choose_model
     choose_directory "$model_dir" "$list" "The checkpoint of $name"
