@@ -252,7 +252,7 @@ So M1 makes the decode 1.06 times as fast at 4K and 32K. It saves 1.6 to 1.7 ms 
 
 1,307 of 1,319 answers are the same token by token. One question changes sides, in favor of M1. The others differ because another number of accepted drafts gives the text model steps of another size, which it rounds differently. Test 2 does not apply: M1 changes the drafts, not the probabilities of the text model.
 
-**Result:** M1 keeps all limits that apply to it and makes the decode faster. It stays behind `--new-kernels draft-attention` until the acceptance of this phase.
+**Result:** M1 keeps all limits that apply to it and makes the decode faster. It stayed behind `--new-kernels draft-attention` until the acceptance of this phase (section 12).
 
 ## 5. K1 to K6: the decode of Qwen4
 
@@ -349,7 +349,7 @@ K6 was the matrix product of the trial for the large products of GDN and QSA. Th
 
 492 of the answers are the same token by token.
 
-**Result:** K1 to K5 keep the limits of all three tests and make the decode faster. They stay behind `--new-kernels` until the acceptance of this phase.
+**Result:** K1 to K5 keep the limits of all three tests and make the decode faster. They stayed behind `--new-kernels` until the acceptance of this phase (section 12).
 
 ## 6. M2 and M3: a decoder layer of Muse Glimmer
 
@@ -445,11 +445,11 @@ That is closer to the original than its own variants are to each other (0.031 to
 
 808 of the answers are the same token by token.
 
-**Result:** M1 to M3 keep the limits of all three tests and make the decode faster. They stay behind `--new-kernels` until the acceptance of this phase.
+**Result:** M1 to M3 keep the limits of all three tests and make the decode faster. They stayed behind `--new-kernels` until the acceptance of this phase (section 12).
 
 ## 7. Muse Glimmer with sums in FP16
 
-Building block 4, the trial of the plan's proposal 6. It needs no new code: Humming, whose kernels compute the NVFP4 products of the original, has a switch for sums in FP16, `VLLM_HUMMING_USE_F16_ACCUM`. It is off in every recipe of the original. The set of kernels that the port generates with it is bitwise that of the original with its own switch, all 78 of them. Everything else is as before; M1 is off.
+Building block 4, the trial of the plan's proposal 6. It needs no new code: Humming, whose kernels compute the NVFP4 products of the original, has a switch for sums in FP16, `VLLM_HUMMING_USE_F16_ACCUM`. It is off in every recipe of the original. The set of kernels that the port generates with it is bitwise that of the original with its own switch, all 78 of them, if both use the ordered headers of FINDINGS-MUSE.md, section 3 (section 12.2). Everything else is as before; M1 is off.
 
 **Time,** traced runs, no benchmark, one request, `fast`, NVFP4 weights, FP8 KV, drafts of 7 tokens:
 
@@ -482,7 +482,7 @@ So this is the one change here that makes the prefill faster. The target for the
 
 **With M1 to M3** the decode steps no longer use these sums, except for the draft model. The gains add up: first token 0.72 to 0.73 of the original's time, after an image 266 to 270 instead of 352 ms (0.76 to 0.77), a decode step at 4K 23.3 instead of 28.8 ms.
 
-**Open:** whether they become the default for Muse Glimmer, an option or neither is the user's decision.
+**Decision,** by the user on 2026-12-30: an option, off by default (section 12.2).
 
 ## 8. Under compute-sanitizer
 
@@ -691,4 +691,44 @@ All 1,319 questions, `fast` with drafts:
 
 Both keep the limits: at most 1.0 percentage point worse, p at least 0.05.
 
-**Open:** the runtime image still holds the kernels for up to 16 rows.
+The runtime image has these kernels since 2026-12-30 (section 12.3).
+
+## 12. Acceptance, and the new defaults
+
+**The user accepted the phase on 2026-12-30,** with both recommendations: the new kernels become the default, sums in FP16 an option for Muse Glimmer.
+
+### 12.1 The new kernels are the default
+
+- `rustport-server` uses all kernels of the port unless `--new-kernels` says otherwise, on every route and in every mode. Without the directory `own` it ends at the start and says how to build it or do without.
+- `NEW_KERNELS=none` in the launcher goes back to the original's kernels, whose answers are bitwise those of before. The scripts in `parity/` ask for `none` unless told otherwise, so all comparisons with the reference stay what they were.
+- The launcher's summary names the kernels in use.
+
+### 12.2 Sums in FP16 for Muse Glimmer
+
+`FP16_SUMS=1` (`--fp16-sums`) lets the server take the Humming kernels from the directory `humming-fp16-sums` next to `humming`. The launcher refuses it for Qwen4. It works together with the new kernels, and by itself. Time and quality are those of section 7: prompts in about three quarters of the time, one limit of test 2 missed narrowly, no loss in GSM8K. A benchmark at 260 W has not been run.
+
+**The recipe was captured again.** The run for section 7 (c54) had used the unchanged image of v0.3.8 and not the ordered one, which showed when its recipe was built from the repository: 77 of 78 kernels differed from the recorded ones. Run c55 captured them from the ordered image, and all 78 are now bitwise those of the original. The tests of section 7 stay valid: their kernels had been *built* in the ordered image already, and all 78 are the same byte by byte as those of c55, only under other names.
+
+### 12.3 The image, and the last check
+
+`rustport:0.1.0` was built again on 2026-12-30 with this code: all 7 routes, the kernels for up to 32 rows, and `humming-fp16-sums` for Muse Glimmer. `check.py` found each of its 112,543 files as it should be.
+
+**Started as a user does,** with launcher and image, naming only model, draft model and profile:
+
+| | Kernels in the summary | Start and answer |
+|---|---|---|
+| Qwen4 1×1M | all | right |
+| the same with `NEW_KERNELS=none` | none | right |
+| Muse Glimmer | all, sums in FP16: 0 | right |
+| the same with `FP16_SUMS=1`, in `fast` and in `safe` | all, sums in FP16: 1 | right |
+
+**Compared,** through launcher and image in `fast` with drafts:
+
+| | Result |
+|---|---|
+| Qwen4 1×1M with `none` against the original's recording, 32 prompts up to 2,048 tokens | 8,532 of 8,532 tokens the same, bitwise, drafts too |
+| Muse Glimmer with `none` against the ordered original's recording, 50 prompts up to 256,155 tokens | 13,248 of 13,248 tokens the same, bitwise, drafts too |
+| Muse Glimmer with the new kernels and sums in FP16, two starts against each other, the same 50 prompts and 27 requests with images | all the same bit for bit |
+| Qwen4 3×300K with the new kernels, three at a time, the first 200 questions of GSM8K | 198 right |
+
+**All tests** with this code: 586 passed, none failed or left out (`vllm-model` 114, `vllm-runner` 121, `vllm-sys` 93, `vllm-server` and `vllm-launcher` 90, the other four crates 168). The replay tests against the original's recordings run with the original's kernels. Clippy and fmt are clean.

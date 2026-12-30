@@ -3,7 +3,7 @@
 
 # State of the Rust port per profile
 
-As of: 2026-12-29. Phase 7 is completed, and so is Phase 8, which added a second model. All six profiles of Qwen4 for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
+As of: 2026-12-30. Phases 7 to 9 are completed. Phase 8 added a second model, Phase 9 [new GPU kernels](#the-ports-own-gpu-kernels), which are the default since. **Everything on this page about equal answers applies to the original's kernels, `NEW_KERNELS=none`.** All six profiles of Qwen4 for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
 
 The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). The assignment named all documented routes; on 2026-12-19 the user chose this family first. The other 53 validated profiles of the tag (Inkling 2 Mini, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next) are not ported ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §20). The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
 
@@ -32,7 +32,23 @@ It rejects beam search and everything that would have to enforce a grammar with 
 
 **The status page** at `/dashboard` is an addition of the port. It shows speed, requests, KV cache and the sensors of cards and machine, tried on `fp8kv1x` in `fast`. An open page costs no measurable speed there ([FINDINGS-STATUS-PAGE](FINDINGS-STATUS-PAGE.md) §4).
 
+## The port's own GPU kernels
+
+Phase 9, accepted on 2026-12-30 ([PLAN-KERNELS](PLAN-KERNELS.md), [FINDINGS-KERNELS](FINDINGS-KERNELS.md)). Since then the port writes its answers with kernels of its own, on every profile for two cards and in every mode. Prompts are still read with the original's.
+
+| | |
+|---|---|
+| Speed | decode in `fast` against the reference: Qwen4 1×1M 1.25 and 1.24 times as fast (4 096/128, 32 768/512), Muse Glimmer 1.26 times. Prefill as before. Against the port with the original's kernels no profile is slower in any mode (§10) |
+| Several requests | a decode step with two requests 1.16 times as fast, with three or four 1.13 times. From traced runs, no benchmark (§11) |
+| Answers | not bitwise equal to the reference, because the kernels round less often. Three tests with limits fixed beforehand: the kernels alone against FP64, the probabilities of recorded texts, GSM8K. All limits kept on 1×1M, 3×300K and 4×262K and with Muse Glimmer (§5, §6, §11); with four requests at a time one of them only in the second, larger set of texts, in the first it was missed by 0.0002. On 2×524K the probabilities and 200 questions, on INT4 and NVFP4-KV only 200 questions (§9, §11) |
+| The same request again | as before: Muse Glimmer always the same answer, Qwen4 up to 2 048 tokens (§9) |
+| Back to the original's | `NEW_KERNELS=none`. Then everything below applies as measured |
+| `FP16_SUMS=1`, Muse Glimmer only | an option, off by default: prompts in about three quarters of the time (traced runs). Misses the limit of one test narrowly, no loss shows in GSM8K (§7, §12) |
+
 ## Speed
+
+**The tables of this section were measured with the original's kernels.** With the new ones see [above](#the-ports-own-gpu-kernels).
+
 
 The launcher's benchmark on 2 × 2080 Ti at 260 W, one request at a time, with DFlash2 as shipped, `GPU_UTIL` as in the profile (INT4 0.95 instead of 0.9685), `PLE_PLACEMENT=ssd` on both sides. Median of six runs per side, measured alternately, in tokens/s as prefill / decode ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24, which also has latency, several requests at once, startup and memory). The benchmark's prompts repeat a short text, and the target model accepts nearly every draft: 512 tokens take 64 to 67 steps of at most 8 tokens. Decode in real tasks is clearly lower on both sides, because fewer drafts are accepted ([BASELINE](BASELINE.md)):
 
