@@ -35,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/s
 - **It asks for the model and its two directories.** Without a directory it downloads the checkpoint. Then it shows what it will download and how much disk that needs, and asks once more.
 - **Everything of its own goes into `~/rustport`** (`--home` for another place), apart from the Docker images: the repository, Rust and CMake, the kernels, the models. The images are the original's, which weicj publishes, and the port's own.
 - **What it downloads for the port has a fixed version and a checksum:** the original's image by its digest, Rust, CMake, the packages of `Cargo.lock` and every file of the models ([`models/`](models/)).
-- **Another run goes on where the last one stopped.** What is there is left alone, half a file is continued. With another `--model` it adds that model. To update, `git pull` in the checkout and run it again.
+- **Another run goes on where the last one stopped.** What is there is left alone, half a file is continued. With another `--model` it adds that model. To update, `git pull origin main` in the checkout and run it again. A certain version is installed as the [changelog](CHANGELOG.md) says.
 - `--yes` asks nothing and takes the defaults, `--help` shows the other options.
 
 ## Quick start
@@ -275,7 +275,7 @@ python3 rust/scripts/wiki.py push     # check.py --push, push HEAD to main, publ
 1. The section in [`CHANGELOG.md`](CHANGELOG.md) and the version in `Cargo.toml`; `check.py` wants both to agree.
 2. The foreign packages against the list of known vulnerabilities, `cargo audit`.
 3. All tests with the cards, then `main` as above.
-4. On GitHub a release with the tag `rust-v` and the version on this commit, its text is the section of the changelog. Nothing is attached: the runtime image holds NVIDIA's libraries. The original's workflow `publish-image.yml` runs on every release and has to be disabled in the Actions tab before.
+4. On GitHub a release with the tag `rust-v` and the version on this commit, its text is the section of the changelog, as `scripts/wiki.py release` prints it. Nothing is attached: the runtime image holds NVIDIA's libraries. The original's workflow `publish-image.yml` runs on every release and has to be disabled in the Actions tab before.
 
 ## Test data
 

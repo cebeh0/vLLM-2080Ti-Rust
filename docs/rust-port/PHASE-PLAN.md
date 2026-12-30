@@ -182,6 +182,8 @@ Not tried: a machine without Docker images (the whole 10 GB), the download of a 
 
 The first try found an error that the pretended machines had not: Ubuntu's own package lists mention `docker-ce` without having it, so the setup took Docker's source for known and left it out. It now asks for a version that can be installed, and a test covers it.
 
+**Found while preparing version 0.1.0:** with an installation already there, the setup went on with it even if another version was asked for, and said nothing. It now stops and names the commands that change the version. After the installation of a version the documented `git pull` failed as well; `git pull origin main` works in both cases. A test does all of this with a real repository.
+
 **Not tried: the driver on a newly installed machine, with the reboot.** The container shares the kernel of the test machine and its Docker service, so starting Docker for the first time is not tried either. Ubuntu recommends driver 620 for the cards today; its installation was only simulated, and the port has not run with it.
 
 ### Later – the wiki
@@ -285,6 +287,7 @@ On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustor
   - **Licenses:** all are permissive: MIT, Apache-2.0, BSD, ISC, Zlib, Unlicense or Unicode-3.0, often to choose from. None demands that the port's own code gets another license. The runtime image holds the texts of all 74.
   - **Newer versions** of the same series exist for ten packages. None of them fixes a known vulnerability, so nothing was updated.
   - **Not covered:** errors nobody has reported yet, and everything that is no Rust package, above all libtorch, NVIDIA's libraries and the system libraries in the runtime image. The check counts for this day; it has to be repeated before a release and when `Cargo.lock` changes.
+  - **Repeated on 2026-12-30 for version 0.1.0,** with the database of that evening (1,712 entries): no known vulnerability, no warning, nothing withdrawn, all checksums as in the index. `Cargo.lock` holds the same 94 packages.
 - **Done on 2026-12-30:** a check on GitHub for formatting and the tests that need neither cards nor models ([`check.py`](../../rust/scripts/check.py)). It also runs before every push to `main`. On GitHub it starts working when the user turns Actions on.
 - **Missing, proposed:**
   1. random and damaged input for everything that reads foreign data: chat and tool parsers, JSON, image formats, the HTTP client. Until now they are compared with recordings of the reference;

@@ -5,18 +5,30 @@
 
 The versions of the port, newest first. [`CHANGELOG.md`](../CHANGELOG.md) in the root is that of the original, whose tags are `v…`; the tags of the port are `rust-v…`. The branch `main` can be ahead of the newest version.
 
-To install a certain version instead of the newest state, put its tag into both places:
+To install a certain version instead of the newest state, name its tag in the first line:
 
 ```bash
 TAG=rust-v0.1.0
 curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/$TAG/rust/setup.sh | RUSTPORT_BRANCH=$TAG bash
 ```
 
+An installation that is there already changes to another version like this, with the tag in the first line again:
+
+```bash
+TAG=rust-v0.1.0
+cd ~/rustport/vLLM-2080Ti-Rust
+rust/target/release/rustport-launcher --stop
+git fetch --depth 1 origin tag $TAG && git checkout $TAG
+rust/setup.sh
+```
+
 There is no ready-made image to download: it would contain NVIDIA's CUDA libraries.
 
 ## 0.1.0
 
-The first version. It runs on two RTX 2080 Ti with 22 GB and an NVLink bridge, and on nothing else. The numbers are from the test machine at 260 W per card, both sides in `fast` with the draft model; conditions and all values are in the [README](../.github/README.md#speed).
+The first version of a port of [vLLM 2080 Ti Definitive Edition](https://github.com/weicj/vLLM-2080Ti-Definitive) by [weicj](https://github.com/weicj), "the original" below, which is based on [vLLM](https://github.com/vllm-project/vllm). Like both it is under the Apache License 2.0. It is an independent project: neither weicj nor the vLLM project maintains or supports it.
+
+It runs on two RTX 2080 Ti with 22 GB and an NVLink bridge, and on nothing else. The numbers are from the test machine at 260 W per card, both sides in `fast` with the draft model; conditions and all values are in the [README](../.github/README.md#speed).
 
 ### Models
 
@@ -27,9 +39,11 @@ The first version. It runs on two RTX 2080 Ti with 22 GB and an NVLink bridge, a
 
 The counterpart is release v0.3.5-post8 for Qwen4, and v0.3.8 for Muse Glimmer and the two Qwen4 profiles with NVFP4 KV cache on 2 × 22 GB.
 
-- **The same answers:** with the original's kernels (`--new-kernels none`) bit for bit up to 2 048 tokens of context, above that within the original's own spread ([status of every profile](../docs/rust-port/STATUS.md)).
+- **The same answers with the original's kernels** (`NEW_KERNELS=none`): with Qwen4 and NVFP4 weights bit for bit up to 2 048 tokens of context; above that, and with INT4 weights, within the original's own spread. With Muse Glimmer the original does not repeat itself; the port does, and gives the same tokens as the original with one more of its own patches ([status of every profile](../docs/rust-port/STATUS.md)).
 - **Kernels of its own,** on by default: answers come 1.25 times as fast with Qwen4, 1.12 times with its NVFP4 KV cache, and 1.26 times with Muse Glimmer. They round differently; the quality is the same in the [tests](../docs/rust-port/FINDINGS-KERNELS.md).
-- **No Python at run time:** 0.4 to 0.5 ms of CPU time per token instead of 7 to 11, about 3.5 GiB of RAM instead of 9 to 10 (with the n-gram table of Qwen4 on disk), a start in 20 to 27 seconds instead of 80 to 96.
+- **Several requests at a time:** three short chats on 3 × 300K come 1.23 times as fast, all together.
+- **Sums in FP16, an option for Muse Glimmer** (`FP16_SUMS=1`): prompts are read 1.39 times as fast. It is off by default, because it computes a little less exactly.
+- **No Python at run time:** 0.4 to 0.5 ms of CPU time per token instead of 7 to 11, about 3.5 GiB of RAM instead of 9 to 10 (with the n-gram table of Qwen4 on disk), a start in 20 to 27 seconds instead of 80 to 96, with a warm page cache.
 
 ### Around it
 
