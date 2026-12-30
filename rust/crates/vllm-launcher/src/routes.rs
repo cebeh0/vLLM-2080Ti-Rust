@@ -28,7 +28,7 @@ pub struct Route {
 const FP8_KV_1X: Route = Route {
     name: "fp8kv1x",
     family: Family::Qwen4,
-    profile: "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env",
+    profile: "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env",
     model_variant: "nvfp4",
     quantization: "modelopt_mixed",
     kv_cache_dtype: "fp8",
@@ -42,7 +42,7 @@ pub const ROUTES: [Route; 7] = [
     FP8_KV_1X,
     Route {
         name: "fp8kv2x",
-        profile: "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image.env",
+        profile: "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image.env",
         max_model_len: 524_288,
         max_num_seqs: 2,
         limits: "on 2 x 2080 Ti only in safe and fast: else the KV cache is too small",
@@ -50,14 +50,14 @@ pub const ROUTES: [Route; 7] = [
     },
     Route {
         name: "fp8kv3x",
-        profile: "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image.env",
+        profile: "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-3x300K-text-image.env",
         max_model_len: 300_000,
         max_num_seqs: 3,
         ..FP8_KV_1X
     },
     Route {
         name: "fp8kv4x",
-        profile: "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image.env",
+        profile: "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image.env",
         max_model_len: 262_144,
         max_num_seqs: 4,
         limits: "not on 2 x 2080 Ti: the KV cache is too small",
@@ -65,7 +65,7 @@ pub const ROUTES: [Route; 7] = [
     },
     Route {
         name: "int4align",
-        profile: "2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image.env",
+        profile: "qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image.env",
         model_variant: "w4a16",
         quantization: "compressed-tensors",
         max_model_len: 420_000,
@@ -73,7 +73,7 @@ pub const ROUTES: [Route; 7] = [
     },
     Route {
         name: "nvfp4kv",
-        profile: "2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image.env",
+        profile: "qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image.env",
         kv_cache_dtype: "nvfp4",
         max_model_len: 208_896,
         max_batched_tokens: 2048,

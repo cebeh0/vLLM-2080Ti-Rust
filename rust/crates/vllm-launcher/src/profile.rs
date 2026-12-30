@@ -12,8 +12,11 @@ use std::path::{Path, PathBuf};
 
 use crate::keys;
 
-/// Profiles that were renamed; scripts still use the old names.
-const RENAMED: [(&str, &str); 3] = [
+/// Profiles of the port's routes that were renamed, in the order of the
+/// releases; scripts still use the old names. Since v0.3.8 the reference sorts
+/// its profiles by model and no longer by cards
+/// (`translate_legacy_profile_relative`).
+const RENAMED: [(&str, &str); 9] = [
     (
         "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x500K-text-image",
         "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image",
@@ -26,18 +29,51 @@ const RENAMED: [(&str, &str); 3] = [
         "2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x426K-text-image",
         "2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image",
     ),
+    (
+        "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image",
+        "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image",
+    ),
+    (
+        "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image",
+        "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image",
+    ),
+    (
+        "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image",
+        "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-3x300K-text-image",
+    ),
+    (
+        "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image",
+        "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image",
+    ),
+    (
+        "2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image",
+        "qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image",
+    ),
+    (
+        "2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image",
+        "qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image",
+    ),
 ];
 
-/// The file of `PROFILE` below one of `dirs`, with or without `.env`.
-pub fn resolve(dirs: &[PathBuf], name: &str) -> Result<PathBuf, String> {
+/// This name of a profile and the later ones, without `.env`.
+fn names(name: &str) -> impl Iterator<Item = &str> {
     let bare = name.strip_suffix(".env").unwrap_or(name);
-    let renamed = RENAMED.iter().find(|(old, _)| *old == bare);
-    let candidates = [
-        Some(name.to_owned()),
-        Some(format!("{bare}.env")),
-        renamed.map(|(_, new)| format!("{new}.env")),
-    ];
-    let candidates: Vec<String> = candidates.into_iter().flatten().collect();
+    std::iter::successors(Some(bare), |name| {
+        let renamed = RENAMED.iter().find(|(old, _)| old == name);
+        renamed.map(|(_, new)| *new)
+    })
+}
+
+/// The name a profile has today, without `.env`.
+pub fn today(name: &str) -> &str {
+    names(name).last().unwrap_or(name)
+}
+
+/// The file of `PROFILE` below one of `dirs`, with or without `.env`. They may
+/// be those of an older release.
+pub fn resolve(dirs: &[PathBuf], name: &str) -> Result<PathBuf, String> {
+    let later = names(name).map(|name| format!("{name}.env"));
+    let candidates: Vec<String> = std::iter::once(name.to_owned()).chain(later).collect();
     let mut files = dirs
         .iter()
         .flat_map(|dir| candidates.iter().map(move |name| dir.join(name)));
@@ -93,4 +129,25 @@ fn unquote(value: &str) -> String {
         value = value.strip_suffix(quote).unwrap_or(value);
     }
     value.to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::ROUTES;
+
+    #[test]
+    fn old_names_lead_to_the_profiles_of_today() {
+        let dirs = [PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../profiles")];
+        for (old, _) in RENAMED {
+            let new = today(old);
+            let of_today = format!("{new}.env");
+            let file = dirs[0].join(&of_today);
+            for name in [old, &format!("{old}.env"), new, &of_today] {
+                assert_eq!(today(name), new);
+                assert_eq!(resolve(&dirs, name).as_ref(), Ok(&file));
+            }
+            assert!(ROUTES.iter().any(|r| r.profile == of_today), "{new}");
+        }
+    }
 }

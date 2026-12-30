@@ -172,7 +172,16 @@ Not tried: a machine without Docker images (the whole 10 GB), the download of a 
 
 ### Later – new releases of the original
 
-Proposed on 2026-12-28, not decided. Every new release of weicj's fork is looked through for what concerns the port's models: kernels, bug fixes, new models. Only that is taken over, and compared with the original again. Agreed so far is that v0.3.8, the reference for Muse Glimmer, comes into the fork's `main` after this phase. Open is a step of its own that moves Qwen4 from v0.3.5-post8 to v0.3.8.
+**v0.3.8 is merged** since 2026-12-30, 263 commits without a conflict; every file of the original is unchanged. The port changed only where the release moved something:
+
+- **Profiles** are sorted by model and no longer by cards. The six of Qwen4 the port has kernels for are the same byte for byte. The port uses the new names, and the launcher still takes the old ones, as the original's does.
+- **Kernel sources** of Qwen4 are now in `docker/sm75/runtime/qwen4`, also the same byte for byte.
+
+Checked on the test machine the same day: the kernels of the moved recipe `fp8kv1x` came out identical (305 of 305), all tests that touch the changed code pass (server and launcher, `vllm-sys`, the draft and multi-request tests of `vllm-runner`, the four crates for the CPU), the new runtime image starts Qwen4 under its new and its old profile name and Muse Glimmer, and with `NEW_KERNELS=none` it gives the original's 8 532 tokens of the 32 short prompts bit for bit. The tests of `vllm-model` and the long ones of `vllm-runner` were not repeated, because nothing they run on has changed.
+
+The reference of Qwen4 stays v0.3.5-post8. New in the release and not in the port, as far as it concerns its models: two profiles of Qwen4 with NVFP4 KV cache for 2 × 22 GB (1×1M and 2×524K), activation steering, and for Muse Glimmer the kernels for INT4 weights, `VLLM_DFLASH_PREP_SEQ_LENS` and `VLLM_SWA_NEXT_TURN_RETENTION`.
+
+How further releases are handled was proposed on 2026-12-28 and is not decided. Every new release of weicj's fork is looked through for what concerns the port's models: kernels, bug fixes, new models. Only that is taken over, and compared with the original again. Open is a step of its own that moves Qwen4 from v0.3.5-post8 to v0.3.8.
 
 ### Phase 9 – new GPU kernels
 

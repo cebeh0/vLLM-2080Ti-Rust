@@ -142,7 +142,7 @@ impl<R: BufRead, W: Write> Dialog<R, W> {
         }
         let choices: Vec<String> = routes.iter().map(|r| described(r, drafts)).collect();
         let named = given(options, "PROFILE");
-        let named = named.strip_suffix(".env").unwrap_or(&named);
+        let named = profile::today(&named);
         let is_named = |route: &&Route| route.profile.strip_suffix(".env") == Some(named);
         let default = routes.iter().position(is_named).unwrap_or(0);
         let route = routes[self.choose("Profile", &choices, default)?];
@@ -263,7 +263,10 @@ mod tests {
         assert!(screen.contains("other: not a checkpoint"), "{screen}");
         assert!(screen.contains("nvfp4: not a DFlash2"), "{screen}");
         // INT4 needs another checkpoint.
-        assert!(screen.contains("5) 2xT10/qwen4-35b-a3b/nvfp4"), "{screen}");
+        assert!(
+            screen.contains("5) qwen4-35b-a3b/nvfp4_w4a16/2x16G"),
+            "{screen}"
+        );
         assert!(!screen.contains("int4"), "{screen}");
         assert!(!screen.contains("6) "), "{screen}");
         assert!(screen.contains("not on 2 x 2080 Ti"), "{screen}");

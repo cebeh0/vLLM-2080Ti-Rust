@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 use vllm_launcher::checkpoint::Family;
 use vllm_launcher::keys::{Rule, KEYS};
-use vllm_launcher::profile::resolve;
+use vllm_launcher::profile::{resolve, today};
 use vllm_launcher::routes::{of, Route, ROUTES};
 use vllm_launcher::settings::{home, profile_dirs, NEW_KERNELS};
 use vllm_launcher::{table, Cards, Options, Settings};
@@ -171,6 +171,11 @@ fn golden(family: Family) -> PathBuf {
     let base = std::env::var_os("RUSTPORT_GOLDEN_DIR");
     let base = base.expect("RUSTPORT_GOLDEN_DIR (run through scripts/cargo-in-reference.sh)");
     PathBuf::from(base).join(run_of(family)).join("out")
+}
+
+/// The recordings have the profiles under the names of v0.3.5-post8.
+fn repository() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..")
 }
 
 fn text(value: &Value) -> &str {
@@ -727,7 +732,7 @@ fn beside_the_recording() {
             .chain(more);
         let env = env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
         let options = Options::parse(args.map(|arg| (*arg).to_owned()), env).unwrap();
-        Settings::derive(&options, &golden(Family::Qwen4), &cards(&sets[set]), None)
+        Settings::derive(&options, &repository(), &cards(&sets[set]), None)
     };
     let derive = |set: &str, model: &str, more: &[&str], env: &[(&str, &str)]| {
         derive_on(&sets, set, model, more, env)
@@ -852,7 +857,7 @@ fn sums_in_fp16() {
         let profile = ["--profile", route.profile];
         let args = args.iter().chain(&profile).chain(more);
         let options = Options::parse(args.map(|arg| (*arg).to_owned()), None).unwrap();
-        Settings::derive(&options, &golden(family), &cards(&sets["2ti"]), None)
+        Settings::derive(&options, &repository(), &cards(&sets["2ti"]), None)
     };
     let muse = ["RUSTPORT_MODEL_DIR_MUSE", "RUSTPORT_MODEL_DIR_MUSE_DRAFT"];
     let qwen4 = ["RUSTPORT_MODEL_DIR", "RUSTPORT_MODEL_DIR_DRAFT"];
@@ -877,8 +882,8 @@ fn sums_in_fp16() {
 /// Every profile the fork ships leads to its route or is refused.
 #[test]
 fn profiles() {
-    let fork = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../profiles");
-    let own = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let fork = repository().join("profiles");
+    let own = repository().join("rust/profiles");
     let model = PathBuf::from(std::env::var_os("RUSTPORT_MODEL_DIR").expect("RUSTPORT_MODEL_DIR"));
     let int4 = std::env::var("RUSTPORT_MODEL_DIR_INT4").expect("RUSTPORT_MODEL_DIR_INT4");
     let draft = std::env::var("RUSTPORT_MODEL_DIR_DRAFT").expect("RUSTPORT_MODEL_DIR_DRAFT");
@@ -891,7 +896,7 @@ fn profiles() {
     let of_qwen4 = Some(Family::Qwen4);
     for (dir, count, family) in [
         (golden, 76, of_qwen4),
-        (fork, 82, of_qwen4),
+        (fork, 121, of_qwen4),
         (own, 1, Some(Family::Muse)),
     ] {
         let mut files = Vec::new();
@@ -912,7 +917,7 @@ fn profiles() {
             let name = file.strip_prefix(&dir).unwrap().to_str().unwrap();
             let (model, draft) = match family {
                 Some(Family::Muse) => (muse.as_str(), &muse_draft),
-                _ if name.contains("/int4/") => (int4.as_str(), &draft),
+                _ if name.contains("/int4") => (int4.as_str(), &draft),
                 _ => (model.to_str().unwrap(), &draft),
             };
             let args = [
@@ -925,7 +930,7 @@ fn profiles() {
             let options = Options::parse(args, []).unwrap();
             match Settings::derive(&options, Path::new(""), &cards, None) {
                 Ok(settings) => {
-                    assert_eq!(settings.route.profile, name);
+                    assert_eq!(settings.route.profile, format!("{}.env", today(name)));
                     found.insert(settings.route.name);
                 }
                 Err(problems) => println!("{name}: {}", problems[0].lines().next().unwrap()),

@@ -103,7 +103,7 @@ gpus=${RUSTPORT_GPUS:-all}
 jobs=${RUSTPORT_JOBS:-8}
 workspace=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 # The repository root is mounted as well: vllm-sys builds the fork's
-# docker/sm75/qwen4 sources.
+# docker/sm75/runtime/qwen4 sources.
 repo=$(cd "$workspace/.." && pwd)
 
 reference_cache=${RUSTPORT_REFERENCE_CACHE:-/opt/ki-server/vLLM-2080Ti-Definitive-0.3.5-post8/.cache/vllm-docker-cu130-0.34.0}

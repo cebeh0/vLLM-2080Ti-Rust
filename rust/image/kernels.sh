@@ -24,12 +24,12 @@ aot=$(cd "$(dirname "$0")/../kernels-aot" && pwd)
 kernels=${1:-$HOME/rustport/kernels}
 # As in vllm-launcher/src/routes.rs.
 routes=(
-    fp8kv1x=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image
-    fp8kv2x=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image
-    fp8kv3x=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image
-    fp8kv4x=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image
-    int4align=2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image
-    nvfp4kv=2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image
+    fp8kv1x=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
+    fp8kv2x=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image
+    fp8kv3x=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-3x300K-text-image
+    fp8kv4x=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image
+    int4align=qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image
+    nvfp4kv=qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image
     muse=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 )
 

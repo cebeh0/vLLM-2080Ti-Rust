@@ -86,7 +86,7 @@ impl Machine {
         let peers = " GPU0 X OK\n GPU1 OK X\n";
         let cards = Cards::parse(list, &[peers.into(), peers.into()]).unwrap();
         let path = |name: &str| top.join(name).to_string_lossy().into_owned();
-        let profile = "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image";
+        let profile = "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image";
         let given = [
             ("--model-dir", path("model")),
             ("--speculative-model", path("draft")),

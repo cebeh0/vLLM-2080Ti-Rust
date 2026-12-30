@@ -12,7 +12,7 @@ rust/image/build.sh
 
 rust/target/release/rustport-launcher \
     --model-dir …/Qwen4-35B-A3B-NVFP4 --speculative-model …/Qwen4-35B-A3B-Dflash2 \
-    --profile 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image
+    --profile qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 rust/target/release/rustport-launcher --status
 rust/target/release/rustport-launcher --stop
 ```
@@ -67,15 +67,15 @@ A profile is found by its values, not by its name; a copy works. The port has ke
 
 | Profile | `--route` of the server |
 |---|---|
-| `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image` | `fp8kv1x` |
-| `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image` | `fp8kv2x` |
-| `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image` | `fp8kv3x` |
-| `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image` | `fp8kv4x` |
-| `2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image` | `int4align` |
-| `2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image` | `nvfp4kv`, only `fast` with drafts |
+| `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | `fp8kv1x` |
+| `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image` | `fp8kv2x` |
+| `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-3x300K-text-image` | `fp8kv3x` |
+| `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image` | `fp8kv4x` |
+| `qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image` | `int4align` |
+| `qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image` | `nvfp4kv`, only `fast` with drafts |
 | `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | `muse` |
 
-The last one is for Muse Glimmer 1.5 30B and lies in `rust/profiles/`; the others are for Qwen4-35B-A3B. Which of them start on 2 × 2080 Ti, and what is measured, is in [STATUS.md](STATUS.md).
+The last one is for Muse Glimmer 1.5 30B and lies in `rust/profiles/`; the others are for Qwen4-35B-A3B. The names are those of the original since v0.3.8, which sorts its profiles by model; the names before that, like `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, still work. Which of them start on 2 × 2080 Ti, and what is measured, is in [STATUS.md](STATUS.md).
 
 ## The two models
 

@@ -4,7 +4,7 @@
 //
 // Registers the entry points of the fork's SM75 extensions as torch operators
 // in the namespace sm75_fork. The extensions themselves are the fork sources
-// docker/sm75/qwen4/gdn_checkpoints.cu (MIT) and qsa_sm75_paged.cu
+// docker/sm75/runtime/qwen4/gdn_checkpoints.cu (MIT) and qsa_sm75_paged.cu
 // (Apache-2.0, kernel contributed by cghgoe in weicj/vLLM-2080Ti-Definitive#279),
 // compiled unchanged except that their PYBIND11_MODULE block is cut off
 // (CMakeLists.txt). In the reference image the same functions are reached

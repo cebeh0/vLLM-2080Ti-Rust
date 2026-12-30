@@ -28,7 +28,7 @@ Plan and architecture are in [`docs/rust-port/`](../docs/rust-port/), above all 
 curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/setup.sh | bash
 ```
 
-[`setup.sh`](setup.sh) does all steps of the quick start below, for Qwen4-35B-A3B or Muse Glimmer 1.5 30B, and ends with the running server. In a checkout it is `rust/setup.sh`.
+[`setup.sh`](setup.sh) does all steps of the [quick start](#quick-start), for Qwen4-35B-A3B or Muse Glimmer 1.5 30B, and ends with the running server. In a checkout it is `rust/setup.sh`.
 
 - **It checks first and says what is missing:** two connected 2080 Ti with 22 GB, the driver, Docker with the NVIDIA runtime, and the disk. It uses no sudo and installs nothing into the system; it names the command for what has to be mended. `--check` does only this.
 - **It asks for the model and its two directories.** Without a directory it downloads the checkpoint. Then it shows what it will download and how much disk that needs, and asks once more.
@@ -72,7 +72,7 @@ rust/scripts/cargo-in-reference.sh rustc -p vllm-launcher --release --bin rustpo
 
 # 5. Start. MODEL and DRAFT are the directories of the checkpoint and of the DFlash2 draft model.
 rust/target/release/rustport-launcher --model-dir "$MODEL" --speculative-model "$DRAFT" \
-    --profile 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image --served-name qwen4
+    --profile qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image --served-name qwen4
 
 # 6. A chat, and the end.
 curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
@@ -194,7 +194,7 @@ The server switches on the expandable segments of the memory allocator on its ow
 ```bash
 rust/scripts/cargo-in-reference.sh rustc -p vllm-launcher --release --bin rustport-launcher -- -C target-feature=+crt-static
 rust/target/release/rustport-launcher --model-dir "$MODEL" --speculative-model "$DRAFT" \
-    --profile 2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image
+    --profile qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 rust/target/release/rustport-launcher --stop
 ```
 
@@ -250,6 +250,7 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 - `trace/run_trace.sh <run>` runs the benchmark with a recorder for every kernel and copy on the cards (`trace/recorder.cpp`, on NVIDIA's CUPTI; the server itself stays unchanged). `trace/kernels.py` lists the kernels of a request, `trace/groups.py` adds them up by their part in the model, and `trace/card_limits.py` measures what a card can do at most. Results are in [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md).
 
 Results are in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §17, §20 and §21, with DFlash2 in [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §15, §21, §23 and §24.
+
 
 ## Test data
 

@@ -85,7 +85,7 @@ use vllm_text::output::StopReason;
 use vllm_text::{OutputParams, OutputProcessor, Tokenizer};
 
 /// `GPU_UTIL` of the FP8 profiles for 2 × 2080 Ti
-/// (`profiles/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-*.env`).
+/// (`profiles/qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-*.env`).
 const GPU_UTIL: f64 = 0.95;
 
 use support::{route_files, DEVICES, WORLD};

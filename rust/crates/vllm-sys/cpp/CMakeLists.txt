@@ -19,7 +19,7 @@
 #                         ahead of time from the sources FlashInfer
 #                         JIT-compiles in the reference
 # CMAKE_PREFIX_PATH must point to <torch>/share/cmake, VLLM_FORK_SOURCE_DIR
-# to docker/sm75/qwen4, VLLM_FLASHQLA_SOURCE_DIR to
+# to docker/sm75/runtime/qwen4, VLLM_FLASHQLA_SOURCE_DIR to
 # tools/flashqla_sm75_patches and VLLM_MUSE_SOURCE_DIR to docker/sm75 of the
 # fork; vllm-sys/build.rs sets all four.
 
@@ -81,13 +81,13 @@ install(TARGETS vllm_shim LIBRARY DESTINATION lib)
 # --- Fork extensions ---------------------------------------------------------
 #
 # The image builds them with torch.utils.cpp_extension.load() from
-# docker/sm75/qwen4/build-sm75.py. The nvcc command below repeats the flags of
+# docker/sm75/runtime/qwen4/build-sm75.py. The nvcc command below repeats the flags of
 # the build.ninja that load() writes in the reference image, in the same order.
 # Only the PYBIND11_MODULE block at the end of each file is cut off; it is the
 # only code that needs Python. The SASS of both builds is compared in
 # vllm-sys/tests/fork_ops.rs.
 
-set(VLLM_FORK_SOURCE_DIR "" CACHE PATH "docker/sm75/qwen4 directory of the fork")
+set(VLLM_FORK_SOURCE_DIR "" CACHE PATH "docker/sm75/runtime/qwen4 directory of the fork")
 set(VLLM_FLASHQLA_SOURCE_DIR "" CACHE PATH "tools/flashqla_sm75_patches directory of the fork")
 find_package(Python3 3.12 EXACT REQUIRED COMPONENTS Development.Module)
 

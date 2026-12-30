@@ -96,7 +96,7 @@ pub struct Route {
     pub ngram_rows: NgramRows,
 }
 
-/// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`: fp8 KV,
+/// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image`: fp8 KV,
 /// all groups in one pool of the 668 blocks the reference measured
 /// (server log of `p2-ref-a`).
 pub const FP8_KV: Route = Route {
@@ -126,7 +126,7 @@ pub const FP8_KV_1X: Route = Route {
     ..FP8_KV
 };
 
-/// `2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image` on
+/// `qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image` on
 /// 2 x 2080 Ti: `KV_CACHE_DTYPE=nvfp4`, for which `docker_runtime.sh` sets
 /// `VLLM_QWEN4_NVFP4_KV=1`, `VLLM_QWEN_AUDIT_COMPACT_KV=1` and
 /// `VLLM_USE_FLASHINFER_SAMPLER=0`. The launcher of the reference admits
@@ -149,7 +149,7 @@ pub const NVFP4_KV: Route = Route {
     ngram_rows: NgramRows::File,
 };
 
-/// `2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image` on
+/// `qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image` on
 /// 2 x 2080 Ti with the INT4 W4A16 checkpoint (`compressed-tensors`):
 /// fp8 KV, all groups in one pool of the 819 blocks the reference measured
 /// (tape run `p3-tape-int4`). The parity reference runs with `GPU_UTIL=0.95`
@@ -207,7 +207,7 @@ pub const SIM_TP4: Route = Route {
     ngram_rows: NgramRows::File,
 };
 
-/// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image`: up to
+/// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image`: up to
 /// four requests at a time with fp8 KV, and prefix caching in mode `align`
 /// as the launcher sets it (decision 4 of `PLAN-PHASE5.md`). The reference
 /// measured 667 blocks at the profile's `GPU_UTIL=0.95` (server log of the
@@ -230,7 +230,7 @@ pub const FP8_KV_4X: Route = Route {
     ngram_rows: NgramRows::File,
 };
 
-/// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image`: as
+/// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-3x300K-text-image`: as
 /// [`FP8_KV_4X`] with up to three requests of 300,000 tokens. The reference
 /// measured 668 blocks (server log of the capture run `c8-multi3`: "GPU KV
 /// cache size: 1,318,421 tokens", 668 / 152 blocks per request x 300,000).
@@ -251,7 +251,7 @@ pub const FP8_KV_3X: Route = Route {
     ngram_rows: NgramRows::File,
 };
 
-/// `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image`: as
+/// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image`: as
 /// [`FP8_KV_4X`] with up to two requests of 524,288 tokens. The reference
 /// measured 668 blocks (server log of the capture run `c9b-multi2`: "GPU KV
 /// cache size: 1,357,458 tokens", 668 / 258 blocks per request x 524,288).

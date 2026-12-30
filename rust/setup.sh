@@ -211,9 +211,9 @@ choose_model() {
     # As in vllm-launcher/src/routes.rs. Those that do not start on these cards
     # or need another checkpoint are for rust/image/kernels.sh.
     case $model:$route in
-        qwen4:fp8kv1x) profile=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image ;;
-        qwen4:fp8kv2x) profile=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image ;;
-        qwen4:fp8kv3x) profile=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image ;;
+        qwen4:fp8kv1x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image ;;
+        qwen4:fp8kv2x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image ;;
+        qwen4:fp8kv3x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-3x300K-text-image ;;
         muse:muse) profile=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image ;;
         *) die "--route $route does not go with $name (setup.sh --help)." ;;
     esac

@@ -5,7 +5,7 @@
 
 As of: 2026-12-30. Phases 7 to 9 are completed. Phase 8 added a second model, Phase 9 [new GPU kernels](#the-ports-own-gpu-kernels), which are the default since. **Everything on this page about equal answers applies to the original's kernels, `NEW_KERNELS=none`.** All six profiles of Qwen4 for two cards are measured against the reference with DFlash2, in `safe` and in the shipped setting `fast` ([FINDINGS-PHASE6.md](FINDINGS-PHASE6.md) §15 and §21), in addition in `normal` and `aggressive` where the profile allows them (§23). The speed is in §24, the acceptance in §25. The page was created in building block 10 ([PLAN-PHASE4.md](PLAN-PHASE4.md) §5). It is updated with every phase.
 
-The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree is newer). The assignment named all documented routes; on 2026-12-19 the user chose this family first. The other 53 validated profiles of the tag (Inkling 2 Mini, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next) are not ported ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §20). The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
+The scope is the 12 validated profiles of Qwen4-35B-A3B under `profiles/` of the reference v0.3.5-post8 (tag `v0.3.5-post8`; the working tree has those of v0.3.8, which sorts them by model: the four of the section 2 × 2080 Ti are now in `profiles/qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/`, with the same content). The assignment named all documented routes; on 2026-12-19 the user chose this family first. The other 53 validated profiles of the tag (Inkling 2 Mini, Qwen3.8-27B, Qwen3.6-35B-A3B, Qwen3.8-Flash-Next) are not ported ([FINDINGS-PHASE7](FINDINGS-PHASE7.md) §20). The READMEs under `profiles/` describe the profiles themselves and their measured values; they apply to the reference, not to the port.
 
 Phase 8 added a second model: **Muse Glimmer 1.5 30B**, with one profile of the port's own and the reference v0.3.8. It has [a section of its own](#muse-glimmer-15-30b); everything else on this page is about Qwen4.
 
@@ -112,7 +112,7 @@ What is not there, beyond the limits above:
 - only this one profile: one request at a time, two cards, `SPECULATIVE_TOKENS=7`, FP8 KV. None of the 18 profiles of the original is ported, with their INT4, INT8 and FP8 weights and their INT4 and NVFP4 KV;
 - `thinking_token_budget` is refused with HTTP 400, as in the reference;
 - videos, which the model could read, are refused with HTTP 400;
-- the original checkpoint by Meta is not tried, only an edited version of it.
+- measured is an edited version of the checkpoint. Meta's original starts and gave the same answers as the reference in a short test ([FINDINGS-MUSE](FINDINGS-MUSE.md) §23).
 
 ## 4 × T10 (TP4, DCP2)
 

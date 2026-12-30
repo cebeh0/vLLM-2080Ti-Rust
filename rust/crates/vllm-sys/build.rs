@@ -9,7 +9,7 @@
 //
 // VLLM_TORCH_DIR        torch package directory (default: path inside the
 //                       reference image vllm-2080ti:0.3.5-post8-vllm0.34.0)
-// VLLM_FORK_SOURCE_DIR  docker/sm75/qwen4 of the fork (default: relative to
+// VLLM_FORK_SOURCE_DIR  docker/sm75/runtime/qwen4 of the fork (default: relative to
 //                       this crate inside the repository)
 // VLLM_FLASHQLA_SOURCE_DIR  tools/flashqla_sm75_patches of the fork (default:
 //                       relative to this crate inside the repository)
@@ -81,7 +81,7 @@ fn main() {
     let fork_dir = source_dir(
         &manifest_dir,
         "VLLM_FORK_SOURCE_DIR",
-        "docker/sm75/qwen4",
+        "docker/sm75/runtime/qwen4",
         &["gdn_checkpoints.cu", "qsa_sm75_paged.cu"],
     );
     let flashqla_dir = source_dir(

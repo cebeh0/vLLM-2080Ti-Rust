@@ -824,7 +824,7 @@ fn ways_of_fast(
 /// `aggressive` and another in `normal` and `safe`.
 fn variant_differences(what: &str, route: &Route, launched: &[String]) -> Vec<String> {
     let recipe = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "../../kernels-aot/routes/2x2080Ti/qwen4-35b-a3b/nvfp4/\
+        "../../kernels-aot/routes/qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/\
          dflash2-fp8kv-4x262K-text-image/triton/specs.jsonl",
     );
     let recipe =
