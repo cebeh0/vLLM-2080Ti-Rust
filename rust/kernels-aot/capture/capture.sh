@@ -43,10 +43,12 @@
 #
 # phases is a comma-separated list of workload phases (workload.py --phases),
 # for a run that only adds cases to some phases. Default: with DFlash2 every
-# phase but long, in mode parity every phase but spec and end. Phase long never
+# phase but long, in mode parity every phase but spec, end and mixed. Phase long never
 # reached a kernel variant of its own in the captures of Phases 1 to 5; phase
 # end fills the context once; the route muse leaves it out by default, too, as
 # its context has 1,048,576 tokens.
+# The phase mixed needs the pace of v0.3.8's launcher, on an older reference
+#   RUSTPORT_VLLM_EXTRA='--long-prefill-token-threshold 128 --prefill-schedule-interval 4'
 #
 # RUSTPORT_SERVER_ENV holds NAME=VALUE pairs with spaces between them, which the
 # server gets in its environment and the launcher does not know (Phase 9:
@@ -99,6 +101,7 @@ echo startup >"$TD/PHASE"
   echo "launcher args: ${ROUTE_ARGS[*]} ${PLE_ARGS[*]}"
   echo "probes: $(cd "$TD/site" && ls rp_*.py | tr '\n' ' ')"
   echo "server_env=${RUSTPORT_SERVER_ENV:-<unset>}"
+  echo "vllm_extra=${RUSTPORT_VLLM_EXTRA:-<unset>}"
   echo "PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF-<unset>}"
   nvidia-smi --query-gpu=index,name,driver_version,power.limit --format=csv
 } >"$OUT/env.txt" 2>&1

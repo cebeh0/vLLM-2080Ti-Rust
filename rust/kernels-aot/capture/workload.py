@@ -12,9 +12,12 @@ several requests at a time (routes with MAX_NUM_SEQS above 1) and long
 contexts up to the route's MAX_MODEL_LEN. The phases spec and end are for the
 modes with speculative decoding (Phase 6): drafts that are all, partly or not
 at all accepted, also across a KV block's end, and a request that runs into the
-end of the context, where fewer drafts fit. Each phase name is written
-to <trace-dir>/PHASE, which capture/sitecustomize.py stores with every
-captured specialization.
+end of the context, where fewer drafts fit. The phase mixed is for routes whose
+launcher sets the pace of v0.3.8 (chunks of 128 tokens beside other requests):
+very short prompts and prompts that end just behind a chunk or a KV block,
+beside a long prompt that is still being read and beside a running decode, and
+every pair of sampling settings. Each phase name is written to <trace-dir>/PHASE, which capture/sitecustomize.py
+stores with every captured specialization.
 
 Prompts are token IDs drawn from ordinary words with a per-request seed, so
 no request hits the prefix cache unless the phase means it to.
@@ -22,15 +25,16 @@ no request hits the prefix cache unless the phase means it to.
 Usage: workload.py --model-dir DIR --served-name NAME --trace-dir DIR
                    --out FILE [--port 8000] [--max-model-len N]
                    [--max-num-seqs N]
-                   [--phases lengths,decode,prefix,sampling,chat,image,multi,long,spec,end]
+                   [--phases lengths,decode,prefix,sampling,chat,image,multi,long,spec,end,mixed]
 
---phases runs only the named phases (default: all but spec and end). A run that
+--phases runs only the named phases (default: all but spec, end and mixed). A run that
 adds cases to a phase can then skip the long-context phase; collect.py merges
 it with the earlier runs.
 """
 import argparse
 import base64
 import io
+import itertools
 import json
 import os
 import random
@@ -67,7 +71,7 @@ LENGTHS = [
 ]
 
 # In the order they run.
-PHASES = ("lengths", "decode", "prefix", "sampling", "chat", "image", "multi", "long", "spec", "end")
+PHASES = ("lengths", "decode", "prefix", "sampling", "chat", "image", "multi", "long", "spec", "end", "mixed")
 
 
 class Workload:
@@ -78,7 +82,7 @@ class Workload:
         self.vocab = sorted({i for w in WORDS for i in self.tok.encode(" " + w, add_special_tokens=False)})
         self.out = open(args.out, "a", encoding="utf-8")
         self.seed = 0
-        self.phases = set((args.phases or ",".join(PHASES[:-2])).split(","))
+        self.phases = set((args.phases or ",".join(PHASES[:-3])).split(","))
         if unknown := self.phases - set(PHASES):
             raise SystemExit(f"unknown phases: {sorted(unknown)}")
         self.lock = threading.Lock()
@@ -413,6 +417,55 @@ class Workload:
         n = self.args.max_model_len - 40
         self.complete(f"end-{n}+40", self.tokens(n), 40)
 
+    def run_mixed(self) -> None:
+        """Requests of very different lengths at the same time, at the pace of
+        v0.3.8's launcher. A prompt of one token next to a request in its
+        prompt is not padded to eight, so it takes the kernels of a decode
+        without drafts although the route has a draft model."""
+        def after(delay, *request, **sampling):
+            return lambda: (time.sleep(delay), self.complete(*request, **sampling))[1]
+
+        block = 2304
+        same = self.tokens(block)
+        for n in (block, block + 1, block + 2, 2 * block + 1):
+            self.complete(f"mixed-alone-{n}", self.tokens(n), 20)
+        for k in (1, 2, 9):
+            self.complete(f"mixed-behind-block-{k}", same + self.tokens(k), 20)
+        if self.args.max_num_seqs < 2:
+            print("mixed: the rest is skipped, the route serves one request at a time", flush=True)
+            return
+        for i, delay in enumerate((0.1, 0.4, 0.8, 1.3)):
+            self.together([after(0, f"mixed-long-{i}", self.tokens(20000), 16),
+                           after(delay, f"mixed-one-{i}", self.tokens(1), 40)])
+        for k in (2, 3, 7, 8, 9, 129, block + 1, 2 * block + 1):
+            self.together([after(0, f"mixed-long-beside-{k}", self.tokens(12000), 16),
+                           after(0.5, f"mixed-short-{k}", self.tokens(k), 40)])
+        # Each decode ends at another step of the pace.
+        for n in (3, 5, 6, 10, 13):
+            self.together([after(0, f"mixed-ends-{n}", self.tokens(30), n + 40),
+                           after(0.3, f"mixed-9000-{n}", self.tokens(9000), 8),
+                           after(0.35, f"mixed-one-after-{n}", self.tokens(1), n)])
+        for n in (1, 129, 130, 257, 385, block + 1):
+            self.together([after(0, f"mixed-decode-{n}", self.tokens(40), 150),
+                           after(0.3, f"mixed-join-{n}", self.tokens(n), 20)])
+        for k in (1, 2, 9):
+            self.together([after(0, f"mixed-decode-block-{k}", self.tokens(40), 150),
+                           after(0.3, f"mixed-join-block-{k}", same + self.tokens(k), 20)])
+        # Every pair of sampling settings. The checkpoint's generation config
+        # adds top_k 20 and top_p 0.95 where a request names neither.
+        settings = {
+            "greedy": dict(temperature=0),
+            "both": dict(temperature=0.7, top_k=20, top_p=0.95, seed=1),
+            "top-k": dict(temperature=0.8, top_k=30, top_p=1.0, seed=2),
+            "top-p": dict(temperature=0.8, top_k=0, top_p=0.9, seed=3),
+            "neither": dict(temperature=0.8, top_k=0, top_p=1.0, seed=4),
+            "logprobs": dict(temperature=1.0, top_k=0, top_p=0.9, seed=5, logprobs=5),
+            "penalties": dict(temperature=0.8, seed=6, repetition_penalty=1.1, presence_penalty=0.3),
+        }
+        for (a, one), (b, two) in itertools.combinations(settings.items(), 2):
+            self.together([after(0, f"mixed-{a}-beside-{b}", self.tokens(40), 60, **one),
+                           after(0, f"mixed-{b}-beside-{a}", self.tokens(50), 60, **two)])
+
 
 def picture(w: int, h: int) -> str:
     img = Image.new("RGB", (w, h), (240, 240, 230))
@@ -438,7 +491,7 @@ def main() -> int:
     ap.add_argument("--max-num-seqs", type=int, default=1,
                     help="the route's MAX_NUM_SEQS; the multi phase needs at least 2")
     ap.add_argument("--phases", default="",
-                    help="comma-separated phases to run (default: all but spec and end)")
+                    help="comma-separated phases to run (default: all but spec, end and mixed)")
     args = ap.parse_args()
     Workload(args).run()
     return 0
