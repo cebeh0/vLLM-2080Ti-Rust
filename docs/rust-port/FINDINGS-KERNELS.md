@@ -536,3 +536,75 @@ Above 2,048 tokens Qwen4 does not repeat itself with the original's kernels eith
 | Qwen4, original's kernels | 3 in 6 min | 252 | the same 15 | 20,900 MiB | 164 throughout |
 
 Every other answer of Qwen4 stays the same bit for bit. The third row is the counter-check: the original's kernels change the same prompts, so the new ones are not the cause. In both models the first round differs in one or two chats with images as well, which FINDINGS-MUSE.md, section 18, explains with the cache of image embeddings.
+
+## 10. Speed at 260 W, and the acceptance
+
+Measured in the night to 2026-12-30 with `run_bench.sh`: 68 runs, those of the port through launcher and image (`rustport:0.1.0` of 2026-12-29), all with drafts. The two large routes ran in four rounds in `fast`, each with the original, the port with the original's kernels and the port with the new ones, in changing order. The other routes, and the other modes of the two large ones, ran in two rounds, new against original kernels. The table of n-grams of Qwen4 was in RAM on every side. All numbers are medians. None of the runs has a failed request.
+
+### 10.1 Against the original
+
+`fast`, tokens per second of the launcher's benchmark:
+
+| | Original | Port, original's kernels | Port, new kernels | New kernels against the original |
+|---|---:|---:|---:|---:|
+| Qwen4 1×1M, decode 4K | 423.3 | 420.8 | 529.2 | **1.250** |
+| Qwen4 1×1M, decode 32K | 411.9 | 409.9 | 511.6 | **1.242** |
+| Qwen4 1×1M, prefill 4K | 6,182 | 6,260 | 6,273 | 1.015 |
+| Qwen4 1×1M, prefill 32K | 5,640 | 5,688 | 5,671 | 1.005 |
+| Muse Glimmer, decode 4K | 254.7 | 265.3 | 320.9 | **1.260** |
+| Muse Glimmer, decode 32K | 262.7 | 273.1 | 331.8 | **1.263** |
+| Muse Glimmer, prefill 4K | 1,602 | 1,597 | 1,595 | 0.996 |
+| Muse Glimmer, prefill 32K | 1,497 | 1,492 | 1,491 | 0.996 |
+
+The first token after an image takes Qwen4 83 instead of 122 ms (0.68) and Muse Glimmer 344 instead of 368 ms (0.94), nearly the same with either set of kernels.
+
+### 10.2 All routes and modes
+
+New kernels divided by the original's, both in the port:
+
+| Route | Mode | Prefill 4K | Prefill 32K | Decode 4K | Decode 32K | Server CPU per token | KV cache |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Qwen4 1×1M | `fast` | 1.002 | 0.997 | 1.258 | 1.248 | 0.79 | 1.002 |
+| Qwen4 1×1M | `aggressive` | 1.004 | 1.001 | 1.253 | 1.242 | 0.82 | 1.006 |
+| Qwen4 1×1M | `normal` | 1.001 | 1.000 | 1.161 | 1.159 | 0.97 | 1.004 |
+| Qwen4 1×1M | `safe` | 1.007 | 1.003 | 1.535 | 1.487 | 0.50 | 1.000 |
+| Qwen4 2×524K | `fast` | 1.006 | 1.002 | 1.262 | 1.252 | 0.76 | 1.002 |
+| Qwen4 3×300K | `fast` | 1.003 | 1.000 | 1.261 | 1.265 | 0.81 | 1.000 |
+| Qwen4 4×262K | `fast` | 1.015 | 0.999 | 1.260 | 1.265 | 0.80 | 1.002 |
+| Qwen4 INT4 | `fast` | 0.992 | 1.001 | 1.189 | 1.186 | 0.88 | 1.000 |
+| Qwen4 NVFP4-KV | `fast` | 1.006 | 1.001 | 1.132 | 1.129 | 0.83 | 1.000 |
+| Muse Glimmer | `fast` | 0.999 | 1.000 | 1.210 | 1.215 | 0.85 | 1.000 |
+| Muse Glimmer | `aggressive` | 1.004 | 1.001 | 1.212 | 1.216 | 0.86 | 1.000 |
+| Muse Glimmer | `normal` | 0.999 | 1.001 | 1.211 | 1.217 | 0.84 | 1.000 |
+| Muse Glimmer | `safe` | 1.005 | 1.001 | 1.210 | 1.214 | 0.51 | 1.000 |
+
+- **The prefill does not change,** because its chunks have more than 16 rows and run on the original's kernels. The 0.992 of INT4 is the spread of two rounds: the single loads of the same runs, six per side, read 6,619 tokens per second with either set.
+- **`safe` gains the most with Qwen4.** There the CPU starts every kernel on its own, and a new kernel takes the place of several.
+- **With the new kernels `safe` is faster than `normal`** for Qwen4: 516 against 484 tokens per second at 4K. Before it was the other way round, 336 against 417. The reason was not looked for.
+- **The time to start** varies from 27 to 94 seconds with what the page cache still holds of the checkpoint, on both sides. The kernels make no difference that could be told from that.
+
+**Several requests at a time,** output of all together in tokens per second:
+
+| Route | At a time | Prompts of 4,096, original's / new | | Short chats, original's / new | |
+|---|---:|---:|---:|---:|---:|
+| 2×524K | 2 | 152.6 / 159.7 | 1.05 | 280.5 / 326.2 | **1.16** |
+| 3×300K | 3 | 155.1 / 155.5 | 1.00 | 345.7 / 349.9 | 1.01 |
+| 4×262K | 4 | 150.7 / 151.3 | 1.00 | 395.5 / 405.1 | 1.02 |
+
+A decode step has 8 rows per request, and these kernels take up to 16. So with three or four requests in one step nothing is gained.
+
+### 10.3 Against the acceptance criteria
+
+| Criterion of PLAN-KERNELS.md, section 6 | Result |
+|---|---|
+| Clippy, fmt and tests green, no stubs | met |
+| Original's kernels selected: parity bitwise as before | met, all replay tests of both models |
+| New kernels selected: the three tests within their limits | met, sections 5 and 6 |
+| The same request gives the same answer again, as before | met, section 9. Qwen4 above 2,048 tokens does not, as before |
+| Qwen4 1×1M `fast`, decode at least 1.15 × the port's before | met: 1.258 at 4K, 1.248 at 32K |
+| Muse Glimmer, first token after an image at most 0.8 of the original's time | **not met: 0.94.** The user accepted "not slower than the original" for the time being on 2026-12-29. Sums in FP16 reach 0.76 to 0.77 in the trace, but miss one limit of test 2 (section 7) |
+| No shipped route slower in any mode | met, see 10.2 |
+| KV cache not smaller | met |
+| Every new kernel once under compute-sanitizer without a finding | met, section 8 |
+
+For the decode of Muse Glimmer the plan had set no number until its trace was made; 1.15 was then named as the target, and 1.21 is reached.
