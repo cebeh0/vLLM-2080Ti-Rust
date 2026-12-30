@@ -27,7 +27,7 @@ use vllm_runner::engine::{
     engine_channels, kv_cache_config, scheduler_config, EngineCore, StepExecutor,
 };
 use vllm_runner::kv_cache::KvLayout;
-use vllm_runner::route::FP8_KV_4X;
+use vllm_runner::route::{PrefillPace, FP8_KV_4X};
 use vllm_runner::runner::{SampledRow, StepPlan};
 use vllm_server::{run, DashboardConfig, Frontend, Service};
 use vllm_sys::{Error, Result};
@@ -121,7 +121,7 @@ impl Server {
             )
             .unwrap();
             let (kv, manager) = kv_cache_config(&layout, FP8_KV_4X.kv_plan).unwrap();
-            let settings = scheduler_config(&FP8_KV_4X, 0, None, None).unwrap();
+            let settings = scheduler_config(&FP8_KV_4X, PrefillPace::OFF, None, None).unwrap();
             let scheduler = Scheduler::new(settings, kv, &manager).unwrap();
             let runner = StandIn {
                 pace,

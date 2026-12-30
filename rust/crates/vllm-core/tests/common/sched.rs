@@ -59,12 +59,12 @@ pub const DRAFT_IMAGES_RUN: &str = "p6-scheduler-images";
 pub const DRAFT_IMAGES_ROUTES: [&str; 5] =
     ["4x262K", "2x524K", "1x1M", "1x420K-int4", "1x208K-nvfp4kv"];
 
-/// NVFP4 KV with prefix caching, as weicj's v0.3.8 runs it: the profiles
-/// 1x1M and 2x524K, with DFlash2, with images and without drafts.
+/// NVFP4 KV with prefix caching and paced prefills, as weicj's v0.3.8 runs it:
+/// the profiles 1x1M and 2x524K, with DFlash2, with images and without drafts.
 pub const POOL_CACHE_ROUTES: [&str; 2] = ["1x1M-nvfp4kv", "2x524K-nvfp4kv"];
-pub const POOL_CACHE_RUN: &str = "p10-scheduler";
-pub const POOL_CACHE_IMAGES_RUN: &str = "p10-scheduler-images";
-pub const POOL_CACHE_NODRAFT_RUN: &str = "p10-scheduler-nodraft";
+pub const POOL_CACHE_RUN: &str = "p10-paced";
+pub const POOL_CACHE_IMAGES_RUN: &str = "p10-paced-images";
+pub const POOL_CACHE_NODRAFT_RUN: &str = "p10-paced-nodraft";
 
 /// Muse Glimmer, whose cache has groups with a sliding window: with DFlash2 and
 /// without, and without prefix caching; then the same with images.
@@ -478,13 +478,12 @@ pub fn stop_reason_json(r: Option<StopReason>) -> Json {
 /// what the port does not carry must be off.
 pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
     let s = &cfg["scheduler"];
-    let is_muse = cfg.get("model_type").is_some_and(|m| m == "muse_glimmer");
+    // The settings of v0.3.8's launcher, for every model.
+    let paced = s["local_prefill_interval"] == 4;
     for (key, off) in [
         ("long_prefill_token_threshold_adaptive", json!(false)),
         ("policy", json!("FCFS")),
         ("cache_aware_window", json!(0)),
-        // It only holds a prefill back while another request decodes.
-        ("local_prefill_interval", json!(if is_muse { 4 } else { 1 })),
         ("sm75_isolate_prefill", json!(false)),
         ("requires_kv_delivery", json!(false)),
         ("defer_block_free", json!(false)),
@@ -517,11 +516,10 @@ pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
         None => (0, 0),
     };
     let long_prefill = match max_num_seqs {
-        _ if is_muse => 128,
+        _ if paced => 128,
         2.. if spec.is_some() => 2560,
         _ => 0,
     };
-    assert!(!is_muse || max_num_seqs == 1, "the port has no interval");
     assert_eq!(s["num_lookahead_tokens"], lookahead);
     assert_eq!(s["num_prefill_lookahead"], prefill_lookahead);
     assert_eq!(s["long_prefill_token_threshold"], long_prefill);
@@ -531,6 +529,7 @@ pub fn scheduler_config(cfg: &Json, threshold: usize) -> SchedulerConfig {
         max_num_batched_tokens: usize_of(&s["max_num_batched_tokens"]),
         max_num_scheduled_tokens: Some(usize_of(&s["max_num_scheduled_tokens"])),
         long_prefill_token_threshold: threshold,
+        prefill_schedule_interval: usize_of(&s["local_prefill_interval"]),
         enable_chunked_prefill: s["enable_chunked_prefill"].as_bool().unwrap(),
         scheduler_reserve_full_isl: s["scheduler_reserve_full_isl"].as_bool().unwrap(),
         max_num_encoder_input_tokens: images("max_num_encoder_input_tokens"),
@@ -547,6 +546,8 @@ pub struct Tally {
     pub preemptions: usize,
     /// Images computed.
     pub images: usize,
+    /// Steps without a prefill that had begun.
+    pub held_back: usize,
     /// Requests that joined a step padded to the rows of a decode.
     pub padded: usize,
     /// Decodes with fewer drafts than the drafter makes.
@@ -561,13 +562,15 @@ pub struct Tally {
 impl Tally {
     pub fn line(&self) -> String {
         format!(
-            "{} scenarios, {} steps, {} events, {} preemptions, {} images, {} padded, \
+            "{} scenarios, {} steps, {} events, {} preemptions, {} images, {} with a \
+             prefill held back, {} padded, \
              {} with fewer drafts, {} steps without drafting, {} stale stops, finishes {:?}",
             self.scenarios,
             self.steps,
             self.events,
             self.preemptions,
             self.images,
+            self.held_back,
             self.padded,
             self.cut_drafts,
             self.skipped_drafts,
@@ -582,6 +585,7 @@ impl Tally {
         self.events += other.events;
         self.preemptions += other.preemptions;
         self.images += other.images;
+        self.held_back += other.held_back;
         self.padded += other.padded;
         self.cut_drafts += other.cut_drafts;
         self.skipped_drafts += other.skipped_drafts;

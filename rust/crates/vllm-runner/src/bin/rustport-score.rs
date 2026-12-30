@@ -164,8 +164,8 @@ fn drive(
                 .map_err(|_| Error::new("negative number of drafts"))
         })
         .transpose()?;
-    let threshold = (args.route).long_prefill_token_threshold(spec.is_some(), world);
-    let settings = scheduler_config(&args.route, threshold, None, spec)?;
+    let pace = args.route.prefill_pace(spec.is_some(), world);
+    let settings = scheduler_config(&args.route, pace, None, spec)?;
     let scheduler =
         Scheduler::new(settings, kv, &manager).map_err(|e| Error::new(e.to_string()))?;
     let sampling = setup.route_sampling()?;

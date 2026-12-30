@@ -755,6 +755,7 @@ def engine_args_parser(doc):
     ap.add_argument("--available-memory", type=int, default=16 << 30)
     ap.add_argument("--draft", default=None, help="DFlash2 checkpoint: run with drafts")
     ap.add_argument("--long-prefill-token-threshold", type=int, default=0)
+    ap.add_argument("--prefill-schedule-interval", type=int, default=1)
     ap.add_argument("--only", default="", help="comma-separated scenario names")
     ap.add_argument("--port", type=int, default=29537)
     return ap
@@ -803,13 +804,16 @@ def reference_engine(args):
             "attention_backend": "TRITON_ATTN", "kv_cache_dtype": "float16",
             "draft_sample_method": "greedy"}
         drafting["per_request_spec_decode_metrics"] = "detailed"
+    pace = {}
     if args.long_prefill_token_threshold:
-        drafting["long_prefill_token_threshold"] = args.long_prefill_token_threshold
+        pace["long_prefill_token_threshold"] = args.long_prefill_token_threshold
+    if args.prefill_schedule_interval > 1:
+        pace["prefill_schedule_interval"] = args.prefill_schedule_interval
     model_type = json.loads((Path(args.model) / "config.json").read_text())["model_type"]
     if model_type == "muse_glimmer":
         # The server's arguments of run `p8-eng-safe-draft`.
         cache_mode = {}
-        family = {"prefill_schedule_interval": 4, "long_prefill_token_threshold": 128}
+        family = {}
     else:
         family = {
             "mm_processor_kwargs": {"size": {"shortest_edge": 65536, "longest_edge": 1048576}},
@@ -840,7 +844,9 @@ def reference_engine(args):
         num_gpu_blocks_override=args.num_blocks if args.kv_cache_dtype == "fp8" else None,
         load_format="dummy",
         kernel_config={"enable_jit_warmup": False},
-        **{**drafting, **family},
+        **drafting,
+        **pace,
+        **family,
     )
     vllm_config = engine_args.create_engine_config()
     vllm_config.parallel_config.rank = 0

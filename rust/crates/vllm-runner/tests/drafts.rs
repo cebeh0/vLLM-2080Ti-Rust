@@ -90,7 +90,7 @@ use vllm_runner::engine::{
 };
 use vllm_runner::kv_cache::{DraftKv, GroupRole, KvCache, KvLayout, KvSettings, SpecKv};
 use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup, DFLASH_DRAFTS};
-use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_4X, NVFP4_KV};
+use vllm_runner::route::{PrefillPace, Route, FP8_KV_1X, FP8_KV_4X, NVFP4_KV};
 use vllm_runner::runner::{CachedRequest, NewRequest, Runner, SampledRow, StepPlan, ZeroBlocks};
 use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
@@ -1505,7 +1505,7 @@ fn run_engine_steps(name: &str, run: DraftRun) {
             let (kv, settings) = kv_cache_config(runner.kv_cache().layout(), sizing.plan)?;
             let spec = SpecDecoding::dflash(NUM_SPEC as usize, DraftMetricsLevel::Detailed);
             let scheduler = Scheduler::new(
-                scheduler_config(&run.route, 0, None, Some(spec))?,
+                scheduler_config(&run.route, PrefillPace::OFF, None, Some(spec))?,
                 kv,
                 &settings,
             )

@@ -60,7 +60,7 @@ const DRAFT_ROUTES: [(&str, usize); 10] = [
 ];
 
 /// NVFP4 KV with prefix caching (weicj's v0.3.8).
-const POOL_CACHE_RUN: &str = "p10-kv-manager";
+const POOL_CACHE_RUN: &str = "p10-paced-kv-manager";
 const POOL_CACHE_ROUTES: [(&str, usize); 2] = [("1x1M-nvfp4kv", 21), ("2x524K-nvfp4kv", 24)];
 
 const MUSE_RUN: &str = "p8-kv-manager";

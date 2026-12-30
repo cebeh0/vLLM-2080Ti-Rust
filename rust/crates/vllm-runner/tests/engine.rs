@@ -73,7 +73,7 @@ use vllm_runner::kv_cache::{KvLayout, KvPlan, KvSettings};
 use vllm_runner::plan::RankMessage;
 use vllm_runner::rank::{DraftSetup, KvBlockCount, KvSizing, RankSetup, DFLASH_DRAFTS};
 use vllm_runner::route::{
-    Mode, Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV,
+    Mode, PrefillPace, Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV,
 };
 use vllm_runner::runner::{
     profile_request_lens, profile_run_blocks, PromptLogprobs, RunnerConfig, SampledRow, StepPlan,
@@ -195,7 +195,7 @@ fn scheduler_settings_follow_the_runner_layout() {
                 );
             }
         }
-        let ours = scheduler_config(&route, 0, None, None).unwrap();
+        let ours = scheduler_config(&route, PrefillPace::OFF, None, None).unwrap();
         let theirs = golden_scheduler_config(&cfg, 0);
         assert_eq!(
             (
@@ -1203,12 +1203,13 @@ fn on_the_ranks(name: &str, golden_route: &str, route: Route, scenarios: &[&str]
                     num_blocks: usize_of(&golden["num_blocks"]),
                 };
                 let (kv, settings) = kv_cache_config(&layout, plan)?;
-                let scheduler = Scheduler::new(
-                    scheduler_config(&route, usize_of(&golden["threshold"]), None, None)?,
-                    kv,
-                    &settings,
-                )
-                .map_err(|e| Error::new(e.to_string()))?;
+                let pace = PrefillPace {
+                    token_threshold: usize_of(&golden["threshold"]),
+                    ..PrefillPace::OFF
+                };
+                let config = scheduler_config(&route, pace, None, None)?;
+                let scheduler =
+                    Scheduler::new(config, kv, &settings).map_err(|e| Error::new(e.to_string()))?;
                 let start = Instant::now();
                 let mut engine = EngineCore::new(scheduler, executor, max_model_len);
                 let served = replay(&cfg, &path, &mut engine, &mut tally, &params);

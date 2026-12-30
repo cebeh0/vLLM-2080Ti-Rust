@@ -46,8 +46,8 @@ fn system_fingerprint(args: &ServerArgs) -> Result<String> {
     let config =
         std::fs::read(&path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?;
     let settings = format!(
-        "{:?} {:?} {} {:?}",
-        args.route, args.kv_memory, args.long_prefill_token_threshold, args.draft
+        "{:?} {:?} {:?} {:?}",
+        args.route, args.kv_memory, args.prefill_pace, args.draft
     );
     let hash = Sha256::new()
         .chain_update(config)
@@ -170,12 +170,7 @@ fn serve(
         None => "no drafts".to_owned(),
         Some(spec) => format!("{} drafts per step", spec.num_tokens),
     };
-    let settings = scheduler_config(
-        route,
-        args.long_prefill_token_threshold,
-        setup.images.as_ref(),
-        spec,
-    )?;
+    let settings = scheduler_config(route, args.prefill_pace, setup.images.as_ref(), spec)?;
     let images = match &setup.images {
         None => "no images".to_owned(),
         Some(images) => format!(

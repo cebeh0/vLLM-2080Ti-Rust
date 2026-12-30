@@ -206,6 +206,11 @@ fn replay(cfg: &Json, path: &Path, tally: &mut Tally) {
             for id in &out.preempted_req_ids {
                 *preempted.entry(id.clone()).or_default() += 1;
             }
+            let waits = |id: &str| {
+                let is_prefill = sched.request(id).is_some_and(|r| r.is_prefill_chunk);
+                is_prefill && !out.num_scheduled_tokens.iter().any(|(of, _)| of == id)
+            };
+            tally.held_back += usize::from(sched.running().iter().any(|id| waits(id)));
             let executed = out.total_num_scheduled_tokens > 0;
             let output = if executed {
                 ModelRunnerOutput {
@@ -319,11 +324,13 @@ fn scheduler_matches_reference_with_drafts_and_images() {
 }
 
 /// NVFP4 KV with prefix caching: every group looks for hits in its own pool,
-/// which has room for one state more than the requests need.
+/// which has room for one state more than the requests need. The prefills are
+/// paced: at most every fourth step computes some while another request decodes.
 #[test]
 fn scheduler_matches_reference_with_prefix_caching_and_a_pool_per_group() {
     let total = replay_routes(POOL_CACHE_RUN, &POOL_CACHE_ROUTES);
     assert!(total.preemptions > 0 && total.padded > 0 && total.cut_drafts > 0);
+    assert!(total.held_back > 0, "no prefill had to wait");
     let total = replay_routes(POOL_CACHE_IMAGES_RUN, &POOL_CACHE_ROUTES);
     assert!(total.images > 0);
     let total = replay_routes(POOL_CACHE_NODRAFT_RUN, &POOL_CACHE_ROUTES[1..]);

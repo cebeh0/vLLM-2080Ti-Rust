@@ -14,7 +14,7 @@ use vllm_media::load::Settings;
 use vllm_model::ngram::NgramRows;
 use vllm_model::{ModelFamily, NewKernels};
 use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS};
-use vllm_runner::route::{Mode, Route};
+use vllm_runner::route::{Mode, PrefillPace, Route};
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{loads, Dict, Value};
 use vllm_text::{ChatFormat, MediaLimits};
@@ -23,7 +23,8 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--model DIR] [--triton-aot DIR] [--humming-aot DIR] [--devices 0,1]
     [--host ADDRESS] [--port 8000] [--served-model-name NAME...] [--api-key KEY...]
     [--allowed-origins JSON] [--gpu-memory-utilization 0.92 | --kv-cache-memory-bytes N]
-    [--long-prefill-token-threshold 0] [--reasoning-parser qwen4|muse_glimmer]
+    [--long-prefill-token-threshold 0] [--prefill-schedule-interval 1]
+    [--reasoning-parser qwen4|muse_glimmer]
     [--tool-call-parser qwen4|muse_glimmer --enable-auto-tool-choice]
     [--enable-prompt-tokens-details]
     [--default-chat-template-kwargs JSON] [--limit-mm-per-prompt JSON]
@@ -31,8 +32,9 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
     [--engram-config JSON] [--disable-log-stats] [--allow-tight-kv] [--disable-dashboard]
     [--new-kernels all|none|NAME,...] [--fp16-sums]
-ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, int4align or nvfp4kv, set up as the launcher
-does; fp8kv and int4 are fp8kv1x and int4align without prefix caching.
+ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, nvfp4kv1x, nvfp4kv2x, int4align, nvfp4kv or
+muse, set up as the launcher does; fp8kv and int4 are fp8kv1x and int4align without prefix
+caching.
 The mode is MODE of the launcher, safe by default; the others need a speculative config.
 The speculative config is the launcher's for DFlash2, {\"method\":\"dflash\",\"model\":DIR,
 \"num_speculative_tokens\":7,...}; the kernels must be those of the route with drafts.
@@ -96,7 +98,7 @@ pub struct ServerArgs {
     pub api_keys: Vec<String>,
     pub allowed_origins: Vec<String>,
     pub kv_memory: KvMemory,
-    pub long_prefill_token_threshold: usize,
+    pub prefill_pace: PrefillPace,
     pub draft: Option<DraftArgs>,
     /// `--disable-log-stats`.
     pub disable_log_stats: bool,
@@ -203,7 +205,8 @@ struct Given {
     allowed_origins: Option<Vec<String>>,
     utilization: Option<f64>,
     kv_bytes: Option<u64>,
-    long_prefill_token_threshold: usize,
+    long_prefill_token_threshold: Option<usize>,
+    prefill_schedule_interval: Option<usize>,
     spec: Option<SpecConfig>,
     ngram_rows: Option<NgramRows>,
     draft_metrics: DraftMetricsLevel,
@@ -274,7 +277,14 @@ impl Given {
             }
             "--kv-cache-memory-bytes" => self.kv_bytes = Some(byte_count(flag, &first()?)?),
             "--long-prefill-token-threshold" => {
-                self.long_prefill_token_threshold = number(flag, &first()?)?;
+                self.long_prefill_token_threshold = Some(number(flag, &first()?)?);
+            }
+            "--prefill-schedule-interval" => {
+                let steps = number(flag, &first()?)?;
+                if steps == 0 {
+                    return Err(format!("{flag} 0: at least 1"));
+                }
+                self.prefill_schedule_interval = Some(steps);
             }
             "--speculative-config" => self.spec = Some(SpecConfig::parse(&first()?)?),
             "--engram-config" => self.ngram_rows = Some(ngram_rows(&first()?)?),
@@ -415,7 +425,12 @@ impl Given {
                 // `resolved_gpu_memory_utilization`.
                 None => KvMemory::Utilization(self.utilization.unwrap_or(0.92)),
             },
-            long_prefill_token_threshold: self.long_prefill_token_threshold,
+            prefill_pace: PrefillPace {
+                token_threshold: (self.long_prefill_token_threshold)
+                    .unwrap_or(PrefillPace::OFF.token_threshold),
+                schedule_interval: (self.prefill_schedule_interval)
+                    .unwrap_or(PrefillPace::OFF.schedule_interval),
+            },
             draft,
             disable_log_stats: self.disable_log_stats,
             dashboard: !self.disable_dashboard,
@@ -655,7 +670,7 @@ mod tests {
         assert_eq!(args.served_model_names, ["/m"]);
         assert_eq!(args.allowed_origins, ["*"]);
         assert_eq!(args.kv_memory, KvMemory::Utilization(0.92));
-        assert_eq!(args.long_prefill_token_threshold, 0);
+        assert_eq!(args.prefill_pace, PrefillPace::OFF);
         assert_eq!(args.draft, None);
         assert!(!args.disable_log_stats && !args.allow_tight_kv && args.dashboard);
         assert_eq!(args.files.new_kernels, NewKernels::ALL);
@@ -677,7 +692,7 @@ mod tests {
         let line = format!(
             "{DIRS} --devices 1,0 --host 127.0.0.1 --port 8123 --served-model-name a b \
              --gpu-memory-utilization 0.95 --allowed-origins [\"http://x\"] \
-             --long-prefill-token-threshold 2048 --enable-prompt-tokens-details \
+             --long-prefill-token-threshold 128 --prefill-schedule-interval 4 --enable-prompt-tokens-details \
              --reasoning-parser qwen4 --tool-call-parser qwen4 --enable-auto-tool-choice \
              --default-chat-template-kwargs={{\"enable_thinking\":false}} --api-key k1 k2 \
              --limit-mm-per-prompt {{\"image\":4,\"video\":0,\"audio\":0}} \
@@ -690,7 +705,7 @@ mod tests {
         assert_eq!(args.served_model_names, ["a", "b"]);
         assert_eq!(args.kv_memory, KvMemory::Utilization(0.95));
         assert_eq!(args.allowed_origins, ["http://x"]);
-        assert_eq!(args.long_prefill_token_threshold, 2048);
+        assert_eq!(args.prefill_pace, PrefillPace::V0_3_8);
         assert_eq!(args.api_keys, ["k1", "k2"]);
         assert!(args.enable_prompt_tokens_details);
         assert!(args.skip_mm_profiling);

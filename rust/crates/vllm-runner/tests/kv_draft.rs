@@ -48,7 +48,7 @@ const ROUTES: [(&str, Route); 10] = [
     ("1x1M-batch23040", FP8_KV_1X),
 ];
 /// NVFP4 KV with prefix caching: a pool per group with spare states.
-const POOL_CACHE_RUN: &str = "p10-kv-manager";
+const POOL_CACHE_RUN: &str = "p10-paced-kv-manager";
 const POOL_CACHE_ROUTES: [(&str, Route); 2] = [
     ("1x1M-nvfp4kv", NVFP4_KV_1X),
     ("2x524K-nvfp4kv", NVFP4_KV_2X),

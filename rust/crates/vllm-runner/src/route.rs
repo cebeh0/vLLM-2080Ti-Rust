@@ -56,6 +56,29 @@ impl Mode {
     }
 }
 
+/// How much of a prompt a step computes next to other requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefillPace {
+    /// `LONG_PREFILL_TOKEN_THRESHOLD`: next to other requests, waiting ones
+    /// as well, a prefill gets at most this many tokens per step; 0 is off.
+    pub token_threshold: usize,
+    /// `PREFILL_SCHEDULE_INTERVAL`: while another request decodes, only every
+    /// so many steps compute prompts; 1 is off.
+    pub schedule_interval: usize,
+}
+
+impl PrefillPace {
+    pub const OFF: Self = Self {
+        token_threshold: 0,
+        schedule_interval: 1,
+    };
+    /// What the launcher of v0.3.8 sets for every model.
+    pub const V0_3_8: Self = Self {
+        token_threshold: 128,
+        schedule_interval: 4,
+    };
+}
+
 /// The parameters of one route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Route {
@@ -77,6 +100,9 @@ pub struct Route {
     /// Prefix caching, as the launcher sets it; with Qwen4 with
     /// `mamba_cache_mode=align`.
     pub prefix_caching: bool,
+    /// Whether the reference of the route is v0.3.8, whose launcher paces the
+    /// prefills of every model ([`PrefillPace::V0_3_8`]).
+    pub paced_prefills: bool,
     /// Whether the mode runs full CUDA graphs (`fast` and `aggressive`,
     /// [`crate::runner::RunnerConfig::full_graphs`]). Off here: the routes
     /// are those of mode `safe`.
@@ -110,6 +136,7 @@ pub const FP8_KV: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 1,
     prefix_caching: false,
+    paced_prefills: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -145,6 +172,7 @@ pub const NVFP4_KV: Route = Route {
     flashinfer_sampler: false,
     max_num_seqs: 1,
     prefix_caching: false,
+    paced_prefills: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -161,6 +189,7 @@ pub const NVFP4_KV_1X: Route = Route {
     max_model_len: 1_048_576,
     max_num_batched_tokens: 4096,
     prefix_caching: true,
+    paced_prefills: true,
     ..NVFP4_KV
 };
 
@@ -191,6 +220,7 @@ pub const INT4: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 1,
     prefix_caching: false,
+    paced_prefills: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -225,6 +255,7 @@ pub const SIM_TP4: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 1,
     prefix_caching: false,
+    paced_prefills: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -248,6 +279,7 @@ pub const FP8_KV_4X: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 4,
     prefix_caching: true,
+    paced_prefills: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -269,6 +301,7 @@ pub const FP8_KV_3X: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 3,
     prefix_caching: true,
+    paced_prefills: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -290,6 +323,7 @@ pub const FP8_KV_2X: Route = Route {
     flashinfer_sampler: true,
     max_num_seqs: 2,
     prefix_caching: true,
+    paced_prefills: false,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -312,6 +346,7 @@ pub const MUSE: Route = Route {
     flashinfer_sampler: false,
     max_num_seqs: 1,
     prefix_caching: true,
+    paced_prefills: true,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
@@ -339,20 +374,19 @@ pub const ROUTES: [Route; 12] = [
 pub const STEPS_IN_FLIGHT: i64 = 2;
 
 impl Route {
-    /// The launcher's `LONG_PREFILL_TOKEN_THRESHOLD`, unless the profile sets
-    /// one: next to other requests, waiting ones as well, a prefill gets at
-    /// most this many tokens per step; 0 is off.
-    ///
-    /// Muse Glimmer's launcher (v0.3.8) sets the limit without drafts too, and
-    /// `--prefill-schedule-interval 4`, which holds prefills back while
-    /// another request decodes. Its route runs one request at a time, so that
-    /// the scheduler here needs no such interval.
-    pub fn long_prefill_token_threshold(&self, drafts: bool, tp_size: usize) -> usize {
-        match (self.family, drafts, self.max_num_seqs, tp_size) {
-            (ModelFamily::Muse, ..) => 128,
-            (ModelFamily::Qwen4, false, ..) | (_, _, 0 | 1, _) => 0,
-            (_, _, _, 0..=3) => 2560,
+    /// The pace the route's launcher sets, unless the profile has one:
+    /// v0.3.5-post8 limits the prefills only of routes with drafts and more
+    /// than one request.
+    pub fn prefill_pace(&self, drafts: bool, tp_size: usize) -> PrefillPace {
+        let token_threshold = match (drafts, self.max_num_seqs, tp_size) {
+            _ if self.paced_prefills => return PrefillPace::V0_3_8,
+            (false, ..) | (_, 0 | 1, _) => 0,
+            (_, _, 0..=3) => 2560,
             _ => 512,
+        };
+        PrefillPace {
+            token_threshold,
+            ..PrefillPace::OFF
         }
     }
 
@@ -502,15 +536,25 @@ mod tests {
     #[test]
     fn long_prefills_are_limited_next_to_other_requests() {
         for tp_size in [1, 2, 4] {
-            assert_eq!(FP8_KV_1X.long_prefill_token_threshold(true, tp_size), 0);
-            assert_eq!(FP8_KV_4X.long_prefill_token_threshold(false, tp_size), 0);
-            for drafts in [false, true] {
-                assert_eq!(MUSE.long_prefill_token_threshold(drafts, tp_size), 128);
+            assert_eq!(FP8_KV_1X.prefill_pace(true, tp_size), PrefillPace::OFF);
+            assert_eq!(FP8_KV_4X.prefill_pace(false, tp_size), PrefillPace::OFF);
+            for route in [MUSE, NVFP4_KV_1X, NVFP4_KV_2X] {
+                for drafts in [false, true] {
+                    let pace = route.prefill_pace(drafts, tp_size);
+                    assert_eq!((pace.token_threshold, pace.schedule_interval), (128, 4));
+                }
             }
         }
-        assert_eq!(FP8_KV_2X.long_prefill_token_threshold(true, 2), 2560);
-        assert_eq!(NVFP4_KV_2X.long_prefill_token_threshold(true, 2), 2560);
-        assert_eq!(FP8_KV_4X.long_prefill_token_threshold(true, 3), 2560);
-        assert_eq!(FP8_KV_4X.long_prefill_token_threshold(true, 4), 512);
+        for (route, tp_size, threshold) in [
+            (FP8_KV_2X, 2, 2560),
+            (FP8_KV_4X, 3, 2560),
+            (FP8_KV_4X, 4, 512),
+        ] {
+            let pace = route.prefill_pace(true, tp_size);
+            assert_eq!(
+                (pace.token_threshold, pace.schedule_interval),
+                (threshold, 1)
+            );
+        }
     }
 }

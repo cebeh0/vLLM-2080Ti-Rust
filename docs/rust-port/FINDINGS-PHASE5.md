@@ -577,7 +577,7 @@ The two points from §8.6 for building block 3 are done: `align` beyond the firs
   - spec decode and lookahead tokens;
   - KV and encoder connectors, LoRA, encoder inputs (images come with part C);
   - structured output, streaming inputs, pauses;
-  - DP throttling, prefill interval, cache-aware admission, adaptive threshold;
+  - DP throttling, prefill interval (ported on 2026-12-30, [FINDINGS-NVFP4KV](FINDINGS-NVFP4KV.md) §2), cache-aware admission, adaptive threshold;
   - priorities and synchronous scheduling.
 
 ### 10.3 Tests

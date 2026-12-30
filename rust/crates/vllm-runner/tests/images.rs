@@ -388,8 +388,8 @@ fn replay(name: &str, of: ImageTape, options: &Json) {
             } else {
                 let layout = KvLayout::new(&config, TpRank::new(0, WORLD)?, &route.kv_settings())?;
                 let (kv, manager) = kv_cache_config(&layout, route.kv_plan)?;
-                let threshold = route.long_prefill_token_threshold(false, WORLD);
-                let settings = scheduler_config(&route, threshold, setup.images.as_ref(), None)?;
+                let pace = route.prefill_pace(false, WORLD);
+                let settings = scheduler_config(&route, pace, setup.images.as_ref(), None)?;
                 let max_model_len = manager.max_model_len;
                 let scheduler = Scheduler::new(settings, kv, &manager)
                     .map_err(|e| Error::new(e.to_string()))?;

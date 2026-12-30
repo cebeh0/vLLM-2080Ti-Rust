@@ -222,9 +222,8 @@ fn drive(
         })
         .transpose()?;
     let num_drafts = spec.as_ref().map(|spec| spec.num_tokens);
-    let threshold =
-        route.long_prefill_token_threshold(num_drafts.is_some(), setup.group.world_size());
-    let settings = scheduler_config(route, threshold, None, spec)?;
+    let pace = route.prefill_pace(num_drafts.is_some(), setup.group.world_size());
+    let settings = scheduler_config(route, pace, None, spec)?;
     // What the reference's scheduler ran with must be the route's.
     let own = TapeConfig {
         num_blocks: kv.num_blocks,

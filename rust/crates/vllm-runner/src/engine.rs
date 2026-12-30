@@ -47,7 +47,7 @@ use vllm_text::EngineOutput;
 use crate::images::{patch_grid, EncodeImage, ImageSettings, RequestImage};
 use crate::kv_cache::{GroupRole, KvLayout, KvPlan};
 use crate::plan::{encode_shutdown, encode_step, RankMessage};
-use crate::route::Route;
+use crate::route::{PrefillPace, Route};
 use crate::runner::{
     CachedRequest, NewRequest, PromptLogprobs, Runner, SampledRow, StepPlan, StepRecord, ZeroBlocks,
 };
@@ -199,12 +199,11 @@ pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig
 
 /// The scheduler settings of a route: its sequences and token budget,
 /// chunked prefill, the reference's `scheduler_reserve_full_isl` (on), the
-/// launcher's `long_prefill_token_threshold` (0: off), the budget for the
-/// images of a server that takes some, and the drafts of a route with
-/// speculative decoding.
+/// launcher's pace of prefills, the budget for the images of a server that
+/// takes some, and the drafts of a route with speculative decoding.
 pub fn scheduler_config(
     route: &Route,
-    long_prefill_token_threshold: usize,
+    pace: PrefillPace,
     images: Option<&ImageSettings>,
     spec: Option<SpecDecoding>,
 ) -> Result<SchedulerConfig> {
@@ -216,7 +215,8 @@ pub fn scheduler_config(
         max_num_active_seqs: None,
         max_num_batched_tokens,
         max_num_scheduled_tokens: None,
-        long_prefill_token_threshold,
+        long_prefill_token_threshold: pace.token_threshold,
+        prefill_schedule_interval: pace.schedule_interval,
         enable_chunked_prefill: true,
         scheduler_reserve_full_isl: true,
         max_num_encoder_input_tokens: encoder,

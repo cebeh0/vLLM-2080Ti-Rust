@@ -5,9 +5,9 @@
 //! The scheduler (`v1/core/sched/scheduler.py` with `async_scheduler.py`)
 //! for the configurations the launcher's routes run: first come, first
 //! served; asynchronous scheduling with one sampled token per step and one
-//! pipeline stage; chunked prefill with the long-prefill threshold; Mamba
-//! `align` splits; preemption by recompute; speculative decoding with the
-//! same number of drafts in every step.
+//! pipeline stage; chunked prefill with the long-prefill threshold and the
+//! prefill interval; Mamba `align` splits; preemption by recompute;
+//! speculative decoding with the same number of drafts in every step.
 //!
 //! The engine core runs it with two steps in flight
 //! (`step_with_batch_queue`): step N+1 is planned before the output of N is
@@ -33,11 +33,10 @@
 //! [`SchedulerConfig`] has no way to express what the routes do not use:
 //! drafts of other numbers per step, KV and encoder connectors, LoRA, images
 //! that are never split between steps, structured output, streaming input,
-//! pause states, data-parallel prefill throttling, a prefill interval,
-//! cache-aware admission, the adaptive threshold, the priority policy and
-//! synchronous scheduling. Requests never hold blocks while waiting, so the
-//! waiting queues of the reference that need connectors or streaming input
-//! are not carried either.
+//! pause states, data-parallel prefill throttling, cache-aware admission,
+//! the adaptive threshold, the priority policy and synchronous scheduling.
+//! Requests never hold blocks while waiting, so the waiting queues of the
+//! reference that need connectors or streaming input are not carried either.
 
 mod drafts;
 mod images;
@@ -105,6 +104,10 @@ pub struct SchedulerConfig {
     /// The most tokens a prefill chunk gets while more than one request
     /// is running or waiting; 0 is off.
     pub long_prefill_token_threshold: usize,
+    /// `prefill_schedule_interval`: while another request decodes, only every
+    /// so many steps compute prompts, so that decodes run undisturbed in
+    /// between. 1 is off. Not if the last such step left requests waiting.
+    pub prefill_schedule_interval: usize,
     pub enable_chunked_prefill: bool,
     /// `scheduler_reserve_full_isl`: admit a waiting request only if its
     /// whole sequence fits in the cache.
@@ -149,6 +152,16 @@ pub struct Scheduler {
     running: Vec<String>,
     finished_req_ids: BTreeSet<String>,
     reset_preempted_req_ids: BTreeSet<String>,
+    /// Waiting requests that a step passed over (`deferred_waiting`).
+    deferred: HashSet<String>,
+    /// Whether the last step that could compute prompts left requests waiting
+    /// that it had not passed over (`prefill_capacity_bound`).
+    prefill_capacity_bound: bool,
+    /// The steps with tokens so far (`num_executed_steps`), and
+    num_executed_steps: usize,
+    /// the last of them that computed a prompt (`last_prefill_step`); `None`
+    /// if none did.
+    last_prefill_step: Option<usize>,
     current_step: u64,
     totals: SchedulerTotals,
 }
@@ -214,6 +227,9 @@ impl Scheduler {
                 config.long_prefill_token_threshold
             )));
         }
+        if config.prefill_schedule_interval == 0 {
+            return Err(invalid("prefill_schedule_interval must be positive"));
+        }
         let max_num_scheduled_tokens = config
             .max_num_scheduled_tokens
             .unwrap_or(config.max_num_batched_tokens);
@@ -254,6 +270,10 @@ impl Scheduler {
             running: Vec::new(),
             finished_req_ids: BTreeSet::new(),
             reset_preempted_req_ids: BTreeSet::new(),
+            deferred: HashSet::new(),
+            prefill_capacity_bound: false,
+            num_executed_steps: 0,
+            last_prefill_step: None,
             current_step: 0,
             totals,
         })
@@ -394,6 +414,7 @@ impl Scheduler {
             .collect();
         self.running.retain(|id| !running.contains(id.as_str()));
         self.waiting.retain(|id| !waiting.contains(id.as_str()));
+        self.deferred.retain(|id| !waiting.contains(id.as_str()));
         for id in &valid {
             if let Some(req) = self.requests.get_mut(id) {
                 req.status = status;
@@ -501,6 +522,17 @@ impl Scheduler {
         end.saturating_sub(start)
     }
 
+    /// Whether this step computes no prompts, so that the decodes run
+    /// undisturbed (`defer_prefills`).
+    fn holds_prefills_back(&self) -> bool {
+        // This is step `num_executed_steps + 1` if it computes anything.
+        let is_early = self.last_prefill_step.is_some_and(|last| {
+            self.num_executed_steps + 1 - last < self.config.prefill_schedule_interval
+        });
+        let decodes = |id: &String| self.requests.get(id).is_some_and(|r| !r.is_prefill_chunk);
+        is_early && !self.prefill_capacity_bound && self.running.iter().any(decodes)
+    }
+
     /// Plans a step (`schedule`): first the running requests in order,
     /// preempting from the back when the cache is full, then, if nobody was
     /// preempted, waiting requests from the front while slots, budget and
@@ -526,7 +558,10 @@ impl Scheduler {
         let mut drafts_needed = num_lookahead_tokens == 0;
         // Whether a running request is still in its prefill.
         let mut prefill_scheduled = false;
+        // Whether a waiting request was admitted with a prompt to compute.
+        let mut prefill_admitted = false;
         self.kv.new_step_starts();
+        let defer_prefills = self.holds_prefills_back();
 
         let num_eligible_reqs = self.running.len() + self.waiting.len();
         let threshold = if self.config.enable_chunked_prefill && num_eligible_reqs > 1 {
@@ -556,7 +591,9 @@ impl Scheduler {
                 req_index += 1;
                 continue;
             }
-            if self.current_step < req.next_decode_eligible_step {
+            if self.current_step < req.next_decode_eligible_step
+                || defer_prefills && req.is_prefill_chunk
+            {
                 req_index += 1;
                 continue;
             }
@@ -664,6 +701,7 @@ impl Scheduler {
                 // Output from before a preemption is still in flight.
                 if req.num_stale_output_tokens > 0 {
                     self.waiting.pop_front();
+                    self.deferred.insert(id.clone());
                     skipped.push(id);
                     continue;
                 }
@@ -685,6 +723,11 @@ impl Scheduler {
                     None => None,
                 };
                 let req = &self.requests[&id];
+                // A single token is a decode.
+                let has_prompt = num_computed_tokens + 1 < req.num_tokens();
+                if defer_prefills && has_prompt {
+                    break;
+                }
                 let request_token_budget = token_budget.min(input_budget);
                 let mut n = req
                     .num_tokens()
@@ -755,6 +798,7 @@ impl Scheduler {
                 if n == 0 {
                     // Its images have no space: the requests behind it go on.
                     self.waiting.pop_front();
+                    self.deferred.insert(id.clone());
                     skipped.push(id);
                     continue;
                 }
@@ -785,7 +829,9 @@ impl Scheduler {
                     self.totals.prefix_cache_hits += num_new_local_computed_tokens;
                 }
                 self.waiting.pop_front();
+                self.deferred.remove(&id);
                 self.running.push(id.clone());
+                prefill_admitted |= has_prompt;
                 let req = self
                     .requests
                     .get_mut(&id)
@@ -820,9 +866,16 @@ impl Scheduler {
             for id in skipped.into_iter().rev() {
                 self.waiting.push_front(id);
             }
+            if !defer_prefills {
+                self.prefill_capacity_bound = self.waiting.len() > self.deferred.len();
+            }
         }
 
         let total_num_scheduled_tokens = num_scheduled.iter().map(|(_, n)| n).sum();
+        self.num_executed_steps += usize::from(total_num_scheduled_tokens > 0);
+        if prefill_scheduled || prefill_admitted {
+            self.last_prefill_step = Some(self.num_executed_steps);
+        }
         debug_assert!(total_num_scheduled_tokens <= self.max_num_scheduled_tokens);
         debug_assert!(self.running.len() <= self.config.max_num_seqs);
         let scheduled_new_reqs = scheduled_new
@@ -1043,6 +1096,7 @@ impl Scheduler {
         }
         if !stopped_preempted.is_empty() {
             self.waiting.retain(|id| !stopped_preempted.contains(id));
+            self.deferred.retain(|id| !stopped_preempted.contains(id));
         }
         let mismatches = std::mem::take(&mut self.encoder_mismatches);
         let ids: Vec<&str> = mismatches.iter().map(String::as_str).collect();

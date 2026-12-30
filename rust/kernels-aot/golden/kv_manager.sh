@@ -15,13 +15,14 @@
 #   group; num_blocks is not used), with the environment docker_runtime.sh
 #   sets for it and its chunks of 2,048 tokens.
 #   GOLDEN_DRAFT=<dir> plans and runs with DFlash2 and this draft model;
-#   routes of more than one sequence get the launcher's long-prefill
-#   threshold of 2,560 tokens.
+#   routes of more than one sequence get the long-prefill threshold of
+#   v0.3.5-post8's launcher, 2,560 tokens.
 #   GOLDEN_BATCH=<tokens> replaces the route's token budget of a step.
 #   GOLDEN_FAMILY=muse (Phase 8) takes the image and the settings of weicj's v0.3.8
 #   for Muse Glimmer.
 #   GOLDEN_IMAGE=<image> records with another image: weicj's v0.3.8 for the two
-#   NVFP4-KV profiles that came with it.
+#   NVFP4-KV profiles that came with it. Its launcher sets a threshold of 128
+#   tokens and a prefill interval of 4 steps for every model.
 #   GOLDEN_SCRIPT=scheduler.py runs the scheduler goldens instead (scheduler.sh),
 #   with GOLDEN_IMAGES=1 its loads of requests with images.
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
@@ -74,9 +75,11 @@ for SPEC in "$@"; do
   used=$(nvidia-smi --id="$GPU" --query-gpu=memory.used --format=csv,noheader,nounits)
   (( used < 300 )) || { echo "GPU $GPU busy (${used} MiB)" >&2; exit 3; }
   DRAFT_ARGS=()
-  if [[ -n $DRAFT ]]; then
-    DRAFT_ARGS=(--draft "$DRAFT")
-    (( SEQS == 1 )) || DRAFT_ARGS+=(--long-prefill-token-threshold 2560)
+  [[ -z $DRAFT ]] || DRAFT_ARGS=(--draft "$DRAFT")
+  if [[ $IMAGE == *:0.3.8-* ]]; then
+    DRAFT_ARGS+=(--long-prefill-token-threshold 128 --prefill-schedule-interval 4)
+  elif [[ -n $DRAFT ]] && (( SEQS > 1 )); then
+    DRAFT_ARGS+=(--long-prefill-token-threshold 2560)
   fi
   docker run --rm --gpus "\"device=$GPU\"" --ipc=host --network host --user "$(id -u):$(id -g)" \
     -e HOME=/tmp -e GOLDEN_IMAGES="${GOLDEN_IMAGES:-0}" "${FAMILY_ENV[@]}" \

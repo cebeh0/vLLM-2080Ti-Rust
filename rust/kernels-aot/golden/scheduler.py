@@ -350,8 +350,8 @@ def group_pool_scenarios(scenarios, config):
 
 def draft_loads(config):
     """The loads with DFlash2: those of the KV-cache manager, then what the
-    scheduler decides with drafts. A route of more than one sequence has the
-    launcher's long-prefill threshold (2560)."""
+    scheduler decides with drafts, with the launcher's long-prefill threshold
+    (v0.3.5-post8: 2560 for a route of more than one sequence; v0.3.8: 128)."""
     b, fixed, draft = draft_shape(config)
     main = [g["manager"] for g in config["groups"]].index("FullAttentionManager")
     window = draft["max_admission_blocks_per_request"]
@@ -596,8 +596,9 @@ def draft_image_loads(config, budget):
                           pools=(fixed + window + 18, 2 * fixed + window + 20))
     big = min(1024, budget // 2)
     # The steps of a prefill end at a block, the threshold or the budget.
-    ends = [b, 2560, config["max_num_batched_tokens"]]
-    for thr in (0, 2560):
+    threshold = config["long_prefill_token_threshold"] or 2560
+    ends = [b, threshold, config["max_num_batched_tokens"]]
+    for thr in (0, threshold):
         load = [sreq("e", [(700, 40)], 60, at=0, seed=700)]
         for n, end in enumerate(end + d for end in ends for d in (-1, 0, 1)):
             load.append(ireq(f"e{n}", [(701 + n, end), (f"g{n}", big), (720 + n, 30)], 12,
