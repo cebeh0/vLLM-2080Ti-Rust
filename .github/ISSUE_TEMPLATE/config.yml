@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
+blank_issues_enabled: true
+contact_links:
+  - name: Troubleshooting
+    url: https://github.com/cebeh0/vLLM-2080Ti-Rust/wiki/Troubleshooting
+    about: What the messages mean and what helps
+  - name: The original, vLLM 2080 Ti Definitive Edition
+    url: https://github.com/weicj/vLLM-2080Ti-Definitive
+    about: For other cards and models, and for everything outside of rust/

@@ -236,13 +236,14 @@ The **[wiki](https://github.com/cebeh0/vLLM-2080Ti-Rust/wiki)** is the manual: i
 | [`rust/README.md`](../rust/README.md) | building, starting, testing, the crates |
 | [`LAUNCHER.md`](../docs/rust-port/LAUNCHER.md) | every setting |
 | [`STATUS.md`](../docs/rust-port/STATUS.md) | what is measured for which profile, and what is not |
+| [`CHANGELOG.md`](../rust/CHANGELOG.md) | the versions of the port |
 | [`ARCHITECTURE.md`](../docs/rust-port/ARCHITECTURE.md), [`PHASE-PLAN.md`](../docs/rust-port/PHASE-PLAN.md) | how it is built, and what comes next |
 | `FINDINGS-*.md` in [`docs/rust-port/`](../docs/rust-port/) | every measurement and every bug found, in order. `ki-rig` there is the test machine |
 | [`README.md`](../README.md) of the original | this repository is a fork: the original is all here, the port is in [`rust/`](../rust/) |
 
 ## Questions and bugs
 
-Please report problems of the port here and not to weicj or vLLM. For security problems see [`SECURITY.md`](SECURITY.md). Include the output of `rustport-launcher --print-config` and the server's log. This is a spare-time project on one machine: other hardware cannot be tested here.
+Please report problems of the port here and not to weicj or vLLM. For security problems see [`SECURITY.md`](SECURITY.md), for changes [`CONTRIBUTING.md`](CONTRIBUTING.md). Include the output of `rustport-launcher --print-config` and the server's log. This is a spare-time project on one machine: other hardware cannot be tested here.
 
 The port was written with [Claude Code](https://claude.com/claude-code). The numbers above were all measured on the test machine. The graphics are drawn by [`make.py`](assets/make.py) from these numbers.
 

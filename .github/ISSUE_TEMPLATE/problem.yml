@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Problem with the Rust port
+description: The setup, the launcher or the server does not do what it should
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This form is about the Rust port on two RTX 2080 Ti with 22 GB. Many messages are explained under [Troubleshooting](https://github.com/cebeh0/vLLM-2080Ti-Rust/wiki/Troubleshooting).
+
+        **Issues are public.** The outputs below show directories and names of your machine: look through them first. For a security problem do not use this form, see [SECURITY.md](https://github.com/cebeh0/vLLM-2080Ti-Rust/blob/main/.github/SECURITY.md).
+  - type: dropdown
+    id: where
+    attributes:
+      label: Where
+      options:
+        - Setup (rust/setup.sh)
+        - Start of the server
+        - Requests and answers
+        - Speed
+        - Status page
+        - Documents and wiki
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what did you expect?
+      description: For a request, add its JSON if you can.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Output of rustport-launcher --print-config
+      description: With the same options as at the start. If the setup stopped, its last lines and those of --check instead.
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Log of the server
+      description: The newest file in run-logs/; `rustport-launcher --status` names it. The setup writes to ~/rustport/log/.
+      render: text
+  - type: input
+    id: state
+    attributes:
+      label: State of the checkout
+      description: Output of git rev-parse --short=10 HEAD, or the version
+    validations:
+      required: true
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      description: Graphics cards, driver, distribution
+      placeholder: 2 × RTX 2080 Ti 22 GB with NVLink, driver 580, Ubuntu 26.04
+  - type: dropdown
+    id: original
+    attributes:
+      label: Does the original do the same?
+      description: weicj's vLLM 2080 Ti Definitive Edition with the same profile
+      options:
+        - Not tried
+        - No, only the port
+        - Yes, the original too
+    validations:
+      required: true

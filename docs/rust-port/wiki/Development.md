@@ -22,7 +22,7 @@ More are in [`AGENTS.md`](../../../AGENTS.md).
 
 ## Taking part
 
-Please report problems of the port as an [issue](https://github.com/cebeh0/vLLM-2080Ti-Rust/issues), and open one before you write a change. This is a spare-time project on one machine, and nearly every change has to be tested on its cards.
+Please report problems of the port as an [issue](https://github.com/cebeh0/vLLM-2080Ti-Rust/issues), and open one before you write a change. This is a spare-time project on one machine, and nearly every change has to be tested on its cards. How a change gets in is in [`CONTRIBUTING.md`](../../../.github/CONTRIBUTING.md).
 
 ## This wiki
 

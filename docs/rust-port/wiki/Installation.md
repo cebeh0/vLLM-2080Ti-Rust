@@ -41,6 +41,8 @@ rust/setup.sh
 
 It builds again what has changed and starts the server. The models stay as they are.
 
+That is the newest state. The versions, and how to install a certain one, are in the [changelog](../../../rust/CHANGELOG.md).
+
 ## Removing it
 
 Everything lies in `~/rustport` and in Docker. **Look first whether `~/rustport/models` holds models you want to keep.**

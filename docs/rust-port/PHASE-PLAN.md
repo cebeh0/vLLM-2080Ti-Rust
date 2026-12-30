@@ -172,7 +172,7 @@ Not tried: a machine without Docker images (the whole 10 GB), the download of a 
 
 ### Later – the wiki
 
-Wished by the user on 2026-12-30: a wiki on GitHub that is brought up to date with every push. Its twelve pages are in [`wiki/`](wiki/README.md), and `rust/scripts/wiki.py` checks and publishes them together with `main`. A GitHub Action could do that, too, but Actions are off in this repository.
+Wished by the user on 2026-12-30: a wiki on GitHub that is brought up to date with every push. Its twelve pages are in [`wiki/`](wiki/README.md), and `rust/scripts/wiki.py` checks and publishes them together with `main`. It stays with this script and is no GitHub Action, so that no program on GitHub gets the right to write.
 
 ### Later – new releases of the original
 
@@ -271,15 +271,15 @@ On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustor
   - **Licenses:** all are permissive: MIT, Apache-2.0, BSD, ISC, Zlib, Unlicense or Unicode-3.0, often to choose from. None demands that the port's own code gets another license. The runtime image holds the texts of all 74.
   - **Newer versions** of the same series exist for ten packages. None of them fixes a known vulnerability, so nothing was updated.
   - **Not covered:** errors nobody has reported yet, and everything that is no Rust package, above all libtorch, NVIDIA's libraries and the system libraries in the runtime image. The check counts for this day; it has to be repeated before a release and when `Cargo.lock` changes.
+- **Done on 2026-12-30:** a check on GitHub for formatting and the tests that need neither cards nor models ([`check.py`](../../rust/scripts/check.py)). It also runs before every push to `main`. On GitHub it starts working when the user turns Actions on.
 - **Missing, proposed:**
-  1. a check on GitHub for formatting and the tests that need neither cards nor models;
-  2. random and damaged input for everything that reads foreign data: chat and tool parsers, JSON, image formats, the HTTP client. Until now they are compared with recordings of the reference;
-  3. deliberate errors in the code that the tests have to notice, before the phase with new kernels (cargo-mutants);
-  4. its list for unsafe code as a checklist in the phase with new kernels, which brings new calls of foreign code;
-  5. new kernels run once under NVIDIA's compute-sanitizer, which finds wrong memory accesses and races on the card. The idea comes from [CuRust](https://github.com/hasheramin5-cyber/CuRust), a library the user named on 2026-12-29, which does the memory part on two T4, cards of the same generation. The tool belongs to the CUDA Toolkit and was not found in the usual places of the reference's image. CuRust itself is of no further use here: its only kernels add vectors.
+  1. random and damaged input for everything that reads foreign data: chat and tool parsers, JSON, image formats, the HTTP client. Until now they are compared with recordings of the reference;
+  2. deliberate errors in the code that the tests have to notice, before the phase with new kernels (cargo-mutants);
+  3. its list for unsafe code as a checklist in the phase with new kernels, which brings new calls of foreign code;
+  4. new kernels run once under NVIDIA's compute-sanitizer, which finds wrong memory accesses and races on the card. The idea comes from [CuRust](https://github.com/hasheramin5-cyber/CuRust), a library the user named on 2026-12-29, which does the memory part on two T4, cards of the same generation. The tool belongs to the CUDA Toolkit and was not found in the usual places of the reference's image. CuRust itself is of no further use here: its only kernels add vectors.
 - **Not taken over:** more crates for logging, errors and secrets, and compiler settings for speed. The server needs a twentieth of the reference's CPU time, and the cards decide the rest.
 
-Tools for 2, 3 and probably 5 are downloads and need an approval. [awesome-rust](https://github.com/rust-unofficial/awesome-rust), a list of Rust projects the user named the same day, was searched for more: the tools for this section are in it, and one project that matters for the new kernels, see above.
+Tools for 1, 2 and probably 4 are downloads and need an approval. [awesome-rust](https://github.com/rust-unofficial/awesome-rust), a list of Rust projects the user named the same day, was searched for more: the tools for this section are in it, and one project that matters for the new kernels, see above.
 
 ## Questions for approval
 
