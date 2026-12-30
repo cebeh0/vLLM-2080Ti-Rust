@@ -6,11 +6,11 @@
 | | |
 |---|---|
 | **Cards** | 2 × RTX 2080 Ti with 22 GB (modified cards), connected with an NVLink bridge. Nothing else is supported: a 2080 Ti with 11 GB is too small |
-| **System** | Linux on x86_64 with Docker, the NVIDIA runtime for Docker, and driver 580 or later. Tested on one machine: Ubuntu 26.04, driver 580.196.07, 64 GB RAM |
+| **System** | Linux on x86_64 with Docker, the NVIDIA runtime for Docker, and driver 580 or later. On Ubuntu the setup [installs what is missing](#a-new-ubuntu) of them. Tested on one machine: Ubuntu 26.04, driver 580.196.07, 64 GB RAM |
 | **Disk** | about 100 GB for Qwen4-35B-A3B, about 70 GB for Muse Glimmer 1.5 30B |
-| **Rights** | none beyond those to use Docker. The setup uses no sudo |
+| **Rights** | none beyond those to use Docker. The setup needs sudo only to install what the system lacks, and asks before |
 
-To only check a machine, without any change to it:
+To only check a machine, without any change to it. It also shows the commands for what is missing:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/setup.sh | bash -s -- --check
@@ -23,6 +23,29 @@ curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/s
 The build takes about 15 minutes on the test machine, which has a Ryzen 5 5600X. The downloads come on top.
 
 **There is no ready-made image.** It would contain NVIDIA's CUDA libraries, so it is built on your own machine, and it must not be published.
+
+## A new Ubuntu
+
+The cards and the NVLink bridge are in, Ubuntu is installed and nothing else:
+
+1. `sudo apt install curl`, if the desktop version has no `curl` yet.
+2. The line above. It lists what is missing, shows the commands and asks. With `y` it installs, after your password for sudo:
+
+   | What | From |
+   |---|---|
+   | git and small tools | Ubuntu |
+   | Docker, and your membership in the group `docker` | download.docker.com |
+   | the NVIDIA runtime for Docker | nvidia.github.io |
+   | the NVIDIA driver that Ubuntu recommends for the cards | Ubuntu |
+
+3. `sudo reboot`, for the driver.
+4. The same line again. Now it asks for the model, builds the port and starts the server.
+
+With the driver already there, no reboot is needed and the setup goes on at once.
+
+**Good to know before the `y`:** whoever is in the group `docker` can do everything on the machine that root can. If only the NVIDIA runtime is missing, Docker is restarted, which stops the containers that run. The setup removes no packages: if one is in the way of Docker's, it stops ([Troubleshooting](Troubleshooting.md#the-setup-stops)).
+
+On other systems the setup installs nothing and says what to do. The instructions are those of [Docker](https://docs.docker.com/engine/install/) and [NVIDIA](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
 ## By hand
 

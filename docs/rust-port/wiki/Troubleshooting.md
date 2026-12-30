@@ -11,9 +11,12 @@ The launcher and the setup say what is wrong and mostly what to do about it, all
 |---|---|
 | Two RTX 2080 Ti with 22 GB each are needed | The port runs on nothing else, see [Installation](Installation.md#what-you-need) |
 | The cards cannot reach each other's memory | The NVLink bridge is missing or not seated. `nvidia-smi nvlink --status` shows its links |
-| Docker has no NVIDIA runtime | Install `nvidia-container-toolkit`; the message has the commands |
-| You may not use Docker | Take over the command from the message, then log in again |
-| The driver is too old | CUDA 13.0 needs driver 580 or later |
+| What is missing: … | On Ubuntu, answer `y` and the setup installs it ([what that is](Installation.md#a-new-ubuntu)). Elsewhere it names what to do |
+| The driver does not reach the cards | `sudo reboot`: a driver works only after one, whether it is new or updated |
+| You are in the group docker, but this session is not yet | Log out and in again |
+| The NVIDIA driver … FAILED | The lines below it say why. Ubuntu's tool refuses, for example, while the kernel is out of date: `sudo apt upgrade`, reboot, and the same line again |
+| Docker … FAILED, with `Packages need to be removed` | Packages like Ubuntu's own `docker.io` or `containerd` are in the way. [Docker's page](https://docs.docker.com/engine/install/ubuntu/#uninstall-old-versions) says which and how to remove them |
+| Docker has no NVIDIA runtime, and this Docker is a snap | The setup does not change a snap. Use [Docker's own packages](https://docs.docker.com/engine/install/ubuntu/) instead |
 | … GB free, needed are … GB | Make room, or give another place with `--home DIR` |
 | the checksum is wrong, so the file was removed | Run the setup again, it loads only this file again |
 

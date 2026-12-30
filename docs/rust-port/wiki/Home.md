@@ -26,7 +26,7 @@ It is a port of [vLLM 2080 Ti Definitive Edition](https://github.com/weicj/vLLM-
 curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/setup.sh | bash
 ```
 
-This one line checks the machine, asks for the model, downloads what is missing, builds the port and starts the server. Then it answers on this machine at `http://127.0.0.1:8000/v1`, and its status page is at `http://127.0.0.1:8000/dashboard`.
+This one line checks the machine, asks for the model, downloads what is missing, builds the port and starts the server. On Ubuntu it also [installs the driver and Docker](Installation.md#a-new-ubuntu), if they are missing and you say yes. Then it answers on this machine at `http://127.0.0.1:8000/v1`, and its status page is at `http://127.0.0.1:8000/dashboard`.
 
 ## About this wiki
 

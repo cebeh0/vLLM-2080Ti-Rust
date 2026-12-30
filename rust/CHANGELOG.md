@@ -35,7 +35,7 @@ The counterpart is release v0.3.5-post8 for Qwen4, and v0.3.8 for Muse Glimmer a
 
 - A launcher that reads the original's profiles, with the modes `normal`, `fast`, `aggressive` and `safe`.
 - A status page with speed and sensors at `/dashboard`.
-- The setup in one line, and a [wiki](https://github.com/cebeh0/vLLM-2080Ti-Rust/wiki).
+- The setup in one line, which on Ubuntu also installs the driver, Docker and its NVIDIA runtime if they are missing and you say yes, and a [wiki](https://github.com/cebeh0/vLLM-2080Ti-Rust/wiki).
 
 ### Not in it
 

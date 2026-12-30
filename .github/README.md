@@ -203,7 +203,7 @@ More in [`ARCHITECTURE.md`](../docs/rust-port/ARCHITECTURE.md) and, about the ne
 | You need | |
 |---|---|
 | Cards | **2 × RTX 2080 Ti with 22 GB** (modified cards). Nothing else is supported |
-| System | Linux with Docker and the NVIDIA runtime. Tested on one machine: Ubuntu 26.04, driver 580.196.07, NVLink bridge, 64 GB RAM |
+| System | Linux on x86_64 with the NVIDIA driver, Docker and its NVIDIA runtime. On Ubuntu the setup installs what is missing of them, if you want it to. Tested on one machine: Ubuntu 26.04, driver 580.196.07, NVLink bridge, 64 GB RAM |
 | Disk | about 100 GB for Qwen4: 49 GB for the models, the rest for the original's image, the port's image, kernels and build. About 70 GB for Muse Glimmer, which has 19 GB of models |
 | Model | Qwen4-35B-A3B in NVFP4 or INT4, or Muse Glimmer 1.5 30B in NVFP4, with the DFlash2 draft model that belongs to it |
 
@@ -211,7 +211,7 @@ More in [`ARCHITECTURE.md`](../docs/rust-port/ARCHITECTURE.md) and, about the ne
 curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/setup.sh | bash
 ```
 
-This one line checks the machine, asks for the model, downloads what is missing, builds the port and starts the server. It uses no sudo, says before the downloads how large they are, and goes on where it was if it is stopped. To only check the machine, put `-s -- --check` after `bash`. What it does in detail, and the same steps by hand: **[setup](../rust/README.md#setup-in-one-line)** and **[quick start](../rust/README.md#quick-start)**. **There is no ready-made image:** it would contain NVIDIA's CUDA libraries, so you build it on your own machine, and it must not be published.
+This one line checks the machine, asks for the model, downloads what is missing, builds the port and starts the server. If the system lacks something, from git to the driver, it shows the commands and asks whether it may run them with sudo (on Ubuntu). It says before the downloads how large they are, and goes on where it was if it is stopped. A new Ubuntu Desktop may not even have `curl`: `sudo apt install curl`. To only check the machine, put `-s -- --check` after `bash`. What it does in detail, and the same steps by hand: **[setup](../rust/README.md#setup-in-one-line)** and **[quick start](../rust/README.md#quick-start)**. **There is no ready-made image:** it would contain NVIDIA's CUDA libraries, so you build it on your own machine, and it must not be published.
 
 By default only your own machine reaches the server. If you open it with `SERVICE_SCOPE=lan`, set `VLLM_API_KEY`, and only do so in a network you trust: like the original, the server loads images from any address a request names, also from your own network, and the launcher has no setting to limit this ([settings](../docs/rust-port/LAUNCHER.md)).
 
