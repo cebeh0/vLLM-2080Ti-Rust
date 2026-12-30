@@ -80,7 +80,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 rust/target/release/rustport-launcher --stop
 ```
 
-On a Ryzen 5 5600X the kernels take about 27 minutes and the image 6. The kernels need 2.4 GB, the image 6.4 GB in Docker. A start takes about a minute. Which profile starts on which cards is in [`STATUS.md`](../docs/rust-port/STATUS.md), every setting in [`LAUNCHER.md`](../docs/rust-port/LAUNCHER.md).
+On a Ryzen 5 5600X the kernels take about 40 minutes and the image 6. The kernels need 3.5 GB, the image 6.7 GB in Docker. A start takes about a minute. Which profile starts on which cards is in [`STATUS.md`](../docs/rust-port/STATUS.md), every setting in [`LAUNCHER.md`](../docs/rust-port/LAUNCHER.md).
 
 ### Muse Glimmer 1.5 30B
 
