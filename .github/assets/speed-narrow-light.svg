@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 748" role="img" aria-label="Decode and prefill of port and original in the mode fast, tokens per second" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-14 -14 448 776" role="img" aria-label="Decode and prefill of port and original in the mode fast, tokens per second" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <!-- SPDX-License-Identifier: Apache-2.0. Drawn by make.py -->
 
+<rect x="-14" y="-14" width="448" height="776" rx="12" fill="#ffffff"/>
 <rect x="0" y="5" width="12" height="12" rx="3" fill="#c9501a"/>
 <text x="19" y="16" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">Rust port</text>
 <rect x="105" y="5" width="12" height="12" rx="3" fill="#8d8580"/>

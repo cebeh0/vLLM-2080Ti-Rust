@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" role="img" aria-label="A request goes through the Rust server, the new kernels and those of the original to two cards" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-14 -14 908 328" role="img" aria-label="A request goes through the Rust server, the new kernels and those of the original to two cards" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <!-- SPDX-License-Identifier: Apache-2.0. Drawn by make.py -->
 
+<rect x="-14" y="-14" width="908" height="328" rx="12" fill="#ffffff"/>
 <rect x="1" y="112" width="92" height="76" rx="10" fill="none" stroke="#c9c0b9" stroke-width="1.5"/>
 <text x="47" y="146" font-size="15" font-weight="600" text-anchor="middle" fill="#1f1a17">Your app</text>
 <text x="47" y="166" font-size="13" font-weight="400" text-anchor="middle" fill="#6b625c">OpenAI API</text>

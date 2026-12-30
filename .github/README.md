@@ -53,8 +53,9 @@ What the port has over the original, and what each model gains from it on two RT
 
 In `fast`, the mode the launcher starts, the port writes answers about 1.25 times as fast as the original. It reads prompts as quickly.
 
+<!-- "scheme:dark" of the narrow pictures has no space on purpose: GitHub's script for a fixed theme would else show them on wide pages, too. -->
 <p><picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/speed-narrow-dark.svg">
+  <source media="(max-width: 600px) and (prefers-color-scheme:dark)" srcset="assets/speed-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="assets/speed-narrow-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
   <img src="assets/speed-light.svg" width="100%" alt="Bar chart of port and original in the mode fast. Decode in tokens per second: Qwen4-35B-A3B after a prompt of 4K 529 and 423, after 32K 512 and 412. Muse Glimmer 1.5 30B after 4K 321 and 255, after 32K 332 and 263. Prefill is the same on both sides: for Qwen4 about 6 200 and 5 650, for Muse about 1 600 and 1 500.">
@@ -65,7 +66,7 @@ In `fast`, the mode the launcher starts, the port writes answers about 1.25 time
 Less work for the CPU also shows around the kernels, here with Qwen4 in `fast`:
 
 <p><picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/around-narrow-dark.svg">
+  <source media="(max-width: 600px) and (prefers-color-scheme:dark)" srcset="assets/around-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="assets/around-narrow-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/around-dark.svg">
   <img src="assets/around-light.svg" width="100%" alt="Port and original: start 20 and 80 seconds, first token after a prompt of 128 tokens 35 and 93 milliseconds, CPU time per token 0.4 and 6.9 milliseconds, RAM 3.6 and 9.2 GiB.">
@@ -162,7 +163,7 @@ The server brings its own page at `/dashboard`: speed, requests, KV cache, and t
 Every model takes the same way into the port. It is released when it gives the original's output at the original's speed. Kernels of its own come after that.
 
 <p><picture>
-  <source media="(max-width: 600px) and (prefers-color-scheme: dark)" srcset="assets/models-narrow-dark.svg">
+  <source media="(max-width: 600px) and (prefers-color-scheme:dark)" srcset="assets/models-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="assets/models-narrow-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/models-dark.svg">
   <img src="assets/models-light.svg" width="100%" alt="Seven stations: record, text, match, full speed, images, measure, release. Qwen4-35B-A3B and Muse Glimmer 1.5 30B have passed all of them and are ready to use. The next model is planned.">

@@ -1,6 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 390" role="img" aria-label="How far each model is on its way into the port" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-14 -14 448 418" role="img" aria-label="How far each model is on its way into the port" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <!-- SPDX-License-Identifier: Apache-2.0. Drawn by make.py -->
 <style>.now{animation:n 2.4s ease-in-out infinite}@keyframes n{50%{opacity:.25}}@media (prefers-reduced-motion:reduce){.now{animation:none}}</style>
+<rect x="-14" y="-14" width="448" height="418" rx="12" fill="#ffffff"/>
 <rect x="0" y="0" width="420" height="122" rx="12" fill="#faf1ec"/>
 <text x="16" y="27" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">Qwen4-35B-A3B</text>
 <text x="404" y="27" font-size="14" font-weight="600" text-anchor="end" fill="#1f1a17">Ready to use</text>

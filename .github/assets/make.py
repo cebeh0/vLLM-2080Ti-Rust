@@ -5,6 +5,10 @@
 
     python .github/assets/make.py
 
+GitHub picks the light or the dark one when a page is loaded, and keeps it if
+the reader changes the theme afterwards. So each has the page's color as its own
+ground: it does not show on the page it is made for, and can be read on the other.
+
 A new model gets a line in MODELS, a new measurement its numbers in SPEED and
 AROUND. Everything here is drawn by this file; it needs nothing but Python.
 """
@@ -48,6 +52,7 @@ MODELS = [
     ("The next model", "when it comes out", "Planned", 0, ()),
 ]
 
+# `surface` is the page in GitHub's themes "Light default" and "Dark default".
 THEMES = {
     "light": dict(surface="#ffffff", ink="#1f1a17", ink2="#6b625c", axis="#c9c0b9",
                   port="#c9501a", other="#8d8580", wash="#faf1ec", on="#ffffff"),
@@ -57,6 +62,8 @@ THEMES = {
 
 
 class Drawing:
+    MARGIN = 14
+
     def __init__(self, width, height, title, colors):
         self.size, self.title, self.c, self.parts = (width, height), title, colors, []
 
@@ -89,11 +96,17 @@ class Drawing:
 
     def save(self, name, style=""):
         w, h = self.size
+        view = f"0 0 {w} {h}"
+        ground = ""
+        if "surface" in self.c:
+            view = f"-{self.MARGIN} -{self.MARGIN} {w + 2 * self.MARGIN} {h + 2 * self.MARGIN}"
+            ground = (f'<rect x="-{self.MARGIN}" y="-{self.MARGIN}" width="{w + 2 * self.MARGIN}" '
+                      f'height="{h + 2 * self.MARGIN}" rx="12" fill="{self.c["surface"]}"/>\n')
         style = f"<style>{style}</style>" if style else ""
         (HERE / name).write_text(
-            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" role="img" '
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{view}" role="img" '
             f'aria-label="{self.title}" font-family="{FONT}">\n'
-            f"<!-- SPDX-License-Identifier: Apache-2.0. Drawn by make.py -->\n{style}\n"
+            f"<!-- SPDX-License-Identifier: Apache-2.0. Drawn by make.py -->\n{style}\n{ground}"
             + "\n".join(self.parts) + "\n</svg>\n", encoding="utf-8", newline="\n")
 
 
