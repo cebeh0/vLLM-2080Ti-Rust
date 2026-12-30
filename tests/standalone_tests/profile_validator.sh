@@ -8,7 +8,8 @@ trap 'rm -rf "$TEST_ROOT"' EXIT
 write_valid_profile() {
   local dir=$1
   local name=${2:-nomtp-fp16kv-1x131k-text-only.env}
-  mkdir -p "$dir"
+  local target_dir="$dir/qwen36-35b/fp8_w8a16/2x22G/tp2"
+  mkdir -p "$target_dir"
   printf '%s\n' \
     'MODEL_FAMILY=qwen35moe' \
     'MODEL_VARIANT=fp8' \
@@ -19,8 +20,8 @@ write_valid_profile() {
     'MAX_NUM_SEQS=1' \
     'MESSAGE_TYPE=text-only' \
     'SPECULATIVE_METHOD=none' \
-    'SPECULATIVE_TOKENS=0' > "$dir/$name"
-  printf '%s\n' "$dir/$name"
+    'SPECULATIVE_TOKENS=0' > "$target_dir/$name"
+  printf '%s\n' "$target_dir/$name"
 }
 
 expect_valid() {
@@ -59,12 +60,45 @@ for mode in safe aggressive invalid; do
   expect_invalid "$case_dir" 'MODE may be omitted or set to fast/normal'
 done
 
-for key in PROFILE_GROUP COMPATIBLE_MODES SERVED_NAME ENABLE_PREFIX_CACHING MAMBA_CACHE_MODE LANGUAGE_MODEL_ONLY UNKNOWN_PROFILE_KEY; do
+for key in PROFILE_GROUP COMPATIBLE_MODES SERVED_NAME ENABLE_PREFIX_CACHING DISABLE_PREFIX_CACHING MAMBA_CACHE_MODE LANGUAGE_MODEL_ONLY UNKNOWN_PROFILE_KEY; do
   case_dir="$TEST_ROOT/forbidden-$key"
   profile=$(write_valid_profile "$case_dir")
   printf '%s=1\n' "$key" >> "$profile"
   expect_invalid "$case_dir" "$key is not part of the route-profile schema"
 done
+
+case_dir="$TEST_ROOT/inkling-prefix-tile-wrong-family"
+profile=$(write_valid_profile "$case_dir")
+printf 'INKLING_PREFIX_TILE=16384\n' >> "$profile"
+expect_invalid "$case_dir" 'INKLING_PREFIX_TILE requires a positive integer on an Inkling2 profile'
+
+case_dir="$TEST_ROOT/inkling-prefix-tile"
+mkdir -p "$case_dir/inkling-2-mini/inkling2/2x16G/tp2"
+profile="$case_dir/inkling-2-mini/inkling2/2x16G/tp2/dflash2-fp8kv-1x262K-text-image.env"
+cp "$ROOT/profiles/inkling-2-mini/inkling2/2x16G/tp2/dflash2-fp8kv-1x262K-text-image.env" "$profile"
+expect_valid "$case_dir"
+sed -i 's/^INKLING_PREFIX_TILE=.*/INKLING_PREFIX_TILE=0/' "$profile"
+expect_invalid "$case_dir" 'INKLING_PREFIX_TILE requires a positive integer on an Inkling2 profile'
+
+case_dir="$TEST_ROOT/nemochonk-host-kv"
+mkdir -p "$case_dir/nemochonk-nano/mxfp8_mxfp4/4x16G/pp4"
+cp "$ROOT"/profiles/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/mtp3-fp8kv-pp4-2x500K-host-kv-text-image.env \
+  "$case_dir/nemochonk-nano/mxfp8_mxfp4/4x16G/pp4/"
+expect_invalid "$case_dir" 'profiles with EXPERIMENTAL=1 must be placed under <model>/experimental/'
+
+case_dir="$TEST_ROOT/nemochonk-experimental-flag"
+mkdir -p "$case_dir/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4"
+cp "$ROOT"/profiles/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/mtp3-fp8kv-pp4-2x500K-host-kv-text-image.env \
+  "$case_dir/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/"
+sed -i '/^EXPERIMENTAL=/d' \
+  "$case_dir/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/mtp3-fp8kv-pp4-2x500K-host-kv-text-image.env"
+expect_invalid "$case_dir" 'profiles under <model>/experimental/ must set EXPERIMENTAL=1'
+
+case_dir="$TEST_ROOT/nemochonk-experimental-valid"
+mkdir -p "$case_dir/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4"
+cp "$ROOT"/profiles/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/mtp3-fp8kv-pp4-2x500K-host-kv-text-image.env \
+  "$case_dir/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/"
+expect_valid "$case_dir"
 
 case_dir="$TEST_ROOT/duplicate"
 profile=$(write_valid_profile "$case_dir")
@@ -97,5 +131,18 @@ case_dir="$TEST_ROOT/near-binary-context-label"
 profile=$(write_valid_profile "$case_dir" 'nomtp-fp16kv-1x262K-text-only.env')
 sed -i 's/MAX_MODEL_LEN=131072/MAX_MODEL_LEN=268288/' "$profile"
 expect_invalid "$case_dir" 'filename context does not match MAX_MODEL_LEN'
+
+case_dir="$TEST_ROOT/nccl-p2p-invalid"
+profile=$(write_valid_profile "$case_dir")
+printf 'NCCL_P2P_LEVEL=BOGUS\n' >> "$profile"
+expect_invalid "$case_dir" 'unsupported NCCL_P2P_LEVEL=BOGUS'
+
+case_dir="$TEST_ROOT/nccl-p2p-missing-on-4x22g"
+mkdir -p "$case_dir/qwen4-35b-a3b/fp8_w8a16/4x22G/tp4"
+cp "$ROOT/profiles/qwen4-35b-a3b/fp8_w8a16/4x22G/tp4/dflash2-fp8kv-1x524K-text-image.env" \
+  "$case_dir/qwen4-35b-a3b/fp8_w8a16/4x22G/tp4/"
+sed -i '/^NCCL_P2P_LEVEL=/d' \
+  "$case_dir/qwen4-35b-a3b/fp8_w8a16/4x22G/tp4/dflash2-fp8kv-1x524K-text-image.env"
+expect_invalid "$case_dir" '4x22G profiles require NCCL_P2P_LEVEL=SYS'
 
 echo "profile_validator_ok"

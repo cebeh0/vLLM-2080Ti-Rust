@@ -1,13 +1,11 @@
 # Non-Interactive Launch
 
-Build the runtime with `./build.sh`, then pass a flat profile path. Profile
-files contain route parameters only; checkpoint, GPU topology, port, and mode
-remain launcher options.
+Build the default image with `./build.sh` or the NemoChonk image with `./build.sh --with-nemochonk`. Supply the profile path relative to `profiles/`. Use `--print-config` to check the selected image and upstream version.
 
 ```bash
 ./launcher.sh \
   --model-dir /path/to/Qwen3.8-27B-INT4 \
-  --profile 2xT10/qwen38-27b/w4a16/mtp3-fp8kv-1x262K-text-only.env \
+  --profile qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-fp8kv-1x262K-text-only.env \
   --mode fast \
   --gpu-devices 0,1 \
   --tp-size 2 \
@@ -20,10 +18,21 @@ the launcher selection; an explicit profile `MODE=normal` or `MODE=fast` may
 override it. There are no `fast/` or `normal/` profile directories.
 
 Useful options include `--model-dir`, `--speculative-model`, `--profile`,
-`--mode`, `--gpu-devices`, `--tp-size`, `--pp-size`, `--port`,
+`--mode`, `--gpu-devices`, `--dp-size`, `--tp-size`, `--pp-size`, `--port`,
 `--start-timeout`, and `--print-config`. Use `--set KEY=VALUE` for advanced
-launcher/runtime settings. Do not add Prefix Cache, Mamba cache, GPU, port, or
+launcher/runtime settings. Do not add Prefix Cache, Mamba cache, GPU, DP size, port, or
 model-path fields to a profile; the validator rejects them.
+
+Prefix Cache is a global launcher setting and defaults to enabled. Use
+`--set DISABLE_PREFIX_CACHING=1` to turn it off. Routes that require Prefix
+Cache to be disabled are listed under **Experimental profiles**.
+
+`--dp-size` defaults to `1` and is passed to vLLM as `--data-parallel-size`
+when it is greater than `1`. The launcher requires
+`DP_SIZE × TP_SIZE × PP_SIZE` to equal the selected GPU count. For example,
+four GPUs with `--dp-size 2` accept only `--tp-size 2 --pp-size 1` or
+`--tp-size 1 --pp-size 2`. Individual profiles may constrain the layout;
+Muse and Qwen4 TP2×PP2 profiles require DP1.
 
 The profile library is a validation matrix, not a promise that every filename
 fits every machine. Capacity and performance are promoted only after the
@@ -32,6 +41,77 @@ correctness evidence.
 
 Select `--service-scope lan` (local + LAN) to serve browser clients on the local network. Cross-origin requests and Private Network Access preflights are allowed by default in LAN mode. Under **Advanced options**, API allowed origins can be left empty to use the scope default, set to a JSON array of allowed origins, or set to `[]` to disable cross-origin access. For LLM Speed Chat, a restricted example is `--api-allowed-origins '["https://weicj.github.io"]'`. Each origin uses the scheme, host and optional port, without a URL path. Local-only mode defaults to `[]`. If the browser prompts for Local Network Access, grant it to the client site.
 
+
+## Prefill scheduling
+
+In **Edit current runtime parameters → Advanced options → Prefill scheduling**, the launcher
+defaults to a 128-token prefill cap per request when requests compete and a
+prefill interval of 4 scheduler steps alongside decode. A request with no
+other running or queued requests can use the full batch budget. An explicit
+prefill cap in a profile takes precedence over the launcher default. CLI
+and environment settings can override the profile across model families.
+
+Use `--long-prefill-token-threshold 128 --prefill-schedule-interval 4` to
+set both values explicitly. A threshold of `0` disables the cap. An interval
+of `1` allows prefill every step. A longer interval gives active decode more
+steps while new prompts wait longer for their first token. The scheduler
+can relax the interval when requests back up.
+
+## SWA next-turn prefix retention
+
+Prefix caching normally reuses only the full-attention KV blocks of a completed
+prompt; sliding-window KV blocks are freed when the request ends, so the next
+turn of the same conversation recomputes the window. The SM75 image includes
+an opt-in patch adapted from lepoulet1's
+[VLLM-SM75-lepoulet](https://github.com/lepoulet1/VLLM-SM75-lepoulet)
+(Apache-2.0, commit `7851c990bcb4c087ba85b056b4084b5dc32e12e7`,
+`docker/sm75/patches/kv_cache/swa-next-turn-retention.patch`). Before a
+request releases its blocks, the patch caches the sliding-window tail and
+refreshes the prefix checkpoints at the recently-used end of the free queue.
+
+This is a global launcher setting, not a route-profile field, and it is off
+by default. It requires prefix caching and is skipped for EAGLE/MTP
+speculative decoding; DFlash2 on Muse INT4 is supported. Enable it with
+`--prefix-cache-next-turn-retention 1` (or
+`--set PREFIX_CACHE_NEXT_TURN_RETENTION=1`); the launcher exports
+`VLLM_SWA_NEXT_TURN_RETENTION=1` to the container. Use
+`--prefix-cache-retention-interval N` (or
+`--set PREFIX_CACHE_RETENTION_INTERVAL=N`) to set the checkpoint interval;
+use a non-negative multiple of the block size (`0` keeps semantic
+checkpoints). The launcher rejects next-turn retention when prefix caching is
+disabled and rejects a non-numeric interval.
+
+```bash
+./launcher.sh \
+  --profile muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-1x1M-text-image.env \
+  --model-dir /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --speculative-model /path/to/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --gpu-devices 6,7 --tp-size 2 --mode fast \
+  --prefix-cache-retention-interval 17920 \
+  --prefix-cache-next-turn-retention 1 \
+  --print-config
+```
+
+Validate the effect with `--print-config`: it reports `Prefix retention:
+next-turn on, interval 17920` and adds `--env VLLM_SWA_NEXT_TURN_RETENTION=1`
+to the server command. Without `--print-config`, the same command starts the
+service.
+
+On Superserver T10s 6–7 with Muse-Glimmer 1.5 30B INT4 (TP2, DFlash2/7,
+`dflash2-int4kv-1x1M-text-image.env`, fast mode, greedy decoding, retention
+interval 17,920, three seeds), enabling next-turn retention on the same
+patched image raised turn-2 prefix-cache reuse from 6,848 to 7,040 tokens on
+a 7,094-token prompt (uncached 246 → 54, −78.0%; cached share 96.5% → 99.2%)
+and turn-3 reuse from 7,040 to 7,104 tokens (uncached 97–98 → 33–34). Mean
+turn total fell from 0.615 s to 0.545 s (turn 2) and from 0.382 s to 0.320 s
+(turn 3); two cold 150-token decode cases measured 159.9 vs 160.5 tok/s,
+within noise. The baseline image with retention off also produced 6,848/246
+and 7,040/98 cache counts and token-identical outputs to the patched image
+with retention off. The 200-token turn-1 and decode outputs matched
+token-for-token; multi-turn greedy outputs shared 24–26 turn-2 prefix tokens
+and then diverged because cached and recomputed KV paths are not numerically
+identical. This is an experimental opt-in feature validated only on this
+route, not a default profile setting.
 
 ## Looped Qwen4
 
@@ -45,7 +125,7 @@ context and concurrency within the loop profile's tested KV budget.
 
 ```bash
 ./launcher.sh \
-  --profile experimental/qwen4-35b-a3b-loop/4xT10/nvfp4/dflash2-fp8kv-1x500K-text-image-loop.env \
+  --profile qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-1x500K-text-image-loop.env \
   --model-dir /path/to/Qwen4-35B-A3B-NVFP4 \
   --speculative-model /path/to/Qwen4-35B-A3B-Dflash2 \
   --qwen4-loop-adapter /path/to/ckpt_best_alesha_v3.safetensors \
@@ -102,6 +182,15 @@ dedicated volume with sufficient free space, monitor its usage, and clear stale
 cache data while the service is stopped. `KV_DISK_CPU_BYTES` limits only host
 RAM staging. The launcher fixes `PYTHONHASHSEED=0` when disk caching is enabled
 and rejects another value, so block hashes stay stable across restarts.
+
+Disk KV caching is unavailable for Muse-Glimmer text and image routes on
+vLLM 0.34.0. The OffloadingConnector `kv_role: kv_both` role makes vLLM treat
+the disabled (`limit=0`) video modality as an embedding-only modality and
+inflates the encoder budget from 4,096 to 76,800 tokens, causing startup encoder
+profiling to run out of memory. The launcher rejects this combination; disable
+disk KV or use a text-only route until upstream vLLM fixes it.
+See [issue #324](https://github.com/weicj/vLLM-2080Ti-Definitive/issues/324)
+and [vllm-project/vllm#76843](https://github.com/vllm-project/vllm/issues/76843).
 
 ```bash
 ./launcher.sh \

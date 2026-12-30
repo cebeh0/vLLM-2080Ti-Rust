@@ -11,8 +11,15 @@ PROJECT_ROOT="$MANAGER_ROOT"
 PROJECT_RELEASE_FILE=${PROJECT_RELEASE_FILE:-"$MANAGER_ROOT/PROJECT_RELEASE.env"}
 # shellcheck source=/dev/null
 source "$PROJECT_RELEASE_FILE"
+# Keep an explicit image override separate from the default selected by the
+# shared runtime helper. NemoChonk can then opt into its nightly image without
+# changing the default 0.34 image used by every other model family.
+REQUESTED_VLLM_DOCKER_IMAGE=${VLLM_DOCKER_IMAGE:-}
 # shellcheck source=tools/docker_runtime.sh
 source "$MANAGER_ROOT/tools/docker_runtime.sh"
+DEFAULT_VLLM_DOCKER_IMAGE=$VLLM_DOCKER_IMAGE
+DEFAULT_DOCKER_RUNTIME_IDENTITY=$DOCKER_RUNTIME_IDENTITY
+DEFAULT_DOCKER_VLLM_VERSION=$DOCKER_VLLM_VERSION
 RUNTIME_ROOT=${RUNTIME_ROOT:-"$MANAGER_ROOT"}
 PROFILE_DIR=${PROFILE_DIR:-"$MANAGER_ROOT/profiles"}
 TEMPLATE_DIR=${TEMPLATE_DIR:-"$PROFILE_DIR/templates"}
@@ -23,12 +30,19 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 VERSION=${VERSION:-$FORK_RELEASE}
 MTP_K=${MTP_K:-0}
 MENU_DIGIT_TIMEOUT=${LAUNCHER_MENU_DIGIT_TIMEOUT:-0.8}
+DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD=128
+DEFAULT_PREFILL_SCHEDULE_INTERVAL=4
 HF_OFFICIAL_ENDPOINT=${HF_OFFICIAL_ENDPOINT:-https://huggingface.co}
 HF_MIRROR_ENDPOINT=${HF_MIRROR_ENDPOINT:-https://hf-mirror.com}
 HF_ROUTE_PROBE_MODEL=${HF_ROUTE_PROBE_MODEL:-openai-community/gpt2}
 HF_PREFLIGHT_SAMPLE_TIMEOUT_SECONDS=${HF_PREFLIGHT_SAMPLE_TIMEOUT_SECONDS:-${BUILD_PREFLIGHT_SAMPLE_TIMEOUT_SECONDS:-5}}
 HF_ACTIVE_ENDPOINT=${HF_ACTIVE_ENDPOINT:-}
 HF_ROUTE_MODE_ACTIVE=${HF_ROUTE_MODE_ACTIVE:-}
+MONITOR_MODE=${MONITOR_MODE:-0}
+MONITOR_ONCE=${MONITOR_ONCE:-0}
+CONSOLE_MODE=${CONSOLE_MODE:-0}
+LAUNCHER_CLASSIC=${LAUNCHER_CLASSIC:-0}
+CONSOLE_ARGS=()
 
 banner() {
   cat <<EOF
@@ -373,6 +387,9 @@ infer_speculative_method_from_model_ref() {
     *dflash*)
       printf 'dflash\n'
       ;;
+    *dspine2*)
+      printf 'dflash\n'
+      ;;
   esac
 }
 
@@ -412,8 +429,39 @@ architectures = config.get("architectures") if isinstance(config, dict) else Non
 raise SystemExit(not (isinstance(architectures, list) and "DFlash2DraftModel" in architectures))
 PY
   else
-    [[ "${draft,,}" == *dflash2* ]]
+    [[ "${draft,,}" == *dflash2* ||
+       "${draft,,}" == meta-models/muse-glimmer-1.5-30b-nvfp4-assistant ]]
   fi
+}
+
+is_dspine2_draft() {
+  local draft=$1
+  if [[ -n "$draft" && -r "$draft/config.json" ]] &&
+     python3 - "$draft/config.json" <<'PY'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        config = json.load(stream)
+except (OSError, ValueError):
+    raise SystemExit(1)
+
+architectures = config.get("architectures") if isinstance(config, dict) else None
+raise SystemExit(not (isinstance(architectures, list) and "Qwen4DSpine2DraftModel" in architectures))
+PY
+  then
+    return 0
+  fi
+  [[ "${draft,,}" == *dspine2* ]]
+}
+
+is_dspine2_route() {
+  local draft
+  [[ "$(effective_speculative_method)" == dflash ]] || return 1
+  draft=$(effective_speculative_model)
+  [[ -n "$draft" ]] || return 1
+  is_dspine2_draft "$draft"
 }
 
 effective_speculative_method() {
@@ -511,6 +559,8 @@ current_cudagraph_capture_label() {
   elif [[ "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
     local query_len=$(($(effective_speculative_tokens) + 1))
     printf 'PIECEWISE (%s tokens per request, up to %s requests)\n' "$query_len" "$MAX_NUM_SEQS"
+  elif [[ "${MODEL_FAMILY:-}" == muse_glimmer && "$(effective_speculative_method)" == dflash ]]; then
+    printf 'FULL_DECODE_ONLY (up to %s requests)\n' "$MAX_NUM_SEQS"
   elif [[ "${MODEL_FAMILY:-}" == qwen4_moe && "$MODE" == fast ]]; then
     printf 'FULL_DECODE_ONLY (up to %s requests)\n' "$MAX_NUM_SEQS"
   elif [[ "${MODEL_FAMILY:-}" == nemochonk && ( "$(effective_speculative_method)" == mtp ||
@@ -554,6 +604,8 @@ spec_graph_policy_label() {
     printf 'custom'
   elif [[ "$MODE" == safe ]]; then
     printf 'eager'
+  elif [[ "${MODEL_FAMILY:-}" == muse_glimmer && "$(effective_speculative_method)" == dflash ]]; then
+    printf 'FULL_DECODE_ONLY'
   elif [[ "${MODEL_FAMILY:-}" == nemochonk && ( "$(effective_speculative_method)" == mtp ||
           ( "${PP_SIZE:-1}" == 4 && -z "${NEMO_KV_GPU_MIB:-}" ) ) ]]; then
     printf 'FULL_AND_PIECEWISE'
@@ -641,6 +693,31 @@ effective_speculative_draft_sample_method() {
       printf '%s\n' "${value,,}"
       ;;
   esac
+}
+
+effective_speculative_kv_cache_dtype() {
+  local value
+
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    value=$(json_config_field "$SPECULATIVE_CONFIG" kv_cache_dtype 2>/dev/null || true)
+  else
+    value=${SPECULATIVE_KV_CACHE_DTYPE:-}
+  fi
+  printf '%s\n' "${value,,}"
+}
+
+effective_speculative_draft_tp_size() {
+  local value
+
+  if [[ -n "${SPECULATIVE_CONFIG:-}" ]]; then
+    value=$(json_config_field "$SPECULATIVE_CONFIG" draft_tensor_parallel_size 2>/dev/null || true)
+  else
+    value=${SPECULATIVE_DRAFT_TP_SIZE:-}
+  fi
+  if [[ -z "$value" ]]; then
+    value=${TP_SIZE:-1}
+  fi
+  printf '%s\n' "$value"
 }
 
 trim_url_trailing_slash() {
@@ -817,7 +894,7 @@ current_dflash_download_route_label() {
 }
 
 current_speculative_label() {
-  local method tokens draft_ref suffix
+  local method tokens draft_path draft_ref suffix
 
   method=$(effective_speculative_method)
   tokens=$(effective_speculative_tokens)
@@ -833,10 +910,13 @@ current_speculative_label() {
   fi
 
   if [[ "$method" == "dflash" ]]; then
-    draft_ref=$(effective_speculative_model)
+    draft_path=$(effective_speculative_model)
+    draft_ref=$draft_path
     draft_ref=${draft_ref:-draft-not-set}
     draft_ref=${draft_ref##*/}
-    if [[ "${draft_ref,,}" == *dflash2* ]]; then
+    if is_dspine2_draft "$draft_path"; then
+      printf 'dspine2/%s (%s%s)\n' "$tokens" "$draft_ref" "$suffix"
+    elif is_dflash2_draft "$draft_path"; then
       printf 'dflash2/%s (%s%s)\n' "$tokens" "$draft_ref" "$suffix"
     else
       printf 'dflash/%s (%s%s)\n' "$tokens" "$draft_ref" "$suffix"
@@ -880,8 +960,11 @@ profile_speculative_label() {
     return 0
   fi
 
-  if [[ "$method" == "dflash" && -n "$spec_model" ]]; then
-    if [[ "${spec_model,,}" == *dflash2* ]]; then
+  if [[ "$method" == "dflash" ]]; then
+    if is_dspine2_draft "$spec_model" ||
+       { [[ -z "$spec_model" ]] && [[ "${file,,}" == *dspine2* ]]; }; then
+      printf 'dspine2:%s\n' "$tokens"
+    elif is_dflash2_draft "$spec_model"; then
       printf 'dflash2:%s\n' "$tokens"
     else
       printf 'dflash:%s\n' "$tokens"
@@ -893,16 +976,26 @@ profile_speculative_label() {
 
 ROUTE_PROFILE_KEYS=(
   MODE
+  EXPERIMENTAL
   MODEL_FAMILY
   MODEL_VARIANT
   QUANTIZATION
   KV_CACHE_DTYPE
   KV_CACHE_MIB
+  MUSE_PARALLEL
+  MUSE_PP_LAYER_PARTITION
+  QWEN4_PARALLEL
+  QWEN4_PP_LAYER_PARTITION
+  MUSE_INT4_FLASHINFER_STAGING_MIB
   NEMO_KV_GPU_MIB
+  NEMO_FLASHINFER_STAGING_MIB
+  NEMO_INDEXER_PREFILL_MAX_TOKENS
+  INKLING_PREFIX_TILE
   NEMO_PARALLEL
   NEMO_PP_LAYER_PARTITION
   VLLM_KV_CACHE_LAYOUT
   DECODE_CONTEXT_PARALLEL_SIZE
+  NCCL_P2P_LEVEL
   ENABLE_YARN
   MAX_MODEL_LEN
   GPU_UTIL
@@ -911,6 +1004,7 @@ ROUTE_PROFILE_KEYS=(
   LONG_PREFILL_TOKEN_THRESHOLD
   NO_ASYNC_SCHEDULING
   SPECULATIVE_METHOD
+  SPECULATIVE_MODEL
   QWEN4_LOOP
   QWEN4_MOE_TOP_K
   QWEN4_MOE_NORM_CALIBRATION
@@ -918,19 +1012,30 @@ ROUTE_PROFILE_KEYS=(
   SPECULATIVE_DRAFT_SAMPLE_METHOD
   MESSAGE_TYPE
   MM_PROCESSOR_KWARGS
+  SKIP_MM_PROFILING
 )
 
 PROFILE_RESET_KEYS=(
+  EXPERIMENTAL
   MODEL_FAMILY
   MODEL_VARIANT
   QUANTIZATION
   KV_CACHE_DTYPE
   KV_CACHE_MIB
+  MUSE_PARALLEL
+  MUSE_PP_LAYER_PARTITION
+  QWEN4_PARALLEL
+  QWEN4_PP_LAYER_PARTITION
+  MUSE_INT4_FLASHINFER_STAGING_MIB
   NEMO_KV_GPU_MIB
+  NEMO_FLASHINFER_STAGING_MIB
+  NEMO_INDEXER_PREFILL_MAX_TOKENS
+  INKLING_PREFIX_TILE
   NEMO_PARALLEL
   NEMO_PP_LAYER_PARTITION
   VLLM_KV_CACHE_LAYOUT
   DECODE_CONTEXT_PARALLEL_SIZE
+  NCCL_P2P_LEVEL
   ENABLE_YARN
   MAX_MODEL_LEN
   GPU_UTIL
@@ -946,6 +1051,7 @@ PROFILE_RESET_KEYS=(
   SPECULATIVE_DRAFT_SAMPLE_METHOD
   MESSAGE_TYPE
   MM_PROCESSOR_KWARGS
+  SKIP_MM_PROFILING
 )
 
 # Tracks the optional MODE value installed by the last profile. This lets a
@@ -959,6 +1065,7 @@ NON_INTERACTIVE_CONFIG_KEYS=(
   SERVED_NAME
   SPECULATIVE_MODEL
   PER_REQUEST_SPEC_DECODE_METRICS
+  PREFILL_SCHEDULE_INTERVAL
   PROFILE_DIR
   PROFILE
   PROFILE_FILE
@@ -971,10 +1078,12 @@ NON_INTERACTIVE_CONFIG_KEYS=(
   GGUF_FILE
   GGUF_MM_PROJ
   MODE
+  OPTIMIZATION_LEVEL
   PORT
   SERVICE_SCOPE
   API_ALLOWED_ORIGINS
   GPU_DEVICES
+  DP_SIZE
   TP_SIZE
   PP_SIZE
   CHAT_TEMPLATE_FILE
@@ -988,6 +1097,8 @@ NON_INTERACTIVE_CONFIG_KEYS=(
   TOOL_CALL_PARSER
   TOOL_PARSER_PLUGIN
   ENABLE_PREFIX_CACHING
+  PREFIX_CACHE_RETENTION_INTERVAL
+  PREFIX_CACHE_NEXT_TURN_RETENTION
   KV_DISK_CACHE_DIR
   KV_DISK_CPU_BYTES
   ENABLE_YARN
@@ -996,6 +1107,9 @@ NON_INTERACTIVE_CONFIG_KEYS=(
   VLLM_ENFORCE_STRICT_TOOL_CALLING
   MAMBA_CACHE_MODE
   ENFORCE_EAGER
+  ACTIVATION_STEERING
+  ACTIVATION_STEERING_VECTORS
+  ACTIVATION_STEERING_CAPTURE
   CUSTOM_ALL_REDUCE_MODE
   DISABLE_LOG_STATS
   RUNTIME_ROOT
@@ -1013,11 +1127,13 @@ NON_INTERACTIVE_BOOLEAN_KEYS=(
   SKIP_MM_PROFILING
   ENABLE_AUTO_TOOL_CHOICE
   ENABLE_PREFIX_CACHING
+  PREFIX_CACHE_NEXT_TURN_RETENTION
   ENABLE_YARN
   ENABLE_PROMPT_TOKENS_DETAILS
   DISABLE_PREFIX_CACHING
   VLLM_ENFORCE_STRICT_TOOL_CALLING
   ENFORCE_EAGER
+  ACTIVATION_STEERING
   NO_ASYNC_SCHEDULING
   DISABLE_HYBRID_KV_CACHE_MANAGER
   DISABLE_CUSTOM_ALL_REDUCE
@@ -1219,6 +1335,22 @@ parse_launcher_args() {
         PRINT_CONFIG=1
         NON_INTERACTIVE=1
         ;;
+      --monitor)
+        MONITOR_MODE=1
+        ;;
+      --monitor-once)
+        MONITOR_MODE=1
+        MONITOR_ONCE=1
+        ;;
+      --console|--tui)
+        CONSOLE_MODE=1
+        CONSOLE_ARGS=("$@")
+        break
+        ;;
+      --classic)
+        CONSOLE_MODE=0
+        LAUNCHER_CLASSIC=1
+        ;;
       --set)
         (($#)) || die "--set expects KEY=VALUE."
         parse_set_assignment "$1" cli
@@ -1276,12 +1408,24 @@ reset_route_profile_fields() {
 
 profile_key_is_allowed() {
   case "$1" in
-MODE|MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION|KV_CACHE_DTYPE|KV_CACHE_MIB|NEMO_KV_GPU_MIB|NEMO_PARALLEL|NEMO_PP_LAYER_PARTITION|VLLM_KV_CACHE_LAYOUT|DECODE_CONTEXT_PARALLEL_SIZE|ENABLE_YARN|MAX_MODEL_LEN|GPU_UTIL|\
+    MODE|EXPERIMENTAL|MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION|KV_CACHE_DTYPE|KV_CACHE_MIB|MUSE_PARALLEL|MUSE_PP_LAYER_PARTITION|QWEN4_PARALLEL|QWEN4_PP_LAYER_PARTITION|NEMO_KV_GPU_MIB|NEMO_PARALLEL|NEMO_PP_LAYER_PARTITION|VLLM_KV_CACHE_LAYOUT|DECODE_CONTEXT_PARALLEL_SIZE|NCCL_P2P_LEVEL|ENABLE_YARN|MAX_MODEL_LEN|GPU_UTIL|MUSE_INT4_FLASHINFER_STAGING_MIB|NEMO_FLASHINFER_STAGING_MIB|NEMO_INDEXER_PREFILL_MAX_TOKENS|INKLING_PREFIX_TILE|\
 MAX_BATCHED_TOKENS|MAX_NUM_SEQS|LONG_PREFILL_TOKEN_THRESHOLD|NO_ASYNC_SCHEDULING|\
-SPECULATIVE_METHOD|SPECULATIVE_TOKENS|SPECULATIVE_DRAFT_SAMPLE_METHOD|MESSAGE_TYPE|MM_PROCESSOR_KWARGS|QWEN4_LOOP|QWEN4_MOE_TOP_K|QWEN4_MOE_NORM_CALIBRATION)
+SPECULATIVE_METHOD|SPECULATIVE_MODEL|SPECULATIVE_TOKENS|SPECULATIVE_DRAFT_SAMPLE_METHOD|MESSAGE_TYPE|MM_PROCESSOR_KWARGS|SKIP_MM_PROFILING|QWEN4_LOOP|QWEN4_MOE_TOP_K|QWEN4_MOE_NORM_CALIBRATION)
       return 0
       ;;
     *)
+      return 1
+      ;;
+  esac
+}
+
+validate_nccl_p2p_level() {
+  case "${NCCL_P2P_LEVEL:-}" in
+    ""|LOC|NVL|PIX|PXB|PHB|NODE|SYS)
+      return 0
+      ;;
+    *)
+      echo "ERROR: NCCL_P2P_LEVEL must be one of LOC, NVL, PIX, PXB, PHB, NODE, SYS." >&2
       return 1
       ;;
   esac
@@ -1440,6 +1584,162 @@ apply_profile_overrides() {
   done < <(sed -nE 's/^([A-Za-z_][A-Za-z0-9_]*)=.*/\1/p' "$file" | sort -u)
 }
 
+translate_legacy_profile_relative() {
+  local rel=$1
+  local -a parts dirs non_topo
+  local n old_hw model exp fname d q hw quant topo newrel
+
+  [[ "$rel" == *.env ]] || return 1
+  IFS='/' read -r -a parts <<< "$rel"
+  n=${#parts[@]}
+  (( n >= 3 )) || return 1
+
+  case "${parts[0]}" in
+    experimental)
+      (( n >= 4 )) || return 1
+      exp=${parts[1]}
+      old_hw=${parts[2]}
+      fname=${parts[$((n - 1))]}
+      if (( n > 4 )); then
+        dirs=("${parts[@]:3:$((n - 4))}")
+      fi
+      case "$exp" in
+        qwen4-35b-a3b-dcp1|qwen4-35b-a3b-dspine2|qwen4-35b-a3b-loop|qwen4-moe-topk)
+          model=qwen4-35b-a3b
+          ;;
+        qwen38-flash-next-gguf)
+          model=qwen38-flash-next
+          ;;
+        *)
+          model=$exp
+          ;;
+      esac
+      ;;
+    2x2080Ti|4x2080Ti|2xT10|4xT10|8xT10)
+      (( n >= 3 )) || return 1
+      old_hw=${parts[0]}
+      model=${parts[1]}
+      fname=${parts[$((n - 1))]}
+      if (( n > 3 )); then
+        dirs=("${parts[@]:2:$((n - 3))}")
+      fi
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+
+  case "$old_hw" in
+    2x2080Ti) hw=2x22G ;;
+    4x2080Ti) hw=4x22G ;;
+    2xT10) hw=2x16G ;;
+    4xT10) hw=4x16G ;;
+    8xT10) hw=8x16G ;;
+    *) return 1 ;;
+  esac
+
+  case "$model" in
+    qwen27b) model=qwen38-27b ;;
+    qwen35b) model=qwen36-35b ;;
+  esac
+
+  topo=""
+  for d in "${dirs[@]}"; do
+    case "$d" in
+      tp2|tp4|tp8|tp2pp2|pp4) topo=$d ;;
+      official) ;;
+      *) non_topo+=("$d") ;;
+    esac
+  done
+
+  q=${non_topo[0]:-}
+  case "$model" in
+    qwen4-35b-a3b)
+      case "$q" in
+        int4) quant=int4_w4a16 ;;
+        nvfp4) quant=nvfp4_w4a16 ;;
+        fp8) quant=fp8_w8a16 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    qwen38-27b)
+      case "$q" in
+        w8a16) quant=fp8_w8a16 ;;
+        w4a16)
+          if [[ "$old_hw" == 2xT10 ]]; then
+            quant=int4_w4a16
+          else
+            quant=nvfp4_w4a16
+          fi
+          ;;
+        *) return 1 ;;
+      esac
+      ;;
+    qwen36-35b) quant=fp8_w8a16 ;;
+    inkling-2-mini) quant=inkling2 ;;
+    muse15-30b)
+      case "$q" in
+        int4) quant=int4_w4a8 ;;
+        nvfp4) quant=nvfp4_w4a16 ;;
+        fp8) quant=fp8_w8a16 ;;
+        int8) quant=int8_w8a8 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    nemochonk-nano) quant=mxfp8_mxfp4 ;;
+    qwen38-flash-next)
+      case "$q" in
+        nvfp4) quant=nvfp4_w4a16 ;;
+        iq1-m-coder) quant=gguf_iq1_m_coder ;;
+        ud-q2-0) quant=gguf_ud_q2_0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    deepseek-v41-flash-1017)
+      case "$q" in
+        iq2-xxs) quant=gguf_iq2_xxs ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *) return 1 ;;
+  esac
+
+  if [[ -z "$topo" ]]; then
+    case "$model" in
+      nemochonk-nano) topo=pp4 ;;
+      *)
+        case "$hw" in
+          2x22G|2x16G) topo=tp2 ;;
+          4x16G|4x22G) topo=tp4 ;;
+          8x16G) topo=tp8 ;;
+          *) return 1 ;;
+        esac
+        ;;
+    esac
+  fi
+
+  newrel="$model/$quant/$hw/$topo/$fname"
+  [[ "$newrel" != "$rel" ]] || return 1
+  if [[ ! -f "$PROFILE_DIR/$newrel" && -f "$PROFILE_DIR/$model/experimental/$quant/$hw/$topo/$fname" ]]; then
+    newrel="$model/experimental/$quant/$hw/$topo/$fname"
+  fi
+  printf '%s\n' "$newrel"
+}
+
+translate_legacy_profile_path() {
+  local file=${1%.env}.env
+  local rel newrel
+  if [[ "$file" == "$PROFILE_DIR/"* ]]; then
+    rel=${file#"$PROFILE_DIR"/}
+  elif [[ "$file" == /* ]]; then
+    return 1
+  else
+    rel=$file
+  fi
+  newrel=$(translate_legacy_profile_relative "$rel") || return 1
+  printf '%s\n' "$PROFILE_DIR/$newrel"
+}
+
 resolve_profile_file() {
   local file renamed="" relative
   if [[ -n "${PROFILE_FILE:-}" ]]; then
@@ -1457,8 +1757,105 @@ resolve_profile_file() {
     printf '%s\n' "${file%.env}.env"
     return 0
   fi
+  if [[ -z "${PROFILE_FILE:-}" && -z "${PROFILE:-}" ]]; then
+    return 1
+  fi
+  if local legacy; legacy=$(translate_legacy_profile_path "$file" 2>/dev/null) && [[ -f "$legacy" ]]; then
+    printf '%s\n' "$legacy"
+    return 0
+  fi
   # Resolve old shipped profile names in saved launcher state and scripts.
   case "${file%.env}" in
+    "$PROFILE_DIR"/2xT10/muse15-30b/int4/dflash7-int4kv-1x1048K-text-image)
+      renamed="${file%/*}/dflash2-int4kv-1x1M-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/int4/dflash7-int4kv-2x477K-text-image)
+      renamed="${file%/*}/dflash2-int4kv-2x650K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/int4/dflash2-int4kv-1x900K-text-image)
+      renamed="${file%/*}/dflash2-int4kv-1x1M-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/int4/dflash2-int4kv-2x360K-text-image)
+      renamed="${file%/*}/dflash2-int4kv-2x650K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash7-fp8kv-1x320K-text-image)
+      renamed="${file%/*}/dflash2-fp8kv-1x900K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash7-nvfp4kv-1x600K-text-image)
+      renamed="${file%/*}/dflash2-nvfp4kv-1x1M-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash7-nvfp4kv-2x260K-text-image)
+      renamed="${file%/*}/dflash2-nvfp4kv-2x750K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash2-fp8kv-1x320K-text-image)
+      renamed="${file%/*}/dflash2-fp8kv-1x900K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-1x600K-text-image)
+      renamed="${file%/*}/dflash2-nvfp4kv-1x1M-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-2x260K-text-image)
+      renamed="${file%/*}/dflash2-nvfp4kv-2x750K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash2-fp8kv-1x1M-text-only)
+      renamed="${file%/*}/dflash2-fp8kv-1x900K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-2x1M-text-only)
+      renamed="${file%/*}/dflash2-nvfp4kv-2x750K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-4x512K-text-only)
+      renamed="${file%/*}/dflash2-nvfp4kv-4x375K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-8x256K-text-only)
+      renamed="${file%/*}/dflash2-nvfp4kv-8x170K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/2xT10/muse15-30b/*/dflash7-*)
+      renamed="${file%/*}/dflash2-${file##*/dflash7-}"
+      ;;
+    */4xT10/muse15-30b/fp8/dflash2-fp8kv-pp2-1x720K-text-image)
+      renamed="${file%/*}/tp2pp2/dflash2-fp8kv-1x1M-text-image.env"
+      ;;
+    */4xT10/muse15-30b/fp8/dflash2-fp8kv-pp2-2x350K-text-image)
+      renamed="${file%/*}/tp2pp2/dflash2-fp8kv-2x560K-text-image.env"
+      ;;
+    */4xT10/muse15-30b/fp8/dflash2-fp8kv-1x180K-text-image)
+      renamed="${file%/*}/tp4/dflash2-fp8kv-1x1M-text-image.env"
+      ;;
+    */4xT10/muse15-30b/fp8/tp2pp2/dflash2-fp8kv-1x1048K-text-image)
+      renamed="${file%/*}/dflash2-fp8kv-1x1M-text-image.env"
+      ;;
+    */4xT10/muse15-30b/fp8/tp2pp2/dflash2-fp8kv-2x525K-text-image)
+      renamed="${file%/*}/dflash2-fp8kv-2x560K-text-image.env"
+      ;;
+    */4xT10/muse15-30b/fp8/tp4/dflash2-fp8kv-1x180K-text-image)
+      renamed="${file%/*}/dflash2-fp8kv-1x1M-text-image.env"
+      ;;
+    */4xT10/muse15-30b/fp8/tp4/dflash2-fp8kv-1x1M-text-only)
+      renamed="${file%/*}/dflash2-fp8kv-1x1M-text-image.env"
+      ;;
+    */4xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-2x1048K-text-image)
+      renamed="${file%/*}/tp4/dflash2-nvfp4kv-2x1M-text-image.env"
+      ;;
+    */4xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-4x500K-text-image)
+      renamed="${file%/*}/tp4/dflash2-nvfp4kv-4x512K-text-image.env"
+      ;;
+    */4xT10/muse15-30b/nvfp4/tp4/dflash2-nvfp4kv-2x1048K-text-image)
+      renamed="${file%/*}/dflash2-nvfp4kv-2x1M-text-image.env"
+      ;;
+    */4xT10/muse15-30b/nvfp4/tp4/dflash2-nvfp4kv-4x500K-text-image)
+      renamed="${file%/*}/dflash2-nvfp4kv-4x512K-text-image.env"
+      ;;
+    */4xT10/muse15-30b/nvfp4/tp2pp2/dflash2-nvfp4kv-4x1048K-text-image)
+      renamed="${file%/*}/dflash2-nvfp4kv-4x1M-text-image.env"
+      ;;
+    */4xT10/muse15-30b/nvfp4/tp2pp2/dflash2-nvfp4kv-8x500K-text-image)
+      renamed="${file%/*}/dflash2-nvfp4kv-8x512K-text-image.env"
+      ;;
+    */4xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-*)
+      renamed="${file%/*}/tp4/${file##*/}"
+      ;;
+    */4xT10/muse15-30b/int8/dflash2-fp8kv-2x425K-text-image|"$PROFILE_DIR"/muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x425K-text-image)
+      renamed="$PROFILE_DIR/muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x750K-text-image.env"
+      ;;
     "$PROFILE_DIR"/2x2080Ti/qwen27b/*|"$PROFILE_DIR"/2xT10/qwen27b/*|"$PROFILE_DIR"/4xT10/qwen27b/*)
       renamed=${file#"$PROFILE_DIR"/}
       renamed="$PROFILE_DIR/${renamed/\/qwen27b\//\/qwen38-27b\/}"
@@ -1468,11 +1865,19 @@ resolve_profile_file() {
       ;;
     "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-1x393K-text-image|\
     "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-1x655K-text-image)
-      renamed="${file%/*}/dflash2-fp8kv-1x850K-text-image.env"
+      renamed="${file%/*}/tp4/dflash2-fp8kv-1x850K-text-image.env"
       ;;
     "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-2x151K-text-image|\
     "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-2x350K-text-image)
-      renamed="${file%/*}/dflash2-fp8kv-2x360K-text-image.env"
+      renamed="${file%/*}/tp4/dflash2-fp8kv-2x360K-text-image.env"
+      ;;
+    "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-1x850K-text-image|\
+    "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-2x360K-text-image|\
+    "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-3x200K-text-image|\
+    "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image|\
+    "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image|\
+    "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image)
+      renamed="${file%/*}/tp4/${file##*/}"
       ;;
     "$PROFILE_DIR"/2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x426K-text-image)
       renamed="${file%/*}/dflash2-fp8kv-1x420K-text-image.env"
@@ -1482,15 +1887,19 @@ resolve_profile_file() {
     "$PROFILE_DIR"/4xT10/nemochonk-nano/mtp3-fp8kv-pp4-1x49K-gpu-kv-text-image)
       renamed="${file%/*}/mtp3-fp8kv-pp4-1x56K-gpu-kv-text-image.env"
       ;;
-    "$PROFILE_DIR"/4xT10/nemochonk-nano/mtp3-fp8kv-pp4-2x524K-host-kv-text-image)
-      renamed="${file%/*}/mtp3-fp8kv-pp4-2x500K-host-kv-text-image.env"
+    "$PROFILE_DIR"/4xT10/nemochonk-nano/mtp3-fp8kv-pp4-2x524K-host-kv-text-image|\
+    "$PROFILE_DIR"/4xT10/nemochonk-nano/mtp3-fp8kv-pp4-2x500K-host-kv-text-image)
+      renamed="$PROFILE_DIR/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/mtp3-fp8kv-pp4-2x500K-host-kv-text-image.env"
       ;;
     "$PROFILE_DIR"/4xT10/nemochonk-nano/mtp3-nvfp4kv-pp4-1x49K-gpu-kv-text-only|\
     "$PROFILE_DIR"/4xT10/nemochonk-nano/mtp3-nvfp4kv-pp4-1x98K-gpu-kv-text-only)
       renamed="${file%/*}/mtp3-nvfp4kv-pp4-1x210K-gpu-kv-text-only.env"
       ;;
+    "$PROFILE_DIR"/4xT10/nemochonk-nano/nomtp-nvfp4kv-pp4-1x368K-gpu-kv-text-only)
+      renamed="$PROFILE_DIR/nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/nomtp-nvfp4kv-pp4-1x368K-gpu-kv-text-only.env"
+      ;;
     "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x240K-text-image-dcp1)
-      renamed="$PROFILE_DIR/experimental/qwen4-35b-a3b-dcp1/4xT10/nvfp4/dflash2-fp8kv-3x220K-text-image-dcp1.env"
+      renamed="$PROFILE_DIR/qwen4-35b-a3b/experimental/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-3x220K-text-image-dcp1.env"
       ;;
     "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/*/*-dcp1)
       relative=${file#"$PROFILE_DIR"/4xT10/qwen4-35b-a3b/}
@@ -1504,8 +1913,11 @@ resolve_profile_file() {
       relative=${file#"$PROFILE_DIR"/4xT10/qwen38-flash-next/}
       renamed="$PROFILE_DIR/experimental/qwen38-flash-next-gguf/4xT10/$relative"
       ;;
+    "$PROFILE_DIR"/8xT10/qwen38-flash-next/nvfp4/dflash2-fp8kv-3x240K-text-image)
+      renamed="$PROFILE_DIR/qwen38-flash-next/experimental/nvfp4_w4a16/8x16G/tp8/dflash2-fp8kv-3x240K-text-image.env"
+      ;;
     "$PROFILE_DIR"/8xT10/deepseek-v41-flash-1017/gguf-iq2xxs-nvfp4kv-2x1048K-text-only)
-      renamed="$PROFILE_DIR/experimental/deepseek-v41-flash-1017/8xT10/iq2-xxs/${file##*/}"
+      renamed="$PROFILE_DIR/deepseek-v41-flash-1017/experimental/gguf_iq2_xxs/8x16G/tp8/${file##*/}"
       ;;
     "$PROFILE_DIR"/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x500K-text-image)
       renamed="${file%/*}/dflash2-fp8kv-2x524K-text-image.env"
@@ -1517,9 +1929,16 @@ resolve_profile_file() {
       renamed="${file/\/inkling-2-mini\/official\//\/inkling-2-mini\/}"
       ;;
   esac
-  if [[ -n "$renamed" && -f "${renamed%.env}.env" ]]; then
-    printf '%s\n' "${renamed%.env}.env"
-    return 0
+  if [[ -n "$renamed" ]]; then
+    local candidate=${renamed%.env}.env
+    if [[ -f "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    if local legacy; legacy=$(translate_legacy_profile_path "$candidate" 2>/dev/null) && [[ -f "$legacy" ]]; then
+      printf '%s\n' "$legacy"
+      return 0
+    fi
   fi
   return 1
 }
@@ -1530,10 +1949,10 @@ is_qwen4_t10_dcp2_static_kv_profile() {
      "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 2 && -z "${KV_DISK_CACHE_DIR:-}" ]] || return 1
   profile_file=$(resolve_profile_file) || return 1
   if [[ "${QUANTIZATION:-}" == fp8 ]]; then
-    [[ "$profile_file" == "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-@(1x850K|2x360K|3x200K)-text-image.env ]]
+    [[ "$profile_file" == "$PROFILE_DIR"/qwen4-35b-a3b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-@(1x850K|2x360K|3x200K)-text-image.env ]]
   else
     [[ "${QUANTIZATION:-}" == modelopt_mixed &&
-       "$profile_file" == "$PROFILE_DIR"/4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image.env ]]
+       "$profile_file" == "$PROFILE_DIR"/qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-4x262K-text-image.env ]]
   fi
 }
 
@@ -1542,7 +1961,7 @@ is_docker_tp4_t10_qwen_profile() {
      "${MODEL_FAMILY:-}" == qwen35 ]] || return 1
   local profile_file
   profile_file=$(resolve_profile_file) || return 1
-  [[ "$profile_file" == "$PROFILE_DIR"/4xT10/@(qwen38-27b|qwen27b)/* ]]
+  [[ "$profile_file" == "$PROFILE_DIR"/qwen38-27b/*/4x16G/tp4/* ]]
 }
 
 docker_t10_220k_prefix_cache() {
@@ -1550,20 +1969,20 @@ docker_t10_220k_prefix_cache() {
   if [[ -z "$profile_file" ]]; then
     profile_file=$(resolve_profile_file) || return 1
   fi
-  [[ "$profile_file" == "$PROFILE_DIR"/4xT10/@(qwen38-27b|qwen27b)/w8a16/dflash2-fp8kv-2x220K-text-only.env &&
+  [[ "$profile_file" == "$PROFILE_DIR"/qwen38-27b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-2x220K-text-only.env &&
      "$(current_prefix_cache_label)" == enabled ]]
 }
 
 docker_profile_gpu_util() {
   local file=$1 value=$2 route
-  if [[ "$file" == "$PROFILE_DIR"/4xT10/@(qwen38-27b|qwen27b)/* ]]; then
-    route=${file#"$PROFILE_DIR"/4xT10/}
-    case "${route#*/}:$value" in
-      w8a16/dflash2-fp16kv-1x240K-text-image.env:0.96|w8a16/dflash2-fp16kv-1x240K-text-image.env:0.965)
+  if [[ "$file" == "$PROFILE_DIR"/qwen38-27b/*/4x16G/tp4/* ]]; then
+    route=${file#"$PROFILE_DIR"/qwen38-27b/}
+    case "${route}:$value" in
+      fp8_w8a16/4x16G/tp4/dflash2-fp16kv-1x240K-text-image.env:0.96|fp8_w8a16/4x16G/tp4/dflash2-fp16kv-1x240K-text-image.env:0.965)
         value=0.96
         [[ "$(current_prefix_cache_label)" == enabled ]] && value=0.965
         ;;
-      w8a16/dflash2-fp8kv-2x220K-text-only.env:0.9[46]|w8a16/dflash2-fp8kv-2x220K-text-only.env:0.948)
+      fp8_w8a16/4x16G/tp4/dflash2-fp8kv-2x220K-text-only.env:0.9[46]|fp8_w8a16/4x16G/tp4/dflash2-fp8kv-2x220K-text-only.env:0.948)
         value=0.94
         docker_t10_220k_prefix_cache "$file" && value=0.948
         ;;
@@ -1576,9 +1995,23 @@ docker_profile_gpu_util() {
 
 load_manager_state() {
   [[ -f "$STATE_FILE" ]] || return 0
-  local launcher_state_version=1
+  local key launcher_state_version=1
+  local -A prefill_overrides=()
+  for key in LONG_PREFILL_TOKEN_THRESHOLD PREFILL_SCHEDULE_INTERVAL \
+    MUSE_INT4_FLASHINFER_STAGING_MIB NEMO_FLASHINFER_STAGING_MIB NEMO_INDEXER_PREFILL_MAX_TOKENS \
+    INKLING_PREFIX_TILE; do
+    config_key_has_override "$key" || continue
+    prefill_overrides["$key"]=${!key-}
+  done
   # shellcheck disable=SC1090
   source "$STATE_FILE" || return
+  for key in "${!prefill_overrides[@]}"; do
+    if config_key_has_explicit_value "$key"; then
+      printf -v "$key" '%s' "${prefill_overrides[$key]}"
+    else
+      unset "$key"
+    fi
+  done
   if [[ "$launcher_state_version" == 1 &&
         "${MODEL_FAMILY:-}" == qwen4_moe && "${KV_CACHE_DTYPE:-}" == nvfp4 &&
         "${MM_IMAGE_LIMIT:-}" == 1 &&
@@ -1589,6 +2022,13 @@ load_manager_state() {
 }
 
 save_manager_state() {
+  local saved_dp_size=${DP_SIZE:-} saved_tp_size=${TP_SIZE:-} saved_pp_size=${PP_SIZE:-}
+  if [[ "${MUSE_PARALLEL:-}" == tp2pp2 || "${QWEN4_PARALLEL:-}" == tp2pp2 ]]; then
+    # Other profiles should fall back to the selected GPU count after a restart.
+    saved_dp_size=""
+    saved_tp_size=""
+    saved_pp_size=""
+  fi
   mkdir -p "$LOG_DIR"
   {
     printf 'launcher_state_version=2\n'
@@ -1600,16 +2040,26 @@ save_manager_state() {
     printf 'MODEL_VARIANT=%q\n' "${MODEL_VARIANT:-}"
     printf 'SERVED_NAME=%q\n' "${SERVED_NAME:-}"
     printf 'GPU_DEVICES=%q\n' "${GPU_DEVICES:-}"
-    printf 'TP_SIZE=%q\n' "${TP_SIZE:-}"
-    printf 'PP_SIZE=%q\n' "${PP_SIZE:-}"
+    printf 'DP_SIZE=%q\n' "$saved_dp_size"
+    printf 'TP_SIZE=%q\n' "$saved_tp_size"
+    printf 'PP_SIZE=%q\n' "$saved_pp_size"
     printf 'QUANTIZATION=%q\n' "${QUANTIZATION:-}"
     printf 'KV_CACHE_MIB=%q\n' "${KV_CACHE_MIB:-}"
+    printf 'MUSE_PARALLEL=%q\n' "${MUSE_PARALLEL:-}"
+    printf 'MUSE_PP_LAYER_PARTITION=%q\n' "${MUSE_PP_LAYER_PARTITION:-}"
+    printf 'QWEN4_PARALLEL=%q\n' "${QWEN4_PARALLEL:-}"
+    printf 'QWEN4_PP_LAYER_PARTITION=%q\n' "${QWEN4_PP_LAYER_PARTITION:-}"
+    printf 'MUSE_INT4_FLASHINFER_STAGING_MIB=%q\n' "${MUSE_INT4_FLASHINFER_STAGING_MIB:-}"
     printf 'NEMO_KV_GPU_MIB=%q\n' "${NEMO_KV_GPU_MIB:-}"
+    printf 'NEMO_FLASHINFER_STAGING_MIB=%q\n' "${NEMO_FLASHINFER_STAGING_MIB:-}"
+    printf 'NEMO_INDEXER_PREFILL_MAX_TOKENS=%q\n' "${NEMO_INDEXER_PREFILL_MAX_TOKENS:-}"
+    printf 'INKLING_PREFIX_TILE=%q\n' "${INKLING_PREFIX_TILE:-}"
     printf 'NEMO_PARALLEL=%q\n' "${NEMO_PARALLEL:-}"
     printf 'NEMO_PP_LAYER_PARTITION=%q\n' "${NEMO_PP_LAYER_PARTITION:-}"
     printf 'KV_CACHE_DTYPE=%q\n' "${KV_CACHE_DTYPE:-}"
     printf 'VLLM_KV_CACHE_LAYOUT=%q\n' "${VLLM_KV_CACHE_LAYOUT:-}"
     printf 'DECODE_CONTEXT_PARALLEL_SIZE=%q\n' "${DECODE_CONTEXT_PARALLEL_SIZE:-}"
+    printf 'NCCL_P2P_LEVEL=%q\n' "${NCCL_P2P_LEVEL:-}"
     printf 'MAMBA_CACHE_MODE=%q\n' "${MAMBA_CACHE_MODE:-}"
     printf 'ENABLE_PREFIX_CACHING=%q\n' "${ENABLE_PREFIX_CACHING:-1}"
     printf 'KV_DISK_CACHE_DIR=%q\n' "${KV_DISK_CACHE_DIR:-}"
@@ -1620,6 +2070,8 @@ save_manager_state() {
     printf 'MAX_BATCHED_TOKENS=%q\n' "${MAX_BATCHED_TOKENS:-}"
     printf 'MAX_NUM_SEQS=%q\n' "${MAX_NUM_SEQS:-}"
     printf 'LONG_PREFILL_TOKEN_THRESHOLD=%q\n' "${LONG_PREFILL_TOKEN_THRESHOLD:-}"
+    printf 'PREFILL_SCHEDULE_INTERVAL=%q\n' "${PREFILL_SCHEDULE_INTERVAL:-}"
+    printf 'OPTIMIZATION_LEVEL=%q\n' "${OPTIMIZATION_LEVEL:-}"
     printf 'MTP_K=%q\n' "${MTP_K:-}"
     printf 'SPECULATIVE_METHOD=%q\n' "${SPECULATIVE_METHOD:-}"
     printf 'SPECULATIVE_MODEL=%q\n' "${SPECULATIVE_MODEL:-}"
@@ -1664,6 +2116,9 @@ save_manager_state() {
     printf 'TOOL_PARSER_PLUGIN=%q\n' "${TOOL_PARSER_PLUGIN:-}"
     printf 'VLLM_ENFORCE_STRICT_TOOL_CALLING=%q\n' "${VLLM_ENFORCE_STRICT_TOOL_CALLING:-}"
     printf 'ENFORCE_EAGER=%q\n' "${ENFORCE_EAGER:-}"
+    printf 'ACTIVATION_STEERING=%q\n' "${ACTIVATION_STEERING:-}"
+    printf 'ACTIVATION_STEERING_VECTORS=%q\n' "${ACTIVATION_STEERING_VECTORS:-}"
+    printf 'ACTIVATION_STEERING_CAPTURE=%q\n' "${ACTIVATION_STEERING_CAPTURE:-}"
     printf 'NO_ASYNC_SCHEDULING=%q\n' "${NO_ASYNC_SCHEDULING:-}"
     printf 'DISABLE_HYBRID_KV_CACHE_MANAGER=%q\n' "${DISABLE_HYBRID_KV_CACHE_MANAGER:-}"
     printf 'DISABLE_PREFIX_CACHING=%q\n' "${DISABLE_PREFIX_CACHING:-}"
@@ -1689,6 +2144,11 @@ save_manager_state() {
     printf 'LAST_PERF_SAMPLES=%q\n' "${LAST_PERF_SAMPLES:-}"
     printf 'LAST_PERF_LONG_PREFILL=%q\n' "${LAST_PERF_LONG_PREFILL:-}"
     printf 'LAST_PERF_LONG_DECODE=%q\n' "${LAST_PERF_LONG_DECODE:-}"
+    printf 'LAST_PERF_CONCURRENCY=%q\n' "${LAST_PERF_CONCURRENCY:-}"
+    printf 'LAST_PERF_CONCURRENCY_PREFILL=%q\n' "${LAST_PERF_CONCURRENCY_PREFILL:-}"
+    printf 'LAST_PERF_CONCURRENCY_DECODE=%q\n' "${LAST_PERF_CONCURRENCY_DECODE:-}"
+    printf 'LAST_PERF_CONCURRENCY_WINDOW=%q\n' "${LAST_PERF_CONCURRENCY_WINDOW:-}"
+    printf 'LAST_PERF_CONCURRENCY_NOTE=%q\n' "${LAST_PERF_CONCURRENCY_NOTE:-}"
   } > "$STATE_FILE"
 }
 
@@ -1745,14 +2205,18 @@ model_families_match() {
 
 profile_family_dir() {
   if [[ -n "${PROFILE:-}" && "$PROFILE" == */* ]]; then
-    local profile_file selected=$PROFILE
+    local profile_file selected=$PROFILE first
     if profile_file=$(PROFILE_FILE= resolve_profile_file); then
       selected=${profile_file#"$PROFILE_DIR"/}
     fi
-    local parent=${selected%/*}
-    [[ "${parent##*/}" == "user" ]] && parent=${parent%/*}
-    printf '%s\n' "$parent"
-    return 0
+    first=${selected%%/*}
+    case "$first" in
+      2x2080Ti|4x2080Ti|2xT10|4xT10|8xT10) ;;
+      *)
+        printf '%s\n' "$first"
+        return 0
+        ;;
+    esac
   fi
   case "${MODEL_FAMILY:-}" in
     gemma*) echo gemma31b ;;
@@ -1893,19 +2357,21 @@ apply_family_reasoning_defaults() {
     REASONING_PARSER=qwen4
   elif default_qwen_reasoning_parser_applies; then
     case "${REASONING_PARSER:-}" in
-      qwen4|mistral) REASONING_PARSER="" ;;
+      qwen4|mistral|muse_glimmer) REASONING_PARSER="" ;;
     esac
     REASONING_PARSER=${REASONING_PARSER:-qwen3}
   elif [[ "$MODEL_FAMILY" == nemochonk ]]; then
     # Parse Mistral [THINK]/[/THINK] markers before emitting chat content.
     REASONING_PARSER=mistral
+  elif [[ "$MODEL_FAMILY" == muse_glimmer ]]; then
+    REASONING_PARSER=muse_glimmer
   elif [[ "$MODEL_FAMILY" == inkling2 ]]; then
     REASONING_PARSER=inkling
   elif [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
     REASONING_PARSER=deepseek_v41
   elif [[ "${REASONING_PARSER:-}" == qwen3 || "${REASONING_PARSER:-}" == inkling ||
           "${REASONING_PARSER:-}" == deepseek_v41 || "${REASONING_PARSER:-}" == qwen4 ||
-          "${REASONING_PARSER:-}" == mistral ]]; then
+          "${REASONING_PARSER:-}" == mistral || "${REASONING_PARSER:-}" == muse_glimmer ]]; then
     REASONING_PARSER=""
   fi
 }
@@ -1919,7 +2385,26 @@ apply_prefix_cache_defaults() {
 
   if [[ "${DISABLE_PREFIX_CACHING:-0}" == "1" ]]; then
     ENABLE_PREFIX_CACHING=0
-    return 0
+  fi
+
+  if [[ -n "${PREFIX_CACHE_RETENTION_INTERVAL:-}" ]]; then
+    if [[ ! "$PREFIX_CACHE_RETENTION_INTERVAL" =~ ^(0|[1-9][0-9]*)$ ]]; then
+      echo "ERROR: PREFIX_CACHE_RETENTION_INTERVAL must be a non-negative integer." >&2
+      return 1
+    fi
+  fi
+  if [[ -n "${PREFIX_CACHE_NEXT_TURN_RETENTION:-}" ]]; then
+    PREFIX_CACHE_NEXT_TURN_RETENTION=$(normalize_bool "$PREFIX_CACHE_NEXT_TURN_RETENTION")
+    if [[ "$PREFIX_CACHE_NEXT_TURN_RETENTION" == "1" ]]; then
+      if [[ "$(current_prefix_cache_label)" != enabled ]]; then
+        echo "ERROR: PREFIX_CACHE_NEXT_TURN_RETENTION=1 requires prefix caching to be enabled." >&2
+        return 1
+      fi
+      VLLM_SWA_NEXT_TURN_RETENTION=1
+    else
+      VLLM_SWA_NEXT_TURN_RETENTION=0
+    fi
+    export VLLM_SWA_NEXT_TURN_RETENTION
   fi
 
   if config_key_has_explicit_value MAMBA_CACHE_MODE; then
@@ -2021,23 +2506,45 @@ current_tool_calling_label() {
 
 current_prefix_cache_label() {
   if [[ "$(normalize_bool "${DISABLE_PREFIX_CACHING:-0}")" == 1 ||
-        ( "${MODEL_FAMILY:-}" == nemochonk && -n "${NEMO_KV_GPU_MIB:-}" ) ]]; then
+        "$(normalize_bool "${ENABLE_PREFIX_CACHING:-1}")" != 1 ]]; then
     printf 'disabled'
-  elif [[ "${MODEL_VARIANT:-}" == flash-next-* || "${MODEL_FAMILY:-}" == deepseek_v41 ]] ||
-       [[ "${MODEL_FAMILY:-}" == qwen4_moe && "${KV_CACHE_DTYPE:-}" == nvfp4 ]] ||
-       [[ "${MODEL_FAMILY:-}" == nemochonk && "${PP_SIZE:-1}" == 4 ]]; then
-    # Keep prefix caching opt-in on these routes. The menu records an
-    # explicit zero for DISABLE_PREFIX_CACHING when the user enables it.
-    if [[ "$(normalize_bool "${ENABLE_PREFIX_CACHING:-1}")" == 1 ]] &&
-       { [[ -n "${DISABLE_PREFIX_CACHING:-}" ]] || config_key_has_explicit_value ENABLE_PREFIX_CACHING; }; then
-      printf 'enabled'
-    else
-      printf 'disabled'
-    fi
-  elif [[ "$(normalize_bool "${ENABLE_PREFIX_CACHING:-1}")" == 1 ]]; then
-    printf 'enabled'
   else
-    printf 'auto'
+    printf 'enabled'
+  fi
+}
+
+current_prefix_cache_next_turn_label() {
+  local value=${PREFIX_CACHE_NEXT_TURN_RETENTION:-${VLLM_SWA_NEXT_TURN_RETENTION:-0}}
+  if [[ "$(normalize_bool "$value")" == 1 ]]; then
+    printf 'on'
+  else
+    printf 'off'
+  fi
+}
+
+current_activation_steering_label() {
+  local vectors capture
+
+  if [[ -z "${ACTIVATION_STEERING:-}" ]]; then
+    if [[ -z "${ACTIVATION_STEERING_VECTORS:-}${ACTIVATION_STEERING_CAPTURE:-}${VLLM_ACTIVATION_STEERING_VECTORS:-}${VLLM_ACTIVATION_STEERING_CAPTURE:-}" ]]; then
+      printf 'off\n'
+      return 0
+    fi
+  elif [[ "$(normalize_bool "$ACTIVATION_STEERING")" != 1 ]]; then
+    printf 'off\n'
+    return 0
+  fi
+
+  vectors=${ACTIVATION_STEERING_VECTORS:-${VLLM_ACTIVATION_STEERING_VECTORS:-}}
+  case "$vectors" in
+    "") vectors=unset ;;
+    \{*) vectors="inline JSON" ;;
+  esac
+  capture=${ACTIVATION_STEERING_CAPTURE:-${VLLM_ACTIVATION_STEERING_CAPTURE:-}}
+  if [[ -n "$capture" ]]; then
+    printf 'on (vectors: %s, capture: %s)\n' "$vectors" "$capture"
+  else
+    printf 'on (vectors: %s)\n' "$vectors"
   fi
 }
 
@@ -2046,6 +2553,20 @@ validate_disk_kv_cache_config() {
   if [[ "${MODEL_FAMILY:-}" == qwen4_moe && "${KV_CACHE_DTYPE:-}" == nvfp4 ]]; then
     echo "ERROR: Disk KV cache is unavailable with Qwen4 NVFP4 KV." >&2
     return 1
+  fi
+  if [[ "${MODEL_FAMILY:-}" == muse_glimmer ]]; then
+    local muse_language_only
+    if [[ -n "${LANGUAGE_MODEL_ONLY:-}" ]]; then
+      muse_language_only=$(normalize_bool "$LANGUAGE_MODEL_ONLY")
+    elif [[ "${MESSAGE_TYPE:-}" == "text-only" ]]; then
+      muse_language_only=1
+    else
+      muse_language_only=0
+    fi
+    if [[ "$muse_language_only" != "1" ]]; then
+      echo "ERROR: Disk KV cache is unavailable for Muse-Glimmer text and image routes on vLLM 0.34.0: OffloadingConnector kv_role=kv_both enables enable_mm_embeds, so the limit-0 video modality inflates the encoder budget and startup profile_run OOMs. Disable disk KV or use a text-only route (vllm-project/vllm#76843)." >&2
+      return 1
+    fi
   fi
   if [[ "$KV_DISK_CACHE_DIR" != /* ]]; then
     echo "ERROR: KV_DISK_CACHE_DIR must be an absolute path." >&2
@@ -2201,13 +2722,16 @@ PY
 format_tp_rank_groups() {
   local devices=${1:-}
   local tp_size=${2:-1}
+  local dp_size=${3:-1}
   local -a parts=()
-  local index group_index=0 pp_count group="" output=""
+  local index group_index=0 per_dp_count pp_count dp_index pp_index
+  local group="" output="" label
 
-  [[ "$tp_size" =~ ^[1-9][0-9]*$ ]] || return 1
+  [[ "$tp_size" =~ ^[1-9][0-9]*$ && "$dp_size" =~ ^[1-9][0-9]*$ ]] || return 1
   IFS=',' read -r -a parts <<< "${devices// /}"
-  ((${#parts[@]} > 0 && ${#parts[@]} % tp_size == 0)) || return 1
-  pp_count=$((${#parts[@]} / tp_size))
+  ((${#parts[@]} > 0 && ${#parts[@]} % (dp_size * tp_size) == 0)) || return 1
+  per_dp_count=$((${#parts[@]} / dp_size))
+  pp_count=$((per_dp_count / tp_size))
 
   for index in "${!parts[@]}"; do
     if [[ -n "$group" ]]; then
@@ -2217,7 +2741,16 @@ format_tp_rank_groups() {
     fi
     if (( (index + 1) % tp_size == 0 )); then
       [[ -n "$output" ]] && output+="  "
-      if (( pp_count > 1 )); then
+      if (( dp_size > 1 )); then
+        dp_index=$((group_index / pp_count))
+        pp_index=$((group_index % pp_count))
+        if (( pp_count > 1 )); then
+          label="DP${dp_index} PP${pp_index}"
+        else
+          label="DP${dp_index}"
+        fi
+        output+="${label}(TP${tp_size})=[$group]"
+      elif (( pp_count > 1 )); then
         output+="PP${group_index}(TP${tp_size})=[$group]"
       else
         output+="TP0=[$group]"
@@ -2229,6 +2762,29 @@ format_tp_rank_groups() {
   printf '%s\n' "$output"
 }
 
+list_dp_sizes_for_gpu_count() {
+  local count=$1 dp
+
+  [[ "$count" =~ ^[1-9][0-9]*$ ]] || return 1
+  for ((dp = 1; dp <= count; dp++)); do
+    (( count % dp == 0 )) || continue
+    printf '%s\n' "$dp"
+  done
+}
+
+list_tp_pp_layout_options() {
+  local count=$1 dp_size=${2:-1} per_replica tp pp
+
+  [[ "$count" =~ ^[1-9][0-9]*$ && "$dp_size" =~ ^[1-9][0-9]*$ ]] || return 1
+  (( count % dp_size == 0 )) || return 1
+  per_replica=$((count / dp_size))
+  for ((tp = 1; tp <= per_replica; tp++)); do
+    (( per_replica % tp == 0 )) || continue
+    pp=$((per_replica / tp))
+    printf 'TP%s x PP%s\n' "$tp" "$pp"
+  done
+}
+
 is_on_sm75_gpu_set() {
   nvidia-smi --id="$GPU_DEVICES" --query-gpu=compute_cap --format=csv,noheader |
     awk '$1 != "7.5" { unsupported = 1 } END { exit (!NR || unsupported) }'
@@ -2238,10 +2794,12 @@ recommend_gpu_rank_order() {
   local devices=$1
   local tp_size=$2
   local pp_size=$3
+  local dp_size=${4:-1}
   local helper="$MANAGER_ROOT/tools/recommend_gpu_topology.py"
 
   [[ -f "$helper" ]] || return 1
-  python3 "$helper" --devices "$devices" --tp-size "$tp_size" --pp-size "$pp_size"
+  python3 "$helper" --devices "$devices" --tp-size "$tp_size" \
+    --pp-size "$pp_size" --dp-size "$dp_size"
 }
 
 model_history_file() {
@@ -2316,30 +2874,84 @@ select_model_path() {
   printf '%s\n' "$selected"
 }
 
-select_tp_pp_layout() {
+qwen4_fp8_mtp_draft() {
+  local draft=$1
+  [[ -r "$draft/config.json" ]] || return 1
+  [[ "$(model_family_from_config "$draft" 2>/dev/null)" == qwen4_moe &&
+     "$(MODEL_FAMILY=qwen4_moe guess_quantization "$draft" 2>/dev/null)" == fp8 ]] || return 1
+
+  python3 - "$draft/config.json" <<'PY_MTP'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    config = json.load(stream)
+text = config.get("text_config") or config
+mtp = text.get("mtp") or {}
+layers = text.get("mtp_num_hidden_layers") or mtp.get("num_hidden_layers")
+raise SystemExit(not (type(layers) is int and layers > 0))
+PY_MTP
+}
+
+resolve_relative_speculative_model() {
+  local draft=${SPECULATIVE_MODEL:-} parent
+  [[ -n "$draft" && "$draft" != /* && ! -d "$draft" ]] || return 0
+  parent=$(dirname "$MODEL_DIR")
+  [[ -d "$parent/$draft" ]] || return 0
+  SPECULATIVE_MODEL="$parent/$draft"
+  export SPECULATIVE_MODEL
+}
+
+select_dp_layout() {
   local devices=$1
-  local count tp pp option selected default=""
+  local count dp option selected default=""
   local -a options=()
 
   count=$(gpu_device_count "$devices")
   (( count > 0 )) || return 1
-  for ((tp = 1; tp <= count; tp++)); do
-    (( count % tp == 0 )) || continue
-    pp=$((count / tp))
-    option="TP${tp} x PP${pp}"
+  while IFS= read -r dp; do
+    [[ -n "$dp" ]] || continue
+    option="DP${dp}"
     options+=("$option")
-    if [[ "${TP_SIZE:-}" == "$tp" && "${PP_SIZE:-1}" == "$pp" ]]; then
+    if [[ "${DP_SIZE:-1}" == "$dp" ]]; then
       default=$option
     fi
+  done < <(list_dp_sizes_for_gpu_count "$count")
+  ((${#options[@]} > 0)) || return 1
+  default=${default:-DP1}
+  selected=$(menu_select "DP size" "$default" "${options[@]}") || return 1
+  [[ "$selected" =~ ^DP([0-9]+)$ ]] || return 1
+  DP_SIZE=${BASH_REMATCH[1]}
+}
+
+select_tp_pp_layout() {
+  local devices=$1
+  local dp_size=${DP_SIZE:-1}
+  local count per_replica option selected default=""
+  local -a options=()
+
+  count=$(gpu_device_count "$devices")
+  (( count > 0 )) || return 1
+  [[ "$dp_size" =~ ^[1-9][0-9]*$ ]] || return 1
+  (( count % dp_size == 0 )) || {
+    echo "ERROR: selected GPU count ($count) is not divisible by DP size ($dp_size)." >&2
+    return 1
+  }
+  per_replica=$((count / dp_size))
+  mapfile -t options < <(list_tp_pp_layout_options "$count" "$dp_size")
+  ((${#options[@]} > 0)) || return 1
+  for option in "${options[@]}"; do
+    if [[ "$option" == "TP${TP_SIZE:-} x PP${PP_SIZE:-1}" ]]; then
+      default=$option
+      break
+    fi
   done
-  default=${default:-"TP${count} x PP1"}
+  default=${default:-"TP${per_replica} x PP1"}
   selected=$(menu_select "TP / PP layout" "$default" "${options[@]}") || return 1
   [[ "$selected" =~ ^TP([0-9]+)[[:space:]]x[[:space:]]PP([0-9]+)$ ]] || return 1
 
-  tp=${BASH_REMATCH[1]}
-  pp=${BASH_REMATCH[2]}
-  TP_SIZE=$tp
-  PP_SIZE=$pp
+  TP_SIZE=${BASH_REMATCH[1]}
+  PP_SIZE=${BASH_REMATCH[2]}
 }
 
 confirm_gpu_rank_order() {
@@ -2348,7 +2960,7 @@ confirm_gpu_rank_order() {
 
   recommended_devices=$selected_devices
   topology_summary="Topology probe unavailable; preserving the selected order."
-  if recommendation=$(recommend_gpu_rank_order "$selected_devices" "$TP_SIZE" "$PP_SIZE" 2>&1); then
+  if recommendation=$(recommend_gpu_rank_order "$selected_devices" "$TP_SIZE" "$PP_SIZE" "${DP_SIZE:-1}" 2>&1); then
     recommended_devices=$(json_config_field "$recommendation" ordered_devices 2>/dev/null || true)
     topology_summary=$(json_config_field "$recommendation" summary 2>/dev/null || true)
     if ! gpu_device_order_matches_selection "$selected_devices" "$recommended_devices"; then
@@ -2372,7 +2984,7 @@ confirm_gpu_rank_order() {
         echo "GPU rank recommendation"
         echo
         echo "Selected GPUs:    $selected_devices"
-        echo "Parallel layout:  TP${TP_SIZE} x PP${PP_SIZE}"
+        echo "Parallel layout:  DP${DP_SIZE:-1} x TP${TP_SIZE} x PP${PP_SIZE}"
         echo "Recommended rank: $recommended_devices"
         echo
         printf '%s\n' "$topology_summary"
@@ -2396,7 +3008,26 @@ confirm_gpu_rank_order() {
 
 configure_gpu_parallel_layout() {
   local selected_devices=$1
-  select_tp_pp_layout "$selected_devices" || return 1
+  if [[ "${QWEN4_PARALLEL:-}" == tp2pp2 ]]; then
+    if [[ "$(gpu_device_count "$selected_devices")" != 4 ]]; then
+      echo "ERROR: This Qwen4 TP2 x PP2 profile requires four GPUs." >&2
+      return 1
+    fi
+    DP_SIZE=1
+    TP_SIZE=2
+    PP_SIZE=2
+  elif [[ "${MUSE_PARALLEL:-}" == tp2pp2 ]]; then
+    if [[ "$(gpu_device_count "$selected_devices")" != 4 ]]; then
+      echo "ERROR: This Muse TP2 x PP2 profile requires four GPUs." >&2
+      return 1
+    fi
+    DP_SIZE=1
+    TP_SIZE=2
+    PP_SIZE=2
+  else
+    select_dp_layout "$selected_devices" || return 1
+    select_tp_pp_layout "$selected_devices" || return 1
+  fi
   confirm_gpu_rank_order "$selected_devices" || return 1
 }
 
@@ -2464,9 +3095,18 @@ profile_summary() {
     QUANTIZATION
     KV_CACHE_DTYPE
     KV_CACHE_MIB
+    MUSE_PARALLEL
+    MUSE_PP_LAYER_PARTITION
+    QWEN4_PARALLEL
+    QWEN4_PP_LAYER_PARTITION
+    MUSE_INT4_FLASHINFER_STAGING_MIB
+    NEMO_FLASHINFER_STAGING_MIB
+    NEMO_INDEXER_PREFILL_MAX_TOKENS
+    INKLING_PREFIX_TILE
     NEMO_PP_LAYER_PARTITION
     VLLM_KV_CACHE_LAYOUT
     DECODE_CONTEXT_PARALLEL_SIZE
+    NCCL_P2P_LEVEL
     MAX_MODEL_LEN
     GPU_UTIL
     MAX_BATCHED_TOKENS
@@ -3064,8 +3704,9 @@ Main menu:
   1. Model weights: choose the target checkpoint and optional DFlash draft.
   2. Profile: choose a profile directory, apply .env route presets, select a
      chat-template preset, and edit the filled runtime parameters.
-  3. GPU / TP / PP selection: choose target GPUs, select a valid TP x PP
-     layout, then accept or edit the topology-aware rank recommendation.
+  3. GPU / DP / TP / PP selection: choose target GPUs, select the DP size
+     (default 1), select a valid TP x PP layout for each DP replica, then
+     accept or edit the topology-aware rank recommendation.
   4. Launch mode: safe, normal, fast, or aggressive.
   5. Port: default 8000.
   6. Service scope: local only or local + LAN.
@@ -3073,6 +3714,8 @@ Main menu:
   8. Start service: launch vLLM, wait for /health, run a small smoke request,
      then print API URL, served model, PID file, and log file.
   9. Stop service.
+  M. Live monitor: read-only full-screen throughput dashboard for running
+     services (current prefill/decode, recent speed samples, KV/prefix).
   0. Exit.
 
 Profiles are optional. They are presets only; the current menu values are the
@@ -3111,13 +3754,78 @@ Notes:
   - Use --set KEY=VALUE for advanced envs such as VLLM_* or compiler paths.
   - Use --unset KEY to clear inherited profile/env values and fall back to
     launcher defaults; use --set KEY= to force an empty value when allowed.
+  - Prefix caching is enabled by default. --prefix-cache-retention-interval N
+    sets sparse sliding-window/Mamba checkpoint spacing (multiple of the block
+    size; 0 keeps semantic checkpoints). --prefix-cache-next-turn-retention 1
+    opts into retaining the SWA tail window for the next turn
+    (VLLM_SWA_NEXT_TURN_RETENTION=1; off by default). Both are global launcher
+    settings, not route-profile fields.
   - DFlash repo IDs auto-probe Hugging Face official vs mirror at launch.
     Use HF_ENDPOINT or HF_DOWNLOAD_ROUTE_MODE=official|mirror to pin a route.
   - Non-interactive precedence is CLI > ENV > PROFILE > default.
+  - Use --long-prefill-token-threshold to cap per-request prefill under load
+    (default 128, 0 disables the cap). --prefill-schedule-interval controls
+    how often prefill runs alongside decode (default 4, 1 allows every step).
+  - Activation steering is off by default. Enable it from Advanced options or
+    with --activation-steering 1 --activation-steering-vectors PATH (setting
+    only --activation-steering-vectors also enables it; --activation-steering 0
+    disables it). --activation-steering-capture PREFIX records residuals for
+    fitting. Vector files must be visible inside the container (for example
+    under the model directory or HF_HOME).
   - --print-config prints the final launch summary and exits without starting.
+  - --monitor opens the read-only CLI monitor; --monitor-once prints one
+    snapshot. Start services with DISABLE_LOG_STATS=0 to expose /metrics.
+  - --console (or --tui) opens the full-screen mouse-aware bilingual Launcher
+    console: model/profile browsers, topology picker, live monitor and
+    concurrent chat windows. Arguments after --console are passed to the
+    console (for example: --console --page chat --lang zh). Interactive runs
+    open the console by default; use --classic or LAUNCHER_CLASSIC=1 for the
+    numbered classic menu.
 EOF
   echo
   pause_enter
+}
+
+launcher_python_bin() {
+  local override=$1 python_bin=""
+  case "$override" in
+    LAUNCHER_MONITOR_PYTHON) python_bin=${LAUNCHER_MONITOR_PYTHON:-} ;;
+    LAUNCHER_CONSOLE_PYTHON) python_bin=${LAUNCHER_CONSOLE_PYTHON:-} ;;
+  esac
+  if [[ -z "$python_bin" ]]; then
+    if [[ -x "$RUNTIME_ROOT/.venv/bin/python" ]]; then
+      python_bin="$RUNTIME_ROOT/.venv/bin/python"
+    elif command -v python3 >/dev/null 2>&1; then
+      python_bin=python3
+    else
+      echo "ERROR: python3 is required for the Launcher console." >&2
+      return 1
+    fi
+  fi
+  printf '%s\n' "$python_bin"
+}
+
+run_cli_monitor() {
+  local python_bin
+  python_bin=$(launcher_python_bin LAUNCHER_MONITOR_PYTHON) || return 1
+  local -a monitor_args=(--log-dir "$LOG_DIR" --state-file "$STATE_FILE")
+  if [[ "${MONITOR_ONCE:-0}" == "1" ]]; then
+    monitor_args+=(--once)
+  fi
+  "$python_bin" "$MANAGER_ROOT/tools/launcher_monitor.py" "${monitor_args[@]}" "$@"
+}
+
+run_launcher_console() {
+  local python_bin
+  python_bin=$(launcher_python_bin LAUNCHER_CONSOLE_PYTHON) || return 1
+  local -a console_args=(
+    --root "$MANAGER_ROOT"
+    --log-dir "$LOG_DIR"
+    --state-file "$STATE_FILE"
+    --profile-dir "$PROFILE_DIR"
+    --template-dir "$TEMPLATE_DIR"
+  )
+  "$python_bin" "$MANAGER_ROOT/tools/launcher_console.py" "${console_args[@]}" "$@"
 }
 
 show_profiles() {
@@ -3297,7 +4005,7 @@ select_gpu_devices_menu() {
         banner
         echo "GPU selection"
         echo
-        echo "Space toggles a target GPU. C clears all. Enter continues to TP / PP selection."
+        echo "Space toggles a target GPU. C clears all. Enter continues to DP / TP / PP selection."
         echo
         gpu_option_lines=()
       for i in "${!rows[@]}"; do
@@ -3385,9 +4093,15 @@ select_gpu_devices_menu() {
 }
 
 select_weight_dir() {
-  local selected draft_model
+  local selected draft_model selected_family
   selected=$(select_model_path target "Target model checkpoint directory" "${MODEL_DIR:-}" 1) || return 0
-  MODEL_FAMILY=$(guess_model_family "$selected")
+  selected_family=$(guess_model_family "$selected")
+  if [[ ( "${MUSE_PARALLEL:-}" == tp2pp2 && "$selected_family" != muse_glimmer ) ||
+        ( "${QWEN4_PARALLEL:-}" == tp2pp2 && "$selected_family" != qwen4_moe ) ]]; then
+    unset PROFILE PROFILE_FILE SPECULATIVE_MODEL
+    reset_route_profile_fields
+  fi
+  MODEL_FAMILY=$selected_family
   if [[ "$MODEL_FAMILY" != qwen4_moe ]]; then
     unset QWEN4_MOE_TOP_K QWEN4_MOE_NORM_CALIBRATION
   fi
@@ -3422,7 +4136,7 @@ apply_profile_preset_menu() {
     return 0
   fi
   for profile in "${profiles[@]}"; do
-    if [[ "$profile" == experimental/* ]]; then
+    if [[ "$(read_profile_value "$PROFILE_DIR/$profile" EXPERIMENTAL)" == 1 ]]; then
       experimental+=("$profile")
     else
       choices+=("$profile")
@@ -3435,7 +4149,9 @@ apply_profile_preset_menu() {
     current=${profile_file#"$PROFILE_DIR"/}
   fi
   local default="$current"
-  if [[ "$current" == experimental/* ]]; then
+  if [[ "$current" != "Return" && "$current" != "Experimental profiles" &&
+        -f "$PROFILE_DIR/$current" &&
+        "$(read_profile_value "$PROFILE_DIR/$current" EXPERIMENTAL)" == 1 ]]; then
     default="Experimental profiles"
   fi
   selected=$(menu_select "Profile preset" "$default" "${choices[@]}") || return 0
@@ -3498,11 +4214,24 @@ save_current_profile_menu() {
   write_profile_entry "$target_file.tmp" MODEL_VARIANT "${MODEL_VARIANT:-}"
   write_profile_entry "$target_file.tmp" QUANTIZATION "${QUANTIZATION:-}"
   write_profile_entry "$target_file.tmp" KV_CACHE_MIB "${KV_CACHE_MIB:-}"
+  write_profile_entry "$target_file.tmp" MUSE_PARALLEL "${MUSE_PARALLEL:-}"
+  write_profile_entry "$target_file.tmp" MUSE_PP_LAYER_PARTITION "${MUSE_PP_LAYER_PARTITION:-}"
+  write_profile_entry "$target_file.tmp" QWEN4_PARALLEL "${QWEN4_PARALLEL:-}"
+  write_profile_entry "$target_file.tmp" QWEN4_PP_LAYER_PARTITION "${QWEN4_PP_LAYER_PARTITION:-}"
+  if muse_int4_kv_selected; then
+    write_profile_entry "$target_file.tmp" MUSE_INT4_FLASHINFER_STAGING_MIB "${MUSE_INT4_FLASHINFER_STAGING_MIB:-}"
+  fi
   write_profile_entry "$target_file.tmp" NEMO_PARALLEL "${NEMO_PARALLEL:-}"
   write_profile_entry "$target_file.tmp" NEMO_PP_LAYER_PARTITION "${NEMO_PP_LAYER_PARTITION:-}"
+  write_profile_entry "$target_file.tmp" NEMO_FLASHINFER_STAGING_MIB "${NEMO_FLASHINFER_STAGING_MIB:-}"
+  write_profile_entry "$target_file.tmp" NEMO_INDEXER_PREFILL_MAX_TOKENS "${NEMO_INDEXER_PREFILL_MAX_TOKENS:-}"
+  if [[ "${MODEL_FAMILY:-}" == inkling2 ]]; then
+    write_profile_entry "$target_file.tmp" INKLING_PREFIX_TILE "${INKLING_PREFIX_TILE:-}"
+  fi
   write_profile_entry "$target_file.tmp" KV_CACHE_DTYPE "${KV_CACHE_DTYPE:-}"
   write_profile_entry "$target_file.tmp" VLLM_KV_CACHE_LAYOUT "${VLLM_KV_CACHE_LAYOUT:-}"
   write_profile_entry "$target_file.tmp" DECODE_CONTEXT_PARALLEL_SIZE "${DECODE_CONTEXT_PARALLEL_SIZE:-}"
+  write_profile_entry "$target_file.tmp" NCCL_P2P_LEVEL "${NCCL_P2P_LEVEL:-}"
   write_profile_entry "$target_file.tmp" MAX_MODEL_LEN "${MAX_MODEL_LEN:-}"
   write_profile_entry "$target_file.tmp" GPU_UTIL "${GPU_UTIL:-}"
   write_profile_entry "$target_file.tmp" MAX_BATCHED_TOKENS "${MAX_BATCHED_TOKENS:-}"
@@ -3519,6 +4248,9 @@ save_current_profile_menu() {
   write_profile_entry "$target_file.tmp" SPECULATIVE_DRAFT_SAMPLE_METHOD "${SPECULATIVE_DRAFT_SAMPLE_METHOD:-}"
   write_profile_entry "$target_file.tmp" MESSAGE_TYPE "${MESSAGE_TYPE:-text-only}"
   write_profile_entry "$target_file.tmp" MM_PROCESSOR_KWARGS "${MM_PROCESSOR_KWARGS:-}"
+  if [[ "$MESSAGE_TYPE" == text+image && "${SKIP_MM_PROFILING:-0}" == 1 ]]; then
+    write_profile_entry "$target_file.tmp" SKIP_MM_PROFILING 1
+  fi
   mv "$target_file.tmp" "$target_file"
 
   PROFILE="$family_dir/user/${safe_name}.env"
@@ -3723,6 +4455,8 @@ select_profile_preset() {
         ;;
       "Clear profile")
         PROFILE=""
+        unset MUSE_PARALLEL MUSE_PP_LAYER_PARTITION
+        unset QWEN4_PARALLEL QWEN4_PP_LAYER_PARTITION
         save_manager_state
         ;;
       "Show profile list")
@@ -3776,6 +4510,32 @@ prompt_toggle01() {
         ;;
     esac
   done
+}
+
+edit_activation_steering_settings() {
+  local enabled vectors capture
+
+  if ! is_tty; then
+    return 0
+  fi
+
+  enabled=$(prompt_toggle01 "Enable activation steering (control vectors)" "${ACTIVATION_STEERING:-0}") || return 0
+  ACTIVATION_STEERING=$enabled
+  if [[ "$enabled" != 1 ]]; then
+    return 0
+  fi
+
+  vectors=$(prompt_optional "Activation steering vectors file or JSON mapping (visible inside container)" \
+    "${ACTIVATION_STEERING_VECTORS:-${VLLM_ACTIVATION_STEERING_VECTORS:-}}") || return 0
+  if [[ -z "$vectors" ]]; then
+    echo "ERROR: Activation steering requires a vectors file or JSON mapping." >&2
+    pause_enter
+    return 1
+  fi
+  ACTIVATION_STEERING_VECTORS=$vectors
+  capture=$(prompt_optional "Activation steering capture prefix (optional, for fitting)" \
+    "${ACTIVATION_STEERING_CAPTURE:-${VLLM_ACTIVATION_STEERING_CAPTURE:-}}") || return 0
+  ACTIVATION_STEERING_CAPTURE=$capture
 }
 
 edit_advanced_parameters() {
@@ -3847,7 +4607,7 @@ edit_runtime_parameters() {
   MODEL_FAMILY=$(prompt_default "Model architecture (qwen35/qwen35moe/qwen4/qwen4_moe/gemma4)" "${MODEL_FAMILY:-$(guess_model_family "${MODEL_DIR:-}")}") || return 0
   MODEL_VARIANT=$(prompt_optional "Weight precision/profile variant" "${MODEL_VARIANT:-}") || return 0
   SERVED_NAME=$(prompt_default "Served model name" "${SERVED_NAME:-${MODEL_DIR:+$(basename "$MODEL_DIR")}}") || return 0
-  QUANTIZATION=$(prompt_default "vLLM --quantization (empty/auto, fp8, gptq_marlin, awq_marlin, compressed-tensors, quark)" "${QUANTIZATION:-$(guess_quantization "${MODEL_DIR:-}")}") || return 0
+  QUANTIZATION=$(prompt_default "vLLM --quantization (empty/auto, fp8, gptq_marlin, awq_marlin, compressed-tensors, humming, quark)" "${QUANTIZATION:-$(guess_quantization "${MODEL_DIR:-}")}") || return 0
 
   kv_choice=$(menu_select "KV precision" "${KV_CACHE_DTYPE:-fp16}" fp16 int8_per_token_head turboquant_k8v4 turboquant_4bit_nc) || return 0
   if [[ "$kv_choice" == "fp16" ]]; then
@@ -3860,6 +4620,7 @@ edit_runtime_parameters() {
   GPU_UTIL=$(prompt_default "GPU memory utilization" "${GPU_UTIL:-$(default_gpu_util)}") || return 0
   MAX_BATCHED_TOKENS=$(prompt_default "Max batched tokens" "${MAX_BATCHED_TOKENS:-2048}") || return 0
   MAX_NUM_SEQS=$(prompt_default "Max concurrent sequences" "${MAX_NUM_SEQS:-1}") || return 0
+  edit_prefill_settings || return 1
   edit_speculative_decode_menu
 
   current_message_type=${MESSAGE_TYPE:-text-only}
@@ -3945,6 +4706,7 @@ edit_disk_kv_cache_menu() {
   [[ -n "${KV_DISK_CACHE_DIR:-}" ]] && current=enabled
   choice=$(menu_select "Disk KV cache" "$current" disabled enabled) || return 0
   if [[ "$choice" == enabled ]]; then
+    normalize_message_type_defaults || return 1
     dir=$(prompt_default "SSD cache directory" "${KV_DISK_CACHE_DIR:-/mnt/nvme/vllm-kv-cache}") || return 0
     cpu_bytes=$(prompt_default "CPU staging bytes" "${KV_DISK_CPU_BYTES:-4294967296}") || return 0
     if ! KV_DISK_CACHE_DIR=$dir KV_DISK_CPU_BYTES=$cpu_bytes validate_disk_kv_cache_config; then
@@ -4187,12 +4949,39 @@ PY
   save_manager_state
 }
 
+edit_prefill_settings() {
+  local threshold interval
+  threshold=$(prompt_default "Concurrent prefill token limit (0 disables)" \
+    "${LONG_PREFILL_TOKEN_THRESHOLD:-$DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD}") || return 1
+  interval=$(prompt_default "Prefill interval in scheduler steps (1 allows every step)" \
+    "${PREFILL_SCHEDULE_INTERVAL:-$DEFAULT_PREFILL_SCHEDULE_INTERVAL}") || return 1
+  validate_prefill_settings "$threshold" "$interval" || { pause_enter; return 1; }
+  LONG_PREFILL_TOKEN_THRESHOLD=$threshold
+  PREFILL_SCHEDULE_INTERVAL=$interval
+}
+
+advanced_parameter_menu() {
+  local selected threshold interval
+  threshold=${LONG_PREFILL_TOKEN_THRESHOLD:-$DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD}
+  interval=${PREFILL_SCHEDULE_INTERVAL:-$DEFAULT_PREFILL_SCHEDULE_INTERVAL}
+  selected=$(menu_select "Advanced options" "Return" \
+    "Prefill scheduling: $threshold tokens / $interval steps" \
+    "Activation steering: $(current_activation_steering_label)" \
+    "Other advanced parameters" "Return") || return 1
+  case "$selected" in
+    "Prefill scheduling:"*) edit_prefill_settings ;;
+    "Activation steering:"*) edit_activation_steering_settings ;;
+    "Other advanced parameters") edit_advanced_parameters ;;
+  esac
+}
+
 runtime_parameter_menu() {
   local selected choices=()
   local model_family_value model_variant_value served_name_value
   local quantization_value kv_value context_value gpu_util_value
   local batch_tokens_value max_sequences_value spec_decode_value spec_metrics_value message_type_value
   local template_value reasoning_value tool_calling_value prefix_cache_value disk_kv_value
+  local activation_steering_value
 
   while true; do
     model_family_value=$(menu_value "${MODEL_FAMILY:-$(guess_model_family "${MODEL_DIR:-}")}")
@@ -4212,6 +5001,7 @@ runtime_parameter_menu() {
     tool_calling_value=$(menu_value "$(current_tool_calling_label)")
     prefix_cache_value=$(menu_value "$(current_prefix_cache_label)")
     disk_kv_value=$(menu_value "${KV_DISK_CACHE_DIR:-disabled}")
+    activation_steering_value=$(menu_value "$(current_activation_steering_label)")
 
     if is_tty; then
       clear >/dev/tty 2>/dev/null || true
@@ -4237,6 +5027,7 @@ runtime_parameter_menu() {
       "Tool calling: $tool_calling_value"
       "Prefix cache: $prefix_cache_value"
       "Disk KV cache: $disk_kv_value"
+      "Activation steering: $activation_steering_value"
       "Advanced options"
       "Edit all fields"
       "Return"
@@ -4316,7 +5107,7 @@ runtime_parameter_menu() {
         save_manager_state
         ;;
       "vLLM --quantization:"*)
-        QUANTIZATION=$(prompt_default "vLLM --quantization (empty/auto, fp8, gptq_marlin, awq_marlin, compressed-tensors, quark)" "${QUANTIZATION:-$(guess_quantization "${MODEL_DIR:-}")}") || continue
+        QUANTIZATION=$(prompt_default "vLLM --quantization (empty/auto, fp8, gptq_marlin, awq_marlin, compressed-tensors, humming, quark)" "${QUANTIZATION:-$(guess_quantization "${MODEL_DIR:-}")}") || continue
         save_manager_state
         ;;
       "KV precision:"*)
@@ -4363,8 +5154,12 @@ runtime_parameter_menu() {
       "Disk KV cache:"*)
         edit_disk_kv_cache_menu
         ;;
+      "Activation steering:"*)
+        edit_activation_steering_settings || continue
+        save_manager_state
+        ;;
       "Advanced options")
-        edit_advanced_parameters || continue
+        advanced_parameter_menu || continue
         save_manager_state
         ;;
       "Edit all fields")
@@ -4479,8 +5274,8 @@ show_launch_status() {
   echo "  Served model: ${SERVED_NAME:-unknown}"
   echo "  Model path:   ${MODEL_DIR:-unknown}"
   echo "  GPU devices:  ${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES:-unknown}}"
-  echo "  TP / PP:      TP${TP_SIZE:-1} x PP${PP_SIZE:-1}"
-  echo "  Rank layout:  $(format_tp_rank_groups "${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES:-}}" "${TP_SIZE:-1}" || true)"
+  echo "  DP / TP / PP: DP${DP_SIZE:-1} x TP${TP_SIZE:-1} x PP${PP_SIZE:-1}"
+  echo "  Rank layout:  $(format_tp_rank_groups "${GPU_DEVICES:-${CUDA_VISIBLE_DEVICES:-}}" "${TP_SIZE:-1}" "${DP_SIZE:-1}" || true)"
   echo "  Mode:         ${MODE:-fast}"
   echo "  Scope:        ${SERVICE_SCOPE:-local}"
   echo "  Local API:    ${LAST_API_LOCAL:-http://127.0.0.1:${PORT:-8000}/v1}"
@@ -4503,6 +5298,7 @@ show_launch_status() {
       echo "    Prefill:   mean ${LAST_PERF_PREFILL_MEAN:-n/a} tok/s | median ${LAST_PERF_PREFILL_MEDIAN:-n/a} tok/s"
       echo "    Decode:    mean ${LAST_PERF_DECODE_MEAN:-n/a} tok/s | median ${LAST_PERF_DECODE_MEDIAN:-n/a} tok/s"
       echo "    Long 32K/512: prefill ${LAST_PERF_LONG_PREFILL:-n/a} tok/s | decode ${LAST_PERF_LONG_DECODE:-n/a} tok/s"
+      show_startup_concurrency_performance
       ;;
     skipped_prefix_cache)
       echo "  Performance reference: skipped (legacy state; rerun the performance test)"
@@ -4511,6 +5307,17 @@ show_launch_status() {
       echo "  Performance reference: ${LAST_PERF_NOTE:-unavailable}"
       ;;
   esac
+}
+
+show_startup_concurrency_performance() {
+  [[ -n "${LAST_PERF_CONCURRENCY:-}" ]] || return 0
+  if [[ -n "${LAST_PERF_CONCURRENCY_NOTE:-}" ]]; then
+    printf '    %s-way 128/8096: %s\n' "$LAST_PERF_CONCURRENCY" "$LAST_PERF_CONCURRENCY_NOTE"
+  else
+    printf '    %s-way 128/8096: prefill %.2f tok/s | shared decode %.2f tok/s (%.2f s)\n' \
+      "$LAST_PERF_CONCURRENCY" "$LAST_PERF_CONCURRENCY_PREFILL" \
+      "$LAST_PERF_CONCURRENCY_DECODE" "$LAST_PERF_CONCURRENCY_WINDOW"
+  fi
 }
 
 show_startup_performance_report() {
@@ -4535,6 +5342,7 @@ show_startup_performance_report() {
   echo "    Prefill mean/median: ${LAST_PERF_PREFILL_MEAN:-n/a} / ${LAST_PERF_PREFILL_MEDIAN:-n/a} tok/s"
   echo "    Decode  mean/median: ${LAST_PERF_DECODE_MEAN:-n/a} / ${LAST_PERF_DECODE_MEDIAN:-n/a} tok/s"
   echo "    Long 32K/512:       prefill ${LAST_PERF_LONG_PREFILL:-n/a} / decode ${LAST_PERF_LONG_DECODE:-n/a} tok/s"
+  show_startup_concurrency_performance
   echo
   echo "  Synthetic reference only; it is neither a quality test nor a capacity proof."
   echo "  It does not change MAX_MODEL_LEN, GPU utilization, or KV-cache allocation."
@@ -4589,7 +5397,6 @@ stop_pid_file() {
       wait_recorded_pids_stopped "$descendants" 10 || true
       stop_recorded_pids "$descendants" force || true
       wait_recorded_pids_stopped "$descendants" 10 || true
-      cleanup_vllm_worker_residuals || true
       rm -f "$pid_file" "${pid_file}.token"
       return 0
     }
@@ -4601,7 +5408,6 @@ stop_pid_file() {
     pid_is_running "$pid" || {
       stop_recorded_pids "$descendants" force || true
       wait_recorded_pids_stopped "$descendants" 10 || true
-      cleanup_vllm_worker_residuals force || true
       rm -f "$pid_file" "${pid_file}.token"
       return 0
     }
@@ -4611,14 +5417,26 @@ stop_pid_file() {
   return 1
 }
 
+pid_start_time() {
+  local stat=""
+  local -a fields
+  # Procfs ends the record at EOF. Embedded newlines are part of comm.
+  IFS= read -r -d '' stat 2>/dev/null <"/proc/$1/stat" || [[ -n "$stat" ]] || return 1
+  # The command field is parenthesized and may contain whitespace or parentheses.
+  read -ra fields <<<"${stat##*) }"
+  [[ -n "${fields[19]:-}" ]] || return 1
+  printf '%s\n' "${fields[19]}"
+}
+
 collect_descendant_pids() {
   local pid=${1:-}
-  local child
+  local child started
 
   pid_is_running "$pid" || return 0
   while read -r child; do
     [[ -n "$child" ]] || continue
-    printf '%s\n' "$child"
+    started=$(pid_start_time "$child") || continue
+    printf '%s %s\n' "$child" "$started"
     collect_descendant_pids "$child"
   done < <(pgrep -P "$pid" 2>/dev/null || true)
 }
@@ -4626,13 +5444,13 @@ collect_descendant_pids() {
 stop_recorded_pids() {
   local pids=${1:-}
   local mode=${2:-term}
-  local signal pid
+  local signal pid started
 
   signal=TERM
   [[ "$mode" == "force" ]] && signal=KILL
-  while read -r pid; do
-    [[ -n "$pid" ]] || continue
-    pid_is_running "$pid" || continue
+  while read -r pid started; do
+    [[ -n "$pid" && -n "$started" ]] || continue
+    [[ "$(pid_start_time "$pid")" == "$started" ]] || continue
     kill "-$signal" "$pid" 2>/dev/null || true
   done <<<"$pids"
 }
@@ -4640,13 +5458,14 @@ stop_recorded_pids() {
 wait_recorded_pids_stopped() {
   local pids=${1:-}
   local attempts=${2:-20}
-  local pid any
+  local pid started any
 
   for _ in $(seq 1 "$attempts"); do
     any=0
-    while read -r pid; do
-      [[ -n "$pid" ]] || continue
-      pid_is_running "$pid" || continue
+    while read -r pid started; do
+      [[ -n "$pid" && -n "$started" ]] || continue
+      pid_is_active "$pid" || continue
+      [[ "$(pid_start_time "$pid")" == "$started" ]] || continue
       any=1
       break
     done <<<"$pids"
@@ -4677,30 +5496,6 @@ stop_pid_tree() {
   fi
 }
 
-cleanup_vllm_worker_residuals() {
-  local mode=${1:-term}
-  local signal owner pid user comm
-
-  signal=TERM
-  [[ "$mode" == "force" ]] && signal=KILL
-  owner=$(id -un)
-  while read -r pid user comm; do
-    [[ -n "$pid" && "$pid" != "$$" ]] || continue
-    [[ "$user" == "$owner" ]] || continue
-    case "$comm" in
-      VLLM::*|python)
-        ;;
-      *)
-        continue
-        ;;
-    esac
-    if [[ "$comm" != VLLM::* ]]; then
-      tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null | grep -q 'multiprocessing.resource_tracker' || continue
-    fi
-    kill "-$signal" "$pid" 2>/dev/null || true
-  done < <(ps -eo pid=,user=,comm= 2>/dev/null)
-}
-
 cleanup_failed_launch() {
   local pid_file=$1
   if [[ -f "${pid_file}.container" ]]; then
@@ -4709,13 +5504,14 @@ cleanup_failed_launch() {
 }
 
 launch_token_pids() {
-  local token=$1 entry="VLLM_LAUNCH_TOKEN=$1" environ pid
+  local token=$1 entry="VLLM_LAUNCH_TOKEN=$1" environ pid started
   [[ -n "$token" ]] || return 0
   for environ in /proc/[0-9]*/environ; do
     pid=${environ#/proc/}
     pid=${pid%/environ}
     [[ "$pid" != "$$" ]] || continue
-    grep -zFxq -- "$entry" "$environ" 2>/dev/null && printf '%s\n' "$pid"
+    started=$(pid_start_time "$pid") || continue
+    grep -zFxq -- "$entry" "$environ" 2>/dev/null && printf '%s %s\n' "$pid" "$started"
   done
   return 0
 }
@@ -4842,7 +5638,7 @@ stop_service() {
   fi
   banner
   mkdir -p "$LOG_DIR"
-  local pid_files=() target_pids=() choices=() seen_pids=() pid_file selected pid answer cmd port served_name
+  local pid_files=() target_pids=() choices=() seen_pids=() pid_file selected pid answer cmd port served_name descendants started
   while IFS= read -r pid_file; do
     [[ -n "$pid_file" ]] || continue
     pid=$(cat "$pid_file" 2>/dev/null || true)
@@ -4912,13 +5708,18 @@ stop_service() {
       if [[ -n "$pid_file" ]]; then
         stop_pid_file "$pid_file"
       else
+        # Workers can outlive the server, so record them before the first signal.
+        started=$(pid_start_time "$pid") || return 0
+        descendants=$(collect_descendant_pids "$pid")
         stop_pid_tree "$pid" || true
         sleep 1
-        stop_pid_tree "$pid" force || true
+        if [[ "$(pid_start_time "$pid")" == "$started" ]]; then
+          stop_pid_tree "$pid" force || true
+        fi
+        stop_recorded_pids "$descendants" force || true
+        wait_recorded_pids_stopped "$descendants" 10 || true
       fi
-      cleanup_vllm_worker_residuals || true
       sleep 1
-      cleanup_vllm_worker_residuals force || true
       if ! pid_is_running "$pid"; then
         if [[ "${LAST_PID_FILE:-}" == "$pid_file" ]]; then
           clear_last_service_state
@@ -4940,8 +5741,9 @@ model_family_from_config() {
   local config_file=${1%/}/config.json
   [[ -f "$config_file" ]] || return 1
 
-  python3 - "$config_file" <<'PY'
+  python3 - "$config_file" "${1%/}" <<'PY'
 import json
+import re
 import sys
 
 try:
@@ -4950,31 +5752,55 @@ try:
 except (OSError, json.JSONDecodeError):
     raise SystemExit(1)
 
-identifiers = [config.get("model_type", "")]
-identifiers.extend(config.get("architectures") or [])
 text_config = config.get("text_config")
-if isinstance(text_config, dict):
-    identifiers.append(text_config.get("model_type", ""))
+if not isinstance(text_config, dict):
+    text_config = {}
+identifiers = [config.get("model_type", ""), text_config.get("model_type", "")]
+identifiers.extend(config.get("architectures") or [])
+identifiers.extend(text_config.get("architectures") or [])
 normalized = " ".join(str(value).lower().replace("-", "_") for value in identifiers)
+compact = re.sub(r"[^a-z0-9]+", "", normalized)
+configs = (config, text_config)
+directory = (sys.argv[2] if len(sys.argv) > 2 else "").lower()
 
-if "deepseek_v41" in normalized or "deepseekv41" in normalized:
-    print("deepseek_v41")
-elif "mistral_large5" in normalized or "mistrallarge5" in normalized:
+if any(isinstance(cfg, dict) and cfg.get("hybrid_layer_pattern") and cfg.get("gdp") for cfg in configs):
     print("nemochonk")
-elif "qwen4_moe" in normalized or "qwen4moe" in normalized:
+elif "deepseek_v41" in normalized or "deepseekv41" in compact:
+    print("deepseek_v41")
+elif (
+    "mistral_large5" in normalized
+    or "mistral_large_5" in normalized
+    or "mistrallarge5" in compact
+    or "nemochonk" in compact
+):
+    print("nemochonk")
+elif "muse_glimmer" in normalized or "museglimmer" in compact:
+    print("muse_glimmer")
+elif any(token in directory for token in ("nemochonk", "nemo-chonk", "nemo_chonk")):
+    print("nemochonk")
+elif any(token in directory for token in ("muse-glimmer", "muse_glimmer", "museglimmer")):
+    print("muse_glimmer")
+elif "deepseek" in directory and ("v4.1" in directory or "v41" in directory):
+    print("deepseek_v41")
+elif "qwen4_moe" in normalized or "qwen4moe" in compact:
     print("qwen4_moe")
-elif "qwen4" in normalized:
+elif "qwen4" in compact:
     print("qwen4")
-elif "qwen3_5_moe" in normalized or "qwen3_5moe" in normalized:
+elif "qwen3_5_moe" in normalized or "qwen35moe" in compact:
     print("qwen35moe")
-elif "qwen3_5" in normalized or "qwen3.5" in normalized:
+elif (
+    "qwen3_5" in normalized
+    or "qwen3.5" in normalized
+    or "qwen3_8" in normalized
+    or "qwen3.8" in normalized
+    or "qwen35" in compact
+    or "qwen38" in compact
+):
     print("qwen35")
-elif "gemma4" in normalized:
+elif "gemma4" in compact:
     print("gemma4")
-elif "inkling2" in normalized or "inkling_2" in normalized:
+elif "inkling2" in compact:
     print("inkling2")
-elif "qwen" in normalized:
-    print("qwen")
 else:
     raise SystemExit(1)
 PY
@@ -4992,13 +5818,14 @@ guess_model_family() {
   fi
 
   case "$dir_l" in
-    *qwen4*|*flash-next*|*flash_next*) echo qwen4 ;;
-    *qwen*moe*|*moe*qwen*) echo qwen35moe ;;
-    *qwen3.5*|*qwen3_5*|*qwen35*|*qwen3.6*|*qwen36*) echo qwen35 ;;
+    *nemochonk*|*nemo-chonk*|*nemo_chonk*) echo nemochonk ;;
+    *muse-glimmer*|*muse_glimmer*|*museglimmer*) echo muse_glimmer ;;
+    *deepseek*v4.1*|*deepseek*v41*) echo deepseek_v41 ;;
     *gemma*) echo gemma4 ;;
     *inkling-2*|*inkling2*) echo inkling2 ;;
-    *nemochonk*) echo nemochonk ;;
-    *deepseek*v4.1*|*deepseek*v41*) echo deepseek_v41 ;;
+    *qwen4*|*flash-next*|*flash_next*) echo qwen4 ;;
+    *qwen*moe*|*moe*qwen*) echo qwen35moe ;;
+    *qwen3.5*|*qwen3_5*|*qwen35*|*qwen3.6*|*qwen36*|*qwen3.8*|*qwen3_8*|*qwen38*) echo qwen35 ;;
     *) echo qwen ;;
   esac
 }
@@ -5039,6 +5866,33 @@ PY_QUANT
 guess_precision_scheme() {
   local dir=${1:-${MODEL_DIR:-}}
   local quantization=${2:-${QUANTIZATION:-$(guess_quantization "$dir")}}
+  if [[ ( "$quantization" == compressed-tensors || "$quantization" == humming ) && -r "$dir/config.json" ]] &&
+     python3 - "$dir/config.json" <<'PY_PRECISION'
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        config = json.load(stream)
+except (OSError, ValueError):
+    raise SystemExit(1)
+
+text_config = config.get("text_config") or {}
+quant = config.get("quantization_config") or text_config.get("quantization_config") or {}
+groups = (quant.get("config_groups") or {}).values()
+
+def is_int8(spec):
+    return bool(spec and spec.get("num_bits") == 8 and spec.get("type") == "int")
+
+raise SystemExit(not (quant.get("format") == "int-quantized" and groups and all(
+    is_int8(group.get("weights")) and is_int8(group.get("input_activations"))
+    for group in groups
+)))
+PY_PRECISION
+  then
+    echo W8A8
+    return 0
+  fi
   dir=${dir,,}
 
   if [[ "$dir" == *w8a8* || "$quantization" == "quark" ]]; then
@@ -5100,6 +5954,13 @@ apply_mode() {
       set_derived_default ENFORCE_EAGER 1
       ;;
   esac
+  if [[ -n "${VLLM_ACTIVATION_STEERING_CAPTURE:-}" && "${MODEL_FAMILY:-}" == nemochonk ]]; then
+    if ! config_key_has_explicit_value ENFORCE_EAGER; then
+      ENFORCE_EAGER=1
+    elif [[ "${ENFORCE_EAGER:-0}" != 1 ]]; then
+      echo "WARNING: NemoChonk residual capture needs eager prefill; ENFORCE_EAGER=0 will not record capture residuals." >&2
+    fi
+  fi
 }
 
 build_generated_speculative_config() {
@@ -5143,6 +6004,9 @@ if method == "dflash":
         cfg["disable_padded_drafter_batch"] = True
 elif method == "dspark":
     cfg["draft_sample_method"] = draft_sample_method
+    if model:
+        cfg["model"] = model
+elif method == "mtp":
     if model:
         cfg["model"] = model
 if use_local_argmax in {"1", "true", "True", "yes", "on"}:
@@ -5265,6 +6129,69 @@ validate_speculative_route() {
   fi
 }
 
+validate_dspine2_route() {
+  local tokens draft_tp draft_kv draft_sample draft_backend
+
+  [[ "$(effective_speculative_method)" == dflash ]] || return 0
+  is_dspine2_route || return 0
+
+  if [[ "${MODEL_FAMILY:-}" != qwen4_moe ||
+        "${MODEL_VARIANT:-}" != fp8 ||
+        "${QUANTIZATION:-}" != fp8 ||
+        "${KV_CACHE_DTYPE:-}" != fp8 ||
+        "${TP_SIZE:-1}" != 4 ||
+        "${PP_SIZE:-1}" != 1 ||
+        "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" != 1 ||
+        "${QWEN4_LOOP:-0}" != 0 ||
+        "$(docker_resolved_kv_cache_layout)" != BLNHC ]]; then
+    echo "ERROR: DSpine2 requires Qwen4 FP8 weights/KV, TP4 x PP1, DCP1 and BLNHC." >&2
+    return 1
+  fi
+  if [[ ! "${MAX_MODEL_LEN:-}" =~ ^[1-9][0-9]*$ ]] ||
+     (( MAX_MODEL_LEN > 131072 )); then
+    echo "ERROR: DSpine2 requires context <= 131072." >&2
+    return 1
+  fi
+
+  if [[ -n "${COMPILATION_CONFIG_JSON:-}" &&
+        "$(json_config_field "$COMPILATION_CONFIG_JSON" cudagraph_mode 2>/dev/null || true)" != FULL_DECODE_ONLY ]]; then
+    echo "ERROR: DSpine2 requires FULL_DECODE_ONLY in COMPILATION_CONFIG_JSON." >&2
+    return 1
+  fi
+
+  tokens=$(effective_speculative_tokens)
+  draft_tp=$(effective_speculative_draft_tp_size)
+  draft_kv=$(effective_speculative_kv_cache_dtype)
+  draft_sample=$(effective_speculative_draft_sample_method)
+  draft_backend=$(effective_speculative_attention_backend)
+  if [[ "$tokens" != 7 || "$draft_tp" != 4 || "$draft_kv" != float16 ||
+        "$draft_sample" != greedy || "$draft_backend" != TRITON_ATTN ]]; then
+    echo "ERROR: DSpine2 requires seven greedy proposals with draft TP4, FP16 KV and TRITON_ATTN." >&2
+    return 1
+  fi
+
+  if [[ "$MODE" != fast || "${ENFORCE_EAGER:-0}" == 1 ||
+        "${MAX_NUM_SEQS:-1}" != 1 ||
+        "${MESSAGE_TYPE:-}" != text-only ||
+        "${LANGUAGE_MODEL_ONLY:-0}" != 1 ||
+        "${DISABLE_PREFIX_CACHING:-0}" != 1 ||
+        "${ENABLE_PREFIX_CACHING:-1}" != 0 ||
+        -n "${KV_DISK_CACHE_DIR:-}" ||
+        "${CUSTOM_ALL_REDUCE_MODE:-}" == off ||
+        "${DISABLE_CUSTOM_ALL_REDUCE:-0}" == 1 ||
+        "${NCCL_P2P_DISABLE:-0}" == 1 ||
+        "${VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:-1}" == 0 ]]; then
+    echo "ERROR: DSpine2 requires fast CUDA-Graph decoding, one text-only sequence, and disabled prefix/disk cache." >&2
+    return 1
+  fi
+
+  if ! is_on_sm75_gpu_set ||
+     ! recommend_gpu_rank_order "$GPU_DEVICES" "$TP_SIZE" "${PP_SIZE:-1}" >/dev/null 2>&1; then
+    echo "ERROR: DSpine2 requires four SM75 T10 GPUs in a P2P rank order with HC sequence parallel." >&2
+    return 1
+  fi
+}
+
 apply_speculative_runtime_defaults() {
   local method tokens
 
@@ -5298,15 +6225,20 @@ apply_speculative_runtime_defaults() {
       set_derived_default SPECULATIVE_ATTENTION_BACKEND TRITON_ATTN
       set_derived_default SPECULATIVE_KV_CACHE_DTYPE float16
       set_derived_default PER_REQUEST_SPEC_DECODE_METRICS detailed
-      if [[ "${MAX_NUM_SEQS:-1}" =~ ^[1-9][0-9]*$ ]] && (( MAX_NUM_SEQS > 1 )) && [[ -z "${FLASH_NEXT_ROUTE:-}" ]]; then
-        if [[ "${TP_SIZE:-1}" =~ ^[1-9][0-9]*$ ]] && (( TP_SIZE >= 4 )); then
-          set_derived_default LONG_PREFILL_TOKEN_THRESHOLD 512
-        else
-          set_derived_default LONG_PREFILL_TOKEN_THRESHOLD 2560
-        fi
-      fi
       ;;
   esac
+}
+
+validate_prefill_settings() {
+  local threshold=$1 interval=$2
+  if [[ ! "$threshold" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: LONG_PREFILL_TOKEN_THRESHOLD must be a nonnegative integer." >&2
+    return 1
+  fi
+  if [[ ! "$interval" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: PREFILL_SCHEDULE_INTERVAL must be a positive integer." >&2
+    return 1
+  fi
 }
 
 validate_spec_decode_metrics() {
@@ -5326,6 +6258,17 @@ validate_mode_kv_policy() {
       ;;
     *)
       echo "ERROR: MODE must be safe, normal, fast, or aggressive." >&2
+      return 1
+      ;;
+  esac
+}
+
+validate_optimization_level() {
+  case "${OPTIMIZATION_LEVEL:-}" in
+    ""|0|1|2|3)
+      ;;
+    *)
+      echo "ERROR: OPTIMIZATION_LEVEL must be empty or 0, 1, 2, or 3." >&2
       return 1
       ;;
   esac
@@ -5376,6 +6319,9 @@ build_args() {
     --max-num-seqs "$MAX_NUM_SEQS"
     --max-num-batched-tokens "$MAX_BATCHED_TOKENS"
   )
+  if [[ "${DP_SIZE:-1}" != "1" ]]; then
+    VLLM_ARGS+=(--data-parallel-size "$DP_SIZE")
+  fi
 
   if [[ "$MODEL_FAMILY" == nemochonk ]]; then
     VLLM_ARGS+=(--tokenizer-mode mistral --config-format mistral --load-format mistral
@@ -5407,6 +6353,12 @@ build_args() {
       VLLM_ARGS+=(--kv-cache-memory-bytes "$((KV_CACHE_MIB * 1024 * 1024))")
     fi
   fi
+  if [[ "$MODEL_FAMILY" == muse_glimmer && -n "${KV_CACHE_MIB:-}" ]]; then
+    VLLM_ARGS+=(--kv-cache-memory-bytes "$((KV_CACHE_MIB * 1024 * 1024))")
+  fi
+  if muse_nvfp4_humming_selected; then
+    VLLM_ARGS+=(--kernel-config '{"linear_backend_per_quant":{"nvfp4_w4a16":"humming","nvfp4_w4a4":"humming"}}')
+  fi
   QWEN_SM75_PREFER_HUMMING=0
   if qwen_sm75_prefers_humming; then
     QWEN_SM75_PREFER_HUMMING=1
@@ -5420,21 +6372,35 @@ build_args() {
     local qwen4_profile
     qwen4_profile=$(resolve_profile_file) || qwen4_profile=""
     if [[ "$MODE" == fast && "${PP_SIZE:-1}" == 1 &&
-          "${QWEN4_LOOP:-0}" == 0 && ( "$KV_CACHE_DTYPE" == fp8 || "$KV_CACHE_DTYPE" == nvfp4 ) &&
+          "${QWEN4_LOOP:-0}" == 0 && ( "${KV_CACHE_DTYPE:-}" == fp8 || "${KV_CACHE_DTYPE:-}" == nvfp4 ) &&
           ( ( "$TP_SIZE" == 4 &&
               ( "$QUANTIZATION" == modelopt_mixed || "$QUANTIZATION" == fp8 ) ) ||
             ( "$TP_SIZE" == 2 && "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 1 &&
               ( "$QUANTIZATION" == modelopt_mixed ||
                 ( "$QUANTIZATION" == compressed-tensors && "$MODEL_VARIANT" == w4a16 &&
-                  "$qwen4_profile" == "$PROFILE_DIR"/2xT10/qwen4-35b-a3b/int4/* ) ) ) ) &&
+                  "$qwen4_profile" == "$PROFILE_DIR"/qwen4-35b-a3b/int4_w4a16/2x16G/tp2/* ) ) ) ) &&
           "${NCCL_P2P_DISABLE:-0}" != 1 &&
           "${VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:-1}" != 0 &&
           "${CUSTOM_ALL_REDUCE_MODE:-}" != off && "${DISABLE_CUSTOM_ALL_REDUCE:-0}" != 1 &&
           "$(effective_speculative_method)" == dflash ]] &&
         is_on_sm75_gpu_set &&
-        recommend_gpu_rank_order "$GPU_DEVICES" "$TP_SIZE" "${PP_SIZE:-1}" >/dev/null 2>&1; then
+        recommend_gpu_rank_order "$GPU_DEVICES" "$TP_SIZE" "${PP_SIZE:-1}" "${DP_SIZE:-1}" >/dev/null 2>&1; then
       QWEN4_SM75_TUNING=1
       VLLM_ARGS+=(--enable-hc-sp)
+    elif [[ "$MODE" == fast && "${PP_SIZE:-1}" == 2 &&
+          "${QWEN4_PARALLEL:-}" == tp2pp2 &&
+          "${QWEN4_LOOP:-0}" == 0 && ( "${KV_CACHE_DTYPE:-}" == fp8 || "${KV_CACHE_DTYPE:-}" == nvfp4 ) &&
+          ( "$TP_SIZE" == 2 &&
+            ( "$QUANTIZATION" == modelopt_mixed || "$QUANTIZATION" == fp8 ) ) &&
+          "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 1 &&
+          "${NCCL_P2P_DISABLE:-0}" != 1 &&
+          "${VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:-1}" != 0 &&
+          "${CUSTOM_ALL_REDUCE_MODE:-}" != off && "${DISABLE_CUSTOM_ALL_REDUCE:-0}" != 1 ]] &&
+        is_on_sm75_gpu_set &&
+        recommend_gpu_rank_order "$GPU_DEVICES" "$TP_SIZE" 2 >/dev/null 2>&1; then
+      # TP2 x PP2 can use the tuned QSA/GDN kernels, but HC sequence
+      # parallelism is restricted to PP1 in the runtime.
+      QWEN4_SM75_TUNING=1
     fi
   fi
   if [[ "${QWEN_FLASH_HAS_PLE:-0}" == 1 ]]; then
@@ -5468,6 +6434,7 @@ build_args() {
     fi
   fi
   if [[ -n "${FLASH_NEXT_ROUTE:-}" || "${MODEL_FAMILY:-}" == inkling2 ||
+        "${MODEL_FAMILY:-}" == muse_glimmer ||
         ( "${MODEL_FAMILY:-}" == qwen4_moe && "$TP_SIZE" == 2 ) ]] ||
      is_qwen4_t10_dcp2_static_kv_profile ||
      { [[ -z "${KV_DISK_CACHE_DIR:-}" ]] && is_docker_tp4_t10_qwen_profile; }; then
@@ -5476,9 +6443,10 @@ build_args() {
 
   VLLM_ARGS+=(--allowed-origins "$(effective_api_allowed_origins)")
 
-  if [[ -n "${LONG_PREFILL_TOKEN_THRESHOLD:-}" ]]; then
-    VLLM_ARGS+=(--long-prefill-token-threshold "$LONG_PREFILL_TOKEN_THRESHOLD")
-  fi
+  VLLM_ARGS+=(--long-prefill-token-threshold
+    "${LONG_PREFILL_TOKEN_THRESHOLD:-$DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD}")
+  VLLM_ARGS+=(--prefill-schedule-interval
+    "${PREFILL_SCHEDULE_INTERVAL:-$DEFAULT_PREFILL_SCHEDULE_INTERVAL}")
 
   [[ -n "${PP_SIZE:-}" ]] && VLLM_ARGS+=(--pipeline-parallel-size "$PP_SIZE")
 
@@ -5487,6 +6455,9 @@ build_args() {
     # The main QSA layers select NVFP4 in the SM75 runtime. Keep the
     # engine-wide dtype for auxiliary caches and the hybrid planner.
     VLLM_ARGS+=(--kv-cache-dtype fp8)
+  elif [[ "$MODEL_FAMILY" == muse_glimmer && "${KV_CACHE_DTYPE:-}" == int4_group32_swa_fp16 ]]; then
+    # Muse selects FP16 for its sliding layers before backend selection.
+    VLLM_ARGS+=(--kv-cache-dtype int4_group32)
   elif [[ -n "${KV_CACHE_DTYPE:-}" ]]; then
     VLLM_ARGS+=(--kv-cache-dtype "$KV_CACHE_DTYPE")
   fi
@@ -5499,7 +6470,12 @@ build_args() {
     enabled)
       VLLM_ARGS+=(--enable-prefix-caching)
       if [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
-        VLLM_ARGS+=(--no-swa-bounded-replay --prefix-cache-retention-interval "$MAX_BATCHED_TOKENS")
+        VLLM_ARGS+=(--no-swa-bounded-replay)
+      fi
+      if [[ -n "${PREFIX_CACHE_RETENTION_INTERVAL:-}" ]]; then
+        VLLM_ARGS+=(--prefix-cache-retention-interval "$PREFIX_CACHE_RETENTION_INTERVAL")
+      elif [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
+        VLLM_ARGS+=(--prefix-cache-retention-interval "$MAX_BATCHED_TOKENS")
       fi
       ;;
   esac
@@ -5610,7 +6586,8 @@ else:
     VLLM_ARGS+=(--compilation-config "{\"mode\":0,\"use_breakable_cudagraph\":true,\"cudagraph_mode\":\"PIECEWISE\",\"cudagraph_capture_sizes\":[$sizes]}")
   elif [[ "$MODEL_FAMILY" == qwen4_moe && "$MODE" == fast ]]; then
     VLLM_ARGS+=(--compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}')
-  elif [[ -n "${FLASH_NEXT_ROUTE:-}" && "${MODE:-fast}" == fast ]]; then
+  elif [[ "$MODEL_FAMILY" == muse_glimmer && "$spec_method" == dflash && "${ENFORCE_EAGER:-0}" != 1 ]] ||
+       [[ -n "${FLASH_NEXT_ROUTE:-}" && "${MODE:-fast}" == fast ]]; then
     local sizes
     sizes=$(seq -s, 1 "$MAX_NUM_SEQS")
     VLLM_ARGS+=(--compilation-config "{\"mode\":0,\"cudagraph_mode\":\"FULL_DECODE_ONLY\",\"decode_cudagraph_capture_request_sizes\":[$sizes]}")
@@ -5619,6 +6596,37 @@ else:
     if [[ -n "$cudagraph_mode" ]]; then
       VLLM_ARGS+=(--compilation-config "{\"cudagraph_mode\":\"$cudagraph_mode\"}")
     fi
+  fi
+
+  if [[ -n "${OPTIMIZATION_LEVEL:-}" ]]; then
+    local arg updated opt_json
+    local idx=0 found=0
+    local -a patched_args=()
+    while (( idx < ${#VLLM_ARGS[@]} )); do
+      arg=${VLLM_ARGS[$idx]}
+      if [[ "$arg" == "--compilation-config" && $((idx + 1)) -lt ${#VLLM_ARGS[@]} ]]; then
+        updated=$(python3 -c '
+import json, sys
+raw, level = sys.argv[1], int(sys.argv[2])
+config = json.loads(raw) if raw.strip() else {}
+if not isinstance(config, dict):
+    raise SystemExit("compilation config must be a JSON object")
+config["mode"] = level
+print(json.dumps(config, separators=(",", ":")))
+' "${VLLM_ARGS[$((idx + 1))]}" "$OPTIMIZATION_LEVEL") || return 1
+        patched_args+=("$arg" "$updated")
+        idx=$((idx + 2))
+        found=1
+      else
+        patched_args+=("$arg")
+        idx=$((idx + 1))
+      fi
+    done
+    if [[ "$found" != 1 ]]; then
+      opt_json=$(printf '{"mode":%d}' "$OPTIMIZATION_LEVEL")
+      patched_args+=(--compilation-config "$opt_json")
+    fi
+    VLLM_ARGS=("${patched_args[@]}")
   fi
 }
 
@@ -5668,8 +6676,26 @@ start_server_process() {
 server_command_summary() {
   flash_next_docker_entrypoint
   printf '%q ' "$VLLM_DOCKER_COMMAND" run --network host
-  if [[ "$MODEL_FAMILY" == nemochonk && -n "${NEMO_PP_LAYER_PARTITION:-}" ]]; then
-    printf '%q ' --env "VLLM_PP_LAYER_PARTITION=$NEMO_PP_LAYER_PARTITION"
+  muse_runtime_options
+  if ((${#MUSE_RUNTIME_OPTIONS[@]})); then
+    printf '%q ' "${MUSE_RUNTIME_OPTIONS[@]}"
+  fi
+  if [[ "$MODEL_FAMILY" == nemochonk ]]; then
+    printf '%q ' \
+      --env "VLLM_NEMO_FLASHINFER_STAGING_MIB=$RESOLVED_NEMO_FLASHINFER_STAGING_MIB" \
+      --env "VLLM_NEMO_INDEXER_PREFILL_MAX_TOKENS=$RESOLVED_NEMO_INDEXER_PREFILL_MAX_TOKENS"
+    if [[ -n "${NEMO_PP_LAYER_PARTITION:-}" ]]; then
+      printf '%q ' --env "VLLM_PP_LAYER_PARTITION=$NEMO_PP_LAYER_PARTITION"
+    fi
+  fi
+  if [[ "$MODEL_FAMILY" == inkling2 ]]; then
+    printf '%q ' --env "VLLM_INKLING_PREFIX_TILE=$RESOLVED_INKLING_PREFIX_TILE"
+  fi
+  if [[ -n "${NCCL_P2P_LEVEL:-}" ]]; then
+    printf '%q ' --env "NCCL_P2P_LEVEL=$NCCL_P2P_LEVEL"
+  fi
+  if [[ "$(current_prefix_cache_next_turn_label)" == on ]]; then
+    printf '%q ' --env VLLM_SWA_NEXT_TURN_RETENTION=1
   fi
   printf '%q ' "${SERVER_ENTRYPOINT[@]}" "$VLLM_DOCKER_IMAGE"
   printf '%q ' "${SERVER_COMMAND[@]}" "${VLLM_ARGS[@]}"
@@ -5921,8 +6947,8 @@ run_compile_prewarm() {
     echo "Model: $MODEL_DIR"
     echo "Mode: $MODE"
     echo "GPU devices: ${GPU_DEVICES:-}"
-    echo "Parallel layout: TP${TP_SIZE:-1} x PP${PP_SIZE:-1}"
-    echo "TP/PP rank layout: $(format_tp_rank_groups "${GPU_DEVICES:-}" "${TP_SIZE:-1}" || true)"
+    echo "Parallel layout: DP${DP_SIZE:-1} x TP${TP_SIZE:-1} x PP${PP_SIZE:-1}"
+    echo "DP/TP/PP rank layout: $(format_tp_rank_groups "${GPU_DEVICES:-}" "${TP_SIZE:-1}" "${DP_SIZE:-1}" || true)"
     echo "Command: $(server_command_summary)"
     echo "============================================================"
   } > "$prewarm_log"
@@ -5983,28 +7009,39 @@ PY
   # Runtime sitecustomize hooks may print diagnostic lines on Python startup.
   model_id=$(printf '%s\n' "$model_output" | tail -n 1)
 
-  python3 - "$url_host" "$PORT" "$model_id" <<'PY'
+  python3 - "$url_host" "$PORT" "$model_id" "${MODEL_FAMILY:-}" <<'PY'
 import json
 import sys
+import urllib.error
 import urllib.request
 
-host, port, model_id = sys.argv[1], sys.argv[2], sys.argv[3]
+host, port, model_id, model_family = sys.argv[1:]
 payload = {
     "model": model_id,
     "messages": [{"role": "user", "content": "Reply with OK."}],
     "max_tokens": 64,
     "temperature": 0,
     "stream": False,
-    "chat_template_kwargs": {"enable_thinking": False},
 }
+if model_family == "nemochonk":
+    # Mistral's native tokenizer rejects per-request chat template kwargs.
+    payload.update(max_tokens=256, include_reasoning=False)
+else:
+    payload["chat_template_kwargs"] = {"enable_thinking": False}
 req = urllib.request.Request(
     f"http://{host}:{port}/v1/chat/completions",
     data=json.dumps(payload).encode("utf-8"),
     headers={"Content-Type": "application/json"},
     method="POST",
 )
-with urllib.request.urlopen(req, timeout=120) as resp:
-    data = json.load(resp)
+try:
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        data = json.load(resp)
+except urllib.error.HTTPError as exc:
+    raise SystemExit(
+        f"Smoke request HTTP {exc.code}: "
+        f"{exc.read(4096).decode(errors='replace')}"
+    ) from None
 msg = data["choices"][0]["message"]
 text = (
     msg.get("content")
@@ -6030,6 +7067,11 @@ clear_startup_performance_state() {
   LAST_PERF_SAMPLES=""
   LAST_PERF_LONG_PREFILL=""
   LAST_PERF_LONG_DECODE=""
+  LAST_PERF_CONCURRENCY=""
+  LAST_PERF_CONCURRENCY_PREFILL=""
+  LAST_PERF_CONCURRENCY_DECODE=""
+  LAST_PERF_CONCURRENCY_WINDOW=""
+  LAST_PERF_CONCURRENCY_NOTE=""
 }
 
 startup_performance_helper_path() {
@@ -6067,27 +7109,31 @@ startup_performance_prefix_cache_label() {
 
 run_startup_performance_sample() {
   local helper=$1 url_host=$2 prompt_tokens=$3 generation_tokens=$4 label=$5 variant=$6
-  local -a timeout_args=()
-  local -a tokenizer_args=()
-  if [[ "$MODEL_FAMILY" == deepseek_v41 ]]; then
-    # Eager GGUF prefill may keep a 32K stream idle for several minutes.
-    timeout_args=(--read-timeout 1800)
+  local concurrency=${7:-1}
+  local -a extra_args=()
+  if [[ "$MODEL_FAMILY" == deepseek_v41 ]] || (( concurrency > 1 )); then
+    # Eager GGUF prefill and queued concurrent requests may be idle for minutes.
+    extra_args+=(--read-timeout 1800)
+  fi
+  if (( concurrency > 1 )); then
+    extra_args+=(--concurrency "$concurrency")
   fi
   if [[ "$MODEL_FAMILY" == nemochonk ]]; then
-    tokenizer_args=(--tokenizer-mode mistral)
+    extra_args+=(--tokenizer-mode mistral)
   fi
   run_performance_helper "$helper" \
     --model-dir "$MODEL_DIR" --served-name "$SERVED_NAME" \
     --base-url "http://${url_host}:${PORT}/v1" --endpoint completions \
     --prompt-tokens "$prompt_tokens" --gen-tokens "$generation_tokens" \
     --label "$label" --prompt-variant "$variant" --out /dev/null \
-    --ignore-eos --repeat-text " 1 2 3 4" "${timeout_args[@]}" "${tokenizer_args[@]}"
+    --ignore-eos --repeat-text " 1 2 3 4" "${extra_args[@]}"
 }
 
 startup_performance_sample_values() {
   local result=$1
   local expected_prompt=${2:-4096}
   local expected_completion=${3:-128}
+  local expected_concurrency=${4:-1}
 
   printf '%s' "$result" | python3 -c '
 import json
@@ -6109,6 +7155,8 @@ for index, char in enumerate(raw):
 
 if record is None:
     raise SystemExit("benchmark helper returned no JSON performance record")
+if record.get("concurrency", 1) != int(sys.argv[3]):
+    raise SystemExit("benchmark helper returned an unexpected concurrency")
 if record.get("error"):
     raise SystemExit("request error: {}".format(record.get("error")))
 if record.get("http_status") != 200 or not record.get("stream_done"):
@@ -6127,8 +7175,14 @@ decode = record.get("decode_tok_s")
 if not all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0
            for value in (prefill, decode)):
     raise SystemExit("benchmark helper returned invalid throughput values")
-print(f"{prefill:.6f}\t{decode:.6f}")
-' "$expected_prompt" "$expected_completion"
+if int(sys.argv[3]) > 1:
+    window = record.get("decode_s")
+    if not isinstance(window, (int, float)) or not math.isfinite(window) or window <= 0:
+        raise SystemExit("benchmark helper returned an invalid shared decode window")
+    print(f"{prefill:.6f}\t{decode:.6f}\t{window:.6f}")
+else:
+    print(f"{prefill:.6f}\t{decode:.6f}")
+' "$expected_prompt" "$expected_completion" "$expected_concurrency"
 }
 
 startup_performance_statistics() {
@@ -6150,10 +7204,11 @@ PY
 
 record_startup_performance_helper_error() {
   local log_file="${LOG_DIR}/startup-performance-${STAMP}.log"
+  local -n note=${2:-LAST_PERF_NOTE}
   if printf '%s\n' "$1" >> "$log_file"; then
-    LAST_PERF_NOTE+=" (details in $log_file)"
+    note+=" (details in $log_file)"
   fi
-  printf '  %s\n' "$LAST_PERF_NOTE"
+  printf '  %s\n' "$note"
 }
 
 run_startup_performance_test() {
@@ -6225,6 +7280,24 @@ run_startup_performance_test() {
   fi
   IFS=$'\t' read -r LAST_PERF_LONG_PREFILL LAST_PERF_LONG_DECODE <<< "$values"
   echo "  32K/512: prefill ${LAST_PERF_LONG_PREFILL} tok/s, decode ${LAST_PERF_LONG_DECODE} tok/s"
+  if [[ "${MAX_NUM_SEQS:-1}" =~ ^[0-9]+$ ]] && (( 10#${MAX_NUM_SEQS:-1} > 1 )); then
+    LAST_PERF_CONCURRENCY=$((10#$MAX_NUM_SEQS))
+    echo
+    echo "Running ${LAST_PERF_CONCURRENCY}-way performance test (128 input / 8,096 output per request)..."
+    if ! result=$(run_startup_performance_sample "$helper" "$url_host" \
+      128 8096 "launcher-startup-concurrency" "launcher-${STAMP}-concurrency" \
+      "$LAST_PERF_CONCURRENCY" 2>&1); then
+      LAST_PERF_CONCURRENCY_NOTE="failed: concurrency benchmark helper exited"
+      record_startup_performance_helper_error "$result" LAST_PERF_CONCURRENCY_NOTE
+    elif ! values=$(startup_performance_sample_values "$result" 128 8096 "$LAST_PERF_CONCURRENCY" 2>&1); then
+      LAST_PERF_CONCURRENCY_NOTE="failed: $values"
+      show_startup_concurrency_performance
+    else
+      IFS=$'\t' read -r LAST_PERF_CONCURRENCY_PREFILL LAST_PERF_CONCURRENCY_DECODE \
+        LAST_PERF_CONCURRENCY_WINDOW <<< "$values"
+      show_startup_concurrency_performance
+    fi
+  fi
   return 0
 }
 
@@ -6252,7 +7325,7 @@ maybe_run_startup_performance_test() {
   clear_startup_performance_state
   run_startup_performance_warmup "$url_host"
   while true; do
-    answer=$(read_line_with_esc "Run 3x 4K/128 + 1x 32K/512 performance test now? [y/N]: ") || {
+    answer=$(read_line_with_esc "Run 3x 4K/128 + 1x 32K/512 (+ 128/8096 when concurrent)? [y/N]: ") || {
       LAST_PERF_STATUS=not_requested
       return 0
     }
@@ -6281,14 +7354,35 @@ maybe_run_startup_performance_test() {
   run_startup_performance_test "$url_host" || true
 }
 
+select_model_runtime_image() {
+  VLLM_DOCKER_IMAGE=$DEFAULT_VLLM_DOCKER_IMAGE
+  DOCKER_RUNTIME_IDENTITY=$DEFAULT_DOCKER_RUNTIME_IDENTITY
+  DOCKER_VLLM_VERSION=$DEFAULT_DOCKER_VLLM_VERSION
+  if [[ "${MODEL_FAMILY:-}" == nemochonk && -n "${NEMO_DOCKER_IMAGE:-}" ]]; then
+    VLLM_DOCKER_IMAGE=${VLLM_NEMO_DOCKER_IMAGE:-${REQUESTED_VLLM_DOCKER_IMAGE:-$NEMO_DOCKER_IMAGE}}
+    DOCKER_RUNTIME_IDENTITY=$NEMO_DOCKER_RUNTIME_IDENTITY
+    DOCKER_VLLM_VERSION=$NEMO_DOCKER_VLLM_VERSION
+  fi
+}
+
 launch_server() {
   mkdir -p "$LOG_DIR"
-  local safe_name log_file pid_file host_arg url_host
+  local safe_name log_file pid_file host_arg url_host gpu_count divisor
   if [[ -z "${SERVED_NAME:-}" ]]; then
     SERVED_NAME=$(basename "$MODEL_DIR")
   fi
   GPU_DEVICES=${GPU_DEVICES:-$(detect_default_gpu_devices)}
-  TP_SIZE=${TP_SIZE:-$(gpu_device_count "$GPU_DEVICES")}
+  DP_SIZE=${DP_SIZE:-1}
+  if [[ -z "${TP_SIZE:-}" ]]; then
+    gpu_count=$(gpu_device_count "$GPU_DEVICES")
+    divisor=$((DP_SIZE * ${PP_SIZE:-1}))
+    if (( divisor > 0 && gpu_count % divisor == 0 )); then
+      TP_SIZE=$((gpu_count / divisor))
+    else
+      TP_SIZE=$gpu_count
+    fi
+  fi
+  select_model_runtime_image
   if [[ -z "${SERVED_NAME:-}" || "$SERVED_NAME" == "." || "$SERVED_NAME" == "/" ]]; then
     echo "ERROR: Served model name is empty. Set SERVED_NAME or choose a valid checkpoint directory." >&2
     return 1
@@ -6317,6 +7411,7 @@ launch_server() {
     echo "  MTP graph policy: $(spec_graph_policy_label)"
     echo "  VLLM_DISABLE_TILELANG=${VLLM_DISABLE_TILELANG:-0}"
     echo "  VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-0}"
+    echo "  Activation steering: $(current_activation_steering_label)"
     echo "Command:"
     echo "  $(server_command_summary)"
     return 0
@@ -6332,7 +7427,9 @@ launch_server() {
 
   configure_dflash_download_route || return 1
   "$VLLM_DOCKER_COMMAND" image inspect "$VLLM_DOCKER_IMAGE" >/dev/null || {
-    echo "ERROR: Docker runtime image unavailable. Run ./build.sh first." >&2
+    local build_command=./build.sh
+    [[ "$MODEL_FAMILY" == nemochonk ]] && build_command+=" --with-nemochonk"
+    echo "ERROR: Docker runtime image $VLLM_DOCKER_IMAGE unavailable. Run $build_command first." >&2
     return 1
   }
   warn_display_gpu_occupancy || true
@@ -6349,8 +7446,8 @@ launch_server() {
     echo "Profile: ${PROFILE:-manual}"
     echo "Mode: $MODE"
     echo "GPU devices: ${GPU_DEVICES:-}"
-    echo "Parallel layout: TP${TP_SIZE:-1} x PP${PP_SIZE:-1}"
-    echo "TP/PP rank layout: $(format_tp_rank_groups "${GPU_DEVICES:-}" "${TP_SIZE:-1}" || true)"
+    echo "Parallel layout: DP${DP_SIZE:-1} x TP${TP_SIZE:-1} x PP${PP_SIZE:-1}"
+    echo "DP/TP/PP rank layout: $(format_tp_rank_groups "${GPU_DEVICES:-}" "${TP_SIZE:-1}" "${DP_SIZE:-1}" || true)"
     echo "Port: $PORT"
     echo "Scope: $SERVICE_SCOPE"
     echo "MTP graph policy: $(spec_graph_policy_label)"
@@ -6358,6 +7455,7 @@ launch_server() {
     echo "DFlash draft fetch: $(current_dflash_download_route_label)"
     echo "TQ diagnostics: $(current_tq_diagnostics_label)"
     echo "Strict tool calling: VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-0}"
+    echo "Activation steering: $(current_activation_steering_label)"
     echo "Command: $(server_command_summary)"
     echo "============================================================"
   } > "$log_file"
@@ -6371,6 +7469,7 @@ launch_server() {
   echo "  DFlash draft fetch: $(current_dflash_download_route_label)"
   echo "  TQ diagnostics: $(current_tq_diagnostics_label)"
   echo "  Strict tool calling: VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-0}"
+  echo "  Activation steering: $(current_activation_steering_label)"
   echo "  Served name: $SERVED_NAME"
   echo "  Model: $MODEL_DIR"
   echo "  Bind: $host_arg:$PORT"
@@ -6420,6 +7519,14 @@ launch_server() {
   fi
 
   echo "Health check: OK"
+  # /health may be available before KV-cache profiling has completed.
+  local kv_wait_deadline=$((SECONDS + 180))
+  while ! grep -qE 'GPU KV cache size:|GPU KV cache capacity:' "$log_file"; do
+    if (( SECONDS >= kv_wait_deadline )); then
+      break
+    fi
+    sleep 1
+  done
   if ! validate_configured_kv_concurrency "$log_file"; then
     echo "Cleaning up service that cannot satisfy configured concurrency..."
     cleanup_failed_launch "$pid_file"
@@ -6635,6 +7742,55 @@ prepare_deepseek_v41_profile() {
   KV_CACHE_DTYPE=nvfp4_ds_mla
 }
 
+prepare_activation_steering_runtime() {
+  local enabled vectors capture
+
+  enabled=${ACTIVATION_STEERING:-}
+  if [[ -z "$enabled" ]]; then
+    if [[ -n "${ACTIVATION_STEERING_VECTORS:-}${ACTIVATION_STEERING_CAPTURE:-}${VLLM_ACTIVATION_STEERING_VECTORS:-}${VLLM_ACTIVATION_STEERING_CAPTURE:-}" ]]; then
+      enabled=1
+    else
+      enabled=0
+    fi
+  fi
+  if [[ "$(normalize_bool "$enabled")" != 1 ]]; then
+    unset VLLM_ACTIVATION_STEERING_VECTORS VLLM_ACTIVATION_STEERING_CAPTURE
+    return 0
+  fi
+
+  if config_key_has_explicit_value ACTIVATION_STEERING_VECTORS; then
+    vectors=${ACTIVATION_STEERING_VECTORS:-}
+  elif [[ -n "${ACTIVATION_STEERING_VECTORS:-}" ]]; then
+    vectors=$ACTIVATION_STEERING_VECTORS
+  else
+    vectors=${VLLM_ACTIVATION_STEERING_VECTORS:-}
+  fi
+  if [[ -z "$vectors" ]]; then
+    echo "ERROR: ACTIVATION_STEERING=1 requires --activation-steering-vectors (or VLLM_ACTIVATION_STEERING_VECTORS)." >&2
+    return 1
+  fi
+  ACTIVATION_STEERING_VECTORS=$vectors
+  VLLM_ACTIVATION_STEERING_VECTORS=$vectors
+  export VLLM_ACTIVATION_STEERING_VECTORS
+
+  if config_key_has_explicit_value ACTIVATION_STEERING_CAPTURE; then
+    capture=${ACTIVATION_STEERING_CAPTURE:-}
+  elif [[ -n "${ACTIVATION_STEERING_CAPTURE:-}" ]]; then
+    capture=$ACTIVATION_STEERING_CAPTURE
+  else
+    capture=${VLLM_ACTIVATION_STEERING_CAPTURE:-}
+  fi
+  if [[ -n "$capture" ]]; then
+    ACTIVATION_STEERING_CAPTURE=$capture
+    VLLM_ACTIVATION_STEERING_CAPTURE=$capture
+    export VLLM_ACTIVATION_STEERING_CAPTURE
+  else
+    ACTIVATION_STEERING_CAPTURE=""
+    unset VLLM_ACTIVATION_STEERING_CAPTURE
+  fi
+  return 0
+}
+
 prepare_nemochonk_profile() {
   [[ "$MODEL_FAMILY" == nemochonk ]] || return 0
   if [[ ! ( "$TP_SIZE" == 4 && "${PP_SIZE:-1}" == 1 ) &&
@@ -6650,6 +7806,18 @@ prepare_nemochonk_profile() {
   if [[ "$KV_CACHE_DTYPE" == nvfp4 ]] &&
      [[ "${PP_SIZE:-1}" != 4 || -n "${NEMO_KV_GPU_MIB:-}" ]]; then
     echo "ERROR: NemoChonk NVFP4 KV requires PP4 and GPU-resident KV." >&2
+    return 1
+  fi
+  local default_staging_mib=32
+  [[ "$KV_CACHE_DTYPE" != nvfp4 ]] || default_staging_mib=64
+  RESOLVED_NEMO_FLASHINFER_STAGING_MIB=${NEMO_FLASHINFER_STAGING_MIB:-$default_staging_mib}
+  RESOLVED_NEMO_INDEXER_PREFILL_MAX_TOKENS=${NEMO_INDEXER_PREFILL_MAX_TOKENS:-32768}
+  if [[ ! "$RESOLVED_NEMO_FLASHINFER_STAGING_MIB" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: NEMO_FLASHINFER_STAGING_MIB must be a positive integer." >&2
+    return 1
+  fi
+  if [[ ! "$RESOLVED_NEMO_INDEXER_PREFILL_MAX_TOKENS" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: NEMO_INDEXER_PREFILL_MAX_TOKENS must be a positive integer." >&2
     return 1
   fi
   if [[ -n "${NEMO_PP_LAYER_PARTITION:-}" ]]; then
@@ -6709,6 +7877,25 @@ raise SystemExit(not config.get("text_config", config).get("ple_layer_ids"))
 PY_CONFIG
 }
 
+validate_parallel_layout() {
+  local gpu_devices=$1
+  local dp_size=$2
+  local tp_size=$3
+  local pp_size=$4
+  local selected_gpu_count
+
+  if [[ ! "$dp_size" =~ ^[1-9][0-9]*$ || ! "$tp_size" =~ ^[1-9][0-9]*$ ||
+        ! "$pp_size" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: DP_SIZE, TP_SIZE and PP_SIZE must be positive integers." >&2
+    return 1
+  fi
+  selected_gpu_count=$(gpu_device_count "$gpu_devices")
+  if (( selected_gpu_count != dp_size * tp_size * pp_size )); then
+    echo "ERROR: selected GPU count ($selected_gpu_count) must equal DP_SIZE x TP_SIZE x PP_SIZE ($dp_size x $tp_size x $pp_size)." >&2
+    return 1
+  fi
+}
+
 prepare_runtime_defaults() {
   if [[ -z "${MODEL_DIR:-}" ]]; then
     echo "ERROR: MODEL_DIR is required. Choose item 1 first." >&2
@@ -6736,6 +7923,54 @@ prepare_runtime_defaults() {
   SERVED_NAME=${SERVED_NAME:-$(basename "$MODEL_DIR")}
   TEMPLATE_DIR=${TEMPLATE_DIR:-"$PROFILE_DIR/templates"}
   GPU_DEVICES=${GPU_DEVICES:-$(detect_default_gpu_devices)}
+  DP_SIZE=${DP_SIZE:-1}
+  resolve_relative_speculative_model
+  if [[ -n "${MUSE_PARALLEL:-}" ]]; then
+    if [[ "$MODEL_FAMILY" != muse_glimmer || "$MUSE_PARALLEL" != tp2pp2 ]]; then
+      die "MUSE_PARALLEL must be tp2pp2 for Muse-Glimmer."
+      return 1
+    fi
+    if { config_key_has_explicit_value DP_SIZE && [[ "$DP_SIZE" != 1 ]]; } ||
+       { config_key_has_explicit_value TP_SIZE && [[ "$TP_SIZE" != 2 ]]; } ||
+       { config_key_has_explicit_value PP_SIZE && [[ "$PP_SIZE" != 2 ]]; }; then
+      die "This Muse profile requires DP_SIZE=1, TP_SIZE=2 and PP_SIZE=2."
+      return 1
+    fi
+    DP_SIZE=1
+    TP_SIZE=2
+    PP_SIZE=2
+  fi
+  if [[ -n "${MUSE_PP_LAYER_PARTITION:-}" ]]; then
+    if [[ "${MUSE_PARALLEL:-}" != tp2pp2 ||
+          ! "$MUSE_PP_LAYER_PARTITION" =~ ^([1-9][0-9]?),([1-9][0-9]?)$ ]] ||
+       (( BASH_REMATCH[1] + BASH_REMATCH[2] != 52 )); then
+      echo "ERROR: MUSE_PP_LAYER_PARTITION requires two positive layer counts totaling 52 on Muse TP2 x PP2." >&2
+      return 1
+    fi
+  fi
+  if [[ -n "${QWEN4_PARALLEL:-}" ]]; then
+    if [[ "$MODEL_FAMILY" != qwen4_moe || "$QWEN4_PARALLEL" != tp2pp2 ]]; then
+      die "QWEN4_PARALLEL must be tp2pp2 for Qwen4 MoE."
+      return 1
+    fi
+    if { config_key_has_explicit_value DP_SIZE && [[ "$DP_SIZE" != 1 ]]; } ||
+       { config_key_has_explicit_value TP_SIZE && [[ "$TP_SIZE" != 2 ]]; } ||
+       { config_key_has_explicit_value PP_SIZE && [[ "$PP_SIZE" != 2 ]]; }; then
+      die "This Qwen4 profile requires DP_SIZE=1, TP_SIZE=2 and PP_SIZE=2."
+      return 1
+    fi
+    DP_SIZE=1
+    TP_SIZE=2
+    PP_SIZE=2
+  fi
+  if [[ -n "${QWEN4_PP_LAYER_PARTITION:-}" ]]; then
+    if [[ "${QWEN4_PARALLEL:-}" != tp2pp2 ||
+          ! "$QWEN4_PP_LAYER_PARTITION" =~ ^([1-9][0-9]?),([1-9][0-9]?)$ ]] ||
+       (( BASH_REMATCH[1] + BASH_REMATCH[2] != 40 )); then
+      echo "ERROR: QWEN4_PP_LAYER_PARTITION requires two positive layer counts totaling 40 on Qwen4 TP2 x PP2." >&2
+      return 1
+    fi
+  fi
   if [[ "$MODEL_FAMILY" == nemochonk ]]; then
     case "${NEMO_PARALLEL:-}" in
       tp4) TP_SIZE=4; PP_SIZE=1 ;;
@@ -6744,28 +7979,57 @@ prepare_runtime_defaults() {
       *) die "NEMO_PARALLEL must be tp4 or pp4"; return 1 ;;
     esac
   fi
-  TP_SIZE=${TP_SIZE:-$(gpu_device_count "$GPU_DEVICES")}
+  local effective_dp_size=${DP_SIZE:-1} effective_pp_size=${PP_SIZE:-1}
+  local selected_gpu_count
+  if [[ ! "$effective_dp_size" =~ ^[1-9][0-9]*$ || ! "$effective_pp_size" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: DP_SIZE, TP_SIZE and PP_SIZE must be positive integers." >&2
+    return 1
+  fi
+  DP_SIZE=$effective_dp_size
+  selected_gpu_count=$(gpu_device_count "$GPU_DEVICES")
+  if [[ -z "${TP_SIZE:-}" ]]; then
+    if (( selected_gpu_count % (effective_dp_size * effective_pp_size) == 0 )); then
+      TP_SIZE=$((selected_gpu_count / (effective_dp_size * effective_pp_size)))
+    else
+      TP_SIZE=$selected_gpu_count
+    fi
+  fi
+  if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: DP_SIZE, TP_SIZE and PP_SIZE must be positive integers." >&2
+    return 1
+  fi
+  validate_parallel_layout "$GPU_DEVICES" "$effective_dp_size" "$TP_SIZE" "$effective_pp_size" || return 1
   if [[ "$MODEL_FAMILY" != deepseek_v41 ]]; then
     QUANTIZATION=${QUANTIZATION:-$(guess_quantization "$MODEL_DIR")}
+  fi
+  if [[ "$MODEL_FAMILY" == muse_glimmer && -n "${KV_CACHE_MIB:-}" &&
+        ! "$KV_CACHE_MIB" =~ ^[1-9][0-9]{0,6}$ ]]; then
+    echo "ERROR: KV_CACHE_MIB must be a positive integer." >&2
+    return 1
+  fi
+  if muse_int4_kv_selected; then
+    RESOLVED_MUSE_INT4_FLASHINFER_STAGING_MIB=${MUSE_INT4_FLASHINFER_STAGING_MIB:-32}
+    if [[ ! "$RESOLVED_MUSE_INT4_FLASHINFER_STAGING_MIB" =~ ^[1-9][0-9]*$ ]]; then
+      echo "ERROR: MUSE_INT4_FLASHINFER_STAGING_MIB must be a positive integer." >&2
+      return 1
+    fi
+  fi
+  if [[ "$MODEL_FAMILY" == inkling2 ]]; then
+    RESOLVED_INKLING_PREFIX_TILE=${INKLING_PREFIX_TILE:-16384}
+    if [[ ! "$RESOLVED_INKLING_PREFIX_TILE" =~ ^[1-9][0-9]*$ ]]; then
+      echo "ERROR: INKLING_PREFIX_TILE must be a positive integer." >&2
+      return 1
+    fi
   fi
   MAX_MODEL_LEN=${MAX_MODEL_LEN:-$(default_context_tokens)}
   GPU_UTIL=${GPU_UTIL:-$(default_gpu_util)}
   MAX_BATCHED_TOKENS=${MAX_BATCHED_TOKENS:-2048}
   MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}
+  validate_prefill_settings "${LONG_PREFILL_TOKEN_THRESHOLD:-$DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD}" \
+    "${PREFILL_SCHEDULE_INTERVAL:-$DEFAULT_PREFILL_SCHEDULE_INTERVAL}" || return 1
   MTP_K=${MTP_K:-0}
   SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH=${SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH:-0}
   SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION=${SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION:-0}
-  local selected_gpu_count effective_pp_size
-  effective_pp_size=${PP_SIZE:-1}
-  if [[ ! "$TP_SIZE" =~ ^[1-9][0-9]*$ || ! "$effective_pp_size" =~ ^[1-9][0-9]*$ ]]; then
-    echo "ERROR: TP_SIZE and PP_SIZE must be positive integers." >&2
-    return 1
-  fi
-  selected_gpu_count=$(gpu_device_count "$GPU_DEVICES")
-  if (( selected_gpu_count != TP_SIZE * effective_pp_size )); then
-    echo "ERROR: selected GPU count ($selected_gpu_count) must equal TP_SIZE x PP_SIZE ($TP_SIZE x $effective_pp_size)." >&2
-    return 1
-  fi
   if ! gpu_device_order_matches_selection "$GPU_DEVICES" "$GPU_DEVICES"; then
     echo "ERROR: GPU_DEVICES must contain unique numeric GPU indices." >&2
     return 1
@@ -6810,21 +8074,60 @@ prepare_runtime_defaults() {
   normalize_mode
   SERVICE_SCOPE=${SERVICE_SCOPE:-local}
   validate_api_allowed_origins || return 1
-  if [[ "${KV_CACHE_DTYPE:-}" == nvfp4 && "$MODEL_FAMILY" != nemochonk ]]; then
+  if [[ "${KV_CACHE_DTYPE:-}" == nvfp4 && "$MODEL_FAMILY" != nemochonk &&
+        "$MODEL_FAMILY" != muse_glimmer ]]; then
+    local nvfp4_route
+    nvfp4_route="${PP_SIZE:-1}:$(effective_speculative_method):$(effective_speculative_tokens)"
     if [[ "$MODEL_FAMILY" != qwen4_moe || "$QUANTIZATION" != modelopt_mixed ||
-          "$MODE" != fast || "$TP_SIZE" != 2 || "${PP_SIZE:-1}" != 1 ||
+          "$MODE" != fast || "$TP_SIZE" != 2 ||
           "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" != 1 || "${QWEN4_LOOP:-0}" == 1 ||
           "${ENFORCE_EAGER:-0}" == 1 ||
           "${DISABLE_HYBRID_KV_CACHE_MANAGER:-0}" == 1 ||
-          -n "${MAMBA_CACHE_MODE:-}" && "${MAMBA_CACHE_MODE:-}" != align ||
+          ( -n "${MAMBA_CACHE_MODE:-}" && "${MAMBA_CACHE_MODE:-}" != align ) ]] ||
+       ! is_on_sm75_gpu_set; then
+      echo "ERROR: NVFP4 KV requires Qwen4 NVFP4, SM75 TP2, fast mode, DCP1 and mamba align." >&2
+      return 1
+    fi
+    case "$nvfp4_route" in
+      1:dflash:7)
+        if ! is_dflash2_draft "$(effective_speculative_model)"; then
+          echo "ERROR: Qwen4 NVFP4 KV TP2 x PP1 requires DFlash2 n=7." >&2
+          return 1
+        fi
+        ;;
+      2:none:0|2:mtp:*)
+        if [[ "${QWEN4_PARALLEL:-}" != tp2pp2 || -n "${SPECULATIVE_CONFIG:-}" ]]; then
+          echo "ERROR: Qwen4 NVFP4 KV TP2 x PP2 requires QWEN4_PARALLEL=tp2pp2 with autoregressive or MTP decoding." >&2
+          return 1
+        fi
+        if [[ "$nvfp4_route" == 2:mtp:* ]]; then
+          local draft_model
+          draft_model=$(effective_speculative_model)
+          if [[ -z "$draft_model" || "$draft_model" -ef "$MODEL_DIR" ]] ||
+             ! qwen4_fp8_mtp_draft "$draft_model"; then
+            echo "ERROR: Qwen4 NVFP4 KV TP2 x PP2 MTP requires a separate FP8 MTP draft checkpoint via SPECULATIVE_MODEL." >&2
+            return 1
+          fi
+        fi
+        ;;
+      *)
+        echo "ERROR: NVFP4 KV requires Qwen4 NVFP4, SM75 TP2 x PP1 with DFlash2 n=7, or TP2 x PP2 autoregressive/MTP." >&2
+        return 1
+        ;;
+    esac
+  fi
+  if [[ "${KV_CACHE_DTYPE:-}" == nvfp4 && "$MODEL_FAMILY" == muse_glimmer ]]; then
+    if [[ "$QUANTIZATION" != modelopt_mixed || "$MODE" != fast ||
           "$(effective_speculative_method)" != dflash ||
           "$(effective_speculative_tokens)" != 7 ]] ||
-       ! is_on_sm75_gpu_set || ! is_dflash2_draft "$(effective_speculative_model)"; then
-      echo "ERROR: NVFP4 KV requires Qwen4 NVFP4, SM75 TP2 x PP1, fast mode and DFlash2 n=7." >&2
+       ! muse_nvfp4_parallel_supported || ! is_on_sm75_gpu_set ||
+       ! is_dflash2_draft "$(effective_speculative_model)"; then
+      echo "ERROR: Muse NVFP4 KV requires SM75 TP2 x PP1, TP4 x PP1, or a Muse TP2 x PP2 route, with fast mode and DFlash2 n=7." >&2
       return 1
     fi
   fi
   normalize_message_type_defaults || return 1
+  prepare_activation_steering_runtime || return 1
   prepare_nemochonk_profile || return 1
   if [[ "$MODEL_FAMILY" == qwen4_moe && "${KV_CACHE_DTYPE:-}" == nvfp4 && "$MESSAGE_TYPE" == text+image ]]; then
     MM_PROCESSOR_KWARGS='{"size":{"shortest_edge":50176,"longest_edge":50176}}'
@@ -6832,8 +8135,14 @@ prepare_runtime_defaults() {
   fi
   prepare_deepseek_v41_profile || return 1
   derive_yarn_overrides || return 1
+  if is_dspine2_route; then
+    DISABLE_PREFIX_CACHING=1
+    ENABLE_PREFIX_CACHING=0
+    MAMBA_CACHE_MODE=""
+    export DISABLE_PREFIX_CACHING ENABLE_PREFIX_CACHING MAMBA_CACHE_MODE
+  fi
   apply_speculative_runtime_defaults
-  apply_prefix_cache_defaults
+  apply_prefix_cache_defaults || return 1
   if is_docker_tp4_t10_qwen_profile && ! config_key_has_override GPU_UTIL; then
     # Refresh saved defaults when Prefix Cache was changed in the menu.
     GPU_UTIL=$(docker_profile_gpu_util "$(resolve_profile_file)" "$GPU_UTIL")
@@ -6855,8 +8164,10 @@ prepare_runtime_defaults() {
     fi
   fi
   validate_mode_kv_policy
+  validate_optimization_level || return 1
   validate_spec_decode_metrics
   validate_speculative_route || return 1
+  validate_dspine2_route || return 1
   local speculative_method
   speculative_method=$(effective_speculative_method)
   case "${QWEN4_LOOP:-0}" in
@@ -6883,6 +8194,7 @@ prepare_runtime_defaults() {
       ;;
     *) echo "ERROR: QWEN4_LOOP must be 0 or 1." >&2; return 1 ;;
   esac
+  validate_nccl_p2p_level || return 1
   if [[ -n "${DECODE_CONTEXT_PARALLEL_SIZE:-}" ]]; then
     if [[ "$DECODE_CONTEXT_PARALLEL_SIZE" != 2 || "$MODEL_FAMILY" != qwen4_moe ||
           "$TP_SIZE" != 4 || "${PP_SIZE:-1}" != 1 || "$(docker_resolved_kv_cache_layout)" != BLNHC ||
@@ -6906,6 +8218,7 @@ collect_config_env() {
 }
 
 print_review() {
+  select_model_runtime_image
   if is_tty; then
     clear >/dev/tty 2>/dev/null || true
   fi
@@ -6936,20 +8249,24 @@ Launch summary:
   Fork release:         v$VERSION
   Runtime identity:     $DOCKER_RUNTIME_IDENTITY
   Base vLLM:            $DOCKER_VLLM_VERSION
+  Runtime image:        $VLLM_DOCKER_IMAGE
   Model directory:      $MODEL_DIR
   Draft model:          ${SPECULATIVE_MODEL:-not selected}
   Served name:          $SERVED_NAME
   Model architecture:   $MODEL_FAMILY
   vLLM --quantization:  ${QUANTIZATION:-auto}
-  SM75 prefer Humming: $(qwen_sm75_prefers_humming && printf enabled || printf disabled)
+  SM75 prefer Humming: $({ qwen_sm75_prefers_humming || muse_nvfp4_humming_selected; } && printf enabled || printf disabled)
   W/A type:             $(guess_precision_scheme "$MODEL_DIR" "${QUANTIZATION:-}")
   GPU devices:          ${GPU_DEVICES:-$(detect_default_gpu_devices)}
-  Parallel layout:      TP${TP_SIZE} x PP${PP_SIZE:-1}
-  TP/PP rank layout:    $(format_tp_rank_groups "${GPU_DEVICES:-$(detect_default_gpu_devices)}" "$TP_SIZE")
+  Parallel layout:      DP${DP_SIZE:-1} x TP${TP_SIZE} x PP${PP_SIZE:-1}
+  DP/TP/PP rank layout: $(format_tp_rank_groups "${GPU_DEVICES:-$(detect_default_gpu_devices)}" "$TP_SIZE" "${DP_SIZE:-1}")
   KV precision:         ${KV_CACHE_DTYPE:-fp16}
   KV page layout:       ${kv_layout:-auto}${DECODE_CONTEXT_PARALLEL_SIZE:+ (DCP=${DECODE_CONTEXT_PARALLEL_SIZE})}
+  NCCL P2P level:       ${NCCL_P2P_LEVEL:-default}
+  Optimization level:   $(if [[ -n "${OPTIMIZATION_LEVEL:-}" ]]; then printf -- '-O%s' "$OPTIMIZATION_LEVEL"; else printf 'default'; fi)
   TQ diagnostics:       $(current_tq_diagnostics_label)
   Prefix cache:         $(current_prefix_cache_label)
+  Prefix retention:     next-turn $(current_prefix_cache_next_turn_label), interval ${PREFIX_CACHE_RETENTION_INTERVAL:-default}
   Disk KV cache:        ${KV_DISK_CACHE_DIR:-disabled}
   PLE placement:        $ple_label
   Looped Qwen4:         ${QWEN4_LOOP:-0}
@@ -6963,7 +8280,8 @@ Launch summary:
   GPU util:             $GPU_UTIL
   Max batched tokens:   $MAX_BATCHED_TOKENS
   Max sequences:        $MAX_NUM_SEQS
-  Prefill threshold:    ${LONG_PREFILL_TOKEN_THRESHOLD:-auto}
+  Concurrent prefill:   ${LONG_PREFILL_TOKEN_THRESHOLD:-$DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD} tokens (0 disables)
+  Prefill interval:     ${PREFILL_SCHEDULE_INTERVAL:-$DEFAULT_PREFILL_SCHEDULE_INTERVAL} scheduler steps
   No async scheduling:  ${NO_ASYNC_SCHEDULING:-0}
   CUDA graph captures:  $(current_cudagraph_capture_label)
   Spec decode:          $(current_speculative_label)
@@ -6977,6 +8295,7 @@ Launch summary:
   Mode:                 $MODE
   Spec graph policy:    $(spec_graph_policy_label)
   Strict tool calling:  VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-0}
+  Activation steering:  $(current_activation_steering_label)
   Port:                 $PORT
   Scope:                $SERVICE_SCOPE
   API CORS origins:     $(effective_api_allowed_origins)
@@ -6985,6 +8304,16 @@ EOF
   if [[ "$MODEL_FAMILY" == qwen4_moe ]]; then
     printf '  Qwen4 routed experts: %s\n\n' "$(current_qwen4_moe_label)"
   fi
+  if muse_int4_kv_selected; then
+    printf '  FlashInfer INT4 prefill staging budget: %s MiB/GPU\n\n' "$RESOLVED_MUSE_INT4_FLASHINFER_STAGING_MIB"
+  fi
+  if [[ "$MODEL_FAMILY" == nemochonk ]]; then
+    printf '  FlashInfer prefill staging budget: %s MiB/GPU\n' "$RESOLVED_NEMO_FLASHINFER_STAGING_MIB"
+    printf '  SM75 indexer fast prefill limit:   %s tokens\n\n' "$RESOLVED_NEMO_INDEXER_PREFILL_MAX_TOKENS"
+  fi
+  if [[ "$MODEL_FAMILY" == inkling2 ]]; then
+    printf '  Prefix prefill tile:   %s tokens\n\n' "$RESOLVED_INKLING_PREFIX_TILE"
+  fi
 }
 
 start_configured_service() {
@@ -6992,6 +8321,9 @@ start_configured_service() {
     echo "Set item 1: weight/checkpoint directory first."
     pause_enter
     return 0
+  fi
+  if [[ "${MUSE_PARALLEL:-}" == tp2pp2 || "${QWEN4_PARALLEL:-}" == tp2pp2 ]]; then
+    local DP_SIZE=${DP_SIZE:-} TP_SIZE=${TP_SIZE:-} PP_SIZE=${PP_SIZE:-}
   fi
 
   if ! prepare_runtime_defaults; then
@@ -7048,17 +8380,30 @@ render_main_menu_item() {
 
 main_menu_item_text() {
   local idx=$1
-  local gpu_devices tp_size pp_size
+  local gpu_devices dp_size tp_size pp_size
 
   case "$idx" in
     1) printf '1. Target model:     %s' "$(menu_value "${MODEL_DIR:-}")" ;;
     2) printf '2. Profile:          %s' "$(current_profile_label)" ;;
     3)
       gpu_devices=${GPU_DEVICES:-$(detect_default_gpu_devices)}
-      tp_size=${TP_SIZE:-$(gpu_device_count "$gpu_devices")}
+      dp_size=${DP_SIZE:-1}
       pp_size=${PP_SIZE:-1}
-      printf '3. GPU/TP/PP:       %s / TP%s x PP%s' \
-        "$(menu_value "$gpu_devices")" "$tp_size" "$pp_size"
+      if [[ -n "${TP_SIZE:-}" ]]; then
+        tp_size=$TP_SIZE
+      else
+        tp_size=$(gpu_device_count "$gpu_devices")
+        if (( dp_size > 0 && pp_size > 0 && tp_size % (dp_size * pp_size) == 0 )); then
+          tp_size=$((tp_size / (dp_size * pp_size)))
+        fi
+      fi
+      if [[ "${MUSE_PARALLEL:-}" == tp2pp2 || "${QWEN4_PARALLEL:-}" == tp2pp2 ]]; then
+        dp_size=1
+        tp_size=2
+        pp_size=2
+      fi
+      printf '3. GPU/DP/TP/PP:    %s / DP%s TP%s x PP%s' \
+        "$(menu_value "$gpu_devices")" "$dp_size" "$tp_size" "$pp_size"
       ;;
     4) printf '4. Launch mode:      %s' "${MODE:-fast}" ;;
     5) printf '5. Port:             %s' "${PORT:-8000}" ;;
@@ -7066,6 +8411,7 @@ main_menu_item_text() {
     7) printf '7. Help' ;;
     8) printf '8. Start service' ;;
     9) printf '9. Stop service' ;;
+    10) printf 'M. Live monitor' ;;
     0) printf '0. Exit' ;;
   esac
 }
@@ -7113,7 +8459,7 @@ update_main_menu_selection() {
   render_main_menu_item_at_cursor "$current" "$current" >/dev/tty
 
   offset=$((prompt_line - current_line))
-  printf '\033[%sB\r\033[2KSelect [0-9]: ' "$offset" >/dev/tty
+  printf '\033[%sB\r\033[2KSelect [0-9/m]: ' "$offset" >/dev/tty
 }
 
 render_main_menu() {
@@ -7173,10 +8519,11 @@ render_main_menu() {
   render_main_menu_item 7 "$current" "$(main_menu_item_text 7)"
   render_main_menu_item 8 "$current" "$(main_menu_item_text 8)"
   render_main_menu_item 9 "$current" "$(main_menu_item_text 9)"
+  render_main_menu_item 10 "$current" "$(main_menu_item_text 10)"
   render_main_menu_item 0 "$current" "$(main_menu_item_text 0)"
   echo
   MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
-  echo "Use Up/Down, Enter to select. Number keys jump directly. Esc/0 exits."
+  echo "Use Up/Down, Enter to select. Number keys jump directly. M opens live monitor. Esc/0 exits."
   MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
   echo "Profile presets are optional. They only fill editable runtime parameters."
   MAIN_MENU_RENDERED_LINES=$((MAIN_MENU_RENDERED_LINES + 1))
@@ -7214,7 +8561,7 @@ read_main_menu_choice() {
     case "$seq" in
       "[A"|"OA")
         if (( current == 0 )); then
-          current=9
+          current=10
         elif (( current > 1 )); then
           current=$((current - 1))
         else
@@ -7226,7 +8573,7 @@ read_main_menu_choice() {
       "[B"|"OB")
         if (( current == 0 )); then
           current=1
-        elif (( current < 9 )); then
+        elif (( current < 10 )); then
           current=$((current + 1))
         else
           current=0
@@ -7242,6 +8589,10 @@ read_main_menu_choice() {
   printf '\n' >/dev/tty
   if [[ "$key" =~ ^[0-9]$ ]]; then
     printf '%s\n' "$key"
+    return 0
+  fi
+  if [[ "$key" =~ ^[mM]$ ]]; then
+    printf '10\n'
     return 0
   fi
 
@@ -7270,7 +8621,7 @@ service_manager() {
   while true; do
     if (( redraw_menu )); then
       render_main_menu "$menu_idx"
-      printf 'Select [0-9]: ' >/dev/tty
+      printf 'Select [0-9/m]: ' >/dev/tty
       redraw_menu=0
     fi
     refresh_timeout=""
@@ -7333,6 +8684,9 @@ service_manager() {
       9)
         stop_service
         ;;
+      10|m|M)
+        run_cli_monitor || pause_enter
+        ;;
       0|q|Q|quit|exit)
         exit 0
         ;;
@@ -7364,7 +8718,8 @@ run_start_flow() {
   print_review
   if [[ "${PRINT_CONFIG:-0}" == "1" ]] || has_arg "--print-config" "$@"; then
     if [[ -n "${FLASH_NEXT_ROUTE:-}" || "${QWEN_FLASH_HAS_PLE:-0}" == 1 ||
-          "$MODEL_FAMILY" == deepseek_v41 || "$MODEL_FAMILY" == nemochonk ]]; then
+          "$MODEL_FAMILY" == deepseek_v41 || "$MODEL_FAMILY" == nemochonk ||
+          "$MODEL_FAMILY" == muse_glimmer || "$MODEL_FAMILY" == inkling2 ]]; then
       local host_arg=127.0.0.1
       [[ "$SERVICE_SCOPE" == lan ]] && host_arg=0.0.0.0
       build_args "$host_arg"
@@ -7390,12 +8745,24 @@ main() {
   NON_INTERACTIVE=$(normalize_bool "${NON_INTERACTIVE:-0}")
   PRINT_CONFIG=$(normalize_bool "${PRINT_CONFIG:-0}")
 
+  if [[ "${MONITOR_MODE:-0}" == "1" ]]; then
+    run_cli_monitor
+    exit $?
+  fi
+
+  if [[ "${CONSOLE_MODE:-0}" == "1" ]]; then
+    run_launcher_console "${CONSOLE_ARGS[@]}"
+    exit $?
+  fi
+
   mkdir -p "$LOG_DIR"
 
   if [[ "${NON_INTERACTIVE:-0}" == "1" || "${PRINT_CONFIG:-0}" == "1" || ! -t 0 ]]; then
     run_start_flow "$@"
-  else
+  elif [[ "${LAUNCHER_CLASSIC:-0}" == "1" || ! -t 1 ]]; then
     service_manager
+  else
+    run_launcher_console
   fi
 }
 

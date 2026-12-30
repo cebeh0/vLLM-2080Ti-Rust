@@ -38,6 +38,7 @@ docker_runtime_options() {
       VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC|VLLM_USE_BREAKABLE_CUDAGRAPH|\
       VLLM_SM75_QSA_INDEXER_CUBLAS|VLLM_SM75_QSA_ATTN_CUDA|VLLM_QWEN4_SM75_GDN_WARPS)
         DOCKER_RUNTIME_OPTIONS+=(--env "$var=${!var}") ;;
+      VLLM_MUSE_INT4_FLASHINFER_STAGING_MIB|VLLM_NEMO_FLASHINFER_STAGING_MIB|VLLM_NEMO_INDEXER_PREFILL_MAX_TOKENS|VLLM_INKLING_PREFIX_TILE) ;;
       VLLM_*) DOCKER_RUNTIME_OPTIONS+=(--env "$var") ;;
     esac
   done < <(compgen -e)
@@ -96,17 +97,86 @@ docker_resolved_kv_cache_layout() {
   fi
 }
 
+muse_fast_runtime_selected() {
+  [[ "${MODEL_FAMILY:-}" == muse_glimmer &&
+     "${TP_SIZE:-1}" == 2 && "${PP_SIZE:-1}" == 1 &&
+     "${MODEL_VARIANT:-}" == nvfp4 && "${QUANTIZATION:-}" == modelopt_mixed ]] || return 1
+  case "${KV_CACHE_DTYPE:-}" in
+    fp8|nvfp4) return 0 ;;
+    float16)
+      [[ "${MESSAGE_TYPE:-}" == text-only && "${MAX_NUM_SEQS:-1}" == 1 &&
+         "${MAX_MODEL_LEN:-0}" =~ ^[0-9]+$ && "${MAX_MODEL_LEN:-0}" -le 262144 ]]
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+muse_int4_kv_selected() {
+  [[ "${MODEL_FAMILY:-}" == muse_glimmer && "${KV_CACHE_DTYPE:-}" == int4_group32_swa_fp16 ]]
+}
+
+muse_runtime_options() {
+  MUSE_RUNTIME_OPTIONS=()
+  if muse_int4_kv_selected; then
+    MUSE_RUNTIME_OPTIONS+=(--env "VLLM_MUSE_INT4_FLASHINFER_STAGING_MIB=$RESOLVED_MUSE_INT4_FLASHINFER_STAGING_MIB")
+  fi
+  if muse_fast_runtime_selected; then
+    MUSE_RUNTIME_OPTIONS+=(--env SM75_MUSE_TP2=1 --env VLLM_USE_FLASHINFER_SAMPLER=0)
+    if [[ "${KV_CACHE_DTYPE:-}" == fp8 || "${KV_CACHE_DTYPE:-}" == nvfp4 ]]; then
+      MUSE_RUNTIME_OPTIONS+=(--env VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=67108864)
+    fi
+  elif muse_nvfp4_flashinfer_selected; then
+    MUSE_RUNTIME_OPTIONS+=(--env VLLM_USE_FLASHINFER_SAMPLER=0)
+  fi
+  if muse_nvfp4_flashinfer_selected; then
+    MUSE_RUNTIME_OPTIONS+=(--env VLLM_MUSE_NVFP4_FLASHINFER=1)
+    if [[ "${MUSE_PARALLEL:-}" == tp2pp2 ]]; then
+      MUSE_RUNTIME_OPTIONS+=(--env VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE=67108864)
+    fi
+  fi
+  if [[ "${MODEL_FAMILY:-}" == muse_glimmer && "${MUSE_PARALLEL:-}" == tp2pp2 &&
+        -n "${MUSE_PP_LAYER_PARTITION:-}" ]]; then
+    MUSE_RUNTIME_OPTIONS+=(--env "VLLM_PP_LAYER_PARTITION=$MUSE_PP_LAYER_PARTITION")
+  fi
+}
+
+muse_nvfp4_parallel_supported() {
+  case "${TP_SIZE:-1}:${PP_SIZE:-1}" in
+    2:1|4:1) return 0 ;;
+    2:2) [[ "${MUSE_PARALLEL:-}" == tp2pp2 ]] ;;
+    *) return 1 ;;
+  esac
+}
+
+muse_nvfp4_flashinfer_selected() {
+  [[ "${MODEL_FAMILY:-}" == muse_glimmer && "${MODEL_VARIANT:-}" == nvfp4 &&
+     "${QUANTIZATION:-}" == modelopt_mixed && "${KV_CACHE_DTYPE:-}" == nvfp4 ]] &&
+    muse_nvfp4_parallel_supported
+}
+
+muse_nvfp4_humming_selected() {
+  muse_nvfp4_flashinfer_selected ||
+    { muse_fast_runtime_selected && [[ "$KV_CACHE_DTYPE" == fp8 ]]; }
+}
+
 docker_server_options() {
   local draft file cache_dir gpu_uuids gpu uuid layout
   local -a indices=() uuids=()
   docker_runtime_options || return 1
+  muse_runtime_options
+  DOCKER_RUNTIME_OPTIONS+=("${MUSE_RUNTIME_OPTIONS[@]}")
   if [[ "${QWEN_SM75_PREFER_HUMMING:-0}" == 1 ]]; then
     DOCKER_RUNTIME_OPTIONS+=(--env VLLM_SM75_PREFER_HUMMING=1)
+  fi
+  if [[ "${MODEL_FAMILY:-}" == inkling2 ]]; then
+    DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_INKLING_PREFIX_TILE=$RESOLVED_INKLING_PREFIX_TILE")
   fi
   if [[ "${MODEL_FAMILY:-}" == nemochonk ]]; then
     DOCKER_RUNTIME_OPTIONS+=(
       --env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
       --env VLLM_NEMO_FLASHINFER_PREFILL=1
+      --env "VLLM_NEMO_FLASHINFER_STAGING_MIB=$RESOLVED_NEMO_FLASHINFER_STAGING_MIB"
+      --env "VLLM_NEMO_INDEXER_PREFILL_MAX_TOKENS=$RESOLVED_NEMO_INDEXER_PREFILL_MAX_TOKENS"
       --env VLLM_NEMO_FLASHQLA_PREFILL=1
       --env VLLM_USE_BREAKABLE_CUDAGRAPH=1
     )
@@ -133,10 +203,20 @@ docker_server_options() {
   if [[ "${MODEL_FAMILY:-}" == qwen4_moe && "${KV_CACHE_DTYPE:-}" == nvfp4 ]]; then
     DOCKER_RUNTIME_OPTIONS+=(
       --env VLLM_QWEN4_NVFP4_KV=1
-      --env VLLM_QWEN_AUDIT_COMPACT_KV=1
       --env VLLM_USE_V2_MODEL_RUNNER=1
       --env VLLM_USE_FLASHINFER_SAMPLER=0
     )
+    # Compact QSA KV is validated on TP2 x PP1 only. TP2 x PP2 uses the
+    # generic hybrid planner, which projects each pipeline stage separately.
+    if [[ "${PP_SIZE:-1}" == 1 ]]; then
+      DOCKER_RUNTIME_OPTIONS+=(--env VLLM_QWEN_AUDIT_COMPACT_KV=1)
+    else
+      DOCKER_RUNTIME_OPTIONS+=(--env VLLM_QWEN_AUDIT_COMPACT_KV=0)
+    fi
+  fi
+  if [[ "${MODEL_FAMILY:-}" == qwen4_moe && "${QWEN4_PARALLEL:-}" == tp2pp2 &&
+        -n "${QWEN4_PP_LAYER_PARTITION:-}" ]]; then
+    DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_PP_LAYER_PARTITION=$QWEN4_PP_LAYER_PARTITION")
   fi
   if [[ -n "${FLASH_NEXT_ROUTE:-}" ]]; then
     local compact_kv=1 expandable_segments=True
@@ -216,7 +296,7 @@ docker_server_options() {
     done
     DOCKER_RUNTIME_OPTIONS+=(--env OMP_NUM_THREADS=1 --env OPENBLAS_NUM_THREADS=1
       --env VLLM_USE_FLASHINFER_SAMPLER=0)
-    if [[ ! -v NCCL_P2P_LEVEL && "${NCCL_P2P_DISABLE:-0}" != 1 ]]; then
+    if [[ -z "${NCCL_P2P_LEVEL:-}" && "${NCCL_P2P_DISABLE:-0}" != 1 ]]; then
       DOCKER_RUNTIME_OPTIONS+=(--env NCCL_P2P_LEVEL=PHB)
     fi
   fi
@@ -229,7 +309,7 @@ docker_server_options() {
         "${CUSTOM_ALL_REDUCE_MODE:-}" != off &&
         "${DISABLE_CUSTOM_ALL_REDUCE:-0}" != 1 ]] &&
      is_docker_tp4_t10_qwen_profile && ! docker_t10_220k_prefix_cache &&
-     recommend_gpu_rank_order "$GPU_DEVICES" "$TP_SIZE" "${PP_SIZE:-1}" >/dev/null 2>&1; then
+     recommend_gpu_rank_order "$GPU_DEVICES" "$TP_SIZE" "${PP_SIZE:-1}" "${DP_SIZE:-1}" >/dev/null 2>&1; then
     DOCKER_RUNTIME_OPTIONS+=(--env VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1)
   fi
   IFS=, read -r -a indices <<<"$GPU_DEVICES"
@@ -245,7 +325,8 @@ docker_server_options() {
     --env "CUDA_VISIBLE_DEVICES=$gpu_uuids"
     --env "HF_ENDPOINT=${HF_ACTIVE_ENDPOINT:-${HF_ENDPOINT:-$HF_OFFICIAL_ENDPOINT}}"
   )
-  cache_dir="$RUNTIME_ROOT/.cache/vllm-docker-${DOCKER_RUNTIME_IDENTITY##*-}-$DOCKER_VLLM_VERSION"
+  local cache_root="${LAUNCHER_JIT_CACHE_DIR:-$RUNTIME_ROOT/.cache}"
+  cache_dir="$cache_root/vllm-docker-${DOCKER_RUNTIME_IDENTITY##*-}-$DOCKER_VLLM_VERSION"
   mkdir -p -- "$cache_dir" || return 1
   docker_runtime_mount "$cache_dir" || return 1
   DOCKER_RUNTIME_OPTIONS+=(--env "XDG_CACHE_HOME=$cache_dir"
@@ -255,7 +336,7 @@ docker_server_options() {
     --env "TRITON_CACHE_DIR=$cache_dir/triton")
   local nccl_var
   for nccl_var in NCCL_P2P_DISABLE NCCL_P2P_LEVEL NCCL_DEBUG NCCL_DEBUG_SUBSYS PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF; do
-    if [[ -v "$nccl_var" ]]; then
+    if [[ -n "${!nccl_var:-}" ]]; then
       DOCKER_RUNTIME_OPTIONS+=(--env "$nccl_var=${!nccl_var}")
     fi
   done
@@ -289,30 +370,31 @@ docker_server_options() {
 }
 
 docker_check_gpu_peers() {
-  local tp=${TP_SIZE:-1} pp=${PP_SIZE:-1} log_file=$1
+  local tp=${TP_SIZE:-1} pp=${PP_SIZE:-1} dp=${DP_SIZE:-1} log_file=$1
   ((tp * pp > 1)) || return 0
 
   if [[ "${NCCL_P2P_DISABLE:-0}" != 1 ]]; then
-    echo "Checking GPU peer access for TP${tp} x PP${pp}..."
+    echo "Checking GPU peer access for DP${dp} x TP${tp} x PP${pp}..."
     if timeout 180 "$VLLM_DOCKER_COMMAND" run --rm -i "${DOCKER_RUNTIME_OPTIONS[@]}" \
-        --entrypoint python3 "$VLLM_DOCKER_IMAGE" - "$tp" "$pp" >>"$log_file" 2>&1 <<'PY'
+        --entrypoint python3 "$VLLM_DOCKER_IMAGE" - "$tp" "$pp" "$dp" >>"$log_file" 2>&1 <<'PY'
 import itertools
 import sys
 
 import torch
 from vllm.distributed.device_communicators.all_reduce_utils import gpu_p2p_access_check
 
-tp, pp = map(int, sys.argv[1:])
-if torch.cuda.device_count() != tp * pp:
-    raise RuntimeError("CUDA device count does not match the TP/PP layout")
+tp, pp, dp = map(int, sys.argv[1:])
+if torch.cuda.device_count() != tp * pp * dp:
+    raise RuntimeError("CUDA device count does not match the DP/TP/PP layout")
 
 pairs = []
-for stage in range(pp):
-    first = stage * tp
-    pairs.extend(itertools.permutations(range(first, first + tp), 2))
-    if stage + 1 < pp:
-        for rank in range(first, first + tp):
-            pairs.extend(((rank, rank + tp), (rank + tp, rank)))
+for replica in range(dp):
+    for stage in range(pp):
+        first = (replica * pp + stage) * tp
+        pairs.extend(itertools.permutations(range(first, first + tp), 2))
+        if stage + 1 < pp:
+            for rank in range(first, first + tp):
+                pairs.extend(((rank, rank + tp), (rank + tp, rank)))
 
 # Reject unsupported links before vLLM fills its CUDA IPC cache for all GPUs.
 for check in (torch.cuda.can_device_access_peer, gpu_p2p_access_check):

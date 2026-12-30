@@ -8,7 +8,9 @@ import pty
 import select
 import signal
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import suppress
@@ -101,8 +103,10 @@ class LauncherInteractiveTest(unittest.TestCase):
     def test_main_menu_wraps_with_split_escape_bytes(self):
         for start, arrow, expected in (
             (1, b"A", 0),
-            (0, b"A", 9),
-            (9, b"B", 0),
+            (0, b"A", 10),
+            (10, b"A", 9),
+            (9, b"B", 10),
+            (10, b"B", 0),
             (0, b"B", 1),
         ):
             with self.subTest(start=start, arrow=arrow):
@@ -113,6 +117,15 @@ class LauncherInteractiveTest(unittest.TestCase):
                 )
                 self.assertEqual(code, 0, output)
                 self.assertIn(f"RESULT:__INDEX__:{expected}", output)
+
+    def test_main_menu_monitor_hotkey(self):
+        output, code = run_tty(
+            "source ./launcher.sh; choice=$(read_main_menu_choice 1); "
+            'printf "RESULT:%s\\n" "$choice"',
+            [("", [b"m"])],
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("RESULT:10", output)
 
     def test_startup_escape_requires_confirmation(self):
         with tempfile.NamedTemporaryFile() as log:
@@ -250,6 +263,151 @@ class LauncherInteractiveTest(unittest.TestCase):
                 with suppress(ProcessLookupError):
                     os.kill(worker_pid, 9)
 
+    def test_stop_leaves_other_vllm_instances_running(self):
+        prompts = (
+            'menu_select() { printf "%s\\n" "$2"; }; '
+            "read_line_with_esc() { echo y; }; "
+            "pause_enter() { :; }; "
+        )
+        container = 'docker_stop_service() { kill "$(cat "$1")"; rm -f "$1"*; }; '
+        cases = {
+            "pid file": 'stop_pid_file "$1"',
+            "menu": prompts + "stop_service",
+            "container menu": prompts + container + "stop_service",
+        }
+        for name, command in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                managed = subprocess.Popen(["sleep", "30"], start_new_session=True)
+                # Upstream vLLM gives its workers the same process names.
+                other = subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        "open('/proc/self/comm', 'w').write('VLLM::Worker_0'); "
+                        "print(flush=True); input()",
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    start_new_session=True,
+                )
+                try:
+                    other.stdout.readline()
+                    pid_file = Path(directory) / "service.pid"
+                    pid_file.write_text(f"{managed.pid}\n")
+                    if name == "container menu":
+                        Path(f"{pid_file}.container").write_text("container\n")
+                    # Reap the service, as its launcher would.
+                    reaper = threading.Thread(target=managed.wait)
+                    reaper.start()
+                    subprocess.run(
+                        ["bash", "-c", f"source ./launcher.sh; {command}", "_", pid_file],
+                        cwd=ROOT,
+                        env={**os.environ, "LOG_DIR": directory},
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL,
+                        check=True,
+                    )
+                    reaper.join(timeout=5)
+                    self.assertIsNotNone(managed.returncode)
+                    self.assertFalse(pid_file.exists())
+                    self.assertIsNone(other.poll())
+                finally:
+                    for process in (managed, other):
+                        if process.poll() is None:
+                            process.kill()
+                        process.wait(timeout=5)
+                    other.stdin.close()
+                    other.stdout.close()
+
+    def test_recorded_pid_with_different_start_time_is_ignored(self):
+        with subprocess.Popen(["sleep", "30"]) as child:
+            try:
+                result = subprocess.run(
+                    ["bash", "-c",
+                     'source ./launcher.sh; stop_recorded_pids "$1 0" force; kill -0 "$1"',
+                     "_", str(child.pid)],
+                    cwd=ROOT, capture_output=True, text=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIsNone(child.poll())
+            finally:
+                child.terminate()
+
+    def test_stop_without_pid_file_ends_stubborn_workers(self):
+        worker_code = (
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+            "print(flush=True); time.sleep(30)"
+        )
+        server_code = (
+            "import subprocess, sys; "
+            f"worker = subprocess.Popen([sys.executable, '-c', {worker_code!r}], "
+            "stdout=subprocess.PIPE); worker.stdout.readline(); "
+            "print(worker.pid, flush=True); worker.wait()"
+        )
+        server = subprocess.Popen(
+            [sys.executable, "-c", server_code, "vllm.entrypoints.openai.api_server"],
+            stdout=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        other = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "open('/proc/self/comm', 'w').write('VLLM::Worker_0'); "
+                "print(flush=True); input()",
+            ],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            start_new_session=True,
+        )
+        worker_pid = None
+        # Reap the server, as its parent would.
+        reaper = threading.Thread(target=server.wait)
+        try:
+            worker_pid = int(server.stdout.readline())
+            other.stdout.readline()
+            reaper.start()
+            with tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    [
+                        "bash",
+                        "-c",
+                        "source ./launcher.sh; "
+                        'menu_select() { printf "%s\\n" "$@" | grep -m1 " pid=$SERVER$"; }; '
+                        "read_line_with_esc() { echo y; }; "
+                        "pause_enter() { :; }; "
+                        "stop_service",
+                    ],
+                    cwd=ROOT,
+                    env={**os.environ, "LOG_DIR": directory, "SERVER": str(server.pid)},
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                )
+            self.assertIn("Stopped.", result.stdout)
+            reaper.join(timeout=5)
+            self.assertIsNotNone(server.returncode)
+            state = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(worker_pid)],
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            self.assertTrue(not state or state.startswith("Z"), state)
+            self.assertIsNone(other.poll())
+        finally:
+            if worker_pid:
+                with suppress(ProcessLookupError):
+                    os.kill(worker_pid, signal.SIGKILL)
+            if server.returncode is None:
+                server.kill()
+            server.wait(timeout=5)
+            other.kill()
+            other.wait(timeout=5)
+            server.stdout.close()
+            other.stdin.close()
+            other.stdout.close()
+
     def test_failed_cancel_keeps_record(self):
         with tempfile.TemporaryDirectory() as directory:
             pid_file = Path(directory) / "startup.pid"
@@ -303,6 +461,67 @@ class LauncherInteractiveTest(unittest.TestCase):
                 Path(result.stdout.strip()), ROOT / "tools" / "profile_request.py"
             )
 
+    def test_startup_benchmark_uses_configured_concurrency(self):
+        script = r"""
+source "$LAUNCHER"
+MAX_NUM_SEQS=$1
+MODEL_FAMILY=muse_glimmer
+MODEL_DIR=$PWD
+SERVED_NAME=test-model
+PORT=8000
+LOG_DIR=$PWD
+run_performance_helper() {
+  "$PYTHON_TEST" - "$@" <<'PYTHON'
+import json
+import sys
+
+args = sys.argv[2:]
+def value(option, default):
+    return args[args.index(option) + 1] if option in args else default
+
+count = int(value("--concurrency", "1"))
+prompt = int(value("--prompt-tokens", "0"))
+output = int(value("--gen-tokens", "0"))
+with open("bench-calls", "a", encoding="utf-8") as calls:
+    print(prompt, output, count, file=calls)
+print(json.dumps(dict(
+    concurrency=count, prompt_tokens=prompt, completion_tokens=output,
+    http_status=200, stream_done=True, repeat_text_matches=True,
+    prefill_tok_s=640, decode_tok_s=700, decode_s=90,
+)))
+PYTHON
+}
+run_startup_performance_test 127.0.0.1
+[[ "$LAST_PERF_STATUS" == completed ]]
+show_startup_performance_report
+save_manager_state
+"""
+        standard_calls = ["4096 128 1"] * 3 + ["32768 512 1"]
+        for concurrency in (1, 8, 10):
+            with self.subTest(concurrency=concurrency), tempfile.TemporaryDirectory() as directory:
+                result = subprocess.run(
+                    ["bash", "-c", script,
+                     "bash", str(concurrency)],
+                    cwd=directory,
+                    env={**os.environ, "LAUNCHER": str(ROOT / "launcher.sh"),
+                         "PYTHON_TEST": sys.executable,
+                         "STATE_FILE": str(Path(directory) / "state")},
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                calls = (Path(directory) / "bench-calls").read_text().splitlines()
+                state = (Path(directory) / "state").read_text()
+                if concurrency == 1:
+                    self.assertEqual(calls, standard_calls)
+                    self.assertNotIn("128/8096", result.stdout)
+                    self.assertIn("LAST_PERF_CONCURRENCY=''", state)
+                else:
+                    self.assertEqual(calls, standard_calls + [f"128 8096 {concurrency}"])
+                    self.assertIn(f"{concurrency}-way 128/8096", result.stdout)
+                    self.assertIn("shared decode 700.00 tok/s (90.00 s)", result.stdout)
+                    self.assertIn(f"LAST_PERF_CONCURRENCY={concurrency}", state)
+
     def test_topology_groups_preserve_p2p(self):
         matrix = "\x1b[4mGPU0 GPU1 GPU2 GPU3 CPU Affinity\x1b[0m\n"
         matrix += "GPU0 X PHB PIX PHB 0-3\nGPU1 PHB X PHB PIX 0-3\n"
@@ -349,6 +568,78 @@ class LauncherInteractiveTest(unittest.TestCase):
             check=True,
         )
         self.assertEqual(result.stdout.strip(), "PP0(TP2)=[1,5]  PP1(TP2)=[6,7]")
+
+    def test_rank_layout_labels_dp_replicas(self):
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source ./launcher.sh; format_tp_rank_groups "0,1,2,3" 2 2',
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(result.stdout.strip(), "DP0(TP2)=[0,1]  DP1(TP2)=[2,3]")
+
+    def test_rank_layout_labels_dp_and_pp_replicas(self):
+        result = subprocess.run(
+            [
+                "bash",
+                "-c",
+                'source ./launcher.sh; format_tp_rank_groups "0,1,2,3" 1 2',
+            ],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(
+            result.stdout.strip(),
+            "DP0 PP0(TP1)=[0]  DP0 PP1(TP1)=[1]  "
+            "DP1 PP0(TP1)=[2]  DP1 PP1(TP1)=[3]",
+        )
+
+    def test_topology_recommendation_groups_dp_replicas(self):
+        names = [f"GPU{index}" for index in range(4)]
+        links = {
+            left: {right: "X" if left == right else "PHB" for right in names}
+            for left in names
+        }
+        p2p = {
+            left: {right: "OK" if left == right else "CNS" for right in names}
+            for left in names
+        }
+        for left, right in (("GPU0", "GPU1"), ("GPU2", "GPU3")):
+            links[left][right] = links[right][left] = "PIX"
+            p2p[left][right] = p2p[right][left] = "OK"
+        result = topology.recommend(
+            ["0", "1", "2", "3"], 2, links, p2p, pp_size=1, dp_size=2
+        )
+        self.assertEqual(result["ordered_devices"], "0,1,2,3")
+        self.assertIn("DP0(TP2)=[0,1]", result["summary"])
+        self.assertIn("DP1(TP2)=[2,3]", result["summary"])
+        with self.assertRaisesRegex(ValueError, "DP size times TP size times PP size"):
+            topology.recommend(["0", "1", "2", "3"], 2, links, p2p, 2, 2)
+
+    def test_pipeline_links_are_scored_only_within_replicas(self):
+        names = [f"GPU{index}" for index in range(4)]
+        links = {
+            left: {right: "X" if left == right else "SYS" for right in names}
+            for left in names
+        }
+        for left, right, link in ((0, 1, "NV8"), (0, 2, "NV7"), (1, 3, "NV7")):
+            links[names[left]][names[right]] = link
+            links[names[right]][names[left]] = link
+        result = topology.recommend(
+            ["0", "1", "2", "3"], 1, links, pp_size=2, dp_size=2
+        )
+        devices = result["ordered_devices"].split(",")
+        self.assertEqual(
+            {frozenset(devices[:2]), frozenset(devices[2:])},
+            {frozenset(("0", "2")), frozenset(("1", "3"))},
+        )
 
     def test_pipeline_stages_align_corresponding_tp_ranks(self):
         names = [f"GPU{index}" for index in range(4)]

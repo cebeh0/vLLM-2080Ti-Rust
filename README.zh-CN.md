@@ -1,7 +1,7 @@
 <!-- markdownlint-disable MD001 MD041 -->
 # ⚡ vLLM 2080 Ti Definitive Edition
 
-![vLLM 2080 Ti Definitive Edition 题图](docs/assets/vllm-2080ti-definitive-title.jpeg)
+![vLLM 2080 Ti Definitive Edition 题图](docs/assets/vllm-def-title.png)
 
 语言：[English](README.md) | 简体中文
 
@@ -9,36 +9,23 @@
 T10/T40/T4、TITAN RTX 和 Quadro RTX 6000/8000。
 
 这个硬件定向 fork 维护复现上述 Turing 推理栈所需的 SM75 补丁、launcher
-profile 和验证资料。它基于上游 vLLM。再发布派生版本时必须保留上游许可证、上游署名以及
-`github.com/weicj` 的项目署名。
+profile 和验证资料。它基于上游 vLLM；再发布派生版本时保留上游许可证与
+`github.com/weicj` 项目署名。
 
-欢迎在 [Discord 交流群](https://discord.gg/VFqVVySdMS) 分享使用体验、提出功能请求，
-以及交流部署和运行问题。
-
-![0.2.x 单请求推理速度演示](docs/assets/vllmspeed_dflash.gif)
-
-`v0.3.6` 以官方 vLLM nightly `0.36.0rc1.dev217` 和 CUDA 13.2 为
-运行时基座，镜像 digest 固定于 [PROJECT_RELEASE.env](PROJECT_RELEASE.env)。
-[上游提交](https://github.com/vllm-project/vllm/commit/124544149d2b97548cbac09ded95dbe51da9255f)
-
-仓库维护 SM75 补丁、FlashQLA 扩展、启动脚本和硬件 profile。
-
-0.3.x 分支起，使用 Docker 部署。需要宿主机原生构建的用户可使用 [0.2.x 发行版](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.2.2-post3)。
-
-Launcher 在 SM75 上为 Qwen4-35B-A3B、Qwen3.8-27B 和 Qwen3.6-35B-A3B
-优先选择 Humming。遇到不支持的权重格式或矩阵形状时，运行时按层回退。
-SM75 上的 Humming NVFP4 indexed 专家算子在写回 FP16 前以 FP32 应用路由权重。
-设置 `VLLM_SM75_PREFER_HUMMING=0` 可以恢复此前的后端选择。
-
-版本记录：[CHANGELOG.md](CHANGELOG.md)
+[Discord 交流群](https://discord.gg/VFqVVySdMS) · 最新版本 **v0.3.8**
+（默认镜像：官方 vLLM 0.34.0 底座，CUDA 13.0；[版本与 digest](PROJECT_RELEASE.env)）·
+[版本记录](CHANGELOG.md)。0.3.x 使用 Docker 部署；原生构建见
+[0.2.x 发行版](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.2.2-post3)。
 
 ## 💡 主要支持架构
 
-本项目的运行时覆盖 NVIDIA Turing（SM75，CUDA 计算能力 7.5）全系列显卡。
-可按单卡显存和卡数选用已有实测的 Profile 作为起点。
+覆盖 NVIDIA Turing（SM75，计算能力 7.5），已验证 TP 大小为 2、4、8。
 
-- **单卡 16 GiB** 包括 Tesla T10、Tesla T4 和 Quadro RTX 5000。按卡数参考 T10 的配置指南。[2 x T10](profiles/2xT10/README.zh-CN.md) · [4 x T10](profiles/4xT10/README.zh-CN.md) · [8 x T10](profiles/8xT10/README.zh-CN.md)
-- **单卡 24 GiB** 包括 TITAN RTX、Quadro RTX 6000 和 24 GiB 版 Tesla T40。双卡可参考 [2 x 2080 Ti Profile 指南](profiles/2x2080Ti/README.zh-CN.md)。
+- **单卡 16 GiB**（Tesla T10/T4、Quadro RTX 5000）：`2x16G`、`4x16G`、`8x16G`。
+- **单卡 24 GiB**（TITAN RTX、Quadro RTX 6000、24 GiB 版 Tesla T40），以及
+  22 GiB 魔改 2080 Ti：双卡为 `2x22G`；四卡为 `4x22G`（TP4 跨两个 NVLink 岛，
+  需要 BAR1 P2P 内核模块与 `NCCL_P2P_LEVEL=SYS`）。
+- 路线选择见 [Profile 指南](profiles/README.zh-CN.md)。
 
 | 指标 | 2 x 2080Ti 22G | 2 x T10 16G | 4 x T10 16G |
 | --- | ---: | ---: | ---: |
@@ -52,159 +39,276 @@ SM75 上的 Humming NVFP4 indexed 专家算子在写回 FP16 前以 FP32 应用�
 | Qwen3.8-27B 每解码 token 的总归约流量 | 2.50 MiB | 2.50 MiB | 7.50 MiB |
 | 每 token 的链路传输时间下限 | 26.2 µs | 83.2 µs | 124.8 µs |
 | 每 token 的 FP16 归约加法时间下限 | 23 ns | 29 ns | 43 ns |
-| 推荐配置 | [Profile 指南](profiles/2x2080Ti/README.zh-CN.md) | [Profile 指南](profiles/2xT10/README.zh-CN.md) | [Profile 指南](profiles/4xT10/README.zh-CN.md) |
+| 推荐配置 | [Profile 指南](profiles/README.zh-CN.md) | [Profile 指南](profiles/README.zh-CN.md) | [Profile 指南](profiles/README.zh-CN.md) |
 
-## ⚡ 性能亮点
+## 🧠 支持模型
+
+### <img src="docs/assets/meta-mark.png" width="20" height="20" alt="" /> Muse-Glimmer 1.5 30B
+
+**v0.3.8 重点提升：**
+
+1. **Prefill 性能大幅提升：** 自研 SM75 W4A8 kernel 将 2 × T10 Muse INT4 的 32K/512 Prefill 从 1,267 提升到 2,473 tok/s，提升 95%。
+2. **长文 Prefill 稳定性大幅提升：** 2 × T10 INT4 1 × 1M 的 128K/16 冷启动 Prefill 从 175.3 提升到 1,712.1 tok/s，提升到 9.77 倍。
+3. **可用上下文空间大幅提升：** 取消固定 KV 预算后，2 × T10 双路 NVFP4 KV 上下文从 2 × 260K 提升到 2 × 750K tokens，约为原来的 2.88 倍。
+4. **解码性能加快：** 2 × T10 Muse INT4 的 32K/512 decode 从 98 提升到 183 tok/s，提升 87%。
+5. **图像识别准确度提升：** 单图 token 上限从 512 提升到 4,096，可容纳分辨率从约 633×633 提升到约 1,792×1,792（像素面积约 8 倍）。
+6. **固定显存开销下降：** TP2 下每卡模型加载显存从 12.09 GiB 降到 10.68 GiB，减少 1.41 GiB（−11.7%）。
+7. **实验性激活引导（控制向量）：** 在 24 条 AdvBench 有害 prompt 测试中，开启 refusal 控制向量后拒答率从 100%（24/24）降到 0%（0/24）。
+
+<details>
+<summary>预设配置</summary>
+
+#### INT4 (W4A8)
+
+| Hardware | Topology | Target KV | Context | Conc. | 4K/128 prefill / decode | 32K/512 prefill / decode | N 路并发解码 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 × T10 | TP2 | INT4 group32 | **1M** | 1 | 2,401 / 180 | 2,484 / 179 | — |
+| 2 × T10 | TP2 | INT4 group32 | **2 × 650K** | 2 | 2,338 / 178 | 2,475 / 180 | 315 |
+| 2 × T10 | TP2 | FP8 | **2 × 262K** | 2 | 2,297 / 198 | 2,418 / 199 | 349 |
+
+#### NVFP4
+
+| Hardware | Topology | Target KV | Context | Conc. | 4K/128 prefill / decode | 32K/512 prefill / decode | N 路并发解码 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 2 × T10 | TP2 | NVFP4 | **1M** | 1 | 1,109 / 191 | 1,080 / 192 | — |
+| 2 × T10 | TP2 | NVFP4 | **2 × 750K** | 2 | 1,037 / 193 | 1,002 / 192 | 363 |
+| 2 × T10 | TP2 | NVFP4 | **4 × 375K** | 4 | 1,024 / 192 | 1,013 / 194 | 582 |
+| 2 × T10 | TP2 | NVFP4 | **8 × 170K** | 8 | 1,058 / 191 | 1,011 / 191 | 793 |
+| 2 × T10 | TP2 | FP8 | **1 × 900K** | 1 | 1,311 / 192 | 1,311 / 196 | — |
+| 4 × T10 | TP4 | NVFP4 | **2 × 1M** | 2 | 1,229 / 197 | 1,366 / 197 | 347 |
+| 4 × T10 | TP4 | NVFP4 | **4 × 512K** | 4 | 1,282 / 198 | 1,354 / 201 | 572 |
+| 4 × T10 | TP4 | NVFP4 | **8 × 256K** | 8 | 1,271 / 194 | 1,353 / 202 | 826 |
+| 4 × T10 | TP2 × PP2 | NVFP4 | **4 × 1M** | 4 | 1,439 / 163 | 1,716 / 166 | 503 |
+| 4 × T10 | TP2 × PP2 | NVFP4 | **8 × 512K** | 8 | 1,530 / 164 | 1,766 / 166 | 721 |
+
+#### FP8 (W8A16)
+
+| Hardware | Topology | Target KV | Context | Conc. | 4K/128 prefill / decode | 32K/512 prefill / decode | N 路并发解码 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 × T10 | TP2 × PP2 | FP8 | **1M** | 1 | 1,280 / 109 | 1,700 / 110 | — |
+| 4 × T10 | TP2 × PP2 | FP8 | **2 × 560K** | 2 | 1,337 / 110 | 1,672 / 110 | 201 |
+| 4 × T10 | TP4 | FP8 | **1M** | 1 | 1,154 / 150 | 1,244 / 155 | — |
+
+#### INT8 (W8A8)
+
+| Hardware | Topology | Target KV | Context | Conc. | 4K/128 prefill / decode | 32K/512 prefill / decode | N 路并发解码 |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4 × T10 | TP2 × PP2 | FP8 | **2 × 750K** | 2 | 1,576 / 110 | 2,188 / 110 | 188 |
+| 4 × T10 | TP4 | FP8 | **1 × 262K** | 1 | 1,287 / 152 | 1,428 / 154 | — |
+
+· **运行时** · `vllm-2080ti:0.3.8-vllm0.34.0`，Launcher fast 模式与解码 CUDA Graph。
+
+· **KV 与输入** · KV 精度见各行；所有档支持图文输入，使用检查点默认图像 token 处理。
+
+· **投机解码** · 所有行使用 DFlash2 (n=7)，草稿 KV 为 FP16。真实任务的解码速度取决于草稿接受率。
+
+· **吞吐统计** · 表中数值为 prefill / decode tok/s。测试采用高接受率（高草稿命中率）合成续写，decode 数值反映该高命中率场景。4K/128 取三次顺序测试的中位数，32K/512 为单次测试，两者均为单路。测试关闭前缀缓存。最后一列为按 Profile 并发数发送 128 输入 / 8,096 输出请求时的 N 路并发解码。
+
+详细测试模型卡以及各 Profile 具体情况，请查看 [Profile 与测试方法](profiles/muse15-30b/README.zh-CN.md)。
+
+</details>
 
 ### <img src="docs/assets/mistralai-mark.svg" width="20" height="20" alt="" /> NemoChonk-Nano-95B-A7B-Preview
 
-**12 月 18 日更新** · v0.3.6 技术验证 · 4 × T10 · PP4 · MXFP8 + MXFP4 权重
+**v0.3.8 重点提升：**
 
-- **上下文容量** · NVFP4 KV 纯文本自回归档支持 368K，开启 MTP/3 后支持 210K，图文 MTP/3 档支持 72K。
-- **预填充与解码** · NVFP4 图文 MTP/3 档在 32K/512 达到 5400 / 44 tok/s。FP8 主存实验档支持双路 500K，同口径双路吞吐达 4609 / 62.6 tok/s。
+1. **Prefill 性能大幅提升：** 4 × T10 NVFP4 的 116,972-token Prefill 从 2,105 提升到 3,392 tok/s，提升 61.1%。
+2. **FP8 长文 Prefill 性能大幅提升：** 46,803-token FP8 Prefill 从 2,272 提升到 4,738 tok/s，提升 108.5%。
+3. **可用上下文空间提升：** 开启 Prefix Cache 时，2 × 180K 档在每卡 608 MiB 下可容纳 366,625 个 KV tokens。
+4. **实验性超长上下文扩展：** 1 × 368K 档在每卡 640 MiB 下可容纳 406,309 个 KV tokens。
+5. **运行稳定性提升：** 修复 host-KV 的 CUDA Graph 捕获与输出波动问题（#341、#342）。
+6. **实验性激活引导（控制向量）：** 支持按请求启用 refusal 控制向量，无需重启引擎。
 
 <details>
-<summary>展开测速数据</summary>
+<summary>预设配置</summary>
 
-| 硬件 | 权重 | KV / 输入 / 解码 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
+| KV 精度 | KV 放置 | 解码方式 | 上下文 | 测速并发 | 4K/128 | 32K/512 |
 | --- | --- | --- | ---: | ---: | ---: | ---: |
-| 4 x T10 16G | MXFP8 + MXFP4 | NVFP4 / 纯文本 / 自回归 | **1 x 368K** | 1 | 3281 / 34.6 | 4971 / 33.5 |
-| 4 x T10 16G | MXFP8 + MXFP4 | NVFP4 / 纯文本 / 自回归 | **2 x 180K** | 1 | 3343 / 35.1 | 4997 / 33.9 |
-| 4 x T10 16G | MXFP8 + MXFP4 | NVFP4 / 纯文本 / 自回归 | **2 x 180K** | 2 | 3808 / 69.9 | 3454 / 67.5 |
-| 4 x T10 16G | MXFP8 + MXFP4 | NVFP4 / 纯文本 / MTP/3 | **1 x 210K** | 1 | 3315 / 76.0 | 5034 / 50.0 |
-| 4 x T10 16G | MXFP8 + MXFP4 | NVFP4 / 图文 / MTP/3 | **1 x 72K** | 1 | 2514 / 72.7 | 5400 / 44.0 |
-| 4 x T10 16G | MXFP8 + MXFP4 | FP8 / 图文 / MTP/3 | **1 x 56K** | 1 | 3199 / 73.9 | 5393 / 41.2 |
-| 4 x T10 16G | MXFP8 + MXFP4 | FP8 主存 KV / 图文 / MTP/3（实验） | **2 x 500K** | 1 | 2076 / 47.0 | 4664 / 34.1 |
-| 4 x T10 16G | MXFP8 + MXFP4 | FP8 主存 KV / 图文 / MTP/3（实验） | **2 x 500K** | 2 | 2991 / 83.8 | 4609 / 62.6 |
+| NVFP4 | 显存 | 自回归 | **1 x 368K**\* | 1 | 3281 / 34.6 | 4971 / 33.5 |
+| NVFP4 | 显存 | 自回归 | **2 x 180K**\* | 1 | 3343 / 35.1 | 4997 / 33.9 |
+| NVFP4 | 显存 | 自回归 | **2 x 180K**\* | 2 | 3808 / 69.9 | 3454 / 67.5 |
+| NVFP4 | 显存 | MTP/3 | **1 x 210K**\* | 1 | 3315 / 76.0 | 5034 / 50.0 |
+| NVFP4 | 显存 | MTP/3 | **1 x 72K** | 1 | 2514 / 72.7 | 5400 / 44.0 |
+| FP8 | 显存 | MTP/3 | **1 x 56K** | 1 | 3199 / 73.9 | 5393 / 41.2 |
+| FP8 | 主存 | MTP/3 | **2 x 500K** | 1 | 2076 / 47.0 | 4664 / 34.1 |
+| FP8 | 主存 | MTP/3 | **2 x 500K** | 2 | 2991 / 83.8 | 4609 / 62.6 |
 
-· **运行时** · 使用基于 vLLM `0.36.0rc1.dev217` 的 v0.3.6 技术验证环境，开启 PP4、Humming、FlashQLA、FlashInfer 和 FULL_AND_PIECEWISE CUDA Graph。主存档采用实验性 indexer 与 prefill 修复，整合 runtime 仍需复验。
+\* 纯文本档；其余档支持图文输入。
 
-· **KV 与输入** · 六个 profile 包含五个显存 KV 档和一个锁页主存 KV 档。测速请求为纯文本，另行验证文本和图文质量。
+· **运行时** · v0.3.6 运行时，集成 Humming、FlashQLA、FlashInfer 与 FULL_AND_PIECEWISE CUDA Graph。
 
-· **投机解码** · MTP/3 启用三 token 投机解码，草稿 attention KV 使用 FP16。自回归档关闭投机解码。测试采用高接受率合成续写，真实任务的解码速度取决于接受率。
+· **KV 与输入** · 六个 Profile 包含五个显存 KV 档和一个锁页主存 KV 档；测速请求为纯文本。
 
-· **吞吐统计** · 吞吐按 prefill / decode 显示，单位为 tok/s。并发 prefill 统计到所有请求收到首 token 时的总输入吞吐，decode 统计共同解码窗口内的总吞吐。[Profile 与测试口径](profiles/4xT10/nemochonk-nano/README.zh-CN.md)
+· **投机解码** · MTP/3 使用三个投机 token，草稿 attention KV 为 FP16；AR 档为自回归解码。真实任务的解码速度取决于草稿接受率。
 
-**模型卡** · [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+· **吞吐统计** · 表中数值为 prefill / decode tok/s。测试采用高接受率（高草稿命中率）合成续写，decode 数值反映该高命中率场景。每路请求按表头的 4K/128 或 32K/512 输入/输出 token 数测试。并发 prefill 统计到所有请求收到首 token 时的总输入吞吐；并发 decode 统计共同解码窗口内的总吞吐。
+
+详细测试模型卡以及各 Profile 具体情况，请查看 [Profile 与测试方法](profiles/nemochonk-nano/README.zh-CN.md)。
 
 </details>
 
 ### <img src="docs/assets/qwen-mark.png" width="20" height="20" alt="" /> Qwen4-35B-A3B
 
+**v0.3.8 重点提升：**
+
+1. **更多硬件选择：** 新增 10 个社区 4 × 2080 Ti TP4 预设和 2 个 2 × 2080 Ti NVFP4-KV 预设。
+2. **实验性 DSpine2：** 新增 131,072-token 单路草稿档。
+3. **实验性激活引导（控制向量）：** 在 24 条 AdvBench 有害 prompt 测试中，开启 refusal 控制向量后拒答率从 95.8%（23/24）降到 0%（0/24）。
+
 <details>
-<summary>展开测速数据</summary>
+<summary>预设配置</summary>
 
-| 硬件 | 权重 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 2 x 2080Ti 22G | NVFP4 | **2 x 512K** | 1 | [6261 / 434](https://github.com/weicj/vLLM-2080Ti-Definitive/issues/275#issuecomment-7575046249) | [5710 / 435](https://github.com/weicj/vLLM-2080Ti-Definitive/issues/275#issuecomment-7575046249) |
-| 2 x T10 16G | INT4 | **1 x 420K** | 1 | 5396 / 363 | 4237 / 356 |
-| 2 x T10 16G | _NVFP4_<sup>&#42;</sup> | **1 x 208K** | 1 | 5334 / 312 | 4683 / 307 |
-| 4 x T10 16G | NVFP4 | **1 x 1M** | 1 | 6739 / 364 | 5758 / 357 |
-| 4 x T10 16G | NVFP4 | **2 x 524K** | 2 | 5377 / 630 | 4842 / 623 |
-| 4 x T10 16G | NVFP4 | **4 x 262K** | 4 | 4591 / 790 | 4091 / 676 |
-| 4 x T10 16G | FP8 | **1 x 850K** | 1 | 7080 / 366 | 5995 / 356 |
-| 4 x T10 16G | FP8 | **2 x 360K** | 2 | 6123 / 587 | 6019 / 595 |
-| 4 x T10 16G | FP8 | **3 x 200K** | 3 | 6030 / 723 | 6065 / 738 |
+#### INT4
 
-· **测试版本** · T10 使用 v0.3.5-post4。双 2080 Ti 社区实测使用 v0.3.5-post4。
+| 硬件 | 拓扑 | 目标 KV | 投机解码 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| 2 x T10 16G | TP2 | FP8 | DFlash2 (n=7) | **1 x 420K** | 1 | 5396 / 363 | 4237 / 356 |
 
-· **KV 与输入** · \* 标记的档位使用 NVFP4 KV，其余使用 FP8 KV。各档均开启图文，测速请求为纯文本。
+#### NVFP4
 
-· **投机解码** · 开启 DFlash2 投机解码（`n=7`），采用草稿高接受率的合成续写。真实任务的解码速度取决于草稿接受率。
+| 硬件 | 拓扑 | 目标 KV | 投机解码 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| 2 x 2080Ti 22G | TP2 | FP8 | DFlash2 (n=7) | **2 x 512K** | 1 | [6261 / 434](https://github.com/weicj/vLLM-2080Ti-Definitive/issues/275#issuecomment-7575046249) | [5710 / 435](https://github.com/weicj/vLLM-2080Ti-Definitive/issues/275#issuecomment-7575046249) |
+| 2 x 2080Ti 22G | TP2 | NVFP4 | DFlash2 (n=7) | **1 x 1M** | 1 | [6199 / 374.0](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-ea51ba333d486f4927bbef3446a85614844e49c9a77760e0086bd86e933ee8d6R28) | [6350 / 360.0](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-ea51ba333d486f4927bbef3446a85614844e49c9a77760e0086bd86e933ee8d6R28) |
+| 2 x 2080Ti 22G | TP2 | NVFP4 | DFlash2 (n=7) | **2 x 524K** | 2 | [6509 / 626.5](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-ea51ba333d486f4927bbef3446a85614844e49c9a77760e0086bd86e933ee8d6R29) | [6148 / 614.5](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-ea51ba333d486f4927bbef3446a85614844e49c9a77760e0086bd86e933ee8d6R30) |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **1 x 524K** | 1 | [9502 / 462](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR95) | [7978 / 452](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR95) |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **1 x 1M** | 1 | [6923 / 441](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR96) | [6168 / 430](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR96) |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **2 x 950K** | 2 | [3907 / 827](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR97) | [4676 / 727](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR97) |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **3 x 650K** | 3 | [5438 / 992](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR98) | [5433 / 850](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR98) |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **4 x 490K** | 4 | [5937 / 983](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR99) | [5825 / 813](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR99) |
+| 2 x T10 16G | TP2 | NVFP4 | DFlash2 (n=7) | **1 x 208K** | 1 | 5334 / 312 | 4683 / 307 |
+| 4 x T10 16G | TP4 | FP8 | DFlash2 (n=7) | **1 x 1M** | 1 | 6739 / 364 | 5758 / 357 |
+| 4 x T10 16G | TP4 | FP8 | DFlash2 (n=7) | **2 x 524K** | 2 | 5377 / 630 | 4842 / 623 |
+| 4 x T10 16G | TP4 | FP8 | DFlash2 (n=7) | **4 x 262K** | 4 | 4591 / 790 | 4091 / 676 |
+| 4 x T10 16G | TP2 × PP2 | NVFP4 | MTP/3（FP8 草稿） | **3 x 1M** | 3 | 4597 / 303 | 5708 / 298 |
+| 4 x T10 16G | TP2 × PP2 | NVFP4 | MTP/3（FP8 草稿） | **4 x 800K** | 4 | 5137 / 375 | 6010 / 367 |
+| 4 x T10 16G | TP2 × PP2 | NVFP4 | MTP/3（FP8 草稿） | **8 x 400K** | 8 | 6212 / 613 | 6535 / 217 |
 
-· **吞吐统计** · 吞吐按 prefill / decode 显示，单位为 tok/s。T10 每路按表头的输入和输出 token 数测试，单路采用引擎延迟。并发 prefill 统计首个请求发出到所有请求收到首 token 期间的总吞吐，decode 统计共同解码窗口内的总吞吐。
+#### FP8
 
-**模型卡** · [AutoRound INT4](https://huggingface.co/ultimaterex/Qwen4-35B-A3B-W4A16-AutoRound) · [RadixArk NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) · [Qwen FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) · [DFlash2 草稿](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)
+| 硬件 | 拓扑 | 目标 KV | 投机解码 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **1 x 524K** | 1 | [6886 / 431](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR100) | [6148 / 420](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR100) |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **1 x 1M** | 1 | [6865 / 435](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR101) | [6144 / 422](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR101) |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **2 x 700K** | 2 | [4100 / 810](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR102) | [4604 / 714](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR102) |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **3 x 470K** | 3 | [6185 / 1021](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR103) | [6602 / 870](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR103) |
+| 4 x 2080Ti 22G | TP4 | FP8 | DFlash2 (n=7) | **4 x 350K** | 4 | [6063 / 982](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR104) | [5811 / 809](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302/files#diff-b52a43184c82d694b357c76cc708e7d6b7635311aca998c389cf88bc7456a27eR104) |
+| 4 x T10 16G | TP4 | FP8 | DFlash2 (n=7) | **1 x 850K** | 1 | 7080 / 366 | 5995 / 356 |
+| 4 x T10 16G | TP4 | FP8 | DFlash2 (n=7) | **2 x 360K** | 2 | 6123 / 587 | 6019 / 595 |
+| 4 x T10 16G | TP4 | FP8 | DFlash2 (n=7) | **3 x 200K** | 3 | 6030 / 723 | 6065 / 738 |
+| 4 x T10 16G | TP2 × PP2 | FP8 | MTP/3 | **1 x 1M** | 1 | 4762 / 138 | 6682 / 135 |
+| 4 x T10 16G | TP2 × PP2 | FP8 | MTP/3 | **2 x 560K** | 2 | 6174 / 210 | 4871 / 206 |
+| 4 x T10 16G | TP2 × PP2 | FP8 | MTP/3 | **4 x 280K** | 4 | 4962 / 380 | 4782 / 368 |
+| 4 x T10 16G | TP2 × PP2 | FP8 | DFlash2 (n=7) 增量档 | **1 x 1M** | 1 | 5964 / 300 | 7233 / 292 |
+| 4 x T10 16G | TP2 × PP2 | FP8 | DFlash2 (n=7) 增量档 | **2 x 560K** | 2 | 5856 / 518 | 4927 / 508 |
+
+· **测试版本** · 双 2080 Ti 与 T10 DCP2 使用 v0.3.5-post4；TP2 × PP2 使用 v0.3.7-post3；4 × 2080 Ti 与 2 × 2080 Ti NVFP4-KV 行为 [@JohnieBraaf](https://github.com/JohnieBraaf) 在 [PR #302](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/302) 中提供的 v0.3.5-post8 参考数据，未经本仓库独立复测。FP8 DFlash2 档还叠加 `docker/sm75/patches/qwen4/dflash2-pp2.patch`。
+
+· **KV 与输入** · 所有档支持图文输入（TP2 × PP2 限制图像为 50,176 像素；NVFP4-KV 档保留 Launcher 的四图提示限制），测速使用纯文本。4 × 2080 Ti 档需要 BAR1 P2P 内核模块与 `NCCL_P2P_LEVEL=SYS`。
+
+· **投机解码** · MTP/3 使用三个草稿 token，DFlash2 使用 n=7（增量档需叠加上述 PP2 补丁）。真实任务的解码速度取决于草稿接受率。
+
+· **吞吐统计** · 表中数值为 prefill / decode tok/s。测试采用高接受率（高草稿命中率）合成续写，decode 数值反映该高命中率场景。T10 每路按表头的输入/输出 token 数测试，单路结果采用引擎延迟。并发 prefill 统计首个请求发出到所有请求收到首 token 期间的总吞吐；并发 decode 统计共同解码窗口内的总吞吐。
+
+详细测试模型卡以及各 Profile 具体情况，请查看 [Profile 与测试方法](profiles/qwen4-35b-a3b/README.zh-CN.md)。
 
 </details>
 
 ### <img src="docs/assets/qwen-mark.png" width="20" height="20" alt="" /> Qwen3.8-27B
 
 <details>
-<summary>展开测速数据</summary>
+<summary>预设配置</summary>
 
-| 硬件 | 权重 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
+#### NVFP4
+
+| 硬件 | 拓扑 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 2 x 2080Ti 22G | NVFP4 | **1 x 262K** | 1 | 1370 / 220 | 1264 / 209 |
-| 4 x T10 16G | NVFP4 | **4 x 220K** | 1 | 1517 / 304 | 1424 / 275 |
-| 4 x T10 16G | NVFP4 | **4 x 220K** | 4 | 1585 / 797 | 1540 / 711 |
-| 4 x T10 16G | FP8 | **1 x 262K** | 1 | 1583 / 211 | 1466 / 210 |
-| 4 x T10 16G | FP8 | **1 x 240K** | 1 | 1584 / 209 | 1443 / 218 |
-| 4 x T10 16G | FP8 | **2 x 220K** | 1 | 1340 / 210 | 1427 / 208 |
-| 4 x T10 16G | FP8 | **2 x 220K** | 2 | 1670 / 385 | 1487 / 355 |
+| 2 x 2080Ti 22G | TP2 | **1 x 262K** | 1 | 1370 / 220 | 1264 / 209 |
+| 4 x T10 16G | TP4 | **4 x 220K**\* | 1 | 1517 / 304 | 1424 / 275 |
+| 4 x T10 16G | TP4 | **4 x 220K**\* | 4 | 1585 / 797 | 1540 / 711 |
 
-· **运行时** · 双 2080 Ti 使用 v0.2.1，四卡 T10 使用 v0.3.0。
+#### FP8
 
-· **KV 与输入** · 四卡 FP8 权重的 1 × 262K 和 1 × 240K 档使用 FP16 KV，NVFP4 权重的 4 × 220K 档使用 TQK8V4 KV，其余使用 FP8 KV。双 2080 Ti 档和四卡 1 × 240K 档开启图文，其余为纯文本档。各档均用纯文本请求测速。
+| 硬件 | 拓扑 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4 x T10 16G | TP4 | **1 x 262K**\* | 1 | 1583 / 211 | 1466 / 210 |
+| 4 x T10 16G | TP4 | **1 x 240K** | 1 | 1584 / 209 | 1443 / 218 |
+| 4 x T10 16G | TP4 | **2 x 220K**\* | 1 | 1340 / 210 | 1427 / 208 |
+| 4 x T10 16G | TP4 | **2 x 220K**\* | 2 | 1670 / 385 | 1487 / 355 |
 
-· **投机解码** · 开启 DFlash2 投机解码（`n=7`），采用草稿高接受率的合成续写。真实任务的解码速度取决于草稿接受率。
+\* 纯文本档；其余档支持图文输入。
 
-· **吞吐统计** · 吞吐按 prefill / decode 显示，单位为 tok/s。并发 decode 统计共同解码窗口内的总吞吐。
+· **运行时** · v0.2.1（双 2080 Ti）、v0.3.0（4 × T10）。
 
-**模型卡** · [Unsloth NVFP4](https://huggingface.co/unsloth/Qwen3.8-27B-NVFP4) · [Qwen FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8) · [DFlash2 草稿](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2)
+· **KV 与输入** · 4 × T10 FP8 1 × 262K/240K 为 FP16 KV，4 × T10 NVFP4 为 TQK8V4 KV，其余为 FP8 KV；测速请求使用纯文本。
+
+· **投机解码** · 测试使用 DFlash2 (n=7)。真实任务的解码速度取决于草稿接受率。
+
+· **吞吐统计** · 表中数值为 prefill / decode tok/s。测试采用高接受率（高草稿命中率）合成续写，decode 数值反映该高命中率场景；并发 decode 统计共同解码窗口内的总吞吐。
+
+详细测试模型卡以及各 Profile 具体情况，请查看 [Profile 与测试方法](profiles/qwen38-27b/README.zh-CN.md)。
 
 </details>
 
 ### <img src="docs/assets/qwen-mark.png" width="20" height="20" alt="" /> Qwen3.8-Flash-Next
 
 <details>
-<summary>展开测速数据</summary>
+<summary>预设配置</summary>
 
-| 硬件 | 权重 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
+#### NVFP4
+
+| 硬件 | 拓扑 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 8 x T10 16G | NVFP4 | **3 x 240K** | 1 | 3080 / 257 | 2292 / 233 |
-| 8 x T10 16G | NVFP4 | **3 x 240K** | 3 | 2848 / 498 | 2245 / 445 |
+| 8 x T10 16G | TP8 | **3 x 240K** | 1 | 3080 / 257 | 2292 / 233 |
+| 8 x T10 16G | TP8 | **3 x 240K** | 3 | 2848 / 498 | 2245 / 445 |
 
-· **运行时** · 使用 v0.3.5-post2，开启 SM75 GDN 和分页 QSA 优化。 [复测配置](profiles/8xT10/qwen38-flash-next/README.zh-CN.md)
+· **运行时** · 实验档 v0.3.5-post2，开启 SM75 GDN 与分页 QSA 优化，关闭 Prefix Cache。
 
-· **KV 与输入** · 使用 FP8 KV，开启图文，测速请求为纯文本。
+· **KV 与输入** · FP8 KV；支持图文输入；测速请求使用纯文本。
 
-· **投机解码** · 开启 DFlash2 投机解码（`n=7`），采用草稿高接受率的合成续写。真实任务的解码速度取决于草稿接受率。
+· **投机解码** · 测试使用 DFlash2 (n=7)。真实任务的解码速度取决于草稿接受率。
 
-· **吞吐统计** · 吞吐按 prefill / decode 显示，单位为 tok/s。并发 decode 统计共同解码窗口内的总吞吐。
+· **吞吐统计** · 表中数值为 prefill / decode tok/s。测试采用高接受率（高草稿命中率）合成续写，decode 数值反映该高命中率场景；并发 decode 统计共同解码窗口内的总吞吐。
 
-**模型卡** · [NVIDIA NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) · [DFlash2 草稿](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2/tree/a22a1744e85c17364dcc54a6a420af7135d4c7f6)
+详细测试模型卡以及各 Profile 具体情况，请查看 [Profile 与测试方法](profiles/qwen38-flash-next/README.zh-CN.md)。
 
 </details>
 
 ### <img src="docs/assets/thinking-machines-mark.png" width="20" height="20" alt="" /> Inkling 2 Mini
 
 <details>
-<summary>展开测速数据</summary>
+<summary>预设配置</summary>
 
-| 硬件 | 权重 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
+| 硬件 | 拓扑 | 上下文 | 测速并发 | 4K/128 吞吐 | 32K/512 吞吐 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| 2 x 2080Ti 22G | NVFP4 + MXFP8 | **1 x 870K** | 1 | 2793 / 275 | 2580 / 207 |
-| 2 x 2080Ti 22G | NVFP4 + MXFP8 | **4 x 140K** | 4 | 2736 / 594 | 2427 / 369 |
-| 2 x T10 16G | NVFP4 + MXFP8 | **1 x 262K** | 1 | 2465 / 237 | 2418 / 174 |
-| 2 x T10 16G | NVFP4 + MXFP8 | **2 x 176K** | 2 | 2370 / 384 | 2108 / 238 |
-| 4 x T10 16G | NVFP4 + MXFP8 | **1 x 1M** | 1 | 3729 / 290 | 3480 / 232 |
-| 4 x T10 16G | NVFP4 + MXFP8 | **2 x 512K** | 2 | 3398 / 444 | 3353 / 338 |
-| 4 x T10 16G | NVFP4 + MXFP8 | **4 x 250K** | 4 | 2966 / 653 | 2992 / 427 |
+| 2 x 2080Ti 22G | TP2 | **1 x 870K** | 1 | 2793 / 275 | 2580 / 207 |
+| 2 x 2080Ti 22G | TP2 | **4 x 140K** | 4 | 2736 / 594 | 2427 / 369 |
+| 2 x T10 16G | TP2 | **1 x 262K** | 1 | 2465 / 237 | 2418 / 174 |
+| 2 x T10 16G | TP2 | **2 x 176K**\* | 2 | 2370 / 384 | 2108 / 238 |
+| 4 x T10 16G | TP4 | **1 x 1M** | 1 | 3729 / 290 | 3480 / 232 |
+| 4 x T10 16G | TP4 | **2 x 512K** | 2 | 3398 / 444 | 3353 / 338 |
+| 4 x T10 16G | TP4 | **4 x 250K** | 4 | 2966 / 653 | 2992 / 427 |
 
-· **运行时** · 使用 v0.3.0。
+\* 纯文本档；其余档支持图文输入，测速每条请求包含一张图片。
 
-· **KV 与输入** · 使用 FP8 KV。双 T10 的 2 × 176K 为纯文本档，其余档位开启图文，测速时每条请求包含一张图片。
+· **运行时** · v0.3.0。
 
-· **投机解码** · 表中开启 DFlash2 投机解码（`n=7`），采用草稿高接受率的合成续写。Profile 指南中的 DSpark 测试也使用高接受率续写。真实任务的解码速度取决于草稿接受率。
+· **KV 与输入** · 全部档使用 FP8 KV；多模态档测速每条请求包含一张图片。
 
-· **吞吐统计** · 吞吐按 prefill / decode 显示，单位为 tok/s。并发 decode 统计共同解码窗口内的总吞吐。
+· **投机解码** · 测试使用 DFlash2 (n=7)。Profile 指南中的 DSpark 测试也使用高接受率续写。真实任务的解码速度取决于草稿接受率。
 
-**模型卡** · [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) · [DFlash2 BF16 草稿](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/tree/4f9088ea66c21f2b99ed657d1941c306b03e84d2)
+· **吞吐统计** · 表中数值为 prefill / decode tok/s。测试采用高接受率（高草稿命中率）合成续写，decode 数值反映该高命中率场景；并发 decode 统计共同解码窗口内的总吞吐。
+
+详细测试模型卡以及各 Profile 具体情况，请查看 [Profile 与测试方法](profiles/inkling-2-mini/README.zh-CN.md)。
 
 </details>
 
-## 实验性功能
+## 🧪 实验性功能
 
-### GGUF
-
-在 SM75 显卡上用 vLLM 运行 Qwen3.8 Flash Next 和 DeepSeek V4.1 Flash 1017 Coder 的低比特 GGUF 权重，评估有限显存下的可用上下文和吞吐。 [Qwen3.8 Flash Next 指南](profiles/experimental/qwen38-flash-next-gguf/README.zh-CN.md) · [DeepSeek V4.1 Flash 1017 Coder 指南](profiles/experimental/deepseek-v41-flash-1017/README.zh-CN.md)
-
-### Qwen4-35B-A3B 实验性功能
-
-- **MoE Top-K 与 Token Alpha**。可在 Launcher 中调整路由专家数，测试不同专家数和 Token Alpha 校准的效果。 [配置、吞吐与质量实测](profiles/2xT10/qwen4-35b-a3b/README.zh-CN.md#实验性路由专家数量)
-- **循环模式**用同一套 Qwen4 权重执行三轮前向，评估输出质量是否改善，以及对吞吐和 KV 显存占用的影响。 [循环配置与实测](profiles/experimental/qwen4-35b-a3b-loop/README.zh-CN.md)
-- **DCP1** 在四张 T10 上停用解码上下文分片，对照 DCP2，评估解码速度与上下文容量的取舍。 [DCP1 配置与实测](profiles/experimental/qwen4-35b-a3b-dcp1/README.zh-CN.md)
+- **激活引导（控制向量，v0.3.8 新增）** — 通过 `vllm_xargs` 为 Muse-Glimmer、Qwen4Exp 和 NemoChonk 按请求选择控制向量：[指南](docs/activation-steering.zh-CN.md)。
+- **SWA 下一轮前缀保留（v0.3.8 新增）** — 可选地在对话轮次间复用滑动窗口 KV 尾部，移植自 lepoulet1 的 SM75 fork：[指南](docs/non-interactive-launch.zh-CN.md#swa-下一轮前缀保留)。
+- **Qwen4-35B-A3B** — MoE Top-K / Token Alpha（[实测](docs/qwen4-35b-a3b-2xt10-benchmarks.zh-CN.md#实验性路由专家数量)）、循环模式、DCP1 与 DSpine2 草稿：[Profile](profiles/qwen4-35b-a3b/README.zh-CN.md) · [实验](docs/qwen4-35b-a3b-4xt10-experiments.zh-CN.md)。
+- **GGUF** — Qwen3.8 Flash Next 与 DeepSeek V4.1 Flash 1017 Coder 低比特路线：[Qwen 指南](profiles/qwen38-flash-next/README.zh-CN.md) · [DeepSeek 指南](profiles/deepseek-v41-flash-1017/README.zh-CN.md)。
 
 ## 🚀 构建与启动
 
@@ -215,149 +319,239 @@ git clone https://github.com/weicj/vLLM-2080Ti-Definitive.git
 cd vLLM-2080Ti-Definitive
 ```
 
-### 拉取 GHCR 预构建镜像
+### 构建
 
-在运行 Launcher 的同一终端进入仓库目录，执行以下命令。镜像标签会从当前仓库的 `VERSION` 文件读取。
-
-```bash
-export VLLM_DOCKER_IMAGE="ghcr.io/weicj/vllm-2080ti-definitive:v$(cat VERSION)"
-docker pull "$VLLM_DOCKER_IMAGE"
-```
-
-### 本地构建镜像
+需要 Linux x86-64、Docker、BuildKit 和 Buildx。
 
 ```bash
 ./build.sh
 ```
 
-可设置 `VLLM_DOCKER_MIRROR`，通过国内 Docker 镜像拉取相同 digest 的官方底座。
-构建中的 GitHub 和 Python 包下载仍使用各自的来源。
+NemoChonk 使用 `./build.sh --with-nemochonk`。已发布版本从 GHCR 拉取镜像；
+本地补丁请在本地构建。
 
 ```bash
-VLLM_DOCKER_MIRROR=docker.m.daocloud.io ./build.sh
+image="ghcr.io/weicj/vllm-2080ti-definitive:v$(cat VERSION)"
+docker pull "$image" && export VLLM_DOCKER_IMAGE="$image"
 ```
 
-本地构建需要启用 BuildKit 的 Docker 和 Buildx 插件。构建使用
-[锁定的官方镜像](PROJECT_RELEASE.env)提供的 Torch 和 CUDA，应用 SM75 补丁、编译 FlashQLA，
-并加入 NemoChonk Nano 95B、Qwen4 35B-A3B、Inkling 2 Mini、Qwen Flash Next 和 DeepSeek V4.1 Coder 支持。
+如需通过 Docker Hub 镜像站拉取底座，在构建命令前加
+`VLLM_DOCKER_MIRROR=docker.m.daocloud.io`。
 
-### 更新与启动
+### 启动
 
-运行这两种镜像均需要 NVIDIA Container Toolkit 和兼容 CUDA 13.2 的 NVIDIA 驱动。
-Python、PyTorch 和 CUDA 用户态依赖由镜像提供。
-
-运行 `./update.sh` 更新。Git 工作树对跟踪分支执行快进更新，归档安装查找稳定的
-0.3.x Release。脚本保留本地缓存、虚拟环境、日志和 `profiles/local`，
-并询问是否运行 `build.sh`。使用 GHCR 时，可跳过本地构建，更新后重新执行上面的拉取命令。
-
-启动和管理服务。
+Launcher 选择镜像与路线，管理 GPU/DP/TP/PP 拓扑、健康检查、smoke 测试和
+服务停止，支持交互式或非交互式运行。
 
 ```bash
 ./launcher.sh
 ```
 
-交互式 launcher 可选择 target 与 DFlash draft 权重、应用 Profile、设置 GPU 和
-TP/PP 拓扑、选择启动模式与网络配置，并在启动时自动完成健康检查和 smoke 测试；
-也可以在菜单中停止已启动的服务。
+交互式 TTY 默认进入中英双语、支持鼠标的 **Launcher 控制台**：Profile 浏览器、
+GPU/布局选择、实时监控、多并发对话、性能测试、更新/JIT 缓存管理、设置、11 套
+主题和内置帮助。数字经典菜单用 `./launcher.sh --classic`，脚本中强制控制台用
+`./launcher.sh --console`。详见 [Launcher 控制台指南](docs/launcher-console.zh-CN.md) · [经典交互说明](docs/interactive-launch.zh-CN.md) · [非交互启动说明](docs/non-interactive-launch.zh-CN.md)。
 
-在 **Profile → Edit current runtime parameters → PLE placement** 中可选
-`auto`、`ram` 或 `ssd`。Qwen4 35B-A3B 默认自动判断，扣除 Engram 表的
-大小后还剩至少 32 GiB 可用内存时使用锁页主存，否则从 SSD 按需读取。
-Qwen Flash Next 默认从 SSD 读取。自动化启动可用 `--ple-placement`。
+![Launcher 控制台首页工作区](docs/assets/launcher-console-home.zh-CN.png)
 
-![0.2.x launcher.sh 交互式主菜单](docs/assets/launcher-main-menu.png)
+**监控**工作区预览：4 路并发 Muse NVFP4 流（模拟速度）：
 
-自动化部署可使用非交互参数：
+![Launcher 控制台监控工作区四路并发预览](docs/assets/launcher-console-monitor.zh-CN.png)
+
+命令行监控运行 `./launcher.sh --monitor`；启动服务时使用 `DISABLE_LOG_STATS=0`
+暴露实时指标。[CLI 监控台指南](docs/launcher-monitor.zh-CN.md)
+
+非交互启动双卡 Muse NVFP4：
 
 ```bash
-MODEL_DIR=/path/to/Qwen3.8-27B-INT4 \
-PROFILE=2xT10/qwen38-27b/w4a16/mtp3-fp8kv-1x262K-text-only.env \
-MODE=fast GPU_DEVICES=0,1 TP_SIZE=2 \
+MODEL_DIR=/path/to/Muse-Glimmer-1.5-30B-NVFP4 \
+SPECULATIVE_MODEL=/path/to/Muse-Glimmer-1.5-30B-NVFP4-assistant \
+PROFILE=muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x1M-text-image.env \
+GPU_DEVICES=0,1 TP_SIZE=2 PP_SIZE=1 MODE=fast \
 NON_INTERACTIVE=1 ./launcher.sh
 ```
 
-使用 `./launcher.sh --print-config` 预览路线。自动化部署见
-[非交互启动说明](docs/non-interactive-launch.zh-CN.md)。
+### 更新
+
+`./update.sh` 更新 Git 工作树和 0.3.x 归档，同时保留缓存、虚拟环境、日志和
+`profiles/local`。`--check [--json]` 只检查并输出状态；`--yes`、`--build`、
+`--no-build` 和 `--help` 支持脚本调用。控制台启动时自动检查更新。使用
+NemoChonk 时更新后执行 `./build.sh --with-nemochonk`；使用 GHCR 时重新拉取对应镜像。
 
 ## 🧭 Profile 与推荐路线
 
-目录结构和路线字段见 [Profile 指南](profiles/README.zh-CN.md)。
+目录结构和路线字段见 [Profile 指南](profiles/README.zh-CN.md)。多权重 Qwen 和
+Muse 模型使用 `profiles/<硬件>/<模型>/<权重>/`。
 
-有多个权重版本的模型使用 `profiles/<硬件>/<模型>/<权重>/`。
-启动模式默认为 `MODE=fast`，可以由 launcher 或 profile 显式设置。
+模式：`normal`（稳定日常）、`fast`（默认，已调优）、`aggressive`（最快，质量风险
+更高）、`safe`（保守回退）。Profile 只选择路线参数；GPU、端口、模型路径、
+chat template 和 reasoning 默认值由 launcher 管理。
 
-可用模式：
+## ❓ Q&A
 
-- `normal`：稳定的日常部署模式。
-- `fast`：用于已验证路线的更高性能模式，也是默认模式。
-- `aggressive`：性能最高，但质量风险也最高。
-- `safe`：用于排障和兼容性的保守回退模式。
+<details>
+<summary>为什么测速使用高草稿接受率的合成续写？</summary>
 
-Profile 只选择路线参数。GPU、端口、target 与 draft 模型路径、chat template 和
-reasoning 默认值由 launcher 统一管理。
+Profile 标称速度统一采用连续复读的高草稿接受率合成续写，以便在统一、可复现的绝对
+口径下对比不同模型、量化和激活路线的吞吐上限。真实任务速度高度依赖 prompt 风格、
+输出形态与任务难度——同一需求在中英文下的草稿接受率也可能相差甚远——因此需要固定合
+成基线来隔离运行时在满草稿条件下的吞吐能力。
 
-## 🛠️ 目标硬件
+标称数据均基于交付的生产配置测得（MTP 采用 `k=3–4`、DFlash2 采用 `n=7`，并保持文
+档中的 KV/激活设置），不是刷分配置；若仅追求分数，完全可以使用 MTP 宽度 16 等低
+验证成本的非生产参数。
 
-- 两张经 NVLink 连接的 RTX 2080 Ti 22 GB
-- 两张通过 PCIe 连接的 16 GiB Tesla T10（TP=2 Profile）
-- 四张通过 PCIe 连接的 16 GiB Tesla T10（TP=4 Profile）
-- 八张通过 PCIe 连接的 16 GiB Tesla T10（TP=8 Profile）
-- NVIDIA Turing / SM75，已验证的 tensor parallel size 为 2、4 和 8
+如需观察真实任务速度与合成上限的差距，可使用
+[Launcher 性能测试工作区](docs/launcher-console.zh-CN.md#性能测试)运行代码、科学
+计算、英文科幻小说和中文创作实测。
 
-其它 Turing 显卡仍需针对显存容量、PCIe/NVLink 拓扑、模型 head dimension、
-KV cache dtype 和 CUDA Graph 行为独立验证。
+</details>
 
-## ❓ 硬件 Q&A
+<details>
+<summary>DFlash2 为什么用 n=7，而 MTP 只用 k=3？</summary>
 
-**需要什么样的卡间互联？**
+具备原生 MTP 的模型推荐使用 **MTP `k=3–4`**，提供 DFlash2 草稿的路线推荐使用
+**DFlash2 `n=7`**（`b=8`：1 个 anchor 加 7 个候选）。仓库交付路线均遵循这一默认
+配置：Qwen4 TP2 × PP2 和 NemoChonk 使用 MTP/3，Qwen3.8-27B 使用 MTP/3 或 MTP/4，
+DFlash2 路线统一使用 `n=7`。
 
-推荐 NVLink。PCIe P2P 是底线，但没有 NVLink 时不能把窄 PCIe 链路直接视为已验证
-替代方案；应先确认 P2P，再按实际主机拓扑测试。
+两个深度看起来不同，是因为草稿机制不同。MTP 串行逐 token 草稿，每多一个 token
+就多一轮草稿/验证开销，接受率在 `k=3–4` 已进入平台期。DFlash2 并行验证一组候选
+位置，其选择器/Markov 式设计使增加候选的边际成本相对平缓，所以调低 `n` 很少带来
+可感知的提速，反而往往降低真实任务吞吐。因此 `DFlash2 n=7` 是模型原生块宽，并非
+面向合成测速的调参：Qwen4 与 Qwen3.8 的草稿 checkpoint 均声明
+`block_size: 8`，与官方 [DFlash2](https://inco.ai/blog/dflash2/) 及 Qwen3.8 的
+vLLM 指引一致（每块 7 个候选）。两者的计数对象也不同：MTP 的 `k` 是每步串行
+草稿 token 数，DFlash2 的 `n` 是一个并行验证块中的候选数
+（`block_size = n + 1`）。所以 `k=3` 与 `n=7` 看似深度不同，实际对应不同的
+权衡，并不矛盾。
 
-**需要很强的 CPU 或很多内存吗？**
+`n=1 / 3 / 5 / 7` 的实测扫描印证了这一权衡：
 
-不需要高端 CPU，但现代单核性能和较低的平台延迟很重要。更多内存主要帮助构建、
-下载和 compile cache；即使 GPU 相同，老旧 CPU 平台也可能降低 decode 吞吐。
+- **Qwen4 FP8（四卡 T10），Python 解码：** `80.4 → 140.5 → 155.9 → 193.1 tok/s`
+- **Qwen4 FP8（四卡 T10），中文创作：** `59.6 → 65.7 → 61.6 → 64.7 tok/s`（`n=3`
+  附近饱和，`n=7` 仍接近峰值）
+- **Qwen3.8 FP8（单卡 170HX），32K/512 合成解码：**
+  `70.0 → 132.5 → 198.2 → 261.3 tok/s`
 
-**可以混用 11 GB 和 22 GB Turing 卡吗？**
+完整的深度扫描、数据表与图表见
+[投机解码参考](docs/speculative-decoding.zh-CN.md)。
 
-不建议用于文档中的 27B/35B TP=2 路线。TP 会受到较小 rank 显存的限制。更好的
-候选是成对的高显存 TU102 卡，例如 TITAN RTX、Quadro RTX 6000 或 Quadro RTX
-8000，并且要有 NVLink 或确认可用的 PCIe P2P，之后仍需独立验证 profile。
+</details>
 
-**应该使用哪些 CUDA 和 PyTorch 版本？**
+<details>
+<summary>权重、KV 和激活精度如何权衡质量与速度？</summary>
 
-v0.3.6 使用官方镜像内的 CUDA 13.2 和 PyTorch。宿主机需要兼容的 NVIDIA 驱动、Docker、NVIDIA Container Toolkit 和 Python 3。性能表记录了具体的测试版本。
+在同类实现和相同校准条件下，质量大致遵循 **FP16 > FP8 > INT8 > NVFP4 > INT4**；
+精度越高，对显存容量、带宽和算力的需求也越高。
 
-**还有哪些硬件风险？**
+- **权重与激活：** INT8 激活路线（`W4A8` / `W8A8`）可利用图灵整数加速显著提升
+  prefill 吞吐，但推理质量通常低于 FP16 激活路线（如 `NVFP4 W4A16`、
+  `FP8 W8A16`、`INT8 W8A16`），具体差距取决于 checkpoint、校准数据、量化器与任务
+  类型。质量敏感场景优先选择 `W4A16` 或 `W8A16`；性能优先且质量满足需求时，可选
+  用模型原生的 `W4A8` / `W8A8` 路线（例如 `Muse INT4`）。
+- **KV 缓存：** 默认推荐 **FP8 KV** 以平衡质量与速度；上下文长度或容量吃紧时，可
+  选用模型支持的 **NVFP4 KV** 或 **INT4 KV**（如 Qwen4 NVFP4 KV、Muse INT4
+  KV）。
+- **质量指标：** KLD 和 PPL 结果依赖参考模型、checkpoint、量化器与评测集，请参考
+  [公开的 Qwen3.8-27B NVFP4/INT4 质量与速度对比](https://huggingface.co/Qwen/Qwen3.8-27B/discussions/192)
+  以及各模型与量化卡片的实测说明。
 
-注意散热、供电稳定性，以及模型和编译缓存所需的 SSD 空间。长 prefill 或反复
-CUDA Graph/AOT 编译时降频很容易被误判为软件性能回退。
+</details>
+
+<details>
+<summary>哪些图灵显卡可以使用仓库 Profile？</summary>
+
+仓库主要面向两张及以上、每张至少 16 GB 显存的图灵显卡系统，按 Profile 的显存档位
+与 TP/PP 拓扑选择对应路线：
+
+- **`Nx16G` Profile：** Tesla T10/T4、Quadro RTX 6000 及其他 16 GB 以上图灵显
+  卡。
+- **`2x22G` Profile：** 2080 Ti 22 GB、TITAN RTX 与 RTX 8000（容量满足时同样可使
+  用 `2x16G` Profile）。
+
+非参考卡在部署前请先执行 smoke test 和短测速。
+
+</details>
+
+<details>
+<summary>卡间互联有什么要求？</summary>
+
+**PCIe P2P** 是受支持的基线，推荐 **NVLink** 以获得最佳的 prefill、多流和高并发
+吞吐。
+
+选择 Profile 前请确认平台 P2P 已实际启用，并按真实拓扑测速验证。如果机器既没有
+PCIe P2P 也没有 NVLink，请看下一条。
+
+</details>
+
+<details>
+<summary>没有 PCIe P2P 或 NVLink 可以用吗？影响多大？</summary>
+
+可以。运行时会按当前平台条件自动适配最佳卡间通信路径。
+
+在现代 CPU 平台上，低并发 decode 有无卡间直连的速度差异通常处于测量误差范围内。
+满速 PCIe P2P 或 NVLink 的优势主要体现在高通信负载场景：prefill、大 batch/高并发
+以及多实例流量会明显受益，直连同时也能降低宿主机 CPU 负担。
+
+不同拓扑下 Profile 可达到的吞吐存在差异，生产部署前建议按实际互联状态做一次
+smoke test 和短测速。
+
+</details>
+
+<details>
+<summary>宿主机需要什么样的 CPU 和系统内存？</summary>
+
+常规模型对宿主机要求不高；针对较新的 N-gram/PLE 架构模型（如 Qwen4、DeepSeek），
+建议配备**至少 32 GB 系统内存**。
+
+- **CPU：** 优先关注现代单核性能与较低的平台延迟，这直接影响调度与 prefill。
+- **常规内存：** 额外内存主要有助于构建、下载和编译缓存（compile cache）。
+- **模型相关内存（N-gram/PLE）：** Qwen4、DeepSeek 等架构的 N-gram 查找数据常驻
+  主机内存，尽可能多地将数据保留在内存中效果最佳。SSD 直读路径可显著降低内存需
+  求，但查找表仍需保留一部分内存缓存区域，因此建议至少 32 GB 内存。DDR3 或更新平
+  台即可——内存代际并非主要瓶颈，不过更快的内存有助于降低查找与调度延迟。
+
+</details>
+
+<details>
+<summary>可以混用 11 GB 和 22 GB 卡吗？</summary>
+
+文档中的 27B/35B TP=2 路线不支持混用。张量并行要求同规格卡对称切分，可用显存会受
+限于较小 rank，因此请成对使用高显存 TU102 显卡。
+
+</details>
+
+<details>
+<summary>CUDA 和 PyTorch 版本有什么要求？</summary>
+
+宿主机需要 **Python 3**、**NVIDIA Container Toolkit** 和兼容的 NVIDIA 驱动；
+PyTorch 与 CUDA 版本由容器镜像提供：
+
+- **默认镜像：** PyTorch 2.14.0 与 CUDA 13.0
+- **NemoChonk 镜像：** PyTorch 2.14.0 与 CUDA 13.2
+
+</details>
+
+<details>
+<summary>散热和存储有什么要求？</summary>
+
+确保多卡持续负载下的散热与供电稳定，并为模型权重和编译缓存预留充足的 SSD 空间。
+
+</details>
 
 ## 🔗 相关项目
 
-- [2080Ti-LLM-Toolbox](https://github.com/weicj/2080Ti-LLM-Toolbox)：双 2080 Ti
-  模型路线、benchmark 汇总、模型记录和运行建议的配套工具箱。本仓库聚焦于补丁后
-  的 vLLM runtime。
+- [2080Ti-LLM-Toolbox](https://github.com/weicj/2080Ti-LLM-Toolbox)：模型路线、
+  benchmark 汇总与运行记录的配套工具箱。
 
 ## 🙏 致谢 / 上游项目
 
-本仓库是基于上游 vLLM 的硬件定向 fork，遵循 Apache-2.0 许可证，提供 SM75 运行时
-补丁、启动 profile 和验证资料。[上游 vLLM](https://github.com/vllm-project/vllm)
+本仓库是基于上游 [vLLM](https://github.com/vllm-project/vllm) 的硬件定向 fork，
+遵循 Apache-2.0 许可证，集成 [FlashInfer](https://github.com/flashinfer-ai/flashinfer)、
+[QwenLM/FlashQLA](https://github.com/QwenLM/FlashQLA)、
+[weicj/FlashQLA-SM70-SM75](https://github.com/weicj/FlashQLA-SM70-SM75)、
+TurboQuant、Marlin、CUTLASS、Triton 及相关 vLLM kernel。
 
-当前使用或集成的加速组件包括：
-
-- [vLLM](https://github.com/vllm-project/vllm)：基础推理引擎和 serving 框架。
-- [FlashInfer](https://github.com/flashinfer-ai/flashinfer)：attention、sampling
-  和量化 kernel 路线。
-- [QwenLM/FlashQLA](https://github.com/QwenLM/FlashQLA)：上游 Gated DeltaNet /
-  Qwen hybrid linear-attention 实现。
-- [weicj/FlashQLA-SM70-SM75](https://github.com/weicj/FlashQLA-SM70-SM75)：
-  SM70/SM75 适配版本，用于已验证的 Qwen prefill 路线。
-- TurboQuant、Marlin、CUTLASS、Triton 以及 vLLM 相关 kernel。
-
-本项目移植 Inkling 2 Mini 的上游实现，并采用 lvb-s 的 SM75 适配。
-[上游实现](https://github.com/vllm-project/vllm/pull/69028) ·
-[社区 SM75 移植](https://github.com/lvb-s/vllm-inkling-sm75)
-
-上游更新合入后，仍会在本 fork 的 SM75 范围内重新验证。
+Inkling 2 Mini 移植[上游实现](https://github.com/vllm-project/vllm/pull/69028)，
+并采用 [lvb-s 的 SM75 适配](https://github.com/lvb-s/vllm-inkling-sm75)。

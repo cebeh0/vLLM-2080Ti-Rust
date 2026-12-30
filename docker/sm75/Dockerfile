@@ -1,4 +1,4 @@
-ARG BASE_IMAGE
+ARG BASE_IMAGE=docker.io/vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484
 FROM ${BASE_IMAGE} AS runtime
 USER root
 ARG UPSTREAM_VERSION
@@ -26,7 +26,7 @@ RUN set -eux; \
     python3 -c 'from vllm_sm75_flashqla import _validate_extension; import flash_qla_legacy_gdn; _validate_extension(flash_qla_legacy_gdn)'; \
     rm -rf /tmp/flashqla-sm75
 
-RUN --mount=type=bind,source=docker/sm75/patches,target=/vllm-sm75-patches \
+RUN --mount=type=bind,source=docker/sm75/patches/shared,target=/vllm-sm75-patches \
     set -eux; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
     for file in /vllm-sm75-patches/*.patch; do \
@@ -42,14 +42,16 @@ ADD --checksum=sha256:3a2e4fb5da0bbd22fff2e79e94eaee799f31bb1716d572716122fa7980
     https://raw.githubusercontent.com/vllm-project/vllm/a289c722dd59a0e74bf77e005a7077676c320f5c/vllm/models/inkling2/nvidia/ops/trtllm_bmm.cu /upstream/trtllm_bmm.cu
 ADD --checksum=sha256:3a61c82dfb35c386e125dd96354b8ee600df7788cf9874e7af8169cb8764c018 \
     https://raw.githubusercontent.com/vllm-project/vllm/a289c722dd59a0e74bf77e005a7077676c320f5c/vllm/models/inkling2/speculator_config.py /upstream/speculator_config.py
+ADD --checksum=sha256:d4747cae223f81bb8d18bee766a5f41e67484a65bd665534fdbc8dc7adabd7c1 \
+    https://files.pythonhosted.org/packages/53/b5/19eaeed76d26248b8fe9276d2f9a4346e250fd7d2cfb0784ae4929d7efcc/humming_kernels-0.1.20-cp310-abi3-manylinux_2_28_x86_64.whl /
 
 FROM runtime AS inkling-runtime
 LABEL io.github.weicj.vllm.inkling-source="https://github.com/vllm-project/vllm/tree/a289c722dd59a0e74bf77e005a7077676c320f5c" \
       io.github.weicj.vllm.inkling-sm75-source="https://github.com/lvb-s/vllm-inkling-sm75/tree/811e9b7f40fd9c6990a6b7ed2a1016ef050f0c36"
 
 RUN --mount=type=bind,from=inkling-sources,source=/,target=/inkling-sources \
-    --mount=type=bind,source=docker/sm75/inkling,target=/inkling-patches \
-    --mount=type=bind,source=docker/sm75/humming-nvfp4-gemm2.patch,target=/humming-nvfp4-gemm2.patch \
+    --mount=type=bind,source=docker/sm75/patches/inkling,target=/inkling-patches \
+    --mount=type=bind,source=docker/sm75/patches/humming/humming-nvfp4-gemm2.patch,target=/humming-nvfp4-gemm2.patch \
     set -eux; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
     authors=/usr/share/doc/vllm-sm75; \
@@ -60,43 +62,11 @@ RUN --mount=type=bind,from=inkling-sources,source=/,target=/inkling-sources \
     install -m 0644 /inkling-sources/upstream/speculator_config.py "$site/vllm/models/inkling2/"; \
     tar -xOf /inkling-sources/community.tar.gz "$community/LICENSE" > "$authors/inkling-sm75-LICENSE"; \
     install -m 0644 /inkling-sources/upstream/LICENSE "$authors/inkling-upstream-LICENSE"; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /inkling-patches/inkling-v0.34.0.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /inkling-patches/inkling-runtime.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /inkling-patches/inkling-dflash2.patch; \
+    python3 -m pip install --no-deps --no-index --no-cache-dir /inkling-sources/humming_kernels-*.whl; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /humming-nvfp4-gemm2.patch; \
     python3 -m compileall -q "$site/vllm/models/inkling2"
-
-FROM scratch AS nemo-sources
-ADD --checksum=sha256:c24793013013b2c042046c21ca27ba57c247ffe9d759212c43c83b8893aed045 \
-    https://codeload.github.com/vllm-project/vllm/tar.gz/57966bc23dac7b3d50472cafc3ef7a5cd503ce71 /vllm.tar.gz
-ADD --checksum=sha256:84121c13c9458ab14a269df717583ebf7da3266c8409d0154efb6aaf2d89e634 \
-    https://files.pythonhosted.org/packages/41/6d/76733c51da0c8a500041c6b8b1dfa68c79cbec67246db08297d539b6cbed/mistral_common-2.0.0rc1-py3-none-any.whl \
-    /mistral_common-2.0.0rc1-py3-none-any.whl
-
-FROM inkling-runtime AS nemo-runtime
-LABEL io.github.weicj.vllm.nemo-source="https://github.com/vllm-project/vllm/tree/57966bc23dac7b3d50472cafc3ef7a5cd503ce71" \
-      io.github.weicj.vllm.nemo-upstream-pr="https://github.com/vllm-project/vllm/pull/75326"
-
-RUN --mount=type=bind,from=nemo-sources,source=/,target=/nemo-sources \
-    --mount=type=bind,source=docker/sm75/nemo,target=/nemo \
-    --mount=type=bind,source=docker/sm75/qwen4/qsa_nvfp4.py,target=/sm75_nvfp4.py \
-    --mount=type=bind,source=docker/sm75/qwen-flash/kv_spill.py,target=/kv_spill.py \
-    set -eux; \
-    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
-    src=vllm-57966bc23dac7b3d50472cafc3ef7a5cd503ce71; \
-    tar -xf /nemo-sources/vllm.tar.gz -C "$site" --strip-components=1 \
-        "$src/vllm/models/mistral/mistral_large5" \
-        "$src/vllm/models/mistral/common/layer_pattern.py"; \
-    for name in upstream sm75 mtp host-kv prefill fp8 pipeline nvfp4 vision; do \
-        patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < "/nemo/$name.patch"; \
-    done; \
-    install -m 0644 /nemo/sm75_prefill.py "$site/vllm/models/mistral/mistral_large5/nvidia/"; \
-    install -m 0644 /nemo/sm75_indexer.py "$site/vllm/models/mistral/mistral_large5/nvidia/"; \
-    install -m 0644 /sm75_nvfp4.py "$site/vllm/models/mistral/mistral_large5/nvidia/sm75_nvfp4.py"; \
-    install -m 0644 /nemo/nemo_kv_spill.py "$site/vllm/v1/worker/"; \
-    install -m 0644 /kv_spill.py "$site/vllm/v1/worker/gguf_kv_spill.py"; \
-    tar -xOf /nemo-sources/vllm.tar.gz "$src/LICENSE" > /usr/share/doc/vllm-sm75/nemo-upstream-LICENSE; \
-    python3 -m pip install --no-deps --no-index --no-cache-dir /nemo-sources/*.whl; \
-    python3 -m compileall -q "$site/vllm/models/mistral/mistral_large5" "$site/vllm/v1/worker/nemo_kv_spill.py"
 
 FROM scratch AS gguf-sources
 ADD --checksum=sha256:b4279f2919c30a98e523b5527c6c62367e66f23ca59486abacf8523c7f6ddbf0 \
@@ -105,8 +75,8 @@ ADD --checksum=sha256:b4279f2919c30a98e523b5527c6c62367e66f23ca59486abacf8523c7f
 FROM runtime AS gguf-wheel
 ARG MAX_JOBS
 RUN --mount=type=bind,from=gguf-sources,source=/plugin.tar.gz,target=/tmp/plugin.tar.gz \
-    --mount=type=bind,source=docker/sm75/qwen-flash/gguf/gguf_mmvq_skip_inactive.patch,target=/tmp/gguf-mmvq.patch \
-    --mount=type=bind,source=docker/sm75/qwen-flash/gguf/gguf_sm75_iq2_dp4a.patch,target=/tmp/gguf-iq2-dp4a.patch \
+    --mount=type=bind,source=docker/sm75/patches/qwen-flash/gguf/gguf_mmvq_skip_inactive.patch,target=/tmp/gguf-mmvq.patch \
+    --mount=type=bind,source=docker/sm75/patches/qwen-flash/gguf/gguf_sm75_iq2_dp4a.patch,target=/tmp/gguf-iq2-dp4a.patch \
     set -eux; \
     mkdir /tmp/gguf-plugin; \
     tar -xf /tmp/plugin.tar.gz --strip-components=1 -C /tmp/gguf-plugin; \
@@ -115,7 +85,7 @@ RUN --mount=type=bind,from=gguf-sources,source=/plugin.tar.gz,target=/tmp/plugin
     TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" \
         python3 -m pip wheel --no-deps --no-build-isolation -w /wheels /tmp/gguf-plugin
 
-RUN --mount=type=bind,source=docker/sm75/deepseek-v41/sm75_gate_up.cu,target=/tmp/sm75_gate_up.cu \
+RUN --mount=type=bind,source=docker/sm75/runtime/deepseek-v41/sm75_gate_up.cu,target=/tmp/sm75_gate_up.cu \
     set -eux; \
     torch_include=$(python3 -c 'import importlib.util as u, pathlib as p; print(p.Path(u.find_spec("torch").origin).parent / "include")'); \
     gguf_csrc=/tmp/gguf-plugin/vllm_gguf_plugin/csrc; \
@@ -127,26 +97,28 @@ FROM scratch AS marlin-sources
 ADD --checksum=sha256:d34df355804b31cb1f7d0aaadc7bbded1df2cece1427c6f43c1fee9ebadec0af \
     https://codeload.github.com/vllm-project/vllm/tar.gz/62d4bc3c7e33b1b6c906e233e6af2d3506c482ca /vllm.tar.gz
 
-FROM nemo-runtime
+FROM inkling-runtime AS standard-runtime
 LABEL io.github.weicj.vllm.gguf-plugin-source="https://github.com/vllm-project/vllm-gguf-plugin/tree/497542d12327a67f806345438238ea702cadd824"
 RUN --mount=type=bind,from=gguf-wheel,source=/wheels,target=/wheels \
-    --mount=type=bind,source=docker/sm75/qwen-flash,target=/flash-next \
+    --mount=type=bind,source=docker/sm75/runtime/qwen-flash,target=/flash-next \
+    --mount=type=bind,source=docker/sm75/patches/qwen-flash,target=/flash-next-patches \
     set -eux; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /flash-next/runtime.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /flash-next-patches/runtime.patch; \
     install -m 0644 /flash-next/serve.py "$site/vllm_sm75_flash_next.py"; \
     install -m 0644 /flash-next/kv_spill.py "$site/vllm/v1/worker/gguf_kv_spill.py"; \
-    bash /flash-next/install-gguf.sh "$site" /wheels/*.whl; \
+    bash /flash-next/install-gguf.sh "$site" /wheels/*.whl /flash-next-patches/gguf; \
     python3 -m compileall -q "$site/vllm/models/qwen4_exp" "$site/vllm_gguf_plugin" "$site/vllm_sm75_flash_next.py"
 
-RUN --mount=type=bind,source=docker/sm75/deepseek-v41,target=/deepseek-v41 \
+RUN --mount=type=bind,source=docker/sm75/runtime/deepseek-v41,target=/deepseek-v41 \
+    --mount=type=bind,source=docker/sm75/patches/deepseek-v41,target=/deepseek-v41-patches \
     --mount=type=bind,from=gguf-wheel,source=/wheels/_sm75_gate_up.so,target=/tmp/_sm75_gate_up.so \
     set -eux; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /deepseek-v41/runtime.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /deepseek-v41/performance.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /deepseek-v41/prefix-cache.patch; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /deepseek-v41/dspark.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /deepseek-v41-patches/runtime.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /deepseek-v41-patches/performance.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /deepseek-v41-patches/prefix-cache.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /deepseek-v41-patches/dspark.patch; \
     install -m 0644 /deepseek-v41/checkpoint.py "$site/vllm_gguf_plugin/deepseek_v41_checkpoint.py"; \
     install -m 0644 /deepseek-v41/loader.py "$site/vllm_gguf_plugin/deepseek_v41_loader.py"; \
     install -m 0644 /deepseek-v41/sm75_gate_up.py "$site/vllm_gguf_plugin/quantization/sm75_gate_up.py"; \
@@ -159,31 +131,33 @@ RUN --mount=type=bind,source=docker/sm75/deepseek-v41,target=/deepseek-v41 \
         "$site/vllm_gguf_plugin/quantization/sm75_gate_up.py"
 
 # Qwen4 checkpoint registration from vllm/vllm-openai:qwen4 (f247de72).
-RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
+RUN --mount=type=bind,source=docker/sm75/patches/qwen4,target=/qwen4-patches \
+    --mount=type=bind,source=docker/sm75/runtime/qwen4,target=/qwen4-runtime \
     set -eux; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/checkpoint.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/engram-exact-pinned.patch; \
-    install -m 0644 /qwen4-patches/exact_pinned.py "$site/vllm/models/qwen4_exp/common/"; \
+    install -m 0644 /qwen4-runtime/exact_pinned.py "$site/vllm/models/qwen4_exp/common/"; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/dflash2.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/kv-page-rebind.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/looped.patch; \
-    install -m 0644 /qwen4-patches/looped.py /qwen4-patches/loopedqwen-LICENSE "$site/vllm/models/qwen4_exp/nvidia/"; \
+    install -m 0644 /qwen4-runtime/looped.py /qwen4-runtime/loopedqwen-LICENSE "$site/vllm/models/qwen4_exp/nvidia/"; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/sm75-performance.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/gdn-fused-fragments.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/gdn-strided-verify.patch; \
-    install -m 0644 /qwen4-patches/sm75_fused_fragments.py "$site/vllm/model_executor/layers/"; \
+    install -m 0644 /qwen4-runtime/sm75_fused_fragments.py "$site/vllm/model_executor/layers/"; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/qsa-sm75-cublas-paged-wmma.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/nvfp4-kv.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/compact-prefix-cache.patch; \
     patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/moe-topk.patch; \
-    install -m 0644 /qwen4-patches/moe_topk.py "$site/vllm/models/qwen4_exp/nvidia/"; \
-    install -m 0644 /qwen4-patches/qsa_sm75_prefill.py /qwen4-patches/qsa_sm75_wmma.py \
-        /qwen4-patches/qsa_direct_dcp_fp32.py "$site/vllm/models/qwen4_exp/nvidia/"; \
-    install -m 0644 /qwen4-patches/qsa_sm75_paged.py /qwen4-patches/qsa_nvfp4.py \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /qwen4-patches/dflash2-pp2.patch; \
+    install -m 0644 /qwen4-runtime/moe_topk.py "$site/vllm/models/qwen4_exp/nvidia/"; \
+    install -m 0644 /qwen4-runtime/qsa_sm75_prefill.py /qwen4-runtime/qsa_sm75_wmma.py \
+        /qwen4-runtime/qsa_direct_dcp_fp32.py "$site/vllm/models/qwen4_exp/nvidia/"; \
+    install -m 0644 /qwen4-runtime/qsa_sm75_paged.py /qwen4-runtime/qsa_nvfp4.py \
         "$site/vllm/models/qwen4_exp/nvidia/ops/"; \
-    TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" python3 /qwen4-patches/build-sm75.py "$site"; \
+    TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" python3 /qwen4-runtime/build-sm75.py "$site"; \
     python3 -m compileall -q "$site/vllm/models/qwen4_exp/common" \
         "$site/vllm/models/qwen4_exp/nvidia" \
         "$site/vllm/model_executor/layers/sm75_fused_fragments.py" \
@@ -192,15 +166,202 @@ RUN --mount=type=bind,source=docker/sm75/qwen4,target=/qwen4-patches \
 
 # Fuse the NVFP4 weight and router scales before the SM75 FP16 conversion.
 RUN --mount=type=bind,from=marlin-sources,source=/vllm.tar.gz,target=/vllm.tar.gz \
-    --mount=type=bind,source=docker/sm75/marlin,target=/marlin \
+    --mount=type=bind,source=docker/sm75/runtime/marlin,target=/marlin \
+    --mount=type=bind,source=docker/sm75/patches/marlin,target=/marlin-patches \
     set -eux; \
     site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
     work=$(mktemp -d); \
     tar -xzf /vllm.tar.gz --directory="$work" --strip-components=1 --wildcards '*/csrc/*' '*/LICENSE'; \
-    TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" python3 /marlin/build.py \
+    MARLIN_EPILOGUE_PATCH=/marlin-patches/epilogue.patch TORCH_CUDA_ARCH_LIST=7.5 MAX_JOBS="$MAX_JOBS" python3 /marlin/build.py \
         "$work" "$work/build" "$site/_vllm_sm75_nvfp4_marlin.so"; \
-    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /marlin/runtime.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /marlin-patches/runtime.patch; \
     install -m 0644 /marlin/vllm_sm75_marlin.py "$site/vllm_sm75_marlin.py"; \
     install -m 0644 "$work/LICENSE" /usr/share/doc/vllm-sm75/marlin-upstream-LICENSE; \
     python3 -c 'from vllm_sm75_marlin import nvfp4_moe_gemm'; \
     rm -rf "$work"
+
+# DSpine2 draft executor for the Qwen4 b8 checkpoint on SM75.
+RUN --mount=type=bind,source=docker/sm75/patches/qwen4/dspine2,target=/dspine2-patches \
+    --mount=type=bind,source=docker/sm75/runtime/qwen4/dspine2,target=/dspine2-runtime \
+    set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /dspine2-patches/runtime.patch; \
+    draft="$site/vllm/models/qwen4_exp/nvidia/dspine2"; \
+    install -d "$draft"; \
+    install -m 0644 /dspine2-runtime/checkpoint.py /dspine2-runtime/config.py /dspine2-runtime/kernels.py \
+        /dspine2-runtime/model.py /dspine2-runtime/worker.py "$draft/"; \
+    install -m 0644 /dspine2-runtime/registry.py "$site/vllm/model_executor/models/qwen4_dspine2.py"; \
+    install -m 0644 /dspine2-runtime/LICENSE /usr/share/doc/vllm-sm75/tencent-dspine-LICENSE; \
+    python3 -m compileall -q "$draft"
+
+# Muse-Glimmer 1.5 uses the vLLM 0.34 runtime. Keep its weight and KV
+# extensions in the default image so Muse does not require the NemoChonk image.
+RUN --mount=type=bind,source=docker/sm75/patches/muse,target=/muse-patches \
+    --mount=type=bind,source=docker/sm75/runtime/muse,target=/muse-runtime \
+    set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    install -m 0644 /muse-runtime/fractional_q4.py \
+        "$site/vllm/model_executor/layers/quantization/fractional_q4.py"; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/fractional-q4-quantization.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/muse-glimmer.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/vision-fp16-range.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/vision-mlp-tp.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/dflash-embedding.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/dflash2-quantized-residual.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/int4-group32-kv.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/int4-group32-registration.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/fractional-q4-registration.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/muse-glimmer-compat.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/dflash-swa-pages.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/modelopt-nvfp4.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/nvfp4-kv-triton.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/flashinfer-nvfp4-sm75.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /muse-patches/int4-kv-flashinfer-prefill.patch; \
+    install -m 0644 /muse-runtime/muse_nvfp4.py "$site/vllm/model_executor/models/"; \
+    install -m 0644 /muse-runtime/int4_group32.py /muse-runtime/int4_fi_prefill.py "$site/vllm/v1/attention/ops/"; \
+    python3 -m compileall -q \
+        "$site/vllm/model_executor/layers/quantization/fractional_q4.py" \
+        "$site/vllm/model_executor/models/muse_glimmer.py" \
+        "$site/vllm/model_executor/models/muse_nvfp4.py" \
+        "$site/vllm/envs.py" \
+        "$site/vllm/v1/attention/backends/flashinfer.py" \
+        "$site/vllm/v1/attention/ops/int4_fi_prefill.py" \
+        "$site/vllm/v1/attention/ops/int4_group32.py" \
+        "$site/vllm/v1/attention/ops/triton_unified_attention.py" \
+        "$site/vllm/v1/attention/backends/triton_attn.py" \
+        "$site/vllm/v1/core/kv_cache_planning.py" \
+        "$site/vllm/v1/core/sched/scheduler.py" \
+        "$site/vllm/model_executor/models/qwen3_dflash.py" \
+        "$site/vllm/model_executor/models/qwen3_dflash2.py" \
+        "$site/vllm/v1/worker/gpu/spec_decode/dflash2/speculator.py"; \
+    python3 -c 'from vllm.model_executor.models.qwen3_dflash import DFlashQwen3Model; from vllm.model_executor.models.muse_nvfp4 import PackedMuseEmbedding; from vllm.v1.attention.backends.flashinfer import FlashInferBackend; from vllm.v1.attention.backends.triton_attn import TritonAttentionBackend'
+
+# SM75 Muse decode kernels adapted from finty1k0's PR #318.
+# Keep these kernels in the default runtime so every shipped Muse profile uses
+# the same vLLM 0.34/CUDA 13.0 image.
+FROM standard-runtime AS muse-runtime
+RUN --mount=type=bind,source=docker/sm75/patches/muse,target=/muse-patches \
+    --mount=type=bind,source=docker/sm75/runtime/muse,target=/muse-runtime \
+    set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /muse-patches/fast-runtime.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /muse-patches/dflash-pipeline.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /muse-patches/int4-g32-gqa-mma.patch; \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /muse-patches/w4a8-runtime.patch; \
+    bash /muse-runtime/build.sh "$site"; \
+    python3 -c 'from vllm_sm75_muse import muse_embed, muse_fast; from vllm.v1.attention.ops.int4_g32_gqa_mma import get_ext; assert get_ext() is not None'
+
+FROM muse-runtime AS default-runtime
+
+# General per-request activation steering for Muse-Glimmer and Qwen4Exp.
+# Applied after the model patches so the hunks see the final runtime sources.
+RUN --mount=type=bind,source=docker/sm75/patches/steering,target=/steering \
+    set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /steering/activation-steering.patch; \
+    python3 -m compileall -q \
+        "$site/vllm/activation_steering.py" \
+        "$site/vllm/envs.py" \
+        "$site/vllm/forward_context.py" \
+        "$site/vllm/compilation/decorators.py" \
+        "$site/vllm/v1/core/kv_cache_utils.py" \
+        "$site/vllm/v1/engine/input_processor.py" \
+        "$site/vllm/v1/request.py" \
+        "$site/vllm/v1/worker/gpu/cudagraph_utils.py" \
+        "$site/vllm/v1/worker/gpu/input_batch.py" \
+        "$site/vllm/v1/worker/gpu/model_runner.py" \
+        "$site/vllm/v1/worker/gpu/states.py" \
+        "$site/vllm/model_executor/models/muse_glimmer.py" \
+        "$site/vllm/models/qwen4_exp/nvidia/model.py"; \
+    python3 -c 'from vllm.activation_steering import ActivationSteeringRegistry, parse_activation_steering_xargs'
+
+# Humming's SM75 INT32 accumulator epilogue must apply channel scales before
+# narrowing to FP16; otherwise representable INT8 outputs overflow to inf.
+# Keep this final layer small so existing runtime stages remain cached.
+RUN --mount=type=bind,source=docker/sm75/patches/humming/humming-int8-epilogue-scale.patch,target=/humming-int8-epilogue-scale.patch \
+    set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /humming-int8-epilogue-scale.patch
+
+# Generic SM75 W4/W8 x INT8-activation linear backend. The operator package is
+# model-agnostic; the patch registers the explicit `sm75_wint8` config and lets
+# eligible SM75 FP16 Humming W8/W4 INT8-activation layers opt into it automatically.
+RUN --mount=type=bind,source=docker/sm75/runtime/w_int8,target=/w-int8 \
+    --mount=type=bind,source=docker/sm75/patches/humming/sm75-wint8.patch,target=/sm75-wint8.patch \
+    set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /sm75-wint8.patch; \
+    bash /w-int8/build.sh "$site"; \
+    python3 -m compileall -q \
+        "$site/vllm_sm75_wint8" \
+        "$site/vllm/model_executor/layers/quantization/sm75_wint8.py" \
+        "$site/vllm/model_executor/layers/quantization/humming.py" \
+        "$site/vllm/model_executor/layers/quantization/__init__.py"; \
+    python3 -c 'from vllm_sm75_wint8 import ops; assert ops.padded_k(65) == 128; from vllm.model_executor.layers.quantization.sm75_wint8 import Sm75Wint8Config, Sm75Wint8LinearMethod; from vllm.model_executor.layers.quantization.humming import HummingConfig; import vllm.model_executor.layers.quantization.humming'
+
+# FlashInfer FA2 packed query lengths 65..128 with 128-dim heads and 1-byte FP8
+# KV select 64-row Q tiles instead of one 128-row tile. This targets the
+# Muse-Glimmer DFlash2/7 target verification step (8 query tokens x GQA 16 =
+# 128 packed rows) without changing other Q tile shapes. Adapted from
+# lepoulet1/VLLM-SM75-lepoulet commit 7851c990bcb4c087ba85b056b4084b5dc32e12e7
+# (Apache-2.0), 07-attn-glimmer.patch.
+# The generated FA2 host sources include a versioned copy of the patched
+# scheduler header, so existing FlashInfer JIT caches notice the changed source
+# and rebuild the affected batch-prefill modules instead of reusing stale ones.
+RUN --mount=type=bind,source=docker/sm75/patches/muse/flashinfer-fp8-verify-tile-q.patch,target=/flashinfer-tile-q.patch \
+    set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /flashinfer-tile-q.patch; \
+    cp "$site/flashinfer/data/include/flashinfer/attention/scheduler.cuh" \
+        "$site/flashinfer/data/include/flashinfer/attention/scheduler_muse_tileq_v1.cuh"; \
+    grep -q 'MuseTileQ' "$site/flashinfer/data/include/flashinfer/attention/scheduler.cuh"; \
+    grep -q 'scheduler_muse_tileq_v1.cuh' "$site/flashinfer/data/csrc/batch_prefill.cu"; \
+    grep -q 'scheduler_muse_tileq_v1.cuh' "$site/flashinfer/data/csrc/batch_prefill_paged.cu"
+
+# SWA next-turn KV retention, adapted from lepoulet1/VLLM-SM75-lepoulet
+# (01-swa-next-turn.patch, Apache-2.0). Opt-in with
+# VLLM_SWA_NEXT_TURN_RETENTION=1; off by default. Keep this layer last so
+# existing runtime stages stay cached.
+RUN --mount=type=bind,source=docker/sm75/patches/kv_cache/swa-next-turn-retention.patch,target=/swa-next-turn-retention.patch \
+    set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 < /swa-next-turn-retention.patch; \
+    python3 -m compileall -q \
+        "$site/vllm/envs.py" \
+        "$site/vllm/v1/core/block_pool.py" \
+        "$site/vllm/v1/core/kv_cache_coordinator.py" \
+        "$site/vllm/v1/core/kv_cache_manager.py" \
+        "$site/vllm/v1/core/single_type_kv_cache_manager.py"; \
+    python3 -c 'import vllm.envs as envs; assert envs.VLLM_SWA_NEXT_TURN_RETENTION is False; from vllm.v1.core.block_pool import BlockPool; assert hasattr(BlockPool, "refresh_cached_blocks")'
+
+# DFlash exact seq_lens prefetch for FlashInfer metadata (opt-in).
+# VLLM_DFLASH_PREP_SEQ_LENS=0|1|2 defaults to 0 (off); mode 2 verifies the
+# prefetched values against the original synchronous read.
+# Adapted from lepoulet1/VLLM-SM75-lepoulet 7851c990bcb4c087ba85b056b4084b5dc32e12e7
+# (docker/sm75/lepoulet/02-preparation-avancee.patch, Apache-2.0).
+RUN --mount=type=bind,source=docker/sm75/patches/dflash,target=/dflash-patches \
+    set -eux; \
+    site=$(python3 -c 'import importlib.metadata as m; print(m.distribution("vllm").locate_file(""))'); \
+    patch --directory="$site" --strip=1 --batch --forward --fuzz=0 \
+        < /dflash-patches/0001-dflash-prep-seq-lens.patch; \
+    python3 -m compileall -q \
+        "$site/vllm/envs.py" \
+        "$site/vllm/v1/attention/backends/flashinfer.py" \
+        "$site/vllm/v1/worker/gpu/model_runner.py"; \
+    python3 -c 'from vllm import envs; from vllm.v1.attention.backends.flashinfer import FlashInferBackend, DFLASH_PREP_SEQ_LENS; from vllm.v1.worker.gpu.model_runner import GPUModelRunner; assert envs.VLLM_DFLASH_PREP_SEQ_LENS == 0; assert DFLASH_PREP_SEQ_LENS == 0'

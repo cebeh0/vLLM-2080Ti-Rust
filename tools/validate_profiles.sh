@@ -39,9 +39,10 @@ required_keys=(
 
 allowed_key() {
   case "$1" in
-    MODE|MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION|KV_CACHE_DTYPE|KV_CACHE_MIB|NEMO_KV_GPU_MIB|NEMO_PARALLEL|NEMO_PP_LAYER_PARTITION|VLLM_KV_CACHE_LAYOUT|DECODE_CONTEXT_PARALLEL_SIZE|MAX_MODEL_LEN|GPU_UTIL|\
+    MODE|EXPERIMENTAL|MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION|KV_CACHE_DTYPE|KV_CACHE_MIB|MUSE_PARALLEL|MUSE_PP_LAYER_PARTITION|QWEN4_PARALLEL|QWEN4_PP_LAYER_PARTITION|NEMO_KV_GPU_MIB|NEMO_PARALLEL|NEMO_PP_LAYER_PARTITION|VLLM_KV_CACHE_LAYOUT|DECODE_CONTEXT_PARALLEL_SIZE|NCCL_P2P_LEVEL|MAX_MODEL_LEN|GPU_UTIL|\
+MUSE_INT4_FLASHINFER_STAGING_MIB|NEMO_FLASHINFER_STAGING_MIB|NEMO_INDEXER_PREFILL_MAX_TOKENS|INKLING_PREFIX_TILE|\
 MAX_BATCHED_TOKENS|MAX_NUM_SEQS|LONG_PREFILL_TOKEN_THRESHOLD|NO_ASYNC_SCHEDULING|\
-MESSAGE_TYPE|MM_PROCESSOR_KWARGS|SPECULATIVE_METHOD|SPECULATIVE_TOKENS|SPECULATIVE_DRAFT_SAMPLE_METHOD|ENABLE_YARN|QWEN4_LOOP|QWEN4_MOE_TOP_K|QWEN4_MOE_NORM_CALIBRATION)
+MESSAGE_TYPE|MM_PROCESSOR_KWARGS|SKIP_MM_PROFILING|SPECULATIVE_METHOD|SPECULATIVE_MODEL|SPECULATIVE_TOKENS|SPECULATIVE_DRAFT_SAMPLE_METHOD|ENABLE_YARN|QWEN4_LOOP|QWEN4_MOE_TOP_K|QWEN4_MOE_NORM_CALIBRATION)
       return 0
       ;;
     *)
@@ -54,88 +55,127 @@ total=0
 errors=0
 
 expected_profiles=(
-  4xT10/nemochonk-nano/mtp3-fp8kv-pp4-1x56K-gpu-kv-text-image.env
-  4xT10/nemochonk-nano/mtp3-fp8kv-pp4-2x500K-host-kv-text-image.env
-  4xT10/nemochonk-nano/mtp3-nvfp4kv-pp4-1x72K-gpu-kv-text-image.env
-  4xT10/nemochonk-nano/mtp3-nvfp4kv-pp4-1x210K-gpu-kv-text-only.env
-  4xT10/nemochonk-nano/nomtp-nvfp4kv-pp4-1x368K-gpu-kv-text-only.env
-  4xT10/nemochonk-nano/nomtp-nvfp4kv-pp4-2x180K-gpu-kv-text-only.env
-  2xT10/inkling-2-mini/dflash2-fp8kv-1x262K-text-image.env
-  2xT10/inkling-2-mini/dflash2-fp8kv-2x128K-text-image.env
-  2xT10/inkling-2-mini/dflash2-fp8kv-2x176K-text-only.env
-  2xT10/inkling-2-mini/dspark7-fp8kv-1x262K-text-image.env
-  2xT10/inkling-2-mini/dspark7-fp8kv-2x200K-text-only.env
-  2xT10/inkling-2-mini/nomtp-fp8kv-1x522K-text-image.env
-  2xT10/inkling-2-mini/nomtp-fp8kv-2x203K-text-image.env
-  2xT10/qwen38-27b/w4a16/mtp3-fp8kv-1x262K-text-only.env
-  2xT10/qwen38-27b/w4a16/mtp3-tq4nc-2x220K-text-only.env
-  2xT10/qwen38-27b/w4a16/mtp3-tqk8v4-1x196K-text-image.env
-  2xT10/qwen38-27b/w4a16/mtp3-tqk8v4-2x155K-text-only.env
-  2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image.env
-  experimental/qwen4-moe-topk/2xT10/nvfp4/dflash2-nvfp4kv-1x208K-top4-text-image.env
-  experimental/qwen4-moe-topk/2xT10/nvfp4/dflash2-nvfp4kv-1x208K-top16-text-image.env
-  2x2080Ti/inkling-2-mini/dflash2-fp8kv-1x870K-text-image.env
-  2x2080Ti/inkling-2-mini/dflash2-fp8kv-2x410K-text-image.env
-  2x2080Ti/inkling-2-mini/dflash2-fp8kv-3x220K-text-image.env
-  2x2080Ti/inkling-2-mini/dflash2-fp8kv-4x140K-text-image.env
-  2x2080Ti/inkling-2-mini/dspark7-fp8kv-1x900K-text-image.env
-  2x2080Ti/inkling-2-mini/dspark7-fp8kv-2x430K-text-image.env
-  2x2080Ti/inkling-2-mini/dspark7-fp8kv-3x270K-text-image.env
-  2x2080Ti/inkling-2-mini/dspark7-fp8kv-4x190K-text-image.env
-  2x2080Ti/inkling-2-mini/nomtp-fp8kv-1x1048K-text-image.env
-  2x2080Ti/inkling-2-mini/nomtp-fp8kv-2x530K-text-image.env
-  2x2080Ti/inkling-2-mini/nomtp-fp8kv-3x320K-text-image.env
-  2x2080Ti/inkling-2-mini/nomtp-fp8kv-4x210K-text-image.env
-  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
-  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image.env
-  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image.env
-  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image.env
-  2x2080Ti/qwen38-27b/w8a16/nomtp-fp16kv-1x121K-text-image.env
-  2x2080Ti/qwen38-27b/w8a16/nomtp-fp16kv-1x176K-text-only.env
-  2x2080Ti/qwen38-27b/w8a16/mtp4-fp16kv-1x148K-text-only.env
-  2x2080Ti/qwen38-27b/w8a16/mtp4-fp8kv-1x186K-text-image.env
-  2x2080Ti/qwen38-27b/w8a16/mtp4-fp8kv-1x262K-text-only.env
-  2x2080Ti/qwen38-27b/w8a16/yarn-fp8kv-1x338K-text-only.env
-  2x2080Ti/qwen38-27b/w4a16/dflash2-fp8kv-1x262K-text-image.env
-  2x2080Ti/qwen38-27b/w4a16/yarn-fp8kv-1x524K-text-only.env
-  2x2080Ti/qwen38-27b/w4a16/mtp4-fp8kv-2x229K-text-only.env
-  2x2080Ti/qwen38-27b/w4a16/dflash-fp8kv-2x176K-text-only.env
-  2x2080Ti/qwen38-27b/w4a16/mtp4-tq4nc-3x262K-text-only.env
-  2x2080Ti/qwen36-35b/w8a16/nomtp-fp16kv-1x262K-text-only.env
-  2x2080Ti/qwen36-35b/w8a16/nomtp-fp8kv-1x221K-text-image.env
-  4xT10/inkling-2-mini/dflash2-fp8kv-1x1048K-text-image.env
-  4xT10/inkling-2-mini/dflash2-fp8kv-2x512K-text-image.env
-  4xT10/inkling-2-mini/dflash2-fp8kv-4x250K-text-image.env
-  4xT10/inkling-2-mini/dspark7-fp8kv-1x1048K-text-image.env
-  4xT10/inkling-2-mini/dspark7-fp8kv-2x500K-text-image.env
-  4xT10/inkling-2-mini/dspark7-fp8kv-4x250K-text-image.env
-  4xT10/qwen38-27b/w4a16/mtp4-fp16kv-1x262K-text-image.env
-  4xT10/qwen38-27b/w4a16/dflash2-fp16kv-1x262K-text-only.env
-  4xT10/qwen38-27b/w4a16/dflash2-fp8kv-2x262K-text-only.env
-  4xT10/qwen38-27b/w4a16/dflash2-tqk8v4-4x220K-text-only.env
-  4xT10/qwen38-27b/w4a16/mtp4-fp8kv-2x262K-text-image.env
-  4xT10/qwen38-27b/w8a16/dflash2-fp16kv-1x240K-text-image.env
-  4xT10/qwen38-27b/w8a16/dflash2-fp16kv-1x262K-text-only.env
-  4xT10/qwen38-27b/w8a16/dflash2-fp8kv-2x220K-text-only.env
-  4xT10/qwen38-27b/w8a16/mtp4-fp8kv-2x262K-text-image.env
-  4xT10/qwen38-27b/w8a16/mtp4-fp16kv-1x262K-text-image.env
-  experimental/qwen38-flash-next-gguf/4xT10/iq1-m-coder/dflash2-fp8kv-3x262K-text-image.env
-  experimental/qwen38-flash-next-gguf/4xT10/ud-q2-0/dflash2-fp8kv-1x262K-text-image.env
-  experimental/qwen4-35b-a3b-dcp1/4xT10/nvfp4/dflash2-fp8kv-1x800K-text-image-dcp1.env
-  experimental/qwen4-35b-a3b-dcp1/4xT10/nvfp4/dflash2-fp8kv-2x375K-text-image-dcp1.env
-  experimental/qwen4-35b-a3b-dcp1/4xT10/nvfp4/dflash2-fp8kv-3x220K-text-image-dcp1.env
-  4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
-  experimental/qwen4-35b-a3b-loop/4xT10/nvfp4/dflash2-fp8kv-1x500K-text-image-loop.env
-  experimental/qwen4-35b-a3b-loop/4xT10/nvfp4/dflash2-fp8kv-2x245K-text-image-loop.env
-  4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image.env
-  4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image.env
-  2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image.env
-  experimental/qwen4-35b-a3b-dcp1/4xT10/fp8/dflash2-fp8kv-1x220K-text-image-dcp1.env
-  4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-1x850K-text-image.env
-  4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-2x360K-text-image.env
-  4xT10/qwen4-35b-a3b/fp8/dflash2-fp8kv-3x200K-text-image.env
-  8xT10/qwen38-flash-next/nvfp4/dflash2-fp8kv-3x240K-text-image.env
-  experimental/deepseek-v41-flash-1017/8xT10/iq2-xxs/gguf-iq2xxs-nvfp4kv-2x1048K-text-only.env
+  deepseek-v41-flash-1017/experimental/gguf_iq2_xxs/8x16G/tp8/gguf-iq2xxs-nvfp4kv-2x1048K-text-only.env
+  inkling-2-mini/inkling2/2x16G/tp2/dflash2-fp8kv-1x262K-text-image.env
+  inkling-2-mini/inkling2/2x16G/tp2/dflash2-fp8kv-2x128K-text-image.env
+  inkling-2-mini/inkling2/2x16G/tp2/dflash2-fp8kv-2x176K-text-only.env
+  inkling-2-mini/inkling2/2x16G/tp2/dspark7-fp8kv-1x262K-text-image.env
+  inkling-2-mini/inkling2/2x16G/tp2/dspark7-fp8kv-2x200K-text-only.env
+  inkling-2-mini/inkling2/2x16G/tp2/nomtp-fp8kv-1x522K-text-image.env
+  inkling-2-mini/inkling2/2x16G/tp2/nomtp-fp8kv-2x203K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/dflash2-fp8kv-1x870K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/dflash2-fp8kv-2x410K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/dflash2-fp8kv-3x220K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/dflash2-fp8kv-4x140K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/dspark7-fp8kv-1x900K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/dspark7-fp8kv-2x430K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/dspark7-fp8kv-3x270K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/dspark7-fp8kv-4x190K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/nomtp-fp8kv-1x1048K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/nomtp-fp8kv-2x530K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/nomtp-fp8kv-3x320K-text-image.env
+  inkling-2-mini/inkling2/2x22G/tp2/nomtp-fp8kv-4x210K-text-image.env
+  inkling-2-mini/inkling2/4x16G/tp4/dflash2-fp8kv-1x1048K-text-image.env
+  inkling-2-mini/inkling2/4x16G/tp4/dflash2-fp8kv-2x512K-text-image.env
+  inkling-2-mini/inkling2/4x16G/tp4/dflash2-fp8kv-4x250K-text-image.env
+  inkling-2-mini/inkling2/4x16G/tp4/dspark7-fp8kv-1x1048K-text-image.env
+  inkling-2-mini/inkling2/4x16G/tp4/dspark7-fp8kv-2x500K-text-image.env
+  inkling-2-mini/inkling2/4x16G/tp4/dspark7-fp8kv-4x250K-text-image.env
+  muse15-30b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-1x1M-text-image.env
+  muse15-30b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-2x560K-text-image.env
+  muse15-30b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env
+  muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x262K-text-image.env
+  muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-1x1M-text-image.env
+  muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env
+  muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x750K-text-image.env
+  muse15-30b/int8_w8a8/4x16G/tp4/dflash2-fp8kv-1x262K-text-image.env
+  muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-fp8kv-1x900K-text-image.env
+  muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x1M-text-image.env
+  muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-2x750K-text-image.env
+  muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-4x375K-text-image.env
+  muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-8x170K-text-image.env
+  muse15-30b/nvfp4_w4a16/4x16G/tp2pp2/dflash2-nvfp4kv-4x1M-text-image.env
+  muse15-30b/nvfp4_w4a16/4x16G/tp2pp2/dflash2-nvfp4kv-8x512K-text-image.env
+  muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-2x1M-text-image.env
+  muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-4x512K-text-image.env
+  muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-8x256K-text-image.env
+  nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/mtp3-fp8kv-pp4-2x500K-host-kv-text-image.env
+  nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/nomtp-nvfp4kv-pp4-1x368K-gpu-kv-text-only.env
+  nemochonk-nano/mxfp8_mxfp4/4x16G/pp4/mtp3-fp8kv-pp4-1x56K-gpu-kv-text-image.env
+  nemochonk-nano/mxfp8_mxfp4/4x16G/pp4/mtp3-nvfp4kv-pp4-1x210K-gpu-kv-text-only.env
+  nemochonk-nano/mxfp8_mxfp4/4x16G/pp4/mtp3-nvfp4kv-pp4-1x72K-gpu-kv-text-image.env
+  nemochonk-nano/mxfp8_mxfp4/4x16G/pp4/nomtp-nvfp4kv-pp4-2x180K-gpu-kv-text-only.env
+  qwen36-35b/fp8_w8a16/2x22G/tp2/nomtp-fp16kv-1x262K-text-only.env
+  qwen36-35b/fp8_w8a16/2x22G/tp2/nomtp-fp8kv-1x221K-text-image.env
+  qwen38-27b/fp8_w8a16/2x22G/tp2/mtp4-fp16kv-1x148K-text-only.env
+  qwen38-27b/fp8_w8a16/2x22G/tp2/mtp4-fp8kv-1x186K-text-image.env
+  qwen38-27b/fp8_w8a16/2x22G/tp2/mtp4-fp8kv-1x262K-text-only.env
+  qwen38-27b/fp8_w8a16/2x22G/tp2/nomtp-fp16kv-1x121K-text-image.env
+  qwen38-27b/fp8_w8a16/2x22G/tp2/nomtp-fp16kv-1x176K-text-only.env
+  qwen38-27b/fp8_w8a16/2x22G/tp2/yarn-fp8kv-1x338K-text-only.env
+  qwen38-27b/fp8_w8a16/4x16G/tp4/dflash2-fp16kv-1x240K-text-image.env
+  qwen38-27b/fp8_w8a16/4x16G/tp4/dflash2-fp16kv-1x262K-text-only.env
+  qwen38-27b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-2x220K-text-only.env
+  qwen38-27b/fp8_w8a16/4x16G/tp4/mtp4-fp16kv-1x262K-text-image.env
+  qwen38-27b/fp8_w8a16/4x16G/tp4/mtp4-fp8kv-2x262K-text-image.env
+  qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-fp8kv-1x262K-text-only.env
+  qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-tq4nc-2x220K-text-only.env
+  qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-tqk8v4-1x196K-text-image.env
+  qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-tqk8v4-2x155K-text-only.env
+  qwen38-27b/nvfp4_w4a16/2x22G/tp2/dflash-fp8kv-2x176K-text-only.env
+  qwen38-27b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x262K-text-image.env
+  qwen38-27b/nvfp4_w4a16/2x22G/tp2/mtp4-fp8kv-2x229K-text-only.env
+  qwen38-27b/nvfp4_w4a16/2x22G/tp2/mtp4-tq4nc-3x262K-text-only.env
+  qwen38-27b/nvfp4_w4a16/2x22G/tp2/yarn-fp8kv-1x524K-text-only.env
+  qwen38-27b/nvfp4_w4a16/4x16G/tp4/dflash2-fp16kv-1x262K-text-only.env
+  qwen38-27b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-2x262K-text-only.env
+  qwen38-27b/nvfp4_w4a16/4x16G/tp4/dflash2-tqk8v4-4x220K-text-only.env
+  qwen38-27b/nvfp4_w4a16/4x16G/tp4/mtp4-fp16kv-1x262K-text-image.env
+  qwen38-27b/nvfp4_w4a16/4x16G/tp4/mtp4-fp8kv-2x262K-text-image.env
+  qwen38-flash-next/experimental/gguf_iq1_m_coder/4x16G/tp4/dflash2-fp8kv-3x262K-text-image.env
+  qwen38-flash-next/experimental/gguf_ud_q2_0/4x16G/tp4/dflash2-fp8kv-1x262K-text-image.env
+  qwen38-flash-next/experimental/nvfp4_w4a16/8x16G/tp8/dflash2-fp8kv-3x240K-text-image.env
+  qwen4-35b-a3b/experimental/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x220K-text-image-dcp1.env
+  qwen4-35b-a3b/experimental/fp8_w8a16/4x16G/tp4/dspine2-fp8kv-1x131K-text-only.env
+  qwen4-35b-a3b/experimental/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-top16-text-image.env
+  qwen4-35b-a3b/experimental/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-top4-text-image.env
+  qwen4-35b-a3b/experimental/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-1x500K-text-image-loop.env
+  qwen4-35b-a3b/experimental/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-1x800K-text-image-dcp1.env
+  qwen4-35b-a3b/experimental/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-2x245K-text-image-loop.env
+  qwen4-35b-a3b/experimental/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-2x375K-text-image-dcp1.env
+  qwen4-35b-a3b/experimental/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-3x220K-text-image-dcp1.env
+  qwen4-35b-a3b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-1x1M-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-2x560K-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x16G/tp2pp2/mtp3-fp8kv-1x1M-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x16G/tp2pp2/mtp3-fp8kv-2x560K-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x16G/tp2pp2/mtp3-fp8kv-4x280K-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x850K-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-2x360K-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-3x200K-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x22G/tp4/dflash2-fp8kv-1x524K-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x22G/tp4/dflash2-fp8kv-1x1M-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x22G/tp4/dflash2-fp8kv-2x700K-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x22G/tp4/dflash2-fp8kv-3x470K-text-image.env
+  qwen4-35b-a3b/fp8_w8a16/4x22G/tp4/dflash2-fp8kv-4x350K-text-image.env
+  qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-3x300K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x22G/tp4/dflash2-fp8kv-1x524K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x22G/tp4/dflash2-fp8kv-1x1M-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x22G/tp4/dflash2-fp8kv-2x950K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x22G/tp4/dflash2-fp8kv-3x650K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x22G/tp4/dflash2-fp8kv-4x490K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp2pp2/mtp3-fp8draft-nvfp4kv-3x1M-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp2pp2/mtp3-fp8draft-nvfp4kv-4x800K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp2pp2/mtp3-fp8draft-nvfp4kv-8x400K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-2x524K-text-image.env
+  qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-4x262K-text-image.env
 )
 mapfile -t expected_profiles < <(printf '%s\n' "${expected_profiles[@]}" | sort)
 
@@ -152,6 +192,53 @@ while IFS= read -r -d '' file; do
 
   if [[ "/$rel/" == */fast/* || "/$rel/" == */normal/* ]]; then
     profile_error "$rel" "fast/normal must be selected by the launcher, not profile directories"
+  fi
+
+  # Official profiles follow [<model>/experimental/]<quantization>/... layout.
+  # Local and Console-saved user profiles are exempt from the official matrix.
+  rel_experimental=0
+  path_rel=$rel
+  if [[ "$rel" != local/* && "/$rel/" != */user/* ]]; then
+    IFS='/' read -r -a rel_parts <<< "$rel"
+    layout_ok=0
+    if (( ${#rel_parts[@]} == 6 )) && [[ "${rel_parts[1]}" == experimental ]]; then
+      rel_experimental=1
+      rel_parts=("${rel_parts[0]}" "${rel_parts[2]}" "${rel_parts[3]}" "${rel_parts[4]}" "${rel_parts[5]}")
+      path_rel="${rel_parts[0]}/${rel_parts[1]}/${rel_parts[2]}/${rel_parts[3]}/${rel_parts[4]}"
+      layout_ok=1
+    elif (( ${#rel_parts[@]} == 5 )) && [[ "${rel_parts[1]}" != experimental ]]; then
+      path_rel=$rel
+      layout_ok=1
+    else
+      profile_error "$rel" "profiles must use <model>/<quantization>/<hardware>/<topology>/<route>.env or <model>/experimental/<quantization>/<hardware>/<topology>/<route>.env"
+    fi
+    if (( layout_ok )); then
+      rel_model=${rel_parts[0]}
+      rel_quant=${rel_parts[1]}
+      rel_hardware=${rel_parts[2]}
+      rel_topology=${rel_parts[3]}
+      case "$rel_model" in
+        2x2080Ti|2xT10|4xT10|8xT10|experimental)
+          profile_error "$rel" "hardware-first or top-level experimental profile directories are not supported"
+          ;;
+        templates|local|user|"")
+          profile_error "$rel" "invalid model profile directory $rel_model"
+          ;;
+      esac
+      case "$rel_quant" in
+        ""|fast|normal|experimental)
+          profile_error "$rel" "quantization directory is missing or invalid"
+          ;;
+      esac
+      case "$rel_hardware" in
+        2x22G|4x22G|2x16G|4x16G|8x16G) ;;
+        *) profile_error "$rel" "hardware directory must be 2x22G, 4x22G, 2x16G, 4x16G, or 8x16G" ;;
+      esac
+      case "$rel_topology" in
+        tp2|tp4|tp8|tp2pp2|pp4) ;;
+        *) profile_error "$rel" "topology directory must be tp2, tp4, tp8, tp2pp2, or pp4" ;;
+      esac
+    fi
   fi
 
   invalid_line=$(sed -nE '/^[[:space:]]*($|#)/d; /^[A-Za-z_][A-Za-z0-9_]*=.*/d; =' "$file" | head -n 1)
@@ -185,9 +272,21 @@ while IFS= read -r -d '' file; do
     profile_error "$rel" "MODE may be omitted or set to fast/normal, got $mode"
   fi
 
+  experimental=$(read_profile_value "$file" EXPERIMENTAL)
+  if [[ -n "$experimental" && "$experimental" != 0 && "$experimental" != 1 ]]; then
+    profile_error "$rel" "EXPERIMENTAL must be 0 or 1 when present"
+  fi
+  if [[ "$rel" != local/* && "/$rel/" != */user/* ]]; then
+    if (( rel_experimental )) && [[ "$experimental" != 1 ]]; then
+      profile_error "$rel" "profiles under <model>/experimental/ must set EXPERIMENTAL=1"
+    elif (( ! rel_experimental )) && [[ "$experimental" == 1 ]]; then
+      profile_error "$rel" "profiles with EXPERIMENTAL=1 must be placed under <model>/experimental/"
+    fi
+  fi
+
   kv=$(read_profile_value "$file" KV_CACHE_DTYPE)
   case "$kv" in
-    float16|fp8|fp8_ds_mla|nvfp4|nvfp4_ds_mla|turboquant_4bit_nc|turboquant_k8v4) ;;
+    float16|fp8|int4_group32_swa_fp16|fp8_ds_mla|nvfp4|nvfp4_ds_mla|turboquant_4bit_nc|turboquant_k8v4) ;;
     auto|default|"")
       profile_error "$rel" "KV_CACHE_DTYPE must explicitly name the stored KV precision"
       ;;
@@ -201,6 +300,15 @@ while IFS= read -r -d '' file; do
     ""|LBHNC|LBNHC|LHBNC|BLHNC|BLNHC|BHLNC) ;;
     *) profile_error "$rel" "unsupported VLLM_KV_CACHE_LAYOUT=$layout" ;;
   esac
+
+  nccl_p2p=$(read_profile_value "$file" NCCL_P2P_LEVEL)
+  case "$nccl_p2p" in
+    ""|LOC|NVL|PIX|PXB|PHB|NODE|SYS) ;;
+    *) profile_error "$rel" "unsupported NCCL_P2P_LEVEL=$nccl_p2p" ;;
+  esac
+  if [[ "$path_rel" == qwen4-35b-a3b/*/4x22G/* && "$nccl_p2p" != SYS ]]; then
+    profile_error "$rel" "4x22G profiles require NCCL_P2P_LEVEL=SYS"
+  fi
 
   draft_sampling=$(read_profile_value "$file" SPECULATIVE_DRAFT_SAMPLE_METHOD)
   case "$draft_sampling" in
@@ -223,10 +331,118 @@ while IFS= read -r -d '' file; do
       profile_error "$rel" "$key must be a positive integer"
     fi
   done
+  skip_mm_profiling=$(read_profile_value "$file" SKIP_MM_PROFILING)
+  if [[ -n "$skip_mm_profiling" && ! "$skip_mm_profiling" =~ ^[01]$ ]]; then
+    profile_error "$rel" "SKIP_MM_PROFILING must be 0 or 1"
+  fi
   kv_mib=$(read_profile_value "$file" KV_CACHE_MIB)
   if [[ -n "$kv_mib" && ! "$kv_mib" =~ ^[1-9][0-9]*$ ]]; then
     profile_error "$rel" "KV_CACHE_MIB must be a positive integer when present"
   fi
+  for key in NEMO_FLASHINFER_STAGING_MIB NEMO_INDEXER_PREFILL_MAX_TOKENS; do
+    value=$(read_profile_value "$file" "$key")
+    if [[ -n "$value" && ( ! "$value" =~ ^[1-9][0-9]*$ ||
+          "$(read_profile_value "$file" MODEL_FAMILY)" != nemochonk ) ]]; then
+      profile_error "$rel" "$key requires a positive integer on a NemoChonk profile"
+    fi
+  done
+  inkling_prefix_tile=$(read_profile_value "$file" INKLING_PREFIX_TILE)
+  if [[ -n "$inkling_prefix_tile" && ( ! "$inkling_prefix_tile" =~ ^[1-9][0-9]*$ ||
+        "$(read_profile_value "$file" MODEL_FAMILY)" != inkling2 ) ]]; then
+    profile_error "$rel" "INKLING_PREFIX_TILE requires a positive integer on an Inkling2 profile"
+  fi
+  muse_staging_mib=$(read_profile_value "$file" MUSE_INT4_FLASHINFER_STAGING_MIB)
+  if [[ -n "$muse_staging_mib" && ( ! "$muse_staging_mib" =~ ^[1-9][0-9]*$ ||
+        "$kv" != int4_group32_swa_fp16 ||
+        "$(read_profile_value "$file" MODEL_FAMILY)" != muse_glimmer ) ]]; then
+    profile_error "$rel" "MUSE_INT4_FLASHINFER_STAGING_MIB requires a positive integer on a Muse INT4 KV profile"
+  fi
+  muse_parallel=$(read_profile_value "$file" MUSE_PARALLEL)
+  if [[ -n "$muse_parallel" && ( "$muse_parallel" != tp2pp2 ||
+        "$(read_profile_value "$file" MODEL_FAMILY)" != muse_glimmer ) ]]; then
+    profile_error "$rel" "MUSE_PARALLEL must be tp2pp2 for Muse-Glimmer"
+  fi
+  muse_partition=$(read_profile_value "$file" MUSE_PP_LAYER_PARTITION)
+  if [[ -n "$muse_partition" ]]; then
+    if [[ "$muse_parallel" != tp2pp2 || ! "$muse_partition" =~ ^([1-9][0-9]?),([1-9][0-9]?)$ ]] ||
+       (( BASH_REMATCH[1] + BASH_REMATCH[2] != 52 )); then
+      profile_error "$rel" "MUSE_PP_LAYER_PARTITION requires two positive layer counts totaling 52 on Muse TP2 x PP2"
+    fi
+  fi
+  case "$path_rel" in
+    muse15-30b/*/4x16G/tp2pp2/*)
+      [[ "$muse_parallel" == tp2pp2 ]] || profile_error "$rel" "the tp2pp2 directory requires MUSE_PARALLEL=tp2pp2"
+      ;;
+    muse15-30b/*/4x16G/tp4/*)
+      [[ -z "$muse_parallel" ]] || profile_error "$rel" "the tp4 directory uses the four-GPU TP layout"
+      ;;
+  esac
+  qwen4_parallel=$(read_profile_value "$file" QWEN4_PARALLEL)
+  qwen4_partition=$(read_profile_value "$file" QWEN4_PP_LAYER_PARTITION)
+  if [[ -n "$qwen4_parallel" && ( "$qwen4_parallel" != tp2pp2 ||
+        "$(read_profile_value "$file" MODEL_FAMILY)" != qwen4_moe ) ]]; then
+    profile_error "$rel" "QWEN4_PARALLEL must be tp2pp2 for Qwen4 MoE"
+  fi
+  if [[ -n "$qwen4_partition" ]]; then
+    if [[ "$qwen4_parallel" != tp2pp2 || ! "$qwen4_partition" =~ ^([1-9][0-9]?),([1-9][0-9]?)$ ]] ||
+       (( BASH_REMATCH[1] + BASH_REMATCH[2] != 40 )); then
+      profile_error "$rel" "QWEN4_PP_LAYER_PARTITION requires two positive layer counts totaling 40 on Qwen4 TP2 x PP2"
+    fi
+  fi
+  case "$path_rel" in
+    qwen4-35b-a3b/*/4x16G/tp2pp2/*)
+      [[ "$qwen4_parallel" == tp2pp2 ]] || profile_error "$rel" "the tp2pp2 directory requires QWEN4_PARALLEL=tp2pp2"
+      [[ -n "$qwen4_partition" ]] || profile_error "$rel" "Qwen4 TP2 x PP2 profiles require QWEN4_PP_LAYER_PARTITION"
+      spec_method=$(read_profile_value "$file" SPECULATIVE_METHOD)
+      spec_model=$(read_profile_value "$file" SPECULATIVE_MODEL)
+      case "$spec_method" in
+        mtp)
+          if [[ "$(read_profile_value "$file" MODEL_VARIANT)" == nvfp4 ]]; then
+            [[ -n "$spec_model" ]] ||
+              profile_error "$rel" "Qwen4 NVFP4 TP2 x PP2 MTP profiles require an FP8 MTP draft model"
+          fi
+          ;;
+        dflash)
+          [[ "$(read_profile_value "$file" SPECULATIVE_TOKENS)" == 7 ]] ||
+            profile_error "$rel" "Qwen4 TP2 x PP2 DFlash2 profiles require SPECULATIVE_TOKENS=7"
+          case "$qwen4_partition" in
+            20,20|21,19|22,18|23,17) ;;
+            *)
+              profile_error "$rel" "Qwen4 TP2 x PP2 DFlash2 profiles require QWEN4_PP_LAYER_PARTITION in 20,20|21,19|22,18|23,17"
+              ;;
+          esac
+          [[ -n "$spec_model" && "${spec_model,,}" == *dflash2* ]] ||
+            profile_error "$rel" "Qwen4 TP2 x PP2 DFlash2 profiles require a DFlash2 draft via SPECULATIVE_MODEL"
+          ;;
+        *)
+          profile_error "$rel" "Qwen4 TP2 x PP2 profiles require MTP or DFlash2 decoding"
+          ;;
+      esac
+      ;;
+    qwen4-35b-a3b/*/4x16G/tp4/*)
+      [[ -z "$qwen4_parallel" && -z "$qwen4_partition" ]] ||
+        profile_error "$rel" "the tp4 directory uses TP4 x PP1 without Qwen4 TP2 x PP2 fields"
+      if [[ "$experimental" != 1 ]]; then
+        [[ "$(read_profile_value "$file" DECODE_CONTEXT_PARALLEL_SIZE)" == 2 ]] ||
+          profile_error "$rel" "Qwen4 TP4 4xT10 profiles require DECODE_CONTEXT_PARALLEL_SIZE=2"
+        [[ "$(read_profile_value "$file" SPECULATIVE_METHOD)" == dflash &&
+           "$(read_profile_value "$file" SPECULATIVE_TOKENS)" == 7 ]] ||
+          profile_error "$rel" "Qwen4 TP4 4xT10 profiles require DFlash2 with seven draft tokens"
+      fi
+      ;;
+    qwen4-35b-a3b/*/4x22G/tp4/*)
+      [[ -z "$qwen4_parallel" && -z "$qwen4_partition" ]] ||
+        profile_error "$rel" "the tp4 directory uses TP4 x PP1 without Qwen4 TP2 x PP2 fields"
+      [[ "$(read_profile_value "$file" DECODE_CONTEXT_PARALLEL_SIZE)" == 2 ]] ||
+        profile_error "$rel" "Qwen4 TP4 4x22G profiles require DECODE_CONTEXT_PARALLEL_SIZE=2"
+      [[ "$(read_profile_value "$file" SPECULATIVE_METHOD)" == dflash &&
+         "$(read_profile_value "$file" SPECULATIVE_TOKENS)" == 7 ]] ||
+        profile_error "$rel" "Qwen4 TP4 4x22G profiles require DFlash2 with seven draft tokens"
+      ;;
+    qwen4-35b-a3b/*/4x16G/*)
+      profile_error "$rel" "Qwen4 4xT10 profiles must be placed under tp2pp2/ or tp4/"
+      ;;
+  esac
   nemo_partition=$(read_profile_value "$file" NEMO_PP_LAYER_PARTITION)
   if [[ -n "$nemo_partition" ]]; then
     if [[ "$(read_profile_value "$file" MODEL_FAMILY)" != nemochonk ||
@@ -245,8 +461,8 @@ while IFS= read -r -d '' file; do
     fi
   fi
   flash_next_profile=0
-  case "$rel" in
-    */qwen38-flash-next/*|experimental/qwen38-flash-next-gguf/*) flash_next_profile=1 ;;
+  case "$path_rel" in
+    qwen38-flash-next/*) flash_next_profile=1 ;;
   esac
   if ((flash_next_profile)) && [[ -z "$kv_mib" ]]; then
     profile_error "$rel" "Flash Next profiles require KV_CACHE_MIB"
@@ -288,9 +504,9 @@ while IFS= read -r -d '' file; do
   case "$loop" in
     ""|0) ;;
     1)
-      case "$rel" in
-        2xT10/qwen4-35b-a3b/int4/*|4xT10/qwen4-35b-a3b/nvfp4/*|4xT10/qwen4-35b-a3b/fp8/*|\
-        experimental/qwen4-35b-a3b-loop/2xT10/int4/*|experimental/qwen4-35b-a3b-loop/4xT10/nvfp4/*|experimental/qwen4-35b-a3b-loop/4xT10/fp8/*)
+      case "$path_rel" in
+        qwen4-35b-a3b/int4_w4a16/2x16G/tp2/*|qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/*|\
+        qwen4-35b-a3b/fp8_w8a16/4x16G/tp4/*)
           ;;
         *) profile_error "$rel" "Looped Qwen4 requires a T10 INT4, NVFP4 or FP8 route" ;;
       esac
@@ -317,8 +533,29 @@ while IFS= read -r -d '' file; do
   if [[ "$profile_name" == nomtp-* && "$speculative_method" != none ]]; then
     profile_error "$rel" "nomtp filename requires SPECULATIVE_METHOD=none"
   fi
+  if [[ -n "$(read_profile_value "$file" NEMO_KV_GPU_MIB)" && "$experimental" != 1 ]]; then
+    profile_error "$rel" "NemoChonk host KV requires EXPERIMENTAL=1"
+  fi
+
   if [[ "$profile_name" == dflash* && "$speculative_method" != dflash ]]; then
     profile_error "$rel" "dflash filename requires SPECULATIVE_METHOD=dflash"
+  fi
+  if [[ "$profile_name" == dspine2-* ]]; then
+    dspine_context=$(read_profile_value "$file" MAX_MODEL_LEN)
+    if [[ ! "$dspine_context" =~ ^[1-9][0-9]*$ ]] || (( dspine_context > 131072 )); then
+      profile_error "$rel" "DSpine2 context must be at most 131072"
+    fi
+    if [[ "$speculative_method" != dflash || "$speculative_tokens" != 7 ]]; then
+      profile_error "$rel" "DSpine2 filename requires SPECULATIVE_METHOD=dflash and SPECULATIVE_TOKENS=7"
+    fi
+    if [[ "$(read_profile_value "$file" MODEL_FAMILY)" != qwen4_moe ||
+          "$(read_profile_value "$file" MODEL_VARIANT)" != fp8 ||
+          "$(read_profile_value "$file" QUANTIZATION)" != fp8 ||
+          "$kv" != fp8 ||
+          "$(read_profile_value "$file" MAX_NUM_SEQS)" != 1 ||
+          "$message_type" != text-only ]]; then
+      profile_error "$rel" "DSpine2 requires Qwen4 FP8 weights/KV, one sequence and text-only"
+    fi
   fi
   if [[ "$profile_name" =~ ^dspark([1-9][0-9]*)- ]]; then
     if [[ "$speculative_method" != dspark || "$speculative_tokens" != "${BASH_REMATCH[1]}" ]]; then
@@ -382,6 +619,55 @@ while IFS= read -r -d '' file; do
 done < <(find "$PROFILE_DIR" -type f -name '*.env' -print0 | sort -z)
 
 if [[ "$PROFILE_DIR" == "$ROOT/profiles" ]]; then
+  legacy_aliases=(
+    "2xT10/muse15-30b/nvfp4/dflash2-fp8kv-1x320K-text-image.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-fp8kv-1x900K-text-image.env"
+    "2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-1x600K-text-image.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x1M-text-image.env"
+    "2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-2x260K-text-image.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-2x750K-text-image.env"
+    "2xT10/muse15-30b/nvfp4/dflash7-fp8kv-1x320K-text-image.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-fp8kv-1x900K-text-image.env"
+    "2xT10/muse15-30b/nvfp4/dflash7-nvfp4kv-1x600K-text-image.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x1M-text-image.env"
+    "2xT10/muse15-30b/nvfp4/dflash7-nvfp4kv-2x260K-text-image.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-2x750K-text-image.env"
+    "2xT10/muse15-30b/nvfp4/dflash2-fp8kv-1x1M-text-only.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-fp8kv-1x900K-text-image.env"
+    "2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-2x1M-text-only.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-2x750K-text-image.env"
+    "2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-4x512K-text-only.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-4x375K-text-image.env"
+    "2xT10/muse15-30b/int4/dflash7-int4kv-1x1048K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-1x1M-text-image.env"
+    "2xT10/muse15-30b/int4/dflash7-int4kv-2x477K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env"
+    "2xT10/muse15-30b/int4/dflash2-int4kv-1x900K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-1x1M-text-image.env"
+    "2xT10/muse15-30b/int4/dflash2-int4kv-2x360K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env"
+    "2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-8x256K-text-only.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-8x170K-text-image.env"
+    "4xT10/muse15-30b/fp8/tp4/dflash2-fp8kv-1x180K-text-image.env|muse15-30b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env"
+    "4xT10/muse15-30b/fp8/tp4/dflash2-fp8kv-1x1M-text-only.env|muse15-30b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env"
+    "4xT10/muse15-30b/fp8/tp2pp2/dflash2-fp8kv-1x1048K-text-image.env|muse15-30b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-1x1M-text-image.env"
+    "4xT10/muse15-30b/fp8/tp2pp2/dflash2-fp8kv-2x525K-text-image.env|muse15-30b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-2x560K-text-image.env"
+    "4xT10/muse15-30b/fp8/dflash2-fp8kv-1x180K-text-image.env|muse15-30b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env"
+    "4xT10/muse15-30b/fp8/dflash2-fp8kv-pp2-1x720K-text-image.env|muse15-30b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-1x1M-text-image.env"
+    "4xT10/muse15-30b/fp8/dflash2-fp8kv-pp2-2x350K-text-image.env|muse15-30b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-2x560K-text-image.env"
+    "4xT10/muse15-30b/nvfp4/tp4/dflash2-nvfp4kv-2x1048K-text-image.env|muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-2x1M-text-image.env"
+    "4xT10/muse15-30b/nvfp4/tp4/dflash2-nvfp4kv-4x500K-text-image.env|muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-4x512K-text-image.env"
+    "4xT10/muse15-30b/nvfp4/tp2pp2/dflash2-nvfp4kv-4x1048K-text-image.env|muse15-30b/nvfp4_w4a16/4x16G/tp2pp2/dflash2-nvfp4kv-4x1M-text-image.env"
+    "4xT10/muse15-30b/nvfp4/tp2pp2/dflash2-nvfp4kv-8x500K-text-image.env|muse15-30b/nvfp4_w4a16/4x16G/tp2pp2/dflash2-nvfp4kv-8x512K-text-image.env"
+    "4xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-2x1048K-text-image.env|muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-2x1M-text-image.env"
+    "4xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-4x500K-text-image.env|muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-4x512K-text-image.env"
+  )
+  for mapping in "${legacy_aliases[@]}"; do
+    legacy=${mapping%%|*}
+    current=${mapping#*|}
+    current_file="$PROFILE_DIR/$current"
+    if [[ ! -f "$current_file" ]]; then
+      profile_error "$legacy" "legacy alias target is missing: $current"
+      continue
+    fi
+    resolved=$(PROFILE_DIR="$PROFILE_DIR" PROFILE="$legacy" bash -c '
+      manager_root=$1
+      cd "$manager_root"
+      source "$manager_root/launcher.sh"
+      resolve_profile_file
+    ' bash "$ROOT" 2>/dev/null || true)
+    [[ "$resolved" == "$current_file" ]] ||
+      profile_error "$legacy" "launcher resolves the legacy alias to $resolved, expected $current_file"
+    if [[ "$legacy" == *-nvfp4kv-* && "$(read_profile_value "$current_file" KV_CACHE_DTYPE)" != nvfp4 ]]; then
+      profile_error "$legacy" "legacy nvfp4kv alias target does not use KV_CACHE_DTYPE=nvfp4"
+    fi
+  done
   mapfile -t actual_profiles < <(find "$PROFILE_DIR" -type f -name '*.env' ! -path "$PROFILE_DIR/local/*" -printf '%P\n' | sort)
   if (( ${#actual_profiles[@]} != ${#expected_profiles[@]} )); then
     profile_error "<profile-matrix>" "expected exactly ${#expected_profiles[@]} official profiles, found ${#actual_profiles[@]}"
