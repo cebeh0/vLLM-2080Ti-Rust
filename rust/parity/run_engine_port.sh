@@ -35,6 +35,8 @@ case $ROUTE in
   fp8kv2x) SIZE=2x524K ;;
   fp8kv3x) SIZE=3x300K ;;
   fp8kv4x) SIZE=4x262K ;;
+  nvfp4kv1x) SIZE=nvfp4kv-1x1M ;;
+  nvfp4kv2x) SIZE=nvfp4kv-2x524K ;;
   muse) SIZE=muse ;;
   *) echo "no route of an engine run in $SRC/env.txt" >&2; exit 1 ;;
 esac

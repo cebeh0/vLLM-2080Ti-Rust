@@ -4,8 +4,8 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
 # Engine parity run of the reference (Phase 5, building block 6): a route of
-# parity/routes.sh (RUSTPORT_ROUTE fp8kv4x, fp8kv3x or fp8kv2x with several
-# requests at a time, fp8kv1x and muse with one), started like every parity reference
+# parity/routes.sh (RUSTPORT_ROUTE fp8kv4x, fp8kv3x, fp8kv2x or nvfp4kv2x with
+# several requests at a time, fp8kv1x, nvfp4kv1x and muse with one), started like every parity reference
 # (server.sh), driven with a load of engine_set.py. Writes
 # $RUSTPORT_BASE/parity/<run>/:
 #   requests.jsonl              what each request got (engine_load.py)
@@ -36,7 +36,8 @@
 #                     section 6: no multiple of 16, as Triton picks other
 #                     variants of the QSA kernels for one; on muse "profile",
 #                     which leaves the size to the profile's GPU_UTIL). A repeated run
-#                     takes the earlier run's count.
+#                     takes the earlier run's count. Without effect with NVFP4
+#                     KV, whose plan fixes the blocks of every group.
 #                     The launcher refuses a count that cannot hold every
 #                     sequence at full length; the default with speculative
 #                     decoding and the loads "tight" and "preempt" need the
@@ -48,12 +49,14 @@ RUN=$1 LOAD=$2 SOURCE=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=server.sh
 source "$HERE/server.sh"
-[[ $ROUTE == fp8kv[1-4]x || $ROUTE == muse ]] || { echo "no engine run on route $ROUTE" >&2; exit 64; }
+[[ $ROUTE == fp8kv[1-4]x || $ROUTE == nvfp4kv[12]x || $ROUTE == muse ]] || { echo "no engine run on route $ROUTE" >&2; exit 64; }
 OUT=$BASE/parity/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 DRAFT=${RUSTPORT_REF_DRAFT:-0}
 MODE=${RUSTPORT_REF_MODE:-safe}
-if [[ $ROUTE == muse ]]; then
+if [[ $ROUTE == nvfp4kv* ]]; then
+  BLOCKS=profile
+elif [[ $ROUTE == muse ]]; then
   BLOCKS=${RUSTPORT_KV_BLOCKS:-profile}
 elif [[ $DRAFT == 1 ]]; then
   BLOCKS=399

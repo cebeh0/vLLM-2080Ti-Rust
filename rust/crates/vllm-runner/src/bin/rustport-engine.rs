@@ -5,8 +5,8 @@
 //! Repeats an engine parity run of the reference
 //! (`rust/parity/run_engine.sh`, Phase 5, building block 6) with the port's engine:
 //! the same requests with the same ids enter the scheduler between the same
-//! plans and outputs, over a KV cache of the same number of blocks. Writes
-//! to `--out`:
+//! plans and outputs, over a KV cache of the same number of blocks; with NVFP4
+//! KV the route's plan fixes them on both sides. Writes to `--out`:
 //!   requests.jsonl       per request what the reference's client recorded
 //!   schedule/port.jsonl  the port's schedule tape
 //!   spec/port.jsonl      with speculative decoding its drafts, step by step
@@ -25,7 +25,7 @@
 //!
 //! One process per rank, as in `rustport-parity`.
 //!
-//! Usage: rustport-engine --run DIR --out DIR --route fp8kv1x|fp8kv2x|fp8kv3x|fp8kv4x|muse
+//! Usage: rustport-engine --run DIR --out DIR --route ROUTE
 //!            [--mode safe|fast|normal|aggressive] [--topk] [--draft-model-dir DIR] [--model-dir DIR]
 //!            [--triton-aot DIR] [--humming-aot DIR] [--new-kernels LIST] [--devices 0,1]
 //!
@@ -208,12 +208,13 @@ fn drive(
     let tp = TpRank::new(0, setup.group.world_size())?;
     let layout = KvLayout::new(setup.config, tp, &setup.kv_settings(tp)?)?;
     let c = &tape.config;
-    let (kv, manager) = kv_cache_config(
-        &layout,
-        KvPlan::Shared {
+    let plan = match route.kv_plan {
+        KvPlan::Shared { .. } => KvPlan::Shared {
             num_blocks: c.num_blocks,
         },
-    )?;
+        plan @ KvPlan::Compact { .. } => plan,
+    };
+    let (kv, manager) = kv_cache_config(&layout, plan)?;
     let spec = (setup.draft)
         .map(|draft| {
             usize::try_from(draft.num_tokens)
@@ -226,7 +227,9 @@ fn drive(
     let settings = scheduler_config(route, pace, None, spec)?;
     // What the reference's scheduler ran with must be the route's.
     let own = TapeConfig {
-        num_blocks: kv.num_blocks,
+        // Of pools per group the tape has the first.
+        num_blocks: (kv.num_blocks_per_group.as_ref())
+            .map_or(kv.num_blocks, |groups| groups[0]),
         prefix_caching: manager.enable_caching,
         max_model_len: manager.max_model_len,
         max_num_seqs: settings.max_num_seqs,
@@ -326,7 +329,10 @@ fn run_group(args: &Args, group: &ProcessGroup) -> Result<()> {
         images: None,
         draft: draft.as_ref(),
     };
-    let blocks = KvBlockCount::Fixed(tape.config.num_blocks);
+    let blocks = match args.route.kv_plan {
+        KvPlan::Shared { .. } => KvBlockCount::Fixed(tape.config.num_blocks),
+        KvPlan::Compact { .. } => KvBlockCount::Route,
+    };
     setup.with_sized_runner(blocks, |runner, _| {
         if let Some(selections) = &selections {
             runner.release_target_graphs();
