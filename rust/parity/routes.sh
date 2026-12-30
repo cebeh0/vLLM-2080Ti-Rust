@@ -52,6 +52,16 @@
 #            fp8kv itself stays without it, so its goldens stay reproducible.
 #   int4align
 #            int4 with prefix caching as the launcher sets it, likewise.
+#   nvfp4kv1x  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image
+#   nvfp4kv2x  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image
+#            The profiles with NVFP4 KV for 2 x 22 GB, which came with v0.3.8.
+#            That release is their reference; its launcher turns prefix caching
+#            on and allows the mode fast with DFlash2 only. RUSTPORT_REF_POST8=1
+#            takes v0.3.5-post8 instead, from which the kernels of every Qwen4
+#            route come: with a copy of the profile and prefix caching turned
+#            on, which that release left off with NVFP4 KV. Nothing that computes
+#            differs between the two for this model, but the launchers give the
+#            scheduler another pace for long prompts (FINDINGS-NVFP4KV.md).
 #   muse     muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 #            (Phase 8), the port's own profile under rust/profiles, copied into
 #            the fork copy. Its reference is the fork's v0.3.8 and not
@@ -87,6 +97,15 @@ route_reference() {
       fi
       DRAFT_MODEL=/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
       ;;
+    nvfp4kv1x | nvfp4kv2x)
+      FORK=$1/ref-fork-0.3.8
+      IMAGE=vllm-2080ti:0.3.8-vllm0.34.0
+      if [[ ${RUSTPORT_REF_POST8:-0} == 1 ]]; then
+        FORK=$1/ref-fork
+        IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
+      fi
+      DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
+      ;;
     *)
       FORK=$1/ref-fork
       IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
@@ -120,6 +139,18 @@ select_route() {
       grep -q RUSTPORT_ALLOW_NVFP4_KV_SAFE "$fork/launcher.sh" ||
         { echo "$fork lacks the NVFP4-KV opt-in (allow_nvfp4kv_safe.sh)" >&2; return 1; }
       export RUSTPORT_ALLOW_NVFP4_KV_SAFE=1
+      ;;
+    nvfp4kv1x | nvfp4kv2x)
+      local size=1x1M dir=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2
+      [[ $ROUTE == nvfp4kv1x ]] || size=2x524K
+      PROFILE=$dir/dflash2-nvfp4kv-$size-text-image.env
+      PARITY_PREFIX_SETS=()
+      if [[ ${RUSTPORT_REF_POST8:-0} == 1 ]]; then
+        local own=$PROFILE
+        PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/${own##*/}
+        PARITY_SETS=(--set ENABLE_PREFIX_CACHING=1)
+        install -D -m 0644 "$(dirname "${BASH_SOURCE[0]}")/../../profiles/$own" "$fork/profiles/$PROFILE" || return 1
+      fi
       ;;
     int4 | int4align)
       [[ $ROUTE == int4 ]] || PARITY_PREFIX_SETS=()

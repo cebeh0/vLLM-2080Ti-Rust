@@ -15,7 +15,7 @@
 # images; NVFP4-KV: launcher.sh, the MM_PROCESSOR_KWARGS of 224 x 224 pixels).
 IMAGE_LIMIT=64
 IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge":1048576}}')
-if [[ $ROUTE == nvfp4kv ]]; then
+if [[ $ROUTE == nvfp4kv* ]]; then
   IMAGE_LIMIT=4
   IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":50176,"longest_edge":50176}}' --skip-mm-profiling)
 elif [[ $ROUTE == muse ]]; then
@@ -32,6 +32,8 @@ aot_dir() {
     fp8kv4x) echo "$BASE/aot/route-4x262K" ;;
     int4align) echo "$target/aot-int4" ;;
     nvfp4kv) echo "$target/aot-nvfp4kv" ;;
+    nvfp4kv1x) echo "$BASE/aot/route-nvfp4kv-1x1M" ;;
+    nvfp4kv2x) echo "$BASE/aot/route-nvfp4kv-2x524K" ;;
     muse) echo "$BASE/aot/route-muse" ;;
     *) echo "rustport-server has no route $ROUTE" >&2; return 1 ;;
   esac
@@ -65,20 +67,24 @@ start_port() {
     # As the launcher generates it for these profiles.
     draft=(--speculative-config "{\"method\":\"dflash\",\"num_speculative_tokens\":7,\"model\":\"$DRAFT_MODEL\",\"attention_backend\":\"TRITON_ATTN\",\"kv_cache_dtype\":\"float16\",\"draft_sample_method\":\"greedy\"}"
       --per-request-spec-decode-metrics detailed)
-    # The launcher's default for DFlash2 on two GPUs with several requests.
-    (( MAX_NUM_SEQS <= 1 )) || draft+=(--long-prefill-token-threshold 2560)
     export RUSTPORT_MODEL_DIR_DRAFT=$DRAFT_MODEL
   fi
   local parser=qwen4
   local -a model=()
   if [[ $ROUTE == muse ]]; then
     parser=muse_glimmer
-    model=(--long-prefill-token-threshold 128)
   elif [[ ${RUSTPORT_PLE_PLACEMENT:-ssd} == ram ]]; then
     model=(--engram-config '{"cpu_offload":true,"disk_offload":false}')
   else
     model=(--engram-config '{"disk_offload":true}')
   fi
+  case $ROUTE in
+    # The launcher of v0.3.8, for every model.
+    muse | nvfp4kv[12]x) model+=(--long-prefill-token-threshold 128 --prefill-schedule-interval 4) ;;
+    # That of v0.3.5-post8 for DFlash2 on two GPUs with several requests.
+    *) [[ ${RUSTPORT_REF_DRAFT:-0} != 1 ]] || (( MAX_NUM_SEQS <= 1 )) ||
+      model+=(--long-prefill-token-threshold 2560) ;;
+  esac
   # apply_mode of the launcher.
   [[ ${RUSTPORT_REF_MODE:-safe} == safe ]] || draft+=(--disable-log-stats)
   draft+=(--new-kernels "${RUSTPORT_NEW_KERNELS:-none}")

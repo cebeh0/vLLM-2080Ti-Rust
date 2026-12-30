@@ -42,11 +42,11 @@
 #             KV cache is as large as the profile makes it.
 #
 # RUSTPORT_ROUTE      a route of routes.sh: fp8kv1x to fp8kv4x, int4align, nvfp4kv,
-#                     muse
+#                     nvfp4kv1x, nvfp4kv2x, muse
 # RUSTPORT_KV_BLOCKS  the KV cache's block count on both sides (decision 5 of
 #                     PLAN-PHASE5.md), default 550, with drafts 510 on fp8kv1x
-#                     and 399 elsewhere, for Muse 41,000. Without effect on nvfp4kv, whose plan
-#                     fixes the blocks of every group.
+#                     and 399 elsewhere, for Muse 41,000. Without effect with NVFP4 KV, whose
+#                     plan fixes the blocks of every group.
 # RUSTPORT_REF_DRAFT  1 runs both sides with DFlash2 (Phase 6). With several
 #                     requests at a time such a pool holds fewer than all of
 #                     them at full length: the port starts with
@@ -102,7 +102,7 @@ BLOCKS=${RUSTPORT_KV_BLOCKS:-$BLOCKS}
 [[ $BLOCKS =~ ^[0-9]+$ ]] || { echo "bad block count $BLOCKS" >&2; exit 64; }
 # Half a block more: the count is the size divided by a block, rounded down.
 KV_ARGS=(--kv-cache-memory-bytes $((BLOCKS * BLOCK_BYTES + BLOCK_BYTES / 2)))
-[[ $ROUTE != nvfp4kv && $SIDE != launcher ]] || KV_ARGS=()
+[[ $ROUTE != nvfp4kv* && $SIDE != launcher ]] || KV_ARGS=()
 PORT_ARGS=("${KV_ARGS[@]}" --allow-tight-kv)
 
 metrics() {
