@@ -15,7 +15,8 @@ A server for large language models in Rust, for two RTX 2080 Ti with 22 GB each.
   <a href="#how-it-is-built">How it is built</a> ·
   <a href="#getting-started">Getting started</a> ·
   <a href="#what-it-does-not-do">Limits</a> ·
-  <a href="#documents">Documents</a>
+  <a href="#documents">Documents</a> ·
+  <a href="https://github.com/cebeh0/vLLM-2080Ti-Rust/wiki">Wiki</a>
 </p>
 
 It is a port of **[vLLM 2080 Ti Definitive Edition](https://github.com/weicj/vLLM-2080Ti-Definitive)** by [weicj](https://github.com/weicj), "the original" below, which is based on [vLLM](https://github.com/vllm-project/vllm). New are the server, scheduler, model code, tokenizer, image processing and launcher, and the GPU kernels that write the answers. All other kernels are the original's. This is an independent project: neither weicj nor the vLLM project maintains or supports it.
@@ -227,6 +228,8 @@ The original supports many more cards and models. If you have other cards or wan
 - **API:** beam search, enforced grammars (JSON schema, regex) and video are refused with an error.
 
 ## Documents
+
+The **[wiki](https://github.com/cebeh0/vLLM-2080Ti-Rust/wiki)** is the manual: installing, first steps, profiles, settings, the API, and what to do if something does not work. The documents behind it:
 
 | | |
 |---|---|

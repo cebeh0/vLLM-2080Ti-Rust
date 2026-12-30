@@ -251,6 +251,14 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 
 Results are in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §17, §20 and §21, with DFlash2 in [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §15, §21, §23 and §24.
 
+## The wiki
+
+The [wiki](https://github.com/cebeh0/vLLM-2080Ti-Rust/wiki) is written from [`docs/rust-port/wiki/`](../docs/rust-port/wiki/README.md), and what other documents say already is included from them. `main` is pushed with the script that also publishes it, so both always have the same state:
+
+```bash
+python3 rust/scripts/wiki.py check    # after every change to a document
+python3 rust/scripts/wiki.py push     # check, push HEAD to main, publish the wiki
+```
 
 ## Test data
 

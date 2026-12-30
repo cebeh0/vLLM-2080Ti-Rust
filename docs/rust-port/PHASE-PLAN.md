@@ -170,6 +170,10 @@ Tried on ki-rig, piped like `curl | bash`, but for the published line with the r
 
 Not tried: a machine without Docker images (the whole 10 GB), the download of a whole checkpoint, another distribution.
 
+### Later – the wiki
+
+Wished by the user on 2026-12-30: a wiki on GitHub that is brought up to date with every push. Its twelve pages are in [`wiki/`](wiki/README.md), and `rust/scripts/wiki.py` checks and publishes them together with `main`. A GitHub Action could do that, too, but Actions are off in this repository.
+
 ### Later – new releases of the original
 
 **v0.3.8 is merged** since 2026-12-30, 263 commits without a conflict; every file of the original is unchanged. The port changed only where the release moved something:
