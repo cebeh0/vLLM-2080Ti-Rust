@@ -17,7 +17,7 @@ use crate::checkpoint::{self, Checkpoint, Family};
 use crate::keys::{Rule, KEYS};
 use crate::options::{on_or_off, Given, Options};
 use crate::profile;
-use crate::routes::{self, Route, ROUTES};
+use crate::routes::{self, Release, Route, ROUTES};
 use crate::table;
 
 /// `MODE`, with the names the server has for it.
@@ -70,6 +70,8 @@ pub struct Settings {
     pub gpu_util: String,
     /// Empty: the server's default, no threshold.
     pub long_prefill_token_threshold: String,
+    /// Empty: the server's default, prompts in every step.
+    pub prefill_schedule_interval: String,
     pub prompt_tokens_details: bool,
     pub disable_log_stats: bool,
     /// `DASHBOARD`: the server's status page.
@@ -333,9 +335,10 @@ impl Settings {
             "not a JSON array of texts",
             |value| serde_json::from_str::<Vec<String>>(value).is_ok(),
         );
-        // `effective_api_allowed_origins` of v0.3.8; v0.3.5-post8, which the
-        // routes of Qwen4 follow, leaves it to the server.
-        if allowed_origins.is_empty() && family == Some(Family::Muse) {
+        // `effective_api_allowed_origins` of v0.3.8; v0.3.5-post8 leaves it to
+        // the server.
+        let is_v0_3_8 = route.is_some_and(|route| route.release == Release::V0_3_8);
+        if allowed_origins.is_empty() && is_v0_3_8 {
             allowed_origins = if scope == "lan" { r#"["*"]"# } else { "[]" }.into();
         }
         let gpu_util = values.checked("GPU_UTIL", "more than 0 and at most 1", |value| {
@@ -345,6 +348,9 @@ impl Settings {
         });
         let threshold = values.checked("LONG_PREFILL_TOKEN_THRESHOLD", "not a number", |value| {
             value.parse::<u32>().is_ok()
+        });
+        let interval = values.checked("PREFILL_SCHEDULE_INTERVAL", "not a positive number", |v| {
+            v.parse::<u32>().is_ok() && is_count(v)
         });
         let several = route.is_some_and(|route| route.max_num_seqs > 1);
         let by_default = !values.is_given("LONG_PREFILL_TOKEN_THRESHOLD");
@@ -410,12 +416,16 @@ impl Settings {
                 allowed_origins,
                 // `default_gpu_util`.
                 gpu_util: or(gpu_util, "0.90"),
-                // `apply_speculative_runtime_defaults`; for Muse Glimmer
-                // `DEFAULT_LONG_PREFILL_TOKEN_THRESHOLD` of v0.3.8.
+                // `apply_speculative_runtime_defaults` of v0.3.5-post8, the
+                // `DEFAULT_...` of v0.3.8.
                 long_prefill_token_threshold: match threshold.as_str() {
-                    "" if route.family == Family::Muse => "128".into(),
+                    "" if is_v0_3_8 => "128".into(),
                     "" if draft.is_some() && several && by_default => "2560".into(),
                     _ => threshold,
+                },
+                prefill_schedule_interval: match interval.as_str() {
+                    "" if is_v0_3_8 => "4".into(),
+                    _ => interval,
                 },
                 prompt_tokens_details,
                 disable_log_stats,
@@ -495,6 +505,10 @@ impl Settings {
         give(
             "--long-prefill-token-threshold",
             &self.long_prefill_token_threshold,
+        );
+        give(
+            "--prefill-schedule-interval",
+            &self.prefill_schedule_interval,
         );
         let parser = self.route.family.parser();
         if self.reasoning_parser {
@@ -803,23 +817,22 @@ impl Values<'_> {
         }
     }
 
-    /// `apply_prefix_cache_defaults`: on for FP8 KV, off for NVFP4 KV.
+    /// `apply_prefix_cache_defaults`: the route has it on or off.
     fn prefix_caching(&mut self, route: Option<&Route>) {
         let Some(route) = route else {
             return;
         };
-        let nvfp4_kv = route.has_nvfp4_kv();
-        let off = self.on("DISABLE_PREFIX_CACHING", nvfp4_kv);
-        if off != nvfp4_kv {
-            self.problem("DISABLE_PREFIX_CACHING", "KV_CACHE_DTYPE decides this");
+        let caches = route.prefix_caching;
+        if self.on("DISABLE_PREFIX_CACHING", !caches) == caches {
+            self.problem("DISABLE_PREFIX_CACHING", "the profile decides this");
         }
         // Given as empty it leaves the choice to vLLM, which is on.
         let left_open = self.get("ENABLE_PREFIX_CACHING") == Some("");
-        let on = self.on("ENABLE_PREFIX_CACHING", !nvfp4_kv) || left_open;
-        if on == nvfp4_kv {
-            self.problem("ENABLE_PREFIX_CACHING", "KV_CACHE_DTYPE decides this");
+        let on = self.on("ENABLE_PREFIX_CACHING", caches) || left_open;
+        if on != caches {
+            self.problem("ENABLE_PREFIX_CACHING", "the profile decides this");
         }
-        let has_states = route.family == Family::Qwen4 && !nvfp4_kv;
+        let has_states = route.family == Family::Qwen4 && caches;
         let only = if has_states { "align" } else { "" };
         let mode = self.get("MAMBA_CACHE_MODE");
         if mode.is_some_and(|mode| mode != only) {
@@ -855,8 +868,10 @@ impl Values<'_> {
         let mut kwargs = self.checked("MM_PROCESSOR_KWARGS", "not a JSON object", is_json_object);
         let skip = self.on_exactly("SKIP_MM_PROFILING", nvfp4_kv);
         if nvfp4_kv {
-            // The reference sets both, whatever was given.
-            if !kwargs.is_empty() && kwargs != NVFP4_KV_IMAGES {
+            // The reference sets both, whatever was given; its profiles for
+            // 2 x 22 GB have larger images.
+            let given = self.is_given("MM_PROCESSOR_KWARGS");
+            if given && !kwargs.is_empty() && kwargs != NVFP4_KV_IMAGES {
                 self.problem("MM_PROCESSOR_KWARGS", "fixed with KV_CACHE_DTYPE=nvfp4");
             }
             if !skip {

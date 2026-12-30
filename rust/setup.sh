@@ -25,7 +25,8 @@ usage: setup.sh [OPTION...]
 
   --check            only checks the machine, changes nothing
   --model NAME       qwen4 (Qwen4-35B-A3B) or muse (Muse Glimmer 1.5 30B); asks without it
-  --route NAME       the profile: fp8kv1x (default), fp8kv2x or fp8kv3x for qwen4, muse for muse
+  --route NAME       the profile: fp8kv1x (default), fp8kv2x, fp8kv3x, nvfp4kv1x or nvfp4kv2x for
+                     qwen4, muse for muse
   --model-dir DIR    the checkpoint; without it the setup asks, or downloads it
   --draft-dir DIR    the DFlash2 draft model, likewise
   --home DIR         where everything goes (default: ~/rustport)
@@ -214,6 +215,8 @@ choose_model() {
         qwen4:fp8kv1x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image ;;
         qwen4:fp8kv2x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image ;;
         qwen4:fp8kv3x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-3x300K-text-image ;;
+        qwen4:nvfp4kv1x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image ;;
+        qwen4:nvfp4kv2x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image ;;
         muse:muse) profile=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image ;;
         *) die "--route $route does not go with $name (setup.sh --help)." ;;
     esac

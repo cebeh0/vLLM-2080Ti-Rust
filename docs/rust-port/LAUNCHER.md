@@ -63,7 +63,7 @@ The sensors are read only while a page is open, at most twice a second for all p
 
 ## The profiles it accepts
 
-A profile is found by its values, not by its name; a copy works. The port has kernels for these seven:
+A profile is found by its values, not by its name; a copy works. The port has kernels for these nine:
 
 | Profile | `--route` of the server |
 |---|---|
@@ -71,6 +71,8 @@ A profile is found by its values, not by its name; a copy works. The port has ke
 | `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image` | `fp8kv2x` |
 | `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-3x300K-text-image` | `fp8kv3x` |
 | `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image` | `fp8kv4x` |
+| `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image` | `nvfp4kv1x`, only `fast` with drafts |
+| `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image` | `nvfp4kv2x`, only `fast` with drafts |
 | `qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image` | `int4align` |
 | `qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image` | `nvfp4kv`, only `fast` with drafts |
 | `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | `muse` |
@@ -79,16 +81,23 @@ The last one is for Muse Glimmer 1.5 30B and lies in `rust/profiles/`; the other
 
 ## The two models
 
-The launcher follows the reference of each model: for Qwen4 the `launcher.sh` of `v0.3.5-post8`, for Muse the one of `v0.3.8`. It reads from the checkpoint which model it is; `MODEL_FAMILY` and the profile have to fit. They differ in this:
+The launcher reads from the checkpoint which model it is; `MODEL_FAMILY` and the profile have to fit. They differ in this:
 
 | | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---|---|
 | Parser for reasoning and tools | `qwen4` | `muse_glimmer` |
-| `API_ALLOWED_ORIGINS` without a value | `["*"]` | `[]`, with `SERVICE_SCOPE=lan` `["*"]` |
-| `LONG_PREFILL_TOKEN_THRESHOLD` without a value | 2560 with drafts and several requests, else none | 128 |
 | `VLLM_KV_CACHE_LAYOUT` | `BLNHC` | `BLHNC` |
 | `PLE_PLACEMENT` | `auto`, `ssd`, `ram` | only `auto`: the model has no N-gram table |
 | `MAMBA_CACHE_MODE` | `align` with prefix caching | none: the model has no Mamba states |
+
+The launcher follows the release of the original that each profile was compared with: `v0.3.8` for Muse and for the two profiles of Qwen4 that came with it (`nvfp4kv1x`, `nvfp4kv2x`), `v0.3.5-post8` for the others. The two `launcher.sh` differ in what they set without being told:
+
+| Without a value | `v0.3.5-post8` | `v0.3.8` |
+|---|---|---|
+| `API_ALLOWED_ORIGINS` | `["*"]` | `[]`, with `SERVICE_SCOPE=lan` `["*"]` |
+| `LONG_PREFILL_TOKEN_THRESHOLD` | 2560 with drafts and several requests, else none | 128 |
+| `PREFILL_SCHEDULE_INTERVAL` | 1: it has no such setting | 4 |
+| Prefix caching with NVFP4 KV | off | on |
 
 For Muse the port differs from the reference on purpose in two places:
 
@@ -124,7 +133,8 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `MAX_BATCHED_TOKENS` | as in the profile: the kernels are built for it | from the profile, else 2048 | option, profile |
 | `MAX_NUM_SEQS` | as in the profile: the kernels are built for it | from the profile, else 1 | option, profile |
 | `GPU_UTIL` | share of each card's memory, more than 0 and at most 1 | from the profile, else 0.90 | option, profile |
-| `LONG_PREFILL_TOKEN_THRESHOLD` | tokens of a prompt per step while other requests run or wait | as the model has it | option, profile |
+| `LONG_PREFILL_TOKEN_THRESHOLD` | tokens of a prompt per step while other requests run or wait | as the release has it | option, profile |
+| `PREFILL_SCHEDULE_INTERVAL` | while another request decodes, only every so many steps compute prompts; `1`: every step | as the release has it | option |
 | `SPECULATIVE_METHOD` | `dflash` (or `dflash2`), `none`; without drafts only `safe` | from the profile | option, profile |
 | `SPECULATIVE_TOKENS` | `7` | `7` | option, profile |
 | `SPECULATIVE_DRAFT_SAMPLE_METHOD` | `greedy` | `greedy` | option, profile |
@@ -139,9 +149,9 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `DEFAULT_CHAT_TEMPLATE_KWARGS` | JSON, for example `{"enable_thinking":false}` | none | option |
 | `ENABLE_AUTO_TOOL_CHOICE` | `1` turns tool calling on | `0` | option |
 | `TOOL_CALL_PARSER` | the model's | the model's with `ENABLE_AUTO_TOOL_CHOICE=1` | option |
-| `ENABLE_PREFIX_CACHING` | on with FP8 KV, off with NVFP4 KV; another value is refused | as the profile needs it | option |
+| `ENABLE_PREFIX_CACHING` | on, only with the profile `1x208K` for NVFP4 KV off; another value is refused | as the profile needs it | option |
 | `DISABLE_PREFIX_CACHING` | the opposite | as the profile needs it | option |
-| `MAMBA_CACHE_MODE` | Qwen4: `align` with FP8 KV; another value is refused | as the profile needs it | option |
+| `MAMBA_CACHE_MODE` | Qwen4: `align` with prefix caching; another value is refused | as the profile needs it | option |
 | `ENABLE_PROMPT_TOKENS_DETAILS` | cached tokens in the usage | `1` | option |
 | `DISABLE_LOG_STATS` | `1`: no lines with statistics in the log | `1`, in `safe` `0` | option |
 | `DASHBOARD` | `0`: without the status page at `/dashboard`; not in the reference | `1` | option |

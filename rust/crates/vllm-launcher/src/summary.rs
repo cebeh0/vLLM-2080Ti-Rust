@@ -72,12 +72,12 @@ impl Settings {
             ("KV page layout", family.kv_page_layout().into()),
             (
                 "Prefix cache",
-                on(route.has_nvfp4_kv(), "disabled", "enabled"),
+                on(route.prefix_caching, "enabled", "disabled"),
             ),
             ("PLE placement", self.placement().to_owned()),
             (
                 "Mamba cache mode",
-                on(route.has_nvfp4_kv(), "auto", "align"),
+                on(route.prefix_caching, "align", "auto"),
             ),
             ("Context tokens", route.max_model_len.to_string()),
             ("GPU util", self.gpu_util.clone()),
@@ -86,6 +86,13 @@ impl Settings {
             (
                 "Prefill threshold",
                 or(&self.long_prefill_token_threshold, "auto"),
+            ),
+            (
+                "Prefill interval",
+                format!(
+                    "{} scheduler steps",
+                    or(&self.prefill_schedule_interval, "1")
+                ),
             ),
             (
                 "Spec decode",

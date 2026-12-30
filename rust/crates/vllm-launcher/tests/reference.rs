@@ -3,8 +3,9 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! Replays the launches of `kernels-aot/golden/launcher.sh` (runs
-//! `p7-launcher` of Qwen4 and `p8-launcher` of Muse Glimmer): what the reference's launcher makes of the same options,
-//! environment, profile and cards.
+//! `p7-launcher` of Qwen4, `p8-launcher` of Muse Glimmer and `p10-launcher` of
+//! Qwen4's profiles with NVFP4 KV for 2 x 22 GB): what the reference's launcher
+//! makes of the same options, environment, profile and cards.
 //!
 //! The reference's command line is translated into the port's. Where that
 //! works, both have to agree; where it does not, the port has to refuse the
@@ -147,6 +148,23 @@ const STRICTER_MUSE: &[(&str, &str)] = &[
     ("model/qwen4", "a checkpoint of qwen4_moe"),
 ];
 
+/// Those of the profiles with NVFP4 KV for 2 x 22 GB only.
+const STRICTER_NVFP4_KV: &[(&str, &str)] = &[
+    // No effect in the reference.
+    ("set/*/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
+    ("export/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
+    ("set/*/MODEL_VARIANT/", "MODEL_VARIANT"),
+    ("export/MODEL_VARIANT/", "MODEL_VARIANT"),
+    ("unset/MODEL_VARIANT", "MODEL_VARIANT is not given"),
+    // The reference overwrites these.
+    ("set/*/MM_PROCESSOR_KWARGS/", "MM_PROCESSOR_KWARGS="),
+    ("export/MM_PROCESSOR_KWARGS/", "MM_PROCESSOR_KWARGS="),
+    ("set/*/SKIP_MM_PROFILING/", "SKIP_MM_PROFILING="),
+    ("export/SKIP_MM_PROFILING/", "SKIP_MM_PROFILING="),
+    // A checkpoint the server fails with later.
+    ("model/int4", "MODEL_DIR="),
+];
+
 /// Launches the port runs in another way than the reference, which drops the
 /// tuning of `fast` over the blanks and commas in `GPU_DEVICES`.
 const TUNED_ALL_THE_SAME: &[&str] = &["gpus/0, 1", "gpus/0,1,", "gpus-only/0, 1", "gpus-only/0,1,"];
@@ -159,18 +177,25 @@ const ON_THE_ROUTE_ALL_THE_SAME: &[&str] = &[
     "unset/QUANTIZATION",
 ];
 
-/// The golden run of the launches of a model.
-fn run_of(family: Family) -> &'static str {
-    match family {
-        Family::Qwen4 => "p7-launcher",
-        Family::Muse => "p8-launcher",
-    }
-}
+/// What v0.3.5-post8 would start without prefix caching is a profile of v0.3.8
+/// (`nvfp4kv1x`), which the port runs as that release does.
+const A_PROFILE_OF_V0_3_8: &[&str] =
+    &["set/1x/KV_CACHE_DTYPE/nvfp4", "export/KV_CACHE_DTYPE/nvfp4"];
 
-fn golden(family: Family) -> PathBuf {
+/// The other way round: with FP8 KV these are profiles the port runs as
+/// v0.3.5-post8 does.
+const PROFILES_OF_V0_3_5_POST8: &[&str] =
+    &["set/*/KV_CACHE_DTYPE/fp8", "export/KV_CACHE_DTYPE/fp8"];
+
+/// The golden runs of the launches.
+const QWEN4_RUN: &str = "p7-launcher";
+const MUSE_RUN: &str = "p8-launcher";
+const NVFP4_KV_RUN: &str = "p10-launcher";
+
+fn golden(run: &str) -> PathBuf {
     let base = std::env::var_os("RUSTPORT_GOLDEN_DIR");
     let base = base.expect("RUSTPORT_GOLDEN_DIR (run through scripts/cargo-in-reference.sh)");
-    PathBuf::from(base).join(run_of(family)).join("out")
+    PathBuf::from(base).join(run).join("out")
 }
 
 /// The recordings have the profiles under the names of v0.3.5-post8.
@@ -209,15 +234,15 @@ fn options(case: &Value) -> Result<Options, String> {
     Options::parse(texts(&case["args"]), env)
 }
 
-fn derive(case: &Value, sets: &Value, family: Family) -> Result<Settings, Vec<String>> {
+fn derive(case: &Value, sets: &Value, run: &str) -> Result<Settings, Vec<String>> {
     let options = options(case).map_err(|problem| vec![problem])?;
-    let ram = (family == Family::Qwen4).then(|| {
-        let engram: Value = serde_json::from_str(&read(family, "engram.json")).unwrap();
+    let ram = (run != MUSE_RUN).then(|| {
+        let engram: Value = serde_json::from_str(&read(run, "engram.json")).unwrap();
         engram["available"].as_u64().unwrap()
     });
     Settings::derive(
         &options,
-        &golden(family),
+        &golden(run),
         &cards(&sets[text(&case["cards"])]),
         ram,
     )
@@ -280,11 +305,7 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
     if is_muse {
         let humming =
             r#"{"linear_backend_per_quant":{"nvfp4_w4a16":"humming","nvfp4_w4a4":"humming"}}"#;
-        // The interval counts while another request decodes.
-        fixed.extend([
-            ("--kernel-config", humming),
-            ("--prefill-schedule-interval", "4"),
-        ]);
+        fixed.push(("--kernel-config", humming));
     } else {
         fixed.extend([
             ("--trust-remote-code", ""),
@@ -308,7 +329,8 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
         _ => {}
     }
     let nvfp4_kv = env.remove("VLLM_QWEN4_NVFP4_KV").is_some();
-    if nvfp4_kv {
+    let caches = !flags.contains_key("--no-enable-prefix-caching");
+    if !caches {
         fixed.push(("--no-enable-prefix-caching", ""));
     } else {
         fixed.push(("--enable-prefix-caching", ""));
@@ -351,6 +373,7 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
         ];
         own.iter().eq(route.iter().flatten())
             && route_of.has_nvfp4_kv() == nvfp4_kv
+            && route_of.prefix_caching == caches
             && route_of.family == family
     };
     let route = ROUTES.iter().find(is_it).ok_or(format!("{route:?}"))?;
@@ -380,7 +403,7 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
     }
 
     // Every other flag the server has to know.
-    const SAME: [&str; 18] = [
+    const SAME: [&str; 19] = [
         "--engram-config",
         "--host",
         "--port",
@@ -389,6 +412,7 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
         "--gpu-memory-utilization",
         "--allowed-origins",
         "--long-prefill-token-threshold",
+        "--prefill-schedule-interval",
         "--reasoning-parser",
         "--default-chat-template-kwargs",
         "--tool-call-parser",
@@ -540,28 +564,44 @@ fn matches(pattern: &str, name: &str) -> bool {
     }
 }
 
-fn read(family: Family, file: &str) -> String {
-    let path = golden(family).join(file);
+fn read(run: &str, file: &str) -> String {
+    let path = golden(run).join(file);
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 #[test]
 fn launches() {
-    replay(Family::Qwen4, STRICTER_QWEN4);
+    replay(QWEN4_RUN, STRICTER_QWEN4);
 }
 
 #[test]
 fn launches_of_muse() {
-    replay(Family::Muse, STRICTER_MUSE);
+    replay(MUSE_RUN, STRICTER_MUSE);
 }
 
-fn replay(family: Family, own: &[(&str, &str)]) {
+#[test]
+fn launches_with_nvfp4_kv() {
+    replay(NVFP4_KV_RUN, STRICTER_NVFP4_KV);
+}
+
+fn replay(run: &str, own: &[(&str, &str)]) {
+    let family = match run {
+        MUSE_RUN => Family::Muse,
+        _ => Family::Qwen4,
+    };
     let stricter_than = [STRICTER, own].concat();
-    let sets: Value = serde_json::from_str(&read(family, "cards.json")).unwrap();
+    let runs_all_the_same = match run {
+        MUSE_RUN => ON_THE_ROUTE_ALL_THE_SAME,
+        QWEN4_RUN => A_PROFILE_OF_V0_3_8,
+        _ => PROFILES_OF_V0_3_5_POST8,
+    };
+    let runs_all_the_same =
+        |name: &str| runs_all_the_same.iter().any(|pattern| matches(pattern, name));
+    let sets: Value = serde_json::from_str(&read(run, "cards.json")).unwrap();
     let (mut same, mut refused, mut stricter) = (0, 0, 0);
     let mut used = BTreeSet::new();
     let mut wrong = Vec::new();
-    let cases = read(family, "cases.jsonl");
+    let cases = read(run, "cases.jsonl");
     let cases: Vec<Value> = cases
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -569,7 +609,7 @@ fn replay(family: Family, own: &[(&str, &str)]) {
     // Every case reads the headers of the checkpoint.
     let ports: Vec<_> = std::thread::scope(|scope| {
         let parts = cases.chunks(cases.len().div_ceil(8)).map(|part| {
-            let derive = |case| derive(case, &sets, family);
+            let derive = |case| derive(case, &sets, run);
             scope.spawn(move || part.iter().map(derive).collect::<Vec<_>>())
         });
         let parts: Vec<_> = parts.collect();
@@ -585,6 +625,7 @@ fn replay(family: Family, own: &[(&str, &str)]) {
             _ => Err(text(&case["stderr"]).to_owned()),
         };
         match (port, reference) {
+            (Ok(_), Ok(_)) if run == NVFP4_KV_RUN && runs_all_the_same(name) => {}
             (Ok(port), Ok((flags_, handed_on))) => {
                 let own = flags(&port.server_args());
                 if own != flags_ {
@@ -651,10 +692,7 @@ fn replay(family: Family, own: &[(&str, &str)]) {
                     None => wrong.push(format!("{name}: the port refuses: {problems:?}")),
                 }
             }
-            (Ok(_), Err(_))
-                if family == Family::Muse
-                    && (ON_THE_ROUTE_ALL_THE_SAME.iter()).any(|pattern| matches(pattern, name)) => {
-            }
+            (Ok(_), Err(_)) if runs_all_the_same(name) => {}
             (Ok(_), Err(why)) => {
                 wrong.push(format!("{name}: the port starts, the reference: {why}"))
             }
@@ -721,7 +759,7 @@ fn summary(name: &str, port: &Settings, reference: &str) -> Vec<String> {
 /// What the recording has no case for.
 #[test]
 fn beside_the_recording() {
-    let sets: Value = serde_json::from_str(&read(Family::Qwen4, "cards.json")).unwrap();
+    let sets: Value = serde_json::from_str(&read(QWEN4_RUN, "cards.json")).unwrap();
     let model = std::env::var("RUSTPORT_MODEL_DIR").expect("RUSTPORT_MODEL_DIR");
     let draft = std::env::var("RUSTPORT_MODEL_DIR_DRAFT").expect("RUSTPORT_MODEL_DIR_DRAFT");
     let derive_on = |sets: &Value, set: &str, model: &str, more: &[&str], env: &[(&str, &str)]| {
@@ -752,7 +790,7 @@ fn beside_the_recording() {
     assert!(!settings.server_args().concat().contains("secret"));
 
     // The table is as large as the reference finds it.
-    let engram: Value = serde_json::from_str(&read(Family::Qwen4, "engram.json")).unwrap();
+    let engram: Value = serde_json::from_str(&read(QWEN4_RUN, "engram.json")).unwrap();
     let tables = engram["tables"].as_object().unwrap();
     assert_eq!(tables.len(), 2);
     for (dir, bytes) in tables {
@@ -849,7 +887,12 @@ fn beside_the_recording() {
 #[test]
 fn sums_in_fp16() {
     let of = |family: Family, model: &str, draft: &str, more: &[&str]| {
-        let sets: Value = serde_json::from_str(&read(family, "cards.json")).unwrap();
+        let run = if family == Family::Muse {
+            MUSE_RUN
+        } else {
+            QWEN4_RUN
+        };
+        let sets: Value = serde_json::from_str(&read(run, "cards.json")).unwrap();
         let dir = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
         let (model, draft) = (dir(model), dir(draft));
         let route = ROUTES.iter().find(|route| route.family == family).unwrap();
@@ -890,9 +933,9 @@ fn profiles() {
     let muse = std::env::var("RUSTPORT_MODEL_DIR_MUSE").expect("RUSTPORT_MODEL_DIR_MUSE");
     let muse_draft =
         std::env::var("RUSTPORT_MODEL_DIR_MUSE_DRAFT").expect("RUSTPORT_MODEL_DIR_MUSE_DRAFT");
-    let sets: Value = serde_json::from_str(&read(Family::Qwen4, "cards.json")).unwrap();
+    let sets: Value = serde_json::from_str(&read(QWEN4_RUN, "cards.json")).unwrap();
     let cards = cards(&sets["2ti"]);
-    let golden = golden(Family::Qwen4).join("profiles");
+    let golden = golden(QWEN4_RUN).join("profiles");
     let of_qwen4 = Some(Family::Qwen4);
     for (dir, count, family) in [
         (golden, 76, of_qwen4),
@@ -936,7 +979,12 @@ fn profiles() {
                 Err(problems) => println!("{name}: {}", problems[0].lines().next().unwrap()),
             }
         }
-        assert_eq!(found.len(), of(family).count(), "{found:?}");
+        // The recordings are of a release without the two of 2 x 22 GB.
+        let later = |route: &&Route| {
+            count == 76 && route.name.starts_with("nvfp4kv") && route.prefix_caching
+        };
+        let wanted = of(family).filter(|route| !later(route)).count();
+        assert_eq!(found.len(), wanted, "{found:?}");
     }
 }
 
@@ -1001,7 +1049,15 @@ fn setup_script() {
         assert_eq!(route.profile.strip_suffix(".env"), Some(profile));
         names.push(name);
     }
-    assert_eq!(names, ["fp8kv1x", "fp8kv2x", "fp8kv3x", "muse"]);
+    let own = [
+        "fp8kv1x",
+        "fp8kv2x",
+        "fp8kv3x",
+        "nvfp4kv1x",
+        "nvfp4kv2x",
+        "muse",
+    ];
+    assert_eq!(names, own);
 
     for model in ["qwen4", "qwen4-draft", "muse", "muse-draft"] {
         let list = std::fs::read_to_string(rust.join(format!("models/{model}.txt"))).unwrap();
@@ -1078,7 +1134,7 @@ fn routes() {
         assert_eq!(server.max_model_len, route.max_model_len);
         assert_eq!(server.max_num_batched_tokens, route.max_batched_tokens);
         assert_eq!(server.max_num_seqs, route.max_num_seqs);
-        assert_eq!(server.prefix_caching, !route.has_nvfp4_kv());
+        assert_eq!(server.prefix_caching, route.prefix_caching);
         let kv = format!("{:?}", server.kv_cache_dtype).to_lowercase();
         assert_eq!(kv, route.kv_cache_dtype);
     }

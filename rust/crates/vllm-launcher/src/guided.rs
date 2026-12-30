@@ -264,11 +264,11 @@ mod tests {
         assert!(screen.contains("nvfp4: not a DFlash2"), "{screen}");
         // INT4 needs another checkpoint.
         assert!(
-            screen.contains("5) qwen4-35b-a3b/nvfp4_w4a16/2x16G"),
+            screen.contains("7) qwen4-35b-a3b/nvfp4_w4a16/2x16G"),
             "{screen}"
         );
         assert!(!screen.contains("int4"), "{screen}");
-        assert!(!screen.contains("6) "), "{screen}");
+        assert!(!screen.contains("8) "), "{screen}");
         assert!(screen.contains("not on 2 x 2080 Ti"), "{screen}");
     }
 

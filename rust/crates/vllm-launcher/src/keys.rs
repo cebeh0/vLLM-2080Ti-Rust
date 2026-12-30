@@ -138,6 +138,7 @@ pub const KEYS: &[Key] = &[
     key("MODEL_DIR", Used).option(),
     key("SERVED_NAME", Used).option(),
     key("PER_REQUEST_SPEC_DECODE_METRICS", Used).option(),
+    key("PREFILL_SCHEDULE_INTERVAL", Used).option(),
     key("PROFILE_DIR", Used).option(),
     key("PROFILE", Used).option(),
     key("PROFILE_FILE", Used).option(),

@@ -29,7 +29,7 @@ toolchain=${RUSTPORT_TOOLCHAIN:-$HOME/rustport/toolchain}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$workspace/Cargo.toml" | head -n 1)
 out=$workspace/target/image
 # As in vllm-launcher/src/routes.rs.
-routes=(fp8kv1x fp8kv2x fp8kv3x fp8kv4x int4align nvfp4kv muse)
+routes=(fp8kv1x fp8kv2x fp8kv3x fp8kv4x nvfp4kv1x nvfp4kv2x int4align nvfp4kv muse)
 packed=("${@:2}")
 for route in "${packed[@]}"; do
     [[ " ${routes[*]} " == *" $route "* ]] || { echo "no route $route" >&2; exit 64; }

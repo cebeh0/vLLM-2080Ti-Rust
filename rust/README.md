@@ -62,7 +62,7 @@ The scripts may note that a cache and a checkpoint under `/opt/ki-server` were n
 # 2. The crates. Apart from step 1 nothing else is downloaded.
 rust/scripts/cargo-in-reference.sh fetch --locked
 
-# 3. The kernels of Qwen4's six routes, from the recipes in kernels-aot/routes. It notes that
+# 3. The kernels of Qwen4's eight routes, from the recipes in kernels-aot/routes. It notes that
 #    those of Muse Glimmer are left out: they need another reference image.
 rust/image/kernels.sh
 
@@ -139,7 +139,7 @@ The tests need the GPUs of the reference host. There is no CPU fallback. They ha
 
 ## Starting the server
 
-`rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `int4align` and `nvfp4kv` for Qwen4-35B-A3B and `muse` for Muse Glimmer 1.5 30B.
+`rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `nvfp4kv1x`, `nvfp4kv2x`, `int4align` and `nvfp4kv` for Qwen4-35B-A3B and `muse` for Muse Glimmer 1.5 30B.
 
 ```bash
 export RUSTPORT_NETWORK=host

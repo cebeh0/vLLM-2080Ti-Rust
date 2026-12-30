@@ -228,6 +228,55 @@ MUSE_VALUES = {
 }
 
 
+# The profiles with NVFP4 KV for 2 x 22 GB, which came with v0.3.8.
+NVFP4_KV = "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-{}-text-image.env"
+NVFP4_KV_PROFILES = {"1x": NVFP4_KV.format("1x1M"), "2x": NVFP4_KV.format("2x524K")}
+
+
+def nvfp4kv_cases(model, int4, draft):
+    """The launches of the two profiles with NVFP4 KV for 2 x 22 GB."""
+    result = []
+
+    def start(profile, *extra, model_dir=model, draft_dir=draft):
+        args = ["--non-interactive", "--model-dir", model_dir, "--profile", profile]
+        if draft_dir:
+            args += ["--speculative-model", draft_dir]
+        return [*args, "--gpu-devices", "0,1", "--tp-size", "2", *extra]
+
+    def add(name, args, env=None, cards="2ti"):
+        result.append({"name": name, "args": args, "env": env or {}, "cards": cards})
+
+    for short, profile in NVFP4_KV_PROFILES.items():
+        add(f"mode/{short}/default", start(profile))
+        for mode in ("safe", "normal", "fast", "aggressive", "stable", "speed", "turbo"):
+            add(f"mode/{short}/{mode}", start(profile, "--mode", mode))
+        off = ["--set", "SPECULATIVE_METHOD=", "--set", "SPECULATIVE_TOKENS="]
+        add(f"nodraft/{short}/safe", start(profile, "--mode", "safe", *off, draft_dir=None))
+        add(f"nodraft/{short}/fast", start(profile, *off, draft_dir=None))
+        add(f"nodraft/{short}/missing", start(profile, draft_dir=None))
+        add(f"env/{short}", [], {
+            "MODEL_DIR": model, "PROFILE": profile, "SPECULATIVE_MODEL": draft, "MODE": "fast",
+            "GPU_DEVICES": "0,1", "TP_SIZE": "2", "NON_INTERACTIVE": "1"})
+        for cards in ("2ti-nop2p", "2t10", "3090+2ti"):
+            add(f"cards/{short}/{cards}", start(profile), cards=cards)
+        for key, options in VALUES.items():
+            for index, value in enumerate(options):
+                shown = value if value and len(value) < 30 and "/" not in value else (
+                    f"value{index}" if value else "empty")
+                add(f"set/{short}/{key}/{shown}", start(profile, "--set", f"{key}={value}"))
+                if short == "1x":
+                    add(f"export/{key}/{shown}", start(profile), {key: value})
+    one, two = NVFP4_KV_PROFILES.values()
+    for key in VALUES:
+        add(f"unset/{key}", start(one, "--unset", key))
+    add("both/prefix", start(one, "--enable-prefix-caching", "--mamba-cache-mode", "align"))
+    add("both/no-prefix", start(one, "--disable-prefix-caching", "--enable-prefix-caching"))
+    add("both/2x-as-1x", start(two, "--max-num-seqs", "1", "--max-model-len", "1048576"))
+    add("both/tools", start(one, "--enable-auto-tool-choice", "1", "--tool-call-parser", "qwen4"))
+    add("model/int4", start(one, model_dir=int4))
+    return result
+
+
 def muse_cases(model, other, draft):
     """The launches of Muse Glimmer; `other` is a checkpoint of Qwen4."""
     result = []
@@ -472,6 +521,8 @@ def main():
     parser.add_argument("--muse", type=Path,
                         help="the profile of Muse Glimmer: its launches instead; --int4 is then "
                         "a checkpoint of Qwen4")
+    parser.add_argument("--nvfp4kv", action="store_true",
+                        help="the launches of the profiles with NVFP4 KV for 2 x 22 GB instead")
     args = parser.parse_args()
     out = args.out
 
@@ -480,7 +531,7 @@ def main():
         for profiles in (out / "profiles", args.reference / "profiles"):
             (profiles / MUSE).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(args.muse, profiles / MUSE)
-    else:
+    elif not args.nvfp4kv:
         make_inputs(args.reference, out)
 
     (out / "cards.json").write_text(json.dumps(CARDS, indent=1) + "\n")
@@ -488,7 +539,8 @@ def main():
         todo = muse_cases(str(args.model), str(args.int4), str(args.draft))
     else:
         write_engram(args, out)
-        todo = cases(str(args.model), str(args.int4), str(args.draft), str(out))
+        todo = nvfp4kv_cases(str(args.model), str(args.int4), str(args.draft))
+        todo = todo if args.nvfp4kv else cases(str(args.model), str(args.int4), str(args.draft), str(out))
     names = [case["name"] for case in todo]
     double = {name for name in names if names.count(name) > 1}
     if double:
