@@ -124,7 +124,14 @@ docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$T:/toolchain" \
     install --target /toolchain/py 'cmake>=3.26,<4'
 ```
 
-Check, with the same gates as in acceptance:
+**Without a graphics card** a part can be checked in under a minute: scripts, links, licenses, formatting, clippy and unit tests of the crates without CUDA. GitHub runs the same for every push ([`rust-port.yml`](../.github/workflows/rust-port.yml)):
+
+```bash
+python3 rust/scripts/check.py           # with Rust on this machine
+RUSTPORT_CHECK_HOST=NAME python3 rust/scripts/check.py   # the Rust part on another one, by ssh
+```
+
+**With the cards,** the same gates as in acceptance:
 
 ```bash
 rust/scripts/cargo-in-reference.sh fmt --check
@@ -257,8 +264,17 @@ The [wiki](https://github.com/cebeh0/vLLM-2080Ti-Rust/wiki) is written from [`do
 
 ```bash
 python3 rust/scripts/wiki.py check    # after every change to a document
-python3 rust/scripts/wiki.py push     # check, push HEAD to main, publish the wiki
+python3 rust/scripts/wiki.py push     # check.py --push, push HEAD to main, publish the wiki
 ```
+
+`check.py --push` also looks at the commits that `main` does not have yet: they must not name a private mail address, a home directory or an address of a local network, and `main` must not have to be overwritten.
+
+## A new version
+
+1. The section in [`CHANGELOG.md`](CHANGELOG.md) and the version in `Cargo.toml`; `check.py` wants both to agree.
+2. The foreign packages against the list of known vulnerabilities, `cargo audit`.
+3. All tests with the cards, then `main` as above.
+4. On GitHub a release with the tag `rust-v` and the version on this commit, its text is the section of the changelog. Nothing is attached: the runtime image holds NVIDIA's libraries. The original's workflow `publish-image.yml` runs on every release and has to be disabled in the Actions tab before.
 
 ## Test data
 

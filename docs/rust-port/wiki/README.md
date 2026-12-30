@@ -10,7 +10,7 @@ These files are the source of the [wiki](https://github.com/cebeh0/vLLM-2080Ti-R
 ```bash
 python3 rust/scripts/wiki.py check             # links, headings, nothing private
 python3 rust/scripts/wiki.py build /tmp/wiki   # the finished pages, to look at
-python3 rust/scripts/wiki.py push              # check, push HEAD to main, publish the wiki
+python3 rust/scripts/wiki.py push              # check.py --push, push HEAD to main, publish the wiki
 ```
 
 - **What another document says already** is included and not written again, so that a page cannot say something else than the document.

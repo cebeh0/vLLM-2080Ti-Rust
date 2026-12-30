@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: Apache-2.0
+# Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
+# based on upstream vLLM (github.com/vllm-project/vllm).
+#
+# What can be checked without a graphics card, see rust/scripts/check.py. The
+# comparisons with the original run on the test machine and not here.
+name: Rust port
+
+on:
+  push:
+    branches: [main, "rust-port/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-port-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Scripts, documents, licenses
+        run: python3 rust/scripts/check.py scripts docs origin
+      - name: Rust of the version that setup.sh installs
+        run: |
+          version=$(sed -n 's/^RUST=//p' rust/setup.sh)
+          rustup toolchain install "$version" --profile minimal --component rustfmt,clippy
+          rustup default "$version"
+      - name: Formatting, clippy, unit tests
+        if: success() || failure()
+        run: python3 rust/scripts/check.py rust

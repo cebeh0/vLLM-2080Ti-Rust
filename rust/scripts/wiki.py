@@ -7,7 +7,7 @@
   wiki.py check              checks the pages of the working copy
   wiki.py build DIR          writes the finished pages into DIR
   wiki.py publish            writes the pages of the pushed main into the wiki
-  wiki.py push               check, push HEAD to main, publish: the way to push main
+  wiki.py push               check.py --push, push HEAD to main, publish: the way to push main
 
 `publish` takes the pages from the commit that is main on GitHub, never from the
 working copy, so the wiki always says what the repository says. --dry-run shows
@@ -374,11 +374,13 @@ def edits_on_the_web(there):
 
 
 def push(args):
-    built(Tree())
     if git("status", "--porcelain"):
         raise Failed("There are changes that are not committed.")
     name, _ = remote()
-    identity()
+    # Not imported: check.py uses this file.
+    done = subprocess.run([sys.executable, Path(__file__).with_name("check.py"), "--push"], check=False)
+    if done.returncode:
+        raise Failed("Not pushed.")
     git("push", name, "HEAD:main")
     print(f"Pushed {git('rev-parse', '--short=10', 'HEAD').strip()} to main.")
     publish(args)
