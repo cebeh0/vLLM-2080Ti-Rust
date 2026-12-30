@@ -288,7 +288,7 @@ On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustor
   - **Newer versions** of the same series exist for ten packages. None of them fixes a known vulnerability, so nothing was updated.
   - **Not covered:** errors nobody has reported yet, and everything that is no Rust package, above all libtorch, NVIDIA's libraries and the system libraries in the runtime image. The check counts for this day; it has to be repeated before a release and when `Cargo.lock` changes.
   - **Repeated on 2026-12-30 for version 0.1.0,** with the database of that evening (1,712 entries): no known vulnerability, no warning, nothing withdrawn, all checksums as in the index. `Cargo.lock` holds the same 94 packages.
-- **Done on 2026-12-30:** a check on GitHub for formatting and the tests that need neither cards nor models ([`check.py`](../../rust/scripts/check.py)). It also runs before every push to `main`. On GitHub it starts working when the user turns Actions on.
+- **Done on 2026-12-30:** a check on GitHub for formatting and the tests that need neither cards nor models ([`check.py`](../../rust/scripts/check.py)). It also runs before every push to `main`. The user turned Actions on the same day.
 - **Missing, proposed:**
   1. random and damaged input for everything that reads foreign data: chat and tool parsers, JSON, image formats, the HTTP client. Until now they are compared with recordings of the reference;
   2. deliberate errors in the code that the tests have to notice, before the phase with new kernels (cargo-mutants);
@@ -297,6 +297,19 @@ On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustor
 - **Not taken over:** more crates for logging, errors and secrets, and compiler settings for speed. The server needs a twentieth of the reference's CPU time, and the cards decide the rest.
 
 Tools for 1, 2 and probably 4 are downloads and need an approval. [awesome-rust](https://github.com/rust-unofficial/awesome-rust), a list of Rust projects the user named the same day, was searched for more: the tools for this section are in it, and one project that matters for the new kernels, see above.
+
+### Version 0.1.0
+
+Prepared in the night to 2026-12-31, after the steps in [`rust/README.md`](../../rust/README.md#a-new-version). What was checked on the state that becomes the version; after the tests only the setup, two tools and documents changed:
+
+| | |
+|---|---|
+| All tests, with the cards one after another | 592 passed, none failed or left out: `vllm-sys` 93, `vllm-model` 114, `vllm-runner` 122, `vllm-server` 59, `vllm-launcher` 33, the other four crates 171 |
+| Foreign packages | no known vulnerability, see above |
+| Long chats that are compacted, several at a time | no request failed on 3×300K, 2×524K and 2×524K with NVFP4 KV ([FINDINGS-NVFP4KV](FINDINGS-NVFP4KV.md) §5). Tried because a user reported a crash in this situation, without saying whether it was the original or the port |
+| The setup with a tag | a wrong version on an old installation is refused, the way to change it works, see above |
+
+The version has no file to download. The runtime image is built on the user's machine, because it holds NVIDIA's libraries.
 
 ## Questions for approval
 

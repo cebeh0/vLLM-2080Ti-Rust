@@ -85,6 +85,17 @@ The two requests that are missing in the last two rows have a temperature and no
 
 The first six ran with the port's kernels, the default, the two T10 profiles with the original's. The routes for two to four requests with FP8 KV had 399 blocks instead of the full length. The counts say nothing about speed: prompts and answers have random lengths.
 
+**Long chats that are compacted.** The random prompts are short, at most about 9,000 tokens. `rust/parity/compaction.py` does what a coding agent does: several chats grow to a part of the context, each goes to the server once more as a whole under another system prompt, to be summarized, and goes on with the summary. Some of these requests are dropped while the prompt is read or in the middle of the answer, and sent again. In the night to 2026-12-31, four minutes per route, one chat more than the route runs at a time, through launcher and image, in `fast` with drafts and the port's kernels:
+
+| Route | Chats answered | Compactions answered | Longest prompt, tokens | dropped on purpose | failed |
+|---|---:|---:|---:|---:|---:|
+| `fp8kv3x` | 28 | 11 | 90 574 | 5 | 0 |
+| `fp8kv2x` | 22 | 7 | 151 370 | 3 | 0 |
+| `nvfp4kv2x` | 11 | 5 | 117 973 | 2 | 0 |
+| `fp8kv3x`, chats twice as long (`--fill 0.5 --seed 11`) | 27 | 6 | 168 738 | 2 | 0 |
+
+After every run the server still answered, and its log had no error. The waits are long, because a long prompt is read in small pieces while other answers go on: the first token came after at most 36, 51, 78 and 88 seconds, in the order of the table. These are waits under this load, not a benchmark, and the original was not measured beside it.
+
 ## 6. Launcher, runtime image and answers
 
 Both profiles started as shipped through the port's launcher and runtime image, with the original's kernels, and ran the part of section 4 that stays within 2 048 tokens: 32 of 32 prompts, 25 of 25 with sampling and 40 of 40 image chats bitwise equal to v0.3.8, 61 and 27 single requests equal.
