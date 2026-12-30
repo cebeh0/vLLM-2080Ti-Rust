@@ -170,6 +170,20 @@ Tried on ki-rig, piped like `curl | bash`, but for the published line with the r
 
 Not tried: a machine without Docker images (the whole 10 GB), the download of a whole checkpoint, another distribution.
 
+**Extended on 2026-12-30, at the user's wish:** on Ubuntu the setup also installs what the system lacks, from git to the driver. It shows the commands and asks first; `--install` is the yes in advance. How it behaves is in the [wiki](wiki/Installation.md#a-new-ubuntu).
+
+| Tried | Result |
+|---|---|
+| [`test_setup.py`](../../rust/scripts/test_setup.py): pretended machines, 8 tests, part of `check.py` | pass |
+| A fresh Ubuntu 26.04 in a container, piped like `curl \| bash`, with a user who needs a password for sudo; answer `n` | changes nothing |
+| The same with `y` | git, Docker 29.10.2 and the NVIDIA runtime 1.20.3 installed in half a minute, the repository fetched, and the setup goes on in the new group `docker` up to the question before the downloads |
+| A second call with `--check` | finds everything there |
+| Without a driver, `--check` | offers the driver and says that a reboot is needed |
+
+The first try found an error that the pretended machines had not: Ubuntu's own package lists mention `docker-ce` without having it, so the setup took Docker's source for known and left it out. It now asks for a version that can be installed, and a test covers it.
+
+**Not tried: the driver on a newly installed machine, with the reboot.** The container shares the kernel of the test machine and its Docker service, so starting Docker for the first time is not tried either. Ubuntu recommends driver 620 for the cards today; its installation was only simulated, and the port has not run with it.
+
 ### Later – the wiki
 
 Wished by the user on 2026-12-30: a wiki on GitHub that is brought up to date with every push. Its twelve pages are in [`wiki/`](wiki/README.md), and `rust/scripts/wiki.py` checks and publishes them together with `main`. It stays with this script and is no GitHub Action, so that no program on GitHub gets the right to write.
@@ -183,7 +197,7 @@ Wished by the user on 2026-12-30: a wiki on GitHub that is brought up to date wi
 
 Checked on the test machine the same day: the kernels of the moved recipe `fp8kv1x` came out identical (305 of 305), all tests that touch the changed code pass (server and launcher, `vllm-sys`, the draft and multi-request tests of `vllm-runner`, the four crates for the CPU), the new runtime image starts Qwen4 under its new and its old profile name and Muse Glimmer, and with `NEW_KERNELS=none` it gives the original's 8 532 tokens of the 32 short prompts bit for bit. The tests of `vllm-model` and the long ones of `vllm-runner` were not repeated, because nothing they run on has changed.
 
-**The release's two new profiles of Qwen4 are ported** the same day: NVFP4 KV cache for 2 × 22 GB, 1×1M and 2×524K ([FINDINGS-NVFP4KV.md](FINDINGS-NVFP4KV.md)). Their reference is v0.3.8; that of the other Qwen4 profiles stays v0.3.5-post8. New in the release and not in the port, as far as it concerns its models: activation steering, and for Muse Glimmer the kernels for INT4 weights, `VLLM_DFLASH_PREP_SEQ_LENS` and `VLLM_SWA_NEXT_TURN_RETENTION`.
+**The release's two new profiles of Qwen4 are ported** the same day: NVFP4 KV cache for 2 × 22 GB, 1×1M and 2×524K ([FINDINGS-NVFP4KV.md](FINDINGS-NVFP4KV.md)). Their reference is v0.3.8; that of the other Qwen4 profiles stays v0.3.5-post8. Measured at 260 W the same evening they write their answers 1.12 times as fast as the original. New in the release and not in the port, as far as it concerns its models: activation steering, and for Muse Glimmer the kernels for INT4 weights, `VLLM_DFLASH_PREP_SEQ_LENS` and `VLLM_SWA_NEXT_TURN_RETENTION`.
 
 How further releases are handled was proposed on 2026-12-28 and is not decided. Every new release of weicj's fork is looked through for what concerns the port's models: kernels, bug fixes, new models. Only that is taken over, and compared with the original again. Open is a step of its own that moves Qwen4 from v0.3.5-post8 to v0.3.8.
 

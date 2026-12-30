@@ -125,8 +125,9 @@ cards_on_bus() {
 in_docker_group() { [[ " $(id -nG "$(id -un)") " == *" docker "* ]]; }
 has_runtime_set_up() { has nvidia-ctk && grep -qs '"nvidia"' /etc/docker/daemon.json; }
 docker_is_snap() { [[ $(readlink -f "$(command -v docker)") == */snap ]]; }
-# knows PACKAGE: whether a source of packages has it already.
-knows() { apt-cache show "$1" >/dev/null 2>&1; }
+# knows PACKAGE: whether a source of packages has it already. "show" would also
+# find names that other packages only mention.
+knows() { [[ $(LC_ALL=C apt-cache policy "$1" 2>/dev/null) == *"Candidate: "[0-9]* ]]; }
 
 # What the check finds: problems are for the user to mend. What is lacking the
 # setup can install; wanted has a word for each, which plan_installation reads.

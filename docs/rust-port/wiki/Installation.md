@@ -36,7 +36,7 @@ The cards and the NVLink bridge are in, Ubuntu is installed and nothing else:
    | git and small tools | Ubuntu |
    | Docker, and your membership in the group `docker` | download.docker.com |
    | the NVIDIA runtime for Docker | nvidia.github.io |
-   | the NVIDIA driver that Ubuntu recommends for the cards | Ubuntu |
+   | the NVIDIA driver that Ubuntu recommends for the cards: 620 at the end of 2026, while the port was tested with 580 | Ubuntu |
 
 3. `sudo reboot`, for the driver.
 4. The same line again. Now it asks for the model, builds the port and starts the server.

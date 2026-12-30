@@ -33,7 +33,6 @@ cards_on_bus() { printf '%s' "$CARDS"; }
 in_docker_group() { [[ -e $MACHINE/member ]]; }
 has_runtime_set_up() { [[ -e $MACHINE/runtime ]]; }
 docker_is_snap() { [[ -e $MACHINE/snap ]]; }
-knows() { [[ -e $MACHINE/sources ]]; }
 has_terminal() { [[ -n $ANSWER ]]; }
 ask() { if (( yes )); then printf '%s' "$2"; else printf '%s' "$ANSWER"; fi; }
 main "$@"
@@ -90,12 +89,18 @@ chmod +x "${@: -1}/rust/setup.sh"
 """,
     "sg": r"""printf 'sg %s %s\n' "$1" "$2" >>"$MACHINE/calls"; exec sh -c "$3" """,
     "uname": r"""if [[ $1 == -sm ]]; then echo Linux x86_64; else echo 7.0.0; fi""",
+    # Without Docker's source Ubuntu's docker.io still mentions docker-ce.
+    "apt-cache": r"""
+[[ $1 == policy ]] || exit 0
+if [[ -e $MACHINE/sources ]]; then version=5:29.10.1; else version='(none)'; fi
+printf '%s:\n  Installed: (none)\n  Candidate: %s\n  Version table:\n' "$2" "$version"
+""",
     "curl": "echo a key",
     "gpg": "",
     "nvidia-ctk": "",
     "ubuntu-drivers": "",
 }
-NEW = {"sudo", "uname", "curl", "sg"}
+NEW = {"sudo", "uname", "apt-cache", "curl", "sg"}
 WITH_DOCKER = NEW | {"git", "gpg", "nvidia-smi", "docker"}
 COMPLETE = WITH_DOCKER | {"nvidia-ctk"}
 
