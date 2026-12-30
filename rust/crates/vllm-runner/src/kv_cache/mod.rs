@@ -139,7 +139,13 @@ pub enum KvPlan {
     /// no memory beyond that, so no count depends on free memory. The
     /// pools need no padding: no layer of the model sets a block-stride
     /// alignment.
-    Compact,
+    Compact {
+        /// With prefix caching: one block more in the pool of every group
+        /// with states or a sliding window, so that the state at the end of
+        /// a prompt stays cached while the answer moves on. Left out if the
+        /// memory does not suffice ([`KvLayout::compact_plan`]).
+        spare_states: bool,
+    },
 }
 
 /// Where a group's pool lies in the buffer.
@@ -377,17 +383,23 @@ impl KvLayout {
                 };
                 Ok(vec![pool; n])
             }
-            KvPlan::Compact => {
+            KvPlan::Compact { spare_states } => {
                 if self.dcp_size > 1 {
-                    // The compact plan serves the NVFP4-KV route only, which
-                    // runs without DCP.
+                    // The compact plan serves the NVFP4-KV routes only, which
+                    // run without DCP.
                     return Err(Error::new("the compact QSA plan with DCP"));
                 }
                 let history = self.group_of(GroupRole::QsaMain)?;
                 let mut pools = vec![None; n];
                 let mut offset = 0;
                 for g in (0..n).filter(|&g| g != history).chain([history]) {
-                    let blocks = 1 + self.max_num_seqs * self.max_blocks_per_request(g);
+                    let is_state = matches!(
+                        self.groups[g],
+                        GroupRole::Gdn | GroupRole::Ple | GroupRole::Window | GroupRole::Draft
+                    );
+                    let blocks = 1
+                        + self.max_num_seqs * self.max_blocks_per_request(g)
+                        + usize::from(spare_states && is_state);
                     let page_bytes = self.group_bytes[g];
                     pools[g] = Some(GroupPool {
                         base: offset,
@@ -412,18 +424,26 @@ impl KvLayout {
         Ok(total)
     }
 
-    /// Fails if the compact plan needs more than the `budget` bytes the KV
-    /// cache may take (`_get_compact_qsa_configs`).
-    pub fn check_compact_budget(&self, budget: i64) -> Result<()> {
-        let required = Self::pool_bytes(&self.pools(KvPlan::Compact)?)?;
-        if required > budget {
-            return Err(Error::new(format!(
-                "compact QSA KV requires {required} bytes for {} full sequences, budget \
-                 {budget} bytes",
-                self.max_num_seqs
-            )));
+    /// The compact plan for the `budget` bytes the KV cache may take
+    /// (`_get_compact_qsa_configs`): with prefix caching with spare states if
+    /// they fit. An error if the requests do not.
+    pub fn compact_plan(&self, budget: i64) -> Result<KvPlan> {
+        let mut required = 0;
+        for spare_states in [true, false] {
+            if spare_states && !self.prefix_caching {
+                continue;
+            }
+            let plan = KvPlan::Compact { spare_states };
+            required = Self::pool_bytes(&self.pools(plan)?)?;
+            if required <= budget {
+                return Ok(plan);
+            }
         }
-        Ok(())
+        Err(Error::new(format!(
+            "compact QSA KV requires {required} bytes for {} full sequences, budget \
+             {budget} bytes",
+            self.max_num_seqs
+        )))
     }
 
     /// The blocks a request of `max_model_len` tokens needs, over all
@@ -440,7 +460,7 @@ impl KvLayout {
     pub fn capacity_tokens(&self, plan: KvPlan) -> Result<i64> {
         let requests = match plan {
             KvPlan::Shared { num_blocks } => num_blocks as f64 / self.blocks_per_request() as f64,
-            KvPlan::Compact => (self.pools(plan)?.iter().enumerate())
+            KvPlan::Compact { .. } => (self.pools(plan)?.iter().enumerate())
                 .map(|(g, pool)| (pool.blocks - 1) as f64 / self.max_blocks_per_request(g) as f64)
                 .fold(f64::INFINITY, f64::min),
         };
@@ -686,7 +706,7 @@ impl KvCache {
                 layout.page_bytes,
                 &layout.zero_segments()?,
             )?),
-            KvPlan::Compact => Zeroers::PerGroup(
+            KvPlan::Compact { .. } => Zeroers::PerGroup(
                 pools
                     .iter()
                     .zip(layout.group_zero_segments()?)
@@ -733,7 +753,7 @@ impl KvCache {
     pub fn block_pools(&self) -> Result<BlockPools> {
         match self.plan {
             KvPlan::Shared { num_blocks } => BlockPools::shared(self.pools.len(), num_blocks),
-            KvPlan::Compact => {
+            KvPlan::Compact { .. } => {
                 BlockPools::per_group(&self.pools.iter().map(|p| p.blocks).collect::<Vec<_>>())
             }
         }

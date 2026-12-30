@@ -74,7 +74,7 @@ pub struct Route {
     pub flashinfer_sampler: bool,
     /// `MAX_NUM_SEQS` of the profile (1 if it has none).
     pub max_num_seqs: usize,
-    /// Prefix caching, as the launcher sets it for FP8 KV; with Qwen4 with
+    /// Prefix caching, as the launcher sets it; with Qwen4 with
     /// `mamba_cache_mode=align`.
     pub prefix_caching: bool,
     /// Whether the mode runs full CUDA graphs (`fast` and `aggressive`,
@@ -136,7 +136,9 @@ pub const NVFP4_KV: Route = Route {
     name: "nvfp4kv",
     family: ModelFamily::Qwen4,
     kv_cache_dtype: KvCacheDtype::Nvfp4,
-    kv_plan: KvPlan::Compact,
+    kv_plan: KvPlan::Compact {
+        spare_states: false,
+    },
     max_model_len: 208_896,
     max_num_batched_tokens: 2048,
     dcp_size: 1,
@@ -147,6 +149,28 @@ pub const NVFP4_KV: Route = Route {
     broken_graphs: false,
     sm75_tuning: false,
     ngram_rows: NgramRows::File,
+};
+
+/// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image`: NVFP4
+/// KV over the whole context, with the settings of [`NVFP4_KV`] but larger
+/// steps and prefix caching in mode `align`, which weicj's launcher turns on
+/// with NVFP4 KV since v0.3.8 (the release the profile came with).
+pub const NVFP4_KV_1X: Route = Route {
+    name: "nvfp4kv1x",
+    kv_plan: KvPlan::Compact { spare_states: true },
+    max_model_len: 1_048_576,
+    max_num_batched_tokens: 4096,
+    prefix_caching: true,
+    ..NVFP4_KV
+};
+
+/// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image`: as
+/// [`NVFP4_KV_1X`] with up to two requests of 524,288 tokens.
+pub const NVFP4_KV_2X: Route = Route {
+    name: "nvfp4kv2x",
+    max_model_len: 524_288,
+    max_num_seqs: 2,
+    ..NVFP4_KV_1X
 };
 
 /// `qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image` on
@@ -294,8 +318,19 @@ pub const MUSE: Route = Route {
     ngram_rows: NgramRows::File,
 };
 
-pub const ROUTES: [Route; 10] = [
-    FP8_KV, NVFP4_KV, INT4, SIM_TP4, FP8_KV_4X, FP8_KV_3X, FP8_KV_2X, FP8_KV_1X, INT4_ALIGN, MUSE,
+pub const ROUTES: [Route; 12] = [
+    FP8_KV,
+    NVFP4_KV,
+    INT4,
+    SIM_TP4,
+    FP8_KV_4X,
+    FP8_KV_3X,
+    FP8_KV_2X,
+    FP8_KV_1X,
+    INT4_ALIGN,
+    NVFP4_KV_1X,
+    NVFP4_KV_2X,
+    MUSE,
 ];
 
 /// The steps the engine has in flight at once (`max_concurrent_batches` with
@@ -413,6 +448,8 @@ mod tests {
     fn routes_are_found_by_their_parity_name() {
         assert_eq!(Route::named("fp8kv").unwrap(), FP8_KV);
         assert_eq!(Route::named("nvfp4kv").unwrap(), NVFP4_KV);
+        assert_eq!(Route::named("nvfp4kv1x").unwrap(), NVFP4_KV_1X);
+        assert_eq!(Route::named("nvfp4kv2x").unwrap(), NVFP4_KV_2X);
         assert_eq!(Route::named("fp8kv1x").unwrap(), FP8_KV_1X);
         assert_eq!(Route::named("int4align").unwrap(), INT4_ALIGN);
         assert_eq!(Route::named("int4").unwrap(), INT4);
@@ -451,7 +488,9 @@ mod tests {
             // The combinations with a recipe: every mode with FP8 KV, `safe`
             // and `fast` with NVFP4 KV.
             assert!(INT4_ALIGN.in_mode(mode, true).is_ok());
-            assert_eq!(NVFP4_KV.in_mode(mode, true).is_ok(), mode == Mode::Fast);
+            for route in [NVFP4_KV, NVFP4_KV_1X, NVFP4_KV_2X] {
+                assert_eq!(route.in_mode(mode, true).is_ok(), mode == Mode::Fast);
+            }
             // The reference's launcher starts Muse alike in these modes.
             let muse = MUSE.in_mode(mode, true).unwrap();
             let sets = (muse.full_graphs, muse.broken_graphs, muse.sm75_tuning);
@@ -470,6 +509,7 @@ mod tests {
             }
         }
         assert_eq!(FP8_KV_2X.long_prefill_token_threshold(true, 2), 2560);
+        assert_eq!(NVFP4_KV_2X.long_prefill_token_threshold(true, 2), 2560);
         assert_eq!(FP8_KV_4X.long_prefill_token_threshold(true, 3), 2560);
         assert_eq!(FP8_KV_4X.long_prefill_token_threshold(true, 4), 512);
     }

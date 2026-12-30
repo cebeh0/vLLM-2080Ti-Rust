@@ -152,7 +152,7 @@ fn serve(
             format!("{num_blocks} blocks of {} bytes", layout.page_bytes)
         }
         // Sized for full sequences, and checked against the memory.
-        KvPlan::Compact => {
+        KvPlan::Compact { .. } => {
             let pools = layout.pools(sizing.plan)?;
             let counts: Vec<usize> = pools.iter().map(|p| p.blocks).collect();
             let bytes = KvLayout::pool_bytes(&pools)?;
@@ -269,7 +269,7 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
             DraftSetup::open(&draft.model_dir, num_tokens)
         })
         .transpose()?;
-    let setup = RankSetup {
+    let mut setup = RankSetup {
         files: &args.files,
         ckpt: &ckpt,
         config: &config,
@@ -291,8 +291,9 @@ fn run_group(args: &ServerArgs, group: &ProcessGroup) -> Result<()> {
                 .map_err(|_| Error::new(format!("a KV cache of {bytes} bytes")))?;
             KvBlockCount::Fixed(aot_block_count(blocks))
         }
-        (KvMemory::Bytes(bytes), KvPlan::Compact) => {
-            layout.check_compact_budget(i64::try_from(bytes).unwrap_or(i64::MAX))?;
+        (KvMemory::Bytes(bytes), KvPlan::Compact { .. }) => {
+            let budget = i64::try_from(bytes).unwrap_or(i64::MAX);
+            setup.route.kv_plan = layout.compact_plan(budget)?;
             KvBlockCount::Route
         }
     };

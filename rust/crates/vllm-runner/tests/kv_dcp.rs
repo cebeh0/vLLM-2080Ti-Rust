@@ -317,7 +317,7 @@ fn compressed_pages_match_the_simulated_server() {
         assert_eq!(pages.table(&[5, 0]).unwrap(), [500, 501, 0, 1]);
         let num_blocks = match SIM_TP4.kv_plan {
             KvPlan::Shared { num_blocks } => num_blocks as i64,
-            KvPlan::Compact => unreachable!("route simtp4 has one pool"),
+            KvPlan::Compact { .. } => unreachable!("route simtp4 has one pool"),
         };
         assert_eq!(pages.num_pages(num_blocks), (num_blocks - 1) * 100 + 2);
     }
@@ -357,7 +357,10 @@ fn dcp_is_refused_where_the_reference_refuses_it() {
     assert!(new(4, 1, KvCacheDtype::Nvfp4).is_ok());
     // The compact plan without DCP only.
     let layout = new(4, 2, KvCacheDtype::Fp8).unwrap();
-    assert!(layout.pools(KvPlan::Compact).is_err());
+    let compact = KvPlan::Compact {
+        spare_states: false,
+    };
+    assert!(layout.pools(compact).is_err());
     let needed = layout.blocks_per_request() + 1;
     assert!(layout.pools(KvPlan::Shared { num_blocks: needed }).is_ok());
 }

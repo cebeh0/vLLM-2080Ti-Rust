@@ -102,7 +102,9 @@ const ALONE: DraftTape = DraftTape {
 const ALONE_NVFP4: DraftTape = DraftTape {
     tape: "p6-b6-tape-nvfp4kv",
     route: NVFP4_KV,
-    plan: KvPlan::Compact,
+    plan: KvPlan::Compact {
+        spare_states: false,
+    },
     max_num_reqs: 1,
     scenarios: &["draft-alone"],
     without_drafts: 2,

@@ -171,7 +171,7 @@ pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig
     };
     let (num_blocks, num_blocks_per_group) = match plan {
         KvPlan::Shared { num_blocks } => (num_blocks, None),
-        KvPlan::Compact => {
+        KvPlan::Compact { .. } => {
             let blocks: Vec<usize> = layout.pools(plan)?.iter().map(|p| p.blocks).collect();
             (
                 blocks.iter().sum::<usize>() + 1 - blocks.len(),

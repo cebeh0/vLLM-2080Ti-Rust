@@ -28,7 +28,8 @@ use vllm_runner::kv_cache::{
     DraftKv, GroupRole, KvLayout, KvPlan, KvSettings, MixerPlacement, SpecKv,
 };
 use vllm_runner::route::{
-    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, NVFP4_KV,
+    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, NVFP4_KV, NVFP4_KV_1X,
+    NVFP4_KV_2X,
 };
 
 const RUN: &str = "p6-kv-manager";
@@ -45,6 +46,12 @@ const ROUTES: [(&str, Route); 10] = [
     ("2x208K-nvfp4kv", NVFP4_KV),
     ("1x1M-batch9216", FP8_KV_1X),
     ("1x1M-batch23040", FP8_KV_1X),
+];
+/// NVFP4 KV with prefix caching: a pool per group with spare states.
+const POOL_CACHE_RUN: &str = "p10-kv-manager";
+const POOL_CACHE_ROUTES: [(&str, Route); 2] = [
+    ("1x1M-nvfp4kv", NVFP4_KV_1X),
+    ("2x524K-nvfp4kv", NVFP4_KV_2X),
 ];
 const MUSE_RUN: &str = "p8-kv-manager";
 const MUSE_TARGET_LAYERS: usize = 52;
@@ -169,7 +176,7 @@ fn check_tensors(name: &str, layout: &KvLayout, plan: &Value, kv_plan: KvPlan) {
             let g = group_of(layer);
             let pool = pools[g];
             assert_eq!(pool.page_bytes, int(&t["block_stride"]), "{what}: page");
-            if kv_plan == KvPlan::Compact {
+            if matches!(kv_plan, KvPlan::Compact { .. }) {
                 assert_eq!(
                     pool.blocks,
                     usize_of(&t["group_num_blocks"]),
@@ -227,10 +234,12 @@ fn check_scheduler_config(name: &str, layout: &KvLayout, cfg: &Value, kv_plan: K
             "{name}: group {i}"
         );
         if settings.enable_caching {
-            // The groups the coordinator looks up together.
+            // The groups the coordinator looks up together, with pools of
+            // their own each by itself.
             for (j, (g2, r2)) in kv.groups.iter().zip(&ref_kv.groups).enumerate() {
+                let same_pool = i == j || kv.num_blocks_per_group.is_none();
                 assert_eq!(
-                    g.spec == g2.spec,
+                    g.spec == g2.spec && same_pool,
                     r.spec == r2.spec,
                     "{name}: groups {i} and {j} looked up together"
                 );
@@ -244,8 +253,10 @@ fn check_scheduler_config(name: &str, layout: &KvLayout, cfg: &Value, kv_plan: K
 fn layout_with_a_draft_matches_the_reference_planner() {
     let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     assert_eq!(config.qwen4().unwrap().layer_types.len(), TARGET_LAYERS);
-    for (name, route) in ROUTES {
-        let cfg = read_json(&golden_dir(RUN).join(name).join("config.json"));
+    let pool_cache = POOL_CACHE_ROUTES.map(|(name, route)| (POOL_CACHE_RUN, name, route));
+    let routes = ROUTES.map(|(name, route)| (RUN, name, route));
+    for (run, name, route) in routes.into_iter().chain(pool_cache) {
+        let cfg = read_json(&golden_dir(run).join(name).join("config.json"));
         let plan = &cfg["plan"];
         let settings = settings(&route, &cfg);
         assert_eq!(settings.max_model_len, int(&cfg["max_model_len"]), "{name}");
@@ -270,14 +281,14 @@ fn layout_with_a_draft_matches_the_reference_planner() {
         check_groups(name, &layout, plan);
         let counts = group_counts(&cfg);
         let kv_plan = match &counts {
-            Some(_) => KvPlan::Compact,
+            Some(_) => route.kv_plan,
             None => KvPlan::Shared {
                 num_blocks: usize_of(&cfg["num_blocks"]),
             },
         };
         assert_eq!(
             counts.is_some(),
-            route.kv_plan == KvPlan::Compact,
+            matches!(route.kv_plan, KvPlan::Compact { .. }),
             "{name}: plan"
         );
         if let Some(counts) = counts {
@@ -422,7 +433,7 @@ fn capacity_is_what_the_reference_logs() {
         assert_eq!(own, tokens, "{name}: {num_blocks} blocks");
     }
     let compact = layout_of("1x208K-nvfp4kv");
-    assert_eq!(compact.capacity_tokens(KvPlan::Compact).unwrap(), 208_896);
+    assert_eq!(compact.capacity_tokens(NVFP4_KV.kv_plan).unwrap(), 208_896);
 
     for (name, needed) in [("2x524K", 542), ("3x300K", 522), ("4x262K", 628)] {
         let layout = layout_of(name);
@@ -436,6 +447,44 @@ fn capacity_is_what_the_reference_logs() {
     alone
         .check_concurrency(KvPlan::Shared { num_blocks: 100 })
         .unwrap();
+}
+
+/// The bytes and tokens are those of weicj's v0.3.8 on 2 x 2080 Ti 22 GB
+/// ("Compact QSA KV backing", "GPU KV cache size").
+#[test]
+fn spare_states_are_left_out_when_they_do_not_fit() {
+    let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
+    for ((name, route), bytes) in POOL_CACHE_ROUTES
+        .into_iter()
+        .zip([4_155_819_648, 4_520_364_480])
+    {
+        let cfg = read_json(&golden_dir(POOL_CACHE_RUN).join(name).join("config.json"));
+        let settings = settings(&route, &cfg);
+        let layout = KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings).unwrap();
+        let (spare, tight) = (
+            KvPlan::Compact { spare_states: true },
+            KvPlan::Compact {
+                spare_states: false,
+            },
+        );
+        let of = |plan| KvLayout::pool_bytes(&layout.pools(plan).unwrap()).unwrap();
+        assert_eq!(of(spare), bytes, "{name}");
+        for plan in [spare, tight] {
+            assert_eq!(layout.capacity_tokens(plan).unwrap(), 1_048_576, "{name}");
+            layout.check_concurrency(plan).unwrap();
+            assert_eq!(layout.compact_plan(of(plan)).unwrap(), plan, "{name}");
+        }
+        assert_eq!(layout.compact_plan(of(spare) - 1).unwrap(), tight, "{name}");
+        let refused = layout.compact_plan(of(tight) - 1).unwrap_err().to_string();
+        assert!(refused.contains("full sequences"), "{refused}");
+        // Without prefix caching there is nothing to keep.
+        let settings = KvSettings {
+            prefix_caching: false,
+            ..settings
+        };
+        let layout = KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings).unwrap();
+        assert_eq!(layout.compact_plan(i64::MAX).unwrap(), tight, "{name}");
+    }
 }
 
 #[test]

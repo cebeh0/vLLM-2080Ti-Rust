@@ -124,7 +124,7 @@ fn parse_args() -> Result<Args> {
     if let Some(n) = num_blocks {
         match route.kv_plan {
             KvPlan::Shared { .. } => route.kv_plan = KvPlan::Shared { num_blocks: n },
-            KvPlan::Compact => {
+            KvPlan::Compact { .. } => {
                 return Err(Error::new(format!(
                     "--num-blocks: route {} sizes a pool per group",
                     route.name

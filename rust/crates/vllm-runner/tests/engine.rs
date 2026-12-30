@@ -1464,7 +1464,9 @@ fn measured_blocks(name: &str, what: Profiled) {
                 let theirs = match route.kv_plan {
                     _ if with_draft => with_drafts,
                     KvPlan::Shared { num_blocks } => num_blocks,
-                    KvPlan::Compact => return Err(Error::new("a route without a shared pool")),
+                    KvPlan::Compact { .. } => {
+                        return Err(Error::new("a route without a shared pool"))
+                    }
                 };
                 assert_eq!(runner.kv_cache().plan(), sizing.plan);
                 if let Some(p) = &sizing.profile {

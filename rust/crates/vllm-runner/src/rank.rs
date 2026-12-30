@@ -549,10 +549,9 @@ impl RankSetup<'_> {
                     KvPlan::Shared { .. } => KvPlan::Shared {
                         num_blocks: aot_block_count(least(profile.num_blocks as u64)? as usize),
                     },
-                    KvPlan::Compact => {
+                    KvPlan::Compact { .. } => {
                         let budget = least(profile.available.max(0).unsigned_abs())?;
-                        layout.check_compact_budget(i64::try_from(budget).unwrap_or(i64::MAX))?;
-                        plan
+                        layout.compact_plan(i64::try_from(budget).unwrap_or(i64::MAX))?
                     }
                 };
                 (plan, Some(profile))
@@ -681,7 +680,7 @@ fn measure_kv_blocks(
             let blocks = profile_run_blocks(inputs.config, inputs.layout)?;
             KvCache::for_profile_run(rt, layout, blocks)?
         }
-        KvPlan::Compact => KvCache::new(rt, layout, inputs.plan)?,
+        KvPlan::Compact { .. } => KvCache::new(rt, layout, inputs.plan)?,
     };
     let profile_kv = kv.bytes();
     let (peak, graphs, captured) = {
