@@ -43,7 +43,7 @@ The cards and the NVLink bridge are in, Ubuntu is installed and nothing else:
 
 With the driver already there, no reboot is needed and the setup goes on at once.
 
-**Good to know before the `y`:** whoever is in the group `docker` can do everything on the machine that root can. If only the NVIDIA runtime is missing, Docker is restarted, which stops the containers that run. The setup removes no packages: if one is in the way of Docker's, it stops ([Troubleshooting](Troubleshooting.md#the-setup-stops)).
+**Good to know before the `y`:** whoever is in the group `docker` can do everything on the machine that root can. If only the NVIDIA runtime is missing, Docker is restarted, which stops the containers that run. The setup removes no packages, except that a new driver replaces an old one: if a package is in the way of Docker's, it stops ([Troubleshooting](Troubleshooting.md#the-setup-stops)).
 
 On other systems the setup installs nothing and says what to do. The instructions are those of [Docker](https://docs.docker.com/engine/install/) and [NVIDIA](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html).
 
