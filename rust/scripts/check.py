@@ -8,7 +8,8 @@
   check.py scripts docs      only these parts
   check.py --push            all parts, and the commits that main does not have yet
 
-  scripts  the shell scripts parse, the Python files compile
+  scripts  the shell scripts parse, the Python files compile, and the setup deals
+           with machines that lack something (test_setup.py)
   docs     the pages of the wiki, and every link between the port's documents
   origin   a license line in every source file, a note next to generated ones,
            and the version of Cargo.toml in the changelog
@@ -78,6 +79,17 @@ def scripts(tree):
             compile(tree.read(name), name, "exec", dont_inherit=True)
         except SyntaxError as why:
             problems.append(f"{name}:{why.lineno}: {why.msg}")
+    tests = "rust/scripts/test_setup.py"
+    done = subprocess.run(
+        [sys.executable, "-X", "utf8", tests],
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        check=False,
+    )
+    if done.returncode:
+        print(done.stdout.decode("utf-8", "replace"))
+        problems.append(f"{tests}: failed, see above")
     return problems
 
 

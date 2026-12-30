@@ -12,8 +12,9 @@
 # rust/README.md: checks the machine, asks for the model, fetches what is
 # missing, builds the kernels, the runtime image and the launcher, and starts
 # the server. What is there already is left alone, so a run that was stopped
-# goes on where it was. It uses no sudo; for what the system lacks it names the
-# command. Everything it downloads has a fixed version and a checksum.
+# goes on where it was. What the system itself lacks, from git to the driver, it
+# installs on Ubuntu, with sudo, but only after it has shown the commands and got
+# a yes. Everything else it downloads has a fixed version and a checksum.
 #
 # The runtime image it builds holds NVIDIA's CUDA libraries: it is for this
 # machine, do not publish it.
@@ -24,13 +25,16 @@ usage() {
 usage: setup.sh [OPTION...]
 
   --check            only checks the machine, changes nothing
+  --install          installs what the system lacks (driver, Docker, NVIDIA runtime, git) without
+                     asking first; needs sudo, and works on Ubuntu only
   --model NAME       qwen4 (Qwen4-35B-A3B) or muse (Muse Glimmer 1.5 30B); asks without it
   --route NAME       the profile: fp8kv1x (default), fp8kv2x, fp8kv3x, nvfp4kv1x or nvfp4kv2x for
                      qwen4, muse for muse
   --model-dir DIR    the checkpoint; without it the setup asks, or downloads it
   --draft-dir DIR    the DFlash2 draft model, likewise
   --home DIR         where everything goes (default: ~/rustport)
-  --yes              asks nothing: takes the defaults and downloads what is missing
+  --yes              asks nothing: takes the defaults and downloads what is missing, but installs
+                     nothing into the system without --install
   --no-start         builds everything, but does not start the server
 EOF
 }
@@ -51,6 +55,7 @@ RUSTUP_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
 CMAKE='cmake==3.31.10 --hash=sha256:2f766bb46367e5e0559fa33184653754bce044583a06014dcaebf8e6dff8a1f1'
 # CUDA 13.0 needs it.
 DRIVER=580
+TOOLKIT=https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html
 
 say() { printf '%s\n' "$*"; }
 die() {
@@ -96,29 +101,76 @@ device_of() {
     df -PB1G "$at" | awk 'NR == 2 { print $1 }'
 }
 has_image() { docker image inspect "$1" >/dev/null 2>&1; }
+has_terminal() { { : >/dev/tty; } 2>/dev/null; }
+open_log() {
+    [[ -z $log ]] || return 0
+    mkdir -p "$home/log"
+    log=$home/log/setup-$(date +%Y%m%d-%H%M%S).log
+    : >"$log"
+}
 
-problems=()
-# problem WHAT HOW: something the user has to mend.
+# The machine as it is. rust/scripts/test_setup.py puts others in its place.
+has() { command -v "$1" >/dev/null; }
+# ubuntu: the name of this Ubuntu in the package sources. Empty on other systems,
+# and under WSL, where the driver belongs to Windows.
+ubuntu() { (. /etc/os-release && [[ $ID == ubuntu && $(uname -r) != *icrosoft* ]] && printf '%s' "$VERSION_CODENAME") 2>/dev/null || true; }
+# cards_on_bus: how many 2080 Ti there are, also without a driver.
+cards_on_bus() {
+    local device count=0
+    for device in /sys/bus/pci/devices/*; do
+        if [[ $(cat "$device/vendor" "$device/device" 2>/dev/null) == 0x10de$'\n'0x1e0[47] ]]; then count=$((count + 1)); fi
+    done
+    printf '%s' "$count"
+}
+in_docker_group() { [[ " $(id -nG "$(id -un)") " == *" docker "* ]]; }
+has_runtime_set_up() { has nvidia-ctk && grep -qs '"nvidia"' /etc/docker/daemon.json; }
+docker_is_snap() { [[ $(readlink -f "$(command -v docker)") == */snap ]]; }
+# knows PACKAGE: whether a source of packages has it already.
+knows() { apt-cache show "$1" >/dev/null 2>&1; }
+
+# What the check finds: problems are for the user to mend. What is lacking the
+# setup can install; wanted has a word for each, which plan_installation reads.
+problems=() lacking=() wanted=' '
+# problem WHAT HOW
 problem() { problems+=("$1"$'\n'"    $2"); }
+# lack WORD WHAT HOW: it is a problem where the setup cannot install it.
+lack() {
+    if [[ -n $codename ]]; then
+        lacking+=("$2")
+        wanted+="$1 "
+    else
+        problem "$2" "$3"
+    fi
+}
+wants() { [[ $wanted == *" $1 "* ]]; }
 
 check_machine() {
-    local tool
+    local tool package
+    problems=() lacking=() wanted=' ' regroup=0
+    codename=$(ubuntu)
     [[ $(uname -sm) == "Linux x86_64" ]] || problem "This is $(uname -sm)." "The port runs on Linux on x86_64 only."
-    for tool in curl git tar sha256sum awk; do
-        command -v "$tool" >/dev/null || problem "$tool is missing." "sudo apt install $tool, or your distribution's command"
+    for tool in curl git tar sha256sum:coreutils awk:mawk; do
+        package=${tool#*:} tool=${tool%:*}
+        has "$tool" || lack "package:$package" "$tool is missing." "sudo apt install $package, or your distribution's command"
     done
     check_cards
     check_docker
 }
 
 check_cards() {
-    if ! command -v nvidia-smi >/dev/null; then
-        problem "nvidia-smi is missing, so there is no NVIDIA driver." "Install driver $DRIVER or later; on Ubuntu: sudo ubuntu-drivers install"
+    if ! has nvidia-smi; then
+        local found
+        found=$(cards_on_bus)
+        if (( found < 2 )); then
+            problem "Two RTX 2080 Ti with 22 GB each are needed, here are $found." "The port runs on nothing else."
+        else
+            lack driver "There is no NVIDIA driver." "Install driver $DRIVER or later."
+        fi
         return
     fi
     local list index name memory version driver=
     if ! list=$(nvidia-smi --query-gpu=index,name,memory.total,driver_version --format=csv,noheader,nounits 2>&1); then
-        problem "nvidia-smi fails: $(head -n 1 <<<"$list")" "The driver does not reach the cards. After an update of the driver a reboot helps."
+        problem "nvidia-smi fails: $(head -n 1 <<<"$list")" "The driver does not reach the cards. After it was installed or updated it needs a reboot: sudo reboot"
         return
     fi
     cards=()
@@ -134,7 +186,7 @@ check_cards() {
     fi
     cards=("${cards[@]:0:2}")
     say "  cards ${cards[0]} and ${cards[1]}, driver $driver"
-    (( ${driver%%.*} >= DRIVER )) || problem "The driver $driver is too old." "CUDA 13.0 needs $DRIVER or later; on Ubuntu: sudo ubuntu-drivers install"
+    (( ${driver%%.*} >= DRIVER )) || lack driver "The driver $driver is too old, CUDA 13.0 needs $DRIVER or later." "Update the driver."
     local way peer
     for way in r w; do
         # The row of the first card, the column of the second one.
@@ -146,22 +198,32 @@ check_cards() {
 }
 
 check_docker() {
-    if ! command -v docker >/dev/null; then
-        problem "Docker is missing." "https://docs.docker.com/engine/install/"
-        return
-    fi
     local said
-    if ! said=$(docker info --format '{{json .Runtimes}}' 2>&1); then
-        if [[ $said == *"permission denied"* ]]; then
-            problem "You may not use Docker." "sudo usermod -aG docker $(id -un), then log in again"
+    if ! has docker; then
+        lack docker "Docker is missing." "https://docs.docker.com/engine/install/"
+    elif said=$(docker info --format '{{json .Runtimes}}' 2>&1); then
+        say "  Docker $(docker version --format '{{.Server.Version}}')"
+        [[ $said != *'"nvidia"'* ]] || return 0
+    else
+        if [[ $said != *"permission denied"* ]]; then
+            lack service "Docker does not answer: $(tail -n 1 <<<"$said")" "sudo systemctl start docker"
+        elif ! in_docker_group; then
+            lack group "You may not use Docker." "sudo usermod -aG docker $(id -un), then log in again"
+        elif has sg && [[ -z ${RUSTPORT_REGROUPED:-} ]]; then
+            regroup=1
         else
-            problem "Docker does not answer: $(tail -n 1 <<<"$said")" "sudo systemctl start docker"
+            problem "You are in the group docker, but this session is not yet." "Log in again."
         fi
+        # Without an answer only the files tell.
+        ! has_runtime_set_up || return 0
+    fi
+    if has docker && docker_is_snap; then
+        problem "Docker has no NVIDIA runtime, and this Docker is a snap, which the setup does not change." \
+            "Use Docker's own packages instead: https://docs.docker.com/engine/install/ubuntu/"
         return
     fi
-    say "  Docker $(docker version --format '{{.Server.Version}}')"
-    [[ $said == *'"nvidia"'* ]] || problem "Docker has no NVIDIA runtime." \
-        "Install nvidia-container-toolkit (https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html), then: sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker"
+    lack runtime "Docker has no NVIDIA runtime." \
+        "Install nvidia-container-toolkit ($TOOLKIT), then: sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker"
 }
 
 report() {
@@ -169,7 +231,121 @@ report() {
     say
     say "What has to be mended first:"
     printf '  - %s\n' "${problems[@]}"
+    if (( ${#lacking[@]} )); then
+        say
+        say "What the setup can install after that:"
+        printf '  - %s\n' "${lacking[@]}"
+    fi
     exit 1
+}
+
+# plan_installation: titles and commands, as text. The user sees just what is
+# run. The sources are those that Docker and NVIDIA give for Ubuntu.
+job() { titles+=("$1") commands+=("$2"); }
+plan_installation() {
+    local word packages='' sudo='sudo ' install
+    (( EUID )) || sudo=
+    # A new Ubuntu updates itself first and holds the lock meanwhile. It fails
+    # rather than remove a package.
+    install="${sudo}env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-remove -o DPkg::Lock::Timeout=600"
+    titles=() commands=()
+
+    for word in $wanted; do
+        [[ $word != package:* ]] || packages+=" ${word#*:}"
+    done
+    if wants driver && ! has ubuntu-drivers; then packages+=" ubuntu-drivers-common"; fi
+    if wants runtime && ! has gpg; then packages+=" gnupg"; fi
+    if [[ -n $packages ]] || wants driver; then job "The lists of packages" "${sudo}apt-get update"; fi
+    [[ -z $packages ]] || job "Packages of Ubuntu" "$install$packages"
+
+    if wants docker; then
+        knows docker-ce || job "The source of Docker's packages" "${sudo}install -m 0755 -d /etc/apt/keyrings
+${sudo}curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+${sudo}chmod a+r /etc/apt/keyrings/docker.asc
+printf '%s\n' 'Types: deb' 'URIs: https://download.docker.com/linux/ubuntu' 'Suites: $codename' 'Components: stable' 'Architectures: amd64' 'Signed-By: /etc/apt/keyrings/docker.asc' | ${sudo}tee /etc/apt/sources.list.d/docker.sources"
+        job "Docker" "${sudo}apt-get update
+$install docker-ce docker-ce-cli containerd.io docker-buildx-plugin"
+    fi
+    if wants docker || wants service; then
+        job "The service of Docker" "${sudo}systemctl enable --now docker"
+    fi
+    if wants runtime; then
+        if ! has nvidia-ctk; then
+            knows nvidia-container-toolkit || job "The source of NVIDIA's runtime" "curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | ${sudo}gpg --batch --yes --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+echo 'deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://nvidia.github.io/libnvidia-container/stable/deb/\$(ARCH) /' | ${sudo}tee /etc/apt/sources.list.d/nvidia-container-toolkit.list"
+            job "NVIDIA's runtime" "${sudo}apt-get update
+$install nvidia-container-toolkit"
+        fi
+        job "Docker with NVIDIA's runtime" "${sudo}nvidia-ctk runtime configure --runtime=docker
+${sudo}systemctl restart docker"
+    fi
+    if (( EUID )) && ! in_docker_group && { wants docker || wants group; }; then
+        job "Docker without sudo" "${sudo}usermod -aG docker $(printf %q "$(id -un)")"
+    fi
+    if wants driver; then
+        # ubuntu-drivers does not say when it fails.
+        job "The NVIDIA driver" "${sudo}env DEBIAN_FRONTEND=noninteractive ubuntu-drivers install
+command -v nvidia-smi"
+    fi
+}
+
+# Shows what is missing and how it can be installed, and does it on a yes.
+install_lacking() {
+    local i
+    local -a titles commands
+    plan_installation
+    say
+    say "What is missing:"
+    printf '  - %s\n' "${lacking[@]}"
+    say
+    say "The setup can install it. These are the commands:"
+    for i in "${!titles[@]}"; do
+        say
+        printf '# %s\n%s\n' "${titles[i]}" "${commands[i]}" | sed 's/^/  /'
+    done
+    say
+    if [[ "${commands[*]}" == *"usermod "* ]]; then say "Members of the group docker can do everything on this machine that root can."; fi
+    if wants runtime && ! wants docker; then say "Docker restarts, which stops the containers that run now."; fi
+    if wants driver; then say "The driver needs a reboot afterwards."; fi
+    if (( check )); then exit 1; fi
+    if (( ! install )); then
+        if (( yes )) || ! has_terminal; then die "Nothing was changed. With --install the setup runs them."; fi
+        [[ $(ask "Run them now? y or n" n) == [yY]* ]] || die "Nothing was changed. Run them yourself, or the setup again."
+    fi
+
+    open_log
+    if (( EUID )); then sudo true || die "sudo did not work, nothing was changed."; fi
+    say
+    for i in "${!titles[@]}"; do
+        step "${titles[i]}" bash -euo pipefail -c "${commands[i]}"
+    done
+    if wants driver; then
+        die "Installed. The driver works after a reboot:
+
+  sudo reboot
+
+Then run the same line again, it goes on from here."
+    fi
+    say
+    say "The machine now:"
+    check_machine
+    report
+    (( ${#lacking[@]} == 0 )) || die "Still: ${lacking[*]} The log is $log."
+}
+
+# go_on_in_group ARGUMENT...: who was put into the group docker belongs to it from
+# the next login on. Until then sg runs the setup in it; for that it has to be a
+# file.
+go_on_in_group() {
+    local word line=
+    open_log
+    find_checkout
+    [[ -e $repository ]] || step "Fetching the port into $repository" fetch_checkout
+    for word in "$repository/rust/setup.sh" "$@"; do line+="'${word//\'/\'\\\'\'}' "; done
+    say
+    say "This session is not in the group docker yet. The setup goes on in it:"
+    say
+    RUSTPORT_REGROUPED=1 exec sg docker -c "$line"
 }
 
 # find_checkout: the repository this script lies in, or the one it fetches.
@@ -367,12 +543,14 @@ has_runtime() {
 }
 
 main() {
-    local yes=0 check=0 start=1 model='' route='' model_dir='' draft_dir='' home=$HOME/rustport
-    local small='' list draft_list name profile repository chosen log runtime revision
-    local -a cards=() downloads=()
+    local yes=0 check=0 install=0 start=1 model='' route='' model_dir='' draft_dir='' home=$HOME/rustport
+    local small='' list draft_list name profile repository chosen log='' runtime revision
+    local codename='' regroup=0
+    local -a cards=() downloads=() arguments=("$@")
     while (( $# )); do
         case $1 in
             --check) check=1 ;;
+            --install) install=1 ;;
             --yes) yes=1 ;;
             --no-start) start=0 ;;
             --model | --route | --model-dir | --draft-dir | --home)
@@ -398,18 +576,18 @@ main() {
     say "The machine:"
     check_machine
     report
+    (( ${#lacking[@]} == 0 )) || install_lacking
     if (( check )); then
         say
         say "Everything the setup needs is there. Free: $(free_gb "$home") GB in $home."
         return
     fi
-    if (( ! yes )) && ! { : >/dev/tty; } 2>/dev/null; then
+    if (( ! yes )) && ! has_terminal; then
         die "There is no terminal to ask on. --yes takes the defaults, --help names the options."
     fi
+    (( ! regroup )) || go_on_in_group "${arguments[@]}"
 
-    mkdir -p "$home/log"
-    log=$home/log/setup-$(date +%Y%m%d-%H%M%S).log
-    : >"$log"
+    open_log
     find_checkout
     if [[ ! -e $repository ]]; then
         say
@@ -522,6 +700,10 @@ To stop it, and to start it again:
   $(printf %q "$repository/rust/target/release/rustport-launcher") --stop
   $(start_command)
 EOF
+    if [[ -n ${RUSTPORT_REGROUPED:-} ]]; then
+        say
+        say "Log in again before you use these two: this session is not in the group docker yet."
+    fi
 }
 
 # The last line: a script that was cut off while loading does nothing.
