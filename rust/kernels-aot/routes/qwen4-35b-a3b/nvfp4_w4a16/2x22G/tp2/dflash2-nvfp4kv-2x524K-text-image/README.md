@@ -58,8 +58,8 @@ them. c62 therefore ran with `--long-prefill-token-threshold 128
   and cubins), and the same MoE tables.
 
 `kernels-aot/build.sh` builds from it 12 600 Triton variants: the 332 captured
-ones and 12 268 added ones in 18 kernels. Of these, 12 039 are context lengths
+ones and 12 268 added ones in 18 kernels. Of these, 12 036 are context lengths
 of the short prefill (`_masked_softmax`, `_fill_selection_mask`,
-`_unpack_rows`). All of them could be built (2026-12-30, 395 MB of cubins,
-5 minutes with 6 processes). The 25 Humming cubins are byte-identical with
+`_unpack_rows`). All of them could be built (2026-12-30, 396 MB of cubins,
+4 minutes with 6 processes). The 25 Humming cubins are byte-identical with
 `expected.jsonl`.

@@ -142,7 +142,7 @@ Measured with the image probe in the recording c7 (§4). All records of the load
 
 ## 5. Kernel recipe 4×262K
 
-The recipe is under `rust/kernels-aot/routes/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image/` ([README](../../rust/kernels-aot/routes/2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image/README.md)).
+The recipe is under `rust/kernels-aot/routes/qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image/` ([README](../../rust/kernels-aot/routes/qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image/README.md)).
 
 - **Triton:**
   - c7 yields 131 specializations in 65 kernels. All 131 were in the reference cache and were byte-identical when rebuilt.
