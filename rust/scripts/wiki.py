@@ -8,6 +8,7 @@
   wiki.py build DIR          writes the finished pages into DIR
   wiki.py publish            writes the pages of the pushed main into the wiki
   wiki.py push               check.py --push, push HEAD to main, publish: the way to push main
+  wiki.py release            prints the text for the release of this version on GitHub
 
 `publish` takes the pages from the commit that is main on GitHub, never from the
 working copy, so the wiki always says what the repository says. --dry-run shows
@@ -386,12 +387,45 @@ def push(args):
     publish(args)
 
 
+def release_text(tree):
+    """The changelog's section on the version in Cargo.toml, for the page of its release."""
+    file = "rust/CHANGELOG.md"
+    version = re.search(r'^version = "(.+)"$', tree.read("rust/Cargo.toml"), re.M)[1]
+    tag = f"rust-v{version}"
+    text = tree.read(file)
+    found = [heading for heading in headings(text) if heading[1] <= 2]
+    at = next((i for i, heading in enumerate(found) if heading[2] == version), None)
+    if at is None:
+        raise Failed(f"{file} has no section on version {version}.")
+    end = found[at + 1][0] if at + 1 < len(found) else None
+    body = "\n".join(text.split("\n")[found[at][0] + 1 : end]).strip()
+
+    def fixed(mark):
+        path, _, anchor = mark[2].partition("#")
+        if re.match(r"[a-z]+:", mark[2]):
+            return mark[0]
+        name = posixpath.normpath(posixpath.join(posixpath.dirname(file), path)) if path else file
+        if name not in tree.files:
+            raise Failed(f"{file} links to {mark[2]}, which is not there.")
+        return f"{mark[1]}{WEB}/blob/{tag}/{name}" + (f"#{anchor}" if anchor else "") + mark[3]
+
+    raw = f"https://raw.githubusercontent.com/{REPOSITORY}/$TAG/rust/setup.sh"
+    install = (
+        "### Install it\n\n```bash\n"
+        f"TAG={tag}\ncurl -fsSL {raw} | RUSTPORT_BRANCH=$TAG bash\n```\n\n"
+        f"How to change an installation to this version is in the "
+        f"[changelog]({WEB}/blob/{tag}/{file})."
+    )
+    return f"{LINK.sub(fixed, body)}\n\n{install}\n"
+
+
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check")
+    commands.add_parser("release")
     commands.add_parser("build").add_argument("directory", type=Path)
     for command in ("publish", "push"):
         options = commands.add_parser(command)
@@ -405,6 +439,8 @@ def main():
         publish(args)
     elif args.command == "push":
         push(args)
+    elif args.command == "release":
+        sys.stdout.buffer.write(release_text(Tree()).encode("utf-8"))
     else:
         wiki = built(Tree())
         if args.command == "build":
