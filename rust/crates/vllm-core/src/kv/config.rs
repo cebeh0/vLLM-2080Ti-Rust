@@ -76,7 +76,7 @@ pub struct KvCacheConfig {
     pub num_blocks: usize,
     /// `num_blocks_per_group`: a pool per group of these sizes (the compact
     /// QSA plan of NVFP4 KV) instead of the shared one, each with its null
-    /// block. Without prefix caching only, as the launcher runs it.
+    /// block.
     pub num_blocks_per_group: Option<Vec<usize>>,
     pub groups: Vec<KvCacheGroup>,
     /// Whether newly allocated attention blocks are reported for zeroing

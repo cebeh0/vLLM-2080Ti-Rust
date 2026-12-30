@@ -20,6 +20,8 @@
 #   GOLDEN_BATCH=<tokens> replaces the route's token budget of a step.
 #   GOLDEN_FAMILY=muse (Phase 8) takes the image and the settings of weicj's v0.3.8
 #   for Muse Glimmer.
+#   GOLDEN_IMAGE=<image> records with another image: weicj's v0.3.8 for the two
+#   NVFP4-KV profiles that came with it.
 #   GOLDEN_SCRIPT=scheduler.py runs the scheduler goldens instead (scheduler.sh),
 #   with GOLDEN_IMAGES=1 its loads of requests with images.
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
@@ -41,6 +43,7 @@ case $FAMILY in
     : "${GOLDEN_BATCH:=2048}" ;;
   *) echo "no family $FAMILY" >&2; exit 64 ;;
 esac
+IMAGE=${GOLDEN_IMAGE:-$IMAGE}
 OUT=$BASE/golden/$RUN
 [[ -d "$MODEL" ]] || { echo "no model $MODEL" >&2; exit 64; }
 KV_DTYPE=${GOLDEN_KV_DTYPE:-fp8}

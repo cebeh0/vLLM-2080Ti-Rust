@@ -427,7 +427,9 @@ def draft_scenarios(config):
                     "MambaManager": "state", "CircularBufferManager": "ring"}
             return [1 + small.get(role[g["manager"]], n - 1) for g, n in zip(groups, counts)]
 
-        states = 1 + groups[0]["spec"]["num_speculative_blocks"]
+        # One request; with `align` it holds its last state until the next is cached.
+        spec = groups[0]["spec"]
+        states = 1 + spec["num_speculative_blocks"] + (spec["mamba_cache_mode"] == "align")
         pair = [req(f"m{n}", [(300 + n, 8 * b - 21)], 60, at=n, seed=230 + n,
                     accept=ACCEPT[names[n]]) for n in range(3)]
         add("main_limit", pair, limits(main=16))

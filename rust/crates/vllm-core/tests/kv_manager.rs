@@ -7,7 +7,8 @@
 //! speculative decoding, run `p6-kv-manager` with a DFlash2 draft (seven
 //! drafts per step, blocks of 2 304 tokens, the draft's sliding window),
 //! with prefix caching over one pool and, on the NVFP4-KV routes, without
-//! it and with a pool per group. Run `p8-kv-manager` is Muse Glimmer's:
+//! it and with a pool per group. Run `p10-kv-manager` has both, prefix
+//! caching and a pool per group. Run `p8-kv-manager` is Muse Glimmer's:
 //! blocks of 64 tokens in groups with and without a sliding window.
 //!
 //! The golden drove the reference's scheduler over synthetic loads and
@@ -57,6 +58,10 @@ const DRAFT_ROUTES: [(&str, usize); 10] = [
     ("1x1M-batch9216", 23),
     ("1x1M-batch23040", 23),
 ];
+
+/// NVFP4 KV with prefix caching (weicj's v0.3.8).
+const POOL_CACHE_RUN: &str = "p10-kv-manager";
+const POOL_CACHE_ROUTES: [(&str, usize); 2] = [("1x1M-nvfp4kv", 21), ("2x524K-nvfp4kv", 24)];
 
 const MUSE_RUN: &str = "p8-kv-manager";
 const MUSE_ROUTES: [(&str, usize); 3] =
@@ -464,6 +469,12 @@ fn kv_manager_matches_reference_goldens() {
 fn kv_manager_matches_reference_goldens_with_drafts() {
     let total = replay_run(DRAFT_RUN, &DRAFT_ROUTES);
     // The loads reach what the drafts change.
+    assert!(total.hits > 0 && total.refused > 0 && total.preemptions > 0);
+}
+
+#[test]
+fn kv_manager_matches_reference_goldens_with_prefix_caching_and_a_pool_per_group() {
+    let total = replay_run(POOL_CACHE_RUN, &POOL_CACHE_ROUTES);
     assert!(total.hits > 0 && total.refused > 0 && total.preemptions > 0);
 }
 

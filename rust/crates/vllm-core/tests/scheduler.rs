@@ -26,7 +26,8 @@ use common::sched::{
     context, finished_status, outputs_json, plan_json, scheduler_config, state_json, DraftWorker,
     Spec, Tally, DRAFT_IMAGES_ROUTES, DRAFT_IMAGES_RUN, DRAFT_ROUTES, DRAFT_RUN, GROUP_POOL_ROUTES,
     GROUP_POOL_RUN, IMAGES_ROUTES, IMAGES_RUN, MUSE_IMAGES_ROUTES, MUSE_IMAGES_RUN, MUSE_ROUTES,
-    MUSE_RUN, ROUTES, RUN,
+    MUSE_RUN, POOL_CACHE_IMAGES_RUN, POOL_CACHE_NODRAFT_RUN, POOL_CACHE_ROUTES, POOL_CACHE_RUN,
+    ROUTES, RUN,
 };
 use common::{configs, golden_dir, group_counts, read_json, usize_of};
 use serde_json::{json, Value as Json};
@@ -315,6 +316,18 @@ fn scheduler_matches_reference_with_drafts() {
 fn scheduler_matches_reference_with_drafts_and_images() {
     let total = replay_routes(DRAFT_IMAGES_RUN, &DRAFT_IMAGES_ROUTES);
     assert!(total.images > 0 && total.preemptions > 0);
+}
+
+/// NVFP4 KV with prefix caching: every group looks for hits in its own pool,
+/// which has room for one state more than the requests need.
+#[test]
+fn scheduler_matches_reference_with_prefix_caching_and_a_pool_per_group() {
+    let total = replay_routes(POOL_CACHE_RUN, &POOL_CACHE_ROUTES);
+    assert!(total.preemptions > 0 && total.padded > 0 && total.cut_drafts > 0);
+    let total = replay_routes(POOL_CACHE_IMAGES_RUN, &POOL_CACHE_ROUTES);
+    assert!(total.images > 0);
+    let total = replay_routes(POOL_CACHE_NODRAFT_RUN, &POOL_CACHE_ROUTES[1..]);
+    assert!(total.preemptions > 0);
 }
 
 /// Muse Glimmer: groups with a sliding window, which give blocks back while a

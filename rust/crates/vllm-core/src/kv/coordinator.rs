@@ -14,9 +14,10 @@
 //! recomputes up to it and pins the junction (`shared_prefix_boundary`) so
 //! its state gets cached there.
 //!
-//! The groups share one block pool, or without prefix caching each has its
-//! own (`num_blocks_per_group`): then a request also has to fit every
-//! group's pool.
+//! The groups share one block pool, or each has its own
+//! (`num_blocks_per_group`): then a request also has to fit every group's
+//! pool, every group looks for hits in its own, and no state is cached while
+//! a request decodes (`cache_blocks`).
 
 use super::block_pool::BlockPool;
 use super::config::{GroupKind, KvCacheConfig, KvCacheGroup};
@@ -89,11 +90,6 @@ impl Coordinator {
                 config.gpu_block_limit,
             )],
             Some(capacities) => {
-                if enable_caching {
-                    return Err(KvError::Unsupported(
-                        "prefix caching with a block pool per group".into(),
-                    ));
-                }
                 if capacities.len() != n {
                     return Err(KvError::Invalid(format!(
                         "block counts of {} groups for {n}",
@@ -159,11 +155,13 @@ impl Coordinator {
                     "group {i}: Mamba prefix caching requires mamba_cache_mode='align'"
                 )));
             }
-            match self
-                .attention_groups
-                .iter_mut()
-                .find(|s| s.kind == g.kind && self.groups[s.group_ids[0]].spec == g.spec)
-            {
+            // Groups with pools of their own are looked up one by one.
+            match self.attention_groups.iter_mut().find(|s| {
+                let first = s.group_ids[0];
+                s.kind == g.kind
+                    && self.groups[first].spec == g.spec
+                    && self.pool_of[first] == self.pool_of[i]
+            }) {
                 Some(s) => s.group_ids.push(i),
                 None => self.attention_groups.push(SpecGroup {
                     kind: g.kind,
@@ -217,8 +215,6 @@ impl Coordinator {
         let mut longest_hit_length = 0;
         let mut hit_blocks: Vec<Option<Vec<usize>>> = vec![None; num_groups];
         let mut hit_length_by_group = vec![0; num_groups];
-        // Hits exist only with the shared pool.
-        let pool = &self.pools[0];
         let is_simple_hybrid = self.attention_groups.len() == 2
             && self.attention_groups[0].kind == GroupKind::FullAttention;
         loop {
@@ -231,7 +227,7 @@ impl Coordinator {
                 }
                 let (blocks, new_hit) = find_longest_cache_hit(
                     sg.kind,
-                    pool,
+                    self.pool(first),
                     hashes,
                     curr,
                     &sg.group_ids,
@@ -375,8 +371,16 @@ impl Coordinator {
         // capped at its last token.
         let boundaries = [req.num_prompt_tokens().saturating_sub(1)];
         let n = self.get_num_cacheable_tokens(num_computed_tokens);
+        // A group's own pool holds little more than one request. A state
+        // cached while it decodes would push out the one at the end of the
+        // prompt, the only one a changed reply can go on from.
+        let decodes = self.per_group && num_computed_tokens > req.num_prompt_tokens();
         for (m, &p) in self.managers.iter_mut().zip(&self.pool_of) {
-            if !m.enable_caching {
+            let is_state = matches!(
+                m.kind,
+                GroupKind::Mamba { .. } | GroupKind::SlidingWindow { .. }
+            );
+            if !m.enable_caching || (decodes && is_state) {
                 continue;
             }
             m.cache_blocks(&mut self.pools[p], req, n, &boundaries);

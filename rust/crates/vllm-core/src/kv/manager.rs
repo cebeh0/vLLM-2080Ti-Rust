@@ -561,7 +561,7 @@ mod tests {
     /// A pool per group, as the compact plan of NVFP4 KV has them: one state
     /// block of the whole length and main blocks of 4 tokens; `states` and
     /// `main` count the blocks besides the null blocks.
-    fn group_pools(states: usize, main: usize, caching: bool) -> Result<KvCacheManager, KvError> {
+    fn group_pools(states: usize, main: usize) -> Result<KvCacheManager, KvError> {
         let config = KvCacheConfig {
             num_blocks: states + main + 1,
             num_blocks_per_group: Some(vec![1 + states, 1 + main]),
@@ -589,7 +589,7 @@ mod tests {
             max_model_len: 64,
             scheduler_block_size: 64,
             hash_block_size: 64,
-            enable_caching: caching,
+            enable_caching: false,
             watermark: 0.0,
         };
         KvCacheManager::new(config, &settings)
@@ -602,7 +602,7 @@ mod tests {
 
     #[test]
     fn group_pools_number_and_report_their_own_blocks() {
-        let mut mgr = group_pools(2, 8, false).unwrap();
+        let mut mgr = group_pools(2, 8).unwrap();
         let mut req = plain_request("a", 10);
         assert_eq!(step(&mut mgr, &mut req, 10), [vec![1], vec![1, 2, 3]]);
         // Only attention blocks are zeroed.
@@ -621,7 +621,7 @@ mod tests {
     #[test]
     fn each_group_pool_limits_a_request() {
         // One state, room for many main blocks: the second request waits.
-        let mut mgr = group_pools(1, 8, false).unwrap();
+        let mut mgr = group_pools(1, 8).unwrap();
         let mut first = plain_request("a", 10);
         step(&mut mgr, &mut first, 10);
         let second = plain_request("b", 4);
@@ -629,7 +629,7 @@ mod tests {
         assert_eq!(refused.unwrap(), None);
         // Four main blocks: the running request gets no fifth, though the
         // pools together have three free.
-        let mut mgr = group_pools(4, 4, false).unwrap();
+        let mut mgr = group_pools(4, 4).unwrap();
         let mut req = plain_request("a", 16);
         step(&mut mgr, &mut req, 16);
         assert_eq!(mgr.get_num_free_blocks(), 3);
@@ -638,13 +638,50 @@ mod tests {
         assert_eq!(refused.unwrap(), None);
     }
 
+    /// With prefix caching: states pushed out by those of the answer would
+    /// leave nothing for the next turn, so the answer caches none. The two
+    /// state groups are alike, but each has its hits in its own pool.
     #[test]
-    fn group_pools_refuse_what_they_do_not_carry() {
-        assert!(matches!(
-            group_pools(2, 8, true),
-            Err(KvError::Unsupported(_))
-        ));
-        let mut config = group_pools(2, 8, false).unwrap().config;
+    fn group_pools_keep_the_state_of_the_prompt() {
+        let mut config = manager().config;
+        config.groups.insert(1, config.groups[0].clone());
+        config.num_blocks_per_group = Some(vec![1 + 3, 1 + 3, 1 + 12]);
+        let settings = ManagerConfig {
+            max_model_len: 64,
+            scheduler_block_size: 4,
+            hash_block_size: 4,
+            enable_caching: true,
+            watermark: 0.0,
+        };
+        let mut mgr = KvCacheManager::new(config, &settings).unwrap();
+        let request = |id: &str, prompt: Vec<u32>| {
+            let hasher = Some(BlockHasher::new(4));
+            Request::new(id, prompt, StopParams::max_tokens(20), None, None, hasher)
+        };
+        let prompt: Vec<u32> = (100..109).collect();
+        let mut req = request("a", prompt.clone());
+        step(&mut mgr, &mut req, 8);
+        step(&mut mgr, &mut req, 1);
+        // Three blocks of answer.
+        for token in 0..12 {
+            req.append_output_token_ids(&[token]);
+            step(&mut mgr, &mut req, 1);
+        }
+        mgr.free("a");
+        // The same prompt goes on at its last state, and so does the next
+        // turn: the main pool has the answer's blocks, the state pool only
+        // the prompt's.
+        let again = mgr.get_computed_blocks(&request("b", prompt.clone()), None);
+        assert_eq!(again.num_computed_tokens, 8);
+        let turn = prompt.into_iter().chain(0..12).chain([7]).collect();
+        let next = mgr.get_computed_blocks(&request("c", turn), None);
+        assert_eq!(next.num_computed_tokens, 8);
+        assert_eq!(next.shared_prefix_boundary, 20);
+    }
+
+    #[test]
+    fn a_count_per_group_is_needed() {
+        let mut config = group_pools(2, 8).unwrap().config;
         config.num_blocks_per_group = Some(vec![3]);
         let settings = ManagerConfig {
             max_model_len: 64,

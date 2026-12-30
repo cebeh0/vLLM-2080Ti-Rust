@@ -323,8 +323,9 @@ def group_pool_scenarios(scenarios, config):
     if config["max_num_seqs"] < 2:
         return out
 
-    def limits(main_blocks, others=None):
-        return [1 + (main_blocks if i == main[0] else others or n - 1)
+    def limits(main_blocks, others=1):
+        # What `others` requests need, or all.
+        return [1 + (main_blocks if i == main[0] else (n - 1) // others)
                 for i, n in enumerate(counts)]
 
     # Two requests of eight blocks each run; the main pool has no block for
@@ -340,7 +341,7 @@ def group_pool_scenarios(scenarios, config):
         sreq("n2", [(312, 500)], 10, at=1, seed=242),
     ]})
     # The state pools hold one request, the main pool many.
-    out.append({"name": "state_limit", "num_blocks": limits(counts[main[0]] - 1, others=1),
+    out.append({"name": "state_limit", "num_blocks": limits(counts[main[0]] - 1, others=config["max_num_seqs"]),
                 "threshold": 0, "requests": [
                     sreq(f"o{n}", [(320 + n, 700 + 900 * n)], 12, at=n, seed=250 + n)
                     for n in range(4)]})

@@ -6,8 +6,8 @@
 //! `kv_cache_coordinator.py`, `single_type_kv_cache_manager.py`,
 //! `block_pool.py`), for the configurations the launcher's routes run:
 //!
-//! - one pool shared by all groups, or without prefix caching one per
-//!   group (`num_blocks_per_group`, the compact QSA plan of NVFP4 KV);
+//! - one pool shared by all groups, or one per group
+//!   (`num_blocks_per_group`, the compact QSA plan of NVFP4 KV);
 //! - prefix caching on, with full-attention groups, the sliding window of
 //!   a DFlash2 draft, the QSA ring (`CircularBufferSpec`) and Mamba groups
 //!   in `align` mode, hash block, scheduler block and every cacheable
@@ -21,9 +21,8 @@
 //! retained behind a window, checkpoint blocks, retention intervals, KV
 //! connectors and events). Building a manager refuses with
 //! [`KvError::Unsupported`] a cacheable group whose block differs from the
-//! hash block (partial-block hits), prefix caching over a single group (the
-//! reference's unitary coordinator) and prefix caching with a pool per
-//! group; nothing is approximated.
+//! hash block (partial-block hits) and prefix caching over a single group
+//! (the reference's unitary coordinator); nothing is approximated.
 
 pub mod block_pool;
 pub mod config;

@@ -59,6 +59,13 @@ pub const DRAFT_IMAGES_RUN: &str = "p6-scheduler-images";
 pub const DRAFT_IMAGES_ROUTES: [&str; 5] =
     ["4x262K", "2x524K", "1x1M", "1x420K-int4", "1x208K-nvfp4kv"];
 
+/// NVFP4 KV with prefix caching, as weicj's v0.3.8 runs it: the profiles
+/// 1x1M and 2x524K, with DFlash2, with images and without drafts.
+pub const POOL_CACHE_ROUTES: [&str; 2] = ["1x1M-nvfp4kv", "2x524K-nvfp4kv"];
+pub const POOL_CACHE_RUN: &str = "p10-scheduler";
+pub const POOL_CACHE_IMAGES_RUN: &str = "p10-scheduler-images";
+pub const POOL_CACHE_NODRAFT_RUN: &str = "p10-scheduler-nodraft";
+
 /// Muse Glimmer, whose cache has groups with a sliding window: with DFlash2 and
 /// without, and without prefix caching; then the same with images.
 pub const MUSE_RUN: &str = "p8-scheduler";
