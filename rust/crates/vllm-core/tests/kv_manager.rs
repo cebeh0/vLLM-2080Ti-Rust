@@ -7,9 +7,10 @@
 //! speculative decoding, run `p6-kv-manager` with a DFlash2 draft (seven
 //! drafts per step, blocks of 2 304 tokens, the draft's sliding window),
 //! with prefix caching over one pool and, on the NVFP4-KV routes, without
-//! it and with a pool per group. Run `p10-kv-manager` has both, prefix
-//! caching and a pool per group. Run `p8-kv-manager` is Muse Glimmer's:
-//! blocks of 64 tokens in groups with and without a sliding window.
+//! it and with a pool per group. Run `p10-paced-kv-manager` has both,
+//! prefix caching and a pool per group. Run `p8-kv-manager` is Muse
+//! Glimmer's: blocks of 64 tokens in groups with and without a sliding
+//! window.
 //!
 //! The golden drove the reference's scheduler over synthetic loads and
 //! logged every call it made on the manager: the request's state before the
