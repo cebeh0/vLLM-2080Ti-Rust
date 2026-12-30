@@ -14,17 +14,17 @@
 <path d="M0 132L0 178" stroke="#c9c0b9" stroke-width="1"/>
 <text x="226" y="58" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">First token</text>
 <text x="226" y="77" font-size="13" font-weight="400" text-anchor="start" fill="#6b625c">prompt of 128 tokens</text>
-<text x="226" y="120" font-size="38" font-weight="600" text-anchor="start" fill="#1f1a17">36<tspan font-size="17" font-weight="400" dx="5">ms</tspan></text>
-<path d="M226 136h45.0q4 0 4 4v10q0 4 -4 4h-45.0z" fill="#c9501a"/>
+<text x="226" y="120" font-size="38" font-weight="600" text-anchor="start" fill="#1f1a17">35<tspan font-size="17" font-weight="400" dx="5">ms</tspan></text>
+<path d="M226 136h45.7q4 0 4 4v10q0 4 -4 4h-45.7z" fill="#c9501a"/>
 <path d="M226 156h128.0q4 0 4 4v10q0 4 -4 4h-128.0z" fill="#8d8580"/>
-<text x="365" y="170" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">97 ms</text>
+<text x="365" y="170" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">93 ms</text>
 <path d="M226 132L226 178" stroke="#c9c0b9" stroke-width="1"/>
 <text x="452" y="58" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">CPU time per token</text>
 <text x="452" y="77" font-size="13" font-weight="400" text-anchor="start" fill="#6b625c">128 tokens in, 2 048 out</text>
-<text x="452" y="120" font-size="38" font-weight="600" text-anchor="start" fill="#1f1a17">0.5<tspan font-size="17" font-weight="400" dx="5">ms</tspan></text>
-<path d="M452 136h5.3q4 0 4 4v10q0 4 -4 4h-5.3z" fill="#c9501a"/>
+<text x="452" y="120" font-size="38" font-weight="600" text-anchor="start" fill="#1f1a17">0.4<tspan font-size="17" font-weight="400" dx="5">ms</tspan></text>
+<path d="M452 136h3.8q3.82609 0 3.82609 3.82609v10.3478q0 3.82609 -3.82609 3.82609h-3.8z" fill="#c9501a"/>
 <path d="M452 156h128.0q4 0 4 4v10q0 4 -4 4h-128.0z" fill="#8d8580"/>
-<text x="591" y="170" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">7.1 ms</text>
+<text x="591" y="170" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">6.9 ms</text>
 <path d="M452 132L452 178" stroke="#c9c0b9" stroke-width="1"/>
 <text x="678" y="58" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">RAM</text>
 <text x="678" y="77" font-size="13" font-weight="400" text-anchor="start" fill="#6b625c">all processes</text>

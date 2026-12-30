@@ -16,28 +16,27 @@ FONT = "system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, san
 # What the numbers of SPEED are, for whoever sees the picture alone.
 BENCHMARK = "Benchmark text: nearly every draft is right"
 
-# 1 x 1M profiles, NVFP4 weights, FP8 KV, DFlash2 with 7 draft tokens, 2 x 260 W:
-# docs/rust-port/FINDINGS-PHASE6.md, section 24.3, and FINDINGS-MUSE.md, section
-# 19. Port, then original.
+# 1 x 1M profiles, NVFP4 weights, FP8 KV, `fast` with DFlash2 and 7 draft tokens,
+# 2 x 260 W, the port with its new kernels: docs/rust-port/FINDINGS-KERNELS.md,
+# section 10.1. Port, then original.
 SPEED = [
-    # mode, remark, decode of 128 tokens, prefill of 4 096 tokens
+    # prompt, remark, decode, prefill
     ("Qwen4-35B-A3B", [
-        ("fast", "on par", (411.5, 412.1), (6185, 6198)),
-        ("aggressive", "on par", (404.3, 407.3), (3435, 3440)),
-        ("normal", "decode 1.4 × as fast", (405.6, 296.3), (3426, 3437)),
-        ("safe", "decode 3.4 × as fast", (307.9, 91.8), (3420, 3439)),
+        ("4K prompt", "answers 1.25 × as fast", (529.2, 423.3), (6273, 6182)),
+        ("32K prompt", "answers 1.24 × as fast", (511.6, 411.9), (5671, 5640)),
     ]),
-    # `aggressive` and `normal` are the same as `fast` for this model.
     ("Muse Glimmer 1.5 30B", [
-        ("fast", "on par", (265.2, 254.6), (1593, 1598)),
-        ("safe", "decode 2.0 × as fast", (262.9, 133.6), (1596, 1599)),
+        ("4K prompt", "answers 1.26 × as fast", (320.9, 254.7), (1595, 1602)),
+        ("32K prompt", "answers 1.26 × as fast", (331.8, 262.7), (1491, 1497)),
     ]),
 ]
-# Qwen4 in `fast`: sections 24.4 and 24.5.
+# Qwen4 in `fast`. First token and CPU time are from the measurement of SPEED,
+# start and RAM (with the table of n-grams on disk) from FINDINGS-PHASE6.md,
+# section 24.5: the kernels change neither.
 AROUND = [
     ("Start", "warm page cache", 20, 80, "s"),
-    ("First token", "prompt of 128 tokens", 36, 97, "ms"),
-    ("CPU time per token", "128 tokens in, 2 048 out", 0.5, 7.1, "ms"),
+    ("First token", "prompt of 128 tokens", 35, 93, "ms"),
+    ("CPU time per token", "128 tokens in, 2 048 out", 0.4, 6.9, "ms"),
     ("RAM", "all processes", 3.6, 9.2, "GiB"),
 ]
 # What a model goes through, and how far each one is: the number of finished
@@ -158,7 +157,7 @@ def hero():
     d.add("".join(cell(x, y, heat[y - 11]) for x, y in rust))
     x = 30 * pitch + 6
     d.text(x, 13 * pitch + 10, "Large language models on two RTX 2080 Ti", 22, "ink", 600)
-    d.text(x, 15 * pitch + 12, "A server in Rust around proven GPU kernels.", 17, "ink2")
+    d.text(x, 15 * pitch + 12, "A server in Rust, with GPU kernels made for these cards.", 17, "ink2")
     d.text(x, 17 * pitch + 10, "No Python at run time.", 17, "ink2")
     d.save("hero.svg", ".work{opacity:.55;animation:w 6s ease-in-out infinite}"
            "@keyframes w{0%,100%{opacity:.08}50%{opacity:.9}}"
@@ -167,10 +166,10 @@ def hero():
 
 def speed(theme, colors):
     modes = sum(len(modes) for _, modes in SPEED)
-    d = Drawing(880, 66 + modes * 74 + len(SPEED) * 42, "Decode and prefill of port and original in each mode, tokens per second", colors)
+    d = Drawing(880, 66 + modes * 74 + len(SPEED) * 42, "Decode and prefill of port and original in the mode fast, tokens per second", colors)
     d.legend(0, 18)
     d.text(876, 18, BENCHMARK, 14, "ink2", anchor="end")
-    panels = [(190, "Writing: decode, tokens/s", 2, 450, 255), (540, "Reading: prefill, tokens/s", 3, 7000, 275)]
+    panels = [(190, "Writing: decode, tokens/s", 2, 570, 255), (540, "Reading: prefill, tokens/s", 3, 7000, 275)]
     for x, title, *_ in panels:
         d.text(x, 58, title, 15, weight=600)
     y = 70
@@ -196,10 +195,10 @@ def speed(theme, colors):
 
 def speed_narrow(theme, colors):
     part = 48 + sum(len(modes) * 58 + 34 for _, modes in SPEED)
-    d = Drawing(420, 52 + 2 * part, "Decode and prefill of port and original in each mode, tokens per second", colors)
+    d = Drawing(420, 52 + 2 * part, "Decode and prefill of port and original in the mode fast, tokens per second", colors)
     d.legend(0, 16)
     d.text(0, 42, BENCHMARK, 14, "ink2")
-    for at, (title, column, most, width) in enumerate((("Writing: decode, tokens/s", 2, 450, 250),
+    for at, (title, column, most, width) in enumerate((("Writing: decode, tokens/s", 2, 570, 250),
                                                        ("Reading: prefill, tokens/s", 3, 7000, 265))):
         y = 62 + at * part
         d.text(0, y + 18, title, 16, weight=600)
@@ -212,7 +211,7 @@ def speed_narrow(theme, colors):
             for mode in modes:
                 ratio = mode[column][0] / mode[column][1]
                 d.text(0, y + 16, mode[0], 16, weight=600)
-                d.text(0, y + 34, f"{ratio:.1f} ×" if ratio > 1.05 else "on par", 14, "ink2")
+                d.text(0, y + 34, f"{ratio:.2f} ×" if ratio > 1.05 else "on par", 14, "ink2")
                 for side, color in enumerate(("port", "other")):
                     value = mode[column][side]
                     length = value / most * width
@@ -319,7 +318,7 @@ def fan(d, x, y, r):
 
 
 def parts(theme, colors):
-    d = Drawing(880, 300, "A request goes through the Rust server and the kernels of the original to two cards", colors)
+    d = Drawing(880, 300, "A request goes through the Rust server, the new kernels and those of the original to two cards", colors)
 
     def arrow(x, y, to):
         d.line(x, y, to - 7, y, "other", 2)
@@ -343,11 +342,14 @@ def parts(theme, colors):
     d.text(148, 258, "Launcher, status page, metrics", 14, "ink2")
     arrow(484, 150, 512)
 
-    d.box(515, 62, 134, 176, stroke="other", r=14, width=2)
-    d.text(582, 92, "GPU kernels", 16, weight=600, anchor="middle")
-    d.text(582, 112, "from the original", 13, "ink2", anchor="middle")
-    for at, name in enumerate(("Humming", "Triton", "SM75 kernels")):
-        d.text(582, 150 + at * 26, name, 14, anchor="middle")
+    d.box(515, 34, 134, 106, "wash", "port", 14, 2)
+    d.text(582, 62, "New kernels", 16, weight=600, anchor="middle")
+    d.text(582, 82, "of the port", 13, "ink2", anchor="middle")
+    d.text(582, 114, "for the answers", 14, anchor="middle")
+    d.box(515, 160, 134, 106, stroke="other", r=14, width=2)
+    d.text(582, 188, "Kernels", 16, weight=600, anchor="middle")
+    d.text(582, 208, "of the original", 13, "ink2", anchor="middle")
+    d.text(582, 240, "for all the rest", 14, anchor="middle")
     arrow(653, 150, 681)
 
     for number, y in enumerate((20, 170)):

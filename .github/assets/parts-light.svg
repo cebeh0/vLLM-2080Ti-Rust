@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" role="img" aria-label="A request goes through the Rust server and the kernels of the original to two cards" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 300" role="img" aria-label="A request goes through the Rust server, the new kernels and those of the original to two cards" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
 <!-- SPDX-License-Identifier: Apache-2.0. Drawn by make.py -->
 
 <rect x="1" y="112" width="92" height="76" rx="10" fill="none" stroke="#c9c0b9" stroke-width="1.5"/>
@@ -30,12 +30,14 @@
 <text x="148" y="258" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">Launcher, status page, metrics</text>
 <path d="M484 150L505 150" stroke="#8d8580" stroke-width="2"/>
 <path d="M503 145l9 5 -9 5z" fill="#8d8580"/>
-<rect x="515" y="62" width="134" height="176" rx="14" fill="none" stroke="#8d8580" stroke-width="2"/>
-<text x="582" y="92" font-size="16" font-weight="600" text-anchor="middle" fill="#1f1a17">GPU kernels</text>
-<text x="582" y="112" font-size="13" font-weight="400" text-anchor="middle" fill="#6b625c">from the original</text>
-<text x="582" y="150" font-size="14" font-weight="400" text-anchor="middle" fill="#1f1a17">Humming</text>
-<text x="582" y="176" font-size="14" font-weight="400" text-anchor="middle" fill="#1f1a17">Triton</text>
-<text x="582" y="202" font-size="14" font-weight="400" text-anchor="middle" fill="#1f1a17">SM75 kernels</text>
+<rect x="515" y="34" width="134" height="106" rx="14" fill="#faf1ec" stroke="#c9501a" stroke-width="2"/>
+<text x="582" y="62" font-size="16" font-weight="600" text-anchor="middle" fill="#1f1a17">New kernels</text>
+<text x="582" y="82" font-size="13" font-weight="400" text-anchor="middle" fill="#6b625c">of the port</text>
+<text x="582" y="114" font-size="14" font-weight="400" text-anchor="middle" fill="#1f1a17">for the answers</text>
+<rect x="515" y="160" width="134" height="106" rx="14" fill="none" stroke="#8d8580" stroke-width="2"/>
+<text x="582" y="188" font-size="16" font-weight="600" text-anchor="middle" fill="#1f1a17">Kernels</text>
+<text x="582" y="208" font-size="13" font-weight="400" text-anchor="middle" fill="#6b625c">of the original</text>
+<text x="582" y="240" font-size="14" font-weight="400" text-anchor="middle" fill="#1f1a17">for all the rest</text>
 <path d="M653 150L674 150" stroke="#8d8580" stroke-width="2"/>
 <path d="M672 145l9 5 -9 5z" fill="#8d8580"/>
 <rect x="694" y="20" width="182" height="110" rx="10" fill="#faf1ec" stroke="#8d8580" stroke-width="2"/>
