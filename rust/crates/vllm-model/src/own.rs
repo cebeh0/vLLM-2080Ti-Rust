@@ -12,8 +12,9 @@ use std::path::Path;
 use vllm_sys::cubin::{kernel_names, CubinFunction, CubinModule, KernelArg, LaunchConfig};
 use vllm_sys::{DType, Error, Result, Stream, Tensor};
 
-/// The most rows the kernels for decode steps take.
-pub const MAX_ROWS: i64 = 16;
+/// The most rows a kernel for decode steps takes: four requests with seven
+/// drafts each. Those of Muse Glimmer take fewer.
+pub const MAX_ROWS: i64 = 32;
 /// Threads of a warp.
 pub(crate) const WARP: u32 = 32;
 

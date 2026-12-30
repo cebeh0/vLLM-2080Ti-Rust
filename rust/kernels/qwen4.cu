@@ -2,7 +2,8 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-// Kernels for the decode steps of Qwen4 with up to 16 rows. Each does what
+// Kernels for the decode steps of Qwen4 with up to 32 rows, four requests that
+// verify seven drafts each. Each does what
 // several of the original's kernels do one after the other and leaves out the
 // roundings to FP16 between them (docs/rust-port/FINDINGS-KERNELS.md).
 // crates/vllm-model/src/own.rs launches them and checks the shapes.
@@ -194,7 +195,7 @@ __device__ __forceinline__ float weight_of(uint16_t logit) {
 template <int TILES_>
 struct MixRows {
   // With more there are not enough registers for two tiles.
-  static constexpr int TILES = TILES_, UNROLL = 4 / TILES_;
+  static constexpr int TILES = TILES_, UNROLL = TILES_ > 2 ? 1 : 4 / TILES_;
   struct Raw {
     uint4 state, block, affine;
   };
@@ -324,6 +325,7 @@ __device__ __forceinline__ void mix_up(
     int weights_stride, int injection_stride, int hidden, int outputs, int rows) {
   const int lane = threadIdx.x % LANES, stream = threadIdx.x / LANES, i = lane / 4, j = lane % 4;
   if (int(blockIdx.x) == hidden / 16) {
+    static_assert(8 * TILES <= LANES, "a thread per row and stream");
     const int row = threadIdx.x / STREAMS, at = threadIdx.x % STREAMS;
     if (row >= rows) return;
     float sum = 0.f;
@@ -333,8 +335,11 @@ __device__ __forceinline__ void mix_up(
     return;
   }
 
+  // The product takes FP16 only. With more than 16 rows every input is two
+  // numbers, the value and what its rounding left out.
+  constexpr int PARTS = TILES > 2 ? 2 : 1;
   // Every lane makes 4 neighbouring values at a time.
-  __shared__ __align__(16) uint32_t lowrank[TILES * 8][LOWRANK / 2];
+  __shared__ __align__(16) uint32_t lowrank[PARTS * TILES * 8][LOWRANK / 2];
   constexpr int FOURS = TILES * 8 * LOWRANK / 4, THREADS = STREAMS * LANES;
 #pragma unroll
   for (int n = 0; n < FOURS / THREADS; ++n) {
@@ -349,8 +354,15 @@ __device__ __forceinline__ void mix_up(
         sum.x += part.x, sum.y += part.y, sum.z += part.z, sum.w += part.w;
       }
     }
-    lowrank[row][2 * at] = pack(silu(sum.x / STREAMS), silu(sum.y / STREAMS));
-    lowrank[row][2 * at + 1] = pack(silu(sum.z / STREAMS), silu(sum.w / STREAMS));
+    float x = silu(sum.x / STREAMS), y = silu(sum.y / STREAMS);
+    float z = silu(sum.z / STREAMS), w = silu(sum.w / STREAMS);
+#pragma unroll
+    for (int p = 0; p < PARTS; ++p) {
+      const uint32_t xy = pack(x, y), zw = pack(z, w);
+      lowrank[p * TILES * 8 + row][2 * at] = xy;
+      lowrank[p * TILES * 8 + row][2 * at + 1] = zw;
+      x -= low(xy), y -= high(xy), z -= low(zw), w -= high(zw);
+    }
   }
 
   const int first = 16 * blockIdx.x + i;
@@ -372,13 +384,15 @@ __device__ __forceinline__ void mix_up(
   }
   __syncthreads();
 
-  SharedRows<TILES> in;
+  SharedRows<PARTS * TILES> in;
 #pragma unroll
-  for (int t = 0; t < TILES; ++t) in.x[t] = reinterpret_cast<const uint4*>(lowrank[8 * t + i]) + j;
+  for (int t = 0; t < PARTS * TILES; ++t) {
+    in.x[t] = reinterpret_cast<const uint4*>(lowrank[8 * t + i]) + j;
+  }
   const uint4* upper = units(up + int64_t(stream * hidden + first) * LOWRANK) + j;
-  float sums[TILES][4];
-  clear(sums);
-  accumulate(sums, in, upper, upper + LOWRANK, LOWRANK, 0, 1);
+  float parts_of[PARTS * TILES][4], sums[TILES][4];
+  clear(parts_of);
+  accumulate(parts_of, in, upper, upper + LOWRANK, LOWRANK, 0, 1);
 #pragma unroll
   for (int t = 0; t < TILES; ++t) {
 #pragma unroll
@@ -388,11 +402,21 @@ __device__ __forceinline__ void mix_up(
       // The logit 0 of a sum without weights gives the weight 1.
       const float sum = to_float(raw[t][c]) + weight_of(logits[t][c % 2]) * to_float(before[t][c]);
       const float x = sum * scale;
-      sums[t][c] = sigmoid(sums[t][c]) * (x + x * to_float(c < 2 ? affine_upper : affine_lower));
+      float logit = parts_of[t][c];
+      if constexpr (PARTS > 1) logit += parts_of[TILES + t][c];
+      sums[t][c] = sigmoid(logit) * (x + x * to_float(c < 2 ? affine_upper : affine_lower));
     }
   }
-  __shared__ float mixed[STREAMS][LANES][TILES][4];
-  collect<TILES, STREAMS>(sums, mixed, stream, lane);
+  if constexpr (PARTS > 1) {
+    // In the place of the inputs: with memory of its own only one block at a
+    // time would fit on a processor.
+    static_assert(sizeof(lowrank) >= sizeof(float[STREAMS][LANES][TILES][4]), "room for the sums");
+    __syncthreads();
+    collect<TILES, STREAMS>(sums, reinterpret_cast<float(*)[LANES][TILES][4]>(lowrank), stream, lane);
+  } else {
+    __shared__ float mixed[STREAMS][LANES][TILES][4];
+    collect<TILES, STREAMS>(sums, mixed, stream, lane);
+  }
   if (stream != 0) return;
 #pragma unroll
   for (int t = 0; t < TILES; ++t) {
@@ -701,14 +725,26 @@ extern "C" __global__ void sparse_rows_x8(
 
 EXPERT_IN(1, 4)
 EXPERT_IN(2, 4)
+EXPERT_IN(3, 4)
+EXPERT_IN(4, 4)
 EXPERT_OUT(1, 1)
 EXPERT_OUT(2, 1)
+EXPERT_OUT(3, 1)
+EXPERT_OUT(4, 1)
 MIX_DOWN(1, 8)
 MIX_DOWN(2, 8)
+MIX_DOWN(3, 8)
+MIX_DOWN(4, 8)
 MIX_UP(1)
 MIX_UP(2)
+MIX_UP(3)
+MIX_UP(4)
 GDN_IN(1, 2)
 GDN_IN(2, 2)
+GDN_IN(3, 2)
+GDN_IN(4, 2)
 GDN_OUT(1, 4)
 GDN_OUT(2, 4)
+GDN_OUT(3, 4)
+GDN_OUT(4, 4)
 ATTEND(8)

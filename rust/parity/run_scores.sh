@@ -11,6 +11,7 @@
 # Usage: run_scores.sh <run-name> <texts.jsonl> [rustport-score args...]
 #   --shape prompt  read the texts as prompts and not in the steps of a decode
 #   --first N       only the first N texts
+#   --at-once N     so many texts at a time, on a route for several requests
 #   --new-kernels L kernels of this port in the place of the original's
 # Environment:
 #   RUSTPORT_ROUTE      route of routes.sh (default fp8kv1x)

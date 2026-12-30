@@ -24,6 +24,9 @@ const HEAD_DIM: i64 = 128;
 const OUTPUTS: i64 = 64;
 const STEP: i64 = 32;
 const MAX_NORM: i64 = 8192;
+/// The kernels are built for steps of up to two tiles of 8 rows; the route has
+/// one request, whose decode steps need one.
+const MAX_ROWS: i64 = 16;
 /// Warps per thread block, the fastest in FINDINGS-KERNELS.md.
 const NORM_WARPS: u32 = 32;
 const ATTENTION_IN_WARPS: u32 = 8;
@@ -119,7 +122,7 @@ impl<'a> FewRows<'a> {
         let is = |p: &Nvfp4Weight, outputs, inputs| {
             p.outputs == outputs && p.shape_k == inputs && outputs % OUTPUTS == 0
         };
-        let fits = (1..=own::MAX_ROWS).contains(&rows)
+        let fits = (1..=MAX_ROWS).contains(&rows)
             && [d.kv_heads, d.head_dim] == [1, HEAD_DIM]
             && d.hidden <= MAX_NORM
             && [d.hidden, queries, inner].iter().all(|n| n % STEP == 0)

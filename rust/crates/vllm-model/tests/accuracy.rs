@@ -35,8 +35,9 @@ use vllm_model::{ops, ModelFamily, NewKernels, Runtime, TextConfig, TpRank, Weig
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
 
-/// Rows of a decode step: one token, one with seven drafts, two of those.
-const ROWS: [i64; 3] = [1, 8, 16];
+/// Rows of a decode step: one token, one with seven drafts, two, three and
+/// four of those.
+const ROWS: [i64; 5] = [1, 8, 16, 24, 32];
 /// A page of Qwen4's KV cache; the kernels of the states are compiled for it.
 const PAGE_BYTES: i64 = 13_271_040;
 
@@ -79,7 +80,7 @@ fn todays_products_against_fp64() {
     let last = format!("{TEXT_MODEL}.layers.{}", config.num_hidden_layers - 1);
     let hidden = common::dump_tensor(&dumps.one(&last), "out.0", device);
     for rows in ROWS {
-        let hidden = ops::narrow(&hidden, 0, 0, rows).unwrap();
+        let hidden = round_and_round(&hidden, 0, rows);
         let (eps, count) = (config.rms_norm_eps, config.hc_count);
         let xn = grouped_gemma_rmsnorm(&rt, &hidden, &mixer.hc_norm, eps, count).unwrap();
         let down = ops::linear(&xn, &mixer.down).unwrap();
@@ -91,6 +92,15 @@ fn todays_products_against_fp64() {
             assert!(error.rms < 2_f64.powi(-11), "{what}, {rows} rows: {error}");
         }
     }
+}
+
+/// `count` rows of `x` from row `first` on, after the last one the first again:
+/// the recorded text has fewer tokens than a step of four requests.
+fn round_and_round(x: &Tensor, first: i64, count: i64) -> Tensor {
+    let all = x.sizes().unwrap()[0];
+    let rows: Vec<i64> = (first..first + count).map(|row| row % all).collect();
+    let rows = Tensor::from_slice(&rows, &[count], x.device().unwrap()).unwrap();
+    ops::index_select(x, 0, &rows).unwrap()
 }
 
 /// `x * sigmoid(x)`.
@@ -138,8 +148,10 @@ fn exact_shared_expert(w: &MoeWeights, x: &Tensor) -> Tensor {
 fn left_by(dumps: &common::StepDumps, layer: usize, down: &Tensor) -> [Tensor; 3] {
     let dump = dumps.one(&format!("{TEXT_MODEL}.layers.{layer}"));
     let device = down.device().unwrap();
-    let [state, block, logits] =
-        ["out.0", "out.1", "out.2"].map(|key| common::dump_tensor(&dump, key, device));
+    let [state, block, logits] = ["out.0", "out.1", "out.2"].map(|key| {
+        let recorded = common::dump_tensor(&dump, key, device);
+        round_and_round(&recorded, 0, ROWS[ROWS.len() - 1])
+    });
     let [rows, count] = <[i64; 2]>::try_from(logits.sizes().unwrap()).unwrap();
     let wide = [rows, down.sizes().unwrap()[0]];
     let wide = ops::full(&wide, 0.0, DType::F16, device).unwrap();
@@ -393,7 +405,7 @@ fn routing_of_padding_and_of_equal_experts() {
     let sizes = [experts as i64, hidden as i64];
     w.gate = Tensor::from_slice(&gate, &sizes, device).unwrap();
     let moe = MoeBlock::new("mlp".to_owned(), &config, tp, &w, &dispatch.moe, &original).unwrap();
-    for rows in [1, 8, 9, 16] {
+    for rows in [1, 8, 9, 16, 17, 24, 25, 32] {
         let x = Normal(rows).values(rows as i64 * config.hidden_size);
         let x = Tensor::from_slice(&x, &[rows as i64, config.hidden_size], device).unwrap();
         let padding: Vec<u8> = (0..rows).map(|row| u8::from(row % 3 == 1)).collect();
@@ -507,8 +519,8 @@ fn exact_gdn(w: &GdnWeights, d: &GdnDims, eps: f64, step: &Verify<'_>) -> [Tenso
     ]
 }
 
-/// A step of Qwen4's gated delta nets that verifies drafts, for one and for
-/// two requests: this port's kernels around the recurrence must not be farther
+/// A step of Qwen4's gated delta nets that verifies drafts, for one to four
+/// requests: this port's kernels around the recurrence must not be farther
 /// from FP64 than the original's, and must leave the same state behind.
 #[test]
 fn own_gated_delta_net_is_as_exact_as_the_original() {
@@ -525,8 +537,15 @@ fn own_gated_delta_net_is_as_exact_as_the_original() {
     let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
     let triton = common::triton_aot_dir();
     let own = triton.with_file_name("own");
-    // For one request and for two.
-    let runtimes = [triton, common::multi_aot_dir("2x524K").join("triton")].map(|triton| {
+    // For one request, for two, three and four.
+    let several = |size| common::multi_aot_dir(size).join("triton");
+    let kernels = [
+        triton,
+        several("2x524K"),
+        several("3x300K"),
+        several("4x262K"),
+    ];
+    let runtimes = kernels.map(|triton| {
         let new = Runtime::new(0, &triton).unwrap();
         [
             Runtime::new(0, &triton).unwrap(),
@@ -538,7 +557,8 @@ fn own_gated_delta_net_is_as_exact_as_the_original() {
     let loader = WeightLoader::new(&ckpt, &config, tp, device).unwrap();
     let dumps = common::StepDumps::open("short-sky-blue", 0, "step1");
     let dims = GdnDims::new(&config, tp).unwrap().with_spec_tokens(7);
-    let slots: [[i32; 8]; 2] = [1, 9].map(|first| std::array::from_fn(|n| first + n as i32));
+    let slots: [[i32; 8]; 4] =
+        [1, 9, 17, 25].map(|first| std::array::from_fn(|n| first + n as i32));
     let ints = |v: &[i32], sizes: &[i64]| Tensor::from_slice(v, sizes, device).unwrap();
     let mut worse = Vec::new();
     for l in [1, 16, 30] {
@@ -569,25 +589,25 @@ fn own_gated_delta_net_is_as_exact_as_the_original() {
             .combine_and_mix(original, &state, &block, Some(&logits))
             .unwrap()
             .block_input;
-        let rows = |start: i64, len: i64| ops::narrow(&x, 0, start, len).unwrap();
+        let rows = |start: i64, len: i64| round_and_round(&x, start, len);
 
-        for (requests, runtimes) in [1_usize, 2].into_iter().zip(&runtimes) {
+        for (requests, runtimes) in (1_usize..).zip(&runtimes) {
             let count = requests as i64;
-            let memory = ops::full(&[17 * PAGE_BYTES], 0.0, DType::U8, device).unwrap();
+            let memory = ops::full(&[33 * PAGE_BYTES], 0.0, DType::U8, device).unwrap();
             let state_in = |memory: &Tensor| {
                 let pages = Pages::whole(memory, PAGE_BYTES).unwrap();
                 GdnState::in_pages(&pages, 0, &dims).unwrap()
             };
             let state = state_in(&memory);
             // 8 tokens of each request from an empty state, then 8 more after
-            // the first 3 of one request and all 8 of the other.
+            // some or all of them.
             let request = GdnRequest {
                 query_len: 8,
                 num_computed_tokens: 6,
                 is_prefilling: false,
             };
             let table = ints(&slots[..requests].concat(), &[count, 8]);
-            let starts = ints(&[0, 8, 16][..=requests], &[count + 1]);
+            let starts = ints(&[0, 8, 16, 24, 32][..=requests], &[count + 1]);
             let verify = |accepted: &[i32]| {
                 let step = DraftStep {
                     state_slots: &table,
@@ -597,15 +617,15 @@ fn own_gated_delta_net_is_as_exact_as_the_original() {
                 };
                 GdnMetadata::with_drafts(&vec![request; requests], &step, device).unwrap()
             };
-            let first = verify(&[1, 1][..requests]);
+            let first = verify(&[1; 4][..requests]);
             layer
                 .partial_output(&runtimes[0], &rows(0, 8 * count), &state, &first)
                 .unwrap();
             let input = rows(12, 8 * count);
 
-            let accepted = &[3, 8][..requests];
+            let accepted = &[3, 8, 1, 5][..requests];
             let copies = runtimes.each_ref().map(|rt| {
-                let copy = ops::empty(&[17 * PAGE_BYTES], DType::U8, device).unwrap();
+                let copy = ops::empty(&[33 * PAGE_BYTES], DType::U8, device).unwrap();
                 ops::copy_(&copy, &memory, false).unwrap();
                 let state = state_in(&copy);
                 let out = layer
@@ -839,24 +859,34 @@ fn own_sparse_attention_is_as_exact_as_the_original() {
     let mut random = Normal(4);
     let mut worse = Vec::new();
     // The width of the block table goes with the route.
-    let two = common::multi_aot_dir("2x524K").join("triton");
-    for (rows, requests, table_width, triton) in
-        [(1, 1, 498, &one), (8, 1, 498, &one), (16, 2, 250, &two)]
-    {
+    let [two, three, four] =
+        ["2x524K", "3x300K", "4x262K"].map(|size| common::multi_aot_dir(size).join("triton"));
+    for (rows, requests, table_width, triton) in [
+        (1, 1, 498, &one),
+        (8, 1, 498, &one),
+        (16, 2, 250, &two),
+        (24, 3, 144, &three),
+        (32, 4, 126, &four),
+    ] {
         let runtimes = [NewKernels::NONE, NewKernels::ALL.of(ModelFamily::Qwen4)].map(|new| {
             let rt = Runtime::new(0, triton).unwrap();
             rt.with_new_kernels(new, &own).unwrap()
         });
         let ints = |v: &[i32], sizes: &[i64]| Tensor::from_slice(v, sizes, device).unwrap();
         let halves = |v: &[f16], sizes: &[i64]| Tensor::from_slice(v, sizes, device).unwrap();
-        let (n, blocks) = (rows as i64, 1 + 2 * HELD);
+        let (n, blocks) = (rows as i64, 1 + HELD * requests.max(2));
         let request_of = |row: usize| row * requests / rows;
         for (alike, hole) in [(0.0, false), (0.5, false), (2.0, false), (0.5, true)] {
             let q = random.values((rows * HEADS * DIM) as i64);
             let gate = random.values(q.len() as i64);
-            // The pages of the first request are 2, 5, 1, of the second 3, 6, 4.
+            // The pages of the first request are 2, 5, 1, of the second 3, 6, 4
+            // and so on.
             let mut table = vec![0_i32; requests * table_width];
-            for (row, held) in table.chunks_mut(table_width).zip([[2, 5, 1], [3, 6, 4]]) {
+            for (row, held) in
+                table
+                    .chunks_mut(table_width)
+                    .zip([[2, 5, 1], [3, 6, 4], [8, 7, 9], [12, 10, 11]])
+            {
                 row[..HELD].copy_from_slice(&held);
                 if hole {
                     row[1] = -1;
@@ -1029,7 +1059,8 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
     let repack = WeightRepack::for_checkpoint(&kernels, 0, ckpt.dir()).unwrap();
     let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
     let one = common::triton_aot_dir();
-    let two = common::multi_aot_dir("2x524K").join("triton");
+    let [two, three, four] =
+        ["2x524K", "3x300K", "4x262K"].map(|size| common::multi_aot_dir(size).join("triton"));
     let own = one.with_file_name("own");
     let loader = WeightLoader::new(&ckpt, &config, tp, device).unwrap();
     let cos_sin = loader.rotary_cos_sin().unwrap();
@@ -1065,7 +1096,12 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
             true,
             w.attn_hc.shallow_clone().unwrap(),
         );
-        for (requests, triton, table_width) in [(1_i64, &one, 498), (2, &two, 250)] {
+        for (requests, triton, table_width) in [
+            (1_i64, &one, 498),
+            (2, &two, 250),
+            (3, &three, 144),
+            (4, &four, 126),
+        ] {
             let runtimes = [NewKernels::NONE, NewKernels::ALL.of(ModelFamily::Qwen4)].map(|new| {
                 let rt = Runtime::new(0, triton).unwrap();
                 rt.with_new_kernels(new, &own).unwrap()
@@ -1086,8 +1122,8 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
             // An image's tokens differ in their three positions.
             let position = |place: i64| [place, place + 2, place / 2];
             let step = |computed: &[i64]| {
-                let table: Vec<QsaRequest<'_>> = (computed.iter().zip([[2], [3]].iter()))
-                    .zip([4, 5])
+                let table: Vec<QsaRequest<'_>> = (computed.iter().zip([[2], [3], [4], [5]].iter()))
+                    .zip(6..)
                     .map(|((&num_computed_tokens, blocks), ring_block)| QsaRequest {
                         query_len: 1 + DRAFTS,
                         num_computed_tokens,
@@ -1120,21 +1156,21 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
                 let positions = Tensor::from_slice(&positions, &[3, 4097], device).unwrap();
                 (meta, ops::narrow(&positions, 1, 0, count).unwrap(), buffers)
             };
-            // The first request accepts three tokens of eight, the second five.
-            let (before, now) = ([6, 24], [9, 29]);
+            // The requests accept three, five, eight and one of eight tokens.
+            let (before, now) = ([6, 24, 17, 40], [9, 29, 25, 41]);
             let of_requests = requests as usize;
-            let memory = ops::full(&[7 * PAGE_BYTES], 0.0, DType::U8, device).unwrap();
+            let memory = ops::full(&[10 * PAGE_BYTES], 0.0, DType::U8, device).unwrap();
             let cache_in = |memory: &Tensor| {
                 let pages = Pages::whole(memory, PAGE_BYTES).unwrap();
                 QsaCache::in_pages(&pages, &pages, &layout, &d).unwrap()
             };
             let (meta, positions, _held) = step(&before[..of_requests]);
-            let first = ops::narrow(&qkv, 0, 0, count).unwrap();
+            let first = round_and_round(&qkv, 0, count);
             layer
                 .prepare(original, &first, &positions, &cache_in(&memory), &meta)
                 .unwrap();
 
-            let second = ops::narrow(&qkv, 0, 28 - count, count).unwrap();
+            let second = round_and_round(&qkv, 28 - count % 28, count);
             let (meta, positions, _held) = step(&now[..of_requests]);
             let [(today, pages), (own, own_pages)] = runtimes.each_ref().map(|rt| {
                 let copy = ops::clone(&memory).unwrap();
@@ -1272,7 +1308,7 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
                     ops::fill_int_(&row, 0).unwrap();
                 }
             }
-            for page in 0..7 {
+            for page in 0..10 {
                 let [a, b] = [&pages, &own_pages].map(|memory| {
                     let bytes = ops::narrow(memory, 0, page * PAGE_BYTES, PAGE_BYTES).unwrap();
                     ops::to_dtype(&bytes, DType::F32).unwrap()

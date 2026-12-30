@@ -2,12 +2,12 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-// FP16 matrix products for up to 16 rows, summed in FP32: what the kernels of
+// FP16 matrix products for up to 32 rows, summed in FP32: what the kernels of
 // this directory have in common (docs/rust-port/FINDINGS-KERNELS.md).
 //
 // The matrix instruction of these cards multiplies 16 x 8 by 8 x 8 values. The
 // weights are its first operand, 16 outputs at a time, and the rows its second.
-// A warp makes 16 outputs for 8 or 16 rows ("tiles" of 8). Its lane 4 * i + j
+// A warp makes 16 outputs for 8, 16, 24 or 32 rows ("tiles" of 8). Its lane 4 * i + j
 // reads 8 neighbouring inputs k = 8 * j .. 8 * j + 8 of a chunk of 32: those of
 // the outputs i (`upper`) and i + 8 (`lower`) and those of row i. Instruction q
 // takes of each lane the inputs 8 * j + 2 * q and the next one. Which 8 inputs
@@ -72,7 +72,8 @@ __device__ __forceinline__ const uint4* units(const uint16_t* p) {
 /// Rows as they lie in memory, `[rows, k]`.
 template <int TILES_>
 struct PlainRows {
-  static constexpr int TILES = TILES_, UNROLL = 4;
+  // Two steps lie in registers; with more rows they have to be shorter.
+  static constexpr int TILES = TILES_, UNROLL = TILES_ > 2 ? 2 : 4;
   using Raw = uint4;
   const uint4* x[TILES];
 

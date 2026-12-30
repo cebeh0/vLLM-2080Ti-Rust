@@ -2,8 +2,8 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! Scores recorded texts on a route, one after the other: the probability
-//! that the model gives each of their tokens ([`vllm_runner::score`]).
+//! Scores recorded texts on a route: the probability that the model gives each
+//! of their tokens ([`vllm_runner::score`]).
 //!
 //! The texts come from `rust/parity/score_texts.py`, one JSON object per line
 //! with `id`, `kind`, `prompt_token_ids` and `output_token_ids`; the latter are
@@ -14,12 +14,14 @@
 //!
 //! Usage: rustport-score --texts FILE --out FILE --route fp8kv1x|...|muse
 //!            [--mode safe|fast|normal|aggressive] [--shape steps|prompt]
-//!            [--draft-model-dir DIR] [--first N] [--model-dir DIR] [--triton-aot DIR]
-//!            [--humming-aot DIR] [--new-kernels LIST] [--devices 0,1] [--gpu-memory-utilization 0.95]
+//!            [--at-once N] [--draft-model-dir DIR] [--first N] [--model-dir DIR]
+//!            [--triton-aot DIR] [--humming-aot DIR] [--new-kernels LIST] [--devices 0,1]
+//!            [--gpu-memory-utilization 0.95]
 //!
 //! `--shape steps` (the default) reads the texts in the steps of a decode, with
 //! a draft model in steps of eight tokens, without one token by token;
-//! `--shape prompt` in the chunks of a prefill. The directories default as in
+//! `--shape prompt` in the chunks of a prefill. With `--at-once` a step reads
+//! that many texts, by default one. The directories default as in
 //! `rustport-parity`.
 
 use std::fs::File;
@@ -33,6 +35,7 @@ use vllm_loader::Checkpoint;
 use vllm_model::{ModelConfig, NewKernels, TpRank};
 use vllm_runner::engine::{
     kv_cache_config, scheduler_config, serve_plans, EngineCore, NoHooks, RankExecutor,
+    RequestOutput,
 };
 use vllm_runner::kv_cache::KvLayout;
 use vllm_runner::rank::{DraftSetup, KvBlockCount, KvSizing, RankSetup, RouteFiles, DFLASH_DRAFTS};
@@ -44,7 +47,8 @@ use vllm_sys::library::{load_reference_libraries, reference_dir};
 use vllm_sys::{cuda, Error, Result};
 
 const USAGE: &str = "usage: rustport-score --texts FILE --out FILE --route fp8kv1x|...|muse \
-[--mode safe|fast|normal|aggressive] [--shape steps|prompt] [--draft-model-dir DIR] [--first N] \
+[--mode safe|fast|normal|aggressive] [--shape steps|prompt] [--at-once N] \
+[--draft-model-dir DIR] [--first N] \
 [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] [--new-kernels LIST] [--devices 0,1] \
 [--gpu-memory-utilization 0.95]";
 
@@ -53,6 +57,7 @@ struct Args {
     texts: PathBuf,
     out: PathBuf,
     shape: Shape,
+    at_once: usize,
     first: usize,
     files: RouteFiles,
     devices: Vec<i32>,
@@ -71,6 +76,7 @@ fn parse_args() -> Result<Args> {
     let mut devices = vec![0, 1];
     let mut mode = Mode::default();
     let mut shape = Shape::Steps;
+    let mut at_once = 1;
     let mut first = usize::MAX;
     let mut gpu_memory_utilization = 0.95;
     let mut args = std::env::args().skip(1);
@@ -86,6 +92,10 @@ fn parse_args() -> Result<Args> {
             "--route" => route = Some(Route::named(&value()?)?),
             "--mode" => mode = Mode::named(&value()?)?,
             "--shape" => shape = Shape::named(&value()?)?,
+            "--at-once" => {
+                let n = value()?;
+                at_once = (n.parse().ok().filter(|n| *n > 0)).ok_or_else(|| bad(&n))?;
+            }
             "--first" => {
                 let n = value()?;
                 first = n.parse().map_err(|_| bad(&n))?;
@@ -117,6 +127,7 @@ fn parse_args() -> Result<Args> {
         texts: need(texts, "--texts")?,
         out: need(out, "--out")?,
         shape,
+        at_once,
         first,
         files: RouteFiles {
             model_dir: need(model_dir, "--model-dir (or RUSTPORT_MODEL_DIR)")?,
@@ -164,18 +175,37 @@ fn drive(
     let mut engine = EngineCore::new(scheduler, executor, manager.max_model_len);
     let start = Instant::now();
     let (mut tokens, mut sum, mut steps) = (0, 0.0, 0);
-    for text in &texts {
-        engine.add_request(text.request(args.shape, &sampling, manager.max_model_len)?)?;
-        let mut outputs = Vec::new();
-        while engine.has_work() {
-            let step = engine.step(&mut NoHooks)?;
-            steps += usize::from(step.model_executed);
-            outputs.extend(step.outputs);
+    let mut waiting = texts.iter();
+    let mut running: Vec<(&ScoreText, Vec<RequestOutput>)> = Vec::new();
+    loop {
+        for text in waiting.by_ref().take(args.at_once - running.len()) {
+            engine.add_request(text.request(args.shape, &sampling, manager.max_model_len)?)?;
+            running.push((text, Vec::new()));
         }
-        let score = text.score(args.shape, &outputs)?;
-        tokens += score.logprobs.len();
-        sum += score.logprobs.iter().sum::<f64>();
-        writeln!(out, "{}", text.to_json_line(&score)).map_err(io)?;
+        if !engine.has_work() {
+            break;
+        }
+        let step = engine.step(&mut NoHooks)?;
+        steps += usize::from(step.model_executed);
+        for output in step.outputs {
+            let of_text = running
+                .iter_mut()
+                .find(|(text, _)| text.id == output.request_id);
+            let (_, outputs) = of_text
+                .ok_or_else(|| Error::new(format!("output of no text: {}", output.request_id)))?;
+            outputs.push(output);
+        }
+        let is_done = |outputs: &[RequestOutput]| outputs.iter().any(|o| o.finish_reason.is_some());
+        for (text, outputs) in running.iter().filter(|(_, outputs)| is_done(outputs)) {
+            let score = text.score(args.shape, outputs)?;
+            tokens += score.logprobs.len();
+            sum += score.logprobs.iter().sum::<f64>();
+            writeln!(out, "{}", text.to_json_line(&score)).map_err(io)?;
+        }
+        running.retain(|(_, outputs)| !is_done(outputs));
+    }
+    if let Some((text, _)) = running.first() {
+        return Err(Error::new(format!("{}: no end", text.id)));
     }
     out.flush().map_err(io)?;
     let executor = engine.executor_mut();
