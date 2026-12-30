@@ -595,8 +595,11 @@ fn replay(run: &str, own: &[(&str, &str)]) {
         QWEN4_RUN => A_PROFILE_OF_V0_3_8,
         _ => PROFILES_OF_V0_3_5_POST8,
     };
-    let runs_all_the_same =
-        |name: &str| runs_all_the_same.iter().any(|pattern| matches(pattern, name));
+    let runs_all_the_same = |name: &str| {
+        runs_all_the_same
+            .iter()
+            .any(|pattern| matches(pattern, name))
+    };
     let sets: Value = serde_json::from_str(&read(run, "cards.json")).unwrap();
     let (mut same, mut refused, mut stricter) = (0, 0, 0);
     let mut used = BTreeSet::new();

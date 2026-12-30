@@ -228,8 +228,7 @@ fn drive(
     // What the reference's scheduler ran with must be the route's.
     let own = TapeConfig {
         // Of pools per group the tape has the first.
-        num_blocks: (kv.num_blocks_per_group.as_ref())
-            .map_or(kv.num_blocks, |groups| groups[0]),
+        num_blocks: (kv.num_blocks_per_group.as_ref()).map_or(kv.num_blocks, |groups| groups[0]),
         prefix_caching: manager.enable_caching,
         max_model_len: manager.max_model_len,
         max_num_seqs: settings.max_num_seqs,
