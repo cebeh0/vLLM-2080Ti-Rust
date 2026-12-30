@@ -13,6 +13,11 @@ prompt_token_ids and output_token_ids; only the latter are scored.
   sources, 960 tokens behind 64;
 - `long`: 1,024 tokens behind 30,000.
 
+With --second it makes another set in the same proportions, four times the size
+and without answers: evenly spaced pieces of all those files of the original
+that the first set does not touch. With it the standard error of a comparison
+is half as large.
+
 Use the same file for all runs that are compared."""
 import argparse
 import hashlib
@@ -30,6 +35,14 @@ LONG = ["tools/launcher_console_data.py", "launcher.sh", "tools/launcher_console
 PER_FILE = 3
 PIECE, PIECE_PROMPT = 1024, 64
 LONG_PROMPT, LONG_SCORED = 30_000, 1024
+# The second set: per kind the files, the folders they are in and the texts.
+SECOND = {
+    "english": ("*.md", (".",), 36),
+    "chinese": ("*.zh-CN.md", (".",), 24),
+    "python": ("*.py", ("docker",), 24),
+    "cuda": ("*.cu*", (".",), 24),
+    "long": ("*.py", ("tests", "tools"), 12),
+}
 
 
 def tokenize(a, text):
@@ -57,18 +70,47 @@ def texts(a):
         yield name, "long", tokens[:LONG_PROMPT], tokens[LONG_PROMPT:]
 
 
+def second(a):
+    used = {name for files in PIECES.values() for name in files} | set(LONG)
+    for kind, (pattern, folders, want) in SECOND.items():
+        prompt, size = (LONG_PROMPT, LONG_PROMPT + LONG_SCORED) if kind == "long" else (PIECE_PROMPT, PIECE)
+        paths = {p.relative_to(a.source).as_posix() for f in folders for p in (a.source / f).rglob(pattern)}
+        # The original's folders only, not what its launcher leaves behind.
+        paths = sorted(p for p in paths - used if not p.startswith((".cache/", ".git/", "run-logs/"))
+                       and (kind != "english" or not p.endswith(".zh-CN.md")))
+        found = []
+        joined, first = [], None
+        for path in paths:
+            tokens = tokenize(a, (a.source / path).read_text(encoding="utf-8"))
+            if kind == "long":  # Hardly a file is that long: one after the other.
+                first = first or path
+                joined += tokens
+                while len(joined) >= size:
+                    found.append((f"{first}..{path}#{len(found)}", joined[:size]))
+                    joined, first = joined[size:], path
+            else:
+                found += [(f"{path}@{at}", tokens[at : at + size]) for at in range(0, len(tokens) - size + 1, size)]
+        want = min(want, len(found))
+        for i in range(want):
+            name, piece = found[i * len(found) // want]
+            yield name, kind, piece[:prompt], piece[prompt:]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--served-name", required=True)
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--source", type=Path, required=True)
-    p.add_argument("--gsm8k", required=True)
+    p.add_argument("--gsm8k", help="for the first set")
+    p.add_argument("--second", action="store_true")
     p.add_argument("--answers", type=int, default=100)
     p.add_argument("--out", required=True)
     a = p.parse_args()
+    if not a.second and not a.gsm8k:
+        p.error("the first set needs --gsm8k")
     counts = {}
     data = ""
-    for name, kind, prompt, output in texts(a):
+    for name, kind, prompt, output in second(a) if a.second else texts(a):
         assert prompt and len(output) > 1, name
         n, scored = counts.get(kind, (0, 0))
         counts[kind] = n + 1, scored + len(output)

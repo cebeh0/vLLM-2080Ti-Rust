@@ -256,7 +256,7 @@ So M1 makes the decode 1.06 times as fast at 4K and 32K. It saves 1.6 to 1.7 ms 
 
 ## 5. K1 to K6: the decode of Qwen4
 
-The kernels are in `rust/kernels/qwen4.cu`, 15 in one file of 386 KB. `rust/kernels/build.sh` builds them with nvcc of the reference image; the server loads them from the directory `own` next to that of the Triton kernels. They serve steps of 1 to 16 rows, which are one token, one with seven drafts and two of those. Longer steps, a KV cache in another format and every size the kernels are not made for take the original's kernels as before.
+The kernels are in `rust/kernels/qwen4.cu`, 15 in one file of 386 KB. `rust/kernels/build.sh` builds them with nvcc of the reference image; the server loads them from the directory `own` next to that of the Triton kernels. They serve steps of 1 to 16 rows, which are one token, one with seven drafts and two of those; section 11 extends them to 32. Longer steps, a KV cache in another format and every size the kernels are not made for take the original's kernels as before.
 
 ### 5.1 What they do
 
@@ -591,7 +591,7 @@ New kernels divided by the original's, both in the port:
 | 3×300K | 3 | 155.1 / 155.5 | 1.00 | 345.7 / 349.9 | 1.01 |
 | 4×262K | 4 | 150.7 / 151.3 | 1.00 | 395.5 / 405.1 | 1.02 |
 
-A decode step has 8 rows per request, and these kernels take up to 16. So with three or four requests in one step nothing is gained.
+A decode step has 8 rows per request, and these kernels take up to 16. So with three or four requests in one step nothing is gained. Section 11 extends them to 32 rows.
 
 ### 10.3 Against the acceptance criteria
 
@@ -608,3 +608,87 @@ A decode step has 8 rows per request, and these kernels take up to 16. So with t
 | Every new kernel once under compute-sanitizer without a finding | met, section 8 |
 
 For the decode of Muse Glimmer the plan had set no number until its trace was made; 1.15 was then named as the target, and 1.21 is reached.
+
+## 11. Three and four requests at a time
+
+K1 to K5 served steps of up to 16 rows, which is two requests with their drafts (section 10.2). The user approved the extension to four requests on 2026-12-29. The kernels of K1 to K3 now exist for 24 and 32 rows as well, 12 more in `qwen4.cu` (27 in one file of 954 KB); K4 and K5 work row by row and needed no change. Muse Glimmer has one request and stays at 16.
+
+### 11.1 The kernels alone (test 1)
+
+Mean error in steps of 24 and 32 rows, the range over all cases:
+
+| | Original | New |
+|---|---:|---:|
+| K1: shared expert with its gate | 5.2–6.5 × 10⁻⁴ | 2.8–3.0 × 10⁻⁴ |
+| K1: weights of the chosen experts | 3–6 × 10⁻⁴ | 3–7 × 10⁻⁷ |
+| K2: mix | 2.8–3.9 × 10⁻⁴ | 2.1–2.4 × 10⁻⁴ |
+| K2: mix of the sum with the block before | 3.6–3.9 × 10⁻⁴ | 2.1–2.3 × 10⁻⁴ |
+| K3: output | 4.1–7.9 × 10⁻⁴ | 3.7–6.1 × 10⁻⁴ |
+| K3: state of the recurrence | 3.1–3.6 × 10⁻⁴ | 2.0–2.5 × 10⁻⁴ |
+| K4: attention | 2.8–2.9 × 10⁻⁴ | 2.0–2.1 × 10⁻⁴ |
+| K5: queries | 2.3–2.4 × 10⁻⁴ | 2.1 × 10⁻⁴ |
+| K5: queries of the index | 2.6–2.7 × 10⁻⁴ | 2.0–2.1 × 10⁻⁴ |
+| K5: compressed keys of the index | 3.0–3.4 × 10⁻⁴ | 2.0–2.3 × 10⁻⁴ |
+
+- **All cases keep both limits,** but one did not at first: in the mix of layer 1 with 32 rows, one value out of 65,536 was 1.41 times as far off as the original's worst, where 1.25 is allowed. The original makes the very same error at that place when it computes the same rows in a step of 8 instead of 32. Both kernels round the values between their two products to FP16, and there it matters.
+- **The kernel was changed, not the limit.** For 24 and 32 rows the way up now takes these values as two FP16 numbers each, the value and what its rounding left out. The largest error fell to 0.78 of the original's, the mean one from 0.69 to 0.62. This costs 2 µs per mix.
+- compute-sanitizer: 0 findings in memcheck, racecheck and synccheck with all variants.
+
+### 11.2 Time
+
+200 calls on a free card, in µs:
+
+| | Original, 24 / 32 rows | New, 24 / 32 rows |
+|---|---:|---:|
+| K1: shared expert, gate and choice of the experts | 115.8 / 115.3 | 24.4 / 24.5 |
+| K2: a hyperconnection | 101.4 / 101.1 | 40.9 / 52.4 |
+| K3: a gated delta net with its recurrence | 268.5 / 268.7 | at most 180 / 227 |
+
+The numbers of warps that are the fastest for 8 and 16 rows (section 5.3) are so for 24 and 32, too.
+
+**A whole decode step,** from traced runs of the two routes in `fast` with drafts at 260 W, the median from the start of one step to that of the next. A trace is not a benchmark, the ratio counts:
+
+| Requests in the step | Rows | Original's kernels | New kernels | |
+|---|---:|---:|---:|---:|
+| 1 | 8 | 19.3 ms | 15.0 ms | 1.29 × |
+| 2 | 16 | 20.9 ms | 18.0 ms | 1.16 × |
+| 3 | 24 | 25.4 ms | 22.6 ms | **1.13 ×** |
+| 4 | 32 | 30.0 ms | 26.5 ms | **1.13 ×** |
+
+Before this extension the last two rows had no gain. A benchmark at 260 W has not been run.
+
+### 11.3 Probabilities (test 2)
+
+`rustport-score` reads several texts at a time with `--at-once`. With the 30 texts of section 2.2, against the original's kernels on the same route in `fast`:
+
+| | Limit | Three at a time | Four at a time |
+|---|---:|---:|---:|
+| Apart | 0.075 | 0.0633 | 0.0637 |
+| Worse, plus two standard errors | 0.003 | −0.0002 + 0.0018 = 0.0016 | +0.0014 + 0.0018 = **0.0032** |
+| Same likeliest token | – | 96.6 % | 96.6 % |
+
+**With four at a time the second limit is missed by 0.0002.** With a standard error of 0.0009, though, two kernels that are equally good miss it in about one of eleven comparisons. 30 texts are too few to decide this. So a second set was made, `score_texts.py --second`: 116 texts of the same kinds with 111,872 tokens, from all files of the original that the first set does not touch. Its make, the unchanged limits and the comparisons to run were fixed before any of its results; and it was put to the kernels for one and two requests as well, which had passed before:
+
+| Second set, 116 texts | Limit | One | Two | Three | Four |
+|---|---:|---:|---:|---:|---:|
+| Apart | 0.075 | 0.0593 | 0.0595 | 0.0598 | 0.0592 |
+| Worse, nats per token | – | +0.0003 | +0.0003 | 0.0000 | +0.0007 |
+| Worse, plus two standard errors | 0.003 | 0.0012 | 0.0011 | 0.0011 | 0.0016 |
+| Same likeliest token | – | 96.9 % | 96.9 % | 96.7 % | 96.8 % |
+
+- **All four keep both limits,** with half the standard error.
+- With four at a time both sets lean the same way, together +0.0009 ± 0.0004. If that is more than chance, it is 0.09 % in perplexity. For comparison, the original's kernels with four texts at a time and with one differ by 0.0006 ± 0.0005 on the second set and are 0.0614 apart.
+- The file's SHA-256: `de32981762446c112553fdf6916e61566e64f5b158dce741fdd6567333d8cbf9`.
+
+### 11.4 GSM8K (test 3)
+
+All 1,319 questions, `fast` with drafts:
+
+| | Original's kernels | New kernels | Only one side right | McNemar's p |
+|---|---:|---:|---:|---:|
+| 3×300K, three at a time | 1,273 (96.51 %) | 1,275 (96.66 %) | 11 / 13 | 0.84 |
+| 4×262K, four at a time | 1,274 (96.59 %) | 1,274 (96.59 %) | 8 / 8 | 1.00 |
+
+Both keep the limits: at most 1.0 percentage point worse, p at least 0.05.
+
+**Open:** the runtime image still holds the kernels for up to 16 rows.
