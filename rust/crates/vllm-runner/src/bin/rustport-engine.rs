@@ -53,7 +53,7 @@ use vllm_runner::engine_parity::{
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
 use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup, RouteFiles, DFLASH_DRAFTS};
 use vllm_runner::request::RouteSampling;
-use vllm_runner::route::{Mode, Route};
+use vllm_runner::route::{Mode, PrefillPace, Route};
 use vllm_runner::runner::Runner;
 use vllm_sys::dist::{log_line, run_ranks, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, reference_dir};
@@ -223,7 +223,12 @@ fn drive(
         })
         .transpose()?;
     let num_drafts = spec.as_ref().map(|spec| spec.num_tokens);
-    let pace = route.prefill_pace(num_drafts.is_some(), setup.group.world_size());
+    // A run of v0.3.8 has the pace of its launcher, on every route.
+    let pace = if c.long_prefill_token_threshold == PrefillPace::V0_3_8.token_threshold {
+        PrefillPace::V0_3_8
+    } else {
+        route.prefill_pace(num_drafts.is_some(), setup.group.world_size())
+    };
     let settings = scheduler_config(route, pace, None, spec)?;
     // What the reference's scheduler ran with must be the route's.
     let own = TapeConfig {

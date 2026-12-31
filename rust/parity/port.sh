@@ -3,8 +3,8 @@
 # based on upstream vLLM (github.com/vllm-project/vllm).
 #
 # Starts and stops the port's rustport-server on a route of routes.sh, sourced
-# by run_http.sh and run_bench.sh after server.sh. Needs HERE, BASE, ROUTE,
-# MODEL, SERVED and MAX_NUM_SEQS. RUSTPORT_SERVER_AOT names other kernels than aot_dir's.
+# by run_http.sh and run_bench.sh after server.sh. Needs HERE, BASE, RELEASE,
+# ROUTE, MODEL, SERVED and MAX_NUM_SEQS. RUSTPORT_SERVER_AOT names other kernels than aot_dir's.
 # RUSTPORT_REF_DRAFT=1 gives the port the draft model of server.sh, too,
 # RUSTPORT_REF_MODE its mode and RUSTPORT_PLE_PLACEMENT the place of the N-gram
 # table, which Muse Glimmer does not have. RUSTPORT_NEW_KERNELS is the server's
@@ -78,9 +78,9 @@ start_port() {
   else
     model=(--engram-config '{"disk_offload":true}')
   fi
-  case $ROUTE in
+  case $RELEASE in
     # The launcher of v0.3.8, for every model.
-    muse | nvfp4kv[12]x) model+=(--long-prefill-token-threshold 128 --prefill-schedule-interval 4) ;;
+    0.3.8) model+=(--long-prefill-token-threshold 128 --prefill-schedule-interval 4) ;;
     # That of v0.3.5-post8 for DFlash2 on two GPUs with several requests.
     *) [[ ${RUSTPORT_REF_DRAFT:-0} != 1 ]] || (( MAX_NUM_SEQS <= 1 )) ||
       model+=(--long-prefill-token-threshold 2560) ;;

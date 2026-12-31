@@ -12,6 +12,10 @@
 # RUSTPORT_REF_MODE, RUSTPORT_PLE_PLACEMENT, RUSTPORT_NEW_KERNELS (by default
 # none, as in port.sh) and RUSTPORT_FP16_SUMS count here, too.
 #
+#   RUSTPORT_PACE            how long prompts are read beside other requests: as
+#                            the launcher of 0.3.8 or 0.3.5-post8 has it, or own,
+#                            the port's launcher's choice (default:
+#                            RUSTPORT_REF_RELEASE if that is set, else own)
 #   RUSTPORT_LAUNCHER        the program (default: target/release/rustport-launcher)
 #   RUSTPORT_RUNTIME_IMAGE   the image, read by the launcher (default: its own)
 #   RUSTPORT_ALLOW_TIGHT_KV  1 starts the container with the launcher's own
@@ -29,10 +33,15 @@ launcher_args() {
   [[ $ROUTE == muse ]] || ple=(--ple-placement "$RUSTPORT_PLE_PLACEMENT")
   local -a new=(--new-kernels "${RUSTPORT_NEW_KERNELS:-none}")
   [[ ${RUSTPORT_FP16_SUMS:-0} != 1 ]] || new+=(--fp16-sums)
+  local -a pace=()
+  case ${RUSTPORT_PACE:-${RUSTPORT_REF_RELEASE:-own}} in
+    0.3.8) pace=(--set LONG_PREFILL_TOKEN_THRESHOLD=128 --set PREFILL_SCHEDULE_INTERVAL=4) ;;
+    0.3.5-post8) pace=(--set LONG_PREFILL_TOKEN_THRESHOLD=2560 --set PREFILL_SCHEDULE_INTERVAL=1) ;;
+  esac
   launcher_cmd=("${RUSTPORT_LAUNCHER:-$HERE/../target/release/rustport-launcher}"
     --non-interactive --model-dir "$MODEL" --profile "$PROFILE" --mode "${RUSTPORT_REF_MODE:-safe}"
     --gpu-devices 0,1 --tp-size "$PARITY_TP" --service-scope local --port 8000
-    --set ENABLE_AUTO_TOOL_CHOICE=1 "${spec[@]}" "${ple[@]}" "${new[@]}" "${PARITY_SETS[@]}" "$@")
+    --set ENABLE_AUTO_TOOL_CHOICE=1 "${spec[@]}" "${ple[@]}" "${new[@]}" "${pace[@]}" "${PARITY_SETS[@]}" "$@")
 }
 
 LAUNCHED=0
