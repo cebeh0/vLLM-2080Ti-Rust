@@ -1,0 +1,14 @@
+{
+  "vllm.v1.worker.gpu.sample.logprob._fill_logprob_token_ids_kernel": {
+    "configs_expr": "[{'NUM_TOPK': 0, 'PADDED_COLS': next_power_of_2(n), 'topk_indices_stride': 128, 'out_token_ids_stride': 1 + n, 'out_valid_mask_stride': 1 + n} for n in range(1, 129)]",
+    "why": "v1/worker/gpu/sample/logprob.py compute_topk_scores(): NUM_TOPK = num_logprobs, the most logprobs a request of the batch asks for (0 to max_logprobs = 20), PADDED_COLS = next_power_of_2(num_cols) with num_cols = max(num_logprobs, max_per_req_token_ids), the latter 1 to MAX_LOGPROB_TOKEN_IDS = 128 (sampling_params.py). The output's rows are 1 + num_cols wide, those of the top tokens num_logprobs; without top tokens the kernel gets the state's token ids, 128 wide. A request has logprobs or logprob_token_ids, not both (entrypoints/openai/chat_completion/protocol.py and completion/protocol.py, to_sampling_params()), and the route serves one at a time, so NUM_TOPK is 0. The captures asked for four ids only."
+  },
+  "vllm.v1.worker.gpu.sample.logprob._topk_log_softmax_kernel": {
+    "configs_expr": "[{'TOPK_BLOCK_SIZE': min(next_power_of_2(n), 1024), 'topk': n, 'topk_ids_stride': n} for n in range(1, 130)]",
+    "why": "v1/worker/gpu/sample/logprob.py compute_token_logprobs(): TOPK_BLOCK_SIZE = min(next_power_of_2(num_logprobs), _MAX_TOPK_BLOCK = 1024) with num_logprobs = token_ids.shape[1], the sampled or prompt token plus k top logprobs; k is at most max_logprobs, which the route leaves at its default 20 (config/model.py), or the sampled token plus the batch's most logprob_token_ids, at most MAX_LOGPROB_TOKEN_IDS = 128 (sampling_params.py), so num_logprobs is 1..129. topk and the row stride are num_logprobs too: 16 of them (top_logprobs 15) are another variant than 15 or 17."
+  },
+  "vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils._resample_kernel": {
+    "configs": [{"target_logits_ptr": "*fp32", "SKIP_MASKED_BLOCKS": false}],
+    "why": "v1/worker/gpu/spec_decode/rejection_sampler.py _verify(): apply_sampling_params() turns the logits into float32 as soon as one request of the batch needs logits processing, and SKIP_MASKED_BLOCKS is True only if one of them may mask logits. A temperature other than 0 and 1 needs processing without masking anything (v1/worker/gpu/sample/states.py add_request() and masks_logits()) when the request switches off the top_k 64 and top_p 0.95 the checkpoint's generation config would add (top_k=0, top_p=1). The capture's sampling cases always kept one of them."
+  }
+}

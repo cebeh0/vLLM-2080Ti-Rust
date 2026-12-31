@@ -34,7 +34,7 @@ aot_dir() {
     nvfp4kv) echo "$target/aot-nvfp4kv" ;;
     nvfp4kv1x) echo "$BASE/aot/route-nvfp4kv-1x1M" ;;
     nvfp4kv2x) echo "$BASE/aot/route-nvfp4kv-2x524K" ;;
-    muse) echo "$BASE/aot/route-muse" ;;
+    muse | museint4) echo "$BASE/aot/route-$ROUTE" ;;
     *) echo "rustport-server has no route $ROUTE" >&2; return 1 ;;
   esac
 }

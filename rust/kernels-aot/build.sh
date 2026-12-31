@@ -21,7 +21,9 @@
 #      variant at launch;
 #   4. humming/build.py replays every Humming kernel of routes/<route>/humming
 #      and checks it against humming/expected.jsonl, and likewise those that add
-#      up in FP16 in routes/<route>/humming-fp16-sums, if the route has them.
+#      up in FP16 in routes/<route>/humming-fp16-sums, if the route has them. A
+#      route without Humming kernels gets an empty list of them, so that it is
+#      not taken for one that is incomplete.
 #
 #   kernels-aot/build.sh <route-dir> <out-dir>
 #
@@ -43,7 +45,9 @@ tools=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 route=$(cd "$1" && pwd)
 mkdir -p "$2"
 out=$(cd "$2" && pwd)
-for f in triton/specs.jsonl triton/rules.json humming/expected.jsonl; do
+needed=(triton/specs.jsonl triton/rules.json)
+[[ ! -d $route/humming ]] || needed+=(humming/expected.jsonl)
+for f in "${needed[@]}"; do
   [[ -f $route/$f ]] || { echo "$route/$f missing" >&2; exit 2; }
 done
 rm -rf "$out/triton" "$out/humming" "$out/humming-fp16-sums" "$out/triton-enumerated.jsonl"
@@ -65,3 +69,7 @@ run python3 /tools/triton/params.py /out/triton
 for set in humming humming-fp16-sums; do
   [[ ! -d $route/$set ]] || run python3 /tools/humming/build.py --out "/out/$set" --jobs "$jobs" "/route/$set"
 done
+if [[ ! -d $route/humming ]]; then
+  mkdir "$out/humming"
+  : >"$out/humming/manifest.jsonl"
+fi

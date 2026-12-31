@@ -17,7 +17,8 @@
 #
 # RUSTPORT_IMAGE and RUSTPORT_JOBS are those of kernels-aot/build.sh. The kernels
 # of Muse Glimmer come from a later reference, RUSTPORT_IMAGE_MUSE (default
-# vllm-2080ti-ordered:0.3.8-vllm0.34.0, see parity/ordered/build.sh).
+# vllm-2080ti-ordered:0.3.8-vllm0.34.0, see parity/ordered/build.sh; with INT4
+# weights the unchanged vllm-2080ti:0.3.8-vllm0.34.0).
 set -euo pipefail
 
 aot=$(cd "$(dirname "$0")/../kernels-aot" && pwd)
@@ -33,6 +34,7 @@ routes=(
     int4align=qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image
     nvfp4kv=qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image
     muse=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
+    museint4=muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 )
 
 wanted=("${@:2}")
@@ -51,7 +53,10 @@ for route in "${routes[@]}"; do
         continue
     fi
     image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
-    [[ $name != muse ]] || image=${RUSTPORT_IMAGE_MUSE:-vllm-2080ti-ordered:0.3.8-vllm0.34.0}
+    case $name in
+        muse) image=${RUSTPORT_IMAGE_MUSE:-vllm-2080ti-ordered:0.3.8-vllm0.34.0} ;;
+        museint4) image=${RUSTPORT_IMAGE_MUSE:-vllm-2080ti:0.3.8-vllm0.34.0} ;;
+    esac
     if ! docker image inspect "$image" >/dev/null 2>&1; then
         echo "$name: left out, there is no image $image" >&2
         (( ${#wanted[@]} == 0 )) || exit 1
