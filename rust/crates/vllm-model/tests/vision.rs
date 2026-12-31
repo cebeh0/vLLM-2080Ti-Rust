@@ -33,8 +33,9 @@ use vllm_sys::dist::{run_ranks, test_args, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, Device, Result, Tensor};
 
+use common::MuseFiles;
+
 const RUN: &str = "p5-tape-image";
-const MUSE_RUN: &str = "p8-b9-tape";
 const WORLD: usize = 2;
 const DEVICES: [i32; WORLD] = [0, 1];
 /// `--mm-processor-kwargs` of the reference (the launcher's default).
@@ -144,9 +145,15 @@ impl Tower for VisionTower<'_> {
     }
 }
 
-impl Tower for MuseVisionEncoder<'_> {
+/// Muse Glimmer's, with the tape run of its checkpoint.
+struct MuseTower<'a> {
+    encoder: MuseVisionEncoder<'a>,
+    run: &'static str,
+}
+
+impl Tower for MuseTower<'_> {
     fn run(&self) -> &'static str {
-        MUSE_RUN
+        self.run
     }
 
     fn has(&self, module: &str) -> bool {
@@ -159,11 +166,12 @@ impl Tower for MuseVisionEncoder<'_> {
         comm: &TpCommunicator,
         images: &[VisionInput<'_>],
     ) -> Result<Vec<Tensor>> {
-        MuseVisionEncoder::embed(self, rt, comm, images)
+        self.encoder.embed(rt, comm, images)
     }
 
     fn shape(&self, grid: [i64; 3]) -> [i64; 2] {
-        [self.tokens(grid), self.config().text_hidden_size]
+        let encoder = &self.encoder;
+        [encoder.tokens(grid), encoder.config().text_hidden_size]
     }
 }
 
@@ -368,11 +376,9 @@ fn check_pixels(encoder: &MuseVisionEncoder<'_>, device: Device) {
     assert_eq!(pixels, expected);
 }
 
-#[test]
-fn vision_encoder_of_muse_matches_reference_on_both_ranks() {
-    let name = "vision_encoder_of_muse_matches_reference_on_both_ranks";
+fn compare_muse(name: &str, files: &MuseFiles) {
     compare(name, [&[2, 2, 1], &[2], &[2]], |tp, device, run| {
-        let dir = common::muse_model_dir();
+        let dir = files.model_dir();
         let processor = processor(&dir.join("processor_config.json"));
         let ckpt = Checkpoint::open(&dir).unwrap();
         let text = MuseConfig::from_checkpoint(&dir).unwrap();
@@ -380,6 +386,22 @@ fn vision_encoder_of_muse_matches_reference_on_both_ranks() {
         let weights = MuseVisionWeights::load(&ckpt, &config, tp, device).unwrap();
         let encoder = MuseVisionEncoder::new(&config, tp, &weights, device).unwrap();
         check_pixels(&encoder, device);
-        run(&common::muse_aot_dir().join("triton"), &processor, &encoder);
+        let tower = MuseTower {
+            encoder,
+            run: files.image_tape,
+        };
+        run(&files.triton_aot(), &processor, &tower);
     });
+}
+
+#[test]
+fn vision_encoder_of_muse_matches_reference_on_both_ranks() {
+    let name = "vision_encoder_of_muse_matches_reference_on_both_ranks";
+    compare_muse(name, &common::MUSE_NVFP4);
+}
+
+#[test]
+fn vision_encoder_of_muse_int4_matches_reference_on_both_ranks() {
+    let name = "vision_encoder_of_muse_int4_matches_reference_on_both_ranks";
+    compare_muse(name, &common::MUSE_INT4);
 }

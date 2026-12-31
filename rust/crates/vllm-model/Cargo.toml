@@ -12,13 +12,13 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+half = "2"
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 vllm-loader = { path = "../vllm-loader" }
 vllm-sys = { path = "../vllm-sys" }
 vllm-text = { path = "../vllm-text" }
 
 [dev-dependencies]
-half = "2"
 sha2 = "0.10"
 # Decodes the pictures of the vision tower's test.
 vllm-media = { path = "../vllm-media" }

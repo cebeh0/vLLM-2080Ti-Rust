@@ -15,7 +15,6 @@ use std::path::Path;
 
 use accuracy::{exact, from_e4m3, KernelError};
 use vllm_loader::Checkpoint;
-use vllm_model::humming::{DenseDispatch, HummingKernels, WeightRepack};
 use vllm_model::linear::{Nvfp4Linear, Nvfp4Weight};
 use vllm_model::moe::silu_and_mul;
 use vllm_model::muse::attention::{AttentionDims, AttentionPages};
@@ -127,25 +126,22 @@ fn columns(t: &Tensor, columns: &[i64]) -> Tensor {
 fn a_layer_of_muse_is_as_exact_as_the_original() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     load_sm75_muse().unwrap();
-    let dir = common::muse_model_dir();
+    let dir = common::MUSE_NVFP4.model_dir();
     let ckpt = Checkpoint::open(&dir).unwrap();
     let config = MuseConfig::from_checkpoint(&dir).unwrap();
     cuda::set_device(0).unwrap();
     let device = Device::Cuda(0);
     let tp = TpRank::new(0, 2).unwrap();
-    let humming = common::muse_aot_dir().join("humming");
-    let kernels = HummingKernels::open(&humming).unwrap();
-    let repack = WeightRepack::load(&kernels, 0, 4).unwrap();
-    let dense = DenseDispatch::open(&kernels, &humming).unwrap();
-    let triton = common::muse_aot_dir().join("triton");
+    let humming = common::MUSE_NVFP4.humming(0).unwrap().unwrap();
+    let triton = common::MUSE_NVFP4.triton_aot();
     let own = common::triton_aot_dir().with_file_name("own");
     let rt = Runtime::new(0, &triton)
         .unwrap()
         .with_new_kernels(NewKernels::ALL.of(ModelFamily::Muse), &own)
         .unwrap();
-    let loader = MuseWeightLoader::new(&ckpt, &config, tp, device, &repack).unwrap();
+    let loader = MuseWeightLoader::new(&ckpt, &config, tp, device, Some(&humming.repack)).unwrap();
     let cos_sin = loader.rotary_cos_sin().unwrap();
-    let dumps = common::StepDumps::open_in(common::MUSE_TAPE, "short-sky-blue", 0, "step1");
+    let dumps = common::StepDumps::open_in(common::MUSE_NVFP4.tape, "short-sky-blue", 0, "step1");
     let dump = |module: &str, output: &str| common::dump_tensor(&dumps.one(module), output, device);
     let d = LayerSizes {
         hidden: config.hidden_size,
@@ -168,7 +164,8 @@ fn a_layer_of_muse_is_as_exact_as_the_original() {
     for l in [1, 26, without_rope] {
         let name = format!("{MUSE_TEXT_MODEL}.layers.{l}");
         let w = loader.layer(l).unwrap();
-        let linear = |w| Nvfp4Linear::new(w, &dense, &rt).unwrap();
+        let p = w.nvfp4().unwrap();
+        let linear = |w| Nvfp4Linear::new(w, &humming.dispatch, &rt).unwrap();
         // Some outputs of every product stand for all.
         let some = |outputs: i64| -> Vec<i64> {
             let blocks = outputs / 64;
@@ -178,19 +175,19 @@ fn a_layer_of_muse_is_as_exact_as_the_original() {
                 .collect()
         };
         let gate_all: Vec<i64> = (0..queries).collect();
-        let gate_weight = Packed::new(&w.output_gate_proj).rows(&gate_all);
+        let gate_weight = Packed::new(&p.output_gate_proj).rows(&gate_all);
         let heads = [0, 7, d.heads - 1, d.heads, d.heads + 1];
         let qkv_some: Vec<i64> = (heads.iter())
             .flat_map(|h| h * HEAD..(h + 1) * HEAD)
             .collect();
-        let qkv_weight = Packed::new(&w.qkv_proj).rows(&qkv_some);
+        let qkv_weight = Packed::new(&p.qkv_proj).rows(&qkv_some);
         let hidden_some = some(d.hidden);
-        let o_weight = Packed::new(&w.o_proj).rows(&hidden_some);
-        let down_weight = Packed::new(&w.down_proj).rows(&hidden_some);
-        let inner = w.gate_up_proj.outputs / 2;
+        let o_weight = Packed::new(&p.o_proj).rows(&hidden_some);
+        let down_weight = Packed::new(&p.down_proj).rows(&hidden_some);
+        let inner = p.gate_up_proj.outputs / 2;
         let act_some = some(inner);
         let up_some: Vec<i64> = act_some.iter().map(|n| n + inner).collect();
-        let gate_up = Packed::new(&w.gate_up_proj);
+        let gate_up = Packed::new(&p.gate_up_proj);
         let (mlp_gate, mlp_up) = (gate_up.rows(&act_some), gate_up.rows(&up_some));
         let before = dump(&format!("{MUSE_TEXT_MODEL}.layers.{}", l - 1), "out.0");
         let [attn_out, attn] = ["self_attn", "self_attn.attn"]
@@ -254,8 +251,8 @@ fn a_layer_of_muse_is_as_exact_as_the_original() {
                 positions: &positions,
                 cos_sin: rope,
             };
-            let own_in = few.attention_in(&w, &x, &to).unwrap();
-            let qkv = linear(&w.qkv_proj).forward(&x_plain).unwrap();
+            let own_in = few.attention_in(p, &x, &to).unwrap();
+            let qkv = linear(&p.qkv_proj).forward(&x_plain).unwrap();
             let parts = ops::split_with_sizes(&qkv, &[queries, HEAD, HEAD], -1).unwrap();
             let norm = |t: &Tensor, size: i64| {
                 let heads = ops::reshape(t, &[-1, HEAD]).unwrap();
@@ -334,7 +331,7 @@ fn a_layer_of_muse_is_as_exact_as_the_original() {
             // The way out of it.
             let y = first(&attn);
             let y_heads = ops::view(&y, &[rows, d.heads, HEAD]).unwrap();
-            let gate = linear(&w.output_gate_proj).forward(&x_plain).unwrap();
+            let gate = linear(&p.output_gate_proj).forward(&x_plain).unwrap();
             let gate = ops::sigmoid(&gate).unwrap();
             let truth_gate = ops::sigmoid(&ops::linear(&x64, &gate_weight).unwrap()).unwrap();
             compare(
@@ -343,11 +340,11 @@ fn a_layer_of_muse_is_as_exact_as_the_original() {
                 &own_in.gate.plain(rows).unwrap(),
                 &truth_gate,
             );
-            let today = linear(&w.o_proj)
+            let today = linear(&p.o_proj)
                 .forward(&ops::mul(&gate, &y).unwrap())
                 .unwrap();
             let own_out = few
-                .attention_out(&w.o_proj, &y_heads, &own_in.gate)
+                .attention_out(&p.o_proj, &y_heads, &own_in.gate)
                 .unwrap();
             let gated = ops::mul(&truth_gate, &exact(&y)).unwrap();
             let truth = ops::linear(&gated, &o_weight).unwrap();
@@ -356,8 +353,8 @@ fn a_layer_of_muse_is_as_exact_as_the_original() {
 
             // The MLP.
             let x_plain = x_mlp.plain(rows).unwrap();
-            let act = silu_and_mul(&linear(&w.gate_up_proj).forward(&x_plain).unwrap()).unwrap();
-            let own_act = few.mlp_in(&w.gate_up_proj, &x_mlp).unwrap();
+            let act = silu_and_mul(&linear(&p.gate_up_proj).forward(&x_plain).unwrap()).unwrap();
+            let own_act = few.mlp_in(&p.gate_up_proj, &x_mlp).unwrap();
             let own_plain = own_act.plain(rows).unwrap();
             let x64 = exact(&x_plain);
             let gate = ops::linear(&x64, &mlp_gate).unwrap();
@@ -365,8 +362,8 @@ fn a_layer_of_muse_is_as_exact_as_the_original() {
             let truth = ops::mul(&gate, &ops::linear(&x64, &mlp_up).unwrap()).unwrap();
             let some = |t: &Tensor| columns(t, &act_some);
             compare("MLP in", &some(&act), &some(&own_plain), &truth);
-            let today = linear(&w.down_proj).forward(&own_plain).unwrap();
-            let own_out = few.mlp_out(&w.down_proj, &own_act).unwrap();
+            let today = linear(&p.down_proj).forward(&own_plain).unwrap();
+            let own_out = few.mlp_out(&p.down_proj, &own_act).unwrap();
             let truth = ops::linear(&exact(&own_plain), &down_weight).unwrap();
             compare("MLP out", &picked(&today), &picked(&own_out), &truth);
         }

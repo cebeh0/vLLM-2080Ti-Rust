@@ -38,6 +38,7 @@ use std::sync::mpsc;
 use std::thread;
 
 use vllm_loader::{Checkpoint, HostTensor};
+use vllm_sys::w4a8::PackedWeight;
 use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use crate::config::{LayerType, TextConfig};
@@ -694,7 +695,8 @@ impl ModelWeights {
 /// The parameters of a linear layer: `weight`, for INT4 `weight_packed`
 /// and `weight_scale` (`convert_linear_layer_to_humming_standard` moves
 /// `weight_packed` to `weight`, which keeps the loader's name and lists
-/// `weight` as its alias), for NVFP4 those of [`push_nvfp4`].
+/// `weight` as its alias), for NVFP4 those of [`push_nvfp4`], for fractional
+/// INT4 those of [`push_w4a8`].
 pub(crate) fn push_linear<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'a LinearWeight) {
     match w {
         LinearWeight::Half(t) => out.push((format!("{p}weight"), t)),
@@ -703,6 +705,7 @@ pub(crate) fn push_linear<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &
             (format!("{p}weight_scale"), &q.scale),
         ]),
         LinearWeight::Nvfp4(q) => push_nvfp4(out, p, q),
+        LinearWeight::W4a8(q) => push_w4a8(out, p, q),
     }
 }
 
@@ -713,6 +716,15 @@ pub(crate) fn push_nvfp4<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'
         (format!("{p}weight"), &w.weight),
         (format!("{p}weight_scale"), &w.scale),
         (format!("{p}weight_scale_2"), &w.scale_2),
+    ]);
+}
+
+/// The buffers of a fractional INT4 layer
+/// (`MuseW4A8LinearMethod._try_repack_custom`).
+pub(crate) fn push_w4a8<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'a PackedWeight) {
+    out.extend([
+        (format!("{p}_w4a8_codes"), &w.codes),
+        (format!("{p}_w4a8_params"), &w.params),
     ]);
 }
 
@@ -995,7 +1007,7 @@ fn load_moe(src: &Source<'_>, p: &str, d: &Dims, repack: &WeightRepack) -> Resul
             .replicated(&format!("{m}shared_expert_gate.weight"), &[1, d.hidden])?,
         shared_gate_up: src.half(&gate_up)?,
         shared_down: src.half(&down)?,
-        experts: match src.quant.experts() {
+        experts: match src.quant.experts()? {
             ExpertFormat::Nvfp4 => load_experts(src, &format!("{m}experts."), d, repack)?,
             ExpertFormat::Int4 => load_int4_experts(src, &format!("{m}experts."), d, repack)?,
             ExpertFormat::Fp8Block => load_fp8_experts(src, &format!("{m}experts."), d, repack)?,

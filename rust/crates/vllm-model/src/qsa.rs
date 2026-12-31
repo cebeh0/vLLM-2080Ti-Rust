@@ -1602,6 +1602,7 @@ impl<'w> QsaLayer<'w> {
             LinearWeight::Half(t) => t.sizes()?,
             LinearWeight::Int4(q) => vec![q.shape_n, q.shape_k],
             LinearWeight::Nvfp4(q) => vec![q.outputs, q.shape_k],
+            LinearWeight::W4a8(q) => vec![q.outputs, q.inputs],
         };
         if qkv_shape != [qkv_rows, dims.hidden] {
             return Err(Error::new(format!(
@@ -1621,9 +1622,9 @@ impl<'w> QsaLayer<'w> {
         Ok(Self {
             k_scale: host_scale(&w.k_scale, "k_scale")?,
             v_scale: host_scale(&w.v_scale, "v_scale")?,
-            qkv_proj: Linear::new(&w.qkv_proj, dense, rt)?,
+            qkv_proj: Linear::new(&w.qkv_proj, Some(dense), rt)?,
             index_qk_proj: w.index_qk_proj.as_ref().map(Linear::Half),
-            o_proj: Linear::new(&w.o_proj, dense, rt)?,
+            o_proj: Linear::new(&w.o_proj, Some(dense), rt)?,
             name,
             dims,
             w,

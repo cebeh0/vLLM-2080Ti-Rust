@@ -4,23 +4,28 @@
 
 //! The text model of Muse Glimmer 1.5 on one rank: `MuseGlimmerModel.forward`
 //! and `compute_logits` (`model_executor/models/muse_glimmer.py`) as they run
-//! for the NVFP4 checkpoint on two SM75 cards, with the packed embedding and
-//! the norm kernel of `vllm_sm75_muse`.
+//! on two SM75 cards, with the packed embedding and the norm kernel of
+//! `vllm_sm75_muse`. With NVFP4 weights the products are Humming's; with
+//! fractional INT4 ones they are those of `vllm_sm75_muse.w4a8`, whose kernels
+//! also make the norm in front of a product and quantize its result.
 //!
 //! As in the reference's model runner, the token embeddings
 //! (`embed_input_ids`) come before the forward.
 
 use vllm_sys::dist::TpCommunicator;
-use vllm_sys::{Arg, DType, Error, Result, Tensor};
+use vllm_sys::w4a8::{Norm, PackedWeight, PeerExchange, QuantizedRows, MAX_ROWS};
+use vllm_sys::{Arg, DType, Error, Result, Stream, Tensor};
 
 use super::attention::{AttentionPages, AttentionPlanner, AttentionStep};
 use super::own::{check_scales, FewRows, LayerSizes, Places};
-use super::weights::{MuseLayerWeights, PackedEmbedding};
+use super::weights::{
+    EmbeddingScales, LayerProjections, MuseLayerWeights, PackedEmbedding, Projections,
+};
 use super::{MuseConfig, MuseWeights};
 use crate::dflash::{SharedLayers, TargetHead};
 use crate::embedding::{VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::humming::DenseDispatch;
-use crate::linear::Nvfp4Linear;
+use crate::linear::{Linear, Nvfp4Linear};
 use crate::model::{gather_logits, ModelOutput};
 use crate::moe::silu_and_mul;
 use crate::ops;
@@ -32,6 +37,14 @@ use crate::weights::TpRank;
 pub const MUSE_TEXT_MODEL: &str = "model";
 /// Module path of the logits processor.
 pub const MUSE_LOGITS_PROCESSOR: &str = "logits_processor";
+
+/// The least rows of an INT4 product whose parts the ranks exchange while they
+/// compute it (`_try_peer_pipeline`).
+const EXCHANGED_ROWS: i64 = 128;
+/// The rows of a chunk of an MLP, if that many or more chunks of them make up
+/// a step (`_fused_decoder_mlp_chunked`).
+const MLP_CHUNK: i64 = 256;
+const LEAST_MLP_CHUNKS: i64 = 2;
 
 /// `RMSNorm` over the last dimension with a weight of the input's dtype or
 /// none (`_C::rms_norm`).
@@ -83,8 +96,33 @@ pub fn muse_norm(
     Ok(out)
 }
 
-/// `VocabParallelEmbedding.forward` with `PackedMuseEmbedding`: every rank
-/// looks up its own rows, the sum over the ranks has them all.
+/// `MuseFractionalEmbeddingMethod.embedding`: the rows `ids` of an embedding of
+/// 4-bit codes with a scale and an offset per group.
+fn fractional_rows(
+    ids: &Tensor,
+    weight: &Tensor,
+    scale: &Tensor,
+    offset: &Tensor,
+) -> Result<Tensor> {
+    let packed = ops::index_select(weight, 0, ids)?;
+    let low = ops::bitwise_and(&packed, 0x0f)?;
+    let high = ops::shift_right(&packed, 4)?;
+    let codes = ops::stack(&[&low, &high], -1)?;
+    let per_group = |t: &Tensor| -> Result<Tensor> {
+        ops::unsqueeze(
+            &ops::to_dtype(&ops::index_select(t, 0, ids)?, DType::F32)?,
+            -1,
+        )
+    };
+    let (scales, offsets) = (per_group(scale)?, per_group(offset)?);
+    let (rows, groups) = (ids.numel()?, scales.sizes()?[1]);
+    let codes = ops::to_dtype(&ops::reshape(&codes, &[rows, groups, -1])?, DType::F32)?;
+    let values = ops::mul(&ops::add(&codes, &offsets)?, &scales)?;
+    ops::to_dtype(&ops::reshape(&values, &[rows, -1])?, DType::F16)
+}
+
+/// `VocabParallelEmbedding.forward` with a packed embedding: every rank looks
+/// up its own rows, the sum over the ranks has them all.
 fn packed_embedding(
     comm: &TpCommunicator,
     input_ids: &Tensor,
@@ -95,20 +133,31 @@ fn packed_embedding(
     let (start, end) = (vocab.org_vocab_start_index, vocab.org_vocab_end_index);
     let own = ops::logical_and(&ops::ge(input_ids, start)?, &ops::lt(input_ids, end)?)?;
     let ids = ops::mul(&own, &ops::add_int(input_ids, -start)?)?;
-    let rows = input_ids.numel()?;
-    let hidden = weight.weight.sizes()?[1] * 2;
-    let out = ops::empty(&[rows, hidden], DType::F16, input_ids.device()?)?;
-    ops::call_void(
-        "sm75_muse::gather_fp4",
-        "",
-        &[
-            Arg::Tensor(&ops::to_dtype(&ids, DType::I64)?),
-            Arg::Tensor(&weight.weight),
-            Arg::Tensor(&weight.weight_scale),
-            Arg::Tensor(&weight.weight_scale_2),
-            Arg::Tensor(&out),
-        ],
-    )?;
+    let out = match &weight.scales {
+        EmbeddingScales::Nvfp4 {
+            weight_scale,
+            weight_scale_2,
+        } => {
+            let sizes = [input_ids.numel()?, weight.weight.sizes()?[1] * 2];
+            let out = ops::empty(&sizes, DType::F16, input_ids.device()?)?;
+            ops::call_void(
+                "sm75_muse::gather_fp4",
+                "",
+                &[
+                    Arg::Tensor(&ops::to_dtype(&ids, DType::I64)?),
+                    Arg::Tensor(&weight.weight),
+                    Arg::Tensor(weight_scale),
+                    Arg::Tensor(weight_scale_2),
+                    Arg::Tensor(&out),
+                ],
+            )?;
+            out
+        }
+        EmbeddingScales::W4a8 {
+            weight_scale,
+            zero_point,
+        } => fractional_rows(&ids, &weight.weight, weight_scale, zero_point)?,
+    };
     let others = ops::unsqueeze(&ops::logical_not(&own)?, -1)?;
     ops::masked_fill_(&out, &others, 0)?;
     match comm.world_size() {
@@ -142,12 +191,23 @@ pub struct MuseLayerCache {
 struct MuseLayer<'w> {
     name: String,
     weights: &'w MuseLayerWeights,
-    qkv_proj: Nvfp4Linear<'w>,
-    output_gate_proj: Nvfp4Linear<'w>,
-    o_proj: Nvfp4Linear<'w>,
-    gate_up_proj: Nvfp4Linear<'w>,
-    down_proj: Nvfp4Linear<'w>,
+    products: Products<'w>,
     use_rope: bool,
+}
+
+/// What multiplies with the matrices of a layer.
+#[derive(Debug)]
+enum Products<'w> {
+    Nvfp4(Projections<Nvfp4Linear<'w>>),
+    W4a8(&'w Projections<PackedWeight>),
+}
+
+/// One layer in one step.
+#[derive(Debug, Clone, Copy)]
+struct LayerStep<'a> {
+    layer: &'a MuseLayer<'a>,
+    cache: &'a MuseLayerCache,
+    step: &'a MuseStep<'a>,
 }
 
 /// `MuseGlimmerForCausalLM` without the vision tower.
@@ -158,7 +218,7 @@ pub struct MuseModel<'w> {
     vocab_size: i64,
     dims: LayerSizes,
     layers: Vec<MuseLayer<'w>>,
-    lm_head: Nvfp4Linear<'w>,
+    lm_head: Linear<'w>,
     output_multiplier: f64,
     final_logit_softcapping: f64,
     aux_layers: Vec<usize>,
@@ -174,13 +234,13 @@ impl<'w> MuseModel<'w> {
         self.dims.hidden
     }
 
-    /// The model of rank `tp` over `weights` with the Humming kernels of
-    /// `dense`.
+    /// The model of rank `tp` over `weights`; NVFP4 ones need the Humming
+    /// kernels of `dense`.
     pub fn new(
         config: &MuseConfig,
         tp: TpRank,
         weights: &'w MuseWeights,
-        dense: &'w DenseDispatch,
+        dense: Option<&'w DenseDispatch>,
         rt: &Runtime,
     ) -> Result<Self> {
         if weights.layers.len() != config.num_hidden_layers {
@@ -191,18 +251,21 @@ impl<'w> MuseModel<'w> {
             )));
         }
         let world = tp.world as i64;
-        let linear = |w| Nvfp4Linear::new(w, dense, rt);
         let layers = (weights.layers.iter().zip(&config.use_rope).enumerate())
             .map(|(l, (w, &use_rope))| {
-                check_scales(rt, w)?;
                 Ok(MuseLayer {
                     name: format!("{MUSE_TEXT_MODEL}.layers.{l}"),
                     weights: w,
-                    qkv_proj: linear(&w.qkv_proj)?,
-                    output_gate_proj: linear(&w.output_gate_proj)?,
-                    o_proj: linear(&w.o_proj)?,
-                    gate_up_proj: linear(&w.gate_up_proj)?,
-                    down_proj: linear(&w.down_proj)?,
+                    products: match (&w.projections, dense) {
+                        (LayerProjections::W4a8(p), _) => Products::W4a8(p),
+                        (LayerProjections::Nvfp4(p), Some(dense)) => {
+                            check_scales(rt, p)?;
+                            Products::Nvfp4(p.try_map(|w| Nvfp4Linear::new(w, dense, rt))?)
+                        }
+                        (LayerProjections::Nvfp4(_), None) => {
+                            return Err(Error::new("NVFP4 layers without Humming kernels"))
+                        }
+                    },
                     use_rope,
                 })
             })
@@ -226,7 +289,7 @@ impl<'w> MuseModel<'w> {
                 qk_scale_factor: config.qk_scale_factor,
             },
             layers,
-            lm_head: linear(&weights.lm_head)?,
+            lm_head: Linear::new(&weights.lm_head, dense, rt)?,
             output_multiplier: config.output_multiplier,
             final_logit_softcapping: config.final_logit_softcapping,
             aux_layers: Vec::new(),
@@ -315,7 +378,11 @@ impl<'w> MuseModel<'w> {
             hidden_states = self.few_rows(comm, &few, caches, step, hidden_states, keep)?;
         } else {
             for (l, (layer, cache)) in self.layers.iter().zip(caches).enumerate() {
-                hidden_states = self.layer(rt, comm, layer, cache, step, &hidden_states)?;
+                let at = LayerStep { layer, cache, step };
+                hidden_states = match &layer.products {
+                    Products::Nvfp4(p) => self.nvfp4_layer(rt, comm, at, p, &hidden_states)?,
+                    Products::W4a8(p) => self.w4a8_layer(rt, comm, at, p, &hidden_states)?,
+                };
                 keep(l + 1, &hidden_states)?;
             }
         }
@@ -349,20 +416,23 @@ impl<'w> MuseModel<'w> {
         let (_, mut normed) = few.norms(None, &hidden, first)?;
         for (l, (layer, cache)) in self.layers.iter().zip(caches).enumerate() {
             let w = layer.weights;
-            let (planner, attention) = plan_of(layer, cache, step)?;
+            let p = w
+                .nvfp4()
+                .ok_or_else(|| Error::new("a layer without NVFP4 weights"))?;
+            let (planner, attention) = plan_of(LayerStep { layer, cache, step })?;
             let to = Places {
                 pages: &cache.pages,
                 slots: attention.slot_mapping(),
                 positions: step.positions,
                 cos_sin: layer.use_rope.then_some(&self.weights.rotary_cos_sin),
             };
-            let inputs = few.attention_in(w, &normed.ok_or_else(missing)?, &to)?;
+            let inputs = few.attention_in(p, &normed.ok_or_else(missing)?, &to)?;
             let out = planner.attend(attention, &inputs.query, cache.pages.read())?;
-            let out = reduce(comm, few.attention_out(&w.o_proj, &out, &inputs.gate)?)?;
+            let out = reduce(comm, few.attention_out(&p.o_proj, &out, &inputs.gate)?)?;
             let behind = Some((&out, &w.post_attention_layernorm));
             let (sum, x) = few.norms(behind, &hidden, Some(&w.pre_feedforward_layernorm))?;
-            let act = few.mlp_in(&w.gate_up_proj, &x.ok_or_else(missing)?)?;
-            let out = reduce(comm, few.mlp_out(&w.down_proj, &act)?)?;
+            let act = few.mlp_in(&p.gate_up_proj, &x.ok_or_else(missing)?)?;
+            let out = reduce(comm, few.mlp_out(&p.down_proj, &act)?)?;
             let behind = Some((&out, &w.post_feedforward_layernorm));
             let next = self.layers.get(l + 1).map(|l| &l.weights.input_layernorm);
             let (sum, x) = few.norms(behind, &sum.ok_or_else(missing)?, next)?;
@@ -376,25 +446,27 @@ impl<'w> MuseModel<'w> {
     /// `MuseGlimmerDecoderLayer.forward` with the norm kernel of
     /// `vllm_sm75_muse`, which also adds the residual behind attention and
     /// MLP.
-    fn layer(
+    fn nvfp4_layer(
         &self,
         rt: &Runtime,
         comm: &TpCommunicator,
-        layer: &MuseLayer<'_>,
-        cache: &MuseLayerCache,
-        step: &MuseStep<'_>,
+        at: LayerStep<'_>,
+        p: &Projections<Nvfp4Linear<'_>>,
         hidden_states: &Tensor,
     ) -> Result<Tensor> {
-        let observe = |module: &str, output: &Tensor| -> Result<()> {
-            match rt.observing() {
-                true => rt.observe(&format!("{}.{module}", layer.name), &[output]),
-                false => Ok(()),
-            }
-        };
+        let layer = at.layer;
+        let observe = |module: &str, output: &Tensor| observe(rt, layer, module, output);
         let (w, d) = (layer.weights, &self.dims);
         let x = muse_norm(hidden_states, &w.input_layernorm, None, d.rms_norm_eps)?;
         observe("input_layernorm", &x)?;
-        let x = self.attention(rt, comm, layer, cache, step, &x)?;
+        let qkv = p.qkv_proj.forward(&x)?;
+        observe("self_attn.qkv_proj", &qkv)?;
+        let out = self.attend(rt, at, &qkv)?;
+        let gate = p.output_gate_proj.forward(&x)?;
+        observe("self_attn.output_gate_proj", &gate)?;
+        let gated = ops::mul(&ops::sigmoid(&gate)?, &out)?;
+        let x = reduce(comm, p.o_proj.forward(&gated)?)?;
+        observe("self_attn.o_proj", &x)?;
         observe("self_attn", &x)?;
         let residual = muse_norm(
             &x,
@@ -410,11 +482,11 @@ impl<'w> MuseModel<'w> {
             d.rms_norm_eps,
         )?;
         observe("pre_feedforward_layernorm", &x)?;
-        let gate_up = layer.gate_up_proj.forward(&x)?;
+        let gate_up = p.gate_up_proj.forward(&x)?;
         observe("mlp.gate_up_proj", &gate_up)?;
         let x = silu_and_mul(&gate_up)?;
         observe("mlp.act_fn", &x)?;
-        let x = reduce(comm, layer.down_proj.forward(&x)?)?;
+        let x = reduce(comm, p.down_proj.forward(&x)?)?;
         observe("mlp.down_proj", &x)?;
         observe("mlp", &x)?;
         let out = muse_norm(
@@ -430,35 +502,134 @@ impl<'w> MuseModel<'w> {
         Ok(out)
     }
 
-    /// `MuseGlimmerAttention.forward` of the normalized hidden states.
-    fn attention(
+    /// `MuseGlimmerDecoderLayer.forward` with fractional INT4 weights
+    /// (`w4a8-runtime.patch`): the kernels of the norms quantize the activations
+    /// for the products behind them.
+    fn w4a8_layer(
         &self,
         rt: &Runtime,
         comm: &TpCommunicator,
-        layer: &MuseLayer<'_>,
-        cache: &MuseLayerCache,
-        step: &MuseStep<'_>,
-        x: &Tensor,
+        at: LayerStep<'_>,
+        p: &Projections<PackedWeight>,
+        hidden_states: &Tensor,
     ) -> Result<Tensor> {
-        let observe = |module: &str, outputs: &[&Tensor]| -> Result<()> {
-            match rt.observing() {
-                true => rt.observe(&format!("{}.self_attn.{module}", layer.name), outputs),
-                false => Ok(()),
+        let layer = at.layer;
+        let observe = |module: &str, output: &Tensor| observe(rt, layer, module, output);
+        let (w, d) = (layer.weights, &self.dims);
+        let gated = {
+            let x = QuantizedRows::normed(hidden_states, &w.input_layernorm, d.rms_norm_eps)?;
+            let qkv = p.qkv_proj.product(&x)?;
+            observe("self_attn.qkv_proj", &qkv)?;
+            let out = self.attend(rt, at, &qkv)?;
+            let gate = p.output_gate_proj.product(&x)?;
+            observe("self_attn.output_gate_proj", &gate)?;
+            ops::mul(&ops::sigmoid(&gate)?, &out)?
+        };
+        let x = QuantizedRows::of(&gated)?;
+        let (out, residual) = match exchange_of(comm, x.rows)? {
+            Some(exchange) => self.exchanged_mlp(rt, exchange, layer, p, &x, hidden_states)?,
+            None => {
+                let x = reduce(comm, p.o_proj.product(&x)?)?;
+                observe("self_attn.o_proj", &x)?;
+                observe("self_attn", &x)?;
+                let behind = &w.post_attention_layernorm;
+                let residual = muse_norm(&x, behind, Some(hidden_states), d.post_norm_eps)?;
+                observe("post_attention_layernorm", &residual)?;
+                let front = &w.pre_feedforward_layernorm;
+                let x = QuantizedRows::normed(&residual, front, d.rms_norm_eps)?;
+                let gate_up = p.gate_up_proj.product(&x)?;
+                observe("mlp.gate_up_proj", &gate_up)?;
+                let x = QuantizedRows::activated(&gate_up)?;
+                let x = reduce(comm, p.down_proj.product(&x)?)?;
+                observe("mlp.down_proj", &x)?;
+                observe("mlp", &x)?;
+                let behind = &w.post_feedforward_layernorm;
+                let out = muse_norm(&x, behind, Some(&residual), d.post_norm_eps)?;
+                observe("post_feedforward_layernorm", &out)?;
+                (out, residual)
             }
         };
+        if rt.observing() {
+            rt.observe(&layer.name, &[&out, &residual])?;
+        }
+        Ok(out)
+    }
+
+    /// The rest of a layer from the quantized output `x` of its attention on,
+    /// while the ranks send each other their parts of the products: the hidden
+    /// states and those between attention and MLP. Large steps go through the
+    /// MLP in chunks, so that each waits for its own rows only.
+    fn exchanged_mlp(
+        &self,
+        rt: &Runtime,
+        exchange: &PeerExchange,
+        layer: &MuseLayer<'_>,
+        p: &Projections<PackedWeight>,
+        x: &QuantizedRows,
+        hidden_states: &Tensor,
+    ) -> Result<(Tensor, Tensor)> {
+        let (w, d) = (layer.weights, &self.dims);
+        let behind = |weight| Norm {
+            weight,
+            eps: d.post_norm_eps,
+        };
+        let front = Norm {
+            weight: &w.pre_feedforward_layernorm,
+            eps: d.rms_norm_eps,
+        };
+        let rows = x.rows;
+        let attention = exchange.send(&p.o_proj, x)?;
+        observe(rt, layer, "self_attn.o_proj", &attention.part)?;
+        observe(rt, layer, "self_attn", &attention.part)?;
+        let len = match rows % MLP_CHUNK == 0 && rows >= LEAST_MLP_CHUNKS * MLP_CHUNK {
+            true => MLP_CHUNK,
+            false => rows,
+        };
+        let residual = ops::empty_like(hidden_states)?;
+        let out = ops::empty_like(hidden_states)?;
+        let mut chunks = Vec::new();
+        for start in (0..rows).step_by(usize::try_from(len).unwrap_or(1)) {
+            let of = |t: &Tensor| ops::narrow(t, 0, start, len);
+            let residual = of(&residual)?;
+            let x = attention.norms(
+                start,
+                &of(hidden_states)?,
+                behind(&w.post_attention_layernorm),
+                front,
+                &residual,
+            )?;
+            let gate_up = p.gate_up_proj.product(&x)?;
+            observe(rt, layer, "mlp.gate_up_proj", &gate_up)?;
+            let down = exchange.send(&p.down_proj, &QuantizedRows::activated(&gate_up)?)?;
+            observe(rt, layer, "mlp.down_proj", &down.part)?;
+            observe(rt, layer, "mlp", &down.part)?;
+            chunks.push((down, residual, of(&out)?));
+        }
+        for (down, residual, out) in &chunks {
+            down.norm(residual, behind(&w.post_feedforward_layernorm), out)?;
+        }
+        // Before the products are gone.
+        exchange.settle()?;
+        Ok((out, residual))
+    }
+
+    /// `MuseGlimmerAttention.forward` between its projections: the output of
+    /// every head for the queries, keys and values `qkv`, `[tokens, heads *
+    /// head_dim]`.
+    fn attend(&self, rt: &Runtime, at: LayerStep<'_>, qkv: &Tensor) -> Result<Tensor> {
+        let LayerStep { layer, cache, step } = at;
+        let observe = |module: &str, output: &Tensor| observe(rt, layer, module, output);
         let d = &self.dims;
-        let (planner, attention) = plan_of(layer, cache, step)?;
+        let (planner, attention) = plan_of(at)?;
         let (q_size, kv_size) = (d.heads * d.head_dim, d.kv_heads * d.head_dim);
-        let qkv = layer.qkv_proj.forward(x)?;
-        observe("qkv_proj", &[&qkv])?;
-        let parts = ops::split_with_sizes(&qkv, &[q_size, kv_size, kv_size], -1)?;
+        let parts = ops::split_with_sizes(qkv, &[q_size, kv_size, kv_size], -1)?;
         let [q, k, v] = &parts[..] else {
             return Err(Error::new("the projection has no three parts"));
         };
         // The norm of every head's query and key, then the positions.
         let head_norm = |x: &Tensor, size: i64| -> Result<Tensor> {
             let normed = rms_norm(&ops::reshape(x, &[-1, d.head_dim])?, d.rms_norm_eps)?;
-            observe("qk_norm", &[&normed])?;
+            observe("self_attn.qk_norm", &normed)?;
             ops::reshape(&normed, &[-1, size])
         };
         let q = ops::mul_scalar(&head_norm(q, q_size)?, d.qk_scale_factor)?;
@@ -477,12 +648,7 @@ impl<'w> MuseModel<'w> {
         )?;
         let out = planner.attend(attention, &heads(&q, d.heads)?, cache.pages.read())?;
         let out = ops::reshape(&out, &[-1, q_size])?;
-        observe("attn", &[&out])?;
-        let gate = layer.output_gate_proj.forward(x)?;
-        observe("output_gate_proj", &[&gate])?;
-        let gated = ops::mul(&ops::sigmoid(&gate)?, &out)?;
-        let out = reduce(comm, layer.o_proj.forward(&gated)?)?;
-        observe("o_proj", &[&out])?;
+        observe("self_attn.attn", &out)?;
         Ok(out)
     }
 
@@ -521,15 +687,31 @@ impl<'w> MuseModel<'w> {
     }
 }
 
+/// Shows the output of a layer's `module` to whoever observes the run.
+fn observe(rt: &Runtime, layer: &MuseLayer<'_>, module: &str, output: &Tensor) -> Result<()> {
+    match rt.observing() {
+        true => rt.observe(&format!("{}.{module}", layer.name), &[output]),
+        false => Ok(()),
+    }
+}
+
 /// The planner and the plan of a layer's KV group.
-fn plan_of<'a>(
-    layer: &MuseLayer<'_>,
-    cache: &MuseLayerCache,
-    step: &MuseStep<'a>,
-) -> Result<(&'a AttentionPlanner, &'a AttentionStep)> {
+fn plan_of(at: LayerStep<'_>) -> Result<(&AttentionPlanner, &AttentionStep)> {
+    let LayerStep { layer, cache, step } = at;
     let group = cache.group;
     (step.planners.get(group).zip(step.attention.get(group)))
         .ok_or_else(|| Error::new(format!("{}: no plan of KV group {group}", layer.name)))
+}
+
+/// The exchange for the row-parallel products of a step of `rows` rows. Small
+/// steps and those in a graph go through the all-reduce.
+fn exchange_of(comm: &TpCommunicator, rows: i64) -> Result<Option<&PeerExchange>> {
+    let Some(exchange) = comm.exchange() else {
+        return Ok(None);
+    };
+    let capturing = Stream::current(comm.device())?.is_capturing()?;
+    let takes = (EXCHANGED_ROWS..=MAX_ROWS).contains(&rows) && !capturing;
+    Ok(takes.then_some(exchange))
 }
 
 /// The sum of a row-parallel layer's output over the ranks.

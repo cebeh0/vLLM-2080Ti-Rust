@@ -41,6 +41,7 @@ pub mod sampler;
 pub mod sequence_parallel;
 pub mod step_buffer;
 pub mod vision;
+mod w4a8;
 pub mod weights;
 
 pub use config::{LayerType, RopeParameters, TextConfig};

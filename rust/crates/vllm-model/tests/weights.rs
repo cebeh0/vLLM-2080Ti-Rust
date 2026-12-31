@@ -17,7 +17,8 @@
 //! processes on two GPUs).
 //!
 //! Muse Glimmer: its NVFP4 checkpoint against the tape run `p8-b5-tape` of
-//! v0.3.8, its draft model's against `p8-b7-tape`.
+//! v0.3.8, its draft model's against `p8-b7-tape`; the two INT4 ones against
+//! `p10-tape-text` and `p10-tape-draft`.
 //!
 //! TP4 (Phase 4, building block 2): both checkpoints against the golden runs
 //! `tp4-nvfp4` and `tp4-int4` of `kernels-aot/golden/tp_weights.py`, which
@@ -37,7 +38,10 @@ use vllm_model::dflash::{DraftConfig, DraftWeights};
 use vllm_model::humming::{HummingKernels, WeightRepack};
 use vllm_model::muse::{MuseConfig, MuseVisionConfig, MuseVisionWeights, MuseWeights};
 use vllm_model::{ModelWeights, TextConfig, TpRank, VisionConfig, VisionWeights};
-use vllm_sys::{DType, Device, Tensor};
+use vllm_sys::library::{load_reference_libraries, load_sm75_muse, DEFAULT_SITE_PACKAGES};
+use vllm_sys::{cuda, DType, Device, Tensor};
+
+use common::MuseFiles;
 
 const RETIRED: [&str; 4] = [
     ".routed_experts.w13_input_scale",
@@ -237,7 +241,7 @@ fn weights_match(dir: &Path, world: usize, reference: Reference<'_>, humming_aot
     );
 }
 
-/// What the port does not hold of Muse Glimmer's linear layers: the scales of
+/// What the port does not hold of Muse Glimmer's NVFP4 layers: the scales of
 /// 4-bit inputs, which SM75 has no kernels for, and the inverse of the global
 /// scale the kernels take (`weight_scale_2`).
 const MUSE_RETIRED: [&str; 5] = [
@@ -253,19 +257,24 @@ const MUSE_RETIRED: [&str; 5] = [
 const MUSE_KV_SCALES: [&str; 4] = ["_k_scale", "_v_scale", "_q_scale", "_prob_scale"];
 
 /// The problems `check` finds on each of the two ranks, given the rank, its
-/// device and the kernel that repacks NVFP4 weights there.
-fn on_muse_ranks(check: impl Fn(TpRank, Device, &WeightRepack) -> Vec<String> + Sync) {
+/// device and the kernel that repacks the weights of `files` there.
+fn on_muse_ranks(
+    files: &MuseFiles,
+    check: impl Fn(TpRank, Device, Option<&WeightRepack>) -> Vec<String> + Sync,
+) {
+    load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
+    load_sm75_muse().unwrap();
     let problems: Vec<String> = std::thread::scope(|s| {
         let ranks: Vec<_> = (0..GPUS)
             .map(|rank| {
                 let check = &check;
                 s.spawn(move || {
                     let device = i32::try_from(rank).unwrap();
-                    let kernels =
-                        HummingKernels::open(&common::muse_aot_dir().join("humming")).unwrap();
-                    let repack = WeightRepack::load(&kernels, device, 4).unwrap();
+                    cuda::set_device(device).unwrap();
+                    let humming = files.humming(device).unwrap();
+                    let repack = humming.as_ref().map(|h| &h.repack);
                     let tp = TpRank::new(rank, GPUS).unwrap();
-                    check(tp, Device::Cuda(device), &repack)
+                    check(tp, Device::Cuda(device), repack)
                 })
             })
             .collect();
@@ -297,41 +306,56 @@ fn is_unit_kv_scale(name: &str, entry: &common::ManifestEntry) -> bool {
     entry.sha256 == sha256_hex(&expected.unwrap())
 }
 
+/// The parameters in which a repacked INT4 layer had its checkpoint's
+/// tensors: the reference leaves them empty.
+fn is_emptied(entry: &common::ManifestEntry) -> bool {
+    entry.shape.contains(&0)
+}
+
 /// Text model and vision encoder of Muse Glimmer against the tape of its
 /// route.
-#[test]
-fn muse_weights_match_reference() {
-    let dir = common::muse_model_dir();
+fn compare_muse(files: &MuseFiles) {
+    let dir = files.model_dir();
     let ckpt = Checkpoint::open(&dir).unwrap();
     let config = MuseConfig::from_checkpoint(&dir).unwrap();
     let vision = MuseVisionConfig::from_checkpoint(&dir, &config).unwrap();
-    on_muse_ranks(|tp, device, repack| {
+    on_muse_ranks(files, |tp, device, repack| {
         let weights = MuseWeights::load(&ckpt, &config, tp, device, repack).unwrap();
         let start = Instant::now();
         let encoder = MuseVisionWeights::load(&ckpt, &vision, tp, device).unwrap();
         println!("rank {}: vision encoder in {:?}", tp.rank, start.elapsed());
         let mut named = weights.named_tensors(&config);
         named.extend(encoder.named_tensors());
-        let manifest = common::weight_manifest_of(common::MUSE_TAPE, tp.rank);
+        let manifest = common::weight_manifest_of(files.tape, tp.rank);
         compare(tp.rank, &named, &manifest, |name| {
             MUSE_RETIRED.iter().any(|r| name.ends_with(r))
                 || is_unit_kv_scale(name, &manifest[name])
+                || is_emptied(&manifest[name])
         })
     });
+}
+
+#[test]
+fn muse_weights_match_reference() {
+    compare_muse(&common::MUSE_NVFP4);
+}
+
+#[test]
+fn muse_int4_weights_match_reference() {
+    compare_muse(&common::MUSE_INT4);
 }
 
 /// The draft model of Muse Glimmer against the tape of its route. Embedding
 /// and head are the target's, and the mask embedding is zeros the reference
 /// allocates and never reads, since the checkpoint has none.
-#[test]
-fn muse_draft_weights_match_reference() {
+fn compare_muse_draft(files: &MuseFiles) {
     const NOT_THE_DRAFTS: [&str; 3] = ["model.embed_tokens.", "lm_head.", "model.mask_embedding"];
-    let dir = common::muse_draft_dir();
+    let dir = files.draft_dir();
     let ckpt = Checkpoint::open(&dir).unwrap();
     let config = DraftConfig::from_dir(&dir).unwrap();
-    on_muse_ranks(|tp, device, repack| {
-        let weights = DraftWeights::load(&ckpt, &config, tp, device, Some(repack)).unwrap();
-        let path = common::tape_run_trace_dir(common::MUSE_DRAFT_TAPE)
+    on_muse_ranks(files, |tp, device, repack| {
+        let weights = DraftWeights::load(&ckpt, &config, tp, device, repack).unwrap();
+        let path = common::tape_run_trace_dir(files.draft_tape)
             .join("weights-draft")
             .join(format!("rank{}.jsonl", tp.rank));
         let manifest = common::weight_manifest_at(&path);
@@ -339,6 +363,17 @@ fn muse_draft_weights_match_reference() {
             NOT_THE_DRAFTS.iter().any(|n| name.starts_with(n))
                 || MUSE_RETIRED.iter().any(|r| name.ends_with(r))
                 || is_unit_kv_scale(name, &manifest[name])
+                || is_emptied(&manifest[name])
         })
     });
+}
+
+#[test]
+fn muse_draft_weights_match_reference() {
+    compare_muse_draft(&common::MUSE_NVFP4);
+}
+
+#[test]
+fn muse_int4_draft_weights_match_reference() {
+    compare_muse_draft(&common::MUSE_INT4);
 }

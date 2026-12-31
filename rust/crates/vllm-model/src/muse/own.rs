@@ -12,7 +12,7 @@ use vllm_sys::cubin::KernelArg;
 use vllm_sys::{DType, Error, Result, Tensor};
 
 use super::attention::AttentionPages;
-use super::weights::MuseLayerWeights;
+use super::weights::{MuseLayerWeights, Projections};
 use crate::linear::Nvfp4Weight;
 use crate::ops;
 use crate::own::{self, OwnKernels};
@@ -115,7 +115,8 @@ impl<'a> FewRows<'a> {
         w: &MuseLayerWeights,
         rows: i64,
     ) -> Result<Option<Self>> {
-        let Some(own) = rt.muse_kernels() else {
+        // The kernels are for NVFP4 weights.
+        let (Some(own), Some(w)) = (rt.muse_kernels(), w.nvfp4()) else {
             return Ok(None);
         };
         let (queries, inner) = (d.heads * d.head_dim, w.down_proj.shape_k);
@@ -193,7 +194,7 @@ impl<'a> FewRows<'a> {
     /// go to the cache.
     pub fn attention_in(
         &self,
-        w: &MuseLayerWeights,
+        w: &Projections<Nvfp4Weight>,
         x: &Sorted,
         to: &Places<'_>,
     ) -> Result<AttentionInputs> {
@@ -310,12 +311,11 @@ impl<'a> FewRows<'a> {
 
 /// The kernels read the scales of the 4-bit codes as numbers without a sign,
 /// as every quantizer writes them. Another weight is an error at the start.
-pub fn check_scales(rt: &Runtime, w: &MuseLayerWeights) -> Result<()> {
+pub fn check_scales(rt: &Runtime, w: &Projections<Nvfp4Weight>) -> Result<()> {
     if rt.muse_kernels().is_none() {
         return Ok(());
     }
-    let attention = [&w.qkv_proj, &w.output_gate_proj, &w.o_proj];
-    for w in attention.into_iter().chain([&w.gate_up_proj, &w.down_proj]) {
+    for w in w.all() {
         let largest = ops::amax(&ops::view_dtype(&w.scale, DType::U8)?, &[0, 1])?;
         if largest.to_vec::<u8>()?.iter().any(|bits| bits & 0x80 != 0) {
             return Err(Error::new(

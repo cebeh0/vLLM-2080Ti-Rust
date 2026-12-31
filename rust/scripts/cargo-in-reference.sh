@@ -60,6 +60,10 @@
 #                       on the ki-rig host)
 #   RUSTPORT_MODEL_DIR_MUSE_DRAFT
 #                       its DFlash2 draft checkpoint, likewise
+#   RUSTPORT_MODEL_DIR_MUSE_INT4, RUSTPORT_MODEL_DIR_MUSE_INT4_DRAFT
+#                       the two with fractional INT4 weights, likewise (default
+#                       ~/rustport/models/Muse-Glimmer-1.5-30B-INT4 and
+#                       ...-INT4-assistant)
 #   RUSTPORT_AOT_FP8    kernels-aot output (humming/) of the FP8 expert golden
 #                       run, mounted likewise (default target/aot-fp8)
 #   RUSTPORT_AOT_QSA_DCP
@@ -163,6 +167,14 @@ fi
 muse_draft_dir=${RUSTPORT_MODEL_DIR_MUSE_DRAFT:-/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-assistant}
 if [[ -d $muse_draft_dir ]]; then
     cache_args+=(-v "$muse_draft_dir:$muse_draft_dir:ro" -e RUSTPORT_MODEL_DIR_MUSE_DRAFT="$muse_draft_dir")
+fi
+muse_int4_dir=${RUSTPORT_MODEL_DIR_MUSE_INT4:-$HOME/rustport/models/Muse-Glimmer-1.5-30B-INT4}
+if [[ -d $muse_int4_dir ]]; then
+    cache_args+=(-v "$muse_int4_dir:$muse_int4_dir:ro" -e RUSTPORT_MODEL_DIR_MUSE_INT4="$muse_int4_dir")
+fi
+muse_int4_draft_dir=${RUSTPORT_MODEL_DIR_MUSE_INT4_DRAFT:-$HOME/rustport/models/Muse-Glimmer-1.5-30B-INT4-assistant}
+if [[ -d $muse_int4_draft_dir ]]; then
+    cache_args+=(-v "$muse_int4_draft_dir:$muse_int4_draft_dir:ro" -e RUSTPORT_MODEL_DIR_MUSE_INT4_DRAFT="$muse_int4_draft_dir")
 fi
 fp8_aot=${RUSTPORT_AOT_FP8:-$workspace/target/aot-fp8}
 if [[ -d $fp8_aot ]]; then

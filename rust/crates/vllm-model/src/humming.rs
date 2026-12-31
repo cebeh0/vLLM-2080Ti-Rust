@@ -246,7 +246,7 @@ impl WeightRepack {
     /// for FP8 experts, else 4 (NVFP4 experts, INT4 layers). A checkpoint
     /// has only one of them.
     pub fn for_checkpoint(kernels: &HummingKernels, device: i32, dir: &Path) -> Result<Self> {
-        let bits = match WeightQuant::from_checkpoint(dir)?.experts() {
+        let bits = match WeightQuant::from_checkpoint(dir)?.experts()? {
             ExpertFormat::Fp8Block => 8,
             ExpertFormat::Nvfp4 | ExpertFormat::Int4 => 4,
         };
@@ -588,6 +588,25 @@ impl DenseDispatch {
                     "no dense Humming table for [{shape_n}, {shape_k}] in {DENSE_TABLES_FILE}"
                 ))
             })
+    }
+}
+
+/// The Humming kernels of a model without experts.
+#[derive(Debug)]
+pub struct DenseKernels {
+    pub repack: WeightRepack,
+    pub dispatch: DenseDispatch,
+}
+
+impl DenseKernels {
+    /// Those of the kernels-aot output `dir` for the checkpoint in
+    /// `checkpoint`, on device `device_index`.
+    pub fn open(dir: &Path, device_index: i32, checkpoint: &Path) -> Result<Self> {
+        let kernels = HummingKernels::open(dir)?;
+        Ok(Self {
+            repack: WeightRepack::for_checkpoint(&kernels, device_index, checkpoint)?,
+            dispatch: DenseDispatch::open(&kernels, dir)?,
+        })
     }
 }
 

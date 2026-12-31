@@ -2,24 +2,28 @@
 // Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
-//! The text model of Muse Glimmer 1.5 on both ranks against the tape of its
-//! route without drafts (`p8-b5-tape`, reference image with ordered partial
-//! sums): the prefill and the decode steps of three prompts, each on the KV
-//! cache the steps before left. For `short-sky-blue` every module output has
-//! to agree bit for bit; the greedy tokens have to be the served ones for all
-//! three. `raw-repeat-9k` takes several prefill steps and leaves the sliding
+//! The text model of Muse Glimmer 1.5 on both ranks against the tapes of its
+//! routes without drafts (reference image with ordered partial sums): the
+//! prefill and the decode steps of some prompts, each on the KV cache the
+//! steps before left. The outputs of the modules that the tape has must agree
+//! bit for bit, and the greedy tokens have to be the served ones for all
+//! prompts. `raw-repeat-9k` takes several prefill steps and leaves the sliding
 //! window behind.
+//!
+//! With NVFP4 weights this is `p8-b5-tape`, with INT4 ones `p10-tape-text`.
+//! There the prompts reach every path of a layer: sums that the all-reduce
+//! makes (few tokens), and an exchange of the products with the MLP whole and
+//! in chunks.
 
 mod common;
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
 use serde_json::Value as Json;
 use vllm_loader::Checkpoint;
-use vllm_model::humming::{DenseDispatch, HummingKernels, WeightRepack};
 use vllm_model::muse::attention::{
     AttentionDims, AttentionLimits, AttentionPages, AttentionPlanner, AttentionRequest,
     AttentionStep, FloatWorkspace,
@@ -33,14 +37,47 @@ use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, load_sm75_muse, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
 
+use common::MuseFiles;
+
 const WORLD: usize = 2;
 const DEVICES: [i32; WORLD] = [0, 1];
-/// The prompts of the tape, and whether it has their module outputs.
-const PROMPTS: [(&str, bool); 3] = [
-    ("short-sky-blue", true),
-    ("medium-04", false),
-    ("raw-repeat-9k", false),
-];
+
+/// What the tape has of a prompt besides its tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dumped {
+    Nothing,
+    /// The outputs of some modules, those of the layers among them.
+    Some,
+    /// Those of all modules.
+    All,
+}
+
+/// A route's files and the prompts of its tape.
+struct Tape {
+    files: MuseFiles,
+    prompts: &'static [(&'static str, Dumped)],
+}
+
+const NVFP4: Tape = Tape {
+    files: common::MUSE_NVFP4,
+    prompts: &[
+        ("short-sky-blue", Dumped::All),
+        ("medium-04", Dumped::Nothing),
+        ("raw-repeat-9k", Dumped::Nothing),
+    ],
+};
+
+const INT4: Tape = Tape {
+    files: common::MUSE_INT4,
+    prompts: &[
+        ("short-sky-blue", Dumped::All),
+        ("raw-story", Dumped::All),
+        ("medium-10", Dumped::Some),
+        ("medium-04", Dumped::Nothing),
+        ("raw-repeat-9k", Dumped::Some),
+    ],
+};
+
 /// The whole model, which returns what its text model does.
 const ROOT: &str = "";
 
@@ -80,8 +117,8 @@ struct TapeStep {
 }
 
 /// The plans of the steps of `prompt`, as the scheduler gave them to `rank`.
-fn tape_steps(prompt: &str, rank: usize) -> Vec<TapeStep> {
-    let dir = common::tape_run_trace_dir(common::MUSE_TAPE)
+fn tape_steps(tape: &str, prompt: &str, rank: usize) -> Vec<TapeStep> {
+    let dir = common::tape_run_trace_dir(tape)
         .join("tape")
         .join(prompt)
         .join(format!("rank{rank}"));
@@ -131,6 +168,7 @@ type Observed = Rc<RefCell<Vec<(String, Vec<Tensor>)>>>;
 /// What a rank runs the steps with.
 struct Rig<'a> {
     rank: usize,
+    tape: &'static str,
     rt: &'a Runtime,
     comm: &'a TpCommunicator,
     model: &'a MuseModel<'a>,
@@ -145,16 +183,16 @@ impl Rig<'_> {
         &self,
         planners: &mut [AttentionPlanner],
         prompt: &str,
-        dumped: bool,
+        dumped: Dumped,
     ) -> (Vec<i64>, Vec<String>) {
         let (rank, device) = (self.rank, self.rt.device());
-        let served = common::served_record_in(common::MUSE_TAPE, prompt);
+        let served = common::served_record_in(self.tape, prompt);
         let mut ids = common::ids(&served["prompt_token_ids"]);
         let prompt_len = ids.len() as i64;
         ids.extend(common::ids(&served["output_token_ids"]));
         let mut blocks: Vec<Vec<i32>> = vec![Vec::new(); planners.len()];
         let (mut tokens, mut problems) = (Vec::new(), Vec::new());
-        for (n, step) in tape_steps(prompt, rank).iter().enumerate() {
+        for (n, step) in tape_steps(self.tape, prompt, rank).iter().enumerate() {
             let (start, len) = (step.num_computed_tokens, step.query_len);
             let end = start + len;
             for (all, new) in blocks.iter_mut().zip(&step.new_blocks) {
@@ -188,48 +226,67 @@ impl Rig<'_> {
                 .forward(self.rt, self.comm, self.caches, &inputs)
                 .unwrap()
                 .hidden_states;
-            if end >= prompt_len {
+            // The reference computes logits after every step, dumped or not.
+            if end >= prompt_len || dumped != Dumped::Nothing {
                 let last = Tensor::from_slice(&[len - 1], &[1], device).unwrap();
                 let logits = (self.model)
                     .compute_logits(self.rt, self.comm, &hidden, &last)
                     .unwrap();
-                tokens.push(greedy(&logits));
+                if end >= prompt_len {
+                    tokens.push(greedy(&logits));
+                }
             }
             let outputs = self.observed.borrow_mut().split_off(0);
-            if dumped {
-                let what = format!("rank {rank} step{}", n + 1);
-                problems.extend(compare_modules(&what, prompt, rank, n + 1, outputs));
+            if dumped != Dumped::Nothing {
+                let what = format!("rank {rank} {prompt} step{}", n + 1);
+                let open = |step: &str| common::StepDumps::open_in(self.tape, prompt, rank, step);
+                let dumps = [
+                    open(&format!("step{}", n + 1)),
+                    open(&format!("step{}.sample", n + 1)),
+                ];
+                problems.extend(compare_modules(&what, dumped, &dumps, outputs));
             }
         }
         (tokens, problems)
     }
 }
 
+/// The text model's `__call__` runs no hooks; what it returns the tape has as
+/// the output of the whole model.
+fn name_in_tape(module: &str) -> &str {
+    match module {
+        MUSE_TEXT_MODEL => ROOT,
+        module => module,
+    }
+}
+
+/// The modules whose outputs the tape has for `prompt`, whatever the step.
+fn dumped_modules(tape: &str, prompt: &str, rank: usize) -> HashSet<String> {
+    let steps = 1..=tape_steps(tape, prompt, rank).len();
+    steps
+        .flat_map(|n| [format!("step{n}"), format!("step{n}.sample")])
+        .map(|step| common::StepDumps::open_in(tape, prompt, rank, &step))
+        .flat_map(|dumps| dumps.files.into_iter().map(|(_, module, _)| module))
+        .collect()
+}
+
 /// The differences between the observed outputs of a step and its dumps. A
 /// module that runs several times has as many of both, in the same order.
 fn compare_modules(
     what: &str,
-    prompt: &str,
-    rank: usize,
-    step: usize,
+    dumped: Dumped,
+    dumps: &[common::StepDumps; 2],
     observed: Vec<(String, Vec<Tensor>)>,
 ) -> Vec<String> {
-    let open = |step: &str| common::StepDumps::open_in(common::MUSE_TAPE, prompt, rank, step);
-    let dumps = [
-        open(&format!("step{step}")),
-        open(&format!("step{step}.sample")),
-    ];
     let mut by_module: HashMap<&str, usize> = HashMap::new();
     let mut problems = Vec::new();
     for (module, outputs) in &observed {
-        // The text model's `__call__` runs no hooks; what it returns the tape
-        // has as the output of the whole model.
-        let module = match module.as_str() {
-            MUSE_TEXT_MODEL => ROOT,
-            module => module,
-        };
-        let at = by_module.entry(module).or_default();
+        let module = name_in_tape(module);
         let files = dumps[usize::from(module == MUSE_LOGITS_PROCESSOR)].of(module);
+        if files.is_empty() && dumped == Dumped::Some {
+            continue;
+        }
+        let at = by_module.entry(module).or_default();
         let Some(file) = files.get(*at) else {
             problems.push(format!("{what} {module}: output {at} is not in the tape"));
             continue;
@@ -263,20 +320,29 @@ fn compare_modules(
 }
 
 /// All prompts on one rank.
-fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &MuseConfig) -> Vec<String> {
+fn run_rank(
+    group: &ProcessGroup,
+    tape: &Tape,
+    ckpt: &Checkpoint,
+    config: &MuseConfig,
+) -> Vec<String> {
+    let files = &tape.files;
     let rank = group.rank();
     let device_index = DEVICES[rank];
     cuda::set_device(device_index).unwrap();
     let comm = TpCommunicator::new(group, &DEVICES).unwrap();
     let device = Device::Cuda(device_index);
     let tp = TpRank::new(rank, WORLD).unwrap();
-    let humming = common::muse_aot_dir().join("humming");
-    let kernels = HummingKernels::open(&humming).unwrap();
-    let repack = WeightRepack::load(&kernels, device_index, 4).unwrap();
-    let weights = MuseWeights::load(ckpt, config, tp, device, &repack).unwrap();
-    let rt = Runtime::new(device_index, &common::muse_aot_dir().join("triton")).unwrap();
-    let dense = DenseDispatch::open(&kernels, &humming).unwrap();
-    let model = MuseModel::new(config, tp, &weights, &dense, &rt).unwrap();
+    let humming = files.humming(device_index).unwrap();
+    let repack = humming.as_ref().map(|h| &h.repack);
+    if humming.is_none() {
+        comm.set_up_exchange(group, &DEVICES, config.hidden_size)
+            .unwrap();
+    }
+    let weights = MuseWeights::load(ckpt, config, tp, device, repack).unwrap();
+    let rt = Runtime::new(device_index, &files.triton_aot()).unwrap();
+    let dense = humming.as_ref().map(|h| &h.dispatch);
+    let model = MuseModel::new(config, tp, &weights, dense, &rt).unwrap();
 
     let dims = AttentionDims {
         heads: config.num_attention_heads / WORLD as i64,
@@ -316,6 +382,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &MuseConfig) -> Vec
 
     let rig = Rig {
         rank,
+        tape: files.tape,
         rt: &rt,
         comm: &comm,
         model: &model,
@@ -323,10 +390,15 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &MuseConfig) -> Vec
         observed: Rc::default(),
     };
     let mut problems = Vec::new();
-    for (prompt, dumped) in PROMPTS {
+    for &(prompt, dumped) in tape.prompts {
         let sink = Rc::clone(&rig.observed);
-        rt.set_observer(dumped.then(|| {
+        rt.set_observer((dumped != Dumped::Nothing).then(|| {
+            // Copies of every output of a long step do not fit on the card.
+            let wanted = (dumped == Dumped::Some).then(|| dumped_modules(files.tape, prompt, rank));
             let observer: vllm_model::runtime::Observer = Box::new(move |module, outputs| {
+                if matches!(&wanted, Some(names) if !names.contains(name_in_tape(module))) {
+                    return Ok(());
+                }
                 let copies = outputs.iter().map(|t| ops::clone(t));
                 let copies = copies.collect::<vllm_sys::Result<Vec<_>>>()?;
                 sink.borrow_mut().push((module.to_owned(), copies));
@@ -336,7 +408,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &MuseConfig) -> Vec
         }));
         let (tokens, differing) = rig.run(&mut planners, prompt, dumped);
         problems.extend(differing);
-        let record = common::served_record_in(common::MUSE_TAPE, prompt);
+        let record = common::served_record_in(files.tape, prompt);
         let served = common::ids(&record["output_token_ids"]);
         eprintln!("rank {rank} {prompt}: tokens {tokens:?}");
         if tokens != served {
@@ -348,18 +420,28 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &MuseConfig) -> Vec
     problems
 }
 
-#[test]
-fn muse_text_model_matches_reference_on_both_ranks() {
-    let name = "muse_text_model_matches_reference_on_both_ranks";
+fn compare(name: &str, tape: &Tape) {
     let problems = run_ranks(WORLD, &test_args(name), |group| {
         load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES))?;
         load_sm75_muse()?;
-        let dir = common::muse_model_dir();
+        let dir = tape.files.model_dir();
         let ckpt = Checkpoint::open(&dir)?;
         let config = MuseConfig::from_checkpoint(&dir)?;
-        group.all_gather_strings(&run_rank(group, &ckpt, &config))
+        group.all_gather_strings(&run_rank(group, tape, &ckpt, &config))
     })
     .unwrap();
     let problems: Vec<String> = problems.into_iter().flatten().collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[test]
+fn muse_text_model_matches_reference_on_both_ranks() {
+    let name = "muse_text_model_matches_reference_on_both_ranks";
+    compare(name, &NVFP4);
+}
+
+#[test]
+fn muse_int4_text_model_matches_reference_on_both_ranks() {
+    let name = "muse_int4_text_model_matches_reference_on_both_ranks";
+    compare(name, &INT4);
 }

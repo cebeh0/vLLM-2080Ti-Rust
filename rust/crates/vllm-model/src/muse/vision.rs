@@ -7,9 +7,11 @@
 //! `model_executor/models/muse_glimmer.py`) on one rank of a tensor-parallel
 //! group, and its weights.
 //!
-//! The checkpoint has the encoder's matrices as MXFP8 and NVFP4. The
+//! The NVFP4 checkpoint has the encoder's matrices as MXFP8 and NVFP4, the
+//! INT4 one as 4-bit codes with a scale and a least value, and as INT8. The
 //! reference decodes them while it loads (`unpack_vision_weights` in
-//! `muse_nvfp4.py`) and computes in float16, but for the last block's MLP
+//! `muse_nvfp4.py`, `dequantized_weights` in `load_weights` of
+//! `muse_glimmer.py`) and computes in float16, but for the last block's MLP
 //! output and the norm behind it, whose values leave float16's range on SM75.
 //!
 //! Most blocks attend within windows of 32x32 patches, every fourth one and
@@ -18,6 +20,7 @@
 
 use std::path::Path;
 
+use half::f16;
 use vllm_loader::{Checkpoint, HostTensor};
 use vllm_sys::dist::TpCommunicator;
 use vllm_sys::{DType, Device, Error, Result, Tensor};
@@ -38,9 +41,10 @@ const CHANNELS: i64 = 3;
 const LAYER_NORM_EPS: f64 = 1e-5;
 /// The base in `_make_2d_rope`.
 const ROPE_THETA: f64 = 10000.0;
-/// Input channels per scale of the two weight formats.
+/// Input channels per scale of the weight formats.
 const MXFP8_BLOCK: usize = 32;
 const NVFP4_GROUP: usize = 16;
+const INT_GROUP: usize = 32;
 
 fn err(msg: impl Into<String>) -> Error {
     Error::new(format!("vision encoder: {}", msg.into()))
@@ -278,6 +282,38 @@ fn decode_nvfp4(codes: &HostTensor, scales: &HostTensor, global: f32) -> HostTen
     bf16_tensor(codes.shape[0], 2 * codes.shape[1], bytes)
 }
 
+/// The values of float16 `bytes`.
+fn halves(bytes: &[u8]) -> impl Iterator<Item = f32> + '_ {
+    (bytes.chunks_exact(2)).map(|b| f16::from_le_bytes([b[0], b[1]]).to_f32())
+}
+
+/// Two 4-bit codes per byte, the first in its low half, with a scale and a
+/// least value per 32 columns.
+fn decode_affine(codes: &HostTensor, scales: &HostTensor, least: &HostTensor) -> HostTensor {
+    let bytes = (codes.bytes.chunks_exact(INT_GROUP / 2))
+        .zip(halves(&scales.bytes).zip(halves(&least.bytes)))
+        .flat_map(|(group, (scale, least))| {
+            group.iter().flat_map(move |&pair| {
+                let [low, high] =
+                    [pair & 15, pair >> 4].map(|code| bf16(f32::from(code) * scale + least));
+                [low[0], low[1], high[0], high[1]]
+            })
+        })
+        .collect();
+    bf16_tensor(codes.shape[0], 2 * codes.shape[1], bytes)
+}
+
+/// INT8 with a scale per 32 columns.
+fn decode_int8(codes: &HostTensor, scales: &HostTensor) -> HostTensor {
+    let bytes = (codes.bytes.chunks_exact(INT_GROUP))
+        .zip(halves(&scales.bytes))
+        .flat_map(|(group, scale)| {
+            (group.iter()).flat_map(move |&code| bf16(f32::from(code as i8) * scale))
+        })
+        .collect();
+    bf16_tensor(codes.shape[0], codes.shape[1], bytes)
+}
+
 /// The tensors of a checkpoint's encoder for one rank.
 struct Loader<'a> {
     src: Source<'a>,
@@ -298,6 +334,77 @@ impl Loader<'_> {
             weight: self.plain(&format!("{layer}.weight"), &[width], dtype)?,
             bias: self.plain(&format!("{layer}.bias"), &[width], dtype)?,
         })
+    }
+
+    /// This rank's part along `dim` of the matrix `[outputs, inputs]` of
+    /// `layer`, in the format its tensors show.
+    fn matrix(&self, layer: &str, shape: [i64; 2], dim: usize) -> Result<HostTensor> {
+        let has = |suffix: &str| self.src.ckpt.contains(&format!("{layer}.{suffix}"));
+        match () {
+            () if has("weight_min") => self.affine(layer, shape, dim),
+            () if has("weight_scale_inv") => self.mxfp8(layer, shape, dim),
+            () if has("weight_scale_2") && dim == 0 => self.nvfp4(layer, shape),
+            () if has("weight_scale") => self.int8(layer, shape, dim),
+            () => Err(err(format!("{layer} is in no format of the port"))),
+        }
+    }
+
+    /// The parts of a matrix with groups of [`INT_GROUP`] columns: `suffix`,
+    /// type and columns per entry of each.
+    fn parts<const N: usize>(
+        &self,
+        layer: &str,
+        [outputs, inputs]: [i64; 2],
+        dim: usize,
+        parts: [(&str, DType, usize); N],
+    ) -> Result<[HostTensor; N]> {
+        let mut shape = [usize_of(outputs, layer)?, usize_of(inputs, layer)?];
+        shape[dim] = self.src.tp.shard(shape[dim])?.1;
+        if shape[1] % INT_GROUP != 0 {
+            return Err(err(format!("{layer}: {} columns on a rank", shape[1])));
+        }
+        let read = |(suffix, dtype, columns): (&str, DType, usize)| {
+            let name = format!("{layer}.{suffix}");
+            let host = self.src.sharded(&name, dim)?;
+            expect_shape(&name, &host, &[shape[0], shape[1] / columns])?;
+            match host.dtype == dtype {
+                true => Ok(host),
+                false => Err(err(format!("{name}: {:?}, not {dtype:?}", host.dtype))),
+            }
+        };
+        let hosts = parts.into_iter().map(read).collect::<Result<Vec<_>>>()?;
+        hosts
+            .try_into()
+            .map_err(|_| err(format!("{layer}: a part is missing")))
+    }
+
+    /// This rank's part along `dim` of a matrix of 4-bit codes.
+    fn affine(&self, layer: &str, shape: [i64; 2], dim: usize) -> Result<HostTensor> {
+        let [codes, scales, least] = self.parts(
+            layer,
+            shape,
+            dim,
+            [
+                ("weight_packed", DType::U8, 2),
+                ("weight_scale", DType::F16, INT_GROUP),
+                ("weight_min", DType::F16, INT_GROUP),
+            ],
+        )?;
+        Ok(decode_affine(&codes, &scales, &least))
+    }
+
+    /// This rank's part along `dim` of an INT8 matrix.
+    fn int8(&self, layer: &str, shape: [i64; 2], dim: usize) -> Result<HostTensor> {
+        let [codes, scales] = self.parts(
+            layer,
+            shape,
+            dim,
+            [
+                ("weight", DType::I8, 1),
+                ("weight_scale", DType::F16, INT_GROUP),
+            ],
+        )?;
+        Ok(decode_int8(&codes, &scales))
     }
 
     /// This rank's part along `dim` of an MXFP8 matrix `[outputs, inputs]`.
@@ -345,7 +452,7 @@ impl Loader<'_> {
     /// `RowParallelLinear`: this rank's input columns and the whole bias.
     fn rows(&self, layer: &str, shape: [i64; 2], dtype: DType) -> Result<Affine> {
         Ok(Affine {
-            weight: self.src.upload(&self.mxfp8(layer, shape, 1)?, dtype)?,
+            weight: self.src.upload(&self.matrix(layer, shape, 1)?, dtype)?,
             bias: self.plain(&format!("{layer}.bias"), &shape[..1], dtype)?,
         })
     }
@@ -361,7 +468,7 @@ impl Loader<'_> {
             qkv_proj: Affine {
                 weight: self.src.half(&HostTensor::cat_rows(
                     &(qkv.iter())
-                        .map(|layer| self.mxfp8(layer, [hidden, hidden], 0))
+                        .map(|layer| self.matrix(layer, [hidden, hidden], 0))
                         .collect::<Result<Vec<_>>>()?,
                 )?)?,
                 bias: self.src.half(&HostTensor::cat_rows(
@@ -375,7 +482,7 @@ impl Loader<'_> {
             c_fc: Affine {
                 weight: self
                     .src
-                    .half(&self.nvfp4(&name("mlp.fc1"), [up, hidden])?)?,
+                    .half(&self.matrix(&name("mlp.fc1"), [up, hidden], 0)?)?,
                 bias: self.src.half(&bias(&name("mlp.fc1"))?)?,
             },
             c_proj: self.rows(

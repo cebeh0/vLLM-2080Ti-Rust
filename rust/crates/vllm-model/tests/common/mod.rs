@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value as Json;
 use vllm_loader::SafetensorsFile;
+use vllm_model::humming::DenseKernels;
 use vllm_model::ops;
 use vllm_model::sampler::SamplingParams;
 use vllm_sys::{DType, Device, Tensor};
@@ -116,32 +117,72 @@ pub fn draft_model_dir() -> PathBuf {
     )
 }
 
-/// The Muse Glimmer checkpoint (`RUSTPORT_MODEL_DIR_MUSE`).
-pub fn muse_model_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("RUSTPORT_MODEL_DIR_MUSE")
-            .expect("RUSTPORT_MODEL_DIR_MUSE (run through scripts/cargo-in-reference.sh)"),
-    )
+/// The files of a Muse route: its checkpoints, its kernels and what the
+/// reference recorded, always with the image that orders partial sums.
+#[derive(Debug, Clone, Copy)]
+pub struct MuseFiles {
+    /// The environment variable with the checkpoint; that of the draft model's
+    /// has `_DRAFT` behind it.
+    model: &'static str,
+    /// `$RUSTPORT_AOT_MULTI/route-<aot>`
+    aot: &'static str,
+    /// Whether the linear layers are Humming's.
+    humming: bool,
+    /// The tape run without drafts.
+    pub tape: &'static str,
+    /// The one with the draft model.
+    pub draft_tape: &'static str,
+    /// The one with images.
+    pub image_tape: &'static str,
 }
 
-/// Its DFlash2 draft checkpoint (`RUSTPORT_MODEL_DIR_MUSE_DRAFT`).
-pub fn muse_draft_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("RUSTPORT_MODEL_DIR_MUSE_DRAFT")
-            .expect("RUSTPORT_MODEL_DIR_MUSE_DRAFT (run through scripts/cargo-in-reference.sh)"),
-    )
-}
+/// The route with NVFP4 weights.
+pub const MUSE_NVFP4: MuseFiles = MuseFiles {
+    model: "RUSTPORT_MODEL_DIR_MUSE",
+    aot: "muse",
+    humming: true,
+    tape: "p8-b5-tape",
+    draft_tape: "p8-b7-tape",
+    image_tape: "p8-b9-tape",
+};
 
-/// The kernels-aot output of the Muse route: `$RUSTPORT_AOT_MULTI/route-muse`.
-pub fn muse_aot_dir() -> PathBuf {
-    multi_aot_dir("muse")
-}
+/// The route with fractional INT4 weights.
+pub const MUSE_INT4: MuseFiles = MuseFiles {
+    model: "RUSTPORT_MODEL_DIR_MUSE_INT4",
+    aot: "museint4",
+    humming: false,
+    tape: "p10-tape-text",
+    draft_tape: "p10-tape-draft",
+    image_tape: "p10-tape-images",
+};
 
-/// The tape run of the Muse route without drafts, recorded with the ordered
-/// reference image.
-pub const MUSE_TAPE: &str = "p8-b5-tape";
-/// The tape run of the Muse route with its draft model.
-pub const MUSE_DRAFT_TAPE: &str = "p8-b7-tape";
+impl MuseFiles {
+    pub fn model_dir(&self) -> PathBuf {
+        PathBuf::from(std::env::var(self.model).unwrap_or_else(|_| {
+            panic!("{} (run through scripts/cargo-in-reference.sh)", self.model)
+        }))
+    }
+
+    pub fn draft_dir(&self) -> PathBuf {
+        let name = format!("{}_DRAFT", self.model);
+        PathBuf::from(
+            std::env::var(&name)
+                .unwrap_or_else(|_| panic!("{name} (run through scripts/cargo-in-reference.sh)")),
+        )
+    }
+
+    pub fn triton_aot(&self) -> PathBuf {
+        multi_aot_dir(self.aot).join("triton")
+    }
+
+    /// The Humming kernels on device `device_index`, if the route has any.
+    pub fn humming(&self, device_index: i32) -> vllm_sys::Result<Option<DenseKernels>> {
+        let dir = multi_aot_dir(self.aot).join("humming");
+        self.humming
+            .then(|| DenseKernels::open(&dir, device_index, &self.model_dir()))
+            .transpose()
+    }
+}
 
 /// The tape run of the FP8-KV route.
 pub const P2_TAPE: &str = "p2-tape";

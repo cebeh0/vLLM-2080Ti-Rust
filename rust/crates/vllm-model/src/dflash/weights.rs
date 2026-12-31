@@ -4,20 +4,21 @@
 
 //! The weights of the DFlash2 draft model as one rank holds them after the
 //! reference's loader and `process_weights_after_loading`: BF16 tensors
-//! cast to FP16, NVFP4 ones repacked for the Humming GEMM, the q/k/v and
-//! gate/up projections stacked, attention and MLP split over the
+//! cast to FP16, NVFP4 ones repacked for the Humming GEMM, fractional INT4
+//! ones for the fork's, the q/k/v and gate/up projections stacked, attention and MLP split over the
 //! tensor-parallel group, everything else replicated, plus what the
 //! reference derives from them once.
 
 use vllm_loader::{Checkpoint, HostTensor};
 use vllm_sys::{DType, Device, Error, Result, Tensor};
 
-use super::config::{DraftConfig, DraftKind};
+use super::config::{DraftConfig, DraftFormat, DraftKind};
 use crate::humming::WeightRepack;
 use crate::linear::LinearWeight;
 use crate::nvfp4;
 use crate::ops;
 use crate::quant::WeightQuant;
+use crate::w4a8;
 use crate::weights::{push_linear, require_repack_bits, rotary_cos_sin_cache, Source, TpRank};
 
 /// `DFlashGroupedConv`: the kernel both sides start from and the projection
@@ -86,11 +87,19 @@ fn size(v: i64) -> Result<usize> {
     usize::try_from(v).map_err(|_| Error::new(format!("size {v}")))
 }
 
+/// How the projections are stored, with what turns them into the layout of
+/// their kernels.
+#[derive(Clone, Copy)]
+enum Format<'a> {
+    Bf16,
+    Nvfp4(&'a WeightRepack),
+    W4a8,
+}
+
 /// Reads the draft checkpoint for one rank and remembers what was read.
 struct Loader<'a> {
     src: Source<'a>,
-    /// The kernel that repacks NVFP4 projections; None for BF16 ones.
-    repack: Option<&'a WeightRepack>,
+    format: Format<'a>,
     read: Vec<String>,
 }
 
@@ -108,16 +117,23 @@ impl Loader<'_> {
         Ok(())
     }
 
-    /// Notes the tensors of the NVFP4 projection `name`.
-    fn expect_nvfp4(&mut self, name: &str, outputs: usize, inputs: usize) -> Result<()> {
-        let groups = inputs / nvfp4::GROUP;
-        self.expect(&format!("{name}.weight"), &[outputs, inputs / 2], DType::U8)?;
-        self.expect(
-            &format!("{name}.weight_scale"),
-            &[outputs, groups],
-            DType::F8E4M3,
-        )?;
-        self.expect(&format!("{name}.weight_scale_2"), &[], DType::F32)
+    /// Notes the tensors of the projection `name`.
+    fn expect_matrix(&mut self, name: &str, outputs: usize, inputs: usize) -> Result<()> {
+        let format = self.format;
+        let mut expect = |suffix: &str, shape: &[usize], dtype| {
+            self.expect(&format!("{name}.{suffix}"), shape, dtype)
+        };
+        match format {
+            Format::Bf16 => expect("weight", &[outputs, inputs], DType::BF16),
+            Format::Nvfp4(_) => {
+                expect("weight", &[outputs, inputs / 2], DType::U8)?;
+                let groups = inputs / nvfp4::GROUP;
+                expect("weight_scale", &[outputs, groups], DType::F8E4M3)?;
+                expect("weight_scale_2", &[], DType::F32)
+            }
+            Format::W4a8 => (w4a8::PARTS.iter())
+                .try_for_each(|&(part, dtype, n)| expect(part, &[outputs, inputs / n], dtype)),
+        }
     }
 
     /// The whole BF16 tensor in FP16.
@@ -134,39 +150,42 @@ impl Loader<'_> {
         let mut rows = Vec::with_capacity(parts.len());
         for (name, outputs) in parts {
             let outputs = size(*outputs)?;
-            match self.repack {
-                Some(_) => self.expect_nvfp4(name, outputs, inputs)?,
-                None => self.expect(&format!("{name}.weight"), &[outputs, inputs], DType::BF16)?,
-            }
+            self.expect_matrix(name, outputs, inputs)?;
             let (start, len) = match all {
                 true => (0, outputs),
                 false => self.src.tp.shard(outputs)?,
             };
             rows.push((name.as_str(), start, len));
         }
-        if let Some(repack) = self.repack {
-            let packed = nvfp4::column(&self.src, &rows, inputs, repack)?;
-            return Ok(LinearWeight::Nvfp4(packed));
-        }
-        let rows = (rows.iter())
-            .map(|&(name, start, len)| self.src.rows(&format!("{name}.weight"), start, len))
-            .collect::<Result<Vec<_>>>()?;
-        let weight = HostTensor::cat_rows(&rows)?;
-        Ok(LinearWeight::Half(self.src.half(&weight)?))
+        let src = &self.src;
+        Ok(match self.format {
+            Format::Nvfp4(repack) => {
+                LinearWeight::Nvfp4(nvfp4::column(src, &rows, inputs, repack)?)
+            }
+            Format::W4a8 => LinearWeight::W4a8(w4a8::column(src, &rows, inputs)?),
+            Format::Bf16 => {
+                let rows = (rows.iter())
+                    .map(|&(name, start, len)| src.rows(&format!("{name}.weight"), start, len))
+                    .collect::<Result<Vec<_>>>()?;
+                LinearWeight::Half(src.half(&HostTensor::cat_rows(&rows)?)?)
+            }
+        })
     }
 
     /// The projection `name` of this rank's part of `inputs`.
     fn row(&mut self, name: &str, outputs: i64, inputs: i64) -> Result<LinearWeight> {
         let (outputs, inputs) = (size(outputs)?, size(inputs)?);
-        if let Some(repack) = self.repack {
-            self.expect_nvfp4(name, outputs, inputs)?;
-            let packed = nvfp4::row(&self.src, name, outputs, inputs, repack)?;
-            return Ok(LinearWeight::Nvfp4(packed));
-        }
-        let name = format!("{name}.weight");
-        self.expect(&name, &[outputs, inputs], DType::BF16)?;
-        let weight = self.src.sharded(&name, 1)?;
-        Ok(LinearWeight::Half(self.src.half(&weight)?))
+        self.expect_matrix(name, outputs, inputs)?;
+        let src = &self.src;
+        Ok(match self.format {
+            Format::Nvfp4(repack) => {
+                LinearWeight::Nvfp4(nvfp4::row(src, name, outputs, inputs, repack)?)
+            }
+            Format::W4a8 => LinearWeight::W4a8(w4a8::row(src, name, outputs, inputs)?),
+            Format::Bf16 => {
+                LinearWeight::Half(src.half(&src.sharded(&format!("{name}.weight"), 1)?)?)
+            }
+        })
     }
 
     fn conv(&mut self, prefix: &str, c: &DraftConfig) -> Result<ConvWeights> {
@@ -238,14 +257,15 @@ impl DraftWeights {
         repack: Option<&WeightRepack>,
     ) -> Result<Self> {
         let hidden = config.hidden_size;
-        let repack = match (config.kind, repack) {
-            (DraftKind::Sm75Transport, _) => None,
-            (DraftKind::WideResidual, None) => {
+        let format = match (config.format, repack) {
+            (DraftFormat::Bf16, _) => Format::Bf16,
+            (DraftFormat::W4a8, _) => Format::W4a8,
+            (DraftFormat::Nvfp4, None) => {
                 return Err(Error::new("an NVFP4 draft without a repack kernel"))
             }
-            (DraftKind::WideResidual, Some(repack)) => {
+            (DraftFormat::Nvfp4, Some(repack)) => {
                 require_repack_bits(repack, 4)?;
-                Some(repack)
+                Format::Nvfp4(repack)
             }
         };
         let aux = i64::try_from(config.target_layer_ids.len())
@@ -257,7 +277,7 @@ impl DraftWeights {
                 device,
                 quant: WeightQuant::ModelOptNvfp4,
             },
-            repack,
+            format,
             read: Vec::new(),
         };
         let fc = loader.column(&[("fc".to_owned(), hidden)], aux * hidden, true)?;

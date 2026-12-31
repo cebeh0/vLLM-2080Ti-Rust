@@ -9,8 +9,10 @@
 //! `apply_humming_linear`, which calls `humming_forward` without input
 //! processing, since the activations stay FP16). NVFP4 weights with FP16
 //! activations go through the same GEMM (`HummingNvFp4LinearKernel`,
-//! [`Nvfp4Linear`]).
+//! [`Nvfp4Linear`]), and fractional INT4 weights through the fork's own kernels
+//! with INT8 activations (`MuseW4A8LinearMethod`).
 
+use vllm_sys::w4a8::{PackedWeight, QuantizedRows};
 use vllm_sys::{Arg, DType, Error, Result, Tensor};
 
 use crate::humming::DenseDispatch;
@@ -54,6 +56,7 @@ pub enum LinearWeight {
     Half(Tensor),
     Int4(Int4Weight),
     Nvfp4(Nvfp4Weight),
+    W4a8(PackedWeight),
 }
 
 impl LinearWeight {
@@ -68,6 +71,10 @@ impl LinearWeight {
             Self::Nvfp4(w) => Err(Error::new(format!(
                 "NVFP4 layer [{}, {}] has no FP16 weight",
                 w.outputs, w.shape_k
+            ))),
+            Self::W4a8(w) => Err(Error::new(format!(
+                "fractional INT4 layer [{}, {}] has no FP16 weight",
+                w.outputs, w.inputs
             ))),
         }
     }
@@ -98,16 +105,24 @@ pub enum Linear<'w> {
         locks: Tensor,
     },
     Nvfp4(Nvfp4Linear<'w>),
+    W4a8(&'w PackedWeight),
 }
 
 impl<'w> Linear<'w> {
-    pub fn new(w: &'w LinearWeight, dense: &'w DenseDispatch, rt: &Runtime) -> Result<Self> {
+    /// The layer of `w`; INT4 and NVFP4 ones need the GEMMs of `dense`.
+    pub fn new(
+        w: &'w LinearWeight,
+        dense: Option<&'w DenseDispatch>,
+        rt: &Runtime,
+    ) -> Result<Self> {
+        let dense = || dense.ok_or_else(|| Error::new("a quantized layer without Humming kernels"));
         Ok(match w {
             LinearWeight::Half(t) => Self::Half(t),
-            LinearWeight::Nvfp4(w) => Self::Nvfp4(Nvfp4Linear::new(w, dense, rt)?),
+            LinearWeight::W4a8(w) => Self::W4a8(w),
+            LinearWeight::Nvfp4(w) => Self::Nvfp4(Nvfp4Linear::new(w, dense()?, rt)?),
             LinearWeight::Int4(w) => Self::Int4 {
                 w,
-                configs: dense.configs(w.shape_n, w.shape_k)?,
+                configs: dense()?.configs(w.shape_n, w.shape_k)?,
                 locks: humming_locks(rt)?,
             },
         })
@@ -120,6 +135,11 @@ impl<'w> Linear<'w> {
             Self::Nvfp4(layer) => layer.forward(x),
             Self::Int4 { w, configs, locks } => {
                 dense_gemm(configs, x, [&w.weight, &w.scale], None, locks, w.shape_n)
+            }
+            Self::W4a8(w) => {
+                let (rows, mut shape) = as_rows(x)?;
+                shape.push(w.outputs);
+                ops::view(&w.product(&QuantizedRows::of(&rows)?)?, &shape)
             }
         }
     }
@@ -167,12 +187,8 @@ fn dense_gemm(
     locks: &Tensor,
     outputs: i64,
 ) -> Result<Tensor> {
-    let mut shape = x.sizes()?;
-    let Some(last) = shape.last_mut() else {
-        return Err(Error::new("a linear layer needs an input dimension"));
-    };
-    let inputs = ops::reshape(x, &[-1, *last])?;
-    *last = outputs;
+    let (inputs, mut shape) = as_rows(x)?;
+    shape.push(outputs);
     let [codes, scale] = weight;
     let out = ops::call_tensor(
         "humming::launch_kernel",
@@ -199,4 +215,14 @@ fn dense_gemm(
         ],
     )?;
     ops::view(&out, &shape)
+}
+
+/// `x` `[.., K]` as contiguous rows, and the dimensions in front of the last.
+fn as_rows(x: &Tensor) -> Result<(Tensor, Vec<i64>)> {
+    let mut shape = x.sizes()?;
+    let Some(inputs) = shape.pop() else {
+        return Err(Error::new("a linear layer needs an input dimension"));
+    };
+    let rows = ops::reshape(x, &[-1, inputs])?;
+    Ok((ops::contiguous(&rows)?, shape))
 }

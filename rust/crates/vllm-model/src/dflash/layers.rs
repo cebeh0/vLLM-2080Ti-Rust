@@ -679,11 +679,7 @@ pub(super) struct LayerParts<'a, 'w> {
 
 impl<'w> LayerParts<'_, 'w> {
     pub fn linear(&self, w: &'w LinearWeight) -> Result<Linear<'w>> {
-        match (w, self.dense) {
-            (LinearWeight::Half(t), _) => Ok(Linear::Half(t)),
-            (_, Some(dense)) => Linear::new(w, dense, self.rt),
-            (_, None) => Err(err("quantized weights without the Humming kernels")),
-        }
+        Linear::new(w, self.dense, self.rt)
     }
 }
 

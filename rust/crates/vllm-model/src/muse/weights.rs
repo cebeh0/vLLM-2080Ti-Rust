@@ -3,46 +3,113 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The parameters and buffers of the Muse Glimmer 1.5 text model on one
-//! tensor-parallel rank, built from the NVFP4 checkpoint the way the
-//! reference builds them: `hf_to_vllm_mapper` of `muse_glimmer.py`, the
-//! weight loaders of the linear and embedding layers with ModelOpt's NVFP4
-//! scheme (`modelopt.py`), and `process_weights_after_loading` of
-//! `HummingNvFp4LinearKernel`.
+//! tensor-parallel rank, built from a checkpoint the way the reference builds
+//! them: `hf_to_vllm_mapper` of `muse_glimmer.py` and the weight loaders of the
+//! linear and embedding layers. There are checkpoints in two formats.
 //!
-//! Every linear layer, the embedding and the output layer are NVFP4: 4-bit
+//! In NVFP4 (`modelopt.py` and `process_weights_after_loading` of
+//! `HummingNvFp4LinearKernel`) every linear layer, the embedding and the output
+//! layer are 4-bit
 //! codes (float4_e2m1, two per byte), a float8_e4m3fn scale per 16 input
 //! channels and one float32 scale per tensor. The checkpoint gives the MLP
 //! layers an activation scale too (W4A4); SM75 has no kernels for that, and
 //! the reference falls back to FP16 activations
 //! (`check_and_fallback_input_schema`), so the scale is not read.
+//!
+//! The fractional INT4 one (`fractional_q4.py`, `crate::w4a8`) has an FP16
+//! scale and offset for 256 input channels, and all activations are INT8.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
 use serde_json::Value;
 use vllm_loader::{Checkpoint, HostTensor};
+use vllm_sys::w4a8::PackedWeight;
 use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use super::MuseConfig;
 use crate::embedding::{VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::humming::WeightRepack;
-use crate::linear::Nvfp4Weight;
+use crate::linear::{LinearWeight, Nvfp4Weight};
 use crate::nvfp4::{self, Rows, GROUP};
+use crate::quant::WeightQuant;
+use crate::w4a8;
 use crate::weights::{
-    announce_layers, expect_shape, push_nvfp4, require_repack_bits, rotary_cos_sin_cache, usize_of,
-    Source, TpRank, CKPT,
+    announce_layers, expect_shape, push_linear, push_nvfp4, push_w4a8, require_repack_bits,
+    rotary_cos_sin_cache, usize_of, Source, TpRank, CKPT,
 };
 
-/// The embedding as `PackedMuseEmbedding` keeps it: this rank's rows of the
-/// checkpoint, unchanged.
+/// The embedding on one rank: its rows of the checkpoint, unchanged.
 #[derive(Debug)]
 pub struct PackedEmbedding {
-    /// uint8 `[rows, hidden / 2]`.
+    /// Two 4-bit values per byte, uint8 `[rows, hidden / 2]`.
     pub weight: Tensor,
-    /// float8_e4m3fn `[rows, hidden / 16]`.
-    pub weight_scale: Tensor,
-    /// float32 `[1]`.
-    pub weight_scale_2: Tensor,
+    pub scales: EmbeddingScales,
+}
+
+/// How the 4-bit values of a [`PackedEmbedding`] become numbers.
+#[derive(Debug)]
+pub enum EmbeddingScales {
+    /// `PackedMuseEmbedding`.
+    Nvfp4 {
+        /// float8_e4m3fn `[rows, hidden / 16]`.
+        weight_scale: Tensor,
+        /// float32 `[1]`.
+        weight_scale_2: Tensor,
+    },
+    /// `MuseFractionalEmbeddingMethod`: both float16 `[rows, hidden / 256]`.
+    W4a8 {
+        weight_scale: Tensor,
+        zero_point: Tensor,
+    },
+}
+
+/// The matrices of a decoder layer, or what computes with them.
+#[derive(Debug)]
+pub struct Projections<W> {
+    /// This rank's query rows, then its key and value rows.
+    pub qkv_proj: W,
+    pub output_gate_proj: W,
+    pub o_proj: W,
+    /// This rank's gate rows, then its up rows.
+    pub gate_up_proj: W,
+    pub down_proj: W,
+}
+
+impl<W> Projections<W> {
+    /// Every matrix under its name in the reference's layer.
+    fn named(&self) -> [(&'static str, &W); 5] {
+        [
+            ("self_attn.qkv_proj", &self.qkv_proj),
+            ("self_attn.output_gate_proj", &self.output_gate_proj),
+            ("self_attn.o_proj", &self.o_proj),
+            ("mlp.gate_up_proj", &self.gate_up_proj),
+            ("mlp.down_proj", &self.down_proj),
+        ]
+    }
+
+    /// The matrices.
+    pub fn all(&self) -> [&W; 5] {
+        self.named().map(|(_, w)| w)
+    }
+
+    /// What `f` makes of each.
+    pub fn try_map<'a, T>(&'a self, f: impl Fn(&'a W) -> Result<T>) -> Result<Projections<T>> {
+        Ok(Projections {
+            qkv_proj: f(&self.qkv_proj)?,
+            output_gate_proj: f(&self.output_gate_proj)?,
+            o_proj: f(&self.o_proj)?,
+            gate_up_proj: f(&self.gate_up_proj)?,
+            down_proj: f(&self.down_proj)?,
+        })
+    }
+}
+
+/// The matrices of a decoder layer in the checkpoint's format.
+#[derive(Debug)]
+pub enum LayerProjections {
+    Nvfp4(Projections<Nvfp4Weight>),
+    W4a8(Projections<PackedWeight>),
 }
 
 /// One decoder layer.
@@ -54,13 +121,17 @@ pub struct MuseLayerWeights {
     pub post_attention_layernorm: Tensor,
     pub pre_feedforward_layernorm: Tensor,
     pub post_feedforward_layernorm: Tensor,
-    /// This rank's query rows, then its key and value rows.
-    pub qkv_proj: Nvfp4Weight,
-    pub output_gate_proj: Nvfp4Weight,
-    pub o_proj: Nvfp4Weight,
-    /// This rank's gate rows, then its up rows.
-    pub gate_up_proj: Nvfp4Weight,
-    pub down_proj: Nvfp4Weight,
+    pub projections: LayerProjections,
+}
+
+impl MuseLayerWeights {
+    /// The matrices of a layer in NVFP4.
+    pub fn nvfp4(&self) -> Option<&Projections<Nvfp4Weight>> {
+        match &self.projections {
+            LayerProjections::Nvfp4(p) => Some(p),
+            LayerProjections::W4a8(_) => None,
+        }
+    }
 }
 
 /// The text model on one rank.
@@ -70,14 +141,14 @@ pub struct MuseWeights {
     pub layers: Vec<MuseLayerWeights>,
     /// `norm.weight`, float32, used as is.
     pub norm: Tensor,
-    pub lm_head: Nvfp4Weight,
+    pub lm_head: LinearWeight,
     /// `rotary_emb.cos_sin_cache` `[max_position, head_dim]`, shared by the
     /// layers with RoPE.
     pub rotary_cos_sin: Tensor,
 }
 
-/// Checks that `quantization_config` of the checkpoint in `dir` makes every
-/// layer of the text model NVFP4 with groups of [`GROUP`].
+/// Checks that `quantization_config` of the NVFP4 checkpoint in `dir` makes
+/// every layer of the text model NVFP4 with groups of [`GROUP`].
 fn check_quantization(dir: &Path, layers: usize) -> Result<()> {
     let path = dir.join("config.json");
     let bad = |what: String| Error::new(format!("{}: {what}", path.display()));
@@ -135,22 +206,31 @@ struct Dims {
 pub struct MuseWeightLoader<'a> {
     src: Source<'a>,
     config: &'a MuseConfig,
-    repack: &'a WeightRepack,
+    /// The kernel that repacks NVFP4 weights; None for fractional INT4 ones.
+    repack: Option<&'a WeightRepack>,
     d: Dims,
 }
 
 impl<'a> MuseWeightLoader<'a> {
-    /// For rank `tp` onto `device`, with the 4-bit `repack` kernel loaded on
-    /// the same device.
+    /// For rank `tp` onto `device`. An NVFP4 checkpoint needs the 4-bit
+    /// `repack` kernel, loaded on the same device.
     pub fn new(
         ckpt: &'a Checkpoint,
         config: &'a MuseConfig,
         tp: TpRank,
         device: Device,
-        repack: &'a WeightRepack,
+        repack: Option<&'a WeightRepack>,
     ) -> Result<Self> {
-        check_quantization(ckpt.dir(), config.num_hidden_layers)?;
-        require_repack_bits(repack, 4)?;
+        let src = Source::new(ckpt, tp, device)?;
+        let repack = if src.quant == WeightQuant::FractionalInt4 {
+            None
+        } else {
+            check_quantization(ckpt.dir(), config.num_hidden_layers)?;
+            let repack =
+                repack.ok_or_else(|| Error::new("NVFP4 weights without a repack kernel"))?;
+            require_repack_bits(repack, 4)?;
+            Some(repack)
+        };
         // More ranks than key and value heads would share them.
         if config.num_key_value_heads % i64::try_from(tp.world).unwrap_or(i64::MAX) != 0 {
             return Err(Error::new(format!(
@@ -162,7 +242,7 @@ impl<'a> MuseWeightLoader<'a> {
         let heads = usize_of(config.num_attention_heads, "num_attention_heads")?;
         let kv_heads = usize_of(config.num_key_value_heads, "num_key_value_heads")?;
         Ok(Self {
-            src: Source::new(ckpt, tp, device)?,
+            src,
             config,
             repack,
             d: Dims {
@@ -197,22 +277,39 @@ impl<'a> MuseWeightLoader<'a> {
     pub fn embed_tokens(&self) -> Result<PackedEmbedding> {
         let (start, len) = self.vocab_rows()?;
         let name = format!("{CKPT}embed_tokens");
-        let host = nvfp4::read_rows(&self.src, &[(&name, start, len)], self.d.hidden)?;
+        let rows = [(name.as_str(), start, len)];
+        if self.repack.is_none() {
+            let [weight, scale, offset] = w4a8::read_rows(&self.src, &rows, self.d.hidden)?;
+            return Ok(PackedEmbedding {
+                weight: self.src.raw(&weight)?,
+                scales: EmbeddingScales::W4a8 {
+                    weight_scale: self.src.raw(&scale)?,
+                    zero_point: self.src.raw(&offset)?,
+                },
+            });
+        }
+        let host = nvfp4::read_rows(&self.src, &rows, self.d.hidden)?;
         Ok(PackedEmbedding {
             weight: self.src.raw(&host.codes)?,
-            weight_scale: self.src.raw(&host.scale)?,
-            weight_scale_2: self.src.raw(&HostTensor {
-                dtype: DType::F32,
-                shape: vec![1],
-                bytes: host.global.to_le_bytes().to_vec(),
-            })?,
+            scales: EmbeddingScales::Nvfp4 {
+                weight_scale: self.src.raw(&host.scale)?,
+                weight_scale_2: self.src.raw(&HostTensor {
+                    dtype: DType::F32,
+                    shape: vec![1],
+                    bytes: host.global.to_le_bytes().to_vec(),
+                })?,
+            },
         })
     }
 
     /// `lm_head`: this rank's vocabulary rows.
-    pub fn lm_head(&self) -> Result<Nvfp4Weight> {
+    pub fn lm_head(&self) -> Result<LinearWeight> {
         let (start, len) = self.vocab_rows()?;
-        self.column(&[("lm_head", start, len)])
+        let (rows, hidden) = ([("lm_head", start, len)], self.d.hidden);
+        Ok(match self.repack {
+            Some(repack) => LinearWeight::Nvfp4(nvfp4::column(&self.src, &rows, hidden, repack)?),
+            None => LinearWeight::W4a8(w4a8::column(&self.src, &rows, hidden)?),
+        })
     }
 
     /// `norm.weight`, float32.
@@ -233,58 +330,73 @@ impl<'a> MuseWeightLoader<'a> {
         )
     }
 
-    /// A column-parallel layer of the given rows, `hidden` inputs.
-    fn column(&self, parts: &[Rows<'_>]) -> Result<Nvfp4Weight> {
-        nvfp4::column(&self.src, parts, self.d.hidden, self.repack)
-    }
-
-    /// A row-parallel layer: `hidden` outputs of this rank's part of
-    /// `inputs`.
-    fn row(&self, name: &str, inputs: usize) -> Result<Nvfp4Weight> {
-        nvfp4::row(&self.src, name, self.d.hidden, inputs, self.repack)
-    }
-
-    /// Decoder layer `l`.
-    pub fn layer(&self, l: usize) -> Result<MuseLayerWeights> {
+    /// The matrices of decoder layer `l`: `column` loads a column-parallel one
+    /// of the given rows with `hidden` inputs, `row` a row-parallel one, the
+    /// `hidden` outputs of this rank's part of its inputs.
+    fn projections<W>(
+        &self,
+        l: usize,
+        column: impl Fn(&[Rows<'_>]) -> Result<W>,
+        row: impl Fn(&str, usize) -> Result<W>,
+    ) -> Result<Projections<W>> {
         let (tp, d) = (self.src.tp, &self.d);
         let p = format!("{CKPT}layers.{l}.");
-        let norm = |name: &str| {
-            self.src
-                .replicated(&format!("{p}{name}.weight"), &[d.hidden])
-        };
         let attn = |name: &str| format!("{p}self_attn.{name}");
         let mlp = |name: &str| format!("{p}mlp.{name}");
         let (q0, qn) = tp.shard(d.queries)?;
         let (k0, kn) = tp.shard(d.keys)?;
         let (i0, iln) = tp.shard(d.intermediate)?;
+        Ok(Projections {
+            qkv_proj: column(&[
+                (&attn("q_proj"), q0, qn),
+                (&attn("k_proj"), k0, kn),
+                (&attn("v_proj"), k0, kn),
+            ])?,
+            output_gate_proj: column(&[(&attn("gate_proj"), q0, qn)])?,
+            o_proj: row(&attn("o_proj"), d.queries)?,
+            gate_up_proj: column(&[(&mlp("gate_proj"), i0, iln), (&mlp("up_proj"), i0, iln)])?,
+            down_proj: row(&mlp("down_proj"), d.intermediate)?,
+        })
+    }
+
+    /// Decoder layer `l`.
+    pub fn layer(&self, l: usize) -> Result<MuseLayerWeights> {
+        let (src, hidden) = (&self.src, self.d.hidden);
+        let norm = |name: &str| {
+            let name = format!("{CKPT}layers.{l}.{name}.weight");
+            src.replicated(&name, &[hidden])
+        };
         Ok(MuseLayerWeights {
             input_layernorm: norm("input_layernorm")?,
             post_attention_layernorm: norm("post_attention_layernorm")?,
             pre_feedforward_layernorm: norm("pre_feedforward_layernorm")?,
             post_feedforward_layernorm: norm("post_feedforward_layernorm")?,
-            qkv_proj: self.column(&[
-                (&attn("q_proj"), q0, qn),
-                (&attn("k_proj"), k0, kn),
-                (&attn("v_proj"), k0, kn),
-            ])?,
-            output_gate_proj: self.column(&[(&attn("gate_proj"), q0, qn)])?,
-            o_proj: self.row(&attn("o_proj"), d.queries)?,
-            gate_up_proj: self
-                .column(&[(&mlp("gate_proj"), i0, iln), (&mlp("up_proj"), i0, iln)])?,
-            down_proj: self.row(&mlp("down_proj"), d.intermediate)?,
+            projections: match self.repack {
+                Some(repack) => LayerProjections::Nvfp4(self.projections(
+                    l,
+                    |parts| nvfp4::column(src, parts, hidden, repack),
+                    |name, inputs| nvfp4::row(src, name, hidden, inputs, repack),
+                )?),
+                None => LayerProjections::W4a8(self.projections(
+                    l,
+                    |parts| w4a8::column(src, parts, hidden),
+                    |name, inputs| w4a8::row(src, name, hidden, inputs),
+                )?),
+            },
         })
     }
 }
 
 impl MuseWeights {
     /// Loads the text model of `config` from `ckpt` for rank `tp` onto
-    /// `device`, with the 4-bit `repack` kernel loaded on the same device.
+    /// `device`. An NVFP4 checkpoint needs the 4-bit `repack` kernel, loaded on
+    /// the same device.
     pub fn load(
         ckpt: &Checkpoint,
         config: &MuseConfig,
         tp: TpRank,
         device: Device,
-        repack: &WeightRepack,
+        repack: Option<&WeightRepack>,
     ) -> Result<Self> {
         let loader = MuseWeightLoader::new(ckpt, config, tp, device, repack)?;
         let layers = announce_layers(ckpt, config.num_hidden_layers, |l| loader.layer(l))?;
@@ -300,18 +412,27 @@ impl MuseWeights {
     /// Every tensor under the reference's runtime name. Of a layer's packed
     /// weights that is `weight`, which the reference calls `weight_packed` too.
     pub fn named_tensors(&self, config: &MuseConfig) -> Vec<(String, &Tensor)> {
-        fn packed<'a>(out: &mut Vec<(String, &'a Tensor)>, p: &str, w: &'a Nvfp4Weight) {
-            push_nvfp4(out, &format!("{p}."), w);
-        }
-        let embed = &self.embed_tokens;
+        let [(scale, first), (other, second)] = match &self.embed_tokens.scales {
+            EmbeddingScales::Nvfp4 {
+                weight_scale,
+                weight_scale_2,
+            } => [
+                ("weight_scale", weight_scale),
+                ("weight_scale_2", weight_scale_2),
+            ],
+            EmbeddingScales::W4a8 {
+                weight_scale,
+                zero_point,
+            } => [("weight_scale", weight_scale), ("zero_point", zero_point)],
+        };
         let e = "model.embed_tokens.";
         let mut out: Vec<(String, &Tensor)> = vec![
-            (format!("{e}weight"), &embed.weight),
-            (format!("{e}weight_scale"), &embed.weight_scale),
-            (format!("{e}weight_scale_2"), &embed.weight_scale_2),
+            (format!("{e}weight"), &self.embed_tokens.weight),
+            (format!("{e}{scale}"), first),
+            (format!("{e}{other}"), second),
             ("model.norm.weight".to_owned(), &self.norm),
         ];
-        packed(&mut out, "lm_head", &self.lm_head);
+        push_linear(&mut out, "lm_head.", &self.lm_head);
         // The layers share one rotary module: the first with RoPE names it.
         if let Some(l) = config.use_rope.iter().position(|&rope| rope) {
             let name = format!("model.layers.{l}.self_attn.rotary_emb.cos_sin_cache");
@@ -319,15 +440,18 @@ impl MuseWeights {
         }
         for (l, w) in self.layers.iter().enumerate() {
             let p = format!("model.layers.{l}.");
-            packed(&mut out, &format!("{p}self_attn.qkv_proj"), &w.qkv_proj);
-            packed(
-                &mut out,
-                &format!("{p}self_attn.output_gate_proj"),
-                &w.output_gate_proj,
-            );
-            packed(&mut out, &format!("{p}self_attn.o_proj"), &w.o_proj);
-            packed(&mut out, &format!("{p}mlp.gate_up_proj"), &w.gate_up_proj);
-            packed(&mut out, &format!("{p}mlp.down_proj"), &w.down_proj);
+            match &w.projections {
+                LayerProjections::Nvfp4(matrices) => {
+                    for (name, w) in matrices.named() {
+                        push_nvfp4(&mut out, &format!("{p}{name}."), w);
+                    }
+                }
+                LayerProjections::W4a8(matrices) => {
+                    for (name, w) in matrices.named() {
+                        push_w4a8(&mut out, &format!("{p}{name}."), w);
+                    }
+                }
+            }
             for (name, norm) in [
                 ("input_layernorm", &w.input_layernorm),
                 ("post_attention_layernorm", &w.post_attention_layernorm),

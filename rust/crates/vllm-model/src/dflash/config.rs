@@ -15,6 +15,7 @@ use serde_json::{Map, Value};
 use vllm_sys::{Error, Result};
 
 use crate::nvfp4::GROUP as NVFP4_GROUP;
+use crate::quant::check_fractional;
 use crate::weights::TpRank;
 
 /// `conv_kernel_size` the grouped convolution's kernel is compiled for.
@@ -37,16 +38,26 @@ pub enum DraftKind {
     /// Qwen4's: BF16 weights, everything scaled down (`use_sm75_transport`),
     /// and attention that is causal within a pass.
     Sm75Transport,
-    /// Muse Glimmer's: NVFP4 weights, of which only the residual stream is
+    /// Muse Glimmer's: quantized weights, of which only the residual stream is
     /// wider than FP16 (`use_wide_residual`), and attention over all tokens
     /// of a pass.
     WideResidual,
+}
+
+/// How a draft's checkpoint stores the matrices of its projections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DraftFormat {
+    Bf16,
+    Nvfp4,
+    /// Fractional INT4, with activations in INT8.
+    W4a8,
 }
 
 /// The fields of a DFlash2 draft's `config.json` the port uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DraftConfig {
     pub kind: DraftKind,
+    pub format: DraftFormat,
     pub hidden_size: i64,
     pub vocab_size: i64,
     pub num_hidden_layers: usize,
@@ -104,9 +115,12 @@ fn require(map: &Map<String, Value>, key: &str, allowed: &[Value]) -> Result<()>
     }
 }
 
-/// Fails unless every layer but [`NOT_QUANTIZED`] is NVFP4 with FP16
-/// activations.
-fn check_quantization(q: &Value) -> Result<()> {
+/// The format of a quantized draft: fractional INT4, or NVFP4 with FP16
+/// activations in every layer but [`NOT_QUANTIZED`].
+fn quantized_format(q: &Value) -> Result<DraftFormat> {
+    if q["quant_method"] == "fractional_q4" {
+        return check_fractional(q).map(|()| DraftFormat::W4a8);
+    }
     if q["quant_method"] != "modelopt"
         || q["quant_algo"] != "W4A16_NVFP4"
         || q["group_size"] != NVFP4_GROUP
@@ -124,7 +138,7 @@ fn check_quantization(q: &Value) -> Result<()> {
     if excluded != BTreeSet::from(NOT_QUANTIZED) {
         return Err(err(format!("exclude_modules = {}", q["exclude_modules"])));
     }
-    Ok(())
+    Ok(DraftFormat::Nvfp4)
 }
 
 impl DraftConfig {
@@ -157,12 +171,11 @@ impl DraftConfig {
         require(map, "attention_bias", &[false.into()])?;
         require(map, "attention_sink_bias", &[false.into()])?;
         require(map, "has_embed_tokens", &[false.into()])?;
-        let kind = match get(map, "quantization_config") {
-            None => DraftKind::Sm75Transport,
-            Some(q) => {
-                check_quantization(q)?;
-                DraftKind::WideResidual
-            }
+        let format =
+            (get(map, "quantization_config")).map_or(Ok(DraftFormat::Bf16), quantized_format)?;
+        let kind = match format {
+            DraftFormat::Bf16 => DraftKind::Sm75Transport,
+            DraftFormat::Nvfp4 | DraftFormat::W4a8 => DraftKind::WideResidual,
         };
         let causal = kind == DraftKind::Sm75Transport;
         if get(map, "is_causal") != Some(&causal.into()) {
@@ -219,6 +232,7 @@ impl DraftConfig {
         };
         let config = Self {
             kind,
+            format,
             hidden_size: positive(map, "hidden_size")?,
             vocab_size: positive(map, "vocab_size")?,
             num_hidden_layers,

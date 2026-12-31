@@ -819,6 +819,24 @@ pub fn logical_and(x: &Tensor, other: &Tensor) -> Result<Tensor> {
     )
 }
 
+/// `x & mask` for a Python int.
+pub fn bitwise_and(x: &Tensor, mask: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::bitwise_and",
+        "Scalar",
+        &[Arg::Tensor(x), Arg::Int(mask)],
+    )
+}
+
+/// `x >> bits`.
+pub fn shift_right(x: &Tensor, bits: i64) -> Result<Tensor> {
+    call_tensor(
+        "aten::__rshift__",
+        "Scalar",
+        &[Arg::Tensor(x), Arg::Int(bits)],
+    )
+}
+
 /// `~x` for a bool tensor.
 pub fn logical_not(x: &Tensor) -> Result<Tensor> {
     call_tensor("aten::logical_not", "", &[Arg::Tensor(x)])

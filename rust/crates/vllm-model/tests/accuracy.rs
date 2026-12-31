@@ -744,7 +744,7 @@ fn split_draft_attention_is_as_exact_as_the_original() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
     cuda::set_device(0).unwrap();
     let device = Device::Cuda(0);
-    let rt = Runtime::new(0, &common::muse_aot_dir().join("triton")).unwrap();
+    let rt = Runtime::new(0, &common::MUSE_NVFP4.triton_aot()).unwrap();
     let shape = AttentionShape {
         heads: 16,
         kv_heads: 4,

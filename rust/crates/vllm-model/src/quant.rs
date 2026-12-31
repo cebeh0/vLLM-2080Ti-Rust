@@ -23,6 +23,9 @@
 //!   only the routed experts are FP8 (`Fp8MoEMethod`, on SM75 the Humming
 //!   backend). FP8 dense layers (`Fp8LinearMethod`, Marlin on SM75) are not
 //!   part of the port; the loader refuses a checkpoint that has one.
+//! - `fractional_q4` (Muse Glimmer's INT4 checkpoints): every linear layer
+//!   and the embedding as 4-bit codes with an FP16 scale and offset over 256
+//!   input channels, activations in INT8 (`crate::w4a8`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -32,6 +35,9 @@ use vllm_sys::{Error, Result};
 
 /// The group size of the INT4 checkpoint's weights.
 pub const INT4_GROUP_SIZE: usize = 128;
+
+/// The group size of fractional INT4 weights.
+pub const FRACTIONAL_GROUP_SIZE: usize = 256;
 
 /// The weight blocks the port implements for FP8 experts: `[128, 128]`
 /// (`[N, K]`), as in the FP8 checkpoint. Humming takes them as group scales
@@ -60,6 +66,8 @@ pub enum WeightQuant {
     /// `quant_method: fp8` with `weight_block_size` [`FP8_BLOCK`]: FP8
     /// layers, with the checkpoint names of the layers left in BF16.
     Fp8Block { ignore: BTreeSet<String> },
+    /// `quant_method: fractional_q4`: fractional INT4 throughout.
+    FractionalInt4,
 }
 
 fn err(msg: impl Into<String>) -> Error {
@@ -107,6 +115,23 @@ fn string_set(value: &Value, what: &str) -> Result<BTreeSet<String>> {
                 .ok_or_else(|| err(format!("{what} entry {v}")))
         })
         .collect()
+}
+
+/// Fails unless `q` is `fractional_q4` as the port implements it.
+pub(crate) fn check_fractional(q: &Value) -> Result<()> {
+    let expected = [
+        ("quant_method", Value::from("fractional_q4")),
+        ("format", Value::from("packed")),
+        ("bits", Value::from(4)),
+        ("group_size", Value::from(FRACTIONAL_GROUP_SIZE)),
+    ];
+    match expected.iter().find(|(key, want)| q[*key] != *want) {
+        None => Ok(()),
+        Some((key, want)) => Err(err(format!(
+            "fractional_q4 {key} = {}, the port implements {want}",
+            q[*key]
+        ))),
+    }
 }
 
 /// `Fp8Config.from_config` for what the port implements: a serialized FP8
@@ -195,6 +220,7 @@ impl WeightQuant {
                 Ok(Self::CompressedInt4 { ignore })
             }
             Some("fp8") => fp8_block(q),
+            Some("fractional_q4") => check_fractional(q).map(|()| Self::FractionalInt4),
             Some(other) => Err(err(format!(
                 "quant_method {other} is not part of the routes"
             ))),
@@ -206,7 +232,7 @@ impl WeightQuant {
     /// `.weight`) holds INT4 weights.
     pub fn is_int4_linear(&self, name: &str) -> bool {
         match self {
-            Self::ModelOptNvfp4 | Self::Fp8Block { .. } => false,
+            Self::ModelOptNvfp4 | Self::Fp8Block { .. } | Self::FractionalInt4 => false,
             Self::CompressedInt4 { ignore } => !ignore.contains(name),
         }
     }
@@ -215,17 +241,18 @@ impl WeightQuant {
     /// `.weight`) holds FP8 weights (`Fp8Config.get_quant_method`).
     pub fn is_fp8_linear(&self, name: &str) -> bool {
         match self {
-            Self::ModelOptNvfp4 | Self::CompressedInt4 { .. } => false,
+            Self::ModelOptNvfp4 | Self::CompressedInt4 { .. } | Self::FractionalInt4 => false,
             Self::Fp8Block { ignore } => !ignore.contains(name),
         }
     }
 
     /// The format of the routed experts.
-    pub fn experts(&self) -> ExpertFormat {
+    pub fn experts(&self) -> Result<ExpertFormat> {
         match self {
-            Self::ModelOptNvfp4 => ExpertFormat::Nvfp4,
-            Self::CompressedInt4 { .. } => ExpertFormat::Int4,
-            Self::Fp8Block { .. } => ExpertFormat::Fp8Block,
+            Self::ModelOptNvfp4 => Ok(ExpertFormat::Nvfp4),
+            Self::CompressedInt4 { .. } => Ok(ExpertFormat::Int4),
+            Self::Fp8Block { .. } => Ok(ExpertFormat::Fp8Block),
+            Self::FractionalInt4 => Err(err("fractional_q4 has no format for experts")),
         }
     }
 }
@@ -262,7 +289,7 @@ mod tests {
     #[test]
     fn int4_checkpoint_config_is_read() {
         let q = WeightQuant::from_json(&int4_config()).unwrap();
-        assert_eq!(q.experts(), ExpertFormat::Int4);
+        assert_eq!(q.experts().unwrap(), ExpertFormat::Int4);
         assert!(!q.is_int4_linear("model.language_model.layers.0.mlp.gate"));
         assert!(q.is_int4_linear("model.language_model.layers.0.linear_attn.out_proj"));
     }
@@ -278,6 +305,26 @@ mod tests {
         let mut c = int4_config();
         c["config_groups"]["group_0"]["input_activations"] = json!({"num_bits": 8});
         assert!(WeightQuant::from_json(&c).is_err());
+    }
+
+    #[test]
+    fn fractional_int4_is_read_in_its_one_form() {
+        let config = json!({
+            "quant_method": "fractional_q4", "format": "packed", "bits": 4, "group_size": 256,
+            "vision_encoder": "int4_affine gs=32 + int8_symmetric gs=32"
+        });
+        let q = WeightQuant::from_json(&config).unwrap();
+        assert_eq!(q, WeightQuant::FractionalInt4);
+        assert!(q.experts().is_err());
+        for (key, other) in [
+            ("group_size", json!(128)),
+            ("bits", json!(3)),
+            ("format", json!("raw")),
+        ] {
+            let mut config = config.clone();
+            config[key] = other;
+            assert!(WeightQuant::from_json(&config).is_err(), "{key}");
+        }
     }
 
     /// The structure of the FP8 checkpoint's `quantization_config`, with a
@@ -302,7 +349,7 @@ mod tests {
     #[test]
     fn fp8_checkpoint_config_is_read() {
         let q = WeightQuant::from_json(&fp8_config()).unwrap();
-        assert_eq!(q.experts(), ExpertFormat::Fp8Block);
+        assert_eq!(q.experts().unwrap(), ExpertFormat::Fp8Block);
         assert!(!q.is_fp8_linear("model.language_model.layers.3.self_attn.q_proj"));
         assert!(!q.is_fp8_linear("lm_head"));
         // Exact names: a layer that is not listed is FP8.
@@ -343,7 +390,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(q, WeightQuant::ModelOptNvfp4);
-        assert_eq!(q.experts(), ExpertFormat::Nvfp4);
+        assert_eq!(q.experts().unwrap(), ExpertFormat::Nvfp4);
         assert!(!q.is_int4_linear("model.language_model.layers.3.self_attn.q_proj"));
     }
 }
