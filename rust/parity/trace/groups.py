@@ -6,6 +6,7 @@ block 1), and compares the matrix products with reading their weights once:
 
     groups.py qwen4 <bench/run> <label>...   decode steps of Qwen4-35B-A3B, 1x1M
     groups.py muse <bench/run> <label>...    all passes of Muse Glimmer 1.5 30B
+    groups.py museint4 <bench/run> <label>... the same with INT4 weights
 
 The sizes of the products follow from the number of blocks cuBLAS starts and
 from the order inside a layer; they are those of the two routes on two cards.
@@ -27,6 +28,11 @@ QWEN4 = {(8, 970, 1): 2048 * 124160, (8, 48, 1): 2048 * 6144, (8, 16, 1): 2048 *
 MUSE = [("q, k, v", 6656 * (2048 + 256)), ("gate of the attention", 6656 * 2048), ("output of the attention", 2048 * 6656),
         ("MLP, gate and up", 6656 * 19968), ("MLP, down", 9984 * 6656)]
 NVFP4_BYTES = 0.5 + 1 / 16  # 4 bit and one FP8 scale for 16 weights
+INT4_BYTES = 0.5 + 4 / 256  # 4 bit, an FP16 scale and an FP16 offset for 256 weights
+# The kernels a pass of Muse Glimmer begins with: of the text model and of the draft
+# model with NVFP4 weights, and of each of them with INT4 weights.
+NVFP4_BEGINS = ("lookup",)
+INT4_BEGINS = ("_prepare_pos_seq_lens_kernel", "_post_update_kernel")
 
 
 def requests(run, labels):
@@ -99,14 +105,16 @@ def qwen4(run, labels):
             print(f"  {key:40} {t:7.0f} us + gaps {gap:4.0f} us  {n:5.0f} kernels  {read}")
 
 
-def muse(run, labels):
+def muse(run, labels, int4=False):
+    """With INT4 weights a prefill computes the MLP in pieces, so there the order
+    says nothing and the products are one group."""
     data, names, _ = K.load(run, 0)
     label_of = [K.short(n) for n in names]
-    lookup = np.array([n == "lookup" for n in label_of])
+    begins = np.array([n in (INT4_BEGINS if int4 else NVFP4_BEGINS) for n in label_of])
     for q in requests(run, labels):
         part = cut(data, q)
         kinds = collections.defaultdict(list)
-        for g in np.split(part, np.flatnonzero(lookup[part["name"]])):
+        for g in np.split(part, np.flatnonzero(begins[part["name"]])):
             if len(g) > 1150:
                 kinds["text decode" if np.count_nonzero(g["graph"]) * 2 > len(g) else "text prefill"].append(g)
             elif len(g) > 100:
@@ -118,12 +126,14 @@ def muse(run, labels):
                 product = 0
                 for x in g:
                     what, weights = label_of[x["name"]], 0
-                    if what == "humming" and kind != "draft model":
+                    if int4 and "w4a8_gemm" in what and kind == "text prefill":
+                        what = "products of the layers"
+                    elif ("w4a8_gemm" in what if int4 else what == "humming") and kind != "draft model":
                         what = "product after the layers"
                         if product < 52 * len(MUSE):
                             what, weights = MUSE[product % len(MUSE)]
                         product += 1
-                    total[what] += (micros(x), 1, weights * NVFP4_BYTES)
+                    total[what] += (micros(x), 1, weights * (INT4_BYTES if int4 else NVFP4_BYTES))
                 total["whole pass"] += ((int(g["end"].max()) - int(g["start"][0])) / 1e3, len(g), 0)
                 for key, value in total.items():
                     rows[key].append(value)
@@ -135,6 +145,9 @@ def muse(run, labels):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 4 or sys.argv[1] not in ("qwen4", "muse"):
+    if len(sys.argv) < 4 or sys.argv[1] not in ("qwen4", "muse", "museint4"):
         raise SystemExit(__doc__)
-    (qwen4 if sys.argv[1] == "qwen4" else muse)(sys.argv[2], sys.argv[3:])
+    if sys.argv[1] == "qwen4":
+        qwen4(sys.argv[2], sys.argv[3:])
+    else:
+        muse(sys.argv[2], sys.argv[3:], sys.argv[1] == "museint4")

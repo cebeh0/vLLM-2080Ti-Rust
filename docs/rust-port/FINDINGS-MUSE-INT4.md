@@ -125,3 +125,47 @@ For the first token of `text-100k` the original gives values that depend on the 
 The third line, a single run, fits a race: the little time that the probe itself takes was enough for the copy.
 
 **What it means:** without a delay the original lost this race in `safe`, `normal` and `aggressive` for one chat of 57, in `fast` for none, and for none of the 50 prompts. Only the probabilities were off. A wrong first token has not been seen there, but it is possible. The port waits for the copy and is not affected. On the original's branch `0.3.x` (`53b10eed69`) this way of sending is off unless `VLLM_MUSE_W4A8_PEER_TRUST_INITIALIZED` is set; its code still does not wait. The release `v0.3.8` sends this way in every prefill step of 128 to 2,048 tokens.
+
+## 10. Launcher, runtime image and the port's own kernels
+
+The same requests in `fast` to the port as a user starts it, with `rustport-launcher` and the runtime image, against the original (runs `p10-http-fast-launcher` and `-all`):
+
+- **With the original's kernels** (`NEW_KERNELS=none`) all parts of section 8 are bitwise equal.
+- **With the port's kernels**, the default, one thing changes for INT4 weights: the attention of the draft model (M1 in [FINDINGS-KERNELS](FINDINGS-KERNELS.md) §4). It proposes other drafts now and then, so the text model computes in steps of another size, which it rounds differently in a long context.
+
+How much that is, for the 50 prompts of the first part, beside what the original does itself when it answers the same prompts from the prefix cache:
+
+| | Port's kernels against the original's | Original from the prefix cache against itself |
+|---|---:|---:|
+| Prompts with any difference | 10 of 50 | 27 of 48 |
+| Prompts with another text | 7 | 16 |
+| Largest difference for a token with a probability above 0.1, as logarithm | 0.69 | 0.85 |
+| Shortest prompt with a difference | 1,911 tokens | 952 tokens |
+| Accepted drafts | 9,595 of 25,039 | 9,603 of 25,018 without the cache |
+
+**Random requests:** two minutes of prompts of random length with random settings, two at a time (`random_requests.py`): 137 were answered, 28 cut off on purpose by the client, none failed.
+
+## 11. Where the time goes
+
+Traced runs of the port in `fast` (`p10-trace-none` with the original's kernels, `p10-trace-all` with the port's), with the requests and the script of [FINDINGS-KERNELS](FINDINGS-KERNELS.md) §1 (`groups.py museint4`). A trace slows a run down, so these times serve to compare kernels, not to state a speed.
+
+| Time per pass, first card | INT4 | NVFP4 |
+|---|---:|---:|
+| 2,048 tokens of a prompt | 527 ms | 1,272 ms |
+| Decode step after 4,096 tokens, original's kernels: text and draft model | 21.9 + 6.2 = 28.1 ms | 28.8 ms |
+| The same with the port's kernels | 22.0 + 4.5 = 26.5 ms | 23.3 ms |
+
+- **Prompts:** with INT4 a prompt is read in 41 % of the time. The products of the layers take 397 ms, 75 % of a pass.
+- **Answers:** with the original's kernels a step takes about as long as with NVFP4. The port's kernels for the decode layers (M2 and M3) exist for NVFP4 only, so with INT4 only the draft model gets faster.
+
+The products of a decode step with 8 rows, 52 layers:
+
+| Product | Blocks | One call | Reading its weights at 531 GB/s |
+|---|---:|---:|---:|
+| q, k, v | 36 | 41.4 µs | 14.9 µs |
+| Gate of the attention | 32 | 41.2 µs | 13.2 µs |
+| Output of the attention | 104 | 17.3 µs | 13.2 µs |
+| MLP, gate and up | 312 | 131.4 µs | 129.1 µs |
+| MLP, down | 104 | 75.0 µs | 64.5 µs |
+
+The MLP is close to what the memory gives. The two products in front of the attention are not: a block computes 64 outputs from the whole input, so with 36 and 32 blocks half of the card's 68 units have nothing to do. Both take the same input.
