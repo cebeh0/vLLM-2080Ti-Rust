@@ -83,7 +83,8 @@ The new kernels round less often than the original's, so their answers are not t
 | | Original's kernels | New kernels |
 |---|---:|---:|
 | Qwen4: 1 319 math questions of GSM8K, right | 1 275 (96.7 %) | 1 275 (96.7 %) |
-| Muse Glimmer: the same questions, right | 1 277 (96.8 %) | 1 280 (97.0 %) |
+| Muse Glimmer, NVFP4 weights: the same questions, right | 1 277 (96.8 %) | 1 280 (97.0 %) |
+| Muse Glimmer, INT4 weights: the same questions, right | 1 274 (96.6 %) | 1 274 (96.6 %) |
 
 Every kernel was also compared with the same computation in FP64, and the probabilities of recorded texts with those of the original's kernels ([`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md)).
 

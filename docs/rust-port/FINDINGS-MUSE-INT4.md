@@ -180,7 +180,7 @@ The MLP is close to what the memory gives. The two products in front of the atte
 | 256 | 175.5 µs | 94.5 µs | 0.54 × |
 | 2,048 | 923.6 µs | 843.5 µs | 0.91 × |
 
-The results are bitwise the same, because every output is computed as before. For a decode step that would be 47 µs in each of 52 layers, 2.4 of 26.5 ms, so a decode about 1.1 times as fast (inferred, not built). The original's branch `0.3.x` still computes both products one after the other.
+The results are bitwise the same, because every output is computed as before. For a decode step that would be 47 µs in each of 52 layers, 2.4 of 26.5 ms, so a decode about 1.1 times as fast (inferred, not built). The original's branch `0.3.x` still computes both products one after the other. No new kernel would be needed: the steps behind take q, k and v out of one result already, and the gate could be taken the same way.
 
 ## 12. Nearly the full context
 
@@ -195,3 +195,17 @@ One request with 1,047,239 tokens of text and 64 tokens of answer, in `fast` wit
 In an earlier run in `safe` without drafts the original also read a prompt of 1,048,512 tokens.
 
 **The profile for NVFP4 weights** went through the same request with the unchanged original, too (run `p10-full-nvfp4-ref`): 37.4 minutes, 21,086 MiB per card, and the same 64 tokens as the port and the original with ordered kernels had given in Phase 8. Until then only those two had been tried with it.
+
+## 13. GSM8K
+
+The 1,319 test questions with `gsm8k.py`, as in [FINDINGS-KERNELS](FINDINGS-KERNELS.md) §2.3: one at a time, greedy, in `fast` with drafts, on the port. With the original's kernels the port's answers over HTTP are those of the original (section 8).
+
+| Weights | Kernels | Right |
+|---|---|---:|
+| INT4 (run `p10-g8k-int4-none`) | the original's | 1,274 (96.59 %) |
+| INT4 (run `p10-g8k-int4-all`) | the port's | 1,274 (96.59 %) |
+| NVFP4 (run `p9-g8k-orig-muse`) | the original's | 1,277 (96.82 %) |
+| NVFP4 (run `p9-g8k-m123-muse`) | the port's | 1,280 (97.04 %) |
+
+- **The port's kernels against the original's, INT4:** the same questions are right, and 1,299 of the 1,319 answers are the same token for token.
+- **INT4 against NVFP4:** with the original's kernels 7 questions are right only with INT4 and 10 only with NVFP4 (McNemar's p 0.63), with the port's 4 and 10 (p 0.18). No difference is shown. The NVFP4 weights are the edited checkpoint by Bzzimmy, the INT4 weights Meta's own, so this does not compare the formats alone.
