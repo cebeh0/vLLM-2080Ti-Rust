@@ -102,7 +102,7 @@ done < <(nvidia-smi --query-gpu=index,power.limit --format=csv,noheader,nounits)
 [[ $SIDE != port ]] || (port_cargo build --release -p vllm-server --bin rustport-server)
 
 mkdir -p "$OUT"
-write_env "$OUT" "run=$RUN bench side=$SIDE mode=$MODE draft=${RUSTPORT_REF_DRAFT:-0} cold=${RUSTPORT_COLD:-0} prompts=$PROMPTS"
+write_env "$OUT" "run=$RUN bench side=$SIDE mode=$MODE draft=${RUSTPORT_REF_DRAFT:-0} cold=${RUSTPORT_COLD:-0} prompts=$PROMPTS pace=${RUSTPORT_PACE:-own}"
 if [[ ${RUSTPORT_COLD:-0} == 1 ]]; then
   # The image's own files as root, the way the reference reads them.
   docker run --rm --mount "type=bind,source=$HERE,target=/rp-parity,readonly" --entrypoint python3 "$IMAGE" \

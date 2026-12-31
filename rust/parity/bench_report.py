@@ -5,12 +5,14 @@
 Phase 6, building block 18).
 
 Runs of the same route, side, mode, draft setting, choice of the port's own GPU
-kernels and kind of sums (FP16_SUMS) count as repeats: their samples are pooled.
+kernels, kind of sums (FP16_SUMS), release of the reference and pace of long
+prompts (RUSTPORT_PACE) count as repeats: their samples are pooled.
 A cell shows the median and, with several samples, the range. Where port and reference ran the same setting, a table under the launcher's
 test gives the port's median over the reference's and marks where it misses a
 target of docs/rust-port/PHASE-PLAN.md. Another one compares runs with the port's
-own GPU kernels to those with the original's, and a third one runs with sums in
-FP16 to those without. Runs with a cold start
+own GPU kernels to those with the original's, a third one runs with sums in FP16
+to those without, a fourth one two releases of the reference and a fifth one
+runs at the pace of such a release to those at the port's own. Runs with a cold start
 (RUSTPORT_COLD=1) only count for the time of the start. A failed request, a
 text that does not continue the prompt's pattern or a run without the
 launcher's four samples ends the report with an error. An answer that does not
@@ -80,6 +82,10 @@ def read_run(path: Path) -> dict:
     if not kv:
         raise SystemExit(f"{path}: no size of the KV cache in the log")
     run["kv_tokens"] = int(kv[0].replace(",", ""))
+    env = (path / "env.txt").read_text()
+    release, pace = re.search(r"^fork=.* fork_version=(\S+)", env, re.M), re.search(r"^run=.* pace=(\S+)", env, re.M)
+    run["release"] = release[1] if release and run["side"] == "reference" else ""
+    run["pace"] = pace[1] if pace and run["side"] != "reference" else "own"
     run["requests"] = []
     if (path / "requests.jsonl").exists():
         for line in (path / "requests.jsonl").read_text(encoding="utf-8").splitlines():
@@ -110,13 +116,13 @@ def read_run(path: Path) -> dict:
 
 
 def name_of(key: tuple) -> str:
-    _, side, mode, draft, kernels, sums = key
+    _, side, mode, draft, kernels, sums, release, pace = key
     # The port's runs of Phase 5 name no mode: safe was the only one.
     if side == "port" and mode == "port":
         return "Port"
-    name = f"{SIDES[side]} `{mode}`" + (" with DFlash2" if draft else "")
+    name = SIDES[side] + (f" v{release}" if release else "") + f" `{mode}`" + (" with DFlash2" if draft else "")
     name += {"none": "", "all": ", new kernels"}.get(kernels, f", {kernels}")
-    return name + (", sums in FP16" if sums else "")
+    return name + (", sums in FP16" if sums else "") + ("" if pace == "own" else f", pace of v{pace}")
 
 
 def samples(runs: list[dict]) -> dict[str, list[float]]:
@@ -146,25 +152,26 @@ def against_targets(groups: dict[tuple, list[dict]]) -> None:
     """The port's medians over the reference's, next to the targets."""
     rows = []
     for key, runs in groups.items():
-        route, side, mode, draft, *_ = key
-        reference = groups.get((route, "reference", mode, draft, "none", 0))
-        if side == "reference" or not reference:
+        if key[1] == "reference":
             continue
-        row = [route, name_of(key)]
-        ours, theirs = samples(runs), samples(reference)
-        for name, (at_least, bound) in TARGETS.items():
-            if not ours[name] or not theirs[name]:
-                row.append("–")
+        for other, reference in groups.items():
+            if other[1] != "reference" or (other[0], *other[2:4]) != (key[0], *key[2:4]):
                 continue
-            ratio = statistics.median(ours[name]) / statistics.median(theirs[name])
-            # Decision 5 of PLAN-PHASE6.md: the throughput counts in fast.
-            counts = "K " not in name or mode == "fast"
-            met = ratio >= bound if at_least else ratio <= bound
-            row.append(f"{ratio:.3f}" + ("" if met or not counts else " ✗"))
-        rows.append(row)
+            row = [key[0], name_of(key), f"v{other[6]}"]
+            ours, theirs = samples(runs), samples(reference)
+            for name, (at_least, bound) in TARGETS.items():
+                if not ours[name] or not theirs[name]:
+                    row.append("–")
+                    continue
+                ratio = statistics.median(ours[name]) / statistics.median(theirs[name])
+                # Decision 5 of PLAN-PHASE6.md: the throughput counts in fast.
+                counts = "K " not in name or key[2] == "fast"
+                met = ratio >= bound if at_least else ratio <= bound
+                row.append(f"{ratio:.3f}" + ("" if met or not counts else " ✗"))
+            rows.append(row)
     if rows:
         print("Median of the port divided by the reference's (✗: target missed):\n")
-        table(["Route", "Side", *TARGETS], rows)
+        table(["Route", "Side", "Reference", *TARGETS], rows)
         print("Targets: " + ", ".join(
             f"{name} {'≥' if at_least else '≤'} {bound}" for name, (at_least, bound) in TARGETS.items())
             + ". The throughput counts in `fast`.\n")
@@ -201,7 +208,7 @@ def main() -> None:
         run = read_run(Path(arg))
         into = cold if run.get("cold") else groups
         key = (run["route"], run["side"], run["mode"], run["draft"], run.get("kernels", "none"),
-               run.get("fp16_sums", 0))
+               run.get("fp16_sums", 0), run["release"], run["pace"])
         into.setdefault(key, []).append(run)
     if not groups and not cold:
         raise SystemExit(__doc__)
@@ -221,9 +228,13 @@ def main() -> None:
     )
     against_targets(groups)
     against_base(groups, "Median with new kernels divided by that with the original's",
-                 lambda key: None if key[4] == "none" else (*key[:4], "none", key[5]))
+                 lambda key: None if key[4] == "none" else (*key[:4], "none", *key[5:]))
     against_base(groups, "Median with sums in FP16 divided by that without",
-                 lambda key: (*key[:5], 0) if key[5] else None)
+                 lambda key: (*key[:5], 0, *key[6:]) if key[5] else None)
+    against_base(groups, "Median of the reference v0.3.8 divided by that of v0.3.5-post8",
+                 lambda key: (*key[:6], "0.3.5-post8", key[7]) if key[6] == "0.3.8" else None)
+    against_base(groups, "Median at the pace of a release of the reference divided by that at the port's own",
+                 lambda key: (*key[:7], "own") if key[7] != "own" else None)
     if cold:
         print("Cold start (s):\n")
         table(["Route", "Side", "Runs", "Start to /health"],
