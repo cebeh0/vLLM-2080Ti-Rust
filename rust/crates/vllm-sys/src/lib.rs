@@ -34,6 +34,7 @@ pub mod nvml;
 pub mod pcie_ipc;
 pub mod triton;
 pub mod tvm;
+pub mod w4a8;
 
 pub use error::{Error, Result};
 pub use graph::{Graph, GraphPool, Pieces};

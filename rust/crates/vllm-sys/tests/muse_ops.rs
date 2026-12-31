@@ -3,9 +3,9 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! The kernels of Muse Glimmer that this crate builds against those of the
-//! reference v0.3.8: `libvllm_sm75_muse.so` (packed embedding, norm) against
-//! `norm.so` and `embed.so` of its image, the two FlashInfer attention modules
-//! against the ones it JIT-compiled. All of them lie in
+//! reference v0.3.8: `libvllm_sm75_muse.so` (packed embedding, norm, INT4
+//! products) against `norm.so`, `embed.so` and `libw4a8.so` of its image, the
+//! two FlashInfer attention modules against the ones it JIT-compiled. All of them lie in
 //! `$RUSTPORT_GOLDEN_DIR/p8-kernels` (`cached_ops/` is FlashInfer's directory
 //! of that name). Runs inside `vllm-2080ti:0.3.5-post8-vllm0.34.0` with a GPU.
 
@@ -23,6 +23,7 @@ use serde_json::Value as Json;
 use vllm_sys::flashinfer::{self, FlashInferModule, SM75_ENABLE_PDL};
 use vllm_sys::library::{self, sha256_file, SM75_MUSE_LIBRARY};
 use vllm_sys::tvm::{TvmArg, TvmValue};
+use vllm_sys::w4a8::{PackedWeight, QuantizedRows};
 use vllm_sys::{cuda, Arg, DType, Device, Operator, Tensor, Value};
 
 const DEVICE: Device = Device::Cuda(0);
@@ -35,8 +36,8 @@ fn reference_kernels() -> PathBuf {
     PathBuf::from(root).join("p8-kernels")
 }
 
-/// SHA-256 of `vllm_sm75_muse/{norm,embed}.so` in the image v0.3.8.
-const REFERENCE_MUSE: [(&str, &str); 2] = [
+/// SHA-256 of `vllm_sm75_muse/{norm,embed,libw4a8}.so` in the image v0.3.8.
+const REFERENCE_MUSE: [(&str, &str); 3] = [
     (
         "norm.so",
         "b9cbc6ab0cbdeaff6499a65f4fec4583ecebf80985e0c959f88b19dc96e7a0bc",
@@ -44,6 +45,10 @@ const REFERENCE_MUSE: [(&str, &str); 2] = [
     (
         "embed.so",
         "200494f5c2b090aee2092cfecb28b9496a628187c6d17246df1c0eb9506fcfc4",
+    ),
+    (
+        "libw4a8.so",
+        "dd259a096e1a079ed7bc6658e34c347e8585776c70d4276761b81675d36a65f7",
     ),
 ];
 
@@ -68,7 +73,8 @@ type Sections = BTreeMap<String, Vec<Vec<u8>>>;
 /// machine code, the constants and the attributes (parameters, registers).
 ///
 /// The files themselves cannot be equal. nvcc names internal symbols after
-/// the path of the source file and its own process id, and libraries that
+/// the path of the source file (left out here, see [`without_path`]) and its
+/// own process id, and libraries that
 /// nvcc links itself (the image's `norm.so`, `embed.so`) carry one more cubin
 /// without a kernel. A kernel that several source files instantiate is in the
 /// library as often.
@@ -82,12 +88,23 @@ fn kernel_sections(library: &Path, tag: &str) -> Sections {
                 .filter_map(|prefix| name.strip_prefix(prefix))
                 .any(|kernel| kernels.iter().any(|k| k == kernel));
             if of_kernel {
+                let name = without_path(&name);
                 sections.entry(name).or_default().push(data.to_vec());
             }
         }
     }
     sections.values_mut().for_each(|copies| copies.sort());
     sections
+}
+
+/// The name of a kernel in an anonymous namespace without the eight digits
+/// that nvcc computes from the path of the source file.
+fn without_path(name: &str) -> String {
+    const NAMESPACE: &str = "_GLOBAL__N__";
+    match name.split_once(NAMESPACE) {
+        Some((before, after)) => format!("{before}{NAMESPACE}{}", &after[8..]),
+        None => name.to_owned(),
+    }
 }
 
 /// Name and contents of the sections of a little-endian 64-bit ELF file.
@@ -119,9 +136,14 @@ fn elf_sections(elf: &[u8]) -> Vec<(String, &[u8])> {
 fn assert_same_kernels(what: &str, ours: &Sections, theirs: &Sections, kernels: usize) {
     let code = theirs.keys().filter(|name| name.starts_with(".text."));
     assert_eq!(code.count(), kernels, "{what}: kernels of the reference");
+    let only_in = |a: &Sections, b: &Sections| -> Vec<String> {
+        let names = a.keys().filter(|name| !b.contains_key(*name));
+        names.cloned().collect()
+    };
+    let other = (only_in(ours, theirs), only_in(theirs, ours));
     assert!(
-        ours.keys().eq(theirs.keys()),
-        "{what}: other kernels than in the reference"
+        other.0.is_empty() && other.1.is_empty(),
+        "{what}: only in the port, only in the reference: {other:#?}"
     );
     for (name, data) in theirs {
         assert!(ours[name] == *data, "{what}: {name} differs");
@@ -129,7 +151,7 @@ fn assert_same_kernels(what: &str, ours: &Sections, theirs: &Sections, kernels: 
 }
 
 #[test]
-fn the_norm_and_the_embedding_are_identical_to_the_image() {
+fn the_muse_kernels_are_identical_to_the_image() {
     let ours = kernel_sections(Path::new(SM75_MUSE_LIBRARY), "muse-ours");
     let mut theirs = Sections::new();
     for (file, sha256) in REFERENCE_MUSE {
@@ -137,7 +159,7 @@ fn the_norm_and_the_embedding_are_identical_to_the_image() {
         assert_eq!(sha256_file(&path).unwrap(), sha256, "{file}");
         theirs.extend(kernel_sections(&path, &format!("muse-{file}")));
     }
-    assert_same_kernels("sm75_muse", &ours, &theirs, 3);
+    assert_same_kernels("sm75_muse", &ours, &theirs, 16);
 }
 
 #[test]
@@ -293,6 +315,100 @@ fn embedding_matches(dir: &Path, case: &Json) {
     assert!(tensor_bytes(&out).iter().any(|&b| b != 0));
 }
 
+/// The kernels for INT4 weights. The codes of the activations lie in buffers
+/// with room for more rows, so their product is compared.
+fn int4_matches(dir: &Path, manifest: &Json) {
+    let list = |name: &str| manifest[name].as_array().unwrap().iter().enumerate();
+    let weight = |desc: &Json| {
+        let [packed, scale, offset] =
+            ["packed", "scale", "offset"].map(|part| tensor(dir, &desc[part]));
+        PackedWeight::repack(&packed, &scale, &offset).unwrap()
+    };
+    let check = |name: &str, case: &Json, x: &QuantizedRows, w: &PackedWeight| {
+        assert_tensor_matches(name, "scales", dir, &x.scales, &case["scales"]);
+        let out = w.product(x).unwrap();
+        assert_tensor_matches(name, "output", dir, &out, &case["out"]);
+        assert_finite(name, "output", &out);
+    };
+    for (n, case) in list("quantized") {
+        let x = QuantizedRows::of(&tensor(dir, &case["x"])).unwrap();
+        let name = format!("INT4 product {n}");
+        check(&name, case, &x, &weight(&case["weight"]));
+    }
+    let (to_hidden, from_inner) = (
+        weight(&manifest["to_hidden"]),
+        weight(&manifest["from_inner"]),
+    );
+    let eps = |case: &Json, name: &str| case[name].as_f64().unwrap();
+    for (n, case) in list("normed") {
+        let (x, w) = (tensor(dir, &case["x"]), tensor(dir, &case["weight"]));
+        let x = QuantizedRows::normed(&x, &w, eps(case, "eps")).unwrap();
+        check(&format!("quantizing norm {n}"), case, &x, &to_hidden);
+    }
+    for (n, case) in list("activated") {
+        let x = QuantizedRows::activated(&tensor(dir, &case["gate_up"])).unwrap();
+        check(&format!("quantizing SiLU {n}"), case, &x, &from_inner);
+    }
+    let address = |t: &Tensor| Arg::Int(i64::try_from(t.data_ptr().unwrap()).unwrap());
+    let int = |case: &Json, name: &str| Arg::Int(case[name].as_i64().unwrap());
+    for (n, case) in list("sums") {
+        let [own, peer, hidden, w, next, flags] =
+            ["own", "peer", "hidden", "weight", "next_weight", "flags"]
+                .map(|part| tensor(dir, &case[part]));
+        let empty = || Tensor::empty(&own.sizes().unwrap(), DType::F16, DEVICE).unwrap();
+        let (residual, out) = (empty(), empty());
+        let values = Operator::find("sm75_muse::w4a8_sum_norm_quantize", "")
+            .unwrap()
+            .call(&[
+                Arg::Tensor(&own),
+                address(&peer),
+                Arg::Tensor(&hidden),
+                Arg::Tensor(&w),
+                Arg::Tensor(&next),
+                Arg::Tensor(&residual),
+                address(&flags),
+                int(case, "seq"),
+                int(case, "chunk_rows"),
+                Arg::Double(eps(case, "eps")),
+                Arg::Double(eps(case, "next_eps")),
+            ])
+            .unwrap();
+        let [Value::Tensor(codes), Value::Tensor(sums), Value::Tensor(scales)] =
+            <[Value; 3]>::try_from(values).unwrap()
+        else {
+            panic!("w4a8_sum_norm_quantize returns three tensors");
+        };
+        let [rows, inputs] = own.sizes().unwrap()[..] else {
+            panic!("two dimensions");
+        };
+        let x = QuantizedRows {
+            codes,
+            sums,
+            scales,
+            rows,
+            inputs,
+        };
+        let name = format!("norm of both parts {n}");
+        check(&name, case, &x, &to_hidden);
+        assert_tensor_matches(&name, "residual", dir, &residual, &case["residual"]);
+        Operator::find("sm75_muse::w4a8_sum_norm", "")
+            .unwrap()
+            .call(&[
+                Arg::Tensor(&own),
+                address(&peer),
+                Arg::Tensor(&hidden),
+                Arg::Tensor(&w),
+                Arg::Tensor(&out),
+                address(&flags),
+                int(case, "seq"),
+                int(case, "chunk_rows"),
+                Arg::Double(eps(case, "eps")),
+            ])
+            .unwrap();
+        assert_tensor_matches(&name, "sum alone", dir, &out, &case["residual"]);
+    }
+}
+
 fn attention_matches(dir: &Path, manifest: &Json) {
     let cache = view(&tensor(dir, &manifest["kv"]["cache"]), SCALAR_TYPE_F8_E4M3);
     let layer = single(
@@ -430,6 +546,7 @@ fn the_kernels_match_the_reference_libraries_bitwise() {
     let manifest = read_manifest(&dir);
     norms_match(&dir, manifest["norm"].as_array().unwrap());
     embedding_matches(&dir, &manifest["embedding"]);
+    int4_matches(&dir, &manifest["int4"]);
     attention_matches(&dir, &manifest);
     fs::remove_dir_all(&dir).unwrap();
 }

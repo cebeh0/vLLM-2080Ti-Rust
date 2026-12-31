@@ -44,6 +44,7 @@ use crate::op::{Arg, Operator, Value};
 use crate::pcie_ipc::PcieIpcAllReduce;
 use crate::stream::Stream;
 use crate::tensor::{DType, Device, Tensor};
+use crate::w4a8::PeerExchange;
 use crate::{cuda, ffi};
 
 // --- Devices -----------------------------------------------------------------
@@ -1030,6 +1031,8 @@ pub struct TpCommunicator {
     pynccl: Option<Rc<PyNccl>>,
     custom_ar: Option<Rc<CustomAllReduce>>,
     pcie_ipc: OnceCell<Rc<PcieIpcAllReduce>>,
+    /// For Muse Glimmer's INT4 products.
+    exchange: OnceCell<PeerExchange>,
     /// Host collectives instead of NCCL and the custom all-reduce, in a
     /// test build only ([`TpCommunicator::new_simulated`]).
     #[cfg(feature = "sim-tp")]
@@ -1065,6 +1068,7 @@ impl TpCommunicator {
             pynccl,
             custom_ar,
             pcie_ipc: OnceCell::new(),
+            exchange: OnceCell::new(),
             #[cfg(feature = "sim-tp")]
             simulated: None,
         })
@@ -1097,6 +1101,7 @@ impl TpCommunicator {
             pynccl: None,
             custom_ar: None,
             pcie_ipc: OnceCell::new(),
+            exchange: OnceCell::new(),
             simulated: Some(crate::sim_tp::HostCollectives::new(group, device)?),
         })
     }
@@ -1144,6 +1149,28 @@ impl TpCommunicator {
     /// The all-reduce over PCIe IPC after [`TpCommunicator::set_up_pcie_ipc`].
     pub fn pcie_ipc_all_reduce(&self) -> Option<&PcieIpcAllReduce> {
         self.pcie_ipc.get().map(Rc::as_ref)
+    }
+
+    /// `get_peer_comm`: sets up the exchange of INT4 products of `outputs`
+    /// columns. All ranks of `group`, whose devices are `devices`, call this
+    /// together, once.
+    pub fn set_up_exchange(
+        &self,
+        group: &ProcessGroup,
+        devices: &[i32],
+        outputs: i64,
+    ) -> Result<()> {
+        let twice = || Error::new("the exchange of products is set up already");
+        if self.exchange.get().is_some() {
+            return Err(twice());
+        }
+        let exchange = PeerExchange::new(group, devices, outputs)?;
+        self.exchange.set(exchange).map_err(|_| twice())
+    }
+
+    /// The exchange after [`TpCommunicator::set_up_exchange`].
+    pub fn exchange(&self) -> Option<&PeerExchange> {
+        self.exchange.get()
     }
 
     /// The all-reduce backends in dispatch order, named as the reference logs

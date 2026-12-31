@@ -97,6 +97,8 @@ fn main() {
         &[
             "runtime/muse/vllm_sm75_muse/embed.cu",
             "runtime/muse/vllm_sm75_muse/norm.cu",
+            "runtime/muse/vllm_sm75_muse/w4a8.cu",
+            "runtime/muse/vllm_sm75_muse/w4a8_kernel.h",
             "patches/muse/flashinfer-fp8-verify-tile-q.patch",
         ],
     );

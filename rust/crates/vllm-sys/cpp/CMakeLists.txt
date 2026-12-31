@@ -11,7 +11,7 @@
 #                         (flash_qla_legacy_gdn) the same way; a library of its
 #                         own because it defines the same host functions
 #                         (gdn_forward, gdn_forward_varlen) as the GDN above
-#   libvllm_sm75_muse.so  the fork's packed embedding and norm of Muse Glimmer
+#   libvllm_sm75_muse.so  the fork's packed embedding, norm and INT4 products of Muse Glimmer
 #                         (v0.3.8), registered as torch operators
 #   libflashinfer_<m>.so  FlashInfer 0.7.3 TVM-FFI modules norm, sampling, topk,
 #                         pcie_ipc_comm and the attention of Muse Glimmer
@@ -170,11 +170,11 @@ target_link_options(vllm_sm75_flashqla PRIVATE -Wl,--no-undefined)
 set_target_properties(vllm_sm75_flashqla PROPERTIES INSTALL_RPATH "${TORCH_INSTALL_PREFIX}/lib")
 install(TARGETS vllm_sm75_flashqla LIBRARY DESTINATION lib)
 
-# --- Muse Glimmer: packed embedding and norm -----------------------------------
+# --- Muse Glimmer: packed embedding, norm and INT4 products ----------------------
 #
 # docker/sm75/runtime/muse/build.sh of the fork (v0.3.8) makes one library per
 # file with the nvcc flags below; the reference calls them through ctypes. The
-# port links both into one library behind torch operators. The machine code of
+# port links all into one library behind torch operators. The machine code of
 # both builds is compared in vllm-sys/tests/muse_ops.rs.
 
 set(VLLM_MUSE_SOURCE_DIR "" CACHE PATH "docker/sm75 directory of the fork")
@@ -190,10 +190,14 @@ function(vllm_require_sha256 file expected_sha256 origin)
   endif()
 endfunction()
 
+set(muse_w4a8_header "${VLLM_MUSE_SOURCE_DIR}/runtime/muse/vllm_sm75_muse/w4a8_kernel.h")
+vllm_require_sha256("${muse_w4a8_header}"
+  a8e561056ad58a1e3fada8bef71f178146b933be3206f6f1cc3a5ed6c0e9fc87 "fork v0.3.8")
 set(muse_objects "")
 foreach(unit
     norm:693e80d6e3debafe37c1c5a0ce993472a670c721ecb5ce243387b746930e1c4b
-    embed:b0ea723a17327123b550548be0714604d4e4eb1b90b26e28f4a400f742e83af5)
+    embed:b0ea723a17327123b550548be0714604d4e4eb1b90b26e28f4a400f742e83af5
+    w4a8:6bd23944e2fc0d83f3430f5eb91b8dacfbe9526ebc4c74d3716db627f59d2cd0)
   string(REPLACE ":" ";" unit "${unit}")
   list(GET unit 0 name)
   list(GET unit 1 expected_sha256)
@@ -205,7 +209,7 @@ foreach(unit
     OUTPUT "${object}"
     COMMAND "${CUDAToolkit_NVCC_EXECUTABLE}" -O3 -std=c++17 -arch=sm_75 -Xcompiler -fPIC
       -c "${src}" -o "${object}"
-    DEPENDS "${src}"
+    DEPENDS "${src}" "${muse_w4a8_header}"
     COMMENT "nvcc ${name}.cu (Muse Glimmer of the fork)"
     VERBATIM)
   list(APPEND muse_objects "${object}")
