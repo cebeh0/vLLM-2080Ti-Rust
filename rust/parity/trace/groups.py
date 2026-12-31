@@ -27,6 +27,8 @@ QWEN4 = {(8, 970, 1): 2048 * 124160, (8, 48, 1): 2048 * 6144, (8, 16, 1): 2048 *
 # The five products of a layer of Muse Glimmer in their order (NVFP4, half of each on a card).
 MUSE = [("q, k, v", 6656 * (2048 + 256)), ("gate of the attention", 6656 * 2048), ("output of the attention", 2048 * 6656),
         ("MLP, gate and up", 6656 * 19968), ("MLP, down", 9984 * 6656)]
+# With INT4 weights the port computes the first two in one call.
+MERGED = [("q, k, v and the gate of the attention", 6656 * (2048 + 256 + 2048)), *MUSE[2:]]
 NVFP4_BYTES = 0.5 + 1 / 16  # 4 bit and one FP8 scale for 16 weights
 INT4_BYTES = 0.5 + 4 / 256  # 4 bit, an FP16 scale and an FP16 offset for 256 weights
 # The kernels a pass of Muse Glimmer begins with: of the text model and of the draft
@@ -124,14 +126,16 @@ def muse(run, labels, int4=False):
             for g in found:
                 total = collections.defaultdict(lambda: np.zeros(3))
                 product = 0
+                calls = sum("w4a8_gemm" in label_of[n] for n in g["name"])
+                layer = MERGED if int4 and calls < 52 * len(MUSE) else MUSE
                 for x in g:
                     what, weights = label_of[x["name"]], 0
                     if int4 and "w4a8_gemm" in what and kind == "text prefill":
                         what = "products of the layers"
                     elif ("w4a8_gemm" in what if int4 else what == "humming") and kind != "draft model":
                         what = "product after the layers"
-                        if product < 52 * len(MUSE):
-                            what, weights = MUSE[product % len(MUSE)]
+                        if product < 52 * len(layer):
+                            what, weights = layer[product % len(layer)]
                         product += 1
                     total[what] += (micros(x), 1, weights * (INT4_BYTES if int4 else NVFP4_BYTES))
                 total["whole pass"] += ((int(g["end"].max()) - int(g["start"][0])) / 1e3, len(g), 0)

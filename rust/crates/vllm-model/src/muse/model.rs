@@ -13,13 +13,14 @@
 //! (`embed_input_ids`) come before the forward.
 
 use vllm_sys::dist::TpCommunicator;
-use vllm_sys::w4a8::{Norm, PackedWeight, PeerExchange, QuantizedRows, MAX_ROWS};
+use vllm_sys::w4a8::{Norm, PeerExchange, QuantizedRows, MAX_ROWS};
 use vllm_sys::{Arg, DType, Error, Result, Stream, Tensor};
 
 use super::attention::{AttentionPages, AttentionPlanner, AttentionStep};
 use super::own::{check_scales, FewRows, LayerSizes, Places};
 use super::weights::{
-    EmbeddingScales, LayerProjections, MuseLayerWeights, PackedEmbedding, Projections,
+    EmbeddingScales, LayerProjections, MuseLayerWeights, PackedEmbedding, PackedProjections,
+    Projections,
 };
 use super::{MuseConfig, MuseWeights};
 use crate::dflash::{SharedLayers, TargetHead};
@@ -199,7 +200,7 @@ struct MuseLayer<'w> {
 #[derive(Debug)]
 enum Products<'w> {
     Nvfp4(Projections<Nvfp4Linear<'w>>),
-    W4a8(&'w Projections<PackedWeight>),
+    W4a8(&'w PackedProjections),
 }
 
 /// One layer in one step.
@@ -504,13 +505,15 @@ impl<'w> MuseModel<'w> {
 
     /// `MuseGlimmerDecoderLayer.forward` with fractional INT4 weights
     /// (`w4a8-runtime.patch`): the kernels of the norms quantize the activations
-    /// for the products behind them.
+    /// for the products behind them. The output gate comes out of one product
+    /// with the queries, keys and values ([`PackedProjections`]); the reference
+    /// computes it behind the attention.
     fn w4a8_layer(
         &self,
         rt: &Runtime,
         comm: &TpCommunicator,
         at: LayerStep<'_>,
-        p: &Projections<PackedWeight>,
+        p: &PackedProjections,
         hidden_states: &Tensor,
     ) -> Result<Tensor> {
         let layer = at.layer;
@@ -518,10 +521,15 @@ impl<'w> MuseModel<'w> {
         let (w, d) = (layer.weights, &self.dims);
         let gated = {
             let x = QuantizedRows::normed(hidden_states, &w.input_layernorm, d.rms_norm_eps)?;
-            let qkv = p.qkv_proj.product(&x)?;
+            let both = p.qkv_gate_proj.product(&x)?;
+            let queries = d.heads * d.head_dim;
+            let qkv = queries + 2 * d.kv_heads * d.head_dim;
+            let (qkv, gate) = (
+                ops::narrow(&both, -1, 0, qkv)?,
+                ops::narrow(&both, -1, qkv, queries)?,
+            );
             observe("self_attn.qkv_proj", &qkv)?;
             let out = self.attend(rt, at, &qkv)?;
-            let gate = p.output_gate_proj.product(&x)?;
             observe("self_attn.output_gate_proj", &gate)?;
             ops::mul(&ops::sigmoid(&gate)?, &out)?
         };
@@ -564,7 +572,7 @@ impl<'w> MuseModel<'w> {
         rt: &Runtime,
         exchange: &PeerExchange,
         layer: &MuseLayer<'_>,
-        p: &Projections<PackedWeight>,
+        p: &PackedProjections,
         x: &QuantizedRows,
         hidden_states: &Tensor,
     ) -> Result<(Tensor, Tensor)> {

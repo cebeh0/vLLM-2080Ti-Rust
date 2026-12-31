@@ -64,7 +64,7 @@ pub enum EmbeddingScales {
     },
 }
 
-/// The matrices of a decoder layer, or what computes with them.
+/// The matrices of a decoder layer in NVFP4, or what computes with them.
 #[derive(Debug)]
 pub struct Projections<W> {
     /// This rank's query rows, then its key and value rows.
@@ -105,11 +105,42 @@ impl<W> Projections<W> {
     }
 }
 
+/// The matrices of a decoder layer in fractional INT4.
+///
+/// The reference has the output gate in a matrix of its own. Its product takes
+/// the same inputs as that of the queries, keys and values, and with few rows
+/// each of them keeps half of an SM75 card busy: a block computes 64 outputs.
+/// In one matrix both take about the time of one. Every output is computed as
+/// before, so the results are the same bit for bit.
+#[derive(Debug)]
+pub struct PackedProjections {
+    /// This rank's query rows, its key and value rows, and the rows of its
+    /// output gate, as many as those of the queries.
+    pub qkv_gate_proj: PackedWeight,
+    pub o_proj: PackedWeight,
+    /// This rank's gate rows, then its up rows.
+    pub gate_up_proj: PackedWeight,
+    pub down_proj: PackedWeight,
+}
+
+impl PackedProjections {
+    /// Every matrix under its name in the reference's layer; the first holds
+    /// the reference's `qkv_proj` and, below it, its `output_gate_proj`.
+    fn named(&self) -> [(&'static str, &PackedWeight); 4] {
+        [
+            ("self_attn.qkv_gate_proj", &self.qkv_gate_proj),
+            ("self_attn.o_proj", &self.o_proj),
+            ("mlp.gate_up_proj", &self.gate_up_proj),
+            ("mlp.down_proj", &self.down_proj),
+        ]
+    }
+}
+
 /// The matrices of a decoder layer in the checkpoint's format.
 #[derive(Debug)]
 pub enum LayerProjections {
     Nvfp4(Projections<Nvfp4Weight>),
-    W4a8(Projections<PackedWeight>),
+    W4a8(PackedProjections),
 }
 
 /// One decoder layer.
@@ -199,6 +230,12 @@ struct Dims {
     /// `heads * head_dim` of the queries, and of the keys and values.
     queries: usize,
     keys: usize,
+}
+
+/// This rank's part of the `outputs` rows of matrix `name`.
+fn rows_of(tp: TpRank, name: &str, outputs: usize) -> Result<Rows<'_>> {
+    let (start, len) = tp.shard(outputs)?;
+    Ok((name, start, len))
 }
 
 /// Loads the text model piece by piece.
@@ -330,32 +367,40 @@ impl<'a> MuseWeightLoader<'a> {
         )
     }
 
-    /// The matrices of decoder layer `l`: `column` loads a column-parallel one
-    /// of the given rows with `hidden` inputs, `row` a row-parallel one, the
-    /// `hidden` outputs of this rank's part of its inputs.
-    fn projections<W>(
-        &self,
-        l: usize,
-        column: impl Fn(&[Rows<'_>]) -> Result<W>,
-        row: impl Fn(&str, usize) -> Result<W>,
-    ) -> Result<Projections<W>> {
-        let (tp, d) = (self.src.tp, &self.d);
+    /// The matrices of decoder layer `l`. The column-parallel ones are this
+    /// rank's rows with `hidden` inputs, the row-parallel ones the `hidden`
+    /// outputs of this rank's part of its inputs.
+    fn projections(&self, l: usize) -> Result<LayerProjections> {
+        let (src, d) = (&self.src, &self.d);
         let p = format!("{CKPT}layers.{l}.");
-        let attn = |name: &str| format!("{p}self_attn.{name}");
-        let mlp = |name: &str| format!("{p}mlp.{name}");
-        let (q0, qn) = tp.shard(d.queries)?;
-        let (k0, kn) = tp.shard(d.keys)?;
-        let (i0, iln) = tp.shard(d.intermediate)?;
-        Ok(Projections {
-            qkv_proj: column(&[
-                (&attn("q_proj"), q0, qn),
-                (&attn("k_proj"), k0, kn),
-                (&attn("v_proj"), k0, kn),
-            ])?,
-            output_gate_proj: column(&[(&attn("gate_proj"), q0, qn)])?,
-            o_proj: row(&attn("o_proj"), d.queries)?,
-            gate_up_proj: column(&[(&mlp("gate_proj"), i0, iln), (&mlp("up_proj"), i0, iln)])?,
-            down_proj: row(&mlp("down_proj"), d.intermediate)?,
+        let [q, k, v, gate, out] = ["q_proj", "k_proj", "v_proj", "gate_proj", "o_proj"]
+            .map(|name| format!("{p}self_attn.{name}"));
+        let [mlp_gate, up, down] =
+            ["gate_proj", "up_proj", "down_proj"].map(|name| format!("{p}mlp.{name}"));
+        let queries = |name| rows_of(src.tp, name, d.queries);
+        let keys = |name| rows_of(src.tp, name, d.keys);
+        let inner = |name| rows_of(src.tp, name, d.intermediate);
+        let qkv_gate = [queries(&q)?, keys(&k)?, keys(&v)?, queries(&gate)?];
+        let gate_up = [inner(&mlp_gate)?, inner(&up)?];
+        Ok(match self.repack {
+            Some(repack) => {
+                let column = |parts: &[Rows<'_>]| nvfp4::column(src, parts, d.hidden, repack);
+                let row = |name: &str, inputs| nvfp4::row(src, name, d.hidden, inputs, repack);
+                let (qkv, gate) = qkv_gate.split_at(3);
+                LayerProjections::Nvfp4(Projections {
+                    qkv_proj: column(qkv)?,
+                    output_gate_proj: column(gate)?,
+                    o_proj: row(&out, d.queries)?,
+                    gate_up_proj: column(&gate_up)?,
+                    down_proj: row(&down, d.intermediate)?,
+                })
+            }
+            None => LayerProjections::W4a8(PackedProjections {
+                qkv_gate_proj: w4a8::column(src, &qkv_gate, d.hidden)?,
+                o_proj: w4a8::row(src, &out, d.hidden, d.queries)?,
+                gate_up_proj: w4a8::column(src, &gate_up, d.hidden)?,
+                down_proj: w4a8::row(src, &down, d.hidden, d.intermediate)?,
+            }),
         })
     }
 
@@ -371,18 +416,7 @@ impl<'a> MuseWeightLoader<'a> {
             post_attention_layernorm: norm("post_attention_layernorm")?,
             pre_feedforward_layernorm: norm("pre_feedforward_layernorm")?,
             post_feedforward_layernorm: norm("post_feedforward_layernorm")?,
-            projections: match self.repack {
-                Some(repack) => LayerProjections::Nvfp4(self.projections(
-                    l,
-                    |parts| nvfp4::column(src, parts, hidden, repack),
-                    |name, inputs| nvfp4::row(src, name, hidden, inputs, repack),
-                )?),
-                None => LayerProjections::W4a8(self.projections(
-                    l,
-                    |parts| w4a8::column(src, parts, hidden),
-                    |name, inputs| w4a8::row(src, name, hidden, inputs),
-                )?),
-            },
+            projections: self.projections(l)?,
         })
     }
 }
@@ -411,6 +445,8 @@ impl MuseWeights {
 
     /// Every tensor under the reference's runtime name. Of a layer's packed
     /// weights that is `weight`, which the reference calls `weight_packed` too.
+    /// The `self_attn.qkv_gate_proj` of a layer in fractional INT4 is the
+    /// port's own ([`PackedProjections`]).
     pub fn named_tensors(&self, config: &MuseConfig) -> Vec<(String, &Tensor)> {
         let [(scale, first), (other, second)] = match &self.embed_tokens.scales {
             EmbeddingScales::Nvfp4 {

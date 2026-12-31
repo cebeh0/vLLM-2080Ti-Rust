@@ -37,7 +37,7 @@ use vllm_loader::Checkpoint;
 use vllm_model::dflash::{DraftConfig, DraftWeights};
 use vllm_model::humming::{HummingKernels, WeightRepack};
 use vllm_model::muse::{MuseConfig, MuseVisionConfig, MuseVisionWeights, MuseWeights};
-use vllm_model::{ModelWeights, TextConfig, TpRank, VisionConfig, VisionWeights};
+use vllm_model::{ops, ModelWeights, TextConfig, TpRank, VisionConfig, VisionWeights};
 use vllm_sys::library::{load_reference_libraries, load_sm75_muse, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
 
@@ -312,6 +312,37 @@ fn is_emptied(entry: &common::ManifestEntry) -> bool {
     entry.shape.contains(&0)
 }
 
+/// The reference's two matrices in the one that holds the queries, keys,
+/// values and the output gate of a layer in fractional INT4: its tensors `name`
+/// under the reference's names, None for another tensor. The kernels keep the
+/// outputs of a matrix in the second dimension, the codes in tiles of 16.
+fn qkv_and_gate(config: &MuseConfig, name: &str, both: &Tensor) -> Option<[(String, Tensor); 2]> {
+    const TILE: i64 = 16;
+    let (layer, buffer) = name.split_once("qkv_gate_proj.")?;
+    let ranks = GPUS as i64;
+    let queries = config.num_attention_heads * config.head_dim / ranks;
+    let qkv = queries + 2 * config.num_key_value_heads * config.head_dim / ranks;
+    // Neither of the two is padded, so nothing lies between them.
+    assert_eq!((qkv % 128, queries % 128), (0, 0));
+    let tile = if buffer == "_w4a8_codes" { TILE } else { 1 };
+    // For 64 inputs a tile of codes has 512 bytes, a scale and offset is for
+    // 256 inputs.
+    let (groups, bytes) = match tile {
+        TILE => (config.hidden_size / 64, 512),
+        _ => (config.hidden_size / 256, 1),
+    };
+    let by_output = ops::view(both, &[groups, (qkv + queries) / tile, bytes]).unwrap();
+    let part = |matrix: &str, start: i64, outputs: i64| {
+        let part = ops::narrow(&by_output, 1, start / tile, outputs / tile).unwrap();
+        let part = ops::reshape(&part, &[-1]).unwrap();
+        (format!("{layer}{matrix}.{buffer}"), part)
+    };
+    Some([
+        part("qkv_proj", 0, qkv),
+        part("output_gate_proj", qkv, queries),
+    ])
+}
+
 /// Text model and vision encoder of Muse Glimmer against the tape of its
 /// route.
 fn compare_muse(files: &MuseFiles) {
@@ -325,6 +356,12 @@ fn compare_muse(files: &MuseFiles) {
         let encoder = MuseVisionWeights::load(&ckpt, &vision, tp, device).unwrap();
         println!("rank {}: vision encoder in {:?}", tp.rank, start.elapsed());
         let mut named = weights.named_tensors(&config);
+        let apart: Vec<(String, Tensor)> = (named.iter())
+            .filter_map(|(name, t)| qkv_and_gate(&config, name, t))
+            .flatten()
+            .collect();
+        named.retain(|(name, _)| !name.contains(".qkv_gate_proj."));
+        named.extend(apart.iter().map(|(name, t)| (name.clone(), t)));
         named.extend(encoder.named_tensors());
         let manifest = common::weight_manifest_of(files.tape, tp.rank);
         compare(tp.rank, &named, &manifest, |name| {
