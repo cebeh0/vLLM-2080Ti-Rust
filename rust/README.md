@@ -109,6 +109,12 @@ rust/target/release/rustport-launcher --model-dir "$MODEL" --speculative-model "
 
 The last option lets the model call tools; without it the server refuses requests with `"tool_choice": "auto"`. The profile is the port's own and lies in `rust/profiles/`. It serves one request at a time with up to 1,048,576 tokens.
 
+**With INT4 weights** it is another profile, and three things differ:
+
+- **The checkpoint** is Meta's [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), 16 GB, with its own draft model [meta-models/Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant), 1.8 GB. The draft models of the two formats cannot be swapped.
+- **The kernels** come from the unchanged `vllm-2080ti:0.3.8-vllm0.34.0`; the image with ordered sums is not needed. For this route alone: `rust/image/kernels.sh ~/rustport/kernels museint4`.
+- **The profile** is `muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image`.
+
 ## Building and checking
 
 The build happens in the reference image. It provides libtorch, CUDA 13.0, gcc and ninja. Rust and CMake are outside the image in a toolchain directory and are mounted (default: `~/rustport/toolchain`).
@@ -147,7 +153,7 @@ The tests need the GPUs of the reference host. There is no CPU fallback. They ha
 
 ## Starting the server
 
-`rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `nvfp4kv1x`, `nvfp4kv2x`, `int4align` and `nvfp4kv` for Qwen4-35B-A3B and `muse` for Muse Glimmer 1.5 30B.
+`rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `nvfp4kv1x`, `nvfp4kv2x`, `int4align` and `nvfp4kv` for Qwen4-35B-A3B and `muse` (NVFP4 weights) and `museint4` (INT4 weights) for Muse Glimmer 1.5 30B.
 
 ```bash
 export RUSTPORT_NETWORK=host
@@ -252,7 +258,7 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 - `run_engine.sh` and `run_engine_port.sh` compare the engine without HTTP: the port admits every request at the same point as the reference, and schedule, drafts, tokens and logprobs must be the same. Above 2 048 tokens this works only with the recorded block selection (`RUSTPORT_TOPK=1` when recording, `--topk` for the port).
 - `run_bench.sh` runs the launcher's benchmark, with `--lanes` also the loads from Phase 0. It requires 260 W per card (`RP_POWER_LIMIT_W`). Its sides are `reference`, `port` and `launcher`, as for `run_http.sh`. `RUSTPORT_REF_MODE` sets the mode of both sides (default `safe`), `RUSTPORT_REF_DRAFT=1` leaves DFlash2 on. On routes with several requests, `--lanes` also measures the throughput with all slots occupied (`bench_parallel.py`). `RUSTPORT_COLD=1` first removes all files of both sides from the page cache (`cold_cache.py`) and thus measures the cold start. How many drafts the model accepts depends on the text: runs that are compared need the same `RUSTPORT_BENCH_ROUND`.
 - **Quality of new GPU kernels.** `rustport-server --new-kernels <names>` says which kernels of this port take the place of the original's, by default all. The scripts in `parity/` give it `none` unless `RUSTPORT_NEW_KERNELS` says otherwise, because only the original's kernels give the reference's numbers. `kernels/build.sh <dir>` builds them into `<dir>/own`; the server looks for them in the directory `own` next to that of the Triton kernels. They are not bitwise equal, so three tests compare them with the original's: `tests/accuracy.rs` and `tests/accuracy_muse.rs` of `vllm-model` measure both against the same computation in FP64, `run_http.sh port <run> g` asks the 1,319 test questions of GSM8K, and `run_scores.sh <run> <texts>` gives every token of recorded texts its probability. `quality.py` compares two runs. The limits are in [FINDINGS-KERNELS.md](../docs/rust-port/FINDINGS-KERNELS.md), section 2.
-- `RUSTPORT_FP16_SUMS=1` gives the port `--fp16-sums` (launcher: `FP16_SUMS=1`), for Muse Glimmer only: its matrix products add up in FP16, with the kernels in the directory `humming-fp16-sums` next to `humming`.
+- `RUSTPORT_FP16_SUMS=1` gives the port `--fp16-sums` (launcher: `FP16_SUMS=1`), for Muse Glimmer with NVFP4 weights only: its matrix products add up in FP16, with the kernels in the directory `humming-fp16-sums` next to `humming`.
 - `run_texts.sh` measures the time to first token with real texts, once right after the checkpoint has left the page cache and once afterwards (`text_ttft.py`). The prompts of the benchmark repeat themselves and therefore need hardly any rows of the N-gram table.
 - `load_time.sh` measures how long `rustport-server` including libtorch takes to load, without a GPU.
 - `cpu_profile.py` measures on a running server the CPU time of every thread per step and per token.

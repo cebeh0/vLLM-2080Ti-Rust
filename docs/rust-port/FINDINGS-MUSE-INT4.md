@@ -1,0 +1,80 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive), based on upstream vLLM (github.com/vllm-project/vllm). -->
+
+# Findings on Muse Glimmer 1.5 30B with INT4 weights
+
+Results of Phase 10 ([PLAN-MUSE-INT4](PLAN-MUSE-INT4.md)), in the order of its building blocks. The phase is in progress: the answers over HTTP are not compared yet, and no speed has been measured at 260 W.
+
+The reference is the original's unchanged `v0.3.8` with Meta's INT4 checkpoint and the port's own profile, `rust/profiles/muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env`: FP8 KV, DFlash2 with 7 drafts, one request, 1,048,576 tokens, 94 % of the GPU memory.
+
+## 1. The reference
+
+It starts on 2 × 2080 Ti and answers sensibly.
+
+| Per card | INT4 | NVFP4 ([FINDINGS-MUSE](FINDINGS-MUSE.md) §1) |
+|---|---:|---:|
+| Weights | 10.02 GiB | 10.68 GiB |
+| KV cache in `fast` with drafts | 8.44 GiB, 2,601,213 tokens | 8.16 GiB, 2,512,916 tokens |
+| KV cache in `safe` without drafts | 9.71 GiB, 3,078,002 tokens | 9.5 GiB, 3,012,101 tokens |
+
+A prompt of 256,155 tokens was served in `fast` with drafts. A context near the limit has not been tried yet.
+
+**It repeats itself, without a changed image.** With NVFP4 the unchanged original does not ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2). Here two starts in `fast` with drafts agree in every bit:
+
+| Compared | Bitwise equal |
+|---|---|
+| second start, 50 prompts of up to 256,155 tokens | 50 of 50 |
+| second start, 29 of them sent once more | 29 of 29 |
+| the same prefill, 17 lengths from 8 to 4,096 tokens, five times in each start | 17 of 17 |
+| one start, repeated prompt against its first run | 22 of 29 |
+
+In the last line the second run finds its beginning in the prefix cache, so its prefill is shorter and the work is split another way. The same happens with NVFP4 and the ordered kernels (18 of 29, there without drafts). For parity this means: the port has to give the same bits as the unchanged `v0.3.8`.
+
+## 2. Weights
+
+The port loads the format `fractional_q4`: 4-bit codes, and an FP16 scale and offset for every 256 of them. The head, the layers and the draft model are repacked by the original's library, the embedding stays as it is in the file. The vision tower mixes 4-bit and 8-bit matrices in groups of 32, which are turned into ordinary weights when loading.
+
+Every tensor was compared with the original's after loading, on both cards: 1,344 of the text model with its vision tower and 89 of the draft model. All are bitwise equal (`muse_int4_weights_match_reference` and `muse_int4_draft_weights_match_reference` in `vllm-model/tests/weights.rs`).
+
+## 3. Library
+
+`w4a8.cu` and `w4a8_kernel.h` are built unchanged into `libvllm_sm75_muse.so`. `vllm-sys/tests/muse_ops.rs` compares with `libw4a8.so` of the image:
+
+- **Machine code:** the 13 kernels have the same code, constants and attributes. nvcc puts eight digits into their names that it computes from the path of the source file; the comparison leaves them out.
+- **Results:** repacking, the three ways to quantize the inputs, products for 1 to 300 rows, and the two norms that add the other card's part. All are bitwise equal.
+
+## 4. Exchange between the cards
+
+For 128 to 2,048 rows the cards send each other their parts of a product in pieces of 128 rows, and the kernel of the next norm waits for each piece. The port does the same with the same kernels. Three things differ, none of which changes a result:
+
+- **The numbers of the pieces start again** before they overflow. The original counts on.
+- **The buffers are smaller:** nine slots of 2,048 rows in the width of the hidden states, 234 MiB per card, instead of eight in a width of 8,192, 256 MiB.
+- **Sent tensors are kept until the copy is done.** The stream that computes waits for the one that copies before their memory is used again.
+
+The original's library also has a variant that adds the received part to a tensor. It serves products without a norm behind them, which this route does not have for so many rows. The port does not connect it.
+
+## 5. Text model
+
+The original recorded five prompts in `safe` without drafts (run `p10-tape-text`): two with the outputs of all modules, two with the last stages of every step and one with its tokens only. The port gives the same bits on both cards (`muse_int4_text_model_matches_reference_on_both_ranks`):
+
+- 158 tokens and a short text: 720 outputs per step and card, over a prefill and three decode steps each. The first goes through the exchange of section 4, the short one does not.
+- 9,281 tokens: five prefill steps of up to 2,048 tokens, in which the MLP runs in pieces of 256 rows, and two decode steps.
+
+The attention, the KV cache and the sampler are those of the NVFP4 route.
+
+## 6. Draft model and images
+
+- **Draft model:** 14 steps of one request with 1,448 recorded outputs per card, with rejected drafts and a window that has moved on (run `p10-tape-draft`). All are bitwise equal.
+- **Vision tower:** 17 chats with up to five images, one with the outputs of all modules (run `p10-tape-images`). All are bitwise equal.
+- **Engine:** the same 17 chats through the port's engine, from the image to the tokens (`engine_answers_the_chats_with_images_of_muse_int4`).
+
+The tests of the NVFP4 route were run again, because both formats share the code. They are green.
+
+## 7. Server and launcher
+
+The route is `museint4`. The original's launcher was recorded with the profile and 485 combinations of options, variables, cards and models (`p10-launcher-museint4`). Port and original agree in 297 launches and both refuse 136. Without `QUANTIZATION`, in 3 launches, the port reads the format from the checkpoint, as for NVFP4. The port alone refuses 49, for reasons listed in `vllm-launcher/tests/reference.rs`. New with INT4 are:
+
+- **`MODEL_VARIANT`** other than `int4`. The original ignores it here, the port finds the route by it.
+- **Models of the other format.** The original starts with an NVFP4 checkpoint or draft model in this profile, and the server fails later.
+
+**The sampler differs from the NVFP4 route.** The original turns FlashInfer's sampler off for Muse with NVFP4 weights only (`muse_runtime_options` in `tools/docker_runtime.sh`), so with INT4 weights it is on. The port does the same. The comparison of the launchers showed this; greedy answers do not depend on it.

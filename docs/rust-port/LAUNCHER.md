@@ -63,7 +63,7 @@ The sensors are read only while a page is open, at most twice a second for all p
 
 ## The profiles it accepts
 
-A profile is found by its values, not by its name; a copy works. The port has kernels for these nine:
+A profile is found by its values, not by its name; a copy works. The port has kernels for these ten:
 
 | Profile | `--route` of the server |
 |---|---|
@@ -76,8 +76,9 @@ A profile is found by its values, not by its name; a copy works. The port has ke
 | `qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image` | `int4align` |
 | `qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image` | `nvfp4kv`, only `fast` with drafts |
 | `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | `muse` |
+| `muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | `museint4` |
 
-The last one is for Muse Glimmer 1.5 30B and lies in `rust/profiles/`; the others are for Qwen4-35B-A3B. The names are those of the original since v0.3.8, which sorts its profiles by model; the names before that, like `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, still work. Which of them start on 2 × 2080 Ti, and what is measured, is in [STATUS.md](STATUS.md).
+The last two are for Muse Glimmer 1.5 30B, with NVFP4 weights or with Meta's INT4 ones, and lie in `rust/profiles/`; the others are for Qwen4-35B-A3B. The names are those of the original since v0.3.8, which sorts its profiles by model; the names before that, like `2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, still work. Which of them start on 2 × 2080 Ti, and what is measured, is in [STATUS.md](STATUS.md).
 
 ## The two models
 
@@ -100,6 +101,8 @@ The launcher takes the defaults of one release of the original: `v0.3.8` for Mus
 | Prefix caching with NVFP4 KV | off | on |
 
 The second and third line say how a long prompt is read while other requests are answered. With `LONG_PREFILL_TOKEN_THRESHOLD=128 PREFILL_SCHEDULE_INTERVAL=4` a profile for several requests works like `v0.3.8`: answers that are being written go on 1.4 to 2.5 times as fast beside long prompts, a new long prompt waits 1.5 to 1.8 times as long for its first token, and all together get about a fifth less output (measured on 2×524K and 3×300K with an FP8 KV cache, [FINDINGS-V038](FINDINGS-V038.md) §5). With one request at a time and with short chats nothing changes.
+
+Each checkpoint of Muse has its own draft model: NVFP4 weights go with an NVFP4 draft model, Meta's INT4 weights (`fractional_q4` in its `config.json`) with the INT4 one. The launcher refuses the other pairs, because a route has the kernels for one of the two formats. `FP16_SUMS` is for NVFP4 weights only: the INT4 ones are added up in integers.
 
 For Muse the port differs from the reference on purpose in two places:
 
@@ -158,7 +161,7 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `DISABLE_LOG_STATS` | `1`: no lines with statistics in the log | `1`, in `safe` `0` | option |
 | `DASHBOARD` | `0`: without the status page at `/dashboard`; not in the reference | `1` | option |
 | `NEW_KERNELS` | `all`, `none` or names with commas between them: GPU kernels of the port in the place of the original's ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md)). They are faster and round differently; `none` gives the original's answers bit for bit; not in the reference | `all` | option |
-| `FP16_SUMS` | Muse Glimmer: `1` adds up in FP16 in its matrix products. Prompts are read in about three quarters of the time, a little less exactly ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md), section 7); not in the reference | `0` | option |
+| `FP16_SUMS` | Muse Glimmer with NVFP4 weights: `1` adds up in FP16 in its matrix products. Prompts are read in about three quarters of the time, a little less exactly ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md), section 7); not in the reference | `0` | option |
 | `ENFORCE_EAGER` | `1` in `safe`, else `0`; another value is refused | as the mode has it | option |
 | `LOG_DIR` | the directory of the logs | `run-logs/` next to `profiles/` | option |
 | `START_TIMEOUT` | seconds until the server has to answer | `900` | option |

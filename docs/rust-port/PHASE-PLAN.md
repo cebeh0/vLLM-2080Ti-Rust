@@ -280,7 +280,7 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 
 ### Phase 10 – Muse Glimmer 1.5 30B with INT4 weights
 
-Chosen by the user on 2026-12-31. The plan is a draft and not approved: [PLAN-MUSE-INT4.md](PLAN-MUSE-INT4.md). It is about faster prompts; the decode is expected to be slower at first than what the port has with NVFP4.
+Chosen by the user on 2026-12-31, and the plan approved the same day: [PLAN-MUSE-INT4.md](PLAN-MUSE-INT4.md), results in [FINDINGS-MUSE-INT4.md](FINDINGS-MUSE-INT4.md). It is about faster prompts; the decode is expected to be slower at first than what the port has with NVFP4.
 
 ### Later – more checks of the code
 
