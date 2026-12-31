@@ -278,6 +278,10 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 - A goal for Muse Glimmer is the first token after an image in 0.8 of the reference's time, which this phase takes over from Phase 8. Today it is 0.95 in `fast`. Roughly estimated the prefill of a short prompt has to become 1.2 times as fast for that; whether it can is not examined.
 - The first step is a new trace of the port itself, for Muse as well. For the INT4 variant of Muse the fork has a proposal with a new attention kernel ([weicj/vLLM-2080Ti-Definitive#345](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/345)); its author reports 111 instead of 18 tokens/s at 132K context on 2 × 2080 Ti. This is not checked here.
 
+### Phase 10 – Muse Glimmer 1.5 30B with INT4 weights
+
+Chosen by the user on 2026-12-31. The plan is a draft and not approved: [PLAN-MUSE-INT4.md](PLAN-MUSE-INT4.md). It is about faster prompts; the decode is expected to be slower at first than what the port has with NVFP4.
+
 ### Later – more checks of the code
 
 On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustoria) into account, a collection of rules and checklists for Rust code written by AI agents (MIT, release of October 2026). It is guidance and no library, so nothing of it is copied or installed. Its lists for unsafe code, audits, production, tests and performance were compared with the port:
