@@ -255,7 +255,7 @@ The original supports many more cards and models. If you have other cards or wan
 - **Other models of the original:** Qwen3.8-27B, Qwen3.6-35B-A3B, Inkling and the rest are not ported, nor are MTP and TurboQuant.
 - **Newer releases of the original:** its v0.3.8 is merged here, with its own launcher and profiles, and every profile that runs here [was compared with it](../docs/rust-port/FINDINGS-V038.md). Two defaults stay those of v0.3.5-post8: with an FP8 KV cache the port reads long prompts in large pieces beside other answers, and the T10 profile with NVFP4 KV cache has no prefix cache. The port does not have activation steering.
 - **Four cards:** parts are built, but nothing has run on four cards and the server cannot start there.
-- **T10 cards:** two of the eight profiles of Qwen4 are the original's T10 profiles. They were measured on 2080 Ti only.
+- **T10 cards:** two of the eight profiles of Qwen4 are the original's T10 profiles. They were measured on 2080 Ti only and stay as they are: further work goes into the profiles for two 2080 Ti.
 - **Several requests at full length:** with DFlash2, 4 × 262K does not fit into the memory and does not start in any mode. 2 × 524K starts in `fast` and `safe`, with an NVFP4 KV cache in `fast`, and 3 × 300K in all four modes.
 - **Muse Glimmer:** one profile, 1 × 1M with NVFP4 weights and FP8 KV cache, and not the original's 18 with INT4, INT8 or FP8 weights and INT4 or NVFP4 KV cache. Measured is the edited checkpoint by Bzzimmy; Meta's own one starts and gave the same answers as the original in a short test.
 - **API:** beam search, enforced grammars (JSON schema, regex) and video are refused with an error.

@@ -149,4 +149,4 @@ With two long prompts the port is ahead with the same kernels, too. The pace of 
 
 ## 8. What is open
 
-- **T10.** The profile for these cards, 1 × 208 896, was compared with v0.3.8 on 2026-12-31 ([FINDINGS-V038](FINDINGS-V038.md)), both sides without prefix caching. The port still has it off there.
+- **T10.** The profile for these cards, 1 × 208 896, was compared with v0.3.8 on 2026-12-31 ([FINDINGS-V038](FINDINGS-V038.md)), both sides without prefix caching. The port has it off there and keeps it so: the T10 profiles are no longer a focus (the user's decision of 2026-12-31).

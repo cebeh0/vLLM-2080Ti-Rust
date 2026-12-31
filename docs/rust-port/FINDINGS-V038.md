@@ -153,5 +153,6 @@ So it was checked in another way on two profiles, twice each and in turns: how m
 
 ## 7. What is open
 
-- **Prefix caching on `nvfp4kv`**, the T10 profile. v0.3.8 turns it on, the port has it off, so a second turn reads the whole chat again there. The parts are built since the profiles for 2 × 22 GB; the comparison above ran without the cache on both sides.
 - **The pace of long prompts** as the default for several requests: the user's decision (section 5).
+
+**Not planned: prefix caching on `nvfp4kv`**, the T10 profile. v0.3.8 turns it on, the port keeps it off, so a second turn reads the whole chat again there. The comparison above ran without the cache on both sides. On 2026-12-31 the user decided that the T10 profiles are no longer a focus: the two that run stay as they are.
