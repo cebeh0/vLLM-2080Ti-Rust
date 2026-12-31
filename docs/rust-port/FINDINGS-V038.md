@@ -92,7 +92,7 @@ Measured at 260 W with the port as it is shipped, once at its own pace, which is
 
 - **The new pace** makes an answer that is being written steadier and 1.4 to 2.5 times as fast while others wait for their prompts. In return a new prompt waits 1.5 to 1.8 times as long for its first token, and all requests together get about a fifth less output.
 - **Short chats** of a few dozen tokens do not notice: 397.6 and 398.6 tokens/s with three at a time, 325.2 and 325.8 with two.
-- **The port keeps its own pace** for now, because it gives more output in all and an earlier first token. Whoever wants the other one sets `LONG_PREFILL_TOKEN_THRESHOLD=128 PREFILL_SCHEDULE_INTERVAL=4` ([LAUNCHER.md](LAUNCHER.md)). The two profiles with NVFP4 KV cache for 2 × 22 GB follow v0.3.8 in this, too.
+- **The port keeps its own pace**, because it gives more output in all and an earlier first token (the user's decision of 2026-12-31). Whoever wants the other one sets `LONG_PREFILL_TOKEN_THRESHOLD=128 PREFILL_SCHEDULE_INTERVAL=4` ([LAUNCHER.md](LAUNCHER.md)). The two profiles with NVFP4 KV cache for 2 × 22 GB follow v0.3.8 in this, too.
 
 ## 6. Speed at 260 W
 
@@ -151,8 +151,9 @@ So it was checked in another way on two profiles, twice each and in turns: how m
 
 **The port takes about 5 GiB less, and the target is met on these two.** 19 GiB of it are the table on both sides; the rest is 3.3 to 3.4 GiB in the port and 7.4 to 8.6 GiB in the original. The other profiles were not checked like this. `run_bench.sh` records this value from now on, and `bench_report.py` shows it as "RAM" beside the RSS.
 
-## 7. What is open
+## 7. What stays different
 
-- **The pace of long prompts** as the default for several requests: the user's decision (section 5).
+Nothing of this comparison is open. Two defaults of v0.3.8 the port does not take over, both decided by the user on 2026-12-31:
 
-**Not planned: prefix caching on `nvfp4kv`**, the T10 profile. v0.3.8 turns it on, the port keeps it off, so a second turn reads the whole chat again there. The comparison above ran without the cache on both sides. On 2026-12-31 the user decided that the T10 profiles are no longer a focus: the two that run stay as they are.
+- **The pace of long prompts** on the profiles with FP8 KV cache: the port keeps its own (section 5).
+- **Prefix caching on `nvfp4kv`**, the T10 profile. v0.3.8 turns it on, the port keeps it off, so a second turn reads the whole chat again there. The comparison above ran without the cache on both sides. The T10 profiles are no longer a focus: the two that run stay as they are.
