@@ -49,7 +49,7 @@ What the port has over the original, and what each model gains from it on two RT
 <sub>¹ With Qwen4's table of n-grams on disk. In RAM, which the launcher prefers if there is room, it takes 19 GiB more on both sides.</sub><br>
 <sub>² The original's values are from an earlier measurement than the port's, see [all numbers](#all-numbers).</sub><br>
 <sub>³ With the draft model and an FP8 KV cache, on the test machine. 4 × 262K does not start on either side. With an NVFP4 KV cache 2 × 524K starts on both, in `fast`, the only mode it has.</sub><br>
-<sub>⁴ The 18 profiles for this model in the original's v0.3.8 are for cards with 16 GB. Its branch 0.3.x has got one for 22 GB since, with INT4 weights and an INT4 KV cache.</sub><br>
+<sub>⁴ The 18 profiles for this model in the original's v0.3.8 are for cards with 16 GB. Its v0.3.9 has one for 22 GB, with INT4 weights and an INT4 KV cache.</sub><br>
 <sub>⁵ `FP16_SUMS=1`, for NVFP4 weights, off by default because it computes a little less exactly.</sub><br>
 <sub>⁶ With NVFP4 weights. With INT4 weights the original repeats itself, too. On both sides a prompt of Muse Glimmer that comes from the prefix cache the second time can get another answer, because it is computed in other steps.</sub>
 
@@ -255,7 +255,7 @@ By default only your own machine reaches the server. If you open it with `SERVIC
 The original supports many more cards and models. If you have other cards or want another model, use the original.
 
 - **Other models of the original:** Qwen3.8-27B, Qwen3.6-35B-A3B, Inkling and the rest are not ported, nor are MTP and TurboQuant.
-- **Newer releases of the original:** its v0.3.8 is merged here, with its own launcher and profiles, and every profile that runs here [was compared with it](../docs/rust-port/FINDINGS-V038.md). Two defaults stay those of v0.3.5-post8: with an FP8 KV cache the port reads long prompts in large pieces beside other answers, and the T10 profile with NVFP4 KV cache has no prefix cache. The port does not have activation steering.
+- **Newer releases of the original:** its v0.3.9 of 2026-12-31 is neither merged nor compared yet. Its v0.3.8 is merged here, with its own launcher and profiles, and every profile that runs here [was compared with it](../docs/rust-port/FINDINGS-V038.md). Two defaults stay those of v0.3.5-post8: with an FP8 KV cache the port reads long prompts in large pieces beside other answers, and the T10 profile with NVFP4 KV cache has no prefix cache. The port does not have activation steering.
 - **Four cards:** parts are built, but nothing has run on four cards and the server cannot start there.
 - **T10 cards:** two of the eight profiles of Qwen4 are the original's T10 profiles. They were measured on 2080 Ti only and stay as they are: further work goes into the profiles for two 2080 Ti.
 - **Several requests at full length:** with DFlash2, 4 × 262K does not fit into the memory and does not start in any mode. 2 × 524K starts in `fast` and `safe`, with an NVFP4 KV cache in `fast`, and 3 × 300K in all four modes.

@@ -124,7 +124,7 @@ For the first token of `text-100k` the original gives values that depend on the 
 
 The third line, a single run, fits a race: the little time that the probe itself takes was enough for the copy.
 
-**What it means:** without a delay the original lost this race in `safe`, `normal` and `aggressive` for one chat of 57, in `fast` for none, and for none of the 50 prompts. Only the probabilities were off. A wrong first token has not been seen there, but it is possible. The port waits for the copy and is not affected. On the original's branch `0.3.x` (`53b10eed69`) this way of sending is off unless `VLLM_MUSE_W4A8_PEER_TRUST_INITIALIZED` is set; its code still does not wait. The release `v0.3.8` sends this way in every prefill step of 128 to 2,048 tokens.
+**What it means:** without a delay the original lost this race in `safe`, `normal` and `aggressive` for one chat of 57, in `fast` for none, and for none of the 50 prompts. Only the probabilities were off. A wrong first token has not been seen there, but it is possible. The port waits for the copy and is not affected. In the original's `v0.3.9` this way of sending is off unless `VLLM_MUSE_W4A8_PEER_TRUST_INITIALIZED` is set; its code still does not wait. The release `v0.3.8` sends this way in every prefill step of 128 to 2,048 tokens.
 
 ## 10. Launcher, runtime image and the port's own kernels
 
@@ -180,7 +180,7 @@ The MLP is close to what the memory gives. The two products in front of the atte
 | 256 | 175.5 µs | 94.5 µs | 0.54 × |
 | 2,048 | 923.6 µs | 843.5 µs | 0.91 × |
 
-The results are bitwise the same, because every output is computed as before. For a decode step that would be 47 µs in each of 52 layers, 2.4 of 26.5 ms, so a decode about 1.1 times as fast (inferred, not built). The original's branch `0.3.x` still computes both products one after the other. No new kernel would be needed: the steps behind take q, k and v out of one result already, and the gate could be taken the same way.
+The results are bitwise the same, because every output is computed as before. For a decode step that would be 47 µs in each of 52 layers, 2.4 of 26.5 ms, so a decode about 1.1 times as fast (inferred here, built and traced in section 14). The original computes both products one after the other, in `v0.3.9` too. No new kernel is needed: the steps behind take q, k and v out of one result already, and the gate can be taken the same way.
 
 ## 12. Nearly the full context
 
@@ -209,3 +209,27 @@ The 1,319 test questions with `gsm8k.py`, as in [FINDINGS-KERNELS](FINDINGS-KERN
 
 - **The port's kernels against the original's, INT4:** the same questions are right, and 1,299 of the 1,319 answers are the same token for token.
 - **INT4 against NVFP4:** with the original's kernels 7 questions are right only with INT4 and 10 only with NVFP4 (McNemar's p 0.63), with the port's 4 and 10 (p 0.18). No difference is shown. The NVFP4 weights are the edited checkpoint by Bzzimmy, the INT4 weights Meta's own, so this does not compare the formats alone.
+
+## 14. The two products before the attention in one call
+
+Built after the measurement in section 11. The loader puts the rows of the gate behind those of q, k and v (`self_attn.qkv_gate_proj`, a name of the port's own), and the model takes both out of one result. The kernel is the original's, so this also holds with `NEW_KERNELS=none`. The draft model has nothing to put together: its q, k and v are one product already, and it has no gate.
+
+**The bits stay the same:**
+
+| Check | Result |
+|---|---|
+| Weights against the original's, both cards | all 1,344 tensors per card equal, the merged ones taken apart again |
+| Text model, images, draft model against the recorded runs (sections 5 and 6) | equal |
+| HTTP in `fast`, original's kernels, against the original (section 8) | equal |
+| HTTP in `fast`, port's kernels, against the port before | equal |
+| HTTP in `safe`, `normal` and `aggressive`, against the port before | equal |
+
+**The time** in a trace like that of section 11, port's kernels, first card (run `p10b-trace-all`):
+
+| | Before | In one call |
+|---|---:|---:|
+| q, k, v and the gate, per layer | 41.4 + 41.2 µs | 44.2 µs |
+| Decode step after 4,096 tokens: text and draft model | 22.0 + 4.5 = 26.5 ms | 20.1 + 4.5 = 24.6 ms |
+| 2,048 tokens of a prompt | 527 ms | 525 ms |
+
+A decode step gets 1.9 ms shorter, 7 %. That is less than the 2.4 ms inferred, because in the model the two calls had taken 83 µs, not the 100 µs of the measurement alone.
