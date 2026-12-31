@@ -29,7 +29,7 @@ usage: setup.sh [OPTION...]
                      asking first; needs sudo, and works on Ubuntu only
   --model NAME       qwen4 (Qwen4-35B-A3B) or muse (Muse Glimmer 1.5 30B); asks without it
   --route NAME       the profile: fp8kv1x (default), fp8kv2x, fp8kv3x, nvfp4kv1x or nvfp4kv2x for
-                     qwen4, muse for muse
+                     qwen4; muse (NVFP4 weights, default) or museint4 (INT4 weights) for muse
   --model-dir DIR    the checkpoint; without it the setup asks, or downloads it
   --draft-dir DIR    the DFlash2 draft model, likewise
   --home DIR         where everything goes (default: ~/rustport)
@@ -388,7 +388,7 @@ fetch_checkout() {
 
 choose_model() {
     if [[ -n $route && -z $model ]]; then
-        [[ $route == muse ]] && model=muse || model=qwen4
+        [[ $route == muse* ]] && model=muse || model=qwen4
     fi
     if [[ -z $model ]]; then
         if (( ! yes )); then
@@ -396,11 +396,13 @@ choose_model() {
             say "The models:"
             say "  1) Qwen4-35B-A3B          text and images, up to 1M tokens; checkpoint 48 GB"
             say "  2) Muse Glimmer 1.5 30B   text and images, up to 1M tokens; checkpoint 17 GB"
+            say "  3) the same with INT4     reads long prompts faster; checkpoint 16 GB"
         fi
         case $(ask "Number" 1) in
             1) model=qwen4 ;;
             2) model=muse ;;
-            *) die "1 or 2." ;;
+            3) model=muse route=museint4 ;;
+            *) die "1, 2 or 3." ;;
         esac
     fi
     case $model in
@@ -408,6 +410,9 @@ choose_model() {
         muse) route=${route:-muse} list=muse draft_list=muse-draft name="Muse Glimmer 1.5 30B" ;;
         *) die "--model $model: qwen4 or muse." ;;
     esac
+    if [[ $route == museint4 ]]; then
+        list=museint4 draft_list=museint4-draft name="Muse Glimmer 1.5 30B with INT4 weights"
+    fi
     # As in vllm-launcher/src/routes.rs. Those that do not start on these cards
     # or need another checkpoint are for rust/image/kernels.sh.
     case $model:$route in
@@ -417,6 +422,7 @@ choose_model() {
         qwen4:nvfp4kv1x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image ;;
         qwen4:nvfp4kv2x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image ;;
         muse:muse) profile=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image ;;
+        muse:museint4) profile=muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image ;;
         *) die "--route $route does not go with $name (setup.sh --help)." ;;
     esac
 }
@@ -467,7 +473,9 @@ goes_with() {
         qwen4) wanted='"model_type":"qwen4_moe" "quant_method":"modelopt"' ;;
         qwen4-draft) wanted='"DFlash2DraftModel" "hidden_size":2048' ;;
         muse) wanted='"model_type":"muse_glimmer" "quant_method":"modelopt"' ;;
-        muse-draft) wanted='"DFlash2DraftModel" "hidden_size":6656' ;;
+        muse-draft) wanted='"DFlash2DraftModel" "hidden_size":6656 "quant_method":"modelopt"' ;;
+        museint4) wanted='"model_type":"muse_glimmer" "quant_method":"fractional_q4"' ;;
+        museint4-draft) wanted='"DFlash2DraftModel" "hidden_size":6656 "quant_method":"fractional_q4"' ;;
     esac
     for wanted in $wanted; do
         [[ $config == *"$wanted"* ]] || {
@@ -625,13 +633,17 @@ main() {
     launch
 }
 
+# The image that builds the kernels of Muse. Those of the INT4 weights add up in
+# integers, so no order of the sums has to be fixed.
+muse_image() { if [[ $route == museint4 ]]; then echo "$REFERENCE_MUSE"; else echo "$ORDERED"; fi; }
+
 # What is about to happen, and whether there is room for it.
 plan() {
     local list
     # In GB, as measured; Docker's part and the rest may lie on two disks.
     local in_docker=0 in_home=0 fetched=0 building=0
     if ! has_image "$REFERENCE"; then in_docker=37 fetched=10; fi
-    if [[ $model == muse ]] && ! has_image "$ORDERED" && ! has_image "$REFERENCE_MUSE"; then in_docker=$((in_docker + 1)); fi
+    if [[ $model == muse ]] && ! has_image "$(muse_image)" && ! has_image "$REFERENCE_MUSE"; then in_docker=$((in_docker + 1)); fi
     runtime=rustport:$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repository/rust/Cargo.toml" | head -n 1)
     revision=$(git -C "$repository" describe --always --abbrev=40 --exclude '*' --dirty 2>/dev/null || echo unknown)
     has_image "$runtime" || in_docker=$((in_docker + 8))
@@ -668,9 +680,9 @@ build() {
         if [[ $list == "$draft_list" ]]; then download "$list" "$draft_dir"; else download "$list" "$model_dir"; fi
     done
     get_image "$REFERENCE" "$REFERENCE_DIGEST"
-    if [[ $model == muse ]] && ! has_image "$ORDERED"; then
+    if [[ $model == muse ]] && ! has_image "$(muse_image)"; then
         get_image "$REFERENCE_MUSE" "$REFERENCE_MUSE_DIGEST"
-        step "The image that builds the kernels of Muse" "$repository/rust/parity/ordered/build.sh" "$REFERENCE_MUSE"
+        [[ $route == museint4 ]] || step "The image that builds the kernels of Muse" "$repository/rust/parity/ordered/build.sh" "$REFERENCE_MUSE"
     fi
     [[ -x $tools/cargo/bin/cargo ]] || step "Rust $RUST, only in $home" get_rust
     [[ -x $tools/py/cmake/data/bin/cmake ]] || step "CMake, likewise" get_cmake
@@ -679,7 +691,7 @@ build() {
     cores=$(nproc)
     memory=$(awk '/^MemAvailable/ { print int($2 / 3000000) }' /proc/meminfo)
     export RUSTPORT_JOBS=$((memory < 1 ? 1 : memory < cores ? memory : cores))
-    export RUSTPORT_TOOLCHAIN=$tools RUSTPORT_GPUS=none RUSTPORT_IMAGE=$REFERENCE RUSTPORT_IMAGE_MUSE=$ORDERED
+    export RUSTPORT_TOOLCHAIN=$tools RUSTPORT_GPUS=none RUSTPORT_IMAGE=$REFERENCE RUSTPORT_IMAGE_MUSE=$(muse_image)
     cd "$repository"
     step "The packages of the port" rust/scripts/cargo-in-reference.sh fetch --locked
     get_kernels

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive),
 # based on upstream vLLM (github.com/vllm-project/vllm).
-"""How rust/setup.sh deals with machines that lack something.
+"""How rust/setup.sh deals with machines that lack something, and which model
+it takes for which answer.
 
 The machines are pretended: a directory with the programs that they have, as
 stand-ins that note what they are called with. Nothing is installed. `check.py
@@ -37,6 +38,19 @@ has_terminal() { [[ -n $ANSWER ]]; }
 ask() { if (( yes )); then printf '%s' "$2"; else printf '%s' "$ANSWER"; fi; }
 if [[ -n $ONLY_FETCHES ]]; then choose_model() { say "goes on"; exit 0; }; fi
 main "$@"
+"""
+
+# In its place: what is chosen for --model, --route and the answer, and for
+# which of the model directories below $MACHINE.
+CHOICE = r"""
+yes=0 model=$1 route=$2
+ask() { printf '%s' "$ANSWER"; }
+choose_model >&2
+echo "$model $route $profile"
+for directory in "$MACHINE"/models/*; do
+    ! goes_with "$list" "$directory" 2>/dev/null || echo "model ${directory##*/}"
+    ! goes_with "$draft_list" "$directory" 2>/dev/null || echo "draft ${directory##*/}"
+done
 """
 
 # In the place of the stand-in, for the tests of what is fetched.
@@ -124,10 +138,13 @@ class Setup(unittest.TestCase):
             path = self.at / "all" / name
             path.write_text(f"#!/usr/bin/env bash\n{text}\n", encoding="utf-8", newline="\n")
             path.chmod(0o755)
+        self.write_setup(PRETENDED)
+
+    def write_setup(self, ending):
         text = SETUP.read_text(encoding="utf-8")
         head, last = text.rstrip("\n").rsplit("\n", 1)
         self.assertEqual(last, 'main "$@"')
-        (self.at / "setup.sh").write_text(head + PRETENDED, encoding="utf-8", newline="\n")
+        (self.at / "setup.sh").write_text(head + ending, encoding="utf-8", newline="\n")
 
     def machine(self, programs, *states):
         for name in programs:
@@ -379,6 +396,47 @@ class Setup(unittest.TestCase):
         status, output, calls = self.run_setup("--install", "--yes")
         self.assertEqual((status, calls), (1, []), output)
         self.assertIn("is a snap", output)
+
+    def test_choice(self):
+        """Every way to a model leads to its profile, checkpoint and draft model."""
+        self.write_setup(CHOICE)
+        muse, draft = '"model_type": "muse_glimmer"', '"architectures": ["DFlash2DraftModel"]'
+        nvfp4, int4 = ('"quantization_config": {"quant_method": "%s"}' % name
+                       for name in ("modelopt", "fractional_q4"))
+        for name, config in {
+            "qwen4": f'"model_type": "qwen4_moe", {nvfp4}',
+            "qwen4-draft": f'{draft}, "hidden_size": 2048',
+            "muse": f"{muse}, {nvfp4}",
+            "muse-draft": f'{draft}, "hidden_size": 6656, {nvfp4}',
+            "museint4": f"{muse}, {int4}",
+            "museint4-draft": f'{draft}, "hidden_size": 6656, {int4}',
+        }.items():
+            (self.at / "models" / name).mkdir(parents=True)
+            (self.at / "models" / name / "config.json").write_text("{%s}" % config)
+        kv = "2x22G/tp2/dflash2-fp8kv-1x1M-text-image"
+        qwen4 = f"qwen4 fp8kv1x qwen4-35b-a3b/nvfp4_w4a16/{kv}"
+        muse = f"muse muse muse15-30b/nvfp4_w4a16/{kv}"
+        int4 = f"muse museint4 muse15-30b/int4_w4a8/{kv}"
+        for model, route, answer, choice in (
+            ("", "", "1", qwen4),
+            ("", "", "2", muse),
+            ("", "", "3", int4),
+            ("qwen4", "", "", qwen4),
+            ("muse", "", "", muse),
+            ("muse", "museint4", "", int4),
+            ("", "muse", "", muse),
+            ("", "museint4", "", int4),
+        ):
+            with self.subTest(model=model, route=route, answer=answer):
+                status, output, _ = self.run_setup(model, route, answer=answer)
+                self.assertEqual(status, 0, output)
+                self.assertIn(choice, output.splitlines())
+                name = "qwen4" if choice == qwen4 else choice.split()[1]
+                fitting = [line for line in output.splitlines() if line.startswith(("model ", "draft "))]
+                self.assertEqual(fitting, [f"model {name}", f"draft {name}-draft"])
+        for model, route, answer in (("", "", "4"), ("qwen4", "museint4", ""), ("other", "", "")):
+            status, output, _ = self.run_setup(model, route, answer=answer)
+            self.assertEqual(status, 1, output)
 
 
 if __name__ == "__main__":
