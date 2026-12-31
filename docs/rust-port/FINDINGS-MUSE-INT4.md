@@ -169,3 +169,15 @@ The products of a decode step with 8 rows, 52 layers:
 | MLP, down | 104 | 75.0 µs | 64.5 µs |
 
 The MLP is close to what the memory gives. The two products in front of the attention are not: a block computes 64 outputs from the whole input, so with 36 and 32 blocks half of the card's 68 units have nothing to do. Both take the same input.
+
+**Both in one call.** 36 and 32 blocks are 68 together, as many as the card has units. If the weights of both products lie in one matrix, the original's kernel computes them in one call. Tried with the original's library, random weights and 300 calls, median with the time of the measurement itself:
+
+| Rows | q, k, v, then the gate | In one call | |
+|---:|---:|---:|---:|
+| 1 | 100.6 µs | 53.8 µs | 0.53 × |
+| 8 | 100.2 µs | 53.5 µs | 0.53 × |
+| 16 | 131.2 µs | 68.4 µs | 0.52 × |
+| 256 | 175.5 µs | 94.5 µs | 0.54 × |
+| 2,048 | 923.6 µs | 843.5 µs | 0.91 × |
+
+The results are bitwise the same, because every output is computed as before. For a decode step that would be 47 µs in each of 52 layers, 2.4 of 26.5 ms, so a decode about 1.1 times as fast (inferred, not built). The original's branch `0.3.x` still computes both products one after the other.
