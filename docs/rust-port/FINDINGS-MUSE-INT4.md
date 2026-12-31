@@ -17,7 +17,7 @@ It starts on 2 × 2080 Ti and answers sensibly.
 | KV cache in `fast` with drafts | 8.44 GiB, 2,601,213 tokens | 8.16 GiB, 2,512,916 tokens |
 | KV cache in `safe` without drafts | 9.71 GiB, 3,078,002 tokens | 9.5 GiB, 3,012,101 tokens |
 
-A prompt of 256,155 tokens was served in `fast` with drafts. A context near the limit has not been tried yet.
+Section 12 has a prompt near the limit.
 
 **It repeats itself, without a changed image.** With NVFP4 the unchanged original does not ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2). Here two starts in `fast` with drafts agree in every bit:
 
@@ -181,3 +181,15 @@ The MLP is close to what the memory gives. The two products in front of the atte
 | 2,048 | 923.6 µs | 843.5 µs | 0.91 × |
 
 The results are bitwise the same, because every output is computed as before. For a decode step that would be 47 µs in each of 52 layers, 2.4 of 26.5 ms, so a decode about 1.1 times as fast (inferred, not built). The original's branch `0.3.x` still computes both products one after the other.
+
+## 12. Nearly the full context
+
+One request with 1,047,239 tokens of text and 64 tokens of answer, in `fast` with drafts, the KV cache as large as the profile makes it (runs `p10-full-int4-port` and `-ref`). The port ran in its image with its own kernels, the original unchanged.
+
+| | Port | Original |
+|---|---:|---:|
+| Tokens and probabilities | all 64 bitwise equal | |
+| Time | 31.3 min | 31.3 min |
+| Most memory per card | 20,794 MiB | 21,328 MiB |
+
+In an earlier run in `safe` without drafts the original also read a prompt of 1,048,512 tokens.
