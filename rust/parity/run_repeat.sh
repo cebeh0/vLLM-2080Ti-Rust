@@ -39,7 +39,7 @@ OUT=$BASE/parity/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 export RUSTPORT_REF_MODE=$MODE RUSTPORT_REF_DRAFT=${RUSTPORT_REF_DRAFT:-1}
 SKIP=min-p-0.05,logit-bias
-[[ $ROUTE != muse ]] || SKIP+=,thinking-budget-32
+[[ $ROUTE != muse* ]] || SKIP+=,thinking-budget-32
 if [[ -n "${RUSTPORT_KV_BYTES:-}" ]]; then
   [[ $RUSTPORT_KV_BYTES =~ ^[0-9]+$ ]] || { echo "bad size $RUSTPORT_KV_BYTES" >&2; exit 64; }
   export RUSTPORT_VLLM_EXTRA="--kv-cache-memory-bytes $RUSTPORT_KV_BYTES"

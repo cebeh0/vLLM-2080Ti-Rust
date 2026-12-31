@@ -10,7 +10,8 @@ of the steps the plan names (tape/sitecustomize.py).
 
 Plan entries: ID[:max_tokens[:skip[:steps[:flags]]]], comma separated; flags
 is a string of d (dump module outputs and QSA block selections), k (dump only
-the QSA block selections, small enough for long prompts), v (values of small
+the QSA block selections, small enough for long prompts), l (dump only what
+some layers of Muse Glimmer's text model return, likewise), v (values of small
 integer GPU tensors) and w (weight manifest and module list,
 tape/sitecustomize.py). The default plan covers a short prefill with decode
 steps (dumped, with the weight manifest), a single-chunk prefill above the
@@ -36,6 +37,9 @@ DEFAULT_PLAN = ("short-sky-blue:4:0:4:dvw,"
                 "medium-04:4:0:4:vk,"
                 "raw-repeat-9k:3:0:5:vk,"
                 "very-long-64k:3:14:5:vk")
+
+# "" is the whole model, which returns what its text model does.
+MUSE_LAYERS = [*(f"model.layers.{l}" for l in (0, 1, 12, 25, 51)), "", "logits_processor"]
 
 
 def main() -> int:
@@ -65,6 +69,7 @@ def main() -> int:
             with open(control, "w") as f:
                 json.dump({"label": label, "skip": skip, "steps": steps, "weights": "w" in flags,
                            "dump": "d" in flags, "dump_topk": "k" in flags,
+                           "dump_only": MUSE_LAYERS if "l" in flags else [],
                            "values": "v" in flags}, f)
             time.sleep(0.5)
             start = time.perf_counter()

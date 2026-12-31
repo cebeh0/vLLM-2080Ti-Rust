@@ -81,7 +81,7 @@ start_server() {
     spec=(--speculative-model "$DRAFT_MODEL")
   fi
   local -a ple=()
-  [[ $ROUTE == muse ]] || ple=(--ple-placement "${RUSTPORT_PLE_PLACEMENT:-ssd}")
+  [[ $ROUTE == muse* ]] || ple=(--ple-placement "${RUSTPORT_PLE_PLACEMENT:-ssd}")
   export SKIP_STARTUP_SMOKE=1
   if ! (cd "$FORK" && ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
       --mode "$mode" --gpu-devices 0,1 --tp-size "$PARITY_TP" --pp-size 1 \

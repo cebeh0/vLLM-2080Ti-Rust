@@ -68,7 +68,7 @@ for dir in "$RUN" "${REFS[@]}"; do
   for (( i = 1; i < ${#STEPS[@]}; i++ )); do
     [[ $steps == *$i* ]] || continue
     # What run_http.sh leaves out: prefix caching, several requests at a time.
-    case $route:$i in nvfp4kv:[267] | fp8kv1x:7 | nvfp4kv1x:7 | int4align:7 | muse:7) continue ;; esac
+    case $route:$i in nvfp4kv:[267] | fp8kv1x:7 | nvfp4kv1x:7 | int4align:7 | muse*:7) continue ;; esac
     [[ -e $dir/metrics-${STEPS[i]}.txt ]] || { echo "${dir##*/} broke off: no ${STEPS[i]}"; RC=1; }
   done
 done

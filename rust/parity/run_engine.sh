@@ -49,14 +49,14 @@ RUN=$1 LOAD=$2 SOURCE=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=server.sh
 source "$HERE/server.sh"
-[[ $ROUTE == fp8kv[1-4]x || $ROUTE == nvfp4kv[12]x || $ROUTE == muse ]] || { echo "no engine run on route $ROUTE" >&2; exit 64; }
+[[ $ROUTE == fp8kv[1-4]x || $ROUTE == nvfp4kv[12]x || $ROUTE == muse* ]] || { echo "no engine run on route $ROUTE" >&2; exit 64; }
 OUT=$BASE/parity/$RUN
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
 DRAFT=${RUSTPORT_REF_DRAFT:-0}
 MODE=${RUSTPORT_REF_MODE:-safe}
 if [[ $ROUTE == nvfp4kv* ]]; then
   BLOCKS=profile
-elif [[ $ROUTE == muse ]]; then
+elif [[ $ROUTE == muse* ]]; then
   BLOCKS=${RUSTPORT_KV_BLOCKS:-profile}
 elif [[ $DRAFT == 1 ]]; then
   BLOCKS=399
@@ -71,7 +71,7 @@ fi
 BLOCK_BYTES=12165120
 [[ $DRAFT != 1 ]] || BLOCK_BYTES=13271040
 # Muse: 64 tokens of 13 layers, with and without the draft.
-[[ $ROUTE != muse ]] || BLOCK_BYTES=212992
+[[ $ROUTE != muse* ]] || BLOCK_BYTES=212992
 if [[ $LOAD == repeat ]]; then
   SRC=$BASE/parity/$SOURCE
   [[ -f "$SRC/requests.jsonl" ]] || { echo "no run $SRC" >&2; exit 1; }
@@ -87,7 +87,7 @@ if [[ $BLOCKS != profile ]]; then
   # Half a block more: the count is the size divided by a block, rounded down.
   export RUSTPORT_VLLM_EXTRA="--kv-cache-memory-bytes $((BLOCKS * BLOCK_BYTES + BLOCK_BYTES / 2))"
 fi
-if [[ $BLOCKS != profile && $ROUTE != muse ]] && (( BLOCKS < 500 )); then
+if [[ $BLOCKS != profile && $ROUTE != muse* ]] && (( BLOCKS < 500 )); then
   grep -q RUSTPORT_ALLOW_TIGHT_KV "$FORK/launcher.sh" ||
     { echo "$FORK lacks the small-cache opt-in (allow_tight_kv.sh)" >&2; exit 1; }
   export RUSTPORT_ALLOW_TIGHT_KV=1

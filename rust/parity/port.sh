@@ -18,7 +18,7 @@ IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":65536,"longest_edge"
 if [[ $ROUTE == nvfp4kv* ]]; then
   IMAGE_LIMIT=4
   IMAGE_ARGS=(--mm-processor-kwargs '{"size":{"shortest_edge":50176,"longest_edge":50176}}' --skip-mm-profiling)
-elif [[ $ROUTE == muse ]]; then
+elif [[ $ROUTE == muse* ]]; then
   IMAGE_ARGS=()
 fi
 IMAGE_ARGS+=(--limit-mm-per-prompt "{\"image\":$IMAGE_LIMIT,\"video\":0,\"audio\":0}")
@@ -71,7 +71,7 @@ start_port() {
   fi
   local parser=qwen4
   local -a model=()
-  if [[ $ROUTE == muse ]]; then
+  if [[ $ROUTE == muse* ]]; then
     parser=muse_glimmer
   elif [[ ${RUSTPORT_PLE_PLACEMENT:-ssd} == ram ]]; then
     model=(--engram-config '{"cpu_offload":true,"disk_offload":false}')

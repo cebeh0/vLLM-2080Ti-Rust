@@ -70,6 +70,10 @@
 #            model's own parser. RUSTPORT_REF_ORDERED=1 takes the image of
 #            ordered/ instead, a reference that repeats itself: Humming's
 #            kernels in v0.3.8 add FP16 partial sums in no fixed order.
+#   museint4 muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
+#            (Phase 10), the port's own profile, too: the route muse with Meta's
+#            INT4 weights and their draft model. The original has INT4 profiles
+#            for 2 x 16 GB only.
 #
 # Prefix caching: the routes of Phases 2 to 4 run their parity reference
 # without it (--set DISABLE_PREFIX_CACHING=1, PARITY_PREFIX_SETS), so their
@@ -93,10 +97,10 @@
 route_reference() {
   local route=${RUSTPORT_ROUTE:-fp8kv}
   RELEASE=0.3.5-post8
-  [[ $route != muse && $route != nvfp4kv[12]x ]] || RELEASE=0.3.8
+  [[ $route != muse* && $route != nvfp4kv[12]x ]] || RELEASE=0.3.8
   RELEASE=${RUSTPORT_REF_RELEASE:-$RELEASE}
   case $RELEASE:$route in
-    0.3.5-post8:muse | 0.3.8:simtp4) echo "no reference $RELEASE for $route" >&2; return 1 ;;
+    0.3.5-post8:muse* | 0.3.8:simtp4) echo "no reference $RELEASE for $route" >&2; return 1 ;;
     0.3.5-post8:*) FORK=$1/ref-fork ;;
     0.3.8:*) FORK=$1/ref-fork-0.3.8 ;;
     *) echo "RUSTPORT_REF_RELEASE is 0.3.5-post8 or 0.3.8, not $RELEASE" >&2; return 1 ;;
@@ -104,13 +108,14 @@ route_reference() {
   IMAGE=vllm-2080ti:$RELEASE-vllm0.34.0
   DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
   case $route in
-    muse)
+    muse | museint4)
       if [[ ${RUSTPORT_REF_ORDERED:-0} == 1 ]]; then
         IMAGE=vllm-2080ti-ordered:0.3.8-vllm0.34.0
         # The launcher's way to name another image.
         export VLLM_DOCKER_IMAGE=$IMAGE
       fi
       DRAFT_MODEL=/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+      [[ $route != museint4 ]] || DRAFT_MODEL=$1/models/Muse-Glimmer-1.5-30B-INT4-assistant
       ;;
   esac
 }
@@ -168,9 +173,13 @@ select_route() {
       PARITY_SETS=(--set GPU_UTIL=0.47 --set MAX_MODEL_LEN=262144)
       export RUSTPORT_VLLM_EXTRA="--kv-cache-memory-bytes $((1024 * 1024 * 1024))"
       ;;
-    muse)
+    muse | museint4)
       MODEL=/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-Uncensored
       PROFILE=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env
+      if [[ $ROUTE == museint4 ]]; then
+        MODEL=$BASE/models/Muse-Glimmer-1.5-30B-INT4
+        PROFILE=${PROFILE/nvfp4_w4a16/int4_w4a8}
+      fi
       PARITY_PREFIX_SETS=()
       PARITY_SETS=(--set TOOL_CALL_PARSER=muse_glimmer)
       install -D -m 0644 "$(dirname "${BASH_SOURCE[0]}")/../profiles/$PROFILE" "$fork/profiles/$PROFILE" || return 1

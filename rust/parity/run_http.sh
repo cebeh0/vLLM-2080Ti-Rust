@@ -42,10 +42,11 @@
 #             KV cache is as large as the profile makes it.
 #
 # RUSTPORT_ROUTE      a route of routes.sh: fp8kv1x to fp8kv4x, int4align, nvfp4kv,
-#                     nvfp4kv1x, nvfp4kv2x, muse
+#                     nvfp4kv1x, nvfp4kv2x, muse, museint4
 # RUSTPORT_KV_BLOCKS  the KV cache's block count on both sides (decision 5 of
 #                     PLAN-PHASE5.md), default 550, with drafts 510 on fp8kv1x
-#                     and 399 elsewhere, for Muse 41,000. Without effect with NVFP4 KV, whose
+#                     and 399 elsewhere, for Muse 41,000, with INT4 weights 40,000.
+#                     Without effect with NVFP4 KV, whose
 #                     plan fixes the blocks of every group.
 # RUSTPORT_REF_DRAFT  1 runs both sides with DFlash2 (Phase 6). With several
 #                     requests at a time such a pool holds fewer than all of
@@ -85,10 +86,11 @@ if [[ ${RUSTPORT_REF_DRAFT:-0} == 1 ]]; then
   [[ $ROUTE != fp8kv1x ]] || BLOCKS=510
 fi
 END="<|im_end|>"
-if [[ $ROUTE == muse ]]; then
+if [[ $ROUTE == muse* ]]; then
   # Muse Glimmer: small blocks, the same with and without drafts, and nearly as
-  # many as the profile makes with them (41,124).
+  # many as the profile makes with them (41,124, with INT4 weights 40,643).
   BLOCK_TOKENS=64 BLOCK_BYTES=212992 BLOCKS=41000
+  [[ $ROUTE != museint4 ]] || BLOCKS=40000
   END="<|eot|>"
 fi
 BUDGET=2048
@@ -178,7 +180,7 @@ fi
 if [[ $STEPS == *9* ]]; then
   SKIP=
   [[ ${RUSTPORT_REF_DRAFT:-0} != 1 ]] || SKIP=min-p-0.05,logit-bias
-  [[ $ROUTE != muse ]] || SKIP+=${SKIP:+,}thinking-budget-32
+  [[ $ROUTE != muse* ]] || SKIP+=${SKIP:+,}thinking-budget-32
   client "$OUT" sampling.py --out "$OUT/sampling.jsonl" --only-check exact --max-model-len "$BUDGET" \
     --skip-config "$SKIP" 2>&1 | tee "$OUT/client-9.log"
   metrics sampling

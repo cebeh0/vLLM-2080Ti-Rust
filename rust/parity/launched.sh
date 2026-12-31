@@ -30,7 +30,7 @@ launcher_args() {
   [[ ${RUSTPORT_REF_DRAFT:-0} != 1 ]] || spec=(--speculative-model "$DRAFT_MODEL")
   # Muse has no N-gram table.
   local -a ple=()
-  [[ $ROUTE == muse ]] || ple=(--ple-placement "$RUSTPORT_PLE_PLACEMENT")
+  [[ $ROUTE == muse* ]] || ple=(--ple-placement "$RUSTPORT_PLE_PLACEMENT")
   local -a new=(--new-kernels "${RUSTPORT_NEW_KERNELS:-none}")
   [[ ${RUSTPORT_FP16_SUMS:-0} != 1 ]] || new+=(--fp16-sums)
   local -a pace=()

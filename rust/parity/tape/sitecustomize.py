@@ -33,7 +33,9 @@
 #                 fork kernels, TVM-FFI FlashInfer functions), and the plan and
 #                 the launch of FlashInfer's paged attention (Muse Glimmer)
 #                 The norm of Muse Glimmer's layers, which the reference calls
-#                 without its module, is recorded as that module's enter/exit
+#                 without its module, is recorded as that module's enter/exit.
+#                 So is a linear layer with INT4 weights that gets its input
+#                 quantized; the kernels of its library are events w4a8.<name>
 #     plan        first line of an execute_model step: the scheduler output
 #                 (new requests with prompt, sampling parameters and blocks
 #                 per KV-cache group, cached requests with new blocks, tokens
@@ -469,6 +471,43 @@ def _install_muse_norm(module) -> None:
         return out
 
     module.norm = recording
+
+
+def _install_w4a8(module) -> None:
+    """Records the calls into the library for Muse Glimmer's INT4 weights."""
+    for name in ("quantize_activations", "norm_quantize", "silu_quantize", "gemm",
+                 "fused_post_attn_norm_quant", "fused_norm_residual"):
+        setattr(module, name, _wrap_call(f"w4a8.{name}", getattr(module, name)))
+    peer = module.PeerAllReduce
+    for name in ("run", "run_fused"):
+        setattr(peer, name, _wrap_call(f"w4a8.peer_{name}", getattr(peer, name)))
+
+
+def _install_fractional_q4(module) -> None:
+    """Records apply_prequant(layer, codes) as a call of the linear layer. Its
+    output is this rank's part where the next kernel adds the other's."""
+    from torch.utils._python_dispatch import _disable_current_modes
+
+    cls = module.MuseW4A8LinearMethod
+    apply = cls.apply_prequant
+
+    def recording(self, layer, prequant):
+        rec = _State.active
+        name = rec.names.get(id(layer)) if rec is not None else None
+        if name is None:
+            return apply(self, layer, prequant)
+        rec.event("enter", name, cls=type(layer).__name__, inputs=rec.summ(prequant))
+        rec.depth += 1
+        out = apply(self, layer, prequant)
+        rec.depth -= 1
+        i = rec.event("exit", name, out=rec.summ(out),
+                      pending=getattr(layer, "_w4a8_pending", None) is not None)
+        if rec.dumps(name):
+            with _disable_current_modes():
+                rec.save(i, name, _flat(out))
+        return out
+
+    cls.apply_prequant = recording
 
 
 # The steps of the DFlash2 draft that are no module calls: module, class (None
@@ -908,6 +947,8 @@ _AFTER_IMPORT = {
     "vllm.models.qwen4_exp.nvidia.ops.qsa_indexer": _install_topk_recorder,
     "flashinfer.prefill": _install_batch_prefill,
     "vllm_sm75_muse.muse_fast": _install_muse_norm,
+    "vllm_sm75_muse.w4a8": _install_w4a8,
+    "vllm.model_executor.layers.quantization.fractional_q4": _install_fractional_q4,
 }
 
 

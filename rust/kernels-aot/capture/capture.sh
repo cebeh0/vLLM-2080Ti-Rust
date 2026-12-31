@@ -30,7 +30,7 @@
 #   requests.jsonl, server-full.log, launcher.log, env.txt
 #
 # Runs on the fork copy prepared by docs/rust-port/phase0/prepare_trace_fork.sh
-# ($RUSTPORT_BASE/ref-fork, for the route muse ref-fork-0.3.8): it forwards RUSTPORT_TRACE_DIR into the server
+# ($RUSTPORT_BASE/ref-fork, for the routes of Muse ref-fork-0.3.8): it forwards RUSTPORT_TRACE_DIR into the server
 # container and puts $RUSTPORT_TRACE_DIR/site on PYTHONPATH. The production
 # checkout and its caches are not touched. Stops the container afterwards.
 #
@@ -45,7 +45,7 @@
 # for a run that only adds cases to some phases. Default: with DFlash2 every
 # phase but long, in mode parity every phase but spec, end and mixed. Phase long never
 # reached a kernel variant of its own in the captures of Phases 1 to 5; phase
-# end fills the context once; the route muse leaves it out by default, too, as
+# end fills the context once; the routes of Muse leave it out by default, too, as
 # its context has 1,048,576 tokens.
 # The phase mixed needs the pace of v0.3.8's launcher, on an older reference
 #   RUSTPORT_VLLM_EXTRA='--long-prefill-token-threshold 128 --prefill-schedule-interval 4'
@@ -66,7 +66,7 @@ source "$HERE/../../parity/routes.sh"
 route_reference "$BASE"
 select_route "$FORK"
 PLE_ARGS=(--ple-placement "${RUSTPORT_PLE_PLACEMENT:-ssd}") LAST=,end
-[[ $ROUTE != muse ]] || PLE_ARGS=() LAST=
+[[ $ROUTE != muse* ]] || PLE_ARGS=() LAST=
 case $MODE in
   safe|normal|fast|aggressive)
     ROUTE_ARGS=(--mode "$MODE" --speculative-model "$DRAFT_MODEL" "${PARITY_SETS[@]}")
