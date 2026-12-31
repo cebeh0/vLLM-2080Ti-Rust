@@ -196,6 +196,8 @@ In an earlier run in `safe` without drafts the original also read a prompt of 1,
 
 **The profile for NVFP4 weights** went through the same request with the unchanged original, too (run `p10-full-nvfp4-ref`): 37.4 minutes, 21,086 MiB per card, and the same 64 tokens as the port and the original with ordered kernels had given in Phase 8. Until then only those two had been tried with it.
 
+**Large images.** Someone reported to weicj that one large image crashes the original's profile with INT4 KV for 3×1M on 2 × 22 GB, at 90 % of the GPU memory ([weicj/vLLM-2080Ti-Definitive#409](https://github.com/weicj/vLLM-2080Ti-Definitive/pull/409)). That profile skips the start-up measurement with the largest image, the port's two do not. The unchanged original took these requests with both, the KV cache as large as the profile makes it, without running out of memory: one image of 1,792 × 1,792 and one of 4,096 × 4,096 pixels, 4 and 16 of 1,792 × 1,792, and two of them behind a text, 123,896 tokens together. The most memory per card was 21,764 MiB with INT4 weights and 21,348 MiB with NVFP4 weights. The colours in the images were named rightly, except with 16 of them: there the answer left out one with INT4 and three with NVFP4. The port was not tried with these requests.
+
 ## 13. GSM8K
 
 The 1,319 test questions with `gsm8k.py`, as in [FINDINGS-KERNELS](FINDINGS-KERNELS.md) §2.3: one at a time, greedy, in `fast` with drafts, on the port. With the original's kernels the port's answers over HTTP are those of the original (section 8).
