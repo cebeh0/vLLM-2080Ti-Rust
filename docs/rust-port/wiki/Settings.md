@@ -14,7 +14,7 @@ Those that are asked for most:
 | leave out the status page | `--dashboard 0` |
 | fill `/metrics` | `--disable-log-stats 0` |
 | get the original's answers, bit for bit | `--new-kernels none` ([what that means](Performance.md#same-quality)) |
-| read prompts faster with Muse Glimmer, a little less exactly | `--fp16-sums` |
+| read prompts faster with Muse Glimmer and NVFP4 weights, a little less exactly | `--fp16-sums` |
 
 ## How settings are given
 

@@ -27,6 +27,8 @@ There is no ready-made image to download: it would contain NVIDIA's CUDA librari
 ## Not released yet
 
 - **Qwen4 compared with v0.3.8 of the original** on all eight profiles, six of them until now only with v0.3.5-post8: the same answers with the original's kernels, and answers 1.12 to 1.26 times as fast with the port's ([details](../docs/rust-port/FINDINGS-V038.md)). Nothing in the program changes with it.
+- **Muse Glimmer 1.5 30B with INT4 weights,** Meta's own checkpoint with its draft model: a second profile, `int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image`. The setup installs it with `--model muse --route museint4`. The answers are those of the original bit for bit with its kernels ([details](../docs/rust-port/FINDINGS-MUSE-INT4.md)).
+- **Correction:** README and wiki said that Muse Glimmer answers the same request the same way every time. That holds for the same requests in the same order. The second answer to a prompt can be another one than the first, because the prompt then comes from the prefix cache; the original does the same.
 - The scripts under `rust/parity/` take the release to compare with as `RUSTPORT_REF_RELEASE`.
 
 ## 0.1.0

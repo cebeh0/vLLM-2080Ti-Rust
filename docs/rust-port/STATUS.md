@@ -98,13 +98,14 @@ The three profiles with several requests compute with the same weights and the s
 
 ## Muse Glimmer 1.5 30B
 
-Phase 8, accepted on 2026-12-29 ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FINDINGS-MUSE.md), the acceptance in its §22). The reference is the original's release v0.3.8. Its 18 profiles of this model are all for two or four cards with 16 GB, so the port brings its own for two with 22 GB, in `rust/profiles/`.
+Phase 8, accepted on 2026-12-29 ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FINDINGS-MUSE.md), the acceptance in its §22). The reference is the original's release v0.3.8. Its 18 profiles of this model are all for two or four cards with 16 GB, so the port brings its own for two with 22 GB, in `rust/profiles/`. The second one, with INT4 weights, is Phase 10 ([PLAN-MUSE-INT4](PLAN-MUSE-INT4.md), [FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md)), which is not accepted yet.
 
 | Profile | Weights / KV | Requests × context | State | Evidence |
 |---|---|---|---|---|
 | `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti, with DFlash2, over HTTP in all four modes, against the reference with ordered kernels: 50 prompts up to 256 155 tokens, the same from the prefix cache, sampling with seed 20/20, 57 image chats twice, 61 and 27 single requests, all bitwise equal including drafts (`normal` and `aggressive`: the short set). Engine with nearly the full context, 1 047 237 tokens: bitwise equal. Launcher and runtime image in `fast`: equal | [FINDINGS-MUSE](FINDINGS-MUSE.md) §15 to §18, §21 |
+| `muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | INT4 W4A8 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti, with DFlash2, over HTTP in all four modes, against the unchanged reference, which repeats itself with these weights: 50 prompts up to 256 155 tokens, the same from the prefix cache, sampling with seed 20/20, 57 image chats twice, 61 and 27 single requests, all bitwise equal including drafts (`normal` and `aggressive`: the short set), except the probabilities of one first token, which are the reference's mistake. Launcher and runtime image in `fast`: equal. **Speed not measured yet** | [FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md) §8 to §10 |
 
-**Speed**, the launcher's benchmark at 260 W as [above](#speed), against the unchanged v0.3.8, in tokens/s as prefill / decode ([FINDINGS-MUSE](FINDINGS-MUSE.md) §19):
+**Speed** with NVFP4 weights, the launcher's benchmark at 260 W as [above](#speed), against the unchanged v0.3.8, in tokens/s as prefill / decode ([FINDINGS-MUSE](FINDINGS-MUSE.md) §19):
 
 | Mode | Runs per side | 4 096/128 port | reference | 32 768/512 port | reference |
 |---|---:|---|---|---|---|
@@ -113,14 +114,15 @@ Phase 8, accepted on 2026-12-29 ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FIND
 
 Decode needs the caveat from above here, too: the benchmark's text takes 7.8 tokens per step, the texts of the parity set 3.7. All host targets are met, one of them a weaker one: the first token after an image takes 0.946 of the reference's time in `fast` and 0.867 in `safe`. The target of 0.8 cannot be reached with these kernels, because the reference prepares an image for this model in a few milliseconds and the rest is the same work on the GPU. For the time being the user set "not slower than the reference" on 2026-12-29.
 
-**Ordered kernels:** The unchanged reference does not repeat its own answers with this model, so nothing can be compared with it bit by bit. The comparison uses v0.3.8 with one more patch of the original, which fixes the order in which partial sums are added ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2, §3). Against the unchanged v0.3.8 the port lies within the spread of three starts, in `fast` and `safe` (§21).
+**Ordered kernels:** With NVFP4 weights the unchanged reference does not repeat its own answers, so nothing can be compared with it bit by bit. The comparison uses v0.3.8 with one more patch of the original, which fixes the order in which partial sums are added ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2, §3). Against the unchanged v0.3.8 the port lies within the spread of three starts, in `fast` and `safe` (§21).
 
 What is not there, beyond the limits above:
 
-- only this one profile: one request at a time, two cards, `SPECULATIVE_TOKENS=7`, FP8 KV. None of the 18 profiles of the original is ported, with their INT4, INT8 and FP8 weights and their INT4 and NVFP4 KV;
+- only these two profiles: one request at a time, two cards, `SPECULATIVE_TOKENS=7`, FP8 KV. None of the 18 profiles of the original is ported, and neither are INT8 and FP8 weights or an INT4 and NVFP4 KV;
+- the port's kernels for the decode layers and `FP16_SUMS` are for NVFP4 weights only;
 - `thinking_token_budget` is refused with HTTP 400, as in the reference;
 - videos, which the model could read, are refused with HTTP 400;
-- measured is an edited version of the checkpoint. Meta's original starts and gave the same answers as the reference in a short test ([FINDINGS-MUSE](FINDINGS-MUSE.md) §23).
+- with NVFP4 weights an edited version of the checkpoint is measured. Meta's original starts and gave the same answers as the reference in a short test ([FINDINGS-MUSE](FINDINGS-MUSE.md) §23).
 
 ## 4 × T10 (TP4, DCP2)
 

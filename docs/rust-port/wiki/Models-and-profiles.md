@@ -5,12 +5,12 @@
 
 | | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---|---|
-| Weights | NVFP4, or INT4 (W4A16) | NVFP4 |
+| Weights | NVFP4, or INT4 (W4A16) | NVFP4, or INT4 (W4A8) |
 | Input | text and images | text and images |
 | Context | up to 1 048 576 tokens | up to 1 048 576 tokens |
 | Requests at the same time | up to 3 at full length | 1 |
-| Measured checkpoint | [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI, 48 GB | [Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) by Bzzimmy, 17 GB |
-| Draft model | [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) by RadixArk, 0.8 GB | [Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) by Meta, 1.8 GB |
+| Measured checkpoint | [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI, 48 GB | [Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) by Bzzimmy, 17 GB. INT4: [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) by Meta, 16 GB |
+| Draft model | [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) by RadixArk, 0.8 GB | [Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) by Meta, 1.8 GB. INT4: [Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) by Meta, 1.8 GB |
 
 Other models do not run, and other checkpoints of these two only if they have the same format. New models are meant to follow as they come out: how one gets into the port is under [How it works](How-it-works.md#the-way-of-a-model-into-the-port).
 
@@ -28,7 +28,8 @@ A profile says how many requests of which length share the memory of the cards. 
 | Qwen4 NVFP4, `dflash2-nvfp4kv-2x524K-text-image` | 2 × 524 288 | in `fast`, likewise |
 | Qwen4 INT4, `dflash2-fp8kv-1x420K-text-image` | 1 × 420 000 | in all modes. A profile of the original for T10 cards |
 | Qwen4 NVFP4, `dflash2-nvfp4kv-1x208K-text-image` | 1 × 208 896 | in `fast`. A profile of the original for T10 cards |
-| Muse Glimmer NVFP4, `dflash2-fp8kv-1x1M-text-image` | 1 × 1 048 576 | in all modes |
+| Muse Glimmer NVFP4, `dflash2-fp8kv-1x1M-text-image` | 1 × 1 048 576 | in all modes. The setup takes this one with `--model muse` |
+| Muse Glimmer INT4, `dflash2-fp8kv-1x1M-text-image` | 1 × 1 048 576 | in all modes |
 
 **One person, one chat at a time:** `1x1M`. **Several programs or people at once:** `3x300K`, or `2x524K` for longer texts. A request more than the profile allows is not refused, it waits.
 

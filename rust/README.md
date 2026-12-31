@@ -87,7 +87,7 @@ On a Ryzen 5 5600X the kernels take about 40 minutes and the image 6. The kernel
 
 The second model takes the same steps, with other files:
 
-- **A second reference image.** The libraries of both models come from the image above. The kernels of Muse are built with the original's release `v0.3.8`, in an image with one more of its own patches, so that the same request gives the same answer every time ([FINDINGS-MUSE](../docs/rust-port/FINDINGS-MUSE.md) §2 and §3). In a checkout of the tag `v0.3.8`, here in `../vllm-0.3.8`:
+- **A second reference image.** The libraries of both models come from the image above. The kernels of Muse are built with the original's release `v0.3.8`, in an image with one more of its own patches, so that the same requests give the same bits after every start ([FINDINGS-MUSE](../docs/rust-port/FINDINGS-MUSE.md) §2 and §3). In a checkout of the tag `v0.3.8`, here in `../vllm-0.3.8`:
 
   ```bash
   (cd ../vllm-0.3.8 && ./build.sh)    # vllm-2080ti:0.3.8-vllm0.34.0

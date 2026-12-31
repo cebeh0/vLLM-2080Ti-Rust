@@ -39,7 +39,7 @@ What the port has over the original, and what each model gains from it on two RT
 | **More room on the cards** | KV cache, tokens | 1.12M → **1.15M** | 2.51M → **2.56M** |
 | | In how many of the four modes a profile for several requests starts ³ | 2&nbsp;×&nbsp;524K: 0 → **2**<br>3&nbsp;×&nbsp;300K: 2 → **4** | one request only |
 | **Profile for these cards** | 1M tokens on 2 × 22 GB | both have one | **only the port** ⁴ |
-| **Answers that repeat** | Same request, same answer | both, up to 2 048 tokens | **only the port** |
+| **Answers that repeat** | Same requests in the same order, same answers ⁶ | both, up to 2 048 tokens | **only the port** |
 | **Sums in FP16**, an&nbsp;option&nbsp;⁵ | Reading a prompt, tokens/s | not for this model | 1 600 → **2 219** (1.39&nbsp;×) |
 | | First token after an image | | 369 → **264 ms** |
 | **[Status page](#status-page)** | Speed and sensors in the browser | **yes** | **yes** |
@@ -49,8 +49,9 @@ What the port has over the original, and what each model gains from it on two RT
 <sub>¹ With Qwen4's table of n-grams on disk. In RAM, which the launcher prefers if there is room, it takes 19 GiB more on both sides.</sub><br>
 <sub>² The original's values are from an earlier measurement than the port's, see [all numbers](#all-numbers).</sub><br>
 <sub>³ With the draft model and an FP8 KV cache, on the test machine. 4 × 262K does not start on either side. With an NVFP4 KV cache 2 × 524K starts on both, in `fast`, the only mode it has.</sub><br>
-<sub>⁴ The original's 18 profiles for this model are for cards with 16 GB.</sub><br>
-<sub>⁵ `FP16_SUMS=1`, off by default because it computes a little less exactly.</sub>
+<sub>⁴ The 18 profiles for this model in the original's v0.3.8 are for cards with 16 GB. Its branch 0.3.x has got one for 22 GB since, with INT4 weights and an INT4 KV cache.</sub><br>
+<sub>⁵ `FP16_SUMS=1`, for NVFP4 weights, off by default because it computes a little less exactly.</sub><br>
+<sub>⁶ With NVFP4 weights. With INT4 weights the original repeats itself, too. On both sides a prompt of Muse Glimmer that comes from the prefix cache the second time can get another answer, because it is computed in other steps.</sub>
 
 ## Speed
 
@@ -86,7 +87,7 @@ The new kernels round less often than the original's, so their answers are not t
 
 Every kernel was also compared with the same computation in FP64, and the probabilities of recorded texts with those of the original's kernels ([`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md)).
 
-**`NEW_KERNELS=none` gives the original's answers.** Up to 2 048 tokens of context the port then gives the same tokens as the original, bit for bit, with NVFP4 weights and greedy sampling or a seed. Above that, and with INT4, the original does not repeat itself exactly; there the port stays within the original's own spread. With Muse Glimmer the original does not repeat itself at any length. The port uses kernels with one more of the original's patches, which fixes that, and gives the same tokens as the original with this patch, up to the full context. Compared with the unpatched original it stays within that one's own spread.
+**`NEW_KERNELS=none` gives the original's answers.** Up to 2 048 tokens of context the port then gives the same tokens as the original, bit for bit, with NVFP4 weights and greedy sampling or a seed. Above that, and with INT4, the original does not repeat itself exactly; there the port stays within the original's own spread. With Muse Glimmer and NVFP4 weights the original does not repeat itself at any length. The port uses kernels with one more of the original's patches, which fixes that, and gives the same tokens as the original with this patch, up to the full context. Compared with the unpatched original it stays within that one's own spread. With Muse Glimmer's INT4 weights the original repeats itself, and the port gives the same bits, compared up to 256 000 tokens. Only in one of 57 chats with pictures the original's first probabilities were off, because it [frees memory too early](../docs/rust-port/FINDINGS-MUSE-INT4.md#9-the-original-lets-go-of-a-product-too-early).
 
 <a name="all-numbers"></a>
 <details>
@@ -213,7 +214,7 @@ Every model takes the same way into the port. It is released when it gives the o
 | 6 | **Measure** | Speed, memory and start against the original on the same cards |
 | 7 | **Release** | Profile, kernels, launcher and documents |
 
-**Muse Glimmer 1.5 30B** has one profile: NVFP4 weights, FP8 KV cache, one request of up to 1M tokens. Its kernels are built from a newer release of the original, so it needs [a few steps more](../rust/README.md#muse-glimmer-15-30b).
+**Muse Glimmer 1.5 30B** has two profiles, both with an FP8 KV cache for one request of up to 1M tokens: one for NVFP4 weights, the setup's choice, and one for Meta's INT4 weights. Its kernels are built from a newer release of the original, so it needs [a few steps more](../rust/README.md#muse-glimmer-15-30b).
 
 **New models** are meant to follow as they come out. The port checks itself against the original, so a model has to run there first.
 
@@ -237,8 +238,8 @@ More in [`ARCHITECTURE.md`](../docs/rust-port/ARCHITECTURE.md) and, about the ne
 |---|---|
 | Cards | **2 × RTX 2080 Ti with 22 GB** (modified cards). Nothing else is supported |
 | System | Linux on x86_64 with the NVIDIA driver, Docker and its NVIDIA runtime. On Ubuntu the setup installs what is missing of them, if you want it to. Tested on one machine: Ubuntu 26.04, driver 580.196.07, NVLink bridge, 64 GB RAM |
-| Disk | about 100 GB for Qwen4: 49 GB for the models, the rest for the original's image, the port's image, kernels and build. About 70 GB for Muse Glimmer, which has 19 GB of models |
-| Model | Qwen4-35B-A3B in NVFP4 or INT4, or Muse Glimmer 1.5 30B in NVFP4, with the DFlash2 draft model that belongs to it |
+| Disk | about 100 GB for Qwen4: 49 GB for the models, the rest for the original's image, the port's image, kernels and build. About 70 GB for Muse Glimmer, which has 18 to 19 GB of models |
+| Model | Qwen4-35B-A3B in NVFP4 or INT4, or Muse Glimmer 1.5 30B in NVFP4 or INT4, with the DFlash2 draft model that belongs to it |
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/setup.sh | bash
@@ -257,7 +258,7 @@ The original supports many more cards and models. If you have other cards or wan
 - **Four cards:** parts are built, but nothing has run on four cards and the server cannot start there.
 - **T10 cards:** two of the eight profiles of Qwen4 are the original's T10 profiles. They were measured on 2080 Ti only and stay as they are: further work goes into the profiles for two 2080 Ti.
 - **Several requests at full length:** with DFlash2, 4 × 262K does not fit into the memory and does not start in any mode. 2 × 524K starts in `fast` and `safe`, with an NVFP4 KV cache in `fast`, and 3 × 300K in all four modes.
-- **Muse Glimmer:** one profile, 1 × 1M with NVFP4 weights and FP8 KV cache, and not the original's 18 with INT4, INT8 or FP8 weights and INT4 or NVFP4 KV cache. Measured is the edited checkpoint by Bzzimmy; Meta's own one starts and gave the same answers as the original in a short test.
+- **Muse Glimmer:** two profiles, 1 × 1M with NVFP4 or INT4 weights and FP8 KV cache, and not the original's 18, nor INT8 or FP8 weights or an INT4 or NVFP4 KV cache. The new kernels for its decode layers are for NVFP4 weights only. With NVFP4 weights the edited checkpoint by Bzzimmy is measured; Meta's own one starts and gave the same answers as the original in a short test. With INT4 weights it is Meta's own.
 - **API:** beam search, enforced grammars (JSON schema, regex) and video are refused with an error.
 
 ## Documents
