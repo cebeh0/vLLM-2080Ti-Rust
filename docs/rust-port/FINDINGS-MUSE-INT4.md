@@ -193,3 +193,5 @@ One request with 1,047,239 tokens of text and 64 tokens of answer, in `fast` wit
 | Most memory per card | 20,794 MiB | 21,328 MiB |
 
 In an earlier run in `safe` without drafts the original also read a prompt of 1,048,512 tokens.
+
+**The profile for NVFP4 weights** went through the same request with the unchanged original, too (run `p10-full-nvfp4-ref`): 37.4 minutes, 21,086 MiB per card, and the same 64 tokens as the port and the original with ordered kernels had given in Phase 8. Until then only those two had been tried with it.
