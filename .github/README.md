@@ -118,17 +118,17 @@ The other modes, decode after 4 096 / 32 768 tokens. The original is from an ear
 
 For Muse Glimmer `normal` and `aggressive` are the same as `fast`.
 
-The other profiles of Qwen4 in `fast`, decode after 4 096 / 32 768 tokens, one request at a time:
+The other profiles of Qwen4 in `fast`, decode after 4 096 / 32 768 tokens, one request at a time. The middle column is from the evening before the other two, except for the two larger profiles with NVFP4 KV cache, which were measured in one go:
 
 | | Original | Port, original's kernels | Port, new kernels |
 |---|---:|---:|---:|
-| 2 × 524K | does not start | 423.5 / 416.3 | 534.3 / 521.3 |
-| 3 × 300K | 428.2 / 422.4 | 425.6 / 419.6 | 537.3 / 531.6 |
-| 4 × 262K ⁶ | does not start | 425.9 / 419.9 | 535.9 / 526.8 |
+| 2 × 524K | 426.2 / 420.8 ⁶ | 423.5 / 416.3 | 532.8 / 524.1 |
+| 3 × 300K | 426.9 / 424.3 | 425.6 / 419.6 | 536.1 / 526.3 |
+| 4 × 262K ⁷ | does not start | 425.9 / 419.9 | 535.9 / 526.8 |
 | NVFP4 KV cache, 1 × 1M | 405.2 / 391.9 | 403.8 / 390.0 | 456.2 / 439.1 |
 | NVFP4 KV cache, 2 × 524K | 408.6 / 397.6 | 406.0 / 394.9 | 459.1 / 445.5 |
-| NVFP4 KV cache, 1 × 208K | not in this measurement | 408.9 / 399.1 | 462.8 / 450.4 |
-| INT4 weights, 1 × 420K | not in this measurement | 470.6 / 465.0 | 559.4 / 551.4 |
+| NVFP4 KV cache, 1 × 208K | 409.8 / 400.9 | 408.9 / 399.1 | 462.1 / 449.7 |
+| INT4 weights, 1 × 420K | 473.0 / 467.7 | 470.6 / 465.0 | 558.5 / 550.6 |
 
 All of them read prompts about as quickly as 1 × 1M, and with an NVFP4 KV cache long ones a little quicker: 6 000 instead of 5 650 tokens per second.
 
@@ -136,16 +136,20 @@ Several requests at a time, Qwen4 in `fast`, tokens per second of all together:
 
 | | | Original | Port, original's kernels | Port, new kernels |
 |---|---|---:|---:|---:|
+| 2 × 524K | two short chats | 264.2 ⁶ | – | **325.2** |
+| | two prompts of 4 096 tokens | 93.3 ⁶ ⁸ | – | **158.1** |
 | 2 × 524K, NVFP4 KV cache | two short chats | 273.8 | 288.3 | **312.0** |
 | | two prompts of 4 096 tokens | 93.3 | 123.4 | **125.0** |
-| 3 × 300K | three short chats | 326.6 | 345.4 | **401.1** |
-| | three prompts of 4 096 tokens | 154.3 | 154.9 | **159.7** |
-| 4 × 262K ⁶ | four short chats | does not start | 396.0 | **440.3** |
+| 3 × 300K | three short chats | 324.0 | 345.4 | **397.6** |
+| | three prompts of 4 096 tokens | 103.8 ⁸ | 154.9 | **158.6** |
+| 4 × 262K ⁷ | four short chats | does not start | 396.0 | **440.3** |
 | | four prompts of 4 096 tokens | does not start | 150.6 | **163.5** |
 
 The new kernels gain less here than with one request, because a step has more to compute and the time to read the prompts stays the same.
 
-<sub>⁶ As a benchmark only: the port was told to start although four requests of full length do not fit into the memory. As shipped it does not start with the draft model, on either side.</sub>
+<sub>⁶ As a benchmark only: as shipped the original does not start this profile with the draft model on the test machine, because its KV cache is 1.5 % too small for two requests of full length. The port starts.</sub><br>
+<sub>⁷ As a benchmark only: the port was told to start although four requests of full length do not fit into the memory. As shipped it does not start with the draft model, on either side.</sub><br>
+<sub>⁸ Not the kernels alone: since v0.3.8 the original reads a long prompt in small pieces while others are answered. That makes the running answers steadier and gives less output in all; v0.3.5-post8 gave 153.6 tokens per second here on 3 × 300K. The port reads in large pieces, and at the pace of v0.3.8, which can be set, it gives 124.9 and 129.1 ([`FINDINGS-V038.md`](../docs/rust-port/FINDINGS-V038.md) §5).</sub>
 
 Muse Glimmer with sums in FP16 (`FP16_SUMS=1`), `fast`, new kernels:
 
@@ -166,15 +170,16 @@ Around the kernels, `fast`, original / port:
 | First token after an image of 448 × 224 | 122 / 83 ms | 368 / 344 ms |
 | CPU time per token (128 tokens in, 2 048 out) | 6.9 / 0.4 ms | 10.9 / 0.5 ms |
 | RAM of all processes, table of n-grams on disk | 9.2 / 3.6 GiB | 9.9 / 3.5 GiB |
+| RAM and swap taken from the system, table in RAM | 27.0 / 22.5 GiB | has no table |
 | KV cache, tokens | 1 124 224 / 1 149 441 | 2 512 916 / 2 558 378 |
 
 - **Models:** the checkpoints [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI, with its table of n-grams in RAM where nothing else is said, and [Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) by Bzzimmy, each with its DFlash2 draft model, 7 draft tokens, FP8 KV cache, 1 × 1M profile. The two T10 profiles, INT4 and NVFP4 KV, ran on the same cards.
 - **Machine:** two RTX 2080 Ti with 22 GB and an NVLink bridge, 260 W per card, Ryzen 5 5600X, 64 GB RAM.
-- **Original:** release v0.3.5-post8 for Qwen4 and v0.3.8 for Muse Glimmer and Qwen4's profiles with NVFP4 KV cache on 2 × 22 GB, on the same machine with the same prompts, in turns with the port.
+- **Original:** release v0.3.8, for Qwen4's 1 × 1M in these tables v0.3.5-post8, on the same machine with the same prompts, in turns with the port. With one request at a time both releases are equally fast on Qwen4, on 1 × 1M and 3 × 300K within 1 %.
 - **Text:** the launcher's benchmark, whose short text repeats. It shows what the cards can do and compares both sides; it does not predict the speed of a chat.
-- **Values:** the median of four runs per side in `fast`, and of two for the port's other modes, for 2 × 524K with FP8 KV cache, for 1 × 208K and for INT4; three to six runs in the earlier measurement, which the other modes of the original and Qwen4's start and RAM are from.
+- **Values:** the median of four runs per side in `fast`, and of two for the port's other modes and for the port with the original's kernels on 2 × 524K with FP8 KV cache, on 1 × 208K and with INT4; three to six runs in the earlier measurement, which the other modes of the original and Qwen4's start and RAM are from.
 
-Method and details: [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md) §10, §11 and §13, for the earlier measurement [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §24 and [`FINDINGS-MUSE.md`](../docs/rust-port/FINDINGS-MUSE.md) §19.
+Method and details: [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md) §10, §11 and §13, [`FINDINGS-V038.md`](../docs/rust-port/FINDINGS-V038.md) §6, for the earlier measurement [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §24 and [`FINDINGS-MUSE.md`](../docs/rust-port/FINDINGS-MUSE.md) §19.
 
 </details>
 
@@ -248,7 +253,7 @@ By default only your own machine reaches the server. If you open it with `SERVIC
 The original supports many more cards and models. If you have other cards or want another model, use the original.
 
 - **Other models of the original:** Qwen3.8-27B, Qwen3.6-35B-A3B, Inkling and the rest are not ported, nor are MTP and TurboQuant.
-- **Newer releases of the original:** its v0.3.8 is merged here, with its own launcher and profiles. The port's counterpart is v0.3.8 for Muse Glimmer and for the two newer profiles of Qwen4 with an NVFP4 KV cache on 2 × 22 GB, and still v0.3.5-post8 for the other profiles of Qwen4. It does not have activation steering.
+- **Newer releases of the original:** its v0.3.8 is merged here, with its own launcher and profiles, and every profile that runs here [was compared with it](../docs/rust-port/FINDINGS-V038.md). Two defaults stay those of v0.3.5-post8: with an FP8 KV cache the port reads long prompts in large pieces beside other answers, and the T10 profile with NVFP4 KV cache has no prefix cache. The port does not have activation steering.
 - **Four cards:** parts are built, but nothing has run on four cards and the server cannot start there.
 - **T10 cards:** two of the eight profiles of Qwen4 are the original's T10 profiles. They were measured on 2080 Ti only.
 - **Several requests at full length:** with DFlash2, 4 × 262K does not fit into the memory and does not start in any mode. 2 × 524K starts in `fast` and `safe`, with an NVFP4 KV cache in `fast`, and 3 × 300K in all four modes.

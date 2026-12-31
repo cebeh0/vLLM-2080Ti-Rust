@@ -90,7 +90,7 @@ The launcher reads from the checkpoint which model it is; `MODEL_FAMILY` and the
 | `PLE_PLACEMENT` | `auto`, `ssd`, `ram` | only `auto`: the model has no N-gram table |
 | `MAMBA_CACHE_MODE` | `align` with prefix caching | none: the model has no Mamba states |
 
-The launcher follows the release of the original that each profile was compared with: `v0.3.8` for Muse and for the two profiles of Qwen4 that came with it (`nvfp4kv1x`, `nvfp4kv2x`), `v0.3.5-post8` for the others. The two `launcher.sh` differ in what they set without being told:
+The launcher takes the defaults of one release of the original: `v0.3.8` for Muse and for the two profiles of Qwen4 that came with it (`nvfp4kv1x`, `nvfp4kv2x`), `v0.3.5-post8` for the others, which were ported from it. All of them are compared with `v0.3.8` ([FINDINGS-V038](FINDINGS-V038.md)). The two `launcher.sh` differ in what they set without being told:
 
 | Without a value | `v0.3.5-post8` | `v0.3.8` |
 |---|---|---|
@@ -98,6 +98,8 @@ The launcher follows the release of the original that each profile was compared 
 | `LONG_PREFILL_TOKEN_THRESHOLD` | 2560 with drafts and several requests, else none | 128 |
 | `PREFILL_SCHEDULE_INTERVAL` | 1: it has no such setting | 4 |
 | Prefix caching with NVFP4 KV | off | on |
+
+The second and third line say how a long prompt is read while other requests are answered. With `LONG_PREFILL_TOKEN_THRESHOLD=128 PREFILL_SCHEDULE_INTERVAL=4` a profile for several requests works like `v0.3.8`: answers that are being written go on 1.4 to 2.5 times as fast beside long prompts, a new long prompt waits 1.5 to 1.8 times as long for its first token, and all together get about a fifth less output (measured on 2×524K and 3×300K with an FP8 KV cache, [FINDINGS-V038](FINDINGS-V038.md) §5). With one request at a time and with short chats nothing changes.
 
 For Muse the port differs from the reference on purpose in two places:
 

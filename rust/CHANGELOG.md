@@ -24,6 +24,11 @@ rust/setup.sh
 
 There is no ready-made image to download: it would contain NVIDIA's CUDA libraries.
 
+## Not released yet
+
+- **Qwen4 compared with v0.3.8 of the original** on all eight profiles, six of them until now only with v0.3.5-post8: the same answers with the original's kernels, and answers 1.12 to 1.26 times as fast with the port's ([details](../docs/rust-port/FINDINGS-V038.md)). Nothing in the program changes with it.
+- The scripts under `rust/parity/` take the release to compare with as `RUSTPORT_REF_RELEASE`.
+
 ## 0.1.0
 
 The first version of a port of [vLLM 2080 Ti Definitive Edition](https://github.com/weicj/vLLM-2080Ti-Definitive) by [weicj](https://github.com/weicj), "the original" below, which is based on [vLLM](https://github.com/vllm-project/vllm). Like both it is under the Apache License 2.0. It is an independent project: neither weicj nor the vLLM project maintains or supports it.

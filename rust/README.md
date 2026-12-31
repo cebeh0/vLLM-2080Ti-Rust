@@ -246,6 +246,7 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 
 - Without further arguments, `run_http.sh` runs four steps: prompts with text, once more from the prefix cache, single requests and the launcher's startup checks. `http_report.sh` names a run that is missing steps. If there are several runs of both sides, `permutation.py` checks whether they differ above 2 048 tokens, with `--answers` the same for the single requests. A third argument selects the steps; `5678` are those with images, `9` is sampling with seed. `RUSTPORT_DEPTH=short` leaves out all prompts above 2 048 tokens.
 - `RUSTPORT_REF_DRAFT=1` makes `run_http.sh` run with DFlash2 on both sides. The port then always starts with `--allow-tight-kv`; the reference needs `RUSTPORT_ALLOW_TIGHT_KV=1` with several requests. The accepted drafts of every step are then compared too. `RUSTPORT_REF_MODE` sets the mode of both sides.
+- `RUSTPORT_REF_RELEASE=0.3.8` or `0.3.5-post8` picks the release of the original for a route of Qwen4, and the port then reads long prompts at the pace of that release. Without it, a route has the release its launcher defaults come from. `RUSTPORT_CLIENT_IMAGE` names the image that the prompts quote their sources from; runs that are compared need the same one. `RUSTPORT_PACE` sets the pace of the side `launcher` alone.
 - `RUSTPORT_PLE_PLACEMENT=ram` puts the N-gram table into RAM on both sides; without it, both read its rows from the file.
 - `run_http.sh launcher <run>` starts the port with `rustport-launcher` and the runtime image instead of `cargo run`. The KV cache is then as large as the profile makes it, and the launcher decides where the N-gram table lies unless `RUSTPORT_PLE_PLACEMENT` says so. `RUSTPORT_ALLOW_TIGHT_KV=1` starts the container with the launcher's command line plus `--allow-tight-kv`.
 - `run_engine.sh` and `run_engine_port.sh` compare the engine without HTTP: the port admits every request at the same point as the reference, and schedule, drafts, tokens and logprobs must be the same. Above 2 048 tokens this works only with the recorded block selection (`RUSTPORT_TOPK=1` when recording, `--topk` for the port).
@@ -257,7 +258,7 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 - `cpu_profile.py` measures on a running server the CPU time of every thread per step and per token.
 - `trace/run_trace.sh <run>` runs the benchmark with a recorder for every kernel and copy on the cards (`trace/recorder.cpp`, on NVIDIA's CUPTI; the server itself stays unchanged). `trace/kernels.py` lists the kernels of a request, `trace/groups.py` adds them up by their part in the model, and `trace/card_limits.py` measures what a card can do at most. Results are in [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md).
 
-Results are in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §17, §20 and §21, with DFlash2 in [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §15, §21, §23 and §24.
+Results are in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §17, §20 and §21, with DFlash2 in [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §15, §21, §23 and §24, against v0.3.8 in [`FINDINGS-V038.md`](../docs/rust-port/FINDINGS-V038.md).
 
 ## The wiki
 

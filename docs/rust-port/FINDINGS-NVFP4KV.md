@@ -7,7 +7,7 @@ weicj's v0.3.8 brought two profiles of Qwen4-35B-A3B that keep the KV cache in N
 
 ## 1. The two releases
 
-All other profiles of Qwen4 are compared with v0.3.5-post8. These two only exist since v0.3.8, so that release is their reference. For this model the two differ in three things that reach the server:
+All other profiles of Qwen4 were compared with v0.3.5-post8 first, and with v0.3.8 since 2026-12-31 ([FINDINGS-V038](FINDINGS-V038.md)). These two only exist since v0.3.8, so that release is their reference. For this model the two differ in three things that reach the server:
 
 - **Prefix caching with NVFP4 KV.** v0.3.5-post8 turned it off, v0.3.8 turns it on.
 - **The pace of long prompts.** The launcher of v0.3.8 gives every model `--long-prefill-token-threshold 128 --prefill-schedule-interval 4`: while another request decodes, a prompt gets 128 tokens in a step, and only every fourth step. v0.3.5-post8 gave 2 560 tokens with drafts and several requests, in every step.
@@ -136,7 +136,7 @@ The new kernels gain less than with an FP8 KV cache (1.25), as on the T10 profil
 | KV cache, tokens | 1,048,576 | 1,048,576 | 1.000 |
 | Memory of a card at its peak | 18,570 / 18,940 MiB | 17,931 / 18,326 MiB | 0.97 |
 
-**The RAM** is no fair comparison here. With the table of n-grams in it, the port's processes hold 22.7 GiB in every run, the original's 27.6 GiB in four of its eight. In the other four they hold 15.7 to 24.2 GiB, probably because the system had moved a part of them to the swap area; that was not recorded. The medians, 0.82 on 1×1M and 1.07 on 2×524K, therefore say little. The target of at most 1.0 counts as not met on 2×524K.
+**The RAM** is no fair comparison here. With the table of n-grams in it, the port's processes hold 22.7 GiB in every run, the original's 27.6 GiB in four of its eight. In the other four they hold 15.7 to 24.2 GiB, probably because the system had moved a part of them to the swap area; that was not recorded. The medians, 0.82 on 1×1M and 1.07 on 2×524K, therefore say little. The target of at most 1.0 counts as not met on 2×524K. A check on two other profiles on 2026-12-31 found up to 4 GiB of the original in the swap area; RAM and swap together, it takes about 5 GiB more than the port there ([FINDINGS-V038](FINDINGS-V038.md) §6). These two profiles were not measured that way.
 
 **Two requests at a time on 2×524K,** output of both together in tokens per second:
 
@@ -149,4 +149,4 @@ With two long prompts the port is ahead with the same kernels, too. The pace of 
 
 ## 8. What is open
 
-- **T10.** The profile for these cards, 1 × 208 896, stays compared with v0.3.5-post8.
+- **T10.** The profile for these cards, 1 × 208 896, was compared with v0.3.8 on 2026-12-31 ([FINDINGS-V038](FINDINGS-V038.md)), both sides without prefix caching. The port still has it off there.
