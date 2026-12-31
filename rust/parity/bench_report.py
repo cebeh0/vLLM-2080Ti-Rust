@@ -19,6 +19,11 @@ launcher's four samples ends the report with an error. An answer that does not
 name the shapes of the test card is only noted: that is up to the model and the
 size its route gives pictures.
 
+RSS adds up what the server's processes have in RAM. It leaves out what the
+system moved to swap, so it can be small because the RAM was full. RAM is what
+the system could give away before the start and no longer can after the last
+request, RAM and swap together; runs before 2026-12-31 do not have it.
+
 Usage: bench_report.py <run-dir>...
 """
 import json
@@ -54,6 +59,7 @@ TARGETS = {
     "KV cache": (True, 1.0),
     "VRAM": (False, 1.0),
     "RSS": (False, 1.0),
+    "RAM": (False, 1.0),
 }
 
 
@@ -86,6 +92,8 @@ def read_run(path: Path) -> dict:
     release, pace = re.search(r"^fork=.* fork_version=(\S+)", env, re.M), re.search(r"^run=.* pace=(\S+)", env, re.M)
     run["release"] = release[1] if release and run["side"] == "reference" else ""
     run["pace"] = pace[1] if pace and run["side"] != "reference" else "own"
+    taken = [re.search(rf"^ram_{when}_mib=(\d+)$", env, re.M) for when in ("before", "after")]
+    run["ram"] = int(taken[1][1]) - int(taken[0][1]) if all(taken) else None
     run["requests"] = []
     if (path / "requests.jsonl").exists():
         for line in (path / "requests.jsonl").read_text(encoding="utf-8").splitlines():
@@ -141,6 +149,7 @@ def samples(runs: list[dict]) -> dict[str, list[float]]:
         "KV cache": [run["kv_tokens"] for run in runs],
         "VRAM": [run["memory"] for run in runs],
         "RSS": [resident(run) for run in runs if run["requests"]],
+        "RAM": [run["ram"] for run in runs if run["ram"] is not None],
     }
 
 
@@ -242,7 +251,7 @@ def main() -> None:
                for key, runs in cold.items()])
     print("Start and memory:\n")
     table(
-        ["Route", "Side", "Start to /health (s)", "KV cache (tokens)", "VRAM peak (MiB)", "RSS (MiB)",
+        ["Route", "Side", "Start to /health (s)", "KV cache (tokens)", "VRAM peak (MiB)", "RSS (MiB)", "RAM (MiB)",
          "Power under load (W)", "Clock under load (MHz)", "Highest temperature (°C)"],
         [
             [
@@ -252,6 +261,7 @@ def main() -> None:
                 cell([run["kv_tokens"] for run in runs], 0),
                 cell([run["memory"] for run in runs], 0),
                 cell([resident(run) for run in runs if run["requests"]], 0),
+                cell([run["ram"] for run in runs if run["ram"] is not None], 0),
                 cell([run["power"] for run in runs], 0),
                 cell([run["clock"] for run in runs], 0),
                 cell([run["heat"] for run in runs], 0),

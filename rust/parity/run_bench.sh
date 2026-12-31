@@ -93,6 +93,12 @@ MODE=${RUSTPORT_REF_MODE:-safe}
 PORT_ARGS=(--gpu-memory-utilization "$GPU_UTIL")
 [[ ${RUSTPORT_ALLOW_TIGHT_KV:-0} != 1 ]] || PORT_ARGS+=(--allow-tight-kv)
 
+# ram_taken: the MiB of RAM and swap that the system no longer has to give.
+ram_taken() {
+  awk '/^(MemTotal|SwapTotal):/ {n += $2} /^(MemAvailable|SwapFree):/ {n -= $2}
+       END {printf "%d", n / 1024}' /proc/meminfo
+}
+
 wait_free_gpus
 while IFS=', ' read -r idx limit; do
   [[ "${limit%%.*}" == "${RP_POWER_LIMIT_W:-260}" ]] ||
@@ -111,6 +117,7 @@ if [[ ${RUSTPORT_COLD:-0} == 1 ]]; then
     "$HERE/../target/release/rustport-server" 2>&1 | tee -a "$OUT/cold.log"
 fi
 grep -E '^(MemTotal|Cached):' /proc/meminfo >>"$OUT/env.txt"
+echo "ram_before_mib=$(ram_taken)" >>"$OUT/env.txt"
 nvidia-smi --query-gpu=timestamp,index,memory.used,utilization.gpu,power.draw,clocks.sm,temperature.gpu \
   --format=csv,noheader,nounits -lms 500 >"$OUT/gpu.csv" &
 SAMPLER=$!
@@ -162,6 +169,7 @@ if [[ -n $LANES ]]; then
       --out "$OUT/parallel.jsonl" 2>&1 | tee "$OUT/client-parallel.log" || RC=$?
   fi
 fi
+echo "ram_after_mib=$(ram_taken)" >>"$OUT/env.txt"
 curl -fsS http://127.0.0.1:8000/metrics >"$OUT/metrics.txt" || RC=$?
 echo "done: $OUT (status $RC, $SECONDS s)"
 exit "$RC"
