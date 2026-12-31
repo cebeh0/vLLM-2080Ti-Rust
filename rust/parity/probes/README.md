@@ -1,14 +1,15 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive), based on upstream vLLM (github.com/vllm-project/vllm). -->
 
-# Probes for reference runs (Phases 5 and 6)
+# Probes for reference runs (Phases 5, 6 and 10)
 
 Python modules that run along inside the reference's processes. `rp_schedule`,
 `rp_image`, `rp_topk` and `rp_spec` only record; they change neither the
 scheduling nor the image processing nor the block selection nor the drafts.
-Two can intervene: `rp_arrivals` determines when a request enters the
-scheduler, and `rp_topk` on request gives the reference the block selection of
-an earlier run instead of its own (see below). An error while recording
+Three can intervene: `rp_arrivals` determines when a request enters the
+scheduler, `rp_topk` on request gives the reference the block selection of
+an earlier run instead of its own (see below), and `rp_keep_sent` keeps the
+memory of a product until the other card has it. An error while recording
 schedule or images is written as an error line and does not reach the
 reference; `rp_topk` and `rp_spec`, by contrast, abort, because a tape with a
 gap is not a reference.
@@ -20,6 +21,7 @@ gap is not a reference.
 | `rp_arrivals.py` | `EngineCore.add_request`, `EngineCoreProc._process_input_queue` from `vllm.v1.engine.core` | nothing; reads `ARRIVALS.json` and holds back every request until the run has as many schedules and outputs behind it as the earlier run had at its arrival. An arrival that had to be forced before that is listed in `arrivals-forced.jsonl` |
 | `rp_topk.py` | `_topk` from `vllm.models.qwen4_exp.nvidia.ops.qsa_indexer`, in every worker | `topk/rank<r>.bin`: every block selection of the QSA indexer, from the moment `TOPK` is in the directory (after the server's warmup); since Phase 6 also the selection in CUDA graphs. If `replay/rank<r>.bin` is there, it reads this tape and writes nothing |
 | `rp_spec.py` | `GPUModelRunner.sample` and `sample_tokens` from `vllm.v1.worker.gpu.model_runner`, in every worker | `spec/rank<r>.jsonl`: the tape of speculative decoding, one line per step with sampling, from the moment `SPEC` is in the directory |
+| `rp_keep_sent.py` | `PeerAllReduce.run` and `run_fused` from `vllm_sm75_muse.w4a8` (Muse Glimmer with INT4 weights), in every worker | `keep-sent/<pid>.txt`: the 1st and the 1,000th call. With `COUNT_ONLY` in the directory it only counts |
 
 Every line of the JSONL files carries time, PID and the phase from `$RUSTPORT_TRACE_DIR/PHASE`.
 
@@ -39,6 +41,9 @@ import order of the reference stays as it is.
 - **Repeatability** (`run_repeat.sh`, Phase 6, building block 1): copies the
   modules named in `RUSTPORT_PROBES` next to `sitecustomize.py` from this
   directory, which imports every `rp_*.py` next to itself.
+- **Kept products** (Phase 10): copy `rp_keep_sent` and `sitecustomize.py` from
+  this directory to `<dir>/site/` and start `run_http.sh reference` with
+  `RUSTPORT_TRACE_DIR=<dir>`.
 
 ## Schedule tape
 

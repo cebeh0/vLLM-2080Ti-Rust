@@ -3,7 +3,7 @@
 
 # Findings on Muse Glimmer 1.5 30B with INT4 weights
 
-Results of Phase 10 ([PLAN-MUSE-INT4](PLAN-MUSE-INT4.md)), in the order of its building blocks. The phase is in progress: the answers over HTTP are not compared yet, and no speed has been measured at 260 W.
+Results of Phase 10 ([PLAN-MUSE-INT4](PLAN-MUSE-INT4.md)), in the order of its building blocks. The phase is in progress: no speed has been measured at 260 W.
 
 The reference is the original's unchanged `v0.3.8` with Meta's INT4 checkpoint and the port's own profile, `rust/profiles/muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env`: FP8 KV, DFlash2 with 7 drafts, one request, 1,048,576 tokens, 94 % of the GPU memory.
 
@@ -45,11 +45,11 @@ Every tensor was compared with the original's after loading, on both cards: 1,34
 
 ## 4. Exchange between the cards
 
-For 128 to 2,048 rows the cards send each other their parts of a product in pieces of 128 rows, and the kernel of the next norm waits for each piece. The port does the same with the same kernels. Three things differ, none of which changes a result:
+For 128 to 2,048 rows the cards send each other their parts of a product in pieces of 128 rows, and the kernel of the next norm waits for each piece. The port does the same with the same kernels. Three things differ. The first two change no result, the third one does in a rare case (section 9):
 
 - **The numbers of the pieces start again** before they overflow. The original counts on.
 - **The buffers are smaller:** nine slots of 2,048 rows in the width of the hidden states, 234 MiB per card, instead of eight in a width of 8,192, 256 MiB.
-- **Sent tensors are kept until the copy is done.** The stream that computes waits for the one that copies before their memory is used again.
+- **Sent tensors are kept until the copy is done.** The stream that computes waits for the one that copies before their memory is used again. The original does not wait.
 
 The original's library also has a variant that adds the received part to a tensor. It serves products without a norm behind them, which this route does not have for so many rows. The port does not connect it.
 
@@ -78,3 +78,50 @@ The route is `museint4`. The original's launcher was recorded with the profile a
 - **Models of the other format.** The original starts with an NVFP4 checkpoint or draft model in this profile, and the server fails later.
 
 **The sampler differs from the NVFP4 route.** The original turns FlashInfer's sampler off for Muse with NVFP4 weights only (`muse_runtime_options` in `tools/docker_runtime.sh`), so with INT4 weights it is on. The port does the same. The comparison of the launchers showed this; greedy answers do not depend on it.
+
+## 8. Answers over HTTP
+
+Port and original got the same requests in the same order with DFlash2, 40,000 blocks of KV cache and the original's kernels on both sides (runs `p10-http-<mode>-ref` and `-port`). Unlike with NVFP4, the original repeats itself: a second start in `fast` and in `safe` gave the same bits. So everything here is compared bit by bit, without a spread.
+
+| Part | Requests | `fast` | `safe` | `normal`, `aggressive` |
+|---|---:|---|---|---|
+| Prompts up to 256,155 tokens | 50 | equal | equal | equal |
+| The same from the prefix cache | 48 | equal | equal | not run |
+| Sampling with seed | 20 | equal | equal | not run |
+| Chats with images | 57 | equal | equal except one value | equal except one value |
+| The same from the prefix cache | 57 | equal | equal | not run |
+| Single requests, without and with images | 61 and 27 | equal | equal | not run |
+
+"Equal" means the same tokens, the same probabilities and the same accepted drafts. The exception is the chat `text-100k`, a picture and 100,723 tokens in all: the probabilities of its first token differ, the token itself and everything after it do not. Section 9 shows where this comes from.
+
+**Runs are comparable only with the same requests before them.** After the short set (`normal`, `aggressive`) a chat finds other blocks in the prefix cache than after the full one (`fast`, `safe`), and then the original gives other bits as well.
+
+## 9. The original lets go of a product too early
+
+For the first token of `text-100k` the original gives values that depend on the mode, each of them the same at every start:
+
+| | Most likely tokens after 328, as logarithm of the probability |
+|---|---|
+| Original, `fast` | 290: -13.8, 38: -14.5 |
+| Original, `safe` | 3371: -6.8, 8198: -8.1 |
+| Port, `fast` and `safe` | 290: -13.8, 38: -14.5 |
+| Original, `normal` and `aggressive` | 12346: -5.7, 23103: -6.7 |
+| Port, `normal` and `aggressive` | 290: -14.0, 12346: -15.2 |
+
+**Cause:** the cards send each other their parts of a product with a copy on a stream of its own (`run_fused` in `w4a8.py`). PyTorch does not know of that stream. When the computing stream is done with the product, its memory goes to the next tensor, although the last rows may still have to be copied. The other card then adds up something else. The original's other way, `run`, does not have this: its last kernel waits for the own copy, too. In the last layer only the row of the first token is lost, because nothing after it reads the others. That fits what is seen: every later token is right.
+
+**Tests** with the original in `normal`, for which `rust/parity/probes/rp_keep_sent.py` steps in between. "Late" means that the copying stream has to copy 40 times 16 MiB first, in the last step of a prompt only:
+
+| The copy of the last layer's product | The product | Result |
+|---|---|---|
+| as it is | as it is | `text-100k` wrong, bit by bit as before |
+| as it is | kept until it is copied | all equal to the port; in `safe`, too, with every part of section 8 |
+| as it is | as it is, but with the probe in between | `text-100k` right as well |
+| late on card 0 | as it is | 38 of 57 chats wrong in the same way: the probabilities of the first token, nothing else |
+| late on card 1 | as it is | the first token itself wrong in the first four chats, and with it the answers; one answer ended at once, which stopped the test |
+| late on card 0 | kept until it is copied | all right |
+| late on card 1 | kept until it is copied | all right |
+
+The third line, a single run, fits a race: the little time that the probe itself takes was enough for the copy.
+
+**What it means:** without a delay the original lost this race in `safe`, `normal` and `aggressive` for one chat of 57, in `fast` for none, and for none of the 50 prompts. Only the probabilities were off. A wrong first token has not been seen there, but it is possible. The port waits for the copy and is not affected. On the original's branch `0.3.x` (`53b10eed69`) this way of sending is off unless `VLLM_MUSE_W4A8_PEER_TRUST_INITIALIZED` is set; its code still does not wait. The release `v0.3.8` sends this way in every prefill step of 128 to 2,048 tokens.
