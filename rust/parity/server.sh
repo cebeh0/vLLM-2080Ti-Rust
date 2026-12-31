@@ -102,7 +102,9 @@ start_server() {
   grep -E "^docker run|Spec decode|Prefix cache|Mode:" "$out/launcher.log" >"$out/launch-args.txt" || true
 }
 
-# client <out-dir> <script> <args...>: runs a parity client in the image.
+# client <out-dir> <script> <args...>: runs a parity client in the image, or in
+# RUSTPORT_CLIENT_IMAGE: the longer prompts quote the sources of vLLM there, so
+# runs of two releases have the same prompts only with the same image here.
 client() {
   local out=$1 script=$2
   shift 2
@@ -112,6 +114,6 @@ client() {
     --mount "type=bind,source=$HERE,target=/rp-parity,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
     --mount "type=bind,source=$out,target=$out" \
-    --entrypoint python3 "$IMAGE" "/rp-parity/$script" \
+    --entrypoint python3 "${RUSTPORT_CLIENT_IMAGE:-$IMAGE}" "/rp-parity/$script" \
     --model-dir "$MODEL" --served-name "$SERVED" "$@"
 }
