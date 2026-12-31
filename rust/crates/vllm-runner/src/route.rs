@@ -353,7 +353,18 @@ pub const MUSE: Route = Route {
     ngram_rows: NgramRows::File,
 };
 
-pub const ROUTES: [Route; 12] = [
+/// `muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` of
+/// `rust/profiles`: [`MUSE`] with Meta's INT4 weights. Without drafts the
+/// reference has 9.71 GiB for the KV cache ("GPU KV cache size: 3,078,002
+/// tokens"), and `muse_runtime_options` leaves its FlashInfer sampler on.
+pub const MUSE_INT4: Route = Route {
+    name: "museint4",
+    kv_plan: KvPlan::Shared { num_blocks: 48_948 },
+    flashinfer_sampler: true,
+    ..MUSE
+};
+
+pub const ROUTES: [Route; 13] = [
     FP8_KV,
     NVFP4_KV,
     INT4,
@@ -366,6 +377,7 @@ pub const ROUTES: [Route; 12] = [
     NVFP4_KV_1X,
     NVFP4_KV_2X,
     MUSE,
+    MUSE_INT4,
 ];
 
 /// The steps the engine has in flight at once (`max_concurrent_batches` with
@@ -492,6 +504,7 @@ mod tests {
         assert_eq!(Route::named("fp8kv3x").unwrap(), FP8_KV_3X);
         assert_eq!(Route::named("fp8kv2x").unwrap(), FP8_KV_2X);
         assert_eq!(Route::named("muse").unwrap(), MUSE);
+        assert_eq!(Route::named("museint4").unwrap(), MUSE_INT4);
         assert!(Route::named("fp8").is_err());
     }
 

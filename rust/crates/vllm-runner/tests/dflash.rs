@@ -48,13 +48,12 @@ use vllm_model::dflash::{
     TargetStep,
 };
 use vllm_model::embedding::VocabShard;
-use vllm_model::humming::{DenseDispatch, HummingKernels, WeightRepack};
 use vllm_model::muse::{MuseModel, MuseWeights};
 use vllm_model::weights::WeightLoader;
 use vllm_model::{ops, ModelConfig, ModelFamily, Runtime, TpRank};
 use vllm_runner::kv_cache::{DraftKv, KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
 use vllm_runner::route::{
-    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, NVFP4_KV,
+    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, MUSE_INT4, NVFP4_KV,
 };
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, load_sm75_muse, DEFAULT_SITE_PACKAGES};
@@ -113,7 +112,7 @@ const ALONE_NVFP4: DraftTape = DraftTape {
 /// With the blocks of one request of the route's length, fewer than the route
 /// has: the target's weights are on the cards as well.
 const MUSE_ALONE: DraftTape = DraftTape {
-    tape: common::MUSE_DRAFT_TAPE,
+    tape: common::MUSE_NVFP4.draft_tape,
     route: MUSE,
     plan: KvPlan::Shared { num_blocks: 17_161 },
     max_num_reqs: 1,
@@ -121,9 +120,23 @@ const MUSE_ALONE: DraftTape = DraftTape {
     without_drafts: 2,
 };
 
+const MUSE_INT4_ALONE: DraftTape = DraftTape {
+    tape: common::MUSE_INT4.draft_tape,
+    route: MUSE_INT4,
+    ..MUSE_ALONE
+};
+
 #[test]
 fn draft_model_of_muse_follows_one_request() {
     replay("draft_model_of_muse_follows_one_request", MUSE_ALONE);
+}
+
+#[test]
+fn draft_model_of_muse_int4_follows_one_request() {
+    replay(
+        "draft_model_of_muse_int4_follows_one_request",
+        MUSE_INT4_ALONE,
+    );
 }
 
 #[test]
@@ -217,8 +230,13 @@ fn with_draft_model<R>(
     let comm = TpCommunicator::new(group, &DEVICES)?;
     let tp = TpRank::new(rank, WORLD)?;
     let rt = Runtime::new(device_index, &triton_dir(&run.route))?;
+    let muse = if run.route.name == MUSE_INT4.name {
+        common::MUSE_INT4
+    } else {
+        common::MUSE_NVFP4
+    };
     let (target_dir, draft_dir) = match run.route.family {
-        ModelFamily::Muse => (common::muse_model_dir(), common::muse_draft_dir()),
+        ModelFamily::Muse => (muse.model_dir(), muse.draft_dir()),
         ModelFamily::Qwen4 => (common::model_dir(), common::draft_model_dir()),
     };
     let target_ckpt = Checkpoint::open(&target_dir)?;
@@ -247,18 +265,17 @@ fn with_draft_model<R>(
             (&model, widths.into_iter().next().unwrap() as i64),
         )
     };
-    if let ModelConfig::Muse(muse) = &target {
+    if let ModelConfig::Muse(text) = &target {
         load_sm75_muse()?;
-        let aot = common::muse_aot_dir().join("humming");
-        let kernels = HummingKernels::open(&aot)?;
-        let repack = WeightRepack::for_checkpoint(&kernels, device_index, target_ckpt.dir())?;
-        let dense = DenseDispatch::open(&kernels, &aot)?;
-        let target_weights = MuseWeights::load(&target_ckpt, muse, tp, device, &repack)?;
-        let target_model = MuseModel::new(muse, tp, &target_weights, &dense, &rt)?;
+        let humming = muse.humming(device_index)?;
+        let repack = humming.as_ref().map(|h| &h.repack);
+        let dense = humming.as_ref().map(|h| &h.dispatch);
+        let target_weights = MuseWeights::load(&target_ckpt, text, tp, device, repack)?;
+        let target_model = MuseModel::new(text, tp, &target_weights, dense, &rt)?;
         return run_draft(DraftShared {
-            weights: &load(Some(&repack))?,
+            weights: &load(repack)?,
             head: target_model.target_head(),
-            dense: Some(&dense),
+            dense,
         });
     }
     let loader = WeightLoader::new(&target_ckpt, target.qwen4()?, tp, device)?;

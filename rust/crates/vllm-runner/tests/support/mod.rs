@@ -23,7 +23,7 @@ use vllm_model::muse::model::{MUSE_LOGITS_PROCESSOR, MUSE_TEXT_MODEL};
 use vllm_model::{ops, NewKernels};
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::{
-    Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, MUSE, NVFP4_KV,
+    Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, MUSE, MUSE_INT4, NVFP4_KV,
 };
 
 use vllm_sys::{DType, Error, Result, Tensor};
@@ -93,9 +93,18 @@ pub fn route_files(route: &Route) -> RouteFiles {
         };
     }
     if route.name == MUSE.name {
-        let aot = common::muse_aot_dir();
+        let aot = common::multi_aot_dir("muse");
         return RouteFiles {
-            model_dir: common::muse_model_dir(),
+            model_dir: common::MUSE_NVFP4.model_dir(),
+            triton_aot: aot.join("triton"),
+            humming_aot: aot.join("humming"),
+            new_kernels: NewKernels::NONE,
+        };
+    }
+    if route.name == MUSE_INT4.name {
+        let aot = common::multi_aot_dir("museint4");
+        return RouteFiles {
+            model_dir: common::MUSE_INT4.model_dir(),
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
             new_kernels: NewKernels::NONE,

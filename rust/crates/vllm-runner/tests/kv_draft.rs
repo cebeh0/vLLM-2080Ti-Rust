@@ -314,7 +314,7 @@ fn muse_layer_of(name: &Value) -> usize {
 /// the draft's layers in groups of their own.
 #[test]
 fn layout_of_muse_matches_the_reference_planner() {
-    let config = ModelConfig::from_checkpoint(&common::muse_model_dir()).unwrap();
+    let config = ModelConfig::from_checkpoint(&common::MUSE_NVFP4.model_dir()).unwrap();
     for (name, draft_layers) in [
         ("1x1M", 5),
         ("1x1M-nodraft", 0),

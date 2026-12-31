@@ -48,7 +48,7 @@ use vllm_runner::images::ImageSettings;
 use vllm_runner::kv_cache::KvLayout;
 use vllm_runner::plan::{encode_shutdown, encode_step, RankMessage};
 use vllm_runner::rank::RankSetup;
-use vllm_runner::route::{Route, FP8_KV, MUSE};
+use vllm_runner::route::{Route, FP8_KV, MUSE, MUSE_INT4};
 use vllm_runner::runner::{Runner, SampledRow, StepPlan};
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
@@ -84,6 +84,12 @@ const MUSE_GLIMMER: ImageTape = ImageTape {
     full_dumps: None,
     processor: "processor_config.json",
     largest: [128, 128],
+};
+
+const MUSE_GLIMMER_INT4: ImageTape = ImageTape {
+    run: "p10-tape-images",
+    route: MUSE_INT4,
+    ..MUSE_GLIMMER
 };
 
 fn run_dir(run: &str) -> PathBuf {
@@ -321,6 +327,12 @@ fn engine_answers_the_chats_with_images_of_the_tape() {
 fn engine_answers_the_chats_with_images_of_muse() {
     let name = "engine_answers_the_chats_with_images_of_muse";
     replay(name, MUSE_GLIMMER, &json!({}));
+}
+
+#[test]
+fn engine_answers_the_chats_with_images_of_muse_int4() {
+    let name = "engine_answers_the_chats_with_images_of_muse_int4";
+    replay(name, MUSE_GLIMMER_INT4, &json!({}));
 }
 
 fn replay(name: &str, of: ImageTape, options: &Json) {

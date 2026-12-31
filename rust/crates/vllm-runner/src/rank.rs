@@ -20,11 +20,14 @@ use vllm_loader::Checkpoint;
 use vllm_model::dflash::{
     DraftConfig, DraftLimits, DraftModel, DraftShared, DraftWeights, TargetHead,
 };
-use vllm_model::humming::{DenseDispatch, HummingDispatch, HummingKernels, WeightRepack};
+use vllm_model::humming::{
+    DenseDispatch, DenseKernels, HummingDispatch, HummingKernels, WeightRepack,
+};
 use vllm_model::model::TextModel;
 use vllm_model::muse::{
     MuseConfig, MuseModel, MuseVisionConfig, MuseVisionEncoder, MuseVisionWeights, MuseWeights,
 };
+use vllm_model::quant::WeightQuant;
 use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
 use vllm_model::vision::{VisionConfig, VisionTower, VisionWeights};
 use vllm_model::{ModelConfig, ModelFamily, ModelWeights, NewKernels, Runtime, TextConfig, TpRank};
@@ -430,16 +433,31 @@ impl RankSetup<'_> {
         load_sm75_muse()?;
         let Place { comm, tp, .. } = place;
         let device = Device::Cuda(place.device_index);
-        let kernels = HummingKernels::open(&self.files.humming_aot)?;
-        let repack = WeightRepack::for_checkpoint(&kernels, place.device_index, self.ckpt.dir())?;
-        let weights = MuseWeights::load(self.ckpt, config, tp, device, &repack)?;
+        // INT4 weights have kernels of their own, which exchange the products
+        // of two ranks.
+        let humming = match WeightQuant::from_checkpoint(self.ckpt.dir())? {
+            WeightQuant::FractionalInt4 => {
+                if tp.world == 2 {
+                    comm.set_up_exchange(self.group, self.devices, config.hidden_size)?;
+                }
+                None
+            }
+            _ => Some(DenseKernels::open(
+                &self.files.humming_aot,
+                place.device_index,
+                self.ckpt.dir(),
+            )?),
+        };
+        let humming = humming.as_ref();
+        let repack = humming.map(|h| &h.repack);
+        let weights = MuseWeights::load(self.ckpt, config, tp, device, repack)?;
         let new_kernels = self.files.new_kernels.of(ModelFamily::Muse);
         let rt = Runtime::new(place.device_index, &self.files.triton_aot)?
             .with_new_kernels(new_kernels, &self.files.own_kernels())?;
-        let dense = DenseDispatch::open(&kernels, &self.files.humming_aot)?;
-        let model = MuseModel::new(config, tp, &weights, &dense, &rt)?
+        let dense = humming.map(|h| &h.dispatch);
+        let model = MuseModel::new(config, tp, &weights, dense, &rt)?
             .with_aux_layers(&self.aux_layers())?;
-        let draft = self.draft_parts(place, model.target_head(), Some((&repack, &dense)))?;
+        let draft = self.draft_parts(place, model.target_head(), humming)?;
         let vision = match self.images {
             None => None,
             Some(_) => {
@@ -472,18 +490,18 @@ impl RankSetup<'_> {
         &'a self,
         place: Place<'_>,
         head: TargetHead<'a>,
-        humming: Option<(&WeightRepack, &'a DenseDispatch)>,
+        humming: Option<&'a DenseKernels>,
     ) -> Result<Option<DraftParts<'a>>> {
         let Some(draft) = self.draft else {
             return Ok(None);
         };
         let device = Device::Cuda(place.device_index);
-        let repack = humming.map(|(repack, _)| repack);
+        let repack = humming.map(|h| &h.repack);
         Ok(Some(DraftParts {
             config: &draft.config,
             weights: DraftWeights::load(&draft.ckpt, &draft.config, place.tp, device, repack)?,
             head,
-            dense: humming.map(|(_, dense)| dense),
+            dense: humming.map(|h| &h.dispatch),
             tp: place.tp,
             limits: DraftLimits {
                 max_num_reqs: i64::try_from(self.route.max_num_seqs)
