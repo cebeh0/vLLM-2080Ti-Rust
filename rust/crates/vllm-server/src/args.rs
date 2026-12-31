@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use vllm_core::DraftMetricsLevel;
 use vllm_media::load::Settings;
 use vllm_model::ngram::NgramRows;
-use vllm_model::{ModelFamily, NewKernels};
+use vllm_model::NewKernels;
 use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS};
-use vllm_runner::route::{Mode, PrefillPace, Route};
+use vllm_runner::route::{Mode, PrefillPace, Route, MUSE};
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{loads, Dict, Value};
 use vllm_text::{ChatFormat, MediaLimits};
@@ -32,9 +32,9 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
     [--engram-config JSON] [--disable-log-stats] [--allow-tight-kv] [--disable-dashboard]
     [--new-kernels all|none|NAME,...] [--fp16-sums]
-ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, nvfp4kv1x, nvfp4kv2x, int4align, nvfp4kv or
-muse, set up as the launcher does; fp8kv and int4 are fp8kv1x and int4align without prefix
-caching.
+ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, nvfp4kv1x, nvfp4kv2x, int4align, nvfp4kv, muse
+or museint4, set up as the launcher does; fp8kv and int4 are fp8kv1x and int4align without
+prefix caching.
 The mode is MODE of the launcher, safe by default; the others need a speculative config.
 The speculative config is the launcher's for DFlash2, {\"method\":\"dflash\",\"model\":DIR,
 \"num_speculative_tokens\":7,...}; the kernels must be those of the route with drafts.
@@ -43,13 +43,14 @@ the checkpoint, {\"cpu_offload\":true} loads it into RAM (about 19 GiB) before t
 Without it they come from the checkpoint; the reference would load the table.
 A route with more than one request at a time starts only if the KV cache holds all of them at
 full length, unless --allow-tight-kv is given.
-GPU kernels of this port take the place of the original's: draft-attention and decoder-layer
-(Muse), expert-block, hyper-connection, gated-delta-net and sparse-attention (Qwen4). They are
-faster and round differently; --new-kernels none gives the answers of the original bit for bit.
+GPU kernels of this port take the place of the original's: draft-attention (Muse), decoder-layer
+(Muse with NVFP4 weights), expert-block, hyper-connection, gated-delta-net and sparse-attention
+(Qwen4). They are faster and round differently; --new-kernels none gives the answers of the
+original bit for bit.
 Their cubins are in the directory own next to that of the Triton kernels.
-With --fp16-sums, the matrix products of Muse add up in FP16: a prompt is read in about three
-quarters of the time, a little less exactly. The kernels for it are in the directory
-humming-fp16-sums next to humming.
+With --fp16-sums, the matrix products of Muse with NVFP4 weights add up in FP16: a prompt is
+read in about three quarters of the time, a little less exactly. The kernels for it are in the
+directory humming-fp16-sums next to humming.
 The status page of the server and the cards is at /dashboard, unless --disable-dashboard is
 given.
 The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_HUMMING_AOT.
@@ -366,9 +367,9 @@ impl Given {
         let triton_aot = kernels_in(self.triton_aot, "triton")?;
         let mut humming_aot = PathBuf::from(kernels_in(self.humming_aot, "humming")?);
         if self.fp16_sums {
-            if route.family != ModelFamily::Muse {
+            if route.name != MUSE.name {
                 return Err(format!(
-                    "--fp16-sums is for Muse Glimmer, not for route {}",
+                    "--fp16-sums is for Muse Glimmer with NVFP4 weights, not for route {}",
                     route.name
                 ));
             }
@@ -846,6 +847,7 @@ mod tests {
         let beside = of(&format!("{muse} --humming-aot /h/humming"));
         assert_eq!(beside, Ok("/h/humming-fp16-sums".into()));
         assert!(of("--route fp8kv1x --fp16-sums").is_err());
+        assert!(of("--route museint4 --fp16-sums").is_err());
     }
 
     #[test]

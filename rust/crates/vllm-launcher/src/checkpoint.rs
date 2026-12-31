@@ -76,6 +76,9 @@ pub struct Checkpoint {
     pub sizes: Option<[u64; 2]>,
 }
 
+/// `quant_method` of Meta's INT4 release of Muse Glimmer.
+pub const FRACTIONAL_INT4: &str = "fractional_q4";
+
 fn config(dir: &Path) -> Result<Value, String> {
     let file = dir.join("config.json");
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;
@@ -96,30 +99,33 @@ fn sizes(config: &Value) -> Option<[u64; 2]> {
     Some([text["hidden_size"].as_u64()?, text["vocab_size"].as_u64()?])
 }
 
+fn quantization(config: &Value) -> &str {
+    let quant = match &config["quantization_config"] {
+        Value::Null => &config["text_config"]["quantization_config"],
+        quant => quant,
+    };
+    let is = |field: &str, value: &str| quant[field] == value;
+    match quant["quant_method"].as_str() {
+        Some("modelopt") if is("quant_algo", "MIXED_PRECISION") => "modelopt_mixed",
+        Some("compressed-tensors")
+            if !is("provider", "auto-round") || !is("format", "pack-quantized") =>
+        {
+            ""
+        }
+        method => method.unwrap_or(""),
+    }
+}
+
 impl Checkpoint {
     pub fn read(dir: &Path) -> Result<Self, String> {
         let config = config(dir)?;
         let names = [&config["model_type"], &config["text_config"]["model_type"]];
         let names = names.into_iter().filter_map(Value::as_str);
         let names: Vec<&str> = names.chain(architectures(&config)).collect();
-        let quant = match &config["quantization_config"] {
-            Value::Null => &config["text_config"]["quantization_config"],
-            quant => quant,
-        };
-        let is = |field: &str, value: &str| quant[field] == value;
-        let quantization = match quant["quant_method"].as_str() {
-            Some("modelopt") if is("quant_algo", "MIXED_PRECISION") => "modelopt_mixed",
-            Some("compressed-tensors")
-                if !is("provider", "auto-round") || !is("format", "pack-quantized") =>
-            {
-                ""
-            }
-            method => method.unwrap_or(""),
-        };
         Ok(Self {
             family: names.iter().find_map(|name| Family::of(name)),
             model: names.first().map_or("unknown", |name| name).to_owned(),
-            quantization: quantization.to_owned(),
+            quantization: quantization(&config).to_owned(),
             sizes: sizes(&config),
         })
     }
@@ -127,11 +133,23 @@ impl Checkpoint {
 
 /// What is wrong with the directory as the DFlash2 draft model of `target`, or
 /// `None`. The draft reads the hidden states of its target and proposes the
-/// target's tokens, so both sizes are the same.
+/// target's tokens, so both sizes are the same. One in Meta's INT4 format goes
+/// with a target in the same: a route has the kernels for one format.
 pub fn against_draft(dir: &Path, target: Option<&Checkpoint>) -> Result<Option<String>, String> {
     let config = config(dir)?;
     if !architectures(&config).any(|name| name == "DFlash2DraftModel") {
         return Ok(Some("not a DFlash2 draft model".into()));
+    }
+    if let Some(target) = target {
+        let formats = [target.quantization.as_str(), quantization(&config)];
+        let is_int4 = |format: &str| format == FRACTIONAL_INT4;
+        let [theirs, its] = formats.map(is_int4);
+        if theirs != its && !formats.contains(&"") {
+            let [theirs, its] = formats;
+            return Ok(Some(format!(
+                "the draft model has {its} weights, MODEL_DIR has {theirs}"
+            )));
+        }
     }
     let (Some(theirs), Some(its)) = (target.and_then(|t| t.sizes), sizes(&config)) else {
         return Ok(None);

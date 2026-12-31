@@ -4,7 +4,7 @@
 
 //! The routes the port has kernels for, by the values of their profiles.
 
-use crate::checkpoint::Family;
+use crate::checkpoint::{Family, FRACTIONAL_INT4};
 
 /// The release of the reference whose launcher a route follows. They differ in
 /// what they set without being told.
@@ -60,7 +60,16 @@ const NVFP4_KV_1X: Route = Route {
     ..FP8_KV_1X
 };
 
-pub const ROUTES: [Route; 9] = [
+const MUSE: Route = Route {
+    name: "muse",
+    family: Family::Muse,
+    release: Release::V0_3_8,
+    profile: "muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env",
+    max_batched_tokens: 2048,
+    ..FP8_KV_1X
+};
+
+pub const ROUTES: [Route; 10] = [
     FP8_KV_1X,
     Route {
         name: "fp8kv2x",
@@ -110,13 +119,13 @@ pub const ROUTES: [Route; 9] = [
         prefix_caching: false,
         ..FP8_KV_1X
     },
+    MUSE,
     Route {
-        name: "muse",
-        family: Family::Muse,
-        release: Release::V0_3_8,
-        profile: "muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env",
-        max_batched_tokens: 2048,
-        ..FP8_KV_1X
+        name: "museint4",
+        profile: "muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env",
+        model_variant: "int4",
+        quantization: FRACTIONAL_INT4,
+        ..MUSE
     },
 ];
 
@@ -137,6 +146,11 @@ impl Route {
             ("MAX_BATCHED_TOKENS", self.max_batched_tokens.to_string()),
             ("MAX_NUM_SEQS", self.max_num_seqs.to_string()),
         ]
+    }
+
+    /// Its weights are Meta's INT4 ones, which have kernels of their own.
+    pub fn has_fractional_int4(&self) -> bool {
+        self.quantization == FRACTIONAL_INT4
     }
 
     pub fn has_nvfp4_kv(&self) -> bool {

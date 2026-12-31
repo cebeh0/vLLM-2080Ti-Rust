@@ -37,17 +37,21 @@ case $ROUTE in
   fp8kv4x) SIZE=4x262K ;;
   nvfp4kv1x) SIZE=nvfp4kv-1x1M ;;
   nvfp4kv2x) SIZE=nvfp4kv-2x524K ;;
-  muse) SIZE=muse ;;
+  muse | museint4) SIZE=$ROUTE ;;
   *) echo "no route of an engine run in $SRC/env.txt" >&2; exit 1 ;;
 esac
 MODEL=()
 EXACT=${TOPK:+--exact}
 DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2  # routes.sh
-if [[ $ROUTE == muse ]]; then
+if [[ $ROUTE == muse* ]]; then
   [[ -z $TOPK ]] || { echo "Muse has no block selections" >&2; exit 64; }
   EXACT=--exact
   DRAFT_MODEL=/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-assistant
   MODEL=(--model-dir "${RUSTPORT_MODEL_DIR_MUSE:-/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-Uncensored}")
+  if [[ $ROUTE == museint4 ]]; then
+    DRAFT_MODEL=$BASE/models/Muse-Glimmer-1.5-30B-INT4-assistant
+    MODEL=(--model-dir "${RUSTPORT_MODEL_DIR_MUSE_INT4:-$BASE/models/Muse-Glimmer-1.5-30B-INT4}")
+  fi
 fi
 # Runs before Phase 6 have no such line: safe, without drafts.
 LAUNCH=$(sed -n 's/^engine launch=//p' "$SRC/env.txt")

@@ -215,8 +215,7 @@ VALUES = {
     "PYTORCH_CUDA_ALLOC_CONF": ["expandable_segments:False"],
 }
 
-# Muse Glimmer: the port's own profile, below the reference's.
-MUSE = "muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env"
+# Muse Glimmer, with a profile of the port's own, below the reference's.
 MUSE_VALUES = {
     **{key: options for key, options in VALUES.items() if "QWEN4" not in key},
     "SERVED_NAME": ["muse", "with space", ""],
@@ -277,12 +276,13 @@ def nvfp4kv_cases(model, int4, draft):
     return result
 
 
-def muse_cases(model, other, draft):
-    """The launches of Muse Glimmer; `other` is a checkpoint of Qwen4."""
+def muse_cases(profile, model, other, draft, others):
+    """The launches of Muse Glimmer; `other` is a checkpoint of Qwen4, `others`
+    are checkpoint and draft model in the format of the other profile."""
     result = []
 
     def start(*extra, model_dir=model, draft_dir=draft):
-        args = ["--non-interactive", "--model-dir", model_dir, "--profile", MUSE]
+        args = ["--non-interactive", "--model-dir", model_dir, "--profile", profile]
         if draft_dir:
             args += ["--speculative-model", draft_dir]
         return [*args, "--gpu-devices", "0,1", "--tp-size", "2", *extra]
@@ -298,7 +298,7 @@ def muse_cases(model, other, draft):
     add("nodraft/fast", start(*off, draft_dir=None))
     add("nodraft/missing", start(draft_dir=None))
     add("env", [], {
-        "MODEL_DIR": model, "PROFILE": MUSE, "SPECULATIVE_MODEL": draft, "MODE": "fast",
+        "MODEL_DIR": model, "PROFILE": profile, "SPECULATIVE_MODEL": draft, "MODE": "fast",
         "GPU_DEVICES": "0,1", "TP_SIZE": "2", "NON_INTERACTIVE": "1"})
     for cards in ("2ti-nop2p", "2t10", "3090+2ti"):
         add(f"cards/{cards}", start(), cards=cards)
@@ -314,6 +314,9 @@ def muse_cases(model, other, draft):
     add("both/tools-default", start("--enable-auto-tool-choice", "1"))
     add("both/kwargs", start("--default-chat-template-kwargs", '{"reasoning_effort":"low"}'))
     add("model/qwen4", start(model_dir=other))
+    if others:
+        add("model/other-format", start(model_dir=others[0]))
+        add("draft/other-format", start(draft_dir=others[1]))
     return result
 
 
@@ -518,9 +521,11 @@ def main():
     for name in ("--reference", "--out", "--model", "--int4", "--draft"):
         parser.add_argument(name, type=Path, required=True)
     parser.add_argument("--only", default="")
-    parser.add_argument("--muse", type=Path,
-                        help="the profile of Muse Glimmer: its launches instead; --int4 is then "
-                        "a checkpoint of Qwen4")
+    parser.add_argument("--muse",
+                        help="a profile of Muse Glimmer in rust/profiles: its launches instead; "
+                        "--int4 is then a checkpoint of Qwen4")
+    parser.add_argument("--other-format", nargs=2, metavar=("MODEL", "DRAFT"),
+                        help="with --muse: the models of its other profile")
     parser.add_argument("--nvfp4kv", action="store_true",
                         help="the launches of the profiles with NVFP4 KV for 2 x 22 GB instead")
     args = parser.parse_args()
@@ -528,15 +533,17 @@ def main():
 
     shutil.copytree(args.reference / "profiles", out / "profiles", dirs_exist_ok=True)
     if args.muse:
+        own = Path(__file__).resolve().parents[2] / "profiles" / args.muse
         for profiles in (out / "profiles", args.reference / "profiles"):
-            (profiles / MUSE).parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(args.muse, profiles / MUSE)
+            (profiles / args.muse).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(own, profiles / args.muse)
     elif not args.nvfp4kv:
         make_inputs(args.reference, out)
 
     (out / "cards.json").write_text(json.dumps(CARDS, indent=1) + "\n")
     if args.muse:
-        todo = muse_cases(str(args.model), str(args.int4), str(args.draft))
+        todo = muse_cases(args.muse, str(args.model), str(args.int4), str(args.draft),
+                          args.other_format)
     else:
         write_engram(args, out)
         todo = nvfp4kv_cases(str(args.model), str(args.int4), str(args.draft))

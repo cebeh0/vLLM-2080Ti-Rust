@@ -376,6 +376,8 @@ impl Settings {
         let fp16_sums = values.on("FP16_SUMS", false);
         if fp16_sums && family == Some(Family::Qwen4) {
             values.problem("FP16_SUMS", "only Muse Glimmer has kernels for it");
+        } else if fp16_sums && route.is_some_and(Route::has_fractional_int4) {
+            values.problem("FP16_SUMS", "INT4 weights are added up in integers");
         }
         let log_dir = values.directory("LOG_DIR");
         // `show_logs`; after a failure the reference always shows 120.

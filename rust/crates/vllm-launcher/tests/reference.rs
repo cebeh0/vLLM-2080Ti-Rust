@@ -3,9 +3,10 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! Replays the launches of `kernels-aot/golden/launcher.sh` (runs
-//! `p7-launcher` of Qwen4, `p8-launcher` of Muse Glimmer and `p10-launcher` of
-//! Qwen4's profiles with NVFP4 KV for 2 x 22 GB): what the reference's launcher
-//! makes of the same options, environment, profile and cards.
+//! `p7-launcher` of Qwen4, `p8-launcher` of Muse Glimmer, `p10-launcher` of
+//! Qwen4's profiles with NVFP4 KV for 2 x 22 GB and `p10-launcher-museint4` of
+//! Muse Glimmer with INT4 weights): what the reference's launcher makes of the
+//! same options, environment, profile and cards.
 //!
 //! The reference's command line is translated into the port's. Where that
 //! works, both have to agree; where it does not, the port has to refuse the
@@ -120,7 +121,7 @@ const STRICTER_MUSE: &[(&str, &str)] = &[
     // The profile's name of the draft model is one to download.
     (
         "nodraft/missing",
-        "SPECULATIVE_MODEL=meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        "SPECULATIVE_MODEL=meta-models/Muse-Glimmer-1.5-30B-",
     ),
     // Cards the port has no kernels for or has not been run on.
     ("cards/2ti-nop2p", "no direct access"),
@@ -146,6 +147,17 @@ const STRICTER_MUSE: &[(&str, &str)] = &[
     ),
     // A checkpoint of Qwen4 the server would start with.
     ("model/qwen4", "a checkpoint of qwen4_moe"),
+];
+
+/// Those of Muse Glimmer with INT4 weights, besides [`STRICTER_MUSE`].
+const STRICTER_MUSE_INT4: &[(&str, &str)] = &[
+    // No effect in the reference, which goes by QUANTIZATION here.
+    ("set/*/MODEL_VARIANT/", "MODEL_VARIANT"),
+    ("export/MODEL_VARIANT/", "MODEL_VARIANT"),
+    ("unset/MODEL_VARIANT", "MODEL_VARIANT is not given"),
+    // The server fails later with the models of the profile for NVFP4 weights.
+    ("model/other-format", "MODEL_DIR"),
+    ("draft/other-format", "SPECULATIVE_MODEL="),
 ];
 
 /// Those of the profiles with NVFP4 KV for 2 x 22 GB only.
@@ -190,6 +202,7 @@ const PROFILES_OF_V0_3_5_POST8: &[&str] =
 /// The golden runs of the launches.
 const QWEN4_RUN: &str = "p7-launcher";
 const MUSE_RUN: &str = "p8-launcher";
+const MUSE_INT4_RUN: &str = "p10-launcher-museint4";
 const NVFP4_KV_RUN: &str = "p10-launcher";
 
 fn golden(run: &str) -> PathBuf {
@@ -236,7 +249,7 @@ fn options(case: &Value) -> Result<Options, String> {
 
 fn derive(case: &Value, sets: &Value, run: &str) -> Result<Settings, Vec<String>> {
     let options = options(case).map_err(|problem| vec![problem])?;
-    let ram = (run != MUSE_RUN).then(|| {
+    let ram = (![MUSE_RUN, MUSE_INT4_RUN].contains(&run)).then(|| {
         let engram: Value = serde_json::from_str(&read(run, "engram.json")).unwrap();
         engram["available"].as_u64().unwrap()
     });
@@ -285,6 +298,9 @@ type Launch = (BTreeMap<String, String>, BTreeSet<String>);
 fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<Launch, String> {
     let is_muse = family == Family::Muse;
     let mut flags = flags(&texts(&case["server"]));
+    let int4 = flags
+        .get("--quantization")
+        .is_some_and(|q| q == "fractional_q4");
     let docker = texts(&case["docker"]);
     let mut env = environment(&docker);
     let mode = text(&case["settings"]["MODE"]).to_owned();
@@ -302,11 +318,11 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
         ("--no-enable-extensible-kv-cache", ""),
         ("--kv-cache-dtype", "fp8"),
     ];
-    if is_muse {
+    if is_muse && !int4 {
         let humming =
             r#"{"linear_backend_per_quant":{"nvfp4_w4a16":"humming","nvfp4_w4a4":"humming"}}"#;
         fixed.push(("--kernel-config", humming));
-    } else {
+    } else if !is_muse {
         fixed.extend([
             ("--trust-remote-code", ""),
             ("--kernel-config.enable_jit_warmup=false", ""),
@@ -449,6 +465,7 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
             ("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "32"),
             ("VLLM_KV_CACHE_LAYOUT", "BLNHC"),
         ],
+        Family::Muse if int4 => vec![("VLLM_KV_CACHE_LAYOUT", "BLHNC")],
         Family::Muse => vec![
             ("SM75_MUSE_TP2", "1"),
             ("VLLM_USE_FLASHINFER_SAMPLER", "0"),
@@ -580,18 +597,23 @@ fn launches_of_muse() {
 }
 
 #[test]
+fn launches_of_muse_int4() {
+    replay(MUSE_INT4_RUN, &[STRICTER_MUSE, STRICTER_MUSE_INT4].concat());
+}
+
+#[test]
 fn launches_with_nvfp4_kv() {
     replay(NVFP4_KV_RUN, STRICTER_NVFP4_KV);
 }
 
 fn replay(run: &str, own: &[(&str, &str)]) {
     let family = match run {
-        MUSE_RUN => Family::Muse,
+        MUSE_RUN | MUSE_INT4_RUN => Family::Muse,
         _ => Family::Qwen4,
     };
     let stricter_than = [STRICTER, own].concat();
     let runs_all_the_same = match run {
-        MUSE_RUN => ON_THE_ROUTE_ALL_THE_SAME,
+        MUSE_RUN | MUSE_INT4_RUN => ON_THE_ROUTE_ALL_THE_SAME,
         QWEN4_RUN => A_PROFILE_OF_V0_3_8,
         _ => PROFILES_OF_V0_3_5_POST8,
     };
@@ -936,6 +958,10 @@ fn profiles() {
     let muse = std::env::var("RUSTPORT_MODEL_DIR_MUSE").expect("RUSTPORT_MODEL_DIR_MUSE");
     let muse_draft =
         std::env::var("RUSTPORT_MODEL_DIR_MUSE_DRAFT").expect("RUSTPORT_MODEL_DIR_MUSE_DRAFT");
+    let muse_int4 =
+        std::env::var("RUSTPORT_MODEL_DIR_MUSE_INT4").expect("RUSTPORT_MODEL_DIR_MUSE_INT4");
+    let muse_int4_draft = std::env::var("RUSTPORT_MODEL_DIR_MUSE_INT4_DRAFT")
+        .expect("RUSTPORT_MODEL_DIR_MUSE_INT4_DRAFT");
     let sets: Value = serde_json::from_str(&read(QWEN4_RUN, "cards.json")).unwrap();
     let cards = cards(&sets["2ti"]);
     let golden = golden(QWEN4_RUN).join("profiles");
@@ -943,7 +969,7 @@ fn profiles() {
     for (dir, count, family) in [
         (golden, 76, of_qwen4),
         (fork, 121, of_qwen4),
-        (own, 1, Some(Family::Muse)),
+        (own, 2, Some(Family::Muse)),
     ] {
         let mut files = Vec::new();
         let mut dirs = vec![dir.clone()];
@@ -962,6 +988,9 @@ fn profiles() {
         for file in files {
             let name = file.strip_prefix(&dir).unwrap().to_str().unwrap();
             let (model, draft) = match family {
+                Some(Family::Muse) if name.contains("/int4") => {
+                    (muse_int4.as_str(), &muse_int4_draft)
+                }
                 Some(Family::Muse) => (muse.as_str(), &muse_draft),
                 _ if name.contains("/int4") => (int4.as_str(), &draft),
                 _ => (model.to_str().unwrap(), &draft),
@@ -1059,10 +1088,18 @@ fn setup_script() {
         "nvfp4kv1x",
         "nvfp4kv2x",
         "muse",
+        "museint4",
     ];
     assert_eq!(names, own);
 
-    for model in ["qwen4", "qwen4-draft", "muse", "muse-draft"] {
+    for model in [
+        "qwen4",
+        "qwen4-draft",
+        "muse",
+        "muse-draft",
+        "museint4",
+        "museint4-draft",
+    ] {
         let list = std::fs::read_to_string(rust.join(format!("models/{model}.txt"))).unwrap();
         let (head, files) = list.split_once('\n').unwrap();
         assert!(head.starts_with("# https://huggingface.co/"), "{head}");

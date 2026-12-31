@@ -105,8 +105,8 @@ impl<R: BufRead, W: Write> Dialog<R, W> {
             match found.family {
                 Some(family) if routes::of(Some(family)).any(fits) => Ok((family, found)),
                 _ => Err(format!(
-                    "{}: not a checkpoint of Qwen4-35B-A3B in NVFP4 or INT4 \
-                     or of Muse Glimmer 1.5 30B in NVFP4",
+                    "{}: not a checkpoint of Qwen4-35B-A3B or of \
+                     Muse Glimmer 1.5 30B in NVFP4 or INT4",
                     dir.display()
                 )),
             }
@@ -216,12 +216,21 @@ mod tests {
                 "quantization_config": {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"}}"#;
             write("nvfp4/config.json", nvfp4);
             let muse = nvfp4.replace("qwen4_moe", "muse_glimmer");
-            write("muse/config.json", &muse.replace("2048", "6656"));
+            let muse = muse.replace("2048", "6656");
+            write("muse/config.json", &muse);
+            let int4 = r#""quant_method": "fractional_q4""#;
+            let as_int4 = |config: &str| config.replace(r#""quant_method": "modelopt""#, int4);
+            write("muse-int4/config.json", &as_int4(&muse));
             write("other/config.json", r#"{"model_type": "llama"}"#);
             let draft = r#"{"architectures": ["DFlash2DraftModel"],
                 "hidden_size": 2048, "vocab_size": 248320}"#;
             write("draft/config.json", draft);
-            write("muse-draft/config.json", &draft.replace("2048", "6656"));
+            let draft = draft.replace("2048", "6656");
+            write("muse-draft/config.json", &draft);
+            let quantized = r#""quantization_config": {"quant_method": "modelopt"}}"#;
+            let draft = draft.replace('}', &format!(", {quantized}"));
+            write("muse-draft-nvfp4/config.json", &draft);
+            write("muse-draft-int4/config.json", &as_int4(&draft));
             for route in ROUTES {
                 write(&format!("profiles/{}", route.profile), "");
             }
@@ -281,10 +290,31 @@ mod tests {
         let (done, screen) = dirs.ask(&mut options, answers);
         done.unwrap();
         let profile = options.value("PROFILE").unwrap();
-        assert!(profile.starts_with("muse15-30b/"), "{profile}");
+        assert!(profile.starts_with("muse15-30b/nvfp4"), "{profile}");
         let refused = "/draft: the draft model of another checkpoint: hidden size 2048";
         assert!(screen.contains(refused), "{screen}");
         assert!(!screen.contains("qwen4"), "{screen}");
+        assert!(!screen.contains("int4_w4a8"), "{screen}");
+    }
+
+    #[test]
+    fn int4_weights_have_their_profile_and_draft_model() {
+        let dirs = Dirs::new("guided-muse-int4");
+        let mut options = Options::default();
+        let answers = "TOP/muse-int4\nTOP/muse-draft-nvfp4\nTOP/muse-draft-int4\n1\n\n";
+        let (done, screen) = dirs.ask(&mut options, answers);
+        done.unwrap();
+        let profile = options.value("PROFILE").unwrap();
+        assert!(profile.starts_with("muse15-30b/int4_w4a8/"), "{profile}");
+        let refused = "nvfp4: the draft model has modelopt weights, MODEL_DIR has fractional_q4";
+        assert!(screen.contains(refused), "{screen}");
+        assert!(!screen.contains("nvfp4_w4a16"), "{screen}");
+        // Nor the other way round.
+        let answers = "TOP/muse\nTOP/muse-draft-int4\nTOP/muse-draft-nvfp4\n1\n\n";
+        let (done, screen) = dirs.ask(&mut Options::default(), answers);
+        done.unwrap();
+        let refused = "int4: the draft model has fractional_q4 weights, MODEL_DIR has modelopt";
+        assert!(screen.contains(refused), "{screen}");
     }
 
     #[test]
