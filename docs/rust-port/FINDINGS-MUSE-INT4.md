@@ -3,7 +3,7 @@
 
 # Findings on Muse Glimmer 1.5 30B with INT4 weights
 
-Results of Phase 10 ([PLAN-MUSE-INT4](PLAN-MUSE-INT4.md)), in the order of its building blocks. The phase is in progress: no speed has been measured at 260 W.
+Results of Phase 10 ([PLAN-MUSE-INT4](PLAN-MUSE-INT4.md)), in the order of its building blocks. Sections 14 and 15 have the merged products and the speed at 260 W.
 
 The reference is the original's unchanged `v0.3.8` with Meta's INT4 checkpoint and the port's own profile, `rust/profiles/muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env`: FP8 KV, DFlash2 with 7 drafts, one request, 1,048,576 tokens, 94 % of the GPU memory.
 
@@ -233,3 +233,41 @@ Built after the measurement in section 11. The loader puts the rows of the gate 
 | 2,048 tokens of a prompt | 527 ms | 525 ms |
 
 A decode step gets 1.9 ms shorter, 7 %. That is less than the 2.4 ms inferred, because in the model the two calls had taken 83 µs, not the 100 µs of the measurement alone.
+
+## 15. Speed
+
+Measured in the night of 2026-12-31 to 2027-01-01 at 260 W with `rust/parity/run_bench.sh`: the launcher's benchmark, single requests, images and long answers, prefix caching and DFlash2 as in the profile, each side with its own number of KV blocks. The reference is the unchanged `v0.3.8`, the port runs as shipped, from launcher and image with its own kernels and the call of section 14. In `fast` four rounds with three starts each, in changing order: reference, port, and in the first two rounds the port with NVFP4 weights. In `safe` two rounds. All 14 runs are complete (`p10-bench-*`).
+
+Median in tokens/s, smallest and largest value in brackets:
+
+| Mode | Side | Prefill 4,096 | Decode 4,096/128 | Prefill 32,768 | Decode 32,768/512 |
+|---|---|---:|---:|---:|---:|
+| `fast` | Reference | 3,771 (3,732–3,806) | 266.9 (266.4–267.5) | 3,253 (3,252–3,258) | 269.7 (269.2–269.9) |
+| | Port | 3,795 (3,773–3,851) | 319.3 (317.9–319.5) | 3,265 (3,258–3,266) | 322.4 (322.2–322.6) |
+| | Port, NVFP4 weights | 1,603 (1,598–1,605) | 322.1 (321.9–322.4) | 1,500 (1,500–1,501) | 332.7 (332.6–332.7) |
+| `safe` | Reference | 3,756 (3,718–3,816) | 164.9 (161.5–168.2) | 3,250 (3,248–3,252) | 169.9 (166.4–173.3) |
+| | Port | 3,790 (3,763–3,844) | 317.1 (316.5–317.4) | 3,262 (3,262–3,263) | 320.3 (319.7–320.9) |
+
+- **Against the original:** prompts equally fast, answers 1.20 times as fast in `fast` and 1.9 times in `safe`.
+- **Against NVFP4 weights, on the port:** prompts 2.37 and 2.18 times as fast, answers 0.99 and 0.97 times. The plan had inferred 2,700 to 3,500 tokens/s for the prompts.
+- **These decode rates need a text that repeats itself,** as with NVFP4 ([FINDINGS-MUSE](FINDINGS-MUSE.md) §19): nearly every draft is accepted. Real chats are slower on both sides.
+- `normal` and `aggressive` were not measured. For Muse Glimmer both take the path of `fast`.
+- The port with the original's kernels was not measured either, so the share of its own draft kernels and of the merged call in the 1.20 is known from the trace only: together 28.1 to 24.6 ms per step.
+
+**The host targets,** port divided by reference, medians:
+
+| Target of [PHASE-PLAN](PHASE-PLAN.md) | `fast` | `safe` |
+|---|---:|---:|
+| Prefill 4,096 and 32,768 (≥ 0.99, in `fast`) | 1.006, 1.004 | 1.009, 1.004 |
+| Decode 4,096/128 and 32,768/512 (≥ 0.99, in `fast`) | 1.196, 1.196 | 1.923, 1.885 |
+| First token, 4,096 tokens (≤ 1.0) | 0.992 (1,055 / 1,063 ms) | 0.993 (1,055 / 1,063 ms) |
+| First token, image 448 × 224 (≤ 1.0 for the time being, see [FINDINGS-MUSE](FINDINGS-MUSE.md) §19.2) | 0.884 (188 / 213 ms) | 0.802 (188 / 235 ms) |
+| Server CPU per token, 128/2,048 (≤ 0.5) | 0.053 (0.6 / 10.7 ms) | 0.175 (3.2 / 18.1 ms) |
+| Start with warm caches (≤ 0.8) | 0.283 (21.4 / 75.7 s) | 0.307 (21.4 / 69.5 s) |
+| Host memory, all processes (≤ 1.0) | 0.362 (3,598 / 9,927 MiB) | 0.367 (3,581 / 9,757 MiB) |
+| GPU memory per card, highest value (≤ 1.0) | 0.975 (20,796 / 21,328 MiB) | 0.976 (20,800 / 21,318 MiB) |
+| KV cache in tokens (≥ 1.0) | 1.022 (2,659,447 / 2,602,374) | 1.017 (2,675,824 / 2,631,889) |
+
+All are met.
+
+**Own kernels for the decode** (section 6 of the plan): not worth it for now. A step takes 24.6 ms in the trace, with NVFP4 and its own kernels M2 and M3 23.3 ms. If a set of its own brought INT4 to the same value, a decode would be 1.05 times as fast (inferred).

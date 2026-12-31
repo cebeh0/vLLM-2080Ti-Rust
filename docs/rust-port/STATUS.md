@@ -11,7 +11,7 @@ Two more profiles of Qwen4 came with v0.3.8, with an NVFP4 KV cache for [2 × 22
 
 **These six are compared with v0.3.8 as well** since 2026-12-31, in `fast` with DFlash2: over HTTP with the same results as in the tables below, and at the same speed as v0.3.5-post8 with one request at a time ([FINDINGS-V038](FINDINGS-V038.md)). What the tables say about other modes and about runs without DFlash2 is from v0.3.5-post8.
 
-Phase 8 added a second model: **Muse Glimmer 1.5 30B**, with one profile of the port's own and the reference v0.3.8. It has [a section of its own](#muse-glimmer-15-30b); everything else on this page is about Qwen4.
+Phase 8 added a second model: **Muse Glimmer 1.5 30B**, with a profile of the port's own and the reference v0.3.8, and Phase 10 a second profile for it, with INT4 weights. It has [a section of its own](#muse-glimmer-15-30b); everything else on this page is about Qwen4.
 
 ## Terms
 
@@ -103,7 +103,7 @@ Phase 8, accepted on 2026-12-29 ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FIND
 | Profile | Weights / KV | Requests × context | State | Evidence |
 |---|---|---|---|---|
 | `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | NVFP4 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti, with DFlash2, over HTTP in all four modes, against the reference with ordered kernels: 50 prompts up to 256 155 tokens, the same from the prefix cache, sampling with seed 20/20, 57 image chats twice, 61 and 27 single requests, all bitwise equal including drafts (`normal` and `aggressive`: the short set). Engine with nearly the full context, 1 047 237 tokens: bitwise equal. Launcher and runtime image in `fast`: equal | [FINDINGS-MUSE](FINDINGS-MUSE.md) §15 to §18, §21 |
-| `muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | INT4 W4A8 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti, with DFlash2, over HTTP in all four modes, against the unchanged reference, which repeats itself with these weights: 50 prompts up to 256 155 tokens, the same from the prefix cache, sampling with seed 20/20, 57 image chats twice, 61 and 27 single requests, all bitwise equal including drafts (`normal` and `aggressive`: the short set), except the probabilities of one first token, which are the reference's mistake. With nearly the full context, 1 047 239 tokens: bitwise equal. GSM8K: 1 274 of 1 319 right, with the port's kernels and with the reference's. Launcher and runtime image in `fast`: equal. **Speed not measured yet** | [FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md) §8 to §13 |
+| `muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | INT4 W4A8 / FP8 | 1 × 1 048 576 | **Parity measured** on 2 × 2080 Ti, with DFlash2, over HTTP in all four modes, against the unchanged reference, which repeats itself with these weights: 50 prompts up to 256 155 tokens, the same from the prefix cache, sampling with seed 20/20, 57 image chats twice, 61 and 27 single requests, all bitwise equal including drafts (`normal` and `aggressive`: the short set), except the probabilities of one first token, which are the reference's mistake. With nearly the full context, 1 047 239 tokens: bitwise equal. GSM8K: 1 274 of 1 319 right, with the port's kernels and with the reference's. Launcher and runtime image in `fast`: equal | [FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md) §8 to §15 |
 
 **Speed** with NVFP4 weights, the launcher's benchmark at 260 W as [above](#speed), against the unchanged v0.3.8, in tokens/s as prefill / decode ([FINDINGS-MUSE](FINDINGS-MUSE.md) §19):
 
@@ -112,7 +112,14 @@ Phase 8, accepted on 2026-12-29 ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FIND
 | `fast` | 6 | 1 593 / 265.2 | 1 598 / 254.6 | 1 492 / 273.0 | 1 498 / 262.5 |
 | `safe` | 3 | 1 596 / 262.9 | 1 599 / 133.6 | 1 493 / 270.5 | 1 498 / 135.9 |
 
-Decode needs the caveat from above here, too: the benchmark's text takes 7.8 tokens per step, the texts of the parity set 3.7. All host targets are met, one of them a weaker one: the first token after an image takes 0.946 of the reference's time in `fast` and 0.867 in `safe`. The target of 0.8 cannot be reached with these kernels, because the reference prepares an image for this model in a few milliseconds and the rest is the same work on the GPU. For the time being the user set "not slower than the reference" on 2026-12-29.
+With INT4 weights, port as shipped with its own kernels, the same benchmark and reference ([FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md) §15):
+
+| Mode | Runs per side | 4 096/128 port | reference | 32 768/512 port | reference |
+|---|---:|---|---|---|---|
+| `fast` | 4 | 3 795 / 319.3 | 3 771 / 266.9 | 3 265 / 322.4 | 3 253 / 269.7 |
+| `safe` | 2 | 3 790 / 317.1 | 3 756 / 164.9 | 3 262 / 320.3 | 3 250 / 169.9 |
+
+Decode needs the caveat from above here, too: the benchmark's text takes 7.8 tokens per step, the texts of the parity set 3.7. All host targets are met, one of them a weaker one: the first token after an image takes 0.946 of the reference's time in `fast` and 0.867 in `safe`, with INT4 weights 0.884 and 0.802. The target of 0.8 cannot be reached with these kernels, because the reference prepares an image for this model in a few milliseconds and the rest is the same work on the GPU. For the time being the user set "not slower than the reference" on 2026-12-29.
 
 **Ordered kernels:** With NVFP4 weights the unchanged reference does not repeat its own answers, so nothing can be compared with it bit by bit. The comparison uses v0.3.8 with one more patch of the original, which fixes the order in which partial sums are added ([FINDINGS-MUSE](FINDINGS-MUSE.md) §2, §3). Against the unchanged v0.3.8 the port lies within the spread of three starts, in `fast` and `safe` (§21).
 

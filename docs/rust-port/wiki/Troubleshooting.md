@@ -40,7 +40,7 @@ After any stop, run the same line again: it goes on where it was.
 - **The power limit.** The tables are measured at 260 W per card. `nvidia-smi --query-gpu=power.limit --format=csv` shows yours. The [status page](Status-page.md) says what holds a card back: power, temperature or the hardware.
 - **The mode and the kernels.** `rustport-launcher --status` shows the mode; `fast` is the fastest one. `NEW_KERNELS=none` is slower, too.
 - **Several requests at a time** share the cards. Each of them is slower, all together are faster.
-- **Long prompts** take their time: at about 6 000 tokens per second for Qwen4 and 1 600 for Muse Glimmer, 100 000 tokens need about 17 or 63 seconds. The next question in the same chat is quick, because the prefix cache has kept them. Only the T10 profile with the NVFP4 KV cache (1 × 208K) has none.
+- **Long prompts** take their time: at about 6 000 tokens per second for Qwen4, 1 600 for Muse Glimmer with NVFP4 weights and 3 300 with INT4 weights, 100 000 tokens need about 17, 63 or 30 seconds. The next question in the same chat is quick, because the prefix cache has kept them. Only the T10 profile with the NVFP4 KV cache (1 × 208K) has none.
 - **A long prompt beside other answers** waits longer, because the server goes on with those. This happens above all when a coding tool compacts a chat: it sends the whole chat once more under another system prompt, so the prefix cache does not help. With three such chats on 2 × 524K with the NVFP4 KV cache, prompts of 60 000 to 118 000 tokens had their first token after up to 78 seconds. Give the tool a timeout of several minutes.
 
 ## The answers

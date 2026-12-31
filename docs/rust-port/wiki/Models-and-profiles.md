@@ -29,9 +29,11 @@ A profile says how many requests of which length share the memory of the cards. 
 | Qwen4 INT4, `dflash2-fp8kv-1x420K-text-image` | 1 × 420 000 | in all modes. A profile of the original for T10 cards |
 | Qwen4 NVFP4, `dflash2-nvfp4kv-1x208K-text-image` | 1 × 208 896 | in `fast`. A profile of the original for T10 cards |
 | Muse Glimmer NVFP4, `dflash2-fp8kv-1x1M-text-image` | 1 × 1 048 576 | in all modes. The setup takes this one with `--model muse` |
-| Muse Glimmer INT4, `dflash2-fp8kv-1x1M-text-image` | 1 × 1 048 576 | in all modes |
+| Muse Glimmer INT4, `dflash2-fp8kv-1x1M-text-image` | 1 × 1 048 576 | in all modes. The setup takes it with `--model muse --route museint4` |
 
 **One person, one chat at a time:** `1x1M`. **Several programs or people at once:** `3x300K`, or `2x524K` for longer texts. A request more than the profile allows is not refused, it waits.
+
+**Muse Glimmer, NVFP4 or INT4 weights?** With INT4 weights prompts are read 2.2 to 2.4 times as fast and answers written 1 to 3 % slower, and as many of the math questions of GSM8K come out right. The INT4 checkpoint is Meta's own, the measured NVFP4 one the edited version "Uncensored".
 
 ## Modes
 
