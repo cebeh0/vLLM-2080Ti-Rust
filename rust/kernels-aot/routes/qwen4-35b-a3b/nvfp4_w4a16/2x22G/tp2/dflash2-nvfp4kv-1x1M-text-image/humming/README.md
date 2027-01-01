@@ -14,9 +14,13 @@ Per kernel:
 - `runtime.json`: the Humming kernel objects that load the cubin. In addition
   class, fields and the modes and phases of the capture.
 
-`expected.jsonl` holds SHA-256 and size of the cubins that the reference
-loaded. `kernels-aot/humming/build.py` builds from it without a GPU and checks
-against these values.
+`expected.jsonl` holds SHA-256 and size of the cubins.
+`kernels-aot/humming/build.py` builds from it without a GPU and checks against
+these values. They are from the image `vllm-2080ti:0.3.10-vllm0.34.0`. It adds
+up partial sums of Stream-K in a fixed order (`humming-stream-k-order.patch`,
+in the headers the kernels include), so 20 of the 25 cubins are others than
+those that 0.3.5-post8 loaded. The other 5 are the same. The names of the
+directories stay the hashes of 0.3.5-post8.
 
 `moe-tables.json` holds the reference's MoE dispatch tables (w13, w2,
 process_input) with the kernels as hashes. `kernels-aot/humming/moe_tables.py`

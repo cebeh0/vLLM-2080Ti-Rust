@@ -134,6 +134,14 @@ To check on the target machine, both examples load everything:
    it: `--add` demands the same tables for every further mode and enters it in
    `modes`.
 
+**A newer release of the reference** mostly needs no new capture. The captured
+specializations name the source line of their kernel, and that counts for
+Triton's cache key. `triton/relocate.py` moves them to the lines the kernels
+have in the new image, and takes out what was expected of the cubins that
+moved. It stops if a kernel has parameters it was not told about; only then a
+new capture is needed. Step 3 enters the expected cubins again, from the cache
+of a run of the new release. So it was done for v0.3.10.
+
 ## Golden runs (without a route)
 
 For kernel paths without a checkpoint on the test machine, `golden/` executes
