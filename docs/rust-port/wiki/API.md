@@ -85,6 +85,7 @@ These requests get status 400, and the message names what is not supported:
 - **Enforced formats:** `response_format` with `json_object` or `json_schema`, `structured_outputs`, and with Qwen4 `tool_choice` with `required` or the name of a function. Ask for JSON in the text instead, and check it.
 - **Beam search**
 - **Videos and audio,** and other image formats
+- **Very long lists:** more than 1,024 `allowed_token_ids` or `logit_bias` entries, more than 128 stop tokens together with `min_tokens`, more than 128 `bad_words` or more than 1,024 tokens in them
 
 With Muse `tool_choice` is taken as in the original, but not enforced either: the model may still answer without a call.
 
