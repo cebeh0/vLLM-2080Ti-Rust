@@ -999,23 +999,23 @@ impl Values<'_> {
         }
     }
 
-    /// `apply_prefix_cache_defaults`: the route has it on or off.
+    /// `apply_prefix_cache_defaults`: every route has it on.
     fn prefix_caching(&mut self, route: Option<&Route>) {
         let Some(route) = route else {
             return;
         };
-        let caches = route.prefix_caching;
-        if self.on("DISABLE_PREFIX_CACHING", !caches) == caches {
+        if self.on("DISABLE_PREFIX_CACHING", false) {
             self.problem("DISABLE_PREFIX_CACHING", "the profile decides this");
         }
         // Given as empty it leaves the choice to vLLM, which is on.
         let left_open = self.get("ENABLE_PREFIX_CACHING") == Some("");
-        let on = self.on("ENABLE_PREFIX_CACHING", caches) || left_open;
-        if on != caches {
+        if !self.on("ENABLE_PREFIX_CACHING", true) && !left_open {
             self.problem("ENABLE_PREFIX_CACHING", "the profile decides this");
         }
-        let has_states = route.family == Family::Qwen4 && caches;
-        let only = if has_states { "align" } else { "" };
+        let only = match route.family {
+            Family::Qwen4 => "align",
+            Family::Muse => "",
+        };
         let mode = self.get("MAMBA_CACHE_MODE");
         if mode.is_some_and(|mode| mode != only) {
             let why = match route.family {

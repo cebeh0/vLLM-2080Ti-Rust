@@ -33,15 +33,15 @@
 //! - `p6-b5-tape-hit`: the same route; a request starts from a cached state.
 //! - `p6-b5-tape-slots`: the same route; requests with one token to compute,
 //!   filled up to eight rows, in a slot a longer prompt had before.
-//! - `p6-b5-tape-nvfp4kv`: route nvfp4kv with one request (mode `none`).
-//! - `p6-b8-tape`, `p6-b8-tape-1x`, `p6-b8-tape-nvfp4kv`: the scenarios of
-//!   `tests/dflash.rs`, which gives the draft model the recorded steps, with
-//!   several requests on fp8kv4x and with one on fp8kv1x and nvfp4kv.
+//! - `p6-b8-tape`, `p6-b8-tape-1x`: the scenarios of `tests/dflash.rs`, which
+//!   gives the draft model the recorded steps, with several requests on
+//!   fp8kv4x and with one on fp8kv1x.
 //!
 //! Runs in mode `fast` (Phase 6, building block 12): `p11-tape-fast`,
-//! `p11-tape-fast-1x`, `p11-tape-fast-nvfp4kv`. The port captures its CUDA graphs
-//! like the reference and runs the same steps in them, where neither side
-//! sees module outputs. The prefills take the ways of `fast` with the state's
+//! `p11-tape-fast-1x` and, with NVFP4 KV in a pool per group and without
+//! blocks for states (mode `none`), `p11-tape-fast-nvfp4kv`. The port captures
+//! its CUDA graphs like the reference and runs the same steps in them, where
+//! neither side sees module outputs. The prefills take the ways of `fast` with the state's
 //! rows shared out over the ranks; fast-short and fast-alone dumped every
 //! module of them.
 //!
@@ -90,7 +90,7 @@ use vllm_runner::engine::{
 };
 use vllm_runner::kv_cache::{DraftKv, GroupRole, KvCache, KvLayout, KvSettings, SpecKv};
 use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup, DFLASH_DRAFTS};
-use vllm_runner::route::{PrefillPace, Route, FP8_KV_1X, FP8_KV_4X, NVFP4_KV};
+use vllm_runner::route::{PrefillPace, Route, FP8_KV_1X, FP8_KV_4X};
 use vllm_runner::runner::{CachedRequest, NewRequest, Runner, SampledRow, StepPlan, ZeroBlocks};
 use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
@@ -100,7 +100,9 @@ use vllm_sys::{
 
 use support::draft::DraftDumps;
 use support::tape::{block_lists, ints, param_differences, records, tape_steps};
-use support::{replay_next, route_files, step_selections, Position, DEVICES, WORLD};
+use support::{
+    replay_next, route_files, step_selections, Position, DEVICES, TAPED_NVFP4_KV, WORLD,
+};
 
 const NUM_SPEC: i64 = DFLASH_DRAFTS;
 
@@ -220,19 +222,6 @@ const MIXED: DraftRun = DraftRun {
     tape_drafts: false,
 };
 
-const ALONE: DraftRun = DraftRun {
-    tape: "p6-b5-tape-nvfp4kv",
-    route: NVFP4_KV,
-    blocks: KvBlockCount::Route,
-    scenarios: &["spec-alone", "spec-alone-long"],
-    full_dumps: Some("spec-alone"),
-    own_selections: None,
-    draft_dumps: false,
-    graphs: Graphs::None,
-    in_budget: &[],
-    tape_drafts: false,
-};
-
 const DRAFTED: DraftRun = DraftRun {
     tape: "p6-b8-tape",
     route: FP8_KV_4X,
@@ -252,13 +241,6 @@ const DRAFTED_ALONE: DraftRun = DraftRun {
     blocks: KvBlockCount::Fixed(510),
     scenarios: &["draft-alone"],
     ..DRAFTED
-};
-
-const DRAFTED_ALONE_NVFP4: DraftRun = DraftRun {
-    tape: "p6-b8-tape-nvfp4kv",
-    route: NVFP4_KV,
-    blocks: KvBlockCount::Route,
-    ..DRAFTED_ALONE
 };
 
 /// `route` in mode `fast`. Its tapes are of v0.3.10: since v0.3.9 the fork's
@@ -296,7 +278,7 @@ const FAST_ALONE: DraftRun = DraftRun {
 
 const FAST_ALONE_NVFP4: DraftRun = DraftRun {
     tape: "p11-tape-fast-nvfp4kv",
-    route: fast(NVFP4_KV),
+    route: fast(TAPED_NVFP4_KV),
     blocks: KvBlockCount::Route,
     ..FAST_ALONE
 };
@@ -342,8 +324,6 @@ const AGGRESSIVE_ALONE: DraftRun = DraftRun {
 const SEVERAL_IN_GRAPHS: DraftRun = in_graphs(SEVERAL, &["spec-short", "spec-medium"]);
 
 const DRAFTED_ALONE_IN_GRAPHS: DraftRun = in_graphs(DRAFTED_ALONE, &[]);
-
-const ALONE_IN_GRAPHS: DraftRun = in_graphs(ALONE, &["spec-alone"]);
 
 const fn in_graphs(run: DraftRun, in_budget: &'static [&'static str]) -> DraftRun {
     DraftRun {
@@ -431,14 +411,6 @@ fn aggressive_steps_of_one_request_match_the_reference_bitwise() {
 }
 
 #[test]
-fn runner_verifies_drafts_without_state_blocks_in_graphs() {
-    replay_tape(
-        "runner_verifies_drafts_without_state_blocks_in_graphs",
-        ALONE_IN_GRAPHS,
-    );
-}
-
-#[test]
 fn runner_verifies_the_drafts_of_several_requests() {
     replay_tape("runner_verifies_the_drafts_of_several_requests", SEVERAL);
 }
@@ -459,11 +431,6 @@ fn runner_verifies_drafts_beside_a_prompt_of_one_token() {
 }
 
 #[test]
-fn runner_verifies_drafts_without_state_blocks() {
-    replay_tape("runner_verifies_drafts_without_state_blocks", ALONE);
-}
-
-#[test]
 fn runner_proposes_the_drafts_of_several_requests() {
     replay_tape("runner_proposes_the_drafts_of_several_requests", DRAFTED);
 }
@@ -471,14 +438,6 @@ fn runner_proposes_the_drafts_of_several_requests() {
 #[test]
 fn runner_proposes_the_drafts_of_one_request() {
     replay_tape("runner_proposes_the_drafts_of_one_request", DRAFTED_ALONE);
-}
-
-#[test]
-fn runner_proposes_the_drafts_of_one_request_with_pools_per_group() {
-    replay_tape(
-        "runner_proposes_the_drafts_of_one_request_with_pools_per_group",
-        DRAFTED_ALONE_NVFP4,
-    );
 }
 
 #[test]
@@ -490,7 +449,7 @@ fn engine_drafts_for_one_request() {
 fn engine_drafts_for_one_request_with_pools_per_group() {
     run_engine_steps(
         "engine_drafts_for_one_request_with_pools_per_group",
-        DRAFTED_ALONE_NVFP4,
+        FAST_ALONE_NVFP4,
     );
 }
 

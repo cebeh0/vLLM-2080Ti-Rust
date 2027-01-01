@@ -18,6 +18,7 @@
 mod common;
 #[path = "../../vllm-core/tests/common/mod.rs"]
 mod golden;
+mod support;
 
 use golden::{configs, golden_dir, group_counts, ids_of, read_json, usize_of};
 use serde_json::Value;
@@ -28,9 +29,10 @@ use vllm_runner::kv_cache::{
     DraftKv, GroupRole, KvLayout, KvPlan, KvSettings, MixerPlacement, SpecKv,
 };
 use vllm_runner::route::{
-    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, NVFP4_KV, NVFP4_KV_1X,
-    NVFP4_KV_2X,
+    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, NVFP4_KV_1X, NVFP4_KV_2X,
 };
+
+use support::NVFP4_KV_208K;
 
 const RUN: &str = "p6-kv-manager";
 /// The golden routes with the runner's; the last two are the profile
@@ -42,8 +44,8 @@ const ROUTES: [(&str, Route); 10] = [
     ("2x524K", FP8_KV_2X),
     ("1x1M", FP8_KV_1X),
     ("1x420K-int4", INT4_ALIGN),
-    ("1x208K-nvfp4kv", NVFP4_KV),
-    ("2x208K-nvfp4kv", NVFP4_KV),
+    ("1x208K-nvfp4kv", NVFP4_KV_208K),
+    ("2x208K-nvfp4kv", NVFP4_KV_208K),
     ("1x1M-batch9216", FP8_KV_1X),
     ("1x1M-batch23040", FP8_KV_1X),
 ];
@@ -433,7 +435,8 @@ fn capacity_is_what_the_reference_logs() {
         assert_eq!(own, tokens, "{name}: {num_blocks} blocks");
     }
     let compact = layout_of("1x208K-nvfp4kv");
-    assert_eq!(compact.capacity_tokens(NVFP4_KV.kv_plan).unwrap(), 208_896);
+    let tokens = compact.capacity_tokens(NVFP4_KV_208K.kv_plan).unwrap();
+    assert_eq!(tokens, 208_896);
 
     for (name, needed) in [("2x524K", 542), ("3x300K", 522), ("4x262K", 628)] {
         let layout = layout_of(name);
@@ -517,7 +520,7 @@ fn new_blocks_are_zeroed_with_the_draft_pages() {
     assert_eq!(offsets.len(), segments.len(), "one segment per offset");
     assert_eq!(segments.len(), 10 + 10 + 10 + 5 - 3);
     // A pool per group: the draft's pages alone.
-    let layout = layout_of("1x208K-nvfp4kv", &NVFP4_KV);
+    let layout = layout_of("1x208K-nvfp4kv", &NVFP4_KV_208K);
     let segments = layout.group_zero_segments().unwrap();
     let draft: Vec<(i64, i64)> = (0..5).map(|k| (k * page, page / 4)).collect();
     assert_eq!(segments[layout.groups.len() - 1], draft);

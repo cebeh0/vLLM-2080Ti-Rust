@@ -7,8 +7,7 @@
 //! prompts in the run's order on fresh pools. On the FP8-KV route
 //! (`p2-tape`, one pool of 668 blocks, the run's count) the prompts cover a
 //! short prompt, one of two attention blocks, three prefill chunks and
-//! sixteen; on the NVFP4-KV route (`p3-tape-nvfp4kv`, compact pools,
-//! chunks of 2048) two, five and thirty-two chunks. The tokens must equal
+//! sixteen. The tokens must equal
 //! the server's, and so must the served top logprobs within the QSA
 //! indexer budget (deviation A6).
 
@@ -24,14 +23,14 @@ use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::kv_cache::{GroupPool, GroupRole, KvLayout, MixerPlacement};
 use vllm_runner::parity::FinishReason;
 use vllm_runner::rank::RankSetup;
-use vllm_runner::route::{FP8_KV, NVFP4_KV};
+use vllm_runner::route::FP8_KV;
 use vllm_runner::runner::{GenerateRequest, Generation};
 use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 
 use support::{
-    route_files, served, Served, TapeRoute, DEVICES, FP8_TAPE, INT4_TAPE, NUM_LOGPROBS, NVFP4_TAPE,
-    WORLD,
+    route_files, served, Served, TapeRoute, DEVICES, FP8_TAPE, INT4_TAPE, NUM_LOGPROBS,
+    NVFP4_KV_208K, WORLD,
 };
 
 const PROMPTS: [&str; 4] = [
@@ -101,7 +100,7 @@ fn layout_matches_the_tape_run() {
     }
 }
 
-/// The compact plan of the NVFP4-KV route, from the reference's server log
+/// The compact plan with NVFP4 KV, from the reference's server log
 /// of capture `c5-nvfp4kv`: "Compact QSA KV backing: 810489728 bytes; page
 /// bytes [6488064 x 5, 1081344, 11200, 7434240]; group block counts (2, 2,
 /// 2, 2, 2, 2, 2, 100)".
@@ -111,7 +110,7 @@ fn compact_layout_matches_the_nvfp4_server_log() {
     let config = ModelConfig::from_checkpoint(&common::model_dir()).unwrap();
     for rank in 0..WORLD {
         let tp = TpRank::new(rank, WORLD).unwrap();
-        let layout = KvLayout::new(&config, tp, &NVFP4_KV.kv_settings()).unwrap();
+        let layout = KvLayout::new(&config, tp, &NVFP4_KV_208K.kv_settings()).unwrap();
         // The block size still comes from the fp8 row of the platform.
         assert_eq!(layout.block_size, 2112);
         let qwen4 = layout.qwen4().unwrap();
@@ -126,7 +125,7 @@ fn compact_layout_matches_the_nvfp4_server_log() {
             layout.group_bytes,
             [6_488_064, 6_488_064, 6_488_064, 6_488_064, 6_488_064, 1_081_344, 11_200, 7_434_240]
         );
-        let pools = layout.pools(NVFP4_KV.kv_plan).unwrap();
+        let pools = layout.pools(NVFP4_KV_208K.kv_plan).unwrap();
         let blocks: Vec<usize> = pools.iter().map(|p| p.blocks).collect();
         assert_eq!(blocks, [2, 2, 2, 2, 2, 2, 2, 100]);
         let end = pools
@@ -199,15 +198,6 @@ fn runner_reproduces_the_tape_run() {
     reproduce(
         "runner_reproduces_the_tape_run",
         FP8_TAPE,
-        Reference::Deterministic,
-    );
-}
-
-#[test]
-fn runner_reproduces_the_nvfp4_tape_run() {
-    reproduce(
-        "runner_reproduces_the_nvfp4_tape_run",
-        NVFP4_TAPE,
         Reference::Deterministic,
     );
 }

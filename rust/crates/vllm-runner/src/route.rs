@@ -150,43 +150,28 @@ pub const FP8_KV_1X: Route = Route {
     ..FP8_KV
 };
 
-/// `qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image` on
-/// 2 x 2080 Ti: `KV_CACHE_DTYPE=nvfp4`, for which `docker_runtime.sh` sets
-/// `VLLM_QWEN4_NVFP4_KV=1`, `VLLM_QWEN_AUDIT_COMPACT_KV=1` and
-/// `VLLM_USE_FLASHINFER_SAMPLER=0`. The launcher of the reference admits
-/// this route only in mode `fast` with DFlash2; the parity copy lifts that
-/// for mode `safe` (`rust/parity/allow_nvfp4kv_safe.sh`).
-pub const NVFP4_KV: Route = Route {
-    name: "nvfp4kv",
+/// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image`: NVFP4
+/// KV over the whole context. For `KV_CACHE_DTYPE=nvfp4` `docker_runtime.sh`
+/// sets `VLLM_QWEN4_NVFP4_KV=1`, `VLLM_QWEN_AUDIT_COMPACT_KV=1` and
+/// `VLLM_USE_FLASHINFER_SAMPLER=0`. Prefix caching runs in mode `align`, which
+/// weicj's launcher turns on with NVFP4 KV since v0.3.8 (the release the
+/// profile came with); up to that release it admits NVFP4 KV only in mode
+/// `fast` with DFlash2.
+pub const NVFP4_KV_1X: Route = Route {
+    name: "nvfp4kv1x",
     family: ModelFamily::Qwen4,
     kv_cache_dtype: KvCacheDtype::Nvfp4,
-    kv_plan: KvPlan::Compact {
-        spare_states: false,
-    },
-    max_model_len: 208_896,
-    max_num_batched_tokens: 2048,
+    kv_plan: KvPlan::Compact { spare_states: true },
+    max_model_len: 1_048_576,
+    max_num_batched_tokens: 4096,
     flashinfer_sampler: false,
     max_num_seqs: 1,
-    prefix_caching: false,
-    paced_prefills: false,
+    prefix_caching: true,
+    paced_prefills: true,
     full_graphs: false,
     broken_graphs: false,
     sm75_tuning: false,
     ngram_rows: NgramRows::File,
-};
-
-/// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image`: NVFP4
-/// KV over the whole context, with the settings of [`NVFP4_KV`] but larger
-/// steps and prefix caching in mode `align`, which weicj's launcher turns on
-/// with NVFP4 KV since v0.3.8 (the release the profile came with).
-pub const NVFP4_KV_1X: Route = Route {
-    name: "nvfp4kv1x",
-    kv_plan: KvPlan::Compact { spare_states: true },
-    max_model_len: 1_048_576,
-    max_num_batched_tokens: 4096,
-    prefix_caching: true,
-    paced_prefills: true,
-    ..NVFP4_KV
 };
 
 /// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image`: as
@@ -327,9 +312,8 @@ pub const MUSE_INT4: Route = Route {
     ..MUSE
 };
 
-pub const ROUTES: [Route; 12] = [
+pub const ROUTES: [Route; 11] = [
     FP8_KV,
-    NVFP4_KV,
     INT4,
     FP8_KV_4X,
     FP8_KV_3X,
@@ -448,7 +432,6 @@ mod tests {
     #[test]
     fn routes_are_found_by_their_parity_name() {
         assert_eq!(Route::named("fp8kv").unwrap(), FP8_KV);
-        assert_eq!(Route::named("nvfp4kv").unwrap(), NVFP4_KV);
         assert_eq!(Route::named("nvfp4kv1x").unwrap(), NVFP4_KV_1X);
         assert_eq!(Route::named("nvfp4kv2x").unwrap(), NVFP4_KV_2X);
         assert_eq!(Route::named("fp8kv1x").unwrap(), FP8_KV_1X);
@@ -488,7 +471,7 @@ mod tests {
             // The combinations with a recipe: every mode with FP8 KV, `safe`
             // and `fast` with NVFP4 KV.
             assert!(INT4_ALIGN.in_mode(mode, true).is_ok());
-            for route in [NVFP4_KV, NVFP4_KV_1X, NVFP4_KV_2X] {
+            for route in [NVFP4_KV_1X, NVFP4_KV_2X] {
                 assert_eq!(route.in_mode(mode, true).is_ok(), mode == Mode::Fast);
             }
             // The reference's launcher starts Muse alike in these modes.

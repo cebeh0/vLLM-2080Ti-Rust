@@ -21,9 +21,10 @@ use vllm_loader::SafetensorsFile;
 use vllm_model::model::{EMBED_TOKENS, LOGITS_PROCESSOR, TEXT_MODEL};
 use vllm_model::muse::model::{MUSE_LOGITS_PROCESSOR, MUSE_TEXT_MODEL};
 use vllm_model::{ops, NewKernels};
+use vllm_runner::kv_cache::KvPlan;
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::{
-    Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, MUSE, MUSE_INT4, NVFP4_KV,
+    Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, MUSE, MUSE_INT4, NVFP4_KV_1X,
 };
 
 use vllm_sys::{DType, Error, Result, Tensor};
@@ -54,10 +55,25 @@ pub const FP8_TAPE: TapeRoute = TapeRoute {
     tape: common::P2_TAPE,
 };
 
-/// `RUSTPORT_ROUTE=nvfp4kv run_tape.sh p3-tape-nvfp4kv` (Phase 3, block 9).
-pub const NVFP4_TAPE: TapeRoute = TapeRoute {
-    route: NVFP4_KV,
-    tape: "p3-tape-nvfp4kv",
+/// What the older recordings with NVFP4 KV ran: a profile for 208,896 tokens,
+/// with smaller steps and without prefix caching. The port has no kernels for
+/// its block table.
+pub const NVFP4_KV_208K: Route = Route {
+    kv_plan: KvPlan::Compact {
+        spare_states: false,
+    },
+    max_model_len: 208_896,
+    max_num_batched_tokens: 2048,
+    prefix_caching: false,
+    paced_prefills: false,
+    ..NVFP4_KV_1X
+};
+
+/// The same with the wider block table of the route whose kernels it runs,
+/// which changes no result.
+pub const TAPED_NVFP4_KV: Route = Route {
+    max_model_len: NVFP4_KV_1X.max_model_len,
+    ..NVFP4_KV_208K
 };
 
 /// `RUSTPORT_ROUTE=int4 run_tape.sh p3-tape-int4` (Phase 3, block 10).
@@ -83,6 +99,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
         (FP8_KV_3X.name, "fp8kv3x"),
         (FP8_KV_2X.name, "fp8kv2x"),
         (FP8_KV_1X.name, "fp8kv1x"),
+        (NVFP4_KV_1X.name, "nvfp4kv1x"),
     ];
     if let Some((_, kernels)) = multi.iter().find(|(name, _)| *name == route.name) {
         let aot = common::kernels(kernels);
@@ -108,16 +125,6 @@ pub fn route_files(route: &Route) -> RouteFiles {
         let aot = common::kernels("museint4");
         return RouteFiles {
             model_dir: common::MUSE_INT4.model_dir(),
-            triton_aot: aot.join("triton"),
-            humming_aot: aot.join("humming"),
-            new_kernels: NewKernels::NONE,
-            kv_scales: None,
-        };
-    }
-    if route.name == NVFP4_KV.name {
-        let aot = common::kernels("nvfp4kv");
-        return RouteFiles {
-            model_dir: common::model_dir(),
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
             new_kernels: NewKernels::NONE,

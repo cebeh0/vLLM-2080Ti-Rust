@@ -24,7 +24,7 @@
 //! the same arguments.
 //!
 //! Usage: rustport-parity --requests REF.jsonl --out OUT.jsonl
-//!            [--route fp8kv|nvfp4kv|int4] [--model-dir DIR] [--triton-aot DIR]
+//!            [--route fp8kv|int4] [--model-dir DIR] [--triton-aot DIR]
 //!            [--humming-aot DIR] [--devices 0,1] [--num-blocks N]
 //!            [--only ID,...] [--record]
 //!
@@ -65,7 +65,7 @@ struct Args {
 }
 
 const USAGE: &str = "usage: rustport-parity --requests REF.jsonl --out OUT.jsonl \
-[--route fp8kv|nvfp4kv|int4] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
+[--route fp8kv|int4] [--model-dir DIR] [--triton-aot DIR] [--humming-aot DIR] \
 [--devices 0,1] [--num-blocks N] [--only ID,...] [--record]";
 
 fn parse_args() -> Result<Args> {

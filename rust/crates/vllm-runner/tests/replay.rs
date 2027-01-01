@@ -10,8 +10,8 @@
 //! top-20 logprobs bit for bit.
 //!
 //! The test runs a tape run's first three prompts, in the run's order, on
-//! fresh pools, for the FP8-KV route (`p2-tape`) and the NVFP4-KV route
-//! (`p3-tape-nvfp4kv`). Each was recorded from its first step. Not for the
+//! fresh pools, for the FP8-KV route (`p2-tape`). Each was recorded from its
+//! first step. Not for the
 //! INT4 route: its reference differs from itself already below the budget
 //! (the routed experts, `tests/modules.rs`), which the recorded selections
 //! do not fix.
@@ -38,7 +38,7 @@ use vllm_sys::Error;
 
 use support::{
     replay_next, route_files, served, Served, TapeRoute, DEVICES, FP8_TAPE, NUM_LOGPROBS,
-    NVFP4_TAPE, TOPK_DUMP, WORLD,
+    TOPK_DUMP, WORLD,
 };
 
 const PROMPTS: [&str; 3] = ["short-sky-blue", "medium-04", "raw-repeat-9k"];
@@ -66,14 +66,6 @@ fn runner_reproduces_the_tape_run_with_its_block_selections() {
     replay(
         "runner_reproduces_the_tape_run_with_its_block_selections",
         FP8_TAPE,
-    );
-}
-
-#[test]
-fn runner_reproduces_the_nvfp4_tape_run_with_its_block_selections() {
-    replay(
-        "runner_reproduces_the_nvfp4_tape_run_with_its_block_selections",
-        NVFP4_TAPE,
     );
 }
 

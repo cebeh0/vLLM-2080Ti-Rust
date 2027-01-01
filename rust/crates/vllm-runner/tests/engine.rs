@@ -73,7 +73,7 @@ use vllm_runner::kv_cache::{KvLayout, KvPlan, KvSettings};
 use vllm_runner::plan::RankMessage;
 use vllm_runner::rank::{DraftSetup, KvBlockCount, KvSizing, RankSetup, DFLASH_DRAFTS};
 use vllm_runner::route::{
-    Mode, PrefillPace, Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV,
+    Mode, PrefillPace, Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X,
 };
 use vllm_runner::runner::{
     profile_request_lens, profile_run_blocks, PromptLogprobs, RunnerConfig, SampledRow, StepPlan,
@@ -88,7 +88,7 @@ use vllm_text::{OutputParams, OutputProcessor, Tokenizer};
 /// (`profiles/qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-*.env`).
 const GPU_UTIL: f64 = 0.95;
 
-use support::{route_files, DEVICES, WORLD};
+use support::{route_files, DEVICES, NVFP4_KV_208K, WORLD};
 
 /// The runner route of a golden route, and whether it caches prefixes.
 fn route_of(name: &str) -> (Route, bool) {
@@ -98,7 +98,7 @@ fn route_of(name: &str) -> (Route, bool) {
         "3x300K" => (FP8_KV_3X, true),
         "2x524K" => (FP8_KV_2X, true),
         "1x1M" => (FP8_KV_1X, true),
-        "1x208K-nvfp4kv" => (NVFP4_KV, false),
+        "1x208K-nvfp4kv" => (NVFP4_KV_208K, false),
         other => panic!("no runner route for {other}"),
     }
 }

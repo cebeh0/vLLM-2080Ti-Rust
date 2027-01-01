@@ -280,7 +280,7 @@ impl<'m, 'w> Images<'m, 'w> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::route::{FP8_KV, FP8_KV_4X, NVFP4_KV};
+    use crate::route::{Route, FP8_KV, FP8_KV_4X};
 
     #[test]
     fn the_profile_embeds_as_many_images_as_a_step_may() {
@@ -291,16 +291,22 @@ mod tests {
             profiled: true,
         };
         let count = |settings: ImageSettings, route| settings.profile(route).unwrap().len();
+        // Smaller steps and a shorter context than any route of Qwen4 has
+        let small = Route {
+            max_num_batched_tokens: 2048,
+            max_model_len: 208_896,
+            ..FP8_KV
+        };
         // As the reference logged it for the launcher's limits
         assert_eq!(count(settings(64, 1024), &FP8_KV), 4);
-        assert_eq!(count(settings(4, 1024), &NVFP4_KV), 2);
+        assert_eq!(count(settings(4, 1024), &small), 2);
         // Fewer than fit into the budget, for one request and for four
         assert_eq!(count(settings(1, 1024), &FP8_KV), 1);
         assert_eq!(count(settings(1, 512), &FP8_KV_4X), 4);
         // Images that are larger than the budget, or than the context
         assert_eq!(count(settings(64, 16_384), &FP8_KV), 1);
         assert_eq!(settings(64, 16_384).encoder_budget(4096), 16_384);
-        assert_eq!(count(settings(64, 1 << 20), &NVFP4_KV), 1);
+        assert_eq!(count(settings(64, 1 << 20), &small), 1);
         assert_eq!(settings(64, 1024).encoder_budget(4096), 4096);
         assert!(settings(0, 1024).profile(&FP8_KV).is_err());
         assert!(settings(1, 0).profile(&FP8_KV).is_err());

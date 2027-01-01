@@ -74,15 +74,9 @@ impl Settings {
                 (self.kv_scales.as_deref()).map_or("none".into(), |file| last(file).to_string()),
             ),
             ("KV page layout", family.kv_page_layout().into()),
-            (
-                "Prefix cache",
-                on(route.prefix_caching, "enabled", "disabled"),
-            ),
+            ("Prefix cache", "enabled".into()),
             ("PLE placement", self.placement().to_owned()),
-            (
-                "Mamba cache mode",
-                on(route.prefix_caching, "align", "auto"),
-            ),
+            ("Mamba cache mode", "align".into()),
             ("Context tokens", route.max_model_len.to_string()),
             ("GPU util", self.gpu_util.clone()),
             ("Max batched tokens", route.max_batched_tokens.to_string()),

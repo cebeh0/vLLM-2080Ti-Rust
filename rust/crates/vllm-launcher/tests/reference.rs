@@ -91,7 +91,6 @@ const STRICTER_QWEN4: &[(&str, &str)] = &[
     ),
     ("set/1x/MODEL_VARIANT/", "MODEL_VARIANT"),
     ("set/4x/MODEL_VARIANT/", "MODEL_VARIANT"),
-    ("set/kv/MODEL_VARIANT/", "MODEL_VARIANT"),
     ("export/MODEL_VARIANT/", "MODEL_VARIANT"),
     // Values no server starts with, or that mean something else than they say.
     (
@@ -109,9 +108,6 @@ const STRICTER_QWEN4: &[(&str, &str)] = &[
     // The configuration the routes have anyway.
     ("set/*/ADDITIONAL_CONFIG_JSON/", "ADDITIONAL_CONFIG_JSON={"),
     ("export/ADDITIONAL_CONFIG_JSON/", "ADDITIONAL_CONFIG_JSON={"),
-    // With NVFP4 KV the reference overwrites these.
-    ("set/kv/MM_PROCESSOR_KWARGS/", "MM_PROCESSOR_KWARGS="),
-    ("set/kv/SKIP_MM_PROFILING/", "SKIP_MM_PROFILING="),
     // Checkpoints the server fails with later.
     ("model/", "MODEL_DIR="),
     ("draft/", "SPECULATIVE_MODEL="),
@@ -480,14 +476,12 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
         _ => {}
     }
     let nvfp4_kv = env.remove("VLLM_QWEN4_NVFP4_KV").is_some();
-    let caches = !flags.contains_key("--no-enable-prefix-caching");
-    if !caches {
-        fixed.push(("--no-enable-prefix-caching", ""));
-    } else {
-        fixed.push(("--enable-prefix-caching", ""));
-        if !is_muse {
-            fixed.push(("--mamba-cache-mode", "align"));
-        }
+    if flags.contains_key("--no-enable-prefix-caching") {
+        return Err("no prefix caching".into());
+    }
+    fixed.push(("--enable-prefix-caching", ""));
+    if !is_muse {
+        fixed.push(("--mamba-cache-mode", "align"));
     }
     let mut take = |flag: &str| flags.remove(flag);
     for (flag, wanted) in fixed {
@@ -526,7 +520,6 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
         ];
         own.iter().eq(route.iter().flatten())
             && route_of.has_nvfp4_kv() == nvfp4_kv
-            && route_of.prefix_caching == caches
             && route_of.family == family
     };
     let route = ROUTES.iter().find(is_it).ok_or(format!("{route:?}"))?;
@@ -854,6 +847,7 @@ fn replay(run: &str, own: &[(&str, &str)]) {
     };
     let sets: Value = serde_json::from_str(&read(run, "cards.json")).unwrap();
     let (mut same, mut refused, mut stricter, mut its_own) = (0, 0, 0, 0);
+    let mut other_cards = 0;
     let mut used = BTreeSet::new();
     let mut wrong = Vec::new();
     let cases = read(run, "cases.jsonl");
@@ -874,6 +868,13 @@ fn replay(run: &str, own: &[(&str, &str)]) {
     assert_eq!(ports.len(), cases.len());
     for (case, port) in cases.iter().zip(ports) {
         let name = text(&case["name"]);
+        // The port has no profiles for T10 cards.
+        let is_t10 = says_what(case, "PROFILE").is_some_and(|profile| profile.contains("T10/"));
+        let no_route = |problem: &String| problem.contains("no kernels for this");
+        if is_t10 && (port.as_ref()).is_err_and(|problems| problems.iter().any(no_route)) {
+            other_cards += 1;
+            continue;
+        }
         let tuned = TUNED_ALL_THE_SAME.contains(&name);
         let reference = match case["exit"].as_i64() {
             // Its `safe` is another thing: an FP16 KV cache and no drafts.
@@ -1020,7 +1021,8 @@ fn replay(run: &str, own: &[(&str, &str)]) {
         }
     }
     println!(
-        "{same} the same, {refused} refused by both, {stricter} by the port only, {its_own} safe"
+        "{same} the same, {refused} refused by both, {stricter} by the port only, {its_own} safe, \
+         {other_cards} for other cards"
     );
     for (at, (pattern, _)) in stricter_than.iter().enumerate() {
         if !used.contains(&at) {
@@ -1424,9 +1426,7 @@ fn profiles() {
             }
         }
         // The recordings are of a release without the two of 2 x 22 GB.
-        let later = |route: &&Route| {
-            count == 76 && route.name.starts_with("nvfp4kv") && route.prefix_caching
-        };
+        let later = |route: &&Route| count == 76 && route.name.starts_with("nvfp4kv");
         let wanted = of(family).filter(|route| !later(route)).count();
         assert_eq!(found.len(), wanted, "{found:?}");
     }
@@ -1586,7 +1586,7 @@ fn routes() {
         assert_eq!(server.max_model_len, route.max_model_len);
         assert_eq!(server.max_num_batched_tokens, route.max_batched_tokens);
         assert_eq!(server.max_num_seqs, route.max_num_seqs);
-        assert_eq!(server.prefix_caching, route.prefix_caching);
+        assert!(server.prefix_caching);
         let kv = format!("{:?}", server.kv_cache_dtype).to_lowercase();
         assert_eq!(kv, route.kv_cache_dtype);
     }

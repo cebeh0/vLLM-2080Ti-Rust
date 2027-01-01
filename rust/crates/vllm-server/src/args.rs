@@ -32,8 +32,8 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
     [--engram-config JSON] [--disable-log-stats] [--allow-tight-kv] [--disable-dashboard]
     [--new-kernels all|none|NAME,...] [--fp16-sums]
-ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, nvfp4kv1x, nvfp4kv2x, int4align, nvfp4kv, muse
-or museint4, set up as the launcher does; fp8kv and int4 are fp8kv1x and int4align without
+ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, nvfp4kv1x, nvfp4kv2x, int4align, muse or
+museint4, set up as the launcher does; fp8kv and int4 are fp8kv1x and int4align without
 prefix caching.
 The mode is MODE of the launcher, safe by default; the others need a speculative config.
 The speculative config is the launcher's for DFlash2, {\"method\":\"dflash\",\"model\":DIR,
@@ -803,10 +803,10 @@ mod tests {
         }
         // Without a recipe the server ends here, not at the first kernel.
         for mode in ["normal", "aggressive"] {
-            let line = format!("{DIRS} --route nvfp4kv --mode {mode} {draft}");
+            let line = format!("{DIRS} --route nvfp4kv1x --mode {mode} {draft}");
             let refused = parse(&line, &[]).unwrap_err();
             assert!(
-                refused.starts_with("route nvfp4kv: no kernels"),
+                refused.starts_with("route nvfp4kv1x: no kernels"),
                 "{refused}"
             );
         }
@@ -887,7 +887,7 @@ mod tests {
         assert_eq!(files.triton_aot, PathBuf::from("/k/fp8kv3x/triton"));
         assert_eq!(files.humming_aot, PathBuf::from("/k/fp8kv3x/humming"));
         // A directory for one of the two goes before it, given either way.
-        let files = parse("--route nvfp4kv --triton-aot /t", &env)
+        let files = parse("--route nvfp4kv1x --triton-aot /t", &env)
             .unwrap()
             .files;
         assert_eq!(files.triton_aot, PathBuf::from("/t"));

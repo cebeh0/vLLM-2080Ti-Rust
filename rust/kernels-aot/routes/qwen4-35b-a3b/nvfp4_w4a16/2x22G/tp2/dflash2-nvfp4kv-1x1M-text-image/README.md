@@ -43,15 +43,9 @@ The longest prompt has 1 048 536 tokens.
     `fast`. That one does not have two kernels: `qsa_nvfp4._store_nvfp4` and
     `qsa_nvfp4._unpack_rows`, which unpacks the NVFP4 rows in the SM75 short
     prefill.
-  - 271 also belong to the route `dflash2-nvfp4kv-1x208K-text-image` in `fast`.
-    Different are the width of the block table, 456 instead of 91 columns, and
-    five kernels that only prefix caching needs: they align, copy and store the
-    states of the recurrent layers (`v1/worker/mamba_utils.py`,
-    `_mamba_align_block_table_kernel`). The other route has it turned off.
   - With the N-gram table on disk (`PLE_PLACEMENT=ssd`) the server needs one
     kernel less, `_lookup_ple_embedding_from_pinned_kernel`, and none more.
-- `triton/rules.json`: values for seven kernels, with source location: those of
-  the route `dflash2-nvfp4kv-1x208K-text-image` without the one for `safe`.
+- `triton/rules.json`: values for seven kernels, with source location.
 - `humming/`: the same 25 Humming kernels as in the FP8 KV route (same hashes
   and cubins), and the same MoE tables.
 

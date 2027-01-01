@@ -5,11 +5,9 @@
 //! Every module output of a route against its tape run, bit for bit: the
 //! runner generates the dumped prompt (short-sky-blue, a prefill and three
 //! decode steps) on the route's pools, and each step's outputs must equal
-//! the step's dumps. This is the FP8-KV route's
-//! `text_model_matches_reference_on_both_ranks` (`vllm-model/tests/model.rs`)
-//! through the runner, for
-//! - the NVFP4-KV route (`p3-tape-nvfp4kv`), whose compact KV layout the
-//!   NVFP4 store and attention read: the QSA layers' main K/V in nvfp4;
+//! the step's dumps. This is `text_model_matches_reference_on_both_ranks`
+//! (`vllm-model/tests/model.rs`) through the runner, for
+//! - the FP8-KV route (`p2-tape`);
 //! - the INT4 route (`p3-tape-int4`): the INT4 W4A16 checkpoint, whose
 //!   token-mixer projections and routed experts run the Humming INT4 GEMMs.
 //!
@@ -48,9 +46,7 @@ use vllm_sys::dist::{run_ranks, test_args};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{DType, Error, Tensor};
 
-use support::{
-    route_files, served, TapeRoute, DEVICES, INT4_TAPE, NUM_LOGPROBS, NVFP4_TAPE, WORLD,
-};
+use support::{route_files, served, TapeRoute, DEVICES, FP8_TAPE, INT4_TAPE, NUM_LOGPROBS, WORLD};
 
 const PROMPT: &str = "short-sky-blue";
 /// Dumps no module output is compared with: the recorded QSA block
@@ -80,12 +76,8 @@ enum Inputs {
 type Observed = Rc<RefCell<Vec<(String, Vec<Tensor>)>>>;
 
 #[test]
-fn runner_modules_match_the_nvfp4_tape() {
-    modules_match(
-        "runner_modules_match_the_nvfp4_tape",
-        NVFP4_TAPE,
-        Inputs::Own,
-    );
+fn runner_modules_match_the_fp8_tape() {
+    modules_match("runner_modules_match_the_fp8_tape", FP8_TAPE, Inputs::Own);
 }
 
 #[test]

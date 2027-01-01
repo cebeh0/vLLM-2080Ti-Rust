@@ -30,9 +30,6 @@ pub struct Route {
     pub max_model_len: i64,
     pub max_batched_tokens: i64,
     pub max_num_seqs: usize,
-    /// As the reference's launcher sets it: with NVFP4 KV off in v0.3.5-post8,
-    /// on in v0.3.8, which brought the profiles for 2 x 22 GB.
-    pub prefix_caching: bool,
     /// Where it was found not to start with drafts, for the guided start.
     pub limits: &'static str,
 }
@@ -48,7 +45,6 @@ const FP8_KV_1X: Route = Route {
     max_model_len: 1_048_576,
     max_batched_tokens: 4096,
     max_num_seqs: 1,
-    prefix_caching: true,
     limits: "",
 };
 
@@ -69,7 +65,7 @@ const MUSE: Route = Route {
     ..FP8_KV_1X
 };
 
-pub const ROUTES: [Route; 10] = [
+pub const ROUTES: [Route; 9] = [
     FP8_KV_1X,
     Route {
         name: "fp8kv2x",
@@ -108,15 +104,6 @@ pub const ROUTES: [Route; 10] = [
         model_variant: "w4a16",
         quantization: "compressed-tensors",
         max_model_len: 420_000,
-        ..FP8_KV_1X
-    },
-    Route {
-        name: "nvfp4kv",
-        profile: "qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image.env",
-        kv_cache_dtype: "nvfp4",
-        max_model_len: 208_896,
-        max_batched_tokens: 2048,
-        prefix_caching: false,
         ..FP8_KV_1X
     },
     MUSE,

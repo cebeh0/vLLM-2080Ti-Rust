@@ -6,10 +6,6 @@
 # kernels-aot/capture/capture.sh (not run). RUSTPORT_ROUTE picks one:
 #   fp8kv    2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image
 #            (the default; Phase 2)
-#   nvfp4kv  2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image
-#            (Phase 3, building block 9). The reference launcher accepts NVFP4
-#            KV only in mode fast with DFlash2 n=7; the parity copy skips that
-#            check when RUSTPORT_ALLOW_NVFP4_KV_SAFE=1 (allow_nvfp4kv_safe.sh).
 #   int4     2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image
 #            (Phase 3, building block 10), INT4 W4A16 weights. The model
 #            folder Qwen4-35B-A3B-W4A16-AutoRound-parity holds hard links to
@@ -119,12 +115,6 @@ select_route() {
       esac
       PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-$size-text-image.env
       PARITY_PREFIX_SETS=()
-      ;;
-    nvfp4kv)
-      PROFILE=2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image.env
-      [[ $RELEASE != 0.3.5-post8 ]] || grep -q RUSTPORT_ALLOW_NVFP4_KV_SAFE "$fork/launcher.sh" ||
-        { echo "$fork lacks the NVFP4-KV opt-in (allow_nvfp4kv_safe.sh)" >&2; return 1; }
-      export RUSTPORT_ALLOW_NVFP4_KV_SAFE=1
       ;;
     nvfp4kv1x | nvfp4kv2x)
       local size=1x1M dir=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2

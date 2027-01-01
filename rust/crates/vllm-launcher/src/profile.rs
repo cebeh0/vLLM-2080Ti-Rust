@@ -16,7 +16,7 @@ use crate::keys;
 /// releases; scripts still use the old names. Since v0.3.8 the reference sorts
 /// its profiles by model and no longer by cards
 /// (`translate_legacy_profile_relative`).
-const RENAMED: [(&str, &str); 9] = [
+const RENAMED: [(&str, &str); 8] = [
     (
         "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x500K-text-image",
         "2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image",
@@ -48,10 +48,6 @@ const RENAMED: [(&str, &str); 9] = [
     (
         "2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image",
         "qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image",
-    ),
-    (
-        "2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image",
-        "qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image",
     ),
 ];
 

@@ -20,7 +20,7 @@
 //!   has requests inside their prompts (whose anchor is a prompt token) and
 //!   one of 9,000 tokens, whose first blocks the window leaves.
 //! - `p6-b6-tape-1x`, `p6-b6-tape-nvfp4kv`: one request at a time with the
-//!   kernels of routes fp8kv1x and nvfp4kv, the latter with a pool per KV
+//!   kernels of routes fp8kv1x and nvfp4kv1x, the latter with a pool per KV
 //!   group; steps inside a prompt ask for no drafts and store the context
 //!   only.
 //!
@@ -53,14 +53,14 @@ use vllm_model::weights::WeightLoader;
 use vllm_model::{ops, ModelConfig, ModelFamily, Runtime, TpRank};
 use vllm_runner::kv_cache::{DraftKv, KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
 use vllm_runner::route::{
-    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, MUSE_INT4, NVFP4_KV,
+    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, MUSE_INT4,
 };
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, load_sm75_muse, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, Device, Result, Tensor};
 
 use support::draft::DraftDumps;
-use support::{route_files, DEVICES, WORLD};
+use support::{route_files, DEVICES, TAPED_NVFP4_KV, WORLD};
 
 /// `num_speculative_tokens` of the launcher's DFlash2 routes.
 const NUM_SPEC: i64 = 7;
@@ -100,10 +100,8 @@ const ALONE: DraftTape = DraftTape {
 
 const ALONE_NVFP4: DraftTape = DraftTape {
     tape: "p6-b6-tape-nvfp4kv",
-    route: NVFP4_KV,
-    plan: KvPlan::Compact {
-        spare_states: false,
-    },
+    route: TAPED_NVFP4_KV,
+    plan: TAPED_NVFP4_KV.kv_plan,
     max_num_reqs: 1,
     scenarios: &["draft-alone"],
     without_drafts: 2,

@@ -272,12 +272,9 @@ mod tests {
         assert!(screen.contains("other: not a checkpoint"), "{screen}");
         assert!(screen.contains("nvfp4: not a DFlash2"), "{screen}");
         // INT4 needs another checkpoint.
-        assert!(
-            screen.contains("7) qwen4-35b-a3b/nvfp4_w4a16/2x16G"),
-            "{screen}"
-        );
+        assert!(screen.contains("6) qwen4-35b-a3b/nvfp4"), "{screen}");
         assert!(!screen.contains("int4"), "{screen}");
-        assert!(!screen.contains("8) "), "{screen}");
+        assert!(!screen.contains("7) "), "{screen}");
         assert!(screen.contains("not on 2 x 2080 Ti"), "{screen}");
     }
 
