@@ -897,7 +897,7 @@ impl Values<'_> {
     }
 
     /// The mode `safe` stands for `SAFETY_DIAGNOSTICS=1`, too, and that one
-    /// overrides [`MODE_FIELDS`] (`mode_enforce_safe_runtime`).
+    /// overrides [`MODE_FIELDS`] (`apply_runtime_policy_safe`).
     fn is_safe_anyway(&self) -> bool {
         matches!(self.text("MODE"), Some("safe" | "stable"))
             && self.text("SAFETY_DIAGNOSTICS").is_none()

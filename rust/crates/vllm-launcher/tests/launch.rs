@@ -8,8 +8,8 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, TcpListener};
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -72,8 +72,15 @@ impl Machine {
             fs::write(file, text).unwrap();
         };
         let port = free_port().to_string();
-        write("docker", DOCKER);
-        fs::set_permissions(top.join("docker"), fs::Permissions::from_mode(0o755)).unwrap();
+        // Another process writes the program. If this one did, a program that
+        // another test starts at that moment would inherit the open file, and
+        // the system refuses to run a file that is open for writing.
+        write("docker.sh", DOCKER);
+        let installed = Command::new("install")
+            .args(["-m", "755"])
+            .args([top.join("docker.sh"), top.join("docker")])
+            .status();
+        assert!(installed.unwrap().success());
         write("port", &port);
         write("said", "loading\nexpandable segments on\n");
         let config = r#"{"model_type": "qwen4_moe",
@@ -315,7 +322,7 @@ fn ctrl_c_takes_the_container_away() {
             std::thread::sleep(Duration::from_millis(20));
         }
         let pid = std::process::id().to_string();
-        let kill = std::process::Command::new("kill")
+        let kill = Command::new("kill")
             .args(["-INT", &pid])
             .status();
         SIGNALS.fetch_add(u32::from(kill.unwrap().success()), Ordering::SeqCst);
