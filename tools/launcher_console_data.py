@@ -21,6 +21,7 @@ import platform
 import re
 import shlex
 import shutil
+import signal
 import socket
 import statistics
 import subprocess
@@ -30,12 +31,17 @@ import urllib.parse
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any, Iterable, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 try:  # pragma: no cover - import style depends on how the module is loaded
     from .launcher_ui import Line, Segment, Style, Theme, clip_text, display_width, st, wrap_segments, wrap_text
+    from . import launcher_presets as presets
 except ImportError:  # pragma: no cover
     from launcher_ui import Line, Segment, Style, Theme, clip_text, display_width, st, wrap_segments, wrap_text
+    import launcher_presets as presets
+
+PresetStore = presets.PresetStore
+PresetError = presets.PresetError
 
 
 # ---------------------------------------------------------------------------
@@ -167,6 +173,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "home_profile": "Route profile",
         "home_topology": "GPU / DP / TP / PP",
         "home_runtime": "Runtime",
+        "home_runtime_image": "Runtime image",
         "home_summary": "Launch configuration",
         "home_actions": "Actions",
         "home_recent": "Service",
@@ -189,6 +196,37 @@ STRINGS: dict[str, dict[str, str]] = {
         "restart": "Restart",
         "open_chat": "Open chat",
         "open_monitor": "Open monitor",
+        "build_image": "Build image",
+        "build_image_running": "Building image…",
+        "runtime_image_ready": "ready",
+        "runtime_image_missing": "runtime image missing",
+        "runtime_image_missing_short": "missing",
+        "runtime_image_checking": "checking…",
+        "runtime_image_unknown": "not checked",
+        "build_prompt_title": "Build runtime image",
+        "build_prompt_body": "The Docker runtime image {image} is not built yet. Build it now with ./build.sh? This can take several minutes.",
+        "build_prompt_nemo": "NemoChonk support is included (--with-nemochonk).",
+        "build_now": "Build image",
+        "build_later": "Later",
+        "build_modal_title": "Building runtime image",
+        "build_modal_running": "Running ./build.sh …",
+        "build_modal_done": "Build finished",
+        "build_modal_failed": "Build failed",
+        "build_cancelled": "Build cancelled",
+        "build_cancelling": "Cancelling build…",
+        "build_cancelling_status": "Stopping the build process…",
+        "build_cancelled_hint": "The image was not built. Adjust the environment and try again.",
+        "build_done_hint": "The runtime image is ready.",
+        "build_failed_hint": "Check the build log below, then retry or adjust the environment.",
+        "build_started": "Building runtime image in the background",
+        "build_done_toast": "Runtime image built successfully",
+        "build_failed_toast": "Runtime image build failed",
+        "build_cancelled_toast": "Runtime image build cancelled",
+        "build_no_script": "build.sh was not found in the repository root",
+        "build_cancel": "Cancel build",
+        "build_hint_cancel": "X cancels build · Esc hides this dialog",
+        "build_retry": "Retry",
+        "build_start_service": "Start service",
         "starting_service": "Starting service…",
         "starting_hint": "Esc hides this dialog; launch continues in the background",
         "starting_hint_cancel": "X cancels startup · Esc hides this dialog",
@@ -266,7 +304,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "setting_edited": "Updated {key}",
         "field_on": "ON",
         "field_off": "OFF",
-        "field_live_metrics": "Live metrics (DISABLE_LOG_STATS=0)",
+        "field_live_metrics": "Live metrics (LIVE_METRICS)",
         "field_auto_match": "Auto-apply matching profile",
         "field_auto_chat": "Open chat after launch",
         "field_thought_lines": "Thought preview lines",
@@ -324,7 +362,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "monitor_resume": "Resume",
         "monitor_recent_empty": "No requests yet — active requests appear here while generating.",
         "monitor_stats_off": "This service was started with --disable-log-stats.",
-        "monitor_stats_off_hint": "Restart it with DISABLE_LOG_STATS=0 to stream live throughput.",
+        "monitor_stats_off_hint": "Restart it with LIVE_METRICS=1 to stream live throughput.",
         "monitor_metrics_error": "Metrics endpoint unavailable: {error}",
         "monitor_log_fallback": "Using vLLM log statistics (metrics endpoint unavailable)",
         "monitor_last_60s": "last 60s",
@@ -424,7 +462,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "help_key_chat": "Chat: Enter edit/send · ←→ move cursor while editing · Ctrl+J newline · Tab switch slot · PgUp/PgDn/↑↓ scroll · Esc leave input, again to parent menu · X stop · C clear",
         "help_key_fold": "Chat blocks: click a Thinking / Code / HTML header, or use [ ] to focus a block and Space/E to toggle it · A / Z expand / collapse all · C clears the focused slot",
         "help_sources": "Data & behaviour",
-        "help_source_monitor": "Monitor/chat speed uses vLLM /metrics (and falls back to vLLM log statistics). Services launched by the console enable DISABLE_LOG_STATS=0 by default.",
+        "help_source_monitor": "Monitor/chat speed uses vLLM /metrics (and falls back to vLLM log statistics). Launcher keeps live metrics (LIVE_METRICS=1) on by default.",
         "help_source_browser": "The model browser is read-only; it only inspects config.json and .gguf files. Launcher remains the single source of truth for startup validation.",
         "help_source_state": "Configuration is saved in the Launcher state file, so classic menu, non-interactive CLI, monitor and this console share the same state.",
         "help_source_lang": "Language, theme, thought preview lines and chat preferences are stored in the console UI state file.",
@@ -604,6 +642,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "home_profile": "路线配置",
         "home_topology": "GPU / DP / TP / PP",
         "home_runtime": "运行参数",
+        "home_runtime_image": "运行时镜像",
         "home_summary": "启动配置摘要",
         "home_actions": "操作",
         "home_recent": "服务状态",
@@ -626,6 +665,37 @@ STRINGS: dict[str, dict[str, str]] = {
         "restart": "重启",
         "open_chat": "打开对话",
         "open_monitor": "打开监控",
+        "build_image": "构建镜像",
+        "build_image_running": "正在构建镜像…",
+        "runtime_image_ready": "已就绪",
+        "runtime_image_missing": "运行时镜像未构建",
+        "runtime_image_missing_short": "未构建",
+        "runtime_image_checking": "检查中…",
+        "runtime_image_unknown": "未检查",
+        "build_prompt_title": "构建运行时镜像",
+        "build_prompt_body": "Docker 运行时镜像 {image} 尚未构建。现在运行 ./build.sh 构建吗？这可能需要几分钟。",
+        "build_prompt_nemo": "包含 NemoChonk 支持（--with-nemochonk）。",
+        "build_now": "构建镜像",
+        "build_later": "稍后",
+        "build_modal_title": "正在构建运行时镜像",
+        "build_modal_running": "正在运行 ./build.sh …",
+        "build_modal_done": "构建完成",
+        "build_modal_failed": "构建失败",
+        "build_cancelled": "已取消构建",
+        "build_cancelling": "正在取消构建…",
+        "build_cancelling_status": "正在停止构建进程…",
+        "build_cancelled_hint": "镜像尚未构建，请检查环境后重试。",
+        "build_done_hint": "运行时镜像已就绪。",
+        "build_failed_hint": "请查看下方构建日志，然后重试或调整环境。",
+        "build_started": "正在后台构建运行时镜像",
+        "build_done_toast": "运行时镜像构建成功",
+        "build_failed_toast": "运行时镜像构建失败",
+        "build_cancelled_toast": "已取消运行时镜像构建",
+        "build_no_script": "仓库根目录缺少 build.sh",
+        "build_cancel": "取消构建",
+        "build_hint_cancel": "按 X 取消构建 · 按 Esc 收起此窗口",
+        "build_retry": "重试",
+        "build_start_service": "启动服务",
         "starting_service": "正在启动服务…",
         "starting_hint": "按 Esc 收起此窗口，启动会在后台继续",
         "starting_hint_cancel": "按 X 取消启动 · 按 Esc 收起此窗口",
@@ -703,7 +773,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "setting_edited": "已更新 {key}",
         "field_on": "开",
         "field_off": "关",
-        "field_live_metrics": "实时指标（DISABLE_LOG_STATS=0）",
+        "field_live_metrics": "实时指标（LIVE_METRICS）",
         "field_auto_match": "自动应用匹配的配置",
         "field_auto_chat": "启动后自动打开对话",
         "field_thought_lines": "思考链默认预览行数",
@@ -761,7 +831,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "monitor_resume": "继续",
         "monitor_recent_empty": "还没有请求 —— 生成中的请求会实时显示在这里。",
         "monitor_stats_off": "该服务以 --disable-log-stats 启动。",
-        "monitor_stats_off_hint": "请用 DISABLE_LOG_STATS=0 重新启动以获取实时吞吐。",
+        "monitor_stats_off_hint": "请用 LIVE_METRICS=1 重新启动以获取实时吞吐。",
         "monitor_metrics_error": "指标端点不可用：{error}",
         "monitor_log_fallback": "当前使用 vLLM 日志统计（指标端点不可用）",
         "monitor_last_60s": "最近 60 秒",
@@ -861,7 +931,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "help_key_chat": "对话：Enter 编辑/发送 · 编辑中 ←→ 移动光标 · Ctrl+J 换行 · Tab 切换窗口 · PgUp/PgDn/↑↓ 滚动 · Esc 退出输入，再按回上一级菜单 · X 停止 · C 清空",
         "help_key_fold": "对话块：点击“思考过程 / 代码 / HTML”标题，或用 [ ] 移动块焦点后按 Space/E 展开或折叠 · A / Z 全部展开/收起 · C 清空当前窗口",
         "help_sources": "数据与行为",
-        "help_source_monitor": "监控与对话速度来自 vLLM /metrics，并在不可用时回退到日志统计；由控制台启动的服务默认开启 DISABLE_LOG_STATS=0。",
+        "help_source_monitor": "监控与对话速度来自 vLLM /metrics，并在不可用时回退到日志统计；Launcher 默认开启实时指标（LIVE_METRICS=1）。",
         "help_source_browser": "模型浏览器只读，仅检查 config.json 与 .gguf 文件；最终启动校验仍由 Launcher 负责。",
         "help_source_state": "配置写入 Launcher 状态文件，因此经典菜单、非交互命令行、监控台和控制台共享同一份状态。",
         "help_source_lang": "语言、主题、思考链预览行数与对话偏好保存在控制台 UI 状态文件中。",
@@ -999,6 +1069,27 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "instances_ram_disk": "Disk KV CPU staging",
         "instances_start_failed": "Instance could not start",
         "instances_need_model": "Select a model before creating another instance",
+        "presets_save": "Save preset",
+        "presets_load": "Load preset",
+        "presets_import": "Import preset",
+        "presets_save_title": "Save instance preset",
+        "presets_name_label": "Preset name",
+        "presets_overwrite_title": "Preset exists",
+        "presets_overwrite_body": "Overwrite preset “{name}”?",
+        "presets_saved": "Preset saved: {name}",
+        "presets_load_title": "Load instance preset",
+        "presets_load_subtitle": "Choose a saved configuration to apply to the active instance",
+        "presets_loaded": "Preset loaded: {name}",
+        "presets_load_restart": "Restart the service to use the loaded preset.",
+        "presets_import_title": "Import instance preset",
+        "presets_import_label": "Preset file path",
+        "presets_import_hint": "Enter the path to a saved instance preset JSON file",
+        "presets_import_missing": "Preset file not found: {path}",
+        "presets_imported": "Preset imported and loaded: {name}",
+        "presets_empty": "No saved instance presets in {path}. Save the current configuration or import a preset file.",
+        "presets_running_confirm_title": "Apply preset to running instance",
+        "presets_running_confirm_body": "Instance “{name}” is running. Apply preset “{preset}” to its configuration? Restart the service to use the new settings.",
+        "presets_manage_hint": "Saved presets are user-owned files under {path}; they are not part of the repository.",
         "cache_title": "JIT cache manager",
         "cache_subtitle": "SHA-keyed bundles with saved launch configs",
         "cache_empty": "No JIT cache bundles found",
@@ -1090,10 +1181,12 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "field_spec_draft_tp": "Draft tensor parallel size",
         "field_spec_disable_padded": "Disable padded drafter batch",
         "field_spec_local_argmax": "Draft local argmax reduction",
+        "field_dflash_prep_seq_lens": "FlashInfer speculative seq_lens prefetch",
         "field_mamba_cache_mode": "Mamba cache mode",
         "field_custom_all_reduce": "Custom all-reduce mode",
         "field_disable_custom_all_reduce": "Disable custom all-reduce",
         "field_disable_hybrid_kv": "Disable hybrid KV manager",
+        "field_allow_kv_oversubscription": "Allow KV cache oversubscription",
         "field_disable_prefix_cache": "Disable prefix caching",
         "field_language_only": "Language model only",
         "field_skip_mm_profiling": "Skip multimodal profiling",
@@ -1132,13 +1225,15 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "sys_path_log_dir": "Log directory",
         "sys_path_state_file": "State file",
         "sys_path_jit_cache": "JIT cache directory",
+        "sys_path_kv_disk_cache": "Disk KV cache directory",
         "sys_path_jit_meta": "JIT metadata file",
         "sys_path_ui_state": "Console UI state",
         "sys_path_instance_file": "Instance registry",
-        "system_paths_hint": "Profile, template, log and JIT cache dirs are editable · other paths are runtime-managed (read-only)",
+        "system_paths_hint": "Profile, template, log, JIT cache and disk KV cache dirs are editable · other paths are runtime-managed (read-only)",
         "system_paths_browse_badge": "Editable",
         "system_paths_readonly_badge": "Read-only",
         "system_path_readonly": "This path is managed by the runtime and is read-only here.",
+        "system_path_disabled": "Disabled",
         "footer_system_paths": "↑↓ path · Enter edit directory · ←/Esc panel · ? help",
         "system_environment_hint": "Launcher and container startup options · service state",
         "footer_system_environment": "↑↓ field · Enter edit · ←/Esc panel · ? help",
@@ -1155,7 +1250,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "custom_overrides_summary": "{count} custom override(s)",
         "custom_overrides_saved": "Saved {count} custom override(s)",
         "custom_overrides_invalid": "Invalid override: {entry}",
-        "custom_overrides_invalid_key": "Invalid parameter name: {key}",
+        "custom_overrides_invalid_key": "Invalid parameter name: {name}",
         "custom_overrides_badge": "OVERRIDE",
         "field_stepped": "{label}: {value}",
         "help_key_numbers": "Settings numbers: -/+ or [ ] or < > on the focused numeric field steps to the next proportional/binary ladder value (e.g. 1M→512K, 4096→3072→2048); Enter still opens exact input",
@@ -1171,7 +1266,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "update_no": "no",
         "chat_no_blocks": "No foldable blocks in this chat slot",
         "chat_block_focus": "Block {index}/{total}: {block}",
-        "field_ctx_size_hint": "Qwen4 only supports DCP2 with TP4 × PP1, FP8 KV, BLNHC and DFlash2/looped AR.",
+        "field_ctx_size_hint": "Qwen4 only supports DCP2 with TP4 × PP1, FP8/FP16 KV, BLNHC and DFlash2/looped AR.",
         "help_key_tools": "Instances: F3/F4 switch globally, or click a row in the sidebar; click the header chip or INSTANCES header to open details. System holds runtime paths (Profile/Template dirs editable via directory browser; runtime root/tools/log/state/JIT/UI paths shown read-only), startup & runtime options (startup timeout, smoke-test skip, CUDA device order), appearance/language preferences, Help (full operations guide), About (project, author and runtime info), JIT cache and Update (JIT Cache: R/B/U/Enter/D/C; Update: C check, U update, B update+build, N notes, A startup auto-check).",
         "help_source_update": "System → Update calls ./update.sh, auto-checks once at startup (A toggles), shows release notes before asking to update, and streams the log.",
         "help_source_cache": "System → JIT Cache lists .cache/vllm-docker-* style bundles with SHA keys, deletion and saved-config reuse.",
@@ -1182,8 +1277,95 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "profiles_folder_hint": "Folder · Enter opens",
         "profiles_folder_open": "Open folder",
         "profiles_path": "Path",
-        "footer_profiles": "↑↓ move · Enter apply · A folders · / filter · M matching · S save · C clear · R refresh · [ ] preview",
-        "footer_profiles_tree": "↑↓ move · Enter open/apply · ←/B up · G root · A show all · / filter · M matching · S save · C clear · R refresh",
+        "footer_profiles": "↑↓ move · Enter apply · A folders · / filter · M matching · W guide · S save · C clear · R refresh · [ ] preview",
+        "footer_profiles_tree": "↑↓ move · Enter open/apply · ←/B up · G root · A show all · / filter · M matching · W guide · S save · C clear · R refresh",
+        "profiles_guide": "Profile guide",
+        "profile_guide_title": "Profile guide",
+        "profile_guide_busy": "Finish or cancel the current profile guide before starting another.",
+        "profile_guide_launch_busy": "Another service launch is still running; wait for it to finish or cancel it before launching the profile guide result.",
+        "profile_guide_switch_blocked": "Finish or cancel the profile guide before switching instances.",
+        "profile_guide_step_title": "Profile guide · {topic}",
+        "profile_guide_progress": "Step {step}/{total}",
+        "profile_guide_back": "Back",
+        "profile_guide_next": "Next",
+        "profile_guide_start": "Start service",
+        "profile_guide_dspine_requires": "DSpine2 requires a Qwen4 FP8 target model (MODEL_FAMILY=qwen4_moe, MODEL_VARIANT=fp8, QUANTIZATION=fp8).",
+        "profile_guide_dspark_requires": "DSpark requires an Inkling2 or DeepSeek-V4.1 target model.",
+        "profile_guide_dspine_locked_note": "The DSpine2 route locks concurrency=1, text-only input, FP8 KV and context <= 131072.",
+        "profile_guide_context_dspine_limit": "DSpine2 supports at most 131072 context tokens.",
+        "profile_guide_concurrency_title": "Concurrency",
+        "profile_guide_concurrency_label": "Max concurrent sessions (MAX_NUM_SEQS)",
+        "profile_guide_spec_enable_title": "Speculative decoding",
+        "profile_guide_spec_enable_label": "Enable speculative decoding?",
+        "profile_guide_spec_ar": "No draft model (AR)",
+        "profile_guide_spec_ar_desc": "Autoregressive decoding: SPECULATIVE_METHOD=none, SPECULATIVE_TOKENS=0",
+        "profile_guide_spec_enable": "Use a speculative draft model",
+        "profile_guide_spec_enable_desc": "Choose draft type and count",
+        "profile_guide_spec_type_title": "Speculative type",
+        "profile_guide_spec_type_subtitle": "Options are ordered: DFlash2, DSpine2, DSpark, MTP",
+        "profile_guide_spec_dflash2": "DFlash2",
+        "profile_guide_spec_dflash2_desc": "Default 7 draft tokens; separate DFlash2 draft model",
+        "profile_guide_spec_dspine": "DSpine2",
+        "profile_guide_spec_dspine_desc": "Default 7 draft tokens; Qwen4 FP8 DSpine2 draft",
+        "profile_guide_spec_dspark": "DSpark",
+        "profile_guide_spec_dspark_desc": "Default 7 draft tokens; Inkling2 / DeepSeek DSpark draft",
+        "profile_guide_spec_mtp": "MTP",
+        "profile_guide_spec_mtp_desc": "Default 3 draft tokens; model-native MTP head",
+        "profile_guide_spec_tokens_title": "Prediction count",
+        "profile_guide_spec_tokens_label": "{kind} draft tokens per step (default {default})",
+        "profile_guide_spec_dspine_tokens": "DSpine2 requires exactly 7 draft tokens.",
+        "profile_guide_draft_title": "Draft model",
+        "profile_guide_draft_label": "Draft model directory (leave blank to keep current or auto-detect)",
+        "profile_guide_positive_int": "Enter a positive integer.",
+        "profile_guide_kv_title": "KV precision",
+        "profile_guide_kv_subtitle": "Choose the target model's KV cache precision",
+        "profile_guide_mm_title": "Multimodal input",
+        "profile_guide_mm_yes": "Enable text + image",
+        "profile_guide_mm_yes_desc": "Keep multimodal inputs enabled",
+        "profile_guide_mm_no": "Text only",
+        "profile_guide_mm_no_desc": "Disable image inputs",
+        "profile_guide_mm_tokens_title": "Multimodal reservation",
+        "profile_guide_mm_tokens_label": "Reserved tokens per image (default max supported: {max})",
+        "profile_guide_mm_tokens_note": "This sets the image token limit (images_kwargs.max_image_tokens or the model's image-size limit).",
+        "profile_guide_prefill_title": "Prefill chunk",
+        "profile_guide_prefill_label": "Max batched/prefill tokens (MAX_BATCHED_TOKENS)",
+        "profile_guide_kv_budget_title": "KV capacity",
+        "profile_guide_kv_budget_label": "Use all available GPU memory for KV allocation?",
+        "profile_guide_kv_auto": "Automatic KV allocation",
+        "profile_guide_kv_auto_desc": "Let vLLM allocate KV cache from the remaining GPU memory within GPU_UTIL",
+        "profile_guide_kv_fixed": "Fixed KV budget",
+        "profile_guide_kv_fixed_desc": "Set a fixed KV_CACHE_MIB budget per GPU",
+        "profile_guide_kv_mib_title": "Fixed KV budget",
+        "profile_guide_kv_mib_label": "KV budget per GPU (MiB)",
+        "profile_guide_positive_mib": "Enter a positive MiB value.",
+        "profile_guide_gpu_util_title": "GPU memory utilization",
+        "profile_guide_gpu_util_label": "GPU memory utilization (0 < value < 1, default 0.9)",
+        "profile_guide_gpu_util_note": "Leave headroom for temporary workspace allocations. The value must be below 1.0; extreme values such as 0.9999999 are accepted.",
+        "profile_guide_gpu_util_invalid": "Enter a number greater than 0 and strictly less than 1.0.",
+        "profile_guide_context_title": "Single-session context",
+        "profile_guide_context_label": "Target context length in tokens (default 262144 = 262K)",
+        "profile_guide_context_note": "Profile names use decimal thousands (1K = 1000 tokens), so 262144 is written as 262K.",
+        "profile_guide_retry_title": "Allocation fallback",
+        "profile_guide_retry_label": "Automatically adjust if KV allocation or startup memory fails?",
+        "profile_guide_retry_yes": "Automatic retry",
+        "profile_guide_retry_yes_desc": "Fit KV tokens conservatively, and lower GPU_UTIL on startup GPU OOM",
+        "profile_guide_retry_no": "Do not retry",
+        "profile_guide_retry_no_desc": "Show the startup failure without changing the configuration",
+        "profile_guide_retry_mode_title": "Reallocation priority",
+        "profile_guide_retry_concurrency": "Prefer concurrency",
+        "profile_guide_retry_concurrency_desc": "Keep MAX_NUM_SEQS and reduce the per-session context",
+        "profile_guide_retry_context": "Prefer context length",
+        "profile_guide_retry_context_desc": "Keep MAX_MODEL_LEN and reduce MAX_NUM_SEQS",
+        "profile_guide_retry_gpu_util_toast": "Startup ran out of GPU memory; lowering GPU_UTIL to {gpu_util} and retrying.",
+        "profile_guide_retry_toast": "KV capacity {total} tokens is below target; retrying {concurrency} × {context}.",
+        "profile_guide_retry_exhausted": "KV allocation or GPU memory failed and no further conservative configuration could be derived.",
+        "profile_guide_success_title": "Service passed",
+        "profile_guide_success_body": "Service started with {summary}. Save this configuration as a profile?",
+        "profile_guide_save_profile": "Save profile",
+        "profile_guide_not_now": "Not now",
+        "profile_guide_save_title": "Save profile",
+        "profile_guide_save_label": "Profile name (editable default: {name})",
+        "profile_guide_summary": "{spec} · {kv} · {concurrency}×{context} · {message}",
         "file_browser_title": "Select file — {label}",
         "file_browser_subtitle": "File browser · Enter open/select · U use file · M manual",
         "file_use": "Use file",
@@ -1197,6 +1379,43 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "file_size": "Size",
         "footer_file_browser": "Enter open/choose · U select file · ↑↓ select · B parent · H home · G root · R recent · M manual · / filter · Esc cancel",
         "picker_items_count": "{count} items",
+        "arch_force_confirm_title": "Use SM75 feature settings?",
+        "arch_force_confirm_body": "Forcing SM75 features may cause compatibility and quality issues; use at your own risk. This only lifts the console gate and passes saved values; launcher hard checks still apply, and the repository image is still in use.",
+        "arch_force_confirm_ok": "I understand, enable",
+        "arch_force_on": "SM75 feature settings forced on (use at your own risk)",
+        "arch_force_off": "SM75 feature settings disabled; mainline compatibility mode restored",
+        "arch_force_auto_reset": "Pure SM75 GPUs selected: SM75 feature settings reset to native mode",
+        "arch_force_not_applicable": "Current GPU selection does not need SM75 feature override",
+        "arch_field_disabled_toast": "SM75-only setting is disabled on non-SM75 GPUs. Enable “Use SM75 feature settings” to edit it.",
+        "arch_option_disabled_toast": "This value is not supported in mainline compatibility mode",
+        "arch_custom_override_blocked": "Blocked SM75-only override keys in compatibility mode: {keys}",
+        "arch_force_key_reserved": "FORCE_SM75_FEATURES is controlled only by the settings-page SM75 feature switch (confirmation required).",
+        "settings_arch_disabled_empty": "SM75 only (disabled)",
+        "arch_value_inactive": "{value} (not active)",
+        "arch_value_inactive_fallback": "{value} (not active → {fallback})",
+        "profile_compat_warning": "Mainline compatibility mode: profile SM75-only values are saved but not applied: {keys}",
+        "profile_saved_compat": "Saved profile {name} in mainline compatibility mode (SM75-only fields omitted)",
+        "profile_guide_arch_compat_note": "Mainline compatibility mode: only mainline-safe spec/KV options are offered; SM75-only routes are hidden.",
+        "arch_mode_native": "SM75 native",
+        "arch_mode_compat": "Mainline compatibility (repository image)",
+        "arch_mode_forced": "SM75 features forced (at your own risk)",
+        "arch_banner_native": "All selected GPUs are SM75: SM75 feature settings are active.",
+        "arch_banner_compat": "Non-SM75 GPU selected: falling back to vLLM mainline compatibility settings. SM75-only fields stay in place but are disabled and not applied; the current repository image is still used.",
+        "arch_banner_forced": "SM75 features forcibly enabled on non-SM75 GPU. Compatibility and quality issues are possible; you bear the risk. Launcher hard checks still apply.",
+        "arch_banner_mixed": "Mixed SM75 and non-SM75 GPUs: the whole instance uses mainline compatibility mode (warning).",
+        "arch_banner_legacy": "Selected GPU is older than SM75 and is not supported by SM75 kernels; use mainline compatibility mode and expect failures.",
+        "arch_banner_unknown": "GPU compute capability unknown: treated as mainline compatibility mode for safety.",
+        "arch_switch_label": "Use SM75 feature settings",
+        "arch_switch_hint": "Console gate only; launcher hard checks still apply",
+        "arch_compat_short": "compat",
+        "arch_forced_short": "forced SM75",
+        "profile_guide_force_notice": "SM75 feature override is on; profile wizard will still keep the selected GPU architecture in mind.",
+        "arch_summary_sm75": "SM75 native",
+        "arch_summary_compat": "mainline compat",
+        "arch_summary_forced": "forced SM75",
+        "arch_summary_mixed": "mixed → mainline compat",
+        "arch_summary_legacy": "<SM75 warning",
+        "arch_summary_unknown": "unknown cap → compat",
     },
     "zh": {
         "nav_instances": "实例",
@@ -1277,6 +1496,27 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "instances_ram_disk": "磁盘 KV CPU 暂存",
         "instances_start_failed": "实例启动失败",
         "instances_need_model": "请先选择模型，再创建新实例",
+        "presets_save": "保存预设",
+        "presets_load": "载入预设",
+        "presets_import": "导入预设",
+        "presets_save_title": "保存实例预设",
+        "presets_name_label": "预设名称",
+        "presets_overwrite_title": "预设已存在",
+        "presets_overwrite_body": "确定覆盖预设“{name}”吗？",
+        "presets_saved": "预设已保存：{name}",
+        "presets_load_title": "载入实例预设",
+        "presets_load_subtitle": "选择一份已保存的配置应用到当前实例",
+        "presets_loaded": "已载入预设：{name}",
+        "presets_load_restart": "请重启服务以使用新载入的预设。",
+        "presets_import_title": "导入实例预设",
+        "presets_import_label": "预设文件路径",
+        "presets_import_hint": "请输入已保存的实例预设 JSON 文件路径",
+        "presets_import_missing": "找不到预设文件：{path}",
+        "presets_imported": "预设已导入并载入：{name}",
+        "presets_empty": "{path} 中还没有实例预设。请保存当前配置或导入预设文件。",
+        "presets_running_confirm_title": "将预设应用到运行中的实例",
+        "presets_running_confirm_body": "实例“{name}”正在运行。确定将预设“{preset}”应用到它的配置吗？需要重启服务才能使用新设置。",
+        "presets_manage_hint": "已保存的预设是用户自有文件，位于 {path}，不随仓库发布。",
         "cache_title": "JIT 缓存管理",
         "cache_subtitle": "按 SHA 管理缓存包，并复用已保存的启动配置",
         "cache_empty": "未找到 JIT 缓存目录",
@@ -1368,10 +1608,12 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "field_spec_draft_tp": "草稿张量并行度",
         "field_spec_disable_padded": "禁用草稿 padding batch",
         "field_spec_local_argmax": "草稿本地 argmax 归约",
+        "field_dflash_prep_seq_lens": "FlashInfer 投机 seq_lens 预取",
         "field_mamba_cache_mode": "Mamba 缓存模式",
         "field_custom_all_reduce": "自定义 all-reduce 模式",
         "field_disable_custom_all_reduce": "禁用自定义 all-reduce",
         "field_disable_hybrid_kv": "禁用混合 KV 管理器",
+        "field_allow_kv_oversubscription": "允许 KV 缓存超售",
         "field_disable_prefix_cache": "禁用前缀缓存",
         "field_language_only": "仅语言模型",
         "field_skip_mm_profiling": "跳过多模态 profiling",
@@ -1410,13 +1652,15 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "sys_path_log_dir": "日志目录",
         "sys_path_state_file": "状态文件",
         "sys_path_jit_cache": "JIT 缓存目录",
+        "sys_path_kv_disk_cache": "磁盘 KV 缓存目录",
         "sys_path_jit_meta": "JIT 元数据文件",
         "sys_path_ui_state": "控制台 UI 状态",
         "sys_path_instance_file": "实例注册表",
-        "system_paths_hint": "配置、模板、日志与 JIT 缓存目录可设置 · 其余为运行时管理的只读路径",
+        "system_paths_hint": "配置、模板、日志、JIT 缓存与磁盘 KV 缓存目录可设置 · 其余为运行时管理的只读路径",
         "system_paths_browse_badge": "可设置",
         "system_paths_readonly_badge": "只读",
         "system_path_readonly": "该路径由运行时管理，此处只读。",
+        "system_path_disabled": "未启用",
         "footer_system_paths": "↑↓ 路径 · Enter 设置目录 · ←/Esc 分类 · ? 帮助",
         "system_environment_hint": "启动器与容器启动选项 · 服务状态",
         "footer_system_environment": "↑↓ 字段 · Enter 编辑 · ←/Esc 分类 · ? 帮助",
@@ -1433,7 +1677,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "custom_overrides_summary": "{count} 项自定义覆写",
         "custom_overrides_saved": "已保存 {count} 项自定义覆写",
         "custom_overrides_invalid": "覆写格式无效：{entry}",
-        "custom_overrides_invalid_key": "参数名无效：{key}",
+        "custom_overrides_invalid_key": "参数名无效：{name}",
         "custom_overrides_badge": "覆写",
         "field_stepped": "{label}：{value}",
         "help_key_numbers": "设置数字项：聚焦后按 -/+、[ ] 或 < >，按比例阶梯快速调整（如 1M→512K、4096→3072→2048）；Enter 仍可精确输入",
@@ -1449,7 +1693,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "update_no": "否",
         "chat_no_blocks": "当前对话窗口没有可折叠的块",
         "chat_block_focus": "块 {index}/{total}：{block}",
-        "field_ctx_size_hint": "Qwen4 仅在 TP4 × PP1、FP8 KV、BLNHC 与 DFlash2/循环 AR 下支持 DCP2。",
+        "field_ctx_size_hint": "Qwen4 仅在 TP4 × PP1、FP8/FP16 KV、BLNHC 与 DFlash2/循环 AR 下支持 DCP2。",
         "help_key_tools": "实例：任意页面按 F3/F4，或点击侧栏列表切换；点击顶部实例标签或 INSTANCES 标题打开详情。系统页包含运行时与目录（配置/模板目录可用目录浏览器修改；运行时根目录/工具目录/日志/状态/JIT/UI 路径只读展示）、启动与运行环境（启动超时、跳过 smoke 测试、CUDA 设备顺序）、外观与界面偏好、帮助（完整操作指南）、关于（项目、作者与运行时信息）、JIT 缓存与更新（JIT 缓存：R/B/U/Enter/D/C；更新：C 检查、U 更新、B 更新并构建、N 更新说明、A 启动自动检查）。",
         "help_source_update": "系统 → 更新调用仓库里的 ./update.sh；启动时自动检查一次（A 可关闭），发现新版本先展示更新说明再询问是否更新，日志实时滚动。",
         "help_source_cache": "系统 → JIT 缓存列出 .cache/vllm-docker-* 等缓存目录，可按 SHA 管理、删除并复用绑定的启动配置。",
@@ -1460,8 +1704,95 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "profiles_folder_hint": "目录 · Enter 进入",
         "profiles_folder_open": "进入目录",
         "profiles_path": "位置",
-        "footer_profiles": "↑↓ 移动 · Enter 应用 · A 目录 · / 筛选 · M 仅匹配 · S 保存 · C 清除 · R 刷新 · [ ] 预览",
-        "footer_profiles_tree": "↑↓ 移动 · Enter 进入/应用 · ←/B 上级 · G 根目录 · A 显示全部 · / 筛选 · M 仅匹配 · S 保存 · C 清除",
+        "footer_profiles": "↑↓ 移动 · Enter 应用 · A 目录 · / 筛选 · M 仅匹配 · W 配置向导 · S 保存 · C 清除 · R 刷新 · [ ] 预览",
+        "footer_profiles_tree": "↑↓ 移动 · Enter 进入/应用 · ←/B 上级 · G 根目录 · A 显示全部 · / 筛选 · M 仅匹配 · W 配置向导 · S 保存 · C 清除",
+        "profiles_guide": "配置向导",
+        "profile_guide_title": "配置向导",
+        "profile_guide_busy": "请先完成或取消当前配置向导，再启动新的向导。",
+        "profile_guide_launch_busy": "另一个服务启动仍在进行中，请等待它完成或取消后再启动配置向导结果。",
+        "profile_guide_switch_blocked": "请先完成或取消配置向导，再切换实例。",
+        "profile_guide_step_title": "配置向导 · {topic}",
+        "profile_guide_progress": "第 {step}/{total} 步",
+        "profile_guide_back": "上一步",
+        "profile_guide_next": "下一步",
+        "profile_guide_start": "启动服务",
+        "profile_guide_dspine_requires": "DSpine2 需要 Qwen4 FP8 目标模型（MODEL_FAMILY=qwen4_moe、MODEL_VARIANT=fp8、QUANTIZATION=fp8）。",
+        "profile_guide_dspark_requires": "DSpark 需要 Inkling2 或 DeepSeek-V4.1 目标模型。",
+        "profile_guide_dspine_locked_note": "DSpine2 路线锁定并发=1、仅文本、FP8 KV 且上下文 ≤ 131072。",
+        "profile_guide_context_dspine_limit": "DSpine2 最多支持 131072 上下文 tokens。",
+        "profile_guide_concurrency_title": "并发数",
+        "profile_guide_concurrency_label": "最大并发会话数（MAX_NUM_SEQS）",
+        "profile_guide_spec_enable_title": "投机解码",
+        "profile_guide_spec_enable_label": "是否启用投机解码草稿模型？",
+        "profile_guide_spec_ar": "不使用草稿模型（AR）",
+        "profile_guide_spec_ar_desc": "自回归解码：SPECULATIVE_METHOD=none，SPECULATIVE_TOKENS=0",
+        "profile_guide_spec_enable": "启用投机解码草稿模型",
+        "profile_guide_spec_enable_desc": "选择类型与预测数",
+        "profile_guide_spec_type_title": "投机类型",
+        "profile_guide_spec_type_subtitle": "选项顺序：DFlash2、DSpine2、DSpark、MTP",
+        "profile_guide_spec_dflash2": "DFlash2",
+        "profile_guide_spec_dflash2_desc": "预测数默认 7；使用独立 DFlash2 草稿模型",
+        "profile_guide_spec_dspine": "DSpine2",
+        "profile_guide_spec_dspine_desc": "预测数默认 7；Qwen4 FP8 专用 DSpine2 草稿",
+        "profile_guide_spec_dspark": "DSpark",
+        "profile_guide_spec_dspark_desc": "预测数默认 7；Inkling2 / DeepSeek DSpark 草稿",
+        "profile_guide_spec_mtp": "MTP",
+        "profile_guide_spec_mtp_desc": "预测数默认 3；模型内置 MTP 头",
+        "profile_guide_spec_tokens_title": "预测数",
+        "profile_guide_spec_tokens_label": "{kind} 每步预测 token 数（默认 {default}）",
+        "profile_guide_spec_dspine_tokens": "DSpine2 要求预测数固定为 7。",
+        "profile_guide_draft_title": "草稿模型",
+        "profile_guide_draft_label": "草稿模型目录（留空则保留当前值或自动探测）",
+        "profile_guide_positive_int": "请输入正整数。",
+        "profile_guide_kv_title": "KV 精度",
+        "profile_guide_kv_subtitle": "选择目标模型的 KV 缓存精度",
+        "profile_guide_mm_title": "多模态",
+        "profile_guide_mm_yes": "启用文本 + 图像",
+        "profile_guide_mm_yes_desc": "保留多模态输入能力",
+        "profile_guide_mm_no": "仅文本",
+        "profile_guide_mm_no_desc": "关闭图像输入",
+        "profile_guide_mm_tokens_title": "多模态预留",
+        "profile_guide_mm_tokens_label": "单图预留 token 数（默认按最大支持值：{max}）",
+        "profile_guide_mm_tokens_note": "写入图像 token 上限（images_kwargs.max_image_tokens 或模型的图像尺寸限制）。",
+        "profile_guide_prefill_title": "预填充 chunk",
+        "profile_guide_prefill_label": "最大批处理/预填充 token 数（MAX_BATCHED_TOKENS）",
+        "profile_guide_kv_budget_title": "KV 容量",
+        "profile_guide_kv_budget_label": "是否允许将全部显存容量用于 KV 分配？",
+        "profile_guide_kv_auto": "自动 KV 分配",
+        "profile_guide_kv_auto_desc": "由 vLLM 在 GPU_UTIL 限额内使用剩余显存分配 KV 缓存",
+        "profile_guide_kv_fixed": "固定 KV 预算",
+        "profile_guide_kv_fixed_desc": "为每张 GPU 指定固定 KV_CACHE_MIB 预算",
+        "profile_guide_kv_mib_title": "固定 KV 预算",
+        "profile_guide_kv_mib_label": "每张 GPU 的 KV 预算（MiB）",
+        "profile_guide_positive_mib": "请输入大于 0 的 MiB 数值。",
+        "profile_guide_gpu_util_title": "显存容量利用率",
+        "profile_guide_gpu_util_label": "GPU 显存利用率（0 < 数值 < 1，默认 0.9）",
+        "profile_guide_gpu_util_note": "需要为临时工作区预留冗余，必须小于 1.0；可填 0.9999999 等极值，越接近 1 越极限。",
+        "profile_guide_gpu_util_invalid": "请输入大于 0 且严格小于 1.0 的数值。",
+        "profile_guide_context_title": "单会话目标上下文",
+        "profile_guide_context_label": "目标上下文长度（tokens，默认 262144 = 262K）",
+        "profile_guide_context_note": "配置命名使用十进制千位（1K = 1000 tokens），262144 写作 262K。",
+        "profile_guide_retry_title": "分配失败回退",
+        "profile_guide_retry_label": "KV 分配失败或启动显存不足时自动调整？",
+        "profile_guide_retry_yes": "自动再分配",
+        "profile_guide_retry_yes_desc": "根据可用 KV token 保守重算，显存不足时降低 GPU_UTIL 后重试",
+        "profile_guide_retry_no": "不自动重试",
+        "profile_guide_retry_no_desc": "直接展示启动失败信息，不修改配置",
+        "profile_guide_retry_mode_title": "再分配优先模式",
+        "profile_guide_retry_concurrency": "并发优先",
+        "profile_guide_retry_concurrency_desc": "保住并发数，调小单会话上下文",
+        "profile_guide_retry_context": "上下文优先",
+        "profile_guide_retry_context_desc": "保住单会话上下文，调小并发数",
+        "profile_guide_retry_gpu_util_toast": "启动时显存不足，降低 GPU_UTIL 至 {gpu_util} 后重试。",
+        "profile_guide_retry_toast": "实际 KV 容量 {total} tokens 低于目标，改用 {concurrency} × {context} 重试。",
+        "profile_guide_retry_exhausted": "KV 分配或显存不足，无法继续推导更保守的配置。",
+        "profile_guide_success_title": "服务通过",
+        "profile_guide_success_body": "服务已使用 {summary} 启动成功，是否保存该配置？",
+        "profile_guide_save_profile": "保存配置",
+        "profile_guide_not_now": "暂不保存",
+        "profile_guide_save_title": "保存配置",
+        "profile_guide_save_label": "配置名称（可修改默认名：{name}）",
+        "profile_guide_summary": "{spec} · {kv} · {concurrency}×{context} · {message}",
         "file_browser_title": "选择文件 — {label}",
         "file_browser_subtitle": "文件浏览器 · Enter 进入/选择 · U 选择文件 · M 手动输入",
         "file_use": "选择文件",
@@ -1475,6 +1806,43 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "file_size": "大小",
         "footer_file_browser": "Enter 进入/选择 · U 选择文件 · ↑↓ 选择 · B 上级 · H 主目录 · G 根目录 · R 最近 · M 手动输入 · / 筛选 · Esc 取消",
         "picker_items_count": "{count} 项",
+        "arch_force_confirm_title": "使用 SM75 特性设置？",
+        "arch_force_confirm_body": "强行开启 SM75 特性可能导致兼容性与质量问题，请自行承担风险。此开关仅解除控制台门控并透传已保存值，Launcher 底层硬校验仍生效，且当前仍使用仓库镜像。",
+        "arch_force_confirm_ok": "我已知晓并启用",
+        "arch_force_on": "已强行开启 SM75 特性设置（风险自担）",
+        "arch_force_off": "已关闭 SM75 特性设置，恢复主线兼容模式",
+        "arch_force_auto_reset": "已切回纯 SM75 显卡，SM75 特性设置自动恢复为原生模式",
+        "arch_force_not_applicable": "当前显卡选择无需 SM75 特性覆盖开关",
+        "arch_field_disabled_toast": "当前为非 SM75 兼容模式，SM75 专用设置已禁用；如需编辑请打开【使用 SM75 特性设置】",
+        "arch_option_disabled_toast": "该选项在当前主线兼容模式下不受支持",
+        "arch_custom_override_blocked": "兼容模式下已阻止 SM75 专用覆写项：{keys}",
+        "arch_force_key_reserved": "FORCE_SM75_FEATURES 只能通过设置页的【使用 SM75 特性设置】开关修改（需确认风险）。",
+        "settings_arch_disabled_empty": "SM75 专用（已禁用）",
+        "arch_value_inactive": "{value}（未生效）",
+        "arch_value_inactive_fallback": "{value}（未生效 → {fallback}）",
+        "profile_compat_warning": "当前为主线兼容模式，Profile 中以下 SM75 专用或专属选项已保留但不生效：{keys}",
+        "profile_saved_compat": "已按主线兼容模式保存配置 {name}（已省略 SM75 专用字段）",
+        "profile_guide_arch_compat_note": "当前为主线兼容模式：仅提供主线安全的投机/KV 选项，SM75 专用路线已隐藏。",
+        "arch_mode_native": "SM75 原生模式",
+        "arch_mode_compat": "主线兼容模式（当前仍使用仓库镜像）",
+        "arch_mode_forced": "强制 SM75 特性（风险自担）",
+        "arch_banner_native": "所选显卡均为 SM75，SM75 特性设置已生效。",
+        "arch_banner_compat": "检测到非 SM75 显卡：已回退 vLLM 主线兼容设置。SM75 专用字段保留原位置并深灰禁用、不会生效；当前仍使用仓库镜像。",
+        "arch_banner_forced": "已在非 SM75 显卡上强行开启 SM75 特性设置，可能出现兼容性与质量问题，风险自担；Launcher 底层硬校验仍生效。",
+        "arch_banner_mixed": "所选显卡混用 SM75 与非 SM75：整机按主线兼容模式处理并给出警示。",
+        "arch_banner_legacy": "所选显卡低于 SM75，不支持 SM75 内核；请使用主线兼容模式并预期可能启动失败。",
+        "arch_banner_unknown": "无法确定显卡算力：为安全起见按主线兼容模式处理。",
+        "arch_switch_label": "使用 SM75 特性设置",
+        "arch_switch_hint": "仅解除控制台门控，Launcher 硬校验仍生效",
+        "arch_compat_short": "兼容",
+        "arch_forced_short": "强制 SM75",
+        "profile_guide_force_notice": "已开启 SM75 特性覆盖；Profile 向导仍会参考所选显卡架构。",
+        "arch_summary_sm75": "SM75 原生",
+        "arch_summary_compat": "主线兼容",
+        "arch_summary_forced": "强制 SM75",
+        "arch_summary_mixed": "混选→主线兼容",
+        "arch_summary_legacy": "<SM75 警告",
+        "arch_summary_unknown": "算力未知→兼容",
     },
 }
 for _lang in ("en", "zh"):
@@ -1956,7 +2324,7 @@ SYSTEM_HELP_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
         (
             "2. Navigation & global keys",
             (
-                "1-9 open Home, Models, Profiles, GPU, Settings, Monitor, Chat, Benchmark and System; 0 opens System → Update; Tab / Shift-Tab cycle pages.",
+                "1-9 open Home, Models, GPU, Profiles, Settings, Monitor, Chat, Benchmark and System; 0 opens System → Update; Tab / Shift-Tab cycle pages.",
                 "In lists and cards use arrows, PgUp/PgDn and Enter/Space; dialogs use arrows/Tab/Enter/Esc or number shortcuts; Esc always backs out one level.",
                 "In Settings and System: ←/Esc moves content → category → sidebar, → drills back in. Click cards, chips, rows and buttons; the wheel scrolls; visible scrollbars can be dragged.",
                 "L switches English / 中文; T or F2 cycles all 11 themes (dark is the default; tty uses only basic 16-color ANSI codes); F1 or ? opens quick help; Ctrl+C or Q quits after confirmation.",
@@ -1973,10 +2341,10 @@ SYSTEM_HELP_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             ),
         ),
         (
-            "4. Models, Profiles & GPU",
+            "4. Models, GPU & Profiles",
             (
                 "Models: browse folders containing config.json or .gguf files. D switches target/draft, U or Enter uses a folder, B/← goes up, H home, G models root, R recent, M manual path, C clears draft, / filters and X clears the filter.",
-                "Profiles: Enter applies the highlighted profile, A toggles folders/Show all, / filters, M shows matching profiles only, S saves the current configuration as a profile, C clears the profile and [ ] scroll the preview. Choosing a target model also updates family/quantization and auto-applies the best profile when Auto-apply matching profile is on.",
+                "Profiles: Enter applies the highlighted profile, A toggles folders/Show all, / filters, M shows matching profiles only, W opens the profile setup guide (wizard with automatic KV allocation retry), S saves the current configuration as a profile, C clears the profile and [ ] scroll the preview. Choosing a target model also updates family/quantization and auto-applies the best profile when Auto-apply matching profile is on.",
                 "GPU: click GPUs or press G to toggle; the GPU workspace and Instances page refresh live nvidia-smi memory/utilisation in the background, and R forces an immediate refresh; select DP and a TP × PP layout satisfying DP × TP × PP = selected GPU count; O applies the recommended order and M edits GPU devices manually.",
             ),
         ),
@@ -2024,7 +2392,7 @@ SYSTEM_HELP_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             (
                 "Runtime & paths: edit Profile, Template, Log and JIT cache directories through the directory browser; runtime root, tools, state file, JIT metadata, UI state file and instance registry are read-only because the runtime manages them.",
                 "Startup & runtime: startup timeout, skip startup smoke test and CUDA device order are launcher/container environment options that do not change the model serving path.",
-                "Settings → Service: Live metrics (DISABLE_LOG_STATS) is a runtime service flag; enable it before restarting the service. Appearance & UI: language, theme, thought preview lines, auto-apply matching profile and open chat after launch live in the console UI state file.",
+                "Settings → Service: Live metrics (LIVE_METRICS) is a runtime policy flag (on by default); enable it before restarting the service. Appearance & UI: language, theme, thought preview lines, auto-apply matching profile and open chat after launch live in the console UI state file.",
                 "Update: C checks, U updates, B updates and rebuilds, R rebuilds, N reopens release notes, A toggles startup auto-check; release notes appear before confirming. JIT Cache: R rescans, B binds the current config, U/Enter reuses a bound config, D/X deletes one bundle and C clears all; successful launches automatically bind their configuration.",
                 "Help (this page) is the full operations guide; About shows project, author, version, runtime, license and state paths.",
             ),
@@ -2033,7 +2401,7 @@ SYSTEM_HELP_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             "10. Instances & command line",
             (
                 "F3/F4 cycle instances from any page, or click a row in the sidebar instance list. Click the header instance chip or INSTANCES header for details (gateway URLs, health, PID, GPU, CPU/RSS and memory budget).",
-                "Instance details keys: N new (clones current config and assigns a free port/GPU set), R rename, D delete (main cannot be deleted), T/P restart, F refresh, C Chat and M Monitor; start and stop use the on-screen buttons. Each instance stores state/logs under <log-dir>/instances/<id>/; launcher-instances.json restores the active instance.",
+                "Instance details keys: N new (clones current config and assigns a free port/GPU set), R rename, D delete (main cannot be deleted), T/P restart, F refresh, C Chat and M Monitor; start and stop use the on-screen buttons. Save preset / Load preset / Import preset manage user-owned full-configuration presets saved outside the repository (default ~/.config/vllm-2080ti/instance-presets) and apply them to the active instance. Each instance stores state/logs under <log-dir>/instances/<id>/; launcher-instances.json restores the active instance.",
                 "CLI: ./launcher.sh --console (or --tui) opens this console; --classic opens the numbered menu; --monitor or --monitor-once opens the read-only dashboard; --print-config prints the effective configuration; --set KEY=VALUE overrides parameters.",
             ),
         ),
@@ -2058,7 +2426,7 @@ SYSTEM_HELP_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
         (
             "2. 导航与全局按键",
             (
-                "1-9 打开首页、模型、Profile、GPU、设置、监控、对话、性能测试、系统；0 打开“系统 → 更新”；Tab / Shift-Tab 切换页面。",
+                "1-9 打开首页、模型、GPU、配置、设置、监控、对话、性能测试、系统；0 打开“系统 → 更新”；Tab / Shift-Tab 切换页面。",
                 "列表和卡片使用方向键、PgUp/PgDn、Enter/Space；弹窗使用方向键/Tab/Enter/Esc 或数字快捷键；Esc 始终返回上一级。",
                 "设置与系统页中：←/Esc 按 内容 → 分类 → 侧栏 返回，→ 逐级进入；可点击卡片、标签、行和按钮，滚轮滚动，可见滚动条可拖动。",
                 "L 切换 English / 中文；T 或 F2 循环全部 11 套主题（默认 dark；tty 只使用基础 16 色 ANSI 码）；F1 或 ? 打开快速帮助；Ctrl+C 或 Q 会先确认再退出。",
@@ -2075,10 +2443,10 @@ SYSTEM_HELP_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             ),
         ),
         (
-            "4. 模型、Profile 与 GPU",
+            "4. 模型、GPU 与配置",
             (
                 "模型浏览器列出含 config.json 或 .gguf 的目录：D 切换目标/草稿，U 或 Enter 使用目录，B/← 上一级，H 主目录，G 模型根目录，R 最近目录，M 手动路径，C 清除草稿，/ 筛选，X 清空筛选。",
-                "Profile 浏览器：Enter 应用高亮配置，A 切换目录/显示全部，/ 筛选，M 仅匹配当前模型，S 把当前配置保存为 Profile，C 清除 Profile，[ ] 滚动预览。选中目标模型会同步家族/量化，并在开启自动匹配时应用最佳 Profile。",
+                "Profile 浏览器：Enter 应用高亮配置，A 切换目录/显示全部，/ 筛选，M 仅匹配当前模型，W 打开配置向导（含 KV 分配失败自动重试），S 把当前配置保存为 Profile，C 清除 Profile，[ ] 滚动预览。选中目标模型会同步家族/量化，并在开启自动匹配时应用最佳 Profile。",
                 "GPU：点击显卡或按 G 勾选；GPU 页面与实例页会在后台自动刷新 nvidia-smi 显存/利用率，按 R 可立即刷新；选择 DP 与满足 DP × TP × PP = 所选 GPU 数的 TP × PP 布局；O 采用推荐顺序，M 手动输入设备编号。",
             ),
         ),
@@ -2126,7 +2494,7 @@ SYSTEM_HELP_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             (
                 "运行时与目录：配置、模板、日志、JIT 缓存目录通过目录浏览器编辑；运行时根目录、工具目录、状态文件、JIT 元数据、UI 状态文件、实例注册表由运行时管理，只读展示。",
                 "启动与运行环境：启动超时、跳过启动 smoke 测试与 CUDA 设备顺序属于启动器/容器环境参数，不改变模型服务本身的运行轨迹。",
-                "设置 → 服务：实时指标（DISABLE_LOG_STATS）属于运行时服务参数，修改后需重启服务生效；外观与界面：语言、主题、思考链预览行数、自动应用匹配配置、启动后自动打开对话保存在控制台 UI 状态文件。",
+                "设置 → 服务：实时指标（LIVE_METRICS）属于运行时策略参数（默认开启），修改后需重启服务生效；外观与界面：语言、主题、思考链预览行数、自动应用匹配配置、启动后自动打开对话保存在控制台 UI 状态文件。",
                 "更新：C 检查、U 更新、B 更新并构建、R 重建、N 重看更新说明、A 切换启动自动检查；发现新版本先展示更新说明。JIT 缓存：R 重扫、B 绑定当前配置、U/Enter 复用、D/X 删除、C 清空；成功启动后自动绑定配置。",
                 "帮助（本页）是完整操作指南；关于页展示项目、作者、版本、运行时、许可证和状态路径。",
             ),
@@ -2135,7 +2503,7 @@ SYSTEM_HELP_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
             "10. 实例与命令行",
             (
                 "任意页面按 F3/F4 循环切换实例，或点击侧栏实例列表；点击顶部实例标签或 INSTANCES 标题进入详情（网关地址、健康状态、PID、GPU、CPU/RSS 与内存预算）。",
-                "实例详情按键：N 新建（克隆当前配置并分配空闲端口/GPU）、R 重命名、D 删除（main 不可删）、T/P 重启、F 刷新、C 对话、M 监控；启动与停止使用界面按钮。每个实例的状态/日志在 <log-dir>/instances/<id>/；launcher-instances.json 恢复当前实例。",
+                "实例详情按键：N 新建（克隆当前配置并分配空闲端口/GPU）、R 重命名、D 删除（main 不可删）、T/P 重启、F 刷新、C 对话、M 监控；启动与停止使用界面按钮。保存预设 / 载入预设 / 导入预设用于管理存于仓库之外的用户自有完整配置预设（默认 ~/.config/vllm-2080ti/instance-presets），并应用到当前实例。每个实例的状态/日志在 <log-dir>/instances/<id>/；launcher-instances.json 恢复当前实例。",
                 "命令行：./launcher.sh --console（或 --tui）打开本控制台；--classic 打开数字菜单；--monitor / --monitor-once 打开只读监控台；--print-config 打印生效配置；--set KEY=VALUE 覆盖参数。",
             ),
         ),
@@ -2156,10 +2524,76 @@ SYSTEM_HELP_SECTIONS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
 # ---------------------------------------------------------------------------
 
 DEFAULT_KV_DISK_CPU_BYTES = "4294967296"
+DEFAULT_KV_DISK_SCOPE = "full"
+DEFAULT_KV_DISK_RATIO = "75"
+DEFAULT_KV_DISK_MIN_TOKENS = "512"
+DEFAULT_KV_DISK_CACHE_KEYS = (
+    "KV_DISK_CPU_BYTES",
+    "KV_DISK_CACHE_SCOPE",
+    "KV_DISK_CACHE_RATIO",
+    "KV_DISK_CACHE_MIN_TOKENS",
+)
+
+# Explicit launcher runtime policy axes (replacing the legacy MODE switch).
+RUNTIME_POLICY_KEYS: tuple[str, ...] = (
+    "SAFETY_DIAGNOSTICS",
+    "GRAPH_POLICY",
+    "LIVE_METRICS",
+    "QWEN4_SM75_TUNING",
+    "QWEN4_HC_SP",
+)
+RUNTIME_POLICY_DEFAULTS: dict[str, str] = {
+    "SAFETY_DIAGNOSTICS": "0",
+    "GRAPH_POLICY": "auto",
+    "LIVE_METRICS": "1",
+    "QWEN4_SM75_TUNING": "auto",
+    "QWEN4_HC_SP": "auto",
+}
+GRAPH_POLICY_OPTIONS: tuple[str, ...] = (
+    "eager",
+    "default",
+    "auto",
+    "piecewise",
+    "full_decode_only",
+    "full_and_piecewise",
+)
+TRISTATE_OPTIONS: tuple[str, ...] = ("auto", "0", "1")
+BOOL01_OPTIONS: tuple[str, ...] = ("0", "1")
+QWEN4_MODEL_FAMILIES: frozenset[str] = frozenset({"qwen4_moe", "qwen4"})
+LEGACY_MODE_ALIASES: dict[str, str] = {"stable": "safe", "speed": "normal", "speedup": "normal"}
+# Legacy MODE compatibility presets -> explicit axes. A preset only fills
+# explicit fields that were not supplied directly.
+LEGACY_MODE_PRESETS: dict[str, dict[str, str]] = {
+    "safe": {"SAFETY_DIAGNOSTICS": "1", "GRAPH_POLICY": "eager", "QWEN4_SM75_TUNING": "0", "QWEN4_HC_SP": "0"},
+    "normal": {"SAFETY_DIAGNOSTICS": "0", "GRAPH_POLICY": "default", "QWEN4_SM75_TUNING": "0", "QWEN4_HC_SP": "0"},
+    "fast": {"SAFETY_DIAGNOSTICS": "0", "GRAPH_POLICY": "auto", "QWEN4_SM75_TUNING": "auto", "QWEN4_HC_SP": "auto"},
+    "aggressive": {"SAFETY_DIAGNOSTICS": "0", "GRAPH_POLICY": "auto", "QWEN4_SM75_TUNING": "auto", "QWEN4_HC_SP": "1"},
+}
+
+
+def normalize_legacy_mode(value: str | None) -> str:
+    """Return the canonical legacy preset for MODE or "" when unknown."""
+    cleaned = (value or "").strip().lower()
+    cleaned = LEGACY_MODE_ALIASES.get(cleaned, cleaned)
+    return cleaned if cleaned in LEGACY_MODE_PRESETS else ""
+
+
+def legacy_mode_preset_values(mode: str | None) -> dict[str, str]:
+    return dict(LEGACY_MODE_PRESETS.get(normalize_legacy_mode(mode), {}))
+
+
+def legacy_mode_label(mode: str | None) -> str:
+    """Display label for a legacy MODE value ("" for unknown/empty/invalid)."""
+    cleaned = (mode or "").strip().lower()
+    return cleaned if cleaned in LEGACY_MODE_PRESETS else ""
 
 
 PROFILE_KEYS: tuple[str, ...] = (
-    "MODE",
+    "SAFETY_DIAGNOSTICS",
+    "GRAPH_POLICY",
+    "LIVE_METRICS",
+    "QWEN4_SM75_TUNING",
+    "QWEN4_HC_SP",
     "EXPERIMENTAL",
     "MODEL_FAMILY",
     "MODEL_VARIANT",
@@ -2168,7 +2602,6 @@ PROFILE_KEYS: tuple[str, ...] = (
     "KV_CACHE_MIB",
     "MUSE_PARALLEL",
     "MUSE_PP_LAYER_PARTITION",
-    "MUSE_INT4_FLASHINFER_STAGING_MIB",
     "QWEN4_PARALLEL",
     "QWEN4_PP_LAYER_PARTITION",
     "NEMO_KV_GPU_MIB",
@@ -2198,7 +2631,7 @@ PROFILE_KEYS: tuple[str, ...] = (
     "MM_PROCESSOR_KWARGS",
 )
 
-PROFILE_RESET_KEYS = tuple(k for k in PROFILE_KEYS if k != "MODE")
+PROFILE_RESET_KEYS = tuple(k for k in PROFILE_KEYS if k not in {"MODE", *RUNTIME_POLICY_KEYS})
 
 PATH_KEYS = {
     "MODEL_DIR",
@@ -2209,6 +2642,21 @@ PATH_KEYS = {
     "RUNTIME_ROOT",
 }
 
+ENGINE_INTERNAL_KEYS = frozenset(
+    {
+        "GPU_CAPS_CACHE_KEY",
+        "GPU_CAPS_CACHE_VALUE",
+        "GPU_CAPS_CACHE_OK",
+        "SELECTED_GPU_CAPS_VALUE",
+        "EFFECTIVE_ARCH_MODE",
+        "EFFECTIVE_GPU_ARCH_CLASS",
+        "EFFECTIVE_GPU_ARCH_MIXED",
+        "EFFECTIVE_GPU_CAPS_DISPLAY",
+        "EFFECTIVE_SM75_FEATURES_ENABLED",
+        "SM75_GATE_APPLIED",
+    }
+)
+
 META_KEYS = {
     "PROFILE",
     "PROFILE_FILE",
@@ -2217,7 +2665,11 @@ META_KEYS = {
     "LAST_API_LOCAL",
     "LAST_API_LAN",
     "LAST_SMOKE_OUTPUT",
-}
+    # The forced-SM75 acknowledgement is managed by the dedicated warning
+    # switch only.  It is per-instance state, never a generic advanced field,
+    # profile value, instance preset value, or JIT cache value.
+    "FORCE_SM75_FEATURES",
+} | set(ENGINE_INTERNAL_KEYS)
 
 BASIC_FLAG_KEYS = {
     "MODEL_DIR",
@@ -2239,6 +2691,7 @@ EXTRA_CONFIG_KEYS = (
     "SERVED_NAME",
     "SPECULATIVE_MODEL",
     "PER_REQUEST_SPEC_DECODE_METRICS",
+    "VLLM_DFLASH_PREP_SEQ_LENS",
     "PREFILL_SCHEDULE_INTERVAL",
     "PROFILE_DIR",
     "PROFILE",
@@ -2251,6 +2704,12 @@ EXTRA_CONFIG_KEYS = (
     "GGUF_EXPERT_CACHE_SLOTS",
     "GGUF_FILE",
     "GGUF_MM_PROJ",
+    "SAFETY_DIAGNOSTICS",
+    "GRAPH_POLICY",
+    "LIVE_METRICS",
+    "QWEN4_SM75_TUNING",
+    "QWEN4_HC_SP",
+    "FORCE_SM75_FEATURES",
     "MODE",
     "PORT",
     "SERVICE_SCOPE",
@@ -2270,8 +2729,13 @@ EXTRA_CONFIG_KEYS = (
     "TOOL_CALL_PARSER",
     "TOOL_PARSER_PLUGIN",
     "ENABLE_PREFIX_CACHING",
+    "PREFIX_CACHE_RETENTION_INTERVAL",
+    "PREFIX_CACHE_NEXT_TURN_RETENTION",
     "KV_DISK_CACHE_DIR",
     "KV_DISK_CPU_BYTES",
+    "KV_DISK_CACHE_SCOPE",
+    "KV_DISK_CACHE_RATIO",
+    "KV_DISK_CACHE_MIN_TOKENS",
     "ENABLE_YARN",
     "ENABLE_PROMPT_TOKENS_DETAILS",
     "DISABLE_PREFIX_CACHING",
@@ -2284,6 +2748,7 @@ EXTRA_CONFIG_KEYS = (
     "ACTIVATION_STEERING_VECTORS",
     "ACTIVATION_STEERING_CAPTURE",
     "CUSTOM_ALL_REDUCE_MODE",
+    "ALLOW_KV_OVERSUBSCRIPTION",
     "DISABLE_LOG_STATS",
     "OPTIMIZATION_LEVEL",
     "RUNTIME_ROOT",
@@ -2295,6 +2760,7 @@ EXTRA_CONFIG_KEYS = (
     "CUDA_VISIBLE_DEVICES",
     "CUDA_DEVICE_ORDER",
     "SKIP_STARTUP_SMOKE",
+    "MUSE_INT4_FLASHINFER_STAGING_MIB",
 )
 
 BOOLEAN_KEYS = {
@@ -2302,6 +2768,7 @@ BOOLEAN_KEYS = {
     "SKIP_MM_PROFILING",
     "ENABLE_AUTO_TOOL_CHOICE",
     "ENABLE_PREFIX_CACHING",
+    "PREFIX_CACHE_NEXT_TURN_RETENTION",
     "ENABLE_YARN",
     "ENABLE_PROMPT_TOKENS_DETAILS",
     "DISABLE_PREFIX_CACHING",
@@ -2312,6 +2779,7 @@ BOOLEAN_KEYS = {
     "QWEN4_LOOP",
     "DISABLE_HYBRID_KV_CACHE_MANAGER",
     "DISABLE_CUSTOM_ALL_REDUCE",
+    "ALLOW_KV_OVERSUBSCRIPTION",
     "DISABLE_LOG_STATS",
     "VLLM_ALLOW_LONG_MAX_MODEL_LEN",
     "VLLM_TURBOQUANT_SPEC_DECODE_CHUNK_SIZE",
@@ -2323,13 +2791,19 @@ BOOLEAN_KEYS = {
     "SKIP_STARTUP_SMOKE",
     "VLLM_SM75_PREFER_HUMMING",
     "DEEPSEEK_MARLIN",
+    "SAFETY_DIAGNOSTICS",
+    "LIVE_METRICS",
+    "FORCE_SM75_FEATURES",
 }
 
 
 def parse_shell_state(text: str) -> dict[str, str]:
     """Parse the shell-quoted KEY=VALUE state written by launcher.sh."""
     values: dict[str, str] = {}
-    for raw in text.splitlines():
+    # Only LF is a physical state-record separator.  str.splitlines() also
+    # splits Unicode line separators (U+0085/U+2028/U+2029) that can appear
+    # inside a quoted value and would turn one record into injected keys.
+    for raw in text.split("\n"):
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -2338,22 +2812,129 @@ def parse_shell_state(text: str) -> dict[str, str]:
         if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
             continue
         parsed = raw_value
-        try:
-            parts = shlex.split(raw_value, posix=True)
-            if not parts:
-                parsed = ""
-            elif len(parts) == 1:
-                parsed = parts[0]
-            else:
-                parsed = " ".join(parts)
-        except ValueError:
-            parsed = raw_value.strip("'\"")
+        if raw_value.startswith("$'") and raw_value.endswith("'") and len(raw_value) >= 3:
+            parsed = _decode_ansi_c(raw_value[2:-1])
+        else:
+            try:
+                parts = shlex.split(raw_value, posix=True)
+                if not parts:
+                    parsed = ""
+                elif len(parts) == 1:
+                    parsed = parts[0]
+                else:
+                    parsed = " ".join(parts)
+            except ValueError:
+                parsed = raw_value.strip("'\"")
         values[key] = parsed
     return values
 
 
+def _decode_ansi_c(body: str) -> str:
+    simple = {
+        "a": "\a",
+        "b": "\b",
+        "e": "\x1b",
+        "E": "\x1b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "v": "\v",
+        "\\": "\\",
+        "'": "'",
+        '"': '"',
+    }
+    out = bytearray()
+    i = 0
+    while i < len(body):
+        ch = body[i]
+        if ch != "\\":
+            out += ch.encode("utf-8", "surrogateescape")
+            i += 1
+            continue
+        i += 1
+        if i >= len(body):
+            out += b"\\"
+            break
+        code = body[i]
+        i += 1
+        if code in simple:
+            out += simple[code].encode("utf-8")
+        elif code in "01234567":
+            digits = code
+            while i < len(body) and len(digits) < 3 and body[i] in "01234567":
+                digits += body[i]
+                i += 1
+            out.append(int(digits, 8) & 0xFF)
+        elif code == "x":
+            digits = ""
+            while i < len(body) and len(digits) < 2 and body[i] in "0123456789abcdefABCDEF":
+                digits += body[i]
+                i += 1
+            if not digits:
+                out += b"\\x"
+                continue
+            out.append(int(digits, 16))
+        elif code == "u" and i + 4 <= len(body):
+            try:
+                out += chr(int(body[i : i + 4], 16)).encode("utf-8", "surrogatepass")
+            except ValueError:
+                out += b"\\u"
+                continue
+            i += 4
+        elif code == "U" and i + 8 <= len(body):
+            try:
+                out += chr(int(body[i : i + 8], 16)).encode("utf-8", "surrogatepass")
+            except ValueError:
+                out += b"\\U"
+                continue
+            i += 8
+        elif code == "c" and i < len(body):
+            out.append(ord(body[i]) & 0x1F)
+            i += 1
+        else:
+            out += ("\\" + code).encode("utf-8", "surrogateescape")
+    return bytes(out).decode("utf-8", "surrogateescape")
+
+
 def shell_quote(value: str) -> str:
-    return shlex.quote(value)
+    text = str(value)
+    line_separators = "\x85\u2028\u2029"
+    if not any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or ch in line_separators
+        for ch in text
+    ):
+        return shlex.quote(text)
+    escaped: list[str] = []
+    simple = {
+        "\\": "\\\\",
+        "'": "\\'",
+        "\a": "\\a",
+        "\b": "\\b",
+        "\x1b": "\\E",
+        "\f": "\\f",
+        "\n": "\\n",
+        "\r": "\\r",
+        "\t": "\\t",
+        "\v": "\\v",
+        "\x85": "\\u0085",
+        "\u2028": "\\u2028",
+        "\u2029": "\\u2029",
+    }
+    for ch in text:
+        if ch in simple:
+            escaped.append(simple[ch])
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            escaped.append(f"\\x{ord(ch):02x}")
+        elif ch == "\x85":
+            escaped.append("\\u0085")
+        elif ch == "\u2028":
+            escaped.append("\\u2028")
+        elif ch == "\u2029":
+            escaped.append("\\u2029")
+        else:
+            escaped.append(ch)
+    return "$'" + "".join(escaped) + "'"
 
 
 def dump_shell_state(values: dict[str, str], order: Sequence[str] | None = None) -> str:
@@ -2378,7 +2959,7 @@ def read_env_profile(path: Path) -> dict[str, str]:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return values
-    for raw in text.splitlines():
+    for raw in text.split("\n"):
         line = raw.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -2395,6 +2976,39 @@ def read_env_profile(path: Path) -> dict[str, str]:
                 value = value[1:-1]
         values[key] = value
     return values
+
+
+# Renamed shipped routes whose old relative names can remain in saved console
+# state. Keep this in sync with launcher.sh's legacy profile translation.
+LEGACY_PROFILE_ALIASES: dict[str, str] = {
+    "muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x262K-text-image.env":
+        "muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x400K-text-image.env",
+}
+
+
+def resolve_legacy_profile(profile: str, profile_dir: Path) -> str:
+    """Map a saved legacy profile name to its shipped replacement if present."""
+    cleaned = profile.strip()
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    mapped = LEGACY_PROFILE_ALIASES.get(cleaned)
+    if mapped and (profile_dir / mapped).is_file():
+        return mapped
+    return profile
+
+
+def resolve_legacy_profile_file(profile_file: str) -> str:
+    """Map a saved absolute legacy profile path to its replacement if present."""
+    cleaned = profile_file.strip()
+    for old, new in LEGACY_PROFILE_ALIASES.items():
+        for separator in ("/", "\\"):
+            suffix = separator + old
+            if cleaned.endswith(suffix):
+                candidate = cleaned[: -len(old)] + new
+                if Path(candidate).is_file():
+                    return candidate
+                break
+    return profile_file
 
 
 @dataclass
@@ -2508,24 +3122,45 @@ def detect_model_family(path: str | Path) -> str:
 def detect_quantization(path: str | Path, family: str | None = None) -> str:
     directory = Path(path)
     config = read_json_file(directory / "config.json") if (directory / "config.json").is_file() else {}
-    family = family or detect_model_family(directory)
-    if family == "qwen4_moe" and config:
-        quant = config.get("quantization_config") or {}
-        text_cfg = config.get("text_config")
-        if isinstance(text_cfg, dict) and not quant:
-            quant = text_cfg.get("quantization_config") or {}
-        if isinstance(quant, dict):
-            method = quant.get("quant_method")
-            if method == "modelopt" and quant.get("quant_algo") == "MIXED_PRECISION":
+    quant = config.get("quantization_config") if config else {}
+    text_cfg = config.get("text_config") if config else None
+    if not isinstance(quant, dict):
+        quant = {}
+    if isinstance(text_cfg, dict) and not quant:
+        quant = text_cfg.get("quantization_config") or {}
+        if not isinstance(quant, dict):
+            quant = {}
+    if isinstance(quant, dict):
+        method = quant.get("quant_method")
+        if method == "modelopt":
+            algo = str(quant.get("quant_algo") or "")
+            if algo == "MIXED_PRECISION":
                 method = "modelopt_mixed"
-            if method in {"fp8", "modelopt", "modelopt_mixed"}:
-                return str(method)
-            if (
-                method == "compressed-tensors"
-                and quant.get("provider") == "auto-round"
-                and quant.get("format") == "pack-quantized"
-            ):
-                return str(method)
+            elif algo == "FP8":
+                method = "modelopt"
+            else:
+                # Leave unknown ModelOpt variants (NVFP4, MXFP8, custom
+                # algorithms) to vLLM's config-driven auto-detection.
+                method = None
+        if method in {"fp8", "modelopt", "modelopt_mixed"}:
+            return str(method)
+        formats: set[str] = set()
+        if isinstance(quant.get("format"), str):
+            formats.add(quant["format"])
+        groups = quant.get("config_groups")
+        if isinstance(groups, dict):
+            for group in groups.values():
+                if isinstance(group, dict) and isinstance(group.get("format"), str):
+                    formats.add(group["format"])
+        if method == "compressed-tensors" and formats & {
+            "pack-quantized",
+            "nvfp4-pack-quantized",
+        }:
+            return str(method)
+        if quant:
+            # An explicit quantization config is authoritative: do not fall
+            # back to directory-name heuristics when its variant is unknown.
+            return ""
     lower = str(path).lower()
     if "fp8" in lower:
         return "fp8"
@@ -2748,6 +3383,8 @@ def score_profile(profile: ProfileInfo, family: str, quant: str, gpu_count: int)
     name = profile.relative.lower()
     if "/user/" in name:
         score += 2
+    if "/quality/" in name:
+        score += 30
     return score
 
 
@@ -2784,6 +3421,111 @@ class GpuInfo:
     fan: float | None = None
     pcie_gen: int | None = None
     pcie_width: int | None = None
+    # Legacy 2080 Ti / SM75 is the safe default for callers that construct a
+    # synthetic GpuInfo without hardware metadata. Production placeholders for
+    # unknown devices pass compute_cap="" explicitly.
+    compute_cap: str = "7.5"
+
+    def compute_cap_tuple(self) -> tuple[int, int] | None:
+        return parse_compute_cap(self.compute_cap)
+
+    def arch_class(self) -> str:
+        cap = self.compute_cap_tuple()
+        if cap is None:
+            return "unknown"
+        if cap == (7, 5):
+            return "sm75"
+        if cap >= (8, 0):
+            return "non_sm75"
+        return "unsupported_legacy"
+
+    def arch_badge(self, lang: str = "zh") -> str:
+        return "SM75" if self.arch_class() == "sm75" else ""
+
+
+def parse_compute_cap(value: str | None) -> tuple[int, int] | None:
+    text = str(value or "").strip().lower()
+    if not text or text in {"n/a", "unknown", "na", "none", "-"}:
+        return None
+    text = text.replace("sm", "").strip(" _-")
+    if text.isdigit() and len(text) == 2:
+        return int(text[0]), int(text[1])
+    match = re.match(r"^(\d+)(?:\.(\d+))?$", text)
+    if not match:
+        return None
+    major = int(match.group(1))
+    minor = int(match.group(2) or "0")
+    return major, minor
+
+
+@dataclass(frozen=True)
+class ArchPolicy:
+    arch_mode: str = "sm75_native"
+    gpu_arch_class: str = "unselected"
+    mixed_arch: bool = False
+    force_sm75: bool = False
+    non_sm75_gpus: tuple[tuple[int, str], ...] = ()
+    selected_caps: tuple[tuple[int, str], ...] = ()
+
+    @property
+    def sm75_features_enabled(self) -> bool:
+        return self.arch_mode in {"sm75_native", "sm75_forced"}
+
+    @property
+    def compatibility_mode(self) -> bool:
+        return self.arch_mode == "mainline_compat"
+
+
+def resolve_arch_policy(
+    gpus: Sequence[GpuInfo],
+    selected_indices: Sequence[int],
+    force_sm75: bool = False,
+) -> ArchPolicy:
+    by_index = {gpu.index: gpu for gpu in gpus}
+    selected: list[GpuInfo] = []
+    seen_indices: set[int] = set()
+    for idx in selected_indices:
+        if idx in seen_indices:
+            continue
+        seen_indices.add(idx)
+        selected.append(by_index.get(idx) or GpuInfo(idx, "GPU", compute_cap=""))
+    if not selected:
+        return ArchPolicy()
+    caps: list[tuple[int, str]] = []
+    non_sm75: list[tuple[int, str]] = []
+    classes: set[str] = set()
+    for gpu in selected:
+        cap = gpu.compute_cap_tuple()
+        cap_text = f"{cap[0]}.{cap[1]}" if cap else ""
+        caps.append((gpu.index, cap_text))
+        kind = gpu.arch_class()
+        classes.add(kind)
+        if kind == "non_sm75":
+            non_sm75.append((gpu.index, cap_text))
+    if "unsupported_legacy" in classes:
+        arch_class = "unsupported_legacy"
+    elif "non_sm75" in classes:
+        arch_class = "non_sm75"
+    elif "sm75" in classes and len(classes) == 1:
+        arch_class = "sm75"
+    elif "unknown" in classes:
+        arch_class = "unknown"
+    else:
+        arch_class = "sm75"
+    mixed = len(classes) > 1
+    compat_classes = {"non_sm75", "unsupported_legacy", "unknown"}
+    if arch_class in compat_classes:
+        mode = "sm75_forced" if force_sm75 else "mainline_compat"
+    else:
+        mode = "sm75_native"
+    return ArchPolicy(
+        arch_mode=mode,
+        gpu_arch_class=arch_class,
+        mixed_arch=mixed,
+        force_sm75=bool(force_sm75 and arch_class in compat_classes),
+        non_sm75_gpus=tuple(non_sm75),
+        selected_caps=tuple(caps),
+    )
 
 
 def query_gpus() -> list[GpuInfo]:
@@ -2791,7 +3533,14 @@ def query_gpus() -> list[GpuInfo]:
     if override:
         gpus: list[GpuInfo] = []
         for item in override.split(","):
-            parts = item.split(":")
+            raw_parts = item.split(":")
+            capability = ""
+            parts: list[str] = []
+            for piece in raw_parts:
+                if piece.startswith("cap="):
+                    capability = piece.split("=", 1)[1].strip()
+                else:
+                    parts.append(piece)
             try:
                 index = int(parts[0])
             except ValueError:
@@ -2838,6 +3587,7 @@ def query_gpus() -> list[GpuInfo]:
                     fan=extras[5],
                     pcie_gen=int(extras[6]) if extras[6] is not None else None,
                     pcie_width=int(extras[7]) if extras[7] is not None else None,
+                    compute_cap=capability,
                 )
             )
         return gpus
@@ -2848,7 +3598,7 @@ def query_gpus() -> list[GpuInfo]:
                 "--query-gpu=index,name,memory.total,memory.used,memory.free,"
                 "utilization.gpu,utilization.memory,power.draw,power.limit,"
                 "temperature.gpu,clocks.sm,clocks.max.sm,fan.speed,"
-                "pcie.link.gen.current,pcie.link.width.current",
+                "pcie.link.gen.current,pcie.link.width.current,compute_cap",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -2906,6 +3656,9 @@ def query_gpus() -> list[GpuInfo]:
         fan = optional_float(12)
         pcie_gen = optional_float(13)
         pcie_width = optional_float(14)
+        compute_cap = parts[15].strip() if len(parts) > 15 else ""
+        if parse_compute_cap(compute_cap) is None:
+            compute_cap = ""
         gpus.append(
             GpuInfo(
                 index,
@@ -2923,6 +3676,7 @@ def query_gpus() -> list[GpuInfo]:
                 fan=fan,
                 pcie_gen=int(pcie_gen) if pcie_gen is not None else None,
                 pcie_width=int(pcie_width) if pcie_width is not None else None,
+                compute_cap=compute_cap,
             )
         )
     return gpus
@@ -3225,6 +3979,16 @@ _DISK_KV_BYTES_LADDER: tuple[int, ...] = tuple(
         524288,
     )
 )
+_DISK_KV_RATIO_LADDER: tuple[int, ...] = (50, 60, 70, 75, 80, 90, 100)
+_DISK_KV_MIN_TOKENS_LADDER: tuple[int, ...] = (
+    512,
+    1024,
+    2048,
+    4096,
+    8192,
+    16384,
+    32768,
+)
 _GGUF_GIB_LADDER: tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
 _GGUF_MIB_LADDER: tuple[int, ...] = (0, 512, 768, 1024, 1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768, 49152, 65536, 98304, 131072)
 _GGUF_SLOTS_LADDER: tuple[int, ...] = (0, 1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512)
@@ -3246,6 +4010,8 @@ NUMERIC_STEP_LADDERS: dict[str, tuple[int, ...]] = {
     "NEMO_INDEXER_PREFILL_MAX_TOKENS": tuple(2**exp for exp in range(10, 21)),
     "INKLING_PREFIX_TILE": tuple(2**exp for exp in range(10, 19)),
     "KV_DISK_CPU_BYTES": _DISK_KV_BYTES_LADDER,
+    "KV_DISK_CACHE_RATIO": _DISK_KV_RATIO_LADDER,
+    "KV_DISK_CACHE_MIN_TOKENS": _DISK_KV_MIN_TOKENS_LADDER,
     "GGUF_QSA_CPU_GIB": _GGUF_GIB_LADDER,
     "GGUF_QSA_GPU_MIB": _GGUF_MIB_LADDER,
     "GGUF_EXPERT_CPU_GIB": _GGUF_GIB_LADDER,
@@ -3271,6 +4037,8 @@ NUMERIC_EMPTY_DEFAULTS: dict[str, str] = {
     "NEMO_INDEXER_PREFILL_MAX_TOKENS": "32768",
     "INKLING_PREFIX_TILE": "16384",
     "KV_DISK_CPU_BYTES": str(4096 * 1024 * 1024),
+    "KV_DISK_CACHE_RATIO": "75",
+    "KV_DISK_CACHE_MIN_TOKENS": "512",
     "QWEN4_MOE_TOP_K": "1",
     "SPECULATIVE_TOKENS": "1",
     "SPECULATIVE_DRAFT_TP_SIZE": "1",
@@ -3477,17 +4245,22 @@ class FieldSpec:
     kind: str = "text"
     options: tuple[str, ...] = ()
     hint_key: str = ""
+    arch_scope: str = "generic"
 
 
 FIELD_SPECS: tuple[FieldSpec, ...] = (
-    FieldSpec("MODE", "field_mode", "runtime", "choice", ("safe", "normal", "fast", "aggressive")),
+    FieldSpec("SAFETY_DIAGNOSTICS", "field_safety_diagnostics", "runtime", "toggle"),
+    FieldSpec("GRAPH_POLICY", "field_graph_policy", "runtime", "choice", GRAPH_POLICY_OPTIONS),
+    FieldSpec("LIVE_METRICS", "field_live_metrics", "service", "toggle"),
+    FieldSpec("QWEN4_SM75_TUNING", "field_qwen4_sm75_tuning", "runtime", "choice", TRISTATE_OPTIONS, arch_scope="sm75"),
+    FieldSpec("QWEN4_HC_SP", "field_qwen4_hc_sp", "runtime", "choice", TRISTATE_OPTIONS, arch_scope="sm75"),
     FieldSpec("OPTIMIZATION_LEVEL", "field_optimization_level", "runtime", "choice", ("", "0", "1", "2", "3")),
     FieldSpec("ATTENTION_BACKEND", "field_attention_backend", "runtime", "choice", ("", "FLASH_ATTN", "TRITON_ATTN", "FLASHINFER", "XFORMERS")),
-    FieldSpec("VLLM_SM75_PREFER_HUMMING", "field_sm75_prefer_humming", "runtime", "choice", ("", "1", "0")),
-    FieldSpec("DEEPSEEK_MARLIN", "field_deepseek_marlin", "runtime", "choice", ("", "1", "0")),
+    FieldSpec("VLLM_SM75_PREFER_HUMMING", "field_sm75_prefer_humming", "runtime", "choice", ("", "1", "0"), arch_scope="sm75"),
+    FieldSpec("DEEPSEEK_MARLIN", "field_deepseek_marlin", "runtime", "choice", ("", "1", "0"), arch_scope="sm75"),
     FieldSpec("QUANTIZATION", "field_quantization", "runtime", "text"),
     FieldSpec("MODEL_VARIANT", "field_model_variant", "runtime", "text"),
-    FieldSpec("PLE_PLACEMENT", "field_ple_placement", "runtime", "choice", ("", "auto", "ram", "ssd")),
+    FieldSpec("PLE_PLACEMENT", "field_ple_placement", "runtime", "choice", ("", "auto", "ram", "ssd"), arch_scope="sm75"),
     FieldSpec("PORT", "field_port", "endpoint", "int"),
     FieldSpec("SERVED_NAME", "field_served_name", "endpoint", "text"),
     FieldSpec("SERVICE_SCOPE", "field_scope", "endpoint", "choice", ("local", "lan")),
@@ -3499,42 +4272,48 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
     FieldSpec("MAX_BATCHED_TOKENS", "field_max_batched_tokens", "context", "int"),
     FieldSpec("LONG_PREFILL_TOKEN_THRESHOLD", "field_long_prefill", "context", "int"),
     FieldSpec("PREFILL_SCHEDULE_INTERVAL", "field_prefill_interval", "context", "int"),
-    FieldSpec("NEMO_INDEXER_PREFILL_MAX_TOKENS", "field_nemo_indexer_prefill_limit", "context", "int"),
-    FieldSpec("INKLING_PREFIX_TILE", "field_inkling_prefix_tile", "context", "int"),
+    FieldSpec("NEMO_INDEXER_PREFILL_MAX_TOKENS", "field_nemo_indexer_prefill_limit", "context", "int", arch_scope="sm75"),
+    FieldSpec("INKLING_PREFIX_TILE", "field_inkling_prefix_tile", "context", "int", arch_scope="sm75"),
     FieldSpec("KV_CACHE_DTYPE", "field_kv_dtype", "kv", "choice", (
         "auto", "fp16", "float16", "fp8", "nvfp4", "int4", "int8", "int8_per_token_head",
         "quark", "turboquant_4bit_nc", "turboquant_k8v4", "int4_group32_swa_fp16",
         "fp8_ds_mla", "nvfp4_ds_mla",
     )),
     FieldSpec("KV_CACHE_MIB", "field_kv_mib", "kv", "int"),
-    FieldSpec("VLLM_KV_CACHE_LAYOUT", "field_kv_layout", "kv", "text"),
+    FieldSpec("VLLM_KV_CACHE_LAYOUT", "field_kv_layout", "kv", "text", arch_scope="sm75"),
     FieldSpec("ENABLE_PREFIX_CACHING", "field_prefix_cache", "kv", "toggle"),
+    FieldSpec("PREFIX_CACHE_RETENTION_INTERVAL", "field_prefix_retention_interval", "kv", "int", arch_scope="sm75"),
+    FieldSpec("PREFIX_CACHE_NEXT_TURN_RETENTION", "field_prefix_next_turn", "kv", "toggle", arch_scope="sm75"),
     FieldSpec("DISABLE_HYBRID_KV_CACHE_MANAGER", "field_disable_hybrid_kv", "kv", "toggle"),
     FieldSpec("MAMBA_CACHE_MODE", "field_mamba_cache_mode", "kv", "choice", ("", "align")),
     FieldSpec("KV_DISK_CACHE_DIR", "field_disk_kv_dir", "kv", "dir"),
     FieldSpec("KV_DISK_CPU_BYTES", "field_disk_kv_cpu_bytes", "kv", "int"),
-    FieldSpec("NEMO_KV_GPU_MIB", "field_nemo_kv_gpu_mib", "kv", "int"),
-    FieldSpec("NEMO_FLASHINFER_STAGING_MIB", "field_nemo_flashinfer_staging", "kv", "int"),
-    FieldSpec("MUSE_INT4_FLASHINFER_STAGING_MIB", "field_muse_int4_flashinfer_staging", "kv", "int"),
+    FieldSpec("KV_DISK_CACHE_SCOPE", "field_disk_kv_scope", "kv", "text"),
+    FieldSpec("KV_DISK_CACHE_RATIO", "field_disk_kv_ratio", "kv", "int"),
+    FieldSpec("KV_DISK_CACHE_MIN_TOKENS", "field_disk_kv_min_tokens", "kv", "int"),
+    FieldSpec("NEMO_KV_GPU_MIB", "field_nemo_kv_gpu_mib", "kv", "int", arch_scope="sm75"),
+    FieldSpec("NEMO_FLASHINFER_STAGING_MIB", "field_nemo_flashinfer_staging", "kv", "int", arch_scope="sm75"),
+    FieldSpec("MUSE_INT4_FLASHINFER_STAGING_MIB", "field_muse_int4_flashinfer_staging", "kv", "int", arch_scope="sm75"),
     FieldSpec("SPECULATIVE_METHOD", "field_spec_method", "speculative", "choice", ("none", "mtp", "dflash", "dflash2", "dspark")),
     FieldSpec("SPECULATIVE_TOKENS", "field_spec_tokens", "speculative", "int"),
     FieldSpec("SPECULATIVE_MODEL", "field_draft", "speculative", "draft"),
-    FieldSpec("SPECULATIVE_DRAFT_SAMPLE_METHOD", "field_spec_sample_method", "speculative", "choice", ("greedy", "probabilistic")),
+    FieldSpec("SPECULATIVE_DRAFT_SAMPLE_METHOD", "field_spec_sample_method", "speculative", "choice", ("greedy", "probabilistic"), arch_scope="sm75"),
     FieldSpec("SPECULATIVE_ATTENTION_BACKEND", "field_spec_attention_backend", "speculative", "choice", ("", "TRITON_ATTN", "FLASH_ATTN", "FLASHINFER")),
     FieldSpec("SPECULATIVE_KV_CACHE_DTYPE", "field_spec_kv_dtype", "speculative", "choice", ("", "auto", "float16", "fp8", "nvfp4")),
     FieldSpec("SPECULATIVE_DRAFT_TP_SIZE", "field_spec_draft_tp", "speculative", "int"),
-    FieldSpec("SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION", "field_spec_local_argmax", "speculative", "toggle"),
+    FieldSpec("SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION", "field_spec_local_argmax", "speculative", "toggle", arch_scope="sm75"),
+    FieldSpec("VLLM_DFLASH_PREP_SEQ_LENS", "field_dflash_prep_seq_lens", "speculative", "choice", ("", "0", "1", "2"), arch_scope="sm75"),
     FieldSpec("PER_REQUEST_SPEC_DECODE_METRICS", "field_spec_metrics", "speculative", "choice", ("none", "summary", "detailed")),
-    FieldSpec("DECODE_CONTEXT_PARALLEL_SIZE", "field_decode_ctx_parallel", "parallel", "choice", ("", "2")),
+    FieldSpec("DECODE_CONTEXT_PARALLEL_SIZE", "field_decode_ctx_parallel", "parallel", "choice", ("", "2"), arch_scope="sm75"),
     FieldSpec("NCCL_P2P_LEVEL", "field_nccl_p2p_level", "parallel", "choice", (
         "", "LOC", "NVL", "PIX", "PXB", "PHB", "NODE", "SYS",
     )),
-    FieldSpec("QWEN4_PARALLEL", "field_qwen4_parallel", "parallel", "choice", ("", "tp2pp2")),
-    FieldSpec("QWEN4_PP_LAYER_PARTITION", "field_qwen4_pp_layers", "parallel", "text"),
-    FieldSpec("MUSE_PARALLEL", "field_muse_parallel", "parallel", "choice", ("", "tp2pp2")),
-    FieldSpec("MUSE_PP_LAYER_PARTITION", "field_muse_pp_layers", "parallel", "text"),
-    FieldSpec("NEMO_PARALLEL", "field_nemo_parallel", "parallel", "choice", ("", "pp4")),
-    FieldSpec("NEMO_PP_LAYER_PARTITION", "field_nemo_pp_layers", "parallel", "text"),
+    FieldSpec("QWEN4_PARALLEL", "field_qwen4_parallel", "parallel", "choice", ("", "tp2pp2"), arch_scope="sm75"),
+    FieldSpec("QWEN4_PP_LAYER_PARTITION", "field_qwen4_pp_layers", "parallel", "text", arch_scope="sm75"),
+    FieldSpec("MUSE_PARALLEL", "field_muse_parallel", "parallel", "choice", ("", "tp2pp2"), arch_scope="sm75"),
+    FieldSpec("MUSE_PP_LAYER_PARTITION", "field_muse_pp_layers", "parallel", "text", arch_scope="sm75"),
+    FieldSpec("NEMO_PARALLEL", "field_nemo_parallel", "parallel", "choice", ("", "pp4"), arch_scope="sm75"),
+    FieldSpec("NEMO_PP_LAYER_PARTITION", "field_nemo_pp_layers", "parallel", "text", arch_scope="sm75"),
     FieldSpec("CUSTOM_ALL_REDUCE_MODE", "field_custom_all_reduce", "parallel", "choice", ("", "auto", "off")),
     FieldSpec("CHAT_TEMPLATE_PRESET", "field_chat_template", "chat", "text"),
     FieldSpec("CHAT_TEMPLATE_FILE", "field_chat_template_file", "chat", "file"),
@@ -3551,25 +4330,25 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
     FieldSpec("__mm_max_image_tokens__", "field_mm_max_image_tokens", "multimodal", "int"),
     FieldSpec("MM_PROCESSOR_KWARGS", "field_mm_processor_kwargs", "multimodal", "text"),
     FieldSpec("MM_LIMIT_JSON", "field_mm_limit_json", "multimodal", "text"),
-    FieldSpec("DISABLE_LOG_STATS", "field_live_metrics", "service", "toggle"),
     FieldSpec("ENFORCE_EAGER", "field_eager", "service", "toggle"),
     FieldSpec("NO_ASYNC_SCHEDULING", "field_no_async", "service", "toggle"),
+    FieldSpec("ALLOW_KV_OVERSUBSCRIPTION", "field_allow_kv_oversubscription", "service", "toggle"),
     FieldSpec("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "field_allow_long", "service", "toggle"),
     FieldSpec("COMPILATION_CONFIG_JSON", "field_compilation_config", "service", "text"),
     FieldSpec("ADDITIONAL_CONFIG_JSON", "field_additional_config", "service", "text"),
-    FieldSpec("ACTIVATION_STEERING", "field_activation_steering", "steering", "toggle"),
-    FieldSpec("ACTIVATION_STEERING_VECTORS", "field_activation_vectors", "steering", "text"),
-    FieldSpec("ACTIVATION_STEERING_CAPTURE", "field_activation_capture", "steering", "text"),
-    FieldSpec("GGUF_QSA_CPU_GIB", "field_gguf_qsa_cpu", "model", "int"),
-    FieldSpec("GGUF_QSA_GPU_MIB", "field_gguf_qsa_gpu", "model", "int"),
-    FieldSpec("GGUF_EXPERT_CPU_GIB", "field_gguf_expert_cpu", "model", "int"),
-    FieldSpec("GGUF_EXPERT_CACHE_SLOTS", "field_gguf_expert_slots", "model", "int"),
-    FieldSpec("GGUF_FILE", "field_gguf_file", "model", "file"),
-    FieldSpec("GGUF_MM_PROJ", "field_gguf_mm_proj", "model", "file"),
-    FieldSpec("QWEN4_LOOP", "field_qwen4_loop", "model", "toggle"),
-    FieldSpec("QWEN4_LOOP_ADAPTER", "field_qwen4_loop_adapter", "model", "file"),
-    FieldSpec("QWEN4_MOE_TOP_K", "field_qwen4_moe_top_k", "model", "int"),
-    FieldSpec("QWEN4_MOE_NORM_CALIBRATION", "field_qwen4_moe_calibration", "model", "choice", ("none", "token_alpha")),
+    FieldSpec("ACTIVATION_STEERING", "field_activation_steering", "steering", "toggle", arch_scope="sm75"),
+    FieldSpec("ACTIVATION_STEERING_VECTORS", "field_activation_vectors", "steering", "text", arch_scope="sm75"),
+    FieldSpec("ACTIVATION_STEERING_CAPTURE", "field_activation_capture", "steering", "text", arch_scope="sm75"),
+    FieldSpec("GGUF_QSA_CPU_GIB", "field_gguf_qsa_cpu", "model", "int", arch_scope="sm75"),
+    FieldSpec("GGUF_QSA_GPU_MIB", "field_gguf_qsa_gpu", "model", "int", arch_scope="sm75"),
+    FieldSpec("GGUF_EXPERT_CPU_GIB", "field_gguf_expert_cpu", "model", "int", arch_scope="sm75"),
+    FieldSpec("GGUF_EXPERT_CACHE_SLOTS", "field_gguf_expert_slots", "model", "int", arch_scope="sm75"),
+    FieldSpec("GGUF_FILE", "field_gguf_file", "model", "file", arch_scope="sm75"),
+    FieldSpec("GGUF_MM_PROJ", "field_gguf_mm_proj", "model", "file", arch_scope="sm75"),
+    FieldSpec("QWEN4_LOOP", "field_qwen4_loop", "model", "toggle", arch_scope="sm75"),
+    FieldSpec("QWEN4_LOOP_ADAPTER", "field_qwen4_loop_adapter", "model", "file", arch_scope="sm75"),
+    FieldSpec("QWEN4_MOE_TOP_K", "field_qwen4_moe_top_k", "model", "int", arch_scope="sm75"),
+    FieldSpec("QWEN4_MOE_NORM_CALIBRATION", "field_qwen4_moe_calibration", "model", "choice", ("none", "token_alpha"), arch_scope="sm75"),
     FieldSpec("START_TIMEOUT", "field_start_timeout", "environment", "int"),
     FieldSpec("SKIP_STARTUP_SMOKE", "field_skip_smoke", "environment", "toggle"),
     FieldSpec("CUDA_DEVICE_ORDER", "field_cuda_order", "environment", "text"),
@@ -3577,6 +4356,185 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
     FieldSpec("TEMPLATE_DIR", "field_template_dir", "system", "dir"),
 )
 FIELD_BY_KEY = {spec.key: spec for spec in FIELD_SPECS}
+
+
+SM75_ONLY_PREFIXES: tuple[str, ...] = (
+    "QWEN4_",
+    "MUSE_",
+    "NEMO_",
+    "INKLING_",
+    "GGUF_",
+    "PREFIX_CACHE_",
+    "VLLM_SM75_",
+    "VLLM_QWEN4_",
+    "VLLM_MUSE_",
+    "VLLM_NEMO_",
+    "VLLM_INKLING_",
+    "VLLM_TURBOQUANT_",
+    "VLLM_DFLASH_",
+    "VLLM_SWA_",
+    "VLLM_ACTIVATION_",
+    "VLLM_QWEN_AUDIT_",
+    "VLLM_INT8KV_",
+)
+
+# Generic fields whose selected values may still be SM75/fork-only.
+MAINLINE_ALLOWED_OPTION_VALUES: dict[str, frozenset[str]] = {
+    "KV_CACHE_DTYPE": frozenset(
+        {"", "auto", "fp16", "float16", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
+    ),
+    "SPECULATIVE_METHOD": frozenset({"", "none", "mtp"}),
+    "SPECULATIVE_KV_CACHE_DTYPE": frozenset({"", "auto", "float16", "fp8"}),
+}
+SM75_ONLY_QUANTIZATIONS: frozenset[str] = frozenset(
+    {"humming", "fractional_q4", "sm75_wint8", "inkling2"}
+)
+MAINLINE_OPTION_FALLBACKS: dict[str, str] = {
+    "KV_CACHE_DTYPE": "auto",
+    "SPECULATIVE_METHOD": "none",
+    "SPECULATIVE_KV_CACHE_DTYPE": "auto",
+    "QUANTIZATION": "",
+}
+
+
+def is_sm75_only_key(key: str) -> bool:
+    spec = FIELD_BY_KEY.get(key)
+    if spec is not None:
+        return spec.arch_scope == "sm75"
+    if key in {
+        "VLLM_DFLASH_PREP_SEQ_LENS",
+        "DEEPSEEK_MARLIN",
+        "PLE_PLACEMENT",
+        "DECODE_CONTEXT_PARALLEL_SIZE",
+        "VLLM_KV_CACHE_LAYOUT",
+        "PREFIX_CACHE_RETENTION_INTERVAL",
+        "PREFIX_CACHE_NEXT_TURN_RETENTION",
+        "ACTIVATION_STEERING",
+        "ACTIVATION_STEERING_VECTORS",
+        "ACTIVATION_STEERING_CAPTURE",
+        "VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC",
+        "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB",
+        "VLLM_USE_BREAKABLE_CUDAGRAPH",
+        "SPECULATIVE_DRAFT_SAMPLE_METHOD",
+        "SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH",
+        "SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION",
+    }:
+        return True
+    return key.startswith(SM75_ONLY_PREFIXES)
+
+
+def field_disabled_for_arch(key: str, arch_mode: str) -> bool:
+    return arch_mode == "mainline_compat" and is_sm75_only_key(key)
+
+
+def option_disabled_for_arch(key: str, value: str, arch_mode: str) -> bool:
+    if arch_mode != "mainline_compat":
+        return False
+    value = str(value or "")
+    if not value:
+        return False
+    if key in SM75_CONFIG_JSON_KEYS:
+        if sanitize_compat_additional_config(value) != value:
+            return True
+        lowered = value.lower()
+        if any(token in lowered for token in SM75_CONFIG_JSON_TOKENS):
+            return True
+    if key == "ATTENTION_BACKEND":
+        lowered = value.strip().lower()
+        if "flashqla" in lowered or "sm75" in lowered:
+            return True
+    allowed = MAINLINE_ALLOWED_OPTION_VALUES.get(key)
+    if allowed is not None:
+        return value not in allowed
+    if key == "QUANTIZATION":
+        return value.strip().lower() in SM75_ONLY_QUANTIZATIONS
+    return False
+
+
+SM75_CONFIG_JSON_KEYS: frozenset[str] = frozenset(
+    {
+        "ADDITIONAL_CONFIG_JSON",
+        "SPECULATIVE_CONFIG",
+        "COMPILATION_CONFIG_JSON",
+        "HF_OVERRIDES_JSON",
+    }
+)
+SM75_CONFIG_JSON_TOKENS: tuple[str, ...] = (
+    "flashqla_legacy",
+    "qwen4_loop_adapter",
+    "qwen4_moe",
+    "vllm_sm75",
+    "sm75_",
+    "use_breakable_cudagraph",
+)
+
+
+def sanitize_compat_additional_config(value: str) -> str:
+    """Strip SM75/fork-only keys from a launcher JSON config payload."""
+    raw = str(value or "")
+    if not raw.strip():
+        return raw
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return raw
+    if not isinstance(parsed, (dict, list)):
+        return raw
+
+    drop = object()
+
+    def clean(item: Any) -> Any:
+        if isinstance(item, dict):
+            result: dict[str, Any] = {}
+            for key, child in item.items():
+                lowered_key = str(key).lower()
+                if (
+                    lowered_key
+                    in {
+                        "qwen4_loop_adapter",
+                        "qwen4_moe",
+                        "use_breakable_cudagraph",
+                    }
+                    or "sm75" in lowered_key
+                ):
+                    continue
+                if (
+                    lowered_key == "gdn_prefill_backend"
+                    and str(child).lower() == "flashqla_legacy"
+                ):
+                    continue
+                cleaned_child = clean(child)
+                if cleaned_child is not drop:
+                    result[key] = cleaned_child
+            return result
+        if isinstance(item, list):
+            return [child for child in (clean(child) for child in item) if child is not drop]
+        if isinstance(item, str):
+            lowered = item.lower()
+            if lowered == "flashqla_legacy" or lowered.startswith("vllm_sm75"):
+                return drop
+        return item
+
+    cleaned = clean(parsed)
+    if cleaned == parsed:
+        return raw
+    return json.dumps(cleaned, separators=(",", ":")) if cleaned else ""
+
+
+def effective_value_for_arch(key: str, value: str, arch_mode: str) -> tuple[str, bool]:
+    value = str(value or "")
+    if field_disabled_for_arch(key, arch_mode):
+        return "", True
+    if arch_mode == "mainline_compat":
+        if key == "SPECULATIVE_CONFIG" and value.strip():
+            return "", True
+        if key in SM75_CONFIG_JSON_KEYS and value.strip():
+            sanitized = sanitize_compat_additional_config(value)
+            if sanitized != value:
+                return sanitized, True
+    if option_disabled_for_arch(key, value, arch_mode):
+        return MAINLINE_OPTION_FALLBACKS.get(key, ""), True
+    return value, False
 
 
 MODEL_GATED_PREFIXES: tuple[tuple[str, frozenset[str]], ...] = (
@@ -3688,7 +4646,13 @@ def field_options_for_family(key: str, family: str, options: Sequence[str]) -> t
 
 EXTRA_LABELS: dict[str, dict[str, str]] = {
     "en": {
-        "field_mode": "Launch mode",
+        "field_mode": "Legacy launch mode preset (MODE, deprecated)",
+        "field_safety_diagnostics": "Safety diagnostics (SAFETY_DIAGNOSTICS)",
+        "field_graph_policy": "Graph policy (GRAPH_POLICY)",
+        "field_live_metrics": "Live metrics (LIVE_METRICS)",
+        "field_disable_log_stats": "Disable log stats (DISABLE_LOG_STATS, legacy)",
+        "field_qwen4_sm75_tuning": "Qwen4 SM75 tuned kernels (QWEN4_SM75_TUNING)",
+        "field_qwen4_hc_sp": "Qwen4 HC-SP (QWEN4_HC_SP)",
         "field_port": "API port",
         "field_served_name": "Served model name",
         "field_scope": "Service scope",
@@ -3708,6 +4672,8 @@ EXTRA_LABELS: dict[str, dict[str, str]] = {
         "field_decode_ctx_parallel": "Decode context parallel",
         "field_nccl_p2p_level": "NCCL P2P level",
         "field_prefix_cache": "Prefix caching",
+        "field_prefix_retention_interval": "Prefix retention interval (tokens)",
+        "field_prefix_next_turn": "SWA next-turn prefix retention",
         "field_message_type": "Message type",
         "field_yarn": "YaRN context scaling",
         "field_qwen4_parallel": "Qwen4 parallel layout",
@@ -3739,12 +4705,22 @@ EXTRA_LABELS: dict[str, dict[str, str]] = {
         "field_skip_smoke": "Skip startup smoke test",
         "field_eager": "Enforce eager mode",
         "field_no_async": "Disable async scheduling",
+        "field_allow_kv_oversubscription": "Allow KV cache oversubscription",
         "field_allow_long": "Allow long max model len",
         "field_disk_kv_dir": "Disk KV cache directory",
         "field_disk_kv_cpu_bytes": "Disk KV CPU staging bytes",
+        "field_disk_kv_scope": "Disk KV prefix scope",
+        "field_disk_kv_ratio": "Disk KV auto cache ratio (%)",
+        "field_disk_kv_min_tokens": "Disk KV auto minimum shared tokens",
     },
     "zh": {
-        "field_mode": "启动模式",
+        "field_mode": "旧启动模式预设（MODE，已弃用）",
+        "field_safety_diagnostics": "安全诊断（SAFETY_DIAGNOSTICS）",
+        "field_graph_policy": "图策略（GRAPH_POLICY）",
+        "field_live_metrics": "实时指标（LIVE_METRICS）",
+        "field_disable_log_stats": "关闭日志统计（DISABLE_LOG_STATS，旧参数）",
+        "field_qwen4_sm75_tuning": "Qwen4 SM75 调优内核（QWEN4_SM75_TUNING）",
+        "field_qwen4_hc_sp": "Qwen4 HC-SP（QWEN4_HC_SP）",
         "field_port": "API 端口",
         "field_served_name": "对外模型名",
         "field_scope": "服务范围",
@@ -3764,6 +4740,8 @@ EXTRA_LABELS: dict[str, dict[str, str]] = {
         "field_decode_ctx_parallel": "解码上下文并行度",
         "field_nccl_p2p_level": "NCCL P2P 级别",
         "field_prefix_cache": "前缀缓存",
+        "field_prefix_retention_interval": "前缀保留检查间隔 (token)",
+        "field_prefix_next_turn": "SWA 下一轮前缀保留",
         "field_message_type": "消息类型",
         "field_yarn": "YaRN 上下文扩展",
         "field_qwen4_parallel": "Qwen4 并行布局",
@@ -3795,9 +4773,13 @@ EXTRA_LABELS: dict[str, dict[str, str]] = {
         "field_skip_smoke": "跳过启动冒烟测试",
         "field_eager": "强制 eager 模式",
         "field_no_async": "禁用异步调度",
+        "field_allow_kv_oversubscription": "允许 KV 缓存超售",
         "field_allow_long": "允许超长上下文",
         "field_disk_kv_dir": "磁盘 KV 缓存目录",
         "field_disk_kv_cpu_bytes": "磁盘 KV CPU 暂存字节数",
+        "field_disk_kv_scope": "磁盘 KV 前缀范围策略",
+        "field_disk_kv_ratio": "磁盘 KV 自动缓存比例 (%)",
+        "field_disk_kv_min_tokens": "磁盘 KV 自动共享前缀最小 token",
     },
 }
 
@@ -3916,6 +4898,486 @@ def detect_default_lang() -> str:
     return "en"
 
 
+# ---------------------------------------------------------------------------
+# Profile guide helpers
+# ---------------------------------------------------------------------------
+
+PROFILE_GUIDE_SPEC_ORDER: tuple[str, ...] = ("dflash2", "dspine", "dspark", "mtp")
+PROFILE_GUIDE_MAINLINE_SPEC_ORDER: tuple[str, ...] = ("mtp",)
+PROFILE_GUIDE_SPEC_DEFAULTS: dict[str, int] = {
+    "dflash2": 7,
+    "dspine": 7,
+    "dspark": 7,
+    "mtp": 3,
+}
+PROFILE_GUIDE_SPEC_METHODS: dict[str, str] = {
+    "none": "none",
+    "dflash2": "dflash",
+    "dspine": "dflash",
+    "dspark": "dspark",
+    "mtp": "mtp",
+}
+PROFILE_GUIDE_GPU_UTIL_STEP = 0.02
+PROFILE_GUIDE_GPU_UTIL_FLOOR = 0.50
+PROFILE_GUIDE_GPU_UTIL_MAX_RETRIES = 5
+PROFILE_GUIDE_KV_OPTIONS: dict[str, tuple[tuple[str, str], ...]] = {
+    "muse_glimmer": (
+        ("fp8", "FP8"),
+        ("float16", "FP16"),
+        ("nvfp4", "NVFP4"),
+        ("int4_group32_swa_fp16", "INT4"),
+    ),
+    "qwen4_moe": (("fp8", "FP8"), ("nvfp4", "NVFP4"), ("float16", "FP16")),
+    "qwen4": (("fp8", "FP8"), ("float16", "FP16")),
+    "qwen35": (
+        ("fp8", "FP8"),
+        ("float16", "FP16"),
+        ("turboquant_4bit_nc", "TurboQuant 4-bit"),
+        ("turboquant_k8v4", "TurboQuant K8V4"),
+    ),
+    "qwen35moe": (("fp8", "FP8"), ("float16", "FP16")),
+    "inkling2": (("fp8", "FP8"), ("float16", "FP16")),
+    "nemochonk": (("fp8_ds_mla", "FP8 MLA"), ("nvfp4", "NVFP4"), ("float16", "FP16")),
+    "deepseek_v41": (("nvfp4_ds_mla", "NVFP4 MLA"),),
+}
+_PROFILE_GUIDE_DEFAULT_KV_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("fp8", "FP8"),
+    ("float16", "FP16"),
+    ("nvfp4", "NVFP4"),
+)
+_PROFILE_GUIDE_KV_TOKENS: dict[str, str] = {
+    "float16": "fp16kv",
+    "fp16": "fp16kv",
+    "fp8": "fp8kv",
+    "fp8_ds_mla": "fp8kv",
+    "nvfp4": "nvfp4kv",
+    "nvfp4_ds_mla": "nvfp4kv",
+    "int4_group32_swa_fp16": "int4kv",
+    "turboquant_4bit_nc": "tq4nc",
+    "turboquant_k8v4": "tqk8v4",
+}
+_PROFILE_GUIDE_FAMILY_MM_DEFAULTS: dict[str, tuple[str, int]] = {
+    "muse_glimmer": ("images_kwargs", 4096),
+    "qwen4_moe": ("images_kwargs", 4096),
+    "qwen4": ("images_kwargs", 4096),
+    "qwen35": ("images_kwargs", 4096),
+    "qwen35moe": ("images_kwargs", 4096),
+    "nemochonk": ("images_kwargs", 4096),
+    "gemma4": ("images_kwargs", 4096),
+    "inkling2": ("images_kwargs", 4096),
+}
+_PROFILE_GUIDE_MULTIMODAL_FAMILIES = frozenset(
+    {
+        "muse_glimmer",
+        "qwen4_moe",
+        "qwen4",
+        "qwen35",
+        "qwen35moe",
+        "nemochonk",
+        "gemma4",
+        "inkling2",
+    }
+)
+
+
+def profile_guide_kv_options(
+    family: str,
+    current: str = "",
+    *,
+    arch_mode: str = "sm75_native",
+) -> list[tuple[str, str]]:
+    family = (family or "").strip().lower()
+    options = list(
+        PROFILE_GUIDE_KV_OPTIONS.get(family, _PROFILE_GUIDE_DEFAULT_KV_OPTIONS)
+    )
+    if arch_mode == "mainline_compat":
+        options = [
+            (value, label)
+            for value, label in options
+            if not option_disabled_for_arch("KV_CACHE_DTYPE", value, arch_mode)
+        ]
+        if not options:
+            options = [("fp8", "FP8"), ("float16", "FP16")]
+    current = (current or "").strip()
+    if current and all(value != current for value, _label in options):
+        if not option_disabled_for_arch("KV_CACHE_DTYPE", current, arch_mode):
+            options.insert(0, (current, current))
+    return options
+
+
+def profile_guide_spec_order(arch_mode: str) -> tuple[str, ...]:
+    if arch_mode == "mainline_compat":
+        return PROFILE_GUIDE_MAINLINE_SPEC_ORDER
+    return PROFILE_GUIDE_SPEC_ORDER
+
+
+def profile_compat_ignored_keys(values: Mapping[str, str]) -> list[str]:
+    """Keys a profile still carries that must not take effect in compat mode."""
+    ignored: list[str] = []
+    for key, raw_value in (values or {}).items():
+        value = str(raw_value or "")
+        if not value:
+            continue
+        if field_disabled_for_arch(key, "mainline_compat") or option_disabled_for_arch(
+            key, value, "mainline_compat"
+        ):
+            ignored.append(key)
+    return sorted(set(ignored))
+
+
+def profile_guide_spec_kind_from_values(
+    values: dict[str, str] | Mapping[str, str],
+    profile: str = "",
+) -> str:
+    method = str(values.get("SPECULATIVE_METHOD", "") or "").strip().lower()
+    tokens = str(values.get("SPECULATIVE_TOKENS", "") or "").strip()
+    draft = str(values.get("SPECULATIVE_MODEL", "") or "")
+    if method in {"", "none"} or tokens == "0":
+        return "none"
+    if method == "dflash":
+        hint = f"{draft} {profile}".lower()
+        if "dspine2" in hint or "dspine" in hint:
+            return "dspine"
+        return "dflash2"
+    if method in {"dspark", "mtp"}:
+        return method
+    return "none"
+
+
+def model_supports_multimodal(path: str | Path) -> bool:
+    directory = Path(path).expanduser() if path else Path()
+    config = read_json_file(directory / "config.json") if directory.is_dir() else {}
+    text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
+    if isinstance(config.get("vision_config"), dict) and config["vision_config"]:
+        return True
+    if isinstance(text_cfg.get("vision_config"), dict) and text_cfg["vision_config"]:
+        return True
+    if config.get("image_token_id") is not None or config.get("vision_start_token_id") is not None:
+        return True
+    arch = config.get("architectures")
+    if isinstance(arch, list):
+        for item in arch:
+            name = str(item)
+            if "VL" in name or "ConditionalGeneration" in name or "Vision" in name:
+                return True
+    processor = read_json_file(directory / "processor_config.json") if directory.is_dir() else {}
+    if isinstance(processor.get("image_processor"), dict) and processor["image_processor"]:
+        return True
+    return False
+
+
+def profile_guide_mm_defaults(path: str | Path, family: str = "") -> dict[str, Any]:
+    directory = Path(path).expanduser() if path else Path()
+    family = (family or "").strip().lower()
+    config_present = directory.is_dir() and (directory / "config.json").is_file()
+    config = read_json_file(directory / "config.json") if directory.is_dir() else {}
+    processor = read_json_file(directory / "processor_config.json") if directory.is_dir() else {}
+    preprocessor = read_json_file(directory / "preprocessor_config.json") if directory.is_dir() else {}
+    supported = model_supports_multimodal(directory) or (
+        not config_present and family in _PROFILE_GUIDE_MULTIMODAL_FAMILIES
+    )
+    image_processor = processor.get("image_processor") if isinstance(processor.get("image_processor"), dict) else {}
+    max_tokens = image_processor.get("max_image_tokens")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, (int, float)) or int(max_tokens) <= 0:
+        max_tokens = None
+    else:
+        max_tokens = int(max_tokens)
+    mode = ""
+    pixels_per_token = 0
+    default_shortest = 0
+    if max_tokens is not None:
+        mode = "images_kwargs"
+    else:
+        size = preprocessor.get("size") if isinstance(preprocessor.get("size"), dict) else {}
+        try:
+            longest = int(size.get("longest_edge") or 0)
+            shortest = int(size.get("shortest_edge") or 0)
+            patch = int(preprocessor.get("patch_size") or 0)
+            merge = int(preprocessor.get("merge_size") or 0)
+        except (TypeError, ValueError):
+            longest = shortest = patch = merge = 0
+        if longest > 0 and patch > 0 and merge > 0:
+            pixels_per_token = (patch * merge) * (patch * merge)
+            max_tokens = max(1, longest // pixels_per_token)
+            default_shortest = shortest
+            mode = "size"
+    if mode == "" and family in _PROFILE_GUIDE_FAMILY_MM_DEFAULTS:
+        mode, fallback_tokens = _PROFILE_GUIDE_FAMILY_MM_DEFAULTS[family]
+        if max_tokens is None:
+            max_tokens = fallback_tokens
+    if not supported:
+        return {"supported": False, "mode": "", "max_tokens": None, "pixels_per_token": 0, "default_shortest_edge": 0}
+    if mode == "":
+        mode = "images_kwargs"
+    if max_tokens is None:
+        max_tokens = 4096
+    return {
+        "supported": True,
+        "mode": mode,
+        "max_tokens": int(max_tokens),
+        "pixels_per_token": int(pixels_per_token),
+        "default_shortest_edge": int(default_shortest),
+    }
+
+
+def apply_profile_guide_mm_tokens(
+    processor_kwargs: str,
+    defaults: Mapping[str, Any],
+    tokens: str,
+) -> str:
+    try:
+        token_count = int(str(tokens).strip())
+    except (TypeError, ValueError):
+        return processor_kwargs
+    if token_count <= 0:
+        return processor_kwargs
+    mode = str(defaults.get("mode") or "")
+    if mode == "images_kwargs":
+        return set_mm_max_image_tokens(processor_kwargs, str(token_count))
+    if mode != "size":
+        return processor_kwargs
+    pixels_per_token = int(defaults.get("pixels_per_token") or 0)
+    if pixels_per_token <= 0:
+        return processor_kwargs
+    text = str(processor_kwargs or "").strip()
+    try:
+        payload = json.loads(text) if text else {}
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    size = payload.get("size") if isinstance(payload.get("size"), dict) else {}
+    longest = token_count * pixels_per_token
+    shortest = size.get("shortest_edge")
+    try:
+        shortest_int = int(shortest) if shortest is not None else 0
+    except (TypeError, ValueError):
+        shortest_int = 0
+    if shortest_int <= 0:
+        shortest_int = int(defaults.get("default_shortest_edge") or 0)
+    if shortest_int <= 0 or shortest_int > longest:
+        shortest_int = longest
+    payload["size"] = {"shortest_edge": shortest_int, "longest_edge": longest}
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def find_profile_guide_draft_model(target_dir: str | Path, spec_kind: str, current: str = "") -> str:
+    current_text = str(current or "").strip()
+    if current_text:
+        candidate = Path(current_text).expanduser()
+        if candidate.is_dir():
+            return str(candidate)
+        if "/" in current_text or current_text.startswith((".", "~")):
+            return current_text
+    target = Path(str(target_dir or "")).expanduser()
+    if not target.is_dir():
+        return ""
+    kind = (spec_kind or "").lower()
+    tokens_by_kind = {
+        "dflash2": ("dflash2",),
+        "dspine": ("dspine2", "dspine"),
+        "dspark": ("dspark",),
+    }
+    tokens = tokens_by_kind.get(kind, ())
+    if not tokens:
+        return ""
+    parent = target.parent
+    candidates: list[tuple[int, str, Path]] = []
+    target_tokens = _profile_guide_name_tokens(target.name)
+    try:
+        children = list(parent.iterdir())
+    except OSError:
+        return ""
+    for child in children:
+        if child == target or not child.is_dir():
+            continue
+        lower = child.name.lower()
+        kind_score = 0
+        for index, token in enumerate(tokens):
+            if token in lower:
+                kind_score = max(kind_score, 30 - index * 5)
+        if not kind_score:
+            continue
+        child_tokens = _profile_guide_name_tokens(child.name)
+        overlap = len(set(target_tokens) & set(child_tokens))
+        same_family = bool(target_tokens and child_tokens and target_tokens[0] == child_tokens[0])
+        score = kind_score + overlap * 20 + (10 if same_family else 0)
+        candidates.append((-score, child.name.casefold(), child))
+    if candidates:
+        candidates.sort()
+        return str(candidates[0][2])
+    return ""
+
+
+def _profile_guide_name_tokens(name: str) -> list[str]:
+    return [token for token in re.split(r"[^a-z0-9]+", str(name or "").casefold()) if token]
+
+
+def profile_guide_infer_variant(path: str | Path, quantization: str = "") -> str:
+    quant = str(quantization or "").strip().lower()
+    if quant in {"fp8", "nvfp4"}:
+        return quant
+    tokens = set(_profile_guide_name_tokens(Path(str(path or "")).name))
+    if tokens & {"nvfp4", "mxfp4"}:
+        return "nvfp4"
+    if tokens & {"fp8"}:
+        return "fp8"
+    if tokens & {"int4", "w4a16", "w4a8", "awq", "gptq"}:
+        return "int4"
+    if tokens & {"int8", "w8a8"}:
+        return "int8"
+    if tokens & {"gguf"}:
+        return "gguf"
+    return ""
+
+
+def conservative_kv_tokens(total_tokens: int) -> int:
+    try:
+        total = int(total_tokens)
+    except (TypeError, ValueError):
+        return 0
+    if total <= 0:
+        return 0
+    if total >= 10000:
+        return (total // 10000) * 10000
+    if total >= 1000:
+        return (total // 1000) * 1000
+    return total
+
+
+def profile_guide_retry_config(
+    concurrency: int,
+    context: int,
+    total_kv_tokens: int,
+    mode: str,
+) -> dict[str, int] | None:
+    try:
+        concurrency = int(concurrency)
+        context = int(context)
+        total_kv_tokens = int(total_kv_tokens)
+    except (TypeError, ValueError):
+        return None
+    if concurrency < 1 or context < 1 or total_kv_tokens < 1:
+        return None
+    available = conservative_kv_tokens(total_kv_tokens)
+    if available < 1:
+        return None
+    mode = (mode or "").strip().lower()
+    if mode == "concurrency":
+        new_concurrency = concurrency
+        new_context = available // new_concurrency
+        if new_context >= 1000:
+            new_context = (new_context // 1000) * 1000
+        if new_context < 1 or new_context >= context:
+            return None
+        return {"MAX_NUM_SEQS": new_concurrency, "MAX_MODEL_LEN": int(new_context)}
+    if mode == "context":
+        new_context = context
+        new_concurrency = available // new_context
+        if new_concurrency >= concurrency:
+            return None
+        if new_concurrency < 1:
+            new_concurrency = 1
+            new_context = available
+            if new_context >= 1000:
+                new_context = (new_context // 1000) * 1000
+        if new_context < 1:
+            return None
+        if new_concurrency == concurrency and new_context == context:
+            return None
+        return {"MAX_NUM_SEQS": int(new_concurrency), "MAX_MODEL_LEN": int(new_context)}
+    return None
+
+
+def profile_guide_lower_gpu_util(
+    current: str | float,
+    *,
+    step: float = PROFILE_GUIDE_GPU_UTIL_STEP,
+    floor: float = PROFILE_GUIDE_GPU_UTIL_FLOOR,
+) -> str | None:
+    try:
+        value = float(current)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value) or not (0.0 < value < 1.0):
+        return None
+    if value <= floor + 1e-9:
+        return None
+    lowered = max(floor, round(value - step, 6))
+    if lowered >= value - 1e-9:
+        return None
+    text = f"{lowered:.6f}".rstrip("0").rstrip(".")
+    return text or None
+
+
+def profile_guide_failure_kind(lines: Sequence[str] | str) -> str:
+    text = lines if isinstance(lines, str) else "\n".join(str(line) for line in lines)
+    lower = text.casefold()
+    if "gpu kv tokens:" in lower or "configured concurrency cannot be admitted" in lower:
+        return "kv"
+    oom_markers = (
+        "cuda out of memory",
+        "outofmemoryerror",
+        "tried to allocate",
+        "memory allocation failed with oom",
+    )
+    if any(marker in lower for marker in oom_markers):
+        return "oom"
+    if parse_kv_capacity_tokens(lines) is not None:
+        return "kv"
+    return ""
+
+
+def parse_kv_capacity_tokens(lines: Sequence[str] | str) -> int | None:
+    text = lines if isinstance(lines, str) else "\n".join(str(line) for line in lines)
+    patterns = (
+        r"GPU KV tokens:\s*([0-9][0-9,]*)",
+        r"GPU KV cache size:\s*([0-9][0-9,]*)\s*tokens",
+        r"estimated maximum model length is\s*([0-9][0-9,]*)",
+    )
+    for pattern in patterns:
+        matches = re.findall(pattern, text, flags=re.IGNORECASE)
+        if matches:
+            try:
+                return int(matches[-1].replace(",", ""))
+            except ValueError:
+                continue
+    return None
+
+
+def profile_guide_default_name(
+    values: Mapping[str, str] | dict[str, str],
+    spec_kind: str,
+) -> str:
+    kind = (spec_kind or "none").strip().lower()
+    if kind == "none":
+        decoder = "nomtp"
+    elif kind == "dflash2":
+        decoder = "dflash2"
+    elif kind == "dspine":
+        decoder = "dspine2"
+    elif kind in {"dspark", "mtp"}:
+        tokens = str(values.get("SPECULATIVE_TOKENS", "") or "")
+        if not tokens.isdigit() or int(tokens) <= 0:
+            tokens = str(PROFILE_GUIDE_SPEC_DEFAULTS.get(kind, 1))
+        decoder = f"{kind}{tokens}"
+    else:
+        decoder = re.sub(r"[^A-Za-z0-9_.-]+", "-", kind).strip("-") or "nomtp"
+    kv = str(values.get("KV_CACHE_DTYPE", "") or "").strip().lower()
+    kv_token = _PROFILE_GUIDE_KV_TOKENS.get(kv, re.sub(r"[^a-z0-9]+", "", kv) or "kv")
+    try:
+        concurrency = max(1, int(str(values.get("MAX_NUM_SEQS", "1") or "1")))
+    except (TypeError, ValueError):
+        concurrency = 1
+    try:
+        context = max(1, int(str(values.get("MAX_MODEL_LEN", "1") or "1")) // 1000)
+    except (TypeError, ValueError):
+        context = 1
+    message = "text-image" if str(values.get("MESSAGE_TYPE", "") or "") == "text+image" else "text-only"
+    raw = f"{decoder}-{kv_token}-{concurrency}x{context}K-{message}.env"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", raw).strip("-")
+
+
 class LauncherConfig:
     """Editable view of Launcher state + profile values."""
 
@@ -3939,6 +5401,7 @@ class LauncherConfig:
         self.explicit: set[str] = set()
         self.profile: str = ""
         self.profile_file: str = ""
+        self.legacy_mode: str = ""
         self.state_raw: dict[str, str] = {}
         self.state_order: list[str] = []
         self.profiles: list[ProfileInfo] = []
@@ -3956,19 +5419,43 @@ class LauncherConfig:
             self.state_raw = parse_shell_state(text)
             self.state_order = [
                 line.split("=", 1)[0].strip()
-                for line in text.splitlines()
-                if "=" in line and not line.lstrip().startswith("#")
+                for line in text.split("\n")
+                if "=" in line
+                and not line.lstrip().startswith("#")
+                and line.split("=", 1)[0].strip() not in ENGINE_INTERNAL_KEYS
             ]
+            for key in ENGINE_INTERNAL_KEYS:
+                self.state_raw.pop(key, None)
         self.values = dict(self.state_raw)
         # Profile pointers and launcher-owned paths live on dedicated attributes;
         # keeping stale copies in values made save_state overwrite the active
         # profile with the previous state's PROFILE value.
         for key in ("PROFILE", "PROFILE_FILE", "launcher_state_version"):
             self.values.pop(key, None)
-        self.values.setdefault("MODE", "fast")
+        # Legacy MODE is a compatibility preset. Load it as the preset source
+        # (kept on the config for display/launch) and fill only axes that were
+        # not supplied explicitly in the state/profile.
+        self.legacy_mode = normalize_legacy_mode(self.values.get("MODE"))
+        if self.legacy_mode:
+            for key, preset_value in LEGACY_MODE_PRESETS[self.legacy_mode].items():
+                if not str(self.values.get(key, "")).strip():
+                    self.values[key] = preset_value
+        self.values.pop("MODE", None)
+        for key, default_value in RUNTIME_POLICY_DEFAULTS.items():
+            if not str(self.values.get(key, "")).strip():
+                self.values[key] = default_value
         self.values.setdefault("PORT", "8000")
         self.values.setdefault("SERVICE_SCOPE", "local")
-        self.values.setdefault("DISABLE_LOG_STATS", "0")
+        self.values["FORCE_SM75_FEATURES"] = (
+            "1" if str(self.values.get("FORCE_SM75_FEATURES", "")).strip() == "1" else "0"
+        )
+        # LIVE_METRICS is the canonical live-metrics axis (default 1 == on).
+        # The legacy DISABLE_LOG_STATS=0|1 is read only when LIVE_METRICS is
+        # not present, and is migrated out of the state.
+        legacy_log_stats = str(self.values.pop("DISABLE_LOG_STATS", "")).strip()
+        if legacy_log_stats in {"0", "1"} and not self.state_raw.get("LIVE_METRICS"):
+            self.values["LIVE_METRICS"] = "0" if legacy_log_stats == "1" else "1"
+        self.values["LIVE_METRICS"] = "1" if str(self.values.get("LIVE_METRICS", "1")).strip() not in {"0", "1"} else str(self.values["LIVE_METRICS"]).strip()
         self.values.setdefault("START_TIMEOUT", "900")
         self.values["PROFILE_DIR"] = str(self.profile_dir)
         self.values["TEMPLATE_DIR"] = str(self.template_dir)
@@ -3976,11 +5463,16 @@ class LauncherConfig:
         self.profile_file = self.state_raw.get("PROFILE_FILE", "")
         self.base = {}
         if self.profile:
-            candidate = self.profile_dir / self.profile
+            resolved_profile = resolve_legacy_profile(self.profile, self.profile_dir)
+            candidate = self.profile_dir / resolved_profile
             if candidate.is_file():
+                self.profile = resolved_profile
                 self.base = read_env_profile(candidate)
-            elif self.profile_file and Path(self.profile_file).is_file():
-                self.base = read_env_profile(Path(self.profile_file))
+            elif self.profile_file:
+                resolved_file = resolve_legacy_profile_file(self.profile_file)
+                if Path(resolved_file).is_file():
+                    self.profile_file = resolved_file
+                    self.base = read_env_profile(Path(resolved_file))
         self.explicit = set()
         for key, value in self.values.items():
             if key in PROFILE_KEYS:
@@ -3995,11 +5487,9 @@ class LauncherConfig:
                 # Non-profile settings (including keys added by newer Launcher
                 # revisions) are console-managed and forwarded to launch.
                 self.explicit.add(key)
-        # Map the console live-metrics toggle to DISABLE_LOG_STATS consistently.
-        if not self.state_raw.get("DISABLE_LOG_STATS"):
-            self.values["DISABLE_LOG_STATS"] = "0" if self.ui_state.live_metrics else "1"
-        else:
-            self.ui_state.live_metrics = self.values.get("DISABLE_LOG_STATS", "0") != "1"
+        # Live metrics (LIVE_METRICS=1 by default) is the canonical axis; the
+        # console toggle mirrors it.
+        self.ui_state.live_metrics = self.values.get("LIVE_METRICS", "1") != "0"
         # Migrate the legacy DISABLE_CUSTOM_ALL_REDUCE boolean to the single
         # CUSTOM_ALL_REDUCE_MODE setting; launcher.sh rejects specifying both.
         legacy_reduce = self.values.get("DISABLE_CUSTOM_ALL_REDUCE", "").strip()
@@ -4091,13 +5581,38 @@ class LauncherConfig:
         if key == "MODEL_FAMILY" and value:
             self._drop_unsupported_model_keys(value)
         if key == "KV_DISK_CACHE_DIR":
-            if value and not self.get("KV_DISK_CPU_BYTES", "").strip():
-                self.values["KV_DISK_CPU_BYTES"] = DEFAULT_KV_DISK_CPU_BYTES
-            elif not value:
-                self.values.pop("KV_DISK_CPU_BYTES", None)
-                self.explicit.discard("KV_DISK_CPU_BYTES")
-        if key == "DISABLE_LOG_STATS":
-            self.ui_state.live_metrics = value != "1"
+            if value:
+                defaults = {
+                    "KV_DISK_CPU_BYTES": DEFAULT_KV_DISK_CPU_BYTES,
+                    "KV_DISK_CACHE_SCOPE": DEFAULT_KV_DISK_SCOPE,
+                    "KV_DISK_CACHE_RATIO": DEFAULT_KV_DISK_RATIO,
+                    "KV_DISK_CACHE_MIN_TOKENS": DEFAULT_KV_DISK_MIN_TOKENS,
+                }
+                for default_key, default_value in defaults.items():
+                    if not self.get(default_key, "").strip():
+                        self.values[default_key] = default_value
+            else:
+                for default_key in DEFAULT_KV_DISK_CACHE_KEYS:
+                    self.values.pop(default_key, None)
+                    self.explicit.discard(default_key)
+        if key == "LIVE_METRICS":
+            if str(value).strip() not in {"0", "1"}:
+                self.values[key] = "1"
+            self.ui_state.live_metrics = str(self.values.get(key, "1")) != "0"
+        if key == "MODE":
+            # MODE is a deprecated compatibility preset; never keep it as an
+            # explicit axis or forward --mode. Fill only axes still unset.
+            preset = LEGACY_MODE_PRESETS.get(normalize_legacy_mode(value))
+            self.values.pop("MODE", None)
+            self.explicit.discard("MODE")
+            if preset:
+                self.legacy_mode = normalize_legacy_mode(value)
+                for axis, axis_value in preset.items():
+                    if not str(self.values.get(axis, "")).strip():
+                        self.values[axis] = axis_value
+            else:
+                self.values.pop(key, None)
+                self.explicit.discard(key)
         if key == "PROFILE_DIR":
             self.profile_dir = Path(value).expanduser() if value else self.profile_dir
             self.scan_profiles()
@@ -4170,9 +5685,25 @@ class LauncherConfig:
             if self.values.get(key) == value:
                 self.values.pop(key, None)
         for key, value in info.values.items():
+            if key in META_KEYS or key.startswith("LAST_"):
+                continue
             self.values[key] = value
             self.explicit.discard(key)
-        self.base = dict(info.values)
+        # Legacy profile MODE is loaded as a compatibility preset: fill axes
+        # the profile did not set itself.
+        profile_mode = normalize_legacy_mode(info.values.get("MODE", ""))
+        if profile_mode:
+            for key, preset_value in LEGACY_MODE_PRESETS[profile_mode].items():
+                if not str(info.values.get(key, "")).strip() and key not in self.explicit:
+                    self.values[key] = preset_value
+        self.base = {
+            key: value
+            for key, value in info.values.items()
+            if key not in META_KEYS and not key.startswith("LAST_")
+        }
+        for key in RUNTIME_POLICY_KEYS:
+            if key in self.values and key not in self.base:
+                self.base[key] = self.values[key]
         self.profile = info.relative
         self.profile_file = ""
         family = (self.values.get("MODEL_FAMILY", "") or "").strip().lower()
@@ -4211,8 +5742,19 @@ class LauncherConfig:
         family = detect_model_family(directory)
         quant = detect_quantization(directory, family)
         self.set("MODEL_FAMILY", family)
-        if quant:
+        preserve_explicit_humming = (
+            self.get("QUANTIZATION") == "humming"
+            and "QUANTIZATION" in self.explicit
+        )
+        if preserve_explicit_humming:
+            pass
+        elif quant:
             self.set("QUANTIZATION", quant)
+        elif "QUANTIZATION" in self.values or "QUANTIZATION" in self.base:
+            # The new model has no safely mapped quantization (for example
+            # modelopt MXFP8). Keep an explicit empty override so a stale
+            # previous model/profile value cannot force the wrong quantizer.
+            self.set("QUANTIZATION", "")
         self.note_recent("target", text)
         # Drop a profile that belongs to another model family; auto-match if enabled.
         current = self.current_profile_info()
@@ -4239,8 +5781,17 @@ class LauncherConfig:
         target.insert(0, path)
         del target[12:]
 
-    def save_as_profile(self, name: str) -> Path:
-        safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", name.strip()).strip(".-") or "user-profile"
+    def save_as_profile(
+        self,
+        name: str,
+        *,
+        include_runtime_policy: bool = True,
+        arch_mode: str = "sm75_native",
+    ) -> Path:
+        raw_name = name.strip()
+        if raw_name.lower().endswith(".env"):
+            raw_name = raw_name[:-4]
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", raw_name).strip(".-") or "user-profile"
         family = self.get("MODEL_FAMILY", "")
         if not family:
             model_dir = self.get("MODEL_DIR", "")
@@ -4269,8 +5820,15 @@ class LauncherConfig:
         defaults = {
             "MODEL_FAMILY": family,
             "MODEL_VARIANT": self.get("MODEL_VARIANT", "") or "custom",
-            "QUANTIZATION": self.get("QUANTIZATION", "") or "auto",
-            "KV_CACHE_DTYPE": "fp16",
+            "QUANTIZATION": (
+                effective_value_for_arch(
+                    "QUANTIZATION",
+                    self.get("QUANTIZATION", "") or "auto",
+                    arch_mode,
+                )[0]
+                or "auto"
+            ),
+            "KV_CACHE_DTYPE": "auto" if arch_mode == "mainline_compat" else "fp16",
             "MAX_MODEL_LEN": str((model_summary.native_context if model_summary and model_summary.native_context else 0) or 131072),
             "GPU_UTIL": "0.92",
             "MAX_NUM_SEQS": "1",
@@ -4281,12 +5839,22 @@ class LauncherConfig:
         values: dict[str, str] = {}
         for key in PROFILE_KEYS:
             value = self.get(key, "")
-            if key == "MODE" and value not in {"fast", "normal"}:
+            if key == "MODE":
                 continue
-            if key == "KV_CACHE_DTYPE" and value not in allowed_kv:
+            if arch_mode == "mainline_compat":
+                if is_sm75_only_key(key):
+                    continue
+                value, _changed = effective_value_for_arch(key, value, arch_mode)
+            if key in RUNTIME_POLICY_KEYS and not include_runtime_policy:
                 continue
-            if key == "MUSE_INT4_FLASHINFER_STAGING_MIB" and (
-                family != "muse_glimmer" or self.get("KV_CACHE_DTYPE") != "int4_group32_swa_fp16"
+            if key == "GRAPH_POLICY" and value not in GRAPH_POLICY_OPTIONS:
+                continue
+            if key in {"QWEN4_SM75_TUNING", "QWEN4_HC_SP"} and value not in TRISTATE_OPTIONS:
+                continue
+            if key in {"SAFETY_DIAGNOSTICS", "LIVE_METRICS"} and value not in BOOL01_OPTIONS:
+                continue
+            if key == "KV_CACHE_DTYPE" and value not in allowed_kv and not (
+                arch_mode == "mainline_compat" and value == "auto"
             ):
                 continue
             if key == "INKLING_PREFIX_TILE" and family != "inkling2":
@@ -4296,8 +5864,38 @@ class LauncherConfig:
         for key, value in defaults.items():
             if not values.get(key):
                 values[key] = value
+        method = values.get("SPECULATIVE_METHOD", "")
+        if method in {"none", ""}:
+            for key in (
+                "SPECULATIVE_MODEL",
+                "SPECULATIVE_DRAFT_SAMPLE_METHOD",
+                "SPECULATIVE_ATTENTION_BACKEND",
+                "SPECULATIVE_KV_CACHE_DTYPE",
+                "SPECULATIVE_DRAFT_TP_SIZE",
+                "SPECULATIVE_MAX_MODEL_LEN",
+                "SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION",
+                "SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH",
+                "SPECULATIVE_CONFIG",
+            ):
+                values.pop(key, None)
+        elif method == "mtp":
+            # MTP launcher shortcuts reject DFlash-only fields as a unit.
+            for key in (
+                "SPECULATIVE_DRAFT_SAMPLE_METHOD",
+                "SPECULATIVE_ATTENTION_BACKEND",
+                "SPECULATIVE_KV_CACHE_DTYPE",
+                "SPECULATIVE_DRAFT_TP_SIZE",
+                "SPECULATIVE_MAX_MODEL_LEN",
+                "SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION",
+                "SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH",
+                "SPECULATIVE_CONFIG",
+            ):
+                values.pop(key, None)
         if values.get("SPECULATIVE_METHOD") in {"none", ""}:
-            values["SPECULATIVE_TOKENS"] = values.get("SPECULATIVE_TOKENS") or "0"
+            if arch_mode == "mainline_compat":
+                values["SPECULATIVE_TOKENS"] = "0"
+            else:
+                values["SPECULATIVE_TOKENS"] = values.get("SPECULATIVE_TOKENS") or "0"
         lines = ["# Saved by VLLM 2080 Ti Launcher Console"]
         for key in PROFILE_KEYS:
             if key in values:
@@ -4307,14 +5905,120 @@ class LauncherConfig:
         self.profile_file = ""
         self.base = read_env_profile(target)
         for key, value in self.base.items():
+            if arch_mode == "mainline_compat" and (
+                is_sm75_only_key(key)
+                or option_disabled_for_arch(key, self.get(key, ""), arch_mode)
+                or (
+                    key
+                    in {
+                        "SPECULATIVE_TOKENS",
+                        "SPECULATIVE_MODEL",
+                        "SPECULATIVE_KV_CACHE_DTYPE",
+                    }
+                    and option_disabled_for_arch(
+                        "SPECULATIVE_METHOD",
+                        self.get("SPECULATIVE_METHOD", ""),
+                        arch_mode,
+                    )
+                )
+            ):
+                # Keep the saved old value in the instance state; it remains
+                # inactive until SM75 features are re-enabled or SM75 GPUs are
+                # selected again.
+                self.explicit.discard(key)
+                continue
             self.values[key] = value
             self.explicit.discard(key)
         self.scan_profiles()
         self.save_state()
         return target
 
+    def instance_preset_snapshot(self) -> dict[str, Any]:
+        """Return a complete, portable view of the current instance config."""
+
+        snapshot = self.snapshot()
+        values = {
+            str(key): str(value)
+            for key, value in (snapshot.get("values") or {}).items()
+            if isinstance(value, (str, int, float, bool))
+        }
+        # The risk acknowledgement is per instance; presets must not carry it.
+        values.pop("FORCE_SM75_FEATURES", None)
+        if self.profile:
+            values["PROFILE"] = self.profile
+        if self.profile_file:
+            values["PROFILE_FILE"] = self.profile_file
+        model_dir = values.get("MODEL_DIR", "")
+        if model_dir and not values.get("SERVED_NAME"):
+            values["SERVED_NAME"] = Path(model_dir).name
+        for key, default in (
+            ("MODE", "fast"),
+            ("PORT", "8000"),
+            ("SERVICE_SCOPE", "local"),
+            ("START_TIMEOUT", "900"),
+        ):
+            if not values.get(key):
+                values[key] = default
+        snapshot["values"] = values
+        return snapshot
+
+    def save_instance_preset(self, store: "PresetStore", name: str) -> presets.PresetInfo:
+        self.save_state()
+        snapshot = self.instance_preset_snapshot()
+        return store.save(
+            name,
+            snapshot["values"],
+            explicit=[
+                key
+                for key in (snapshot.get("explicit") or [])
+                if key != "FORCE_SM75_FEATURES"
+            ],
+        )
+
+    def load_instance_preset(self, store: "PresetStore", name_or_path: str) -> presets.PresetInfo:
+        payload = store.load(name_or_path)
+        values = dict(payload.get("values") or {})
+        values["FORCE_SM75_FEATURES"] = "0"
+        profile = str(values.pop("PROFILE", "") or "")
+        profile_file = str(values.pop("PROFILE_FILE", "") or "")
+        snapshot = {
+            "values": values,
+            "profile": profile,
+            "profile_file": profile_file,
+            "explicit": [
+                key
+                for key in (payload.get("explicit") or [])
+                if key != "FORCE_SM75_FEATURES"
+            ],
+        }
+        self.apply_snapshot(snapshot, save=True)
+        # A preset is self-contained: if its route profile is unavailable on
+        # this checkout, keep the saved field values instead of failing on
+        # launch with "Profile not found".
+        if (self.profile or self.profile_file) and not self._profile_resolves():
+            self.profile = ""
+            self.profile_file = ""
+            self.base = {}
+            self.save_state()
+        info = store.info(str(payload.get("path") or name_or_path))
+        self.scan_profiles()
+        return info
+
+    def _profile_resolves(self) -> bool:
+        if self.profile:
+            candidate = self.profile_dir / self.profile
+            if candidate.is_file():
+                return True
+        if self.profile_file and Path(self.profile_file).expanduser().is_file():
+            return True
+        return not self.profile and not self.profile_file
+
     def save_state(self) -> None:
         state = dict(self.state_raw)
+        # Legacy MODE / DISABLE_LOG_STATS are migrated to explicit axes and
+        # must not be written back (state save uses explicit fields only).
+        state.pop("MODE", None)
+        state.pop("DISABLE_LOG_STATS", None)
         state["launcher_state_version"] = state.get("launcher_state_version", "2")
         state["MODEL_DIR"] = self.get("MODEL_DIR", "")
         state["PROFILE_DIR"] = str(self.profile_dir)
@@ -4331,6 +6035,9 @@ class LauncherConfig:
             }:
                 continue
             state[key] = value
+        state["FORCE_SM75_FEATURES"] = (
+            "1" if str(self.values.get("FORCE_SM75_FEATURES", "0")).strip() == "1" else "0"
+        )
         # Remove managed profile keys that were cleared.
         managed = set(PROFILE_KEYS) | {"SERVED_NAME", "MODEL_DIR"}
         for key in list(state.keys()):
@@ -4355,12 +6062,19 @@ class LauncherConfig:
 
     def ui_effective(self, key: str) -> str:
         if key == "DISABLE_LOG_STATS":
-            return "0" if self.ui_state.live_metrics else "1"
+            return "0" if self.values.get("LIVE_METRICS", "1") != "0" else "1"
+        if key == "LIVE_METRICS":
+            return "0" if self.values.get("LIVE_METRICS", "1") == "0" else "1"
         return self.get(key, "")
 
-    def build_launch_command(self) -> tuple[list[str], dict[str, str]]:
+    def build_launch_command(
+        self,
+        *,
+        arch_policy: ArchPolicy | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
         args = [str(self.root / "launcher.sh"), "--non-interactive"]
         values = dict(self.values)
+        compat = arch_policy is not None and arch_policy.arch_mode == "mainline_compat"
 
         def add_flag(flag: str, key: str) -> None:
             value = values.get(key, "")
@@ -4371,7 +6085,8 @@ class LauncherConfig:
         if self.profile:
             args.extend(["--profile", self.profile])
         add_flag("--served-name", "SERVED_NAME")
-        add_flag("--mode", "MODE")
+        if values.get("MODE", "").strip():
+            add_flag("--mode", "MODE")
         add_flag("--gpu-devices", "GPU_DEVICES")
         add_flag("--tp-size", "TP_SIZE")
         add_flag("--pp-size", "PP_SIZE")
@@ -4392,7 +6107,13 @@ class LauncherConfig:
         for key, value in values.items():
             if key in PROFILE_KEYS or key in BASIC_FLAG_KEYS or key in PATH_KEYS or key in META_KEYS:
                 continue
-            if key.startswith("LAST_") or key in {"launcher_state_version", "PROFILE_FILE"}:
+            if key.startswith("LAST_") or key in {
+                "launcher_state_version",
+                "PROFILE_FILE",
+                "MODE",
+                "DISABLE_LOG_STATS",
+                "FORCE_SM75_FEATURES",
+            }:
                 continue
             if not re.match(r"^[A-Z][A-Z0-9_]*$", key):
                 continue
@@ -4404,9 +6125,68 @@ class LauncherConfig:
                 valid_bytes = False
             if not valid_bytes:
                 values["KV_DISK_CPU_BYTES"] = DEFAULT_KV_DISK_CPU_BYTES
-            pass_keys.add("KV_DISK_CPU_BYTES")
-        pass_keys.add("DISABLE_LOG_STATS")
-        values["DISABLE_LOG_STATS"] = self.ui_effective("DISABLE_LOG_STATS")
+            if not values.get("KV_DISK_CACHE_SCOPE", "").strip():
+                values["KV_DISK_CACHE_SCOPE"] = DEFAULT_KV_DISK_SCOPE
+            if not values.get("KV_DISK_CACHE_RATIO", "").strip():
+                values["KV_DISK_CACHE_RATIO"] = DEFAULT_KV_DISK_RATIO
+            if not values.get("KV_DISK_CACHE_MIN_TOKENS", "").strip():
+                values["KV_DISK_CACHE_MIN_TOKENS"] = DEFAULT_KV_DISK_MIN_TOKENS
+            for key in DEFAULT_KV_DISK_CACHE_KEYS:
+                pass_keys.add(key)
+        # Always pass the explicit runtime policy axes (legacy preset wins
+        # only for axes still unset in the state; values are already filled).
+        for key in RUNTIME_POLICY_KEYS:
+            pass_keys.add(key)
+            if not str(values.get(key, "")).strip():
+                values[key] = RUNTIME_POLICY_DEFAULTS.get(key, "")
+        values["LIVE_METRICS"] = self.ui_effective("LIVE_METRICS")
+        if compat:
+            # Generic fields can still hold route values that are SM75/fork-only.
+            # Keep the original state untouched but launch with the safe fallback.
+            raw_spec_method = str(
+                values.get("SPECULATIVE_METHOD", "")
+                or self.base.get("SPECULATIVE_METHOD", "")
+            )
+            spec_method = raw_spec_method
+            if option_disabled_for_arch("SPECULATIVE_METHOD", raw_spec_method, "mainline_compat"):
+                spec_method = MAINLINE_OPTION_FALLBACKS["SPECULATIVE_METHOD"]
+            for key in ("KV_CACHE_DTYPE", "SPECULATIVE_METHOD", "SPECULATIVE_KV_CACHE_DTYPE", "QUANTIZATION"):
+                raw_value = values.get(key, "") or self.base.get(key, "")
+                if raw_value and option_disabled_for_arch(key, raw_value, "mainline_compat"):
+                    values[key] = MAINLINE_OPTION_FALLBACKS.get(key, "")
+                    pass_keys.add(key)
+            if spec_method in {"", "none"}:
+                values["SPECULATIVE_METHOD"] = "none"
+                values["SPECULATIVE_TOKENS"] = "0"
+                values["SPECULATIVE_MODEL"] = ""
+                pass_keys.update({"SPECULATIVE_METHOD", "SPECULATIVE_TOKENS"})
+                pass_keys.discard("SPECULATIVE_MODEL")
+                for key in (
+                    "SPECULATIVE_DRAFT_SAMPLE_METHOD",
+                    "SPECULATIVE_ATTENTION_BACKEND",
+                    "SPECULATIVE_KV_CACHE_DTYPE",
+                    "SPECULATIVE_DRAFT_TP_SIZE",
+                    "SPECULATIVE_MAX_MODEL_LEN",
+                    "SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION",
+                    "SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH",
+                    "SPECULATIVE_CONFIG",
+                ):
+                    pass_keys.discard(key)
+            elif spec_method == "mtp":
+                for key in (
+                    "SPECULATIVE_DRAFT_SAMPLE_METHOD",
+                    "SPECULATIVE_ATTENTION_BACKEND",
+                    "SPECULATIVE_KV_CACHE_DTYPE",
+                    "SPECULATIVE_DRAFT_TP_SIZE",
+                    "SPECULATIVE_MAX_MODEL_LEN",
+                    "SPECULATIVE_USE_LOCAL_ARGMAX_REDUCTION",
+                    "SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH",
+                    "SPECULATIVE_CONFIG",
+                ):
+                    pass_keys.discard(key)
+            # Raw advanced speculative JSON is fork-specific and must not
+            # conflict with the normalized shortcut fields above.
+            pass_keys.discard("SPECULATIVE_CONFIG")
         # Always pass the model family/quant detected by the browser when no profile
         # is selected, so manual launches stay consistent with the UI summary.
         if not self.profile or self.profile not in {p.relative for p in self.profiles}:
@@ -4415,27 +6195,41 @@ class LauncherConfig:
                     pass_keys.add(key)
         family = self.effective_family()
         for key in sorted(pass_keys):
+            if key == "FORCE_SM75_FEATURES":
+                continue
+            if compat and is_sm75_only_key(key):
+                continue
             if family and is_model_specific_key(key) and not field_supported_for_family(key, family):
                 continue
             value = values.get(key, "")
+            if compat:
+                value, _changed = effective_value_for_arch(key, value, "mainline_compat")
             if (
                 key == "REASONING_PARSER"
                 and "REASONING_PARSER" not in self.base
                 and reasoning_parser_is_stale_for_family(value, family)
             ):
                 continue
-            if key == "DISABLE_LOG_STATS":
+            if key == "LIVE_METRICS":
                 value = self.ui_effective(key)
             if value == "":
                 if key in self.base:
                     args.extend(["--set", f"{key}="])
                 continue
             args.extend(["--set", f"{key}={value}"])
+        if arch_policy is not None and arch_policy.gpu_arch_class in {
+            "non_sm75",
+            "unsupported_legacy",
+            "unknown",
+        }:
+            args.extend(["--set", f"FORCE_SM75_FEATURES={'1' if arch_policy.force_sm75 else '0'}"])
 
         env = dict(os.environ)
         # Strip launcher config keys inherited from the shell so only our explicit
         # choices override the selected profile inside launcher.sh.
         for key in self.known_keys():
+            env.pop(key, None)
+        for key in ENGINE_INTERNAL_KEYS:
             env.pop(key, None)
         env.update(
             {
@@ -4494,22 +6288,45 @@ class LauncherConfig:
             and key not in {"LOG_DIR", "STATE_FILE", "RUNTIME_ROOT"}
         }
         self.values = clean
-        self.values.setdefault("MODE", "fast")
+        # Re-apply legacy MODE snapshots as compatibility presets (explicit axes
+        # win) and migrate the deprecated DISABLE_LOG_STATS alias.
+        legacy_mode = normalize_legacy_mode(self.values.get("MODE"))
+        if legacy_mode:
+            for key, preset_value in LEGACY_MODE_PRESETS[legacy_mode].items():
+                if not str(self.values.get(key, "")).strip():
+                    self.values[key] = preset_value
+        self.values.pop("MODE", None)
+        for key, default_value in RUNTIME_POLICY_DEFAULTS.items():
+            if not str(self.values.get(key, "")).strip():
+                self.values[key] = default_value
+        legacy_log_stats = str(self.values.pop("DISABLE_LOG_STATS", "")).strip()
+        if legacy_log_stats in {"0", "1"} and not str(self.values.get("LIVE_METRICS", "")).strip():
+            self.values["LIVE_METRICS"] = "0" if legacy_log_stats == "1" else "1"
+        if str(self.values.get("LIVE_METRICS", "1")).strip() not in {"0", "1"}:
+            self.values["LIVE_METRICS"] = "1"
+        self.ui_state.live_metrics = self.values.get("LIVE_METRICS", "1") != "0"
         self.values.setdefault("PORT", "8000")
         self.values.setdefault("SERVICE_SCOPE", "local")
-        self.values.setdefault("DISABLE_LOG_STATS", "0")
         self.values.setdefault("START_TIMEOUT", "900")
+        # The risk acknowledgement is per instance and is never imported from
+        # presets, JIT cache snapshots, or profile files.
+        self.values["FORCE_SM75_FEATURES"] = "0"
         self.values["PROFILE_DIR"] = str(self.profile_dir)
         self.values["TEMPLATE_DIR"] = str(self.template_dir)
         self.profile = str(snapshot.get("profile") or "")
         self.profile_file = str(snapshot.get("profile_file") or "")
         self.base = {}
         if self.profile:
-            candidate = self.profile_dir / self.profile
+            resolved_profile = resolve_legacy_profile(self.profile, self.profile_dir)
+            candidate = self.profile_dir / resolved_profile
             if candidate.is_file():
+                self.profile = resolved_profile
                 self.base = read_env_profile(candidate)
-            elif self.profile_file and Path(self.profile_file).is_file():
-                self.base = read_env_profile(Path(self.profile_file))
+            elif self.profile_file:
+                resolved_file = resolve_legacy_profile_file(self.profile_file)
+                if Path(resolved_file).is_file():
+                    self.profile_file = resolved_file
+                    self.base = read_env_profile(Path(resolved_file))
         explicit = snapshot.get("explicit")
         if isinstance(explicit, (list, tuple, set)):
             self.explicit = {str(key) for key in explicit}
@@ -4519,6 +6336,7 @@ class LauncherConfig:
                 for key in self.values
                 if key not in PATH_KEYS and key not in META_KEYS and key not in PROFILE_KEYS
             }
+        self.explicit.discard("FORCE_SM75_FEATURES")
         if not self.state_raw:
             self.state_raw = {}
         family = self.effective_family()
@@ -5070,6 +6888,322 @@ class UpdateManager:
 
 
 # ---------------------------------------------------------------------------
+# Runtime image inspection and build manager
+# ---------------------------------------------------------------------------
+
+
+class RuntimeImageManager:
+    """Inspect and build the Docker runtime image without blocking the UI."""
+
+    def __init__(
+        self,
+        root: Path,
+        *,
+        env: dict[str, str] | None = None,
+        docker_command: str | None = None,
+    ):
+        self.root = Path(root).resolve()
+        self.script = self.root / "build.sh"
+        self.metadata = read_project_metadata(self.root)
+        self._env_override = env
+        self._docker_override = docker_command
+        self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._cached_states: dict[tuple[str, str], tuple[str, float]] = {}
+        self._cached_checking: set[tuple[str, str]] = set()
+        self.lines: deque[str] = deque(maxlen=900)
+        self.running = False
+        self.done = False
+        self.rc: int | None = None
+        self.cancelled = False
+        self.cancelling = False
+        self.started = 0.0
+        self._thread: threading.Thread | None = None
+        self._proc: subprocess.Popen[str] | None = None
+        self._cancel_event = threading.Event()
+
+    def _env(self) -> dict[str, str]:
+        return dict(os.environ if self._env_override is None else self._env_override)
+
+    def _docker_command(self, env: dict[str, str]) -> str:
+        return self._docker_override or env.get("VLLM_DOCKER_COMMAND", "") or "docker"
+
+    def _expand(self, value: str, env: dict[str, str]) -> str:
+        def replace(match: re.Match[str]) -> str:
+            key = match.group(1)
+            if key in self.metadata:
+                return self.metadata[key]
+            return env.get(key, match.group(0))
+
+        expanded = value
+        for _ in range(4):
+            updated = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", replace, expanded)
+            if updated == expanded:
+                break
+            expanded = updated
+        return expanded
+
+    def image_name(self, family: str = "") -> str:
+        env = self._env()
+        fork_release = self._expand(self.metadata.get("FORK_RELEASE", ""), env).strip()
+        vllm_version = self._expand(self.metadata.get("DOCKER_VLLM_VERSION", ""), env).strip()
+        fallback = ""
+        if fork_release and vllm_version:
+            fallback = f"vllm-2080ti:{fork_release}-vllm{vllm_version}"
+        requested = env.get("VLLM_DOCKER_IMAGE", "").strip()
+        default_image = requested or fallback
+        if family.strip().lower() == "nemochonk":
+            nemo = self._expand(self.metadata.get("NEMO_DOCKER_IMAGE", ""), env).strip()
+            if nemo:
+                return (
+                    env.get("VLLM_NEMO_DOCKER_IMAGE", "").strip()
+                    or requested
+                    or nemo
+                )
+        return default_image
+
+    def image_key(self, family: str = "") -> tuple[str, str]:
+        env = self._env()
+        return self._docker_command(env), self.image_name(family)
+
+    def image_state(self, family: str = "", *, force: bool = False, timeout: float = 5.0) -> str:
+        """Return present, missing, or unknown for the active runtime image."""
+        if not self.script.is_file():
+            return "unknown"
+        env = self._env()
+        if env.get("VLLM_RUNTIME_BACKEND", "docker") != "docker":
+            return "unknown"
+        docker = self._docker_command(env)
+        image = self.image_name(family)
+        if not image:
+            return "unknown"
+        key = (docker, image)
+        now = time.monotonic()
+        with self._state_lock:
+            cached = self._cached_states.get(key)
+            if not force and cached is not None:
+                ttl = 30.0 if cached[0] == "present" else 3.0
+                if now - cached[1] < ttl:
+                    return cached[0]
+        state = "unknown"
+        try:
+            result = subprocess.run(
+                [docker, "image", "inspect", image],
+                cwd=str(self.root),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                check=False,
+            )
+            if result.returncode == 0:
+                state = "present"
+            else:
+                detail = f"{result.stderr or ''}\n{result.stdout or ''}".lower()
+                if any(
+                    marker in detail
+                    for marker in (
+                        "no such image",
+                        "no such object",
+                        "image not known",
+                        "not found",
+                        "does not exist",
+                    )
+                ):
+                    state = "missing"
+        except (OSError, subprocess.SubprocessError):
+            state = "unknown"
+        with self._state_lock:
+            self._cached_states[key] = (state, time.monotonic())
+        return state
+
+    def cached_state(self, family: str = "", *, max_age: float | None = None) -> str:
+        key = self.image_key(family)
+        with self._state_lock:
+            cached = self._cached_states.get(key)
+            if cached is None:
+                return "unknown"
+            if max_age is not None and time.monotonic() - cached[1] > max_age:
+                return "unknown"
+            return cached[0]
+
+    def mark_present(self, family: str = "") -> None:
+        key = self.image_key(family)
+        with self._state_lock:
+            self._cached_states[key] = ("present", time.monotonic())
+
+    def invalidate(self, family: str = "") -> None:
+        key = self.image_key(family)
+        with self._state_lock:
+            self._cached_states.pop(key, None)
+
+    def check_async(self, family: str = "") -> bool:
+        if not self.script.is_file():
+            return False
+        key = self.image_key(family)
+        with self._state_lock:
+            if key in self._cached_checking:
+                return False
+            self._cached_checking.add(key)
+
+        def worker() -> None:
+            try:
+                self.image_state(family, force=True)
+            finally:
+                with self._state_lock:
+                    self._cached_checking.discard(key)
+
+        threading.Thread(target=worker, name="launcher-image-check", daemon=True).start()
+        return True
+
+    def checking(self, family: str = "") -> bool:
+        key = self.image_key(family)
+        with self._state_lock:
+            return key in self._cached_checking
+
+    def build_command(self, family: str = "") -> list[str]:
+        args = ["bash", str(self.script)]
+        if family.strip().lower() == "nemochonk":
+            args.append("--with-nemochonk")
+        return args
+
+    def build_env(self, family: str = "") -> dict[str, str]:
+        env = self._env()
+        env.setdefault("VLLM_DOCKER_COMMAND", self._docker_command(env))
+        image = self.image_name(family)
+        if image:
+            if family.strip().lower() == "nemochonk":
+                env["VLLM_NEMO_DOCKER_IMAGE"] = image
+            else:
+                env["VLLM_DOCKER_IMAGE"] = image
+        return env
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "running": self.running,
+                "done": self.done,
+                "rc": self.rc,
+                "lines": list(self.lines),
+                "started": self.started,
+                "cancelling": self.cancelling,
+                "cancelled": self.cancelled,
+            }
+
+    def _log(self, line: str) -> None:
+        line = line.rstrip("\r\n")
+        if not line:
+            return
+        with self._lock:
+            self.lines.append(line[-1600:])
+
+    def start_build(self, family: str = "") -> bool:
+        if not self.script.is_file():
+            return False
+        with self._lock:
+            if self.running:
+                return False
+            self.running = True
+            self.done = False
+            self.rc = None
+            self.cancelled = False
+            self.cancelling = False
+            self.started = time.time()
+            self.lines.clear()
+        self._cancel_event.clear()
+        command = self.build_command(family)
+        self._log("$ " + " ".join(shlex.quote(part) for part in command))
+        thread = threading.Thread(
+            target=self._build_worker,
+            args=(family,),
+            name="launcher-image-build",
+            daemon=True,
+        )
+        self._thread = thread
+        thread.start()
+        return True
+
+    @staticmethod
+    def _signal_group(proc: subprocess.Popen[str], sig: int) -> None:
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+
+    def cancel_build(self) -> None:
+        with self._lock:
+            if not self.running or self.cancelling:
+                return
+            self.cancelling = True
+            proc = self._proc
+        self._cancel_event.set()
+        self._log("$ cancelling build...")
+
+        def terminate() -> None:
+            if proc is not None and proc.poll() is None:
+                self._signal_group(proc, signal.SIGTERM)
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        return
+                    time.sleep(0.05)
+                if proc.poll() is None:
+                    self._signal_group(proc, signal.SIGKILL)
+
+        if proc is not None:
+            threading.Thread(target=terminate, name="launcher-image-build-cancel", daemon=True).start()
+
+    def _build_worker(self, family: str) -> None:
+        rc = 1
+        proc: subprocess.Popen[str] | None = None
+        command = self.build_command(family)
+        env = self.build_env(family)
+        try:
+            proc = subprocess.Popen(
+                command,
+                cwd=str(self.root),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
+            with self._lock:
+                self._proc = proc
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    self._log(line)
+                proc.stdout.close()
+            rc = proc.wait()
+        except Exception as exc:  # noqa: BLE001 - surface in the log
+            self._log(f"ERROR: {exc}")
+            rc = 1
+        finally:
+            cancelled = self._cancel_event.is_set()
+            if cancelled:
+                rc = 130
+                self._log("$ build cancelled")
+            if proc is not None and proc.poll() is None:
+                self._signal_group(proc, signal.SIGKILL)
+            if not cancelled and rc == 0:
+                self.mark_present(family)
+            else:
+                self.invalidate(family)
+            with self._lock:
+                self.running = False
+                self.done = True
+                self.rc = rc
+                self.cancelling = False
+                self.cancelled = cancelled
+                self._proc = None
+
+
+# ---------------------------------------------------------------------------
 # Multi-instance registry
 # ---------------------------------------------------------------------------
 
@@ -5223,6 +7357,7 @@ class InstanceManager:
         log_dir.mkdir(parents=True, exist_ok=True)
         record = InstanceRecord(id=ident, name=name, log_dir=log_dir, state_file=state_file, is_main=False)
         values = dict(snapshot.get("values") or {})
+        values["FORCE_SM75_FEATURES"] = "0"
         values["PORT"] = str(port)
         values["GPU_DEVICES"] = str(gpu_devices)
         values["PROFILE_DIR"] = str(self.profile_dir)
@@ -5389,7 +7524,7 @@ def stop_service_sync(
         state_file_text = state_file.read_text(encoding="utf-8", errors="replace")
         order = [
             line.split("=", 1)[0].strip()
-            for line in state_file_text.splitlines()
+            for line in state_file_text.split("\n")
             if "=" in line and not line.lstrip().startswith("#")
         ]
         for key in ("LAST_PID_FILE", "LAST_LOG_FILE", "LAST_API_LOCAL", "LAST_API_LAN", "LAST_SMOKE_OUTPUT"):
@@ -6403,6 +8538,53 @@ class BenchmarkCancelled(RuntimeError):
     """Raised internally when the user cancels a benchmark run."""
 
 
+@dataclass(frozen=True)
+class _BenchmarkText:
+    """Deferred localized benchmark string rendered with the current UI language."""
+
+    key: str
+    kwargs: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class _BenchmarkJoin:
+    """A list of deferred/plain text fragments joined at snapshot time."""
+
+    parts: tuple[Any, ...]
+    sep: str = " · "
+
+
+def _bench_text(key: str, **kwargs: Any) -> _BenchmarkText:
+    return _BenchmarkText(key, kwargs)
+
+
+def _bench_join(parts: Iterable[Any], sep: str = " · ") -> _BenchmarkJoin:
+    return _BenchmarkJoin(tuple(parts), sep)
+
+
+def _render_benchmark_lang(lang: str, value: Any) -> Any:
+    """Materialize deferred benchmark messages for ``lang``."""
+    if isinstance(value, _BenchmarkText):
+        kwargs = {
+            key: _render_benchmark_lang(lang, item)
+            for key, item in value.kwargs.items()
+        }
+        return translate(lang, value.key, **kwargs)
+    if isinstance(value, _BenchmarkJoin):
+        rendered = [_render_benchmark_lang(lang, part) for part in value.parts]
+        return value.sep.join(
+            str(part) for part in rendered if part not in ("", None)
+        )
+    if isinstance(value, list):
+        return [_render_benchmark_lang(lang, item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: _render_benchmark_lang(lang, item)
+            for key, item in value.items()
+        }
+    return value
+
+
 def benchmark_row_label(lang: str, key: str, concurrency: int = 2) -> str:
     if key == "std_4k":
         return translate(lang, "benchmark_std_4k")
@@ -6778,10 +8960,18 @@ def read_project_metadata(root: Path) -> dict[str, str]:
             value = value[1:-1]
         if key:
             meta[key] = value
+    version = ""
     try:
-        meta.setdefault("VERSION", (Path(root) / "VERSION").read_text(encoding="utf-8").strip().splitlines()[0])
+        lines = (Path(root) / "VERSION").read_text(encoding="utf-8").strip().splitlines()
+        if lines:
+            version = lines[0].strip()
     except (OSError, IndexError):
         pass
+    if version:
+        meta["VERSION"] = version
+        meta["FORK_RELEASE"] = version
+    elif "VERSION" not in meta and "FORK_RELEASE" in meta:
+        meta["VERSION"] = meta["FORK_RELEASE"]
     return meta
 
 
@@ -6928,7 +9118,7 @@ class BenchmarkRunner:
         self._connections: set[Any] = set()
         self._cancel_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._logs: list[str] = []
+        self._logs: list[Any] = []
         self._rows: dict[str, dict[str, Any]] = {}
         self._environment: dict[str, Any] = {}
         self._tokenize_cache: dict[tuple[str, bool], dict[str, Any]] = {}
@@ -7029,7 +9219,7 @@ class BenchmarkRunner:
         if not self.is_running:
             return
         self._cancel_event.set()
-        self._log(translate(self.lang, "benchmark_progress_cancelling"))
+        self._log(_bench_text("benchmark_progress_cancelling"))
         with self._conn_lock:
             connections = list(self._connections)
         for connection in connections:
@@ -7051,31 +9241,43 @@ class BenchmarkRunner:
         with self._lock:
             return bool(self._state.get("done"))
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, lang: str | None = None) -> dict[str, Any]:
+        resolved_lang = (
+            "zh"
+            if str(lang if lang is not None else self.lang).startswith("zh")
+            else "en"
+        )
         with self._lock:
             rows: list[dict[str, Any]] = []
             for key in BENCHMARK_ROW_KEYS:
                 row = self._rows.get(key)
                 if row is None:
                     row = self._new_row(key, False)
-                item = copy.deepcopy(row)
-                item["label"] = benchmark_row_label(self.lang, key, self.concurrency)
+                item = _render_benchmark_lang(resolved_lang, copy.deepcopy(row))
+                item["label"] = benchmark_row_label(
+                    resolved_lang, key, self.concurrency
+                )
                 rows.append(item)
             long_rows = []
             for row in self._long_rows:
-                long_rows.append(copy.deepcopy(row))
-            state = copy.deepcopy(self._state)
+                long_rows.append(
+                    _render_benchmark_lang(resolved_lang, copy.deepcopy(row))
+                )
+            state = _render_benchmark_lang(resolved_lang, copy.deepcopy(self._state))
             state.update(
                 rows=rows,
                 long=long_rows,
-                logs=list(self._logs),
+                logs=[
+                    _render_benchmark_lang(resolved_lang, entry)
+                    for entry in list(self._logs)
+                ],
                 environment=copy.deepcopy(self._environment),
                 root=str(self.root),
                 log_dir=str(self.log_dir),
                 model=self.model,
                 api_root=self.api_root,
                 profile=self.profile,
-                lang=self.lang,
+                lang=resolved_lang,
                 concurrency=self.concurrency,
                 thinking=self.thinking,
                 context_length=self.context_length,
@@ -7112,8 +9314,7 @@ class BenchmarkRunner:
             and not self.concurrent_supported
         ):
             status = "skipped"
-            note = translate(
-                self.lang,
+            note = _bench_text(
                 "benchmark_note_concurrent_disabled",
                 max_seqs=self.max_num_seqs,
             )
@@ -7150,15 +9351,15 @@ class BenchmarkRunner:
             "token_fallback": False,
         }
 
-    def _log(self, text: str) -> None:
+    def _log(self, text: Any) -> None:
         stamp = time.strftime("%H:%M:%S", time.localtime())
-        line = f"[{stamp}] {text}"
+        line = _bench_join((f"[{stamp}] ", text), sep="")
         with self._lock:
             self._logs.append(line)
             if len(self._logs) > 200:
                 del self._logs[:-200]
 
-    def _begin_step(self, label: str) -> None:
+    def _begin_step(self, label: Any) -> None:
         with self._lock:
             completed = int(self._state.get("completed", 0))
             self._state["current"] = label
@@ -7222,7 +9423,7 @@ class BenchmarkRunner:
                     "context_tokens": self.context_length,
                     "full_context": False,
                     "runs": [],
-                    "note": translate(self.lang, "benchmark_note_long_unavailable"),
+                    "note": _bench_text("benchmark_note_long_unavailable"),
                     "error": "",
                     "verified": None,
                     "finish_reason": "",
@@ -7360,7 +9561,7 @@ class BenchmarkRunner:
         if self._tokenizer_noted:
             return
         self._tokenizer_noted = True
-        self._log(translate(self.lang, "benchmark_note_tokenizer_fallback"))
+        self._log(_bench_text("benchmark_note_tokenizer_fallback"))
 
     def _stream_once(
         self,
@@ -7927,21 +10128,26 @@ class BenchmarkRunner:
         metrics["requested_completion_tokens"] = int(completion_tokens)
         return metrics
 
-    def _row_note(self, metrics: dict[str, Any], extras: Sequence[str] = ()) -> str:
-        t = lambda key, **kwargs: translate(self.lang, key, **kwargs)
-        parts = [part for part in extras if part]
+    def _row_note(
+        self, metrics: dict[str, Any], extras: Sequence[Any] = ()
+    ) -> _BenchmarkJoin:
+        parts: list[Any] = [part for part in extras if part]
         engine_step = metrics.get("engine_step_ms")
         if isinstance(engine_step, (int, float)) and math.isfinite(float(engine_step)):
-            parts.append(t("benchmark_note_engine_step", value=f"{float(engine_step):.1f}"))
+            parts.append(
+                _bench_text(
+                    "benchmark_note_engine_step", value=f"{float(engine_step):.1f}"
+                )
+            )
         if metrics.get("prefill_source") == "engine":
-            parts.append(t("benchmark_note_prefill_engine"))
+            parts.append(_bench_text("benchmark_note_prefill_engine"))
         elif metrics.get("prefill_source") == "replay":
-            parts.append(t("benchmark_note_prefill_replay"))
+            parts.append(_bench_text("benchmark_note_prefill_replay"))
         if metrics.get("verified") is False:
-            parts.append(t("benchmark_note_unverified"))
+            parts.append(_bench_text("benchmark_note_unverified"))
         if metrics.get("token_fallback"):
-            parts.append(t("benchmark_note_fallback_tokens"))
-        return " · ".join(parts)
+            parts.append(_bench_text("benchmark_note_fallback_tokens"))
+        return _bench_join(parts)
 
     # -- environment ---------------------------------------------------------
 
@@ -8005,41 +10211,66 @@ class BenchmarkRunner:
     # -- groups --------------------------------------------------------------
 
     def _run_standard(self) -> None:
-        t = lambda key, **kwargs: translate(self.lang, key, **kwargs)
         warmup_ok = False
-        self._begin_step(t("benchmark_warmup"))
+        self._begin_step(_bench_text("benchmark_warmup"))
         try:
             sample = self._synthetic_sample("warmup", 4096, 128)
             warmup_ok = True
             self._log(
-                f"{t('benchmark_warmup')}: prefill {self._fmt(sample.get('prefill_tok_s'))} tok/s · "
-                f"decode {self._fmt(sample.get('decode_tok_s'))} tok/s"
+                _bench_join(
+                    [
+                        _bench_text("benchmark_warmup"),
+                        f": prefill {self._fmt(sample.get('prefill_tok_s'))} tok/s · "
+                        f"decode {self._fmt(sample.get('decode_tok_s'))} tok/s",
+                    ],
+                    sep="",
+                )
             )
         except BenchmarkCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
-            self._log(f"{t('benchmark_warmup')}: {exc}")
+            self._log(
+                _bench_join(
+                    [_bench_text("benchmark_warmup"), f": {exc}"], sep=""
+                )
+            )
         finally:
             self._end_step()
 
         samples: list[dict[str, Any]] = []
         errors: list[str] = []
         for run in range(1, 4):
-            self._begin_step(t("benchmark_step_4k", run=run, total=3))
+            self._begin_step(
+                _bench_text("benchmark_step_4k", run=run, total=3)
+            )
             try:
                 sample = self._synthetic_sample(f"4k-{run}", 4096, 128)
                 if sample.get("prefill_tok_s") is None or sample.get("decode_tok_s") is None:
                     raise BenchmarkError("missing throughput timing")
                 samples.append(sample)
                 self._log(
-                    f"{t('benchmark_std_4k')} #{run}: prefill {self._fmt(sample.get('prefill_tok_s'))} tok/s · "
-                    f"decode {self._fmt(sample.get('decode_tok_s'))} tok/s"
+                    _bench_join(
+                        [
+                            _bench_text("benchmark_std_4k"),
+                            f" #{run}: prefill {self._fmt(sample.get('prefill_tok_s'))} tok/s · "
+                            f"decode {self._fmt(sample.get('decode_tok_s'))} tok/s",
+                        ],
+                        sep="",
+                    )
                 )
             except BenchmarkCancelled:
                 raise
             except Exception as exc:  # noqa: BLE001
                 errors.append(str(exc))
-                self._log(f"{t('benchmark_std_4k')} #{run}: {exc}")
+                self._log(
+                    _bench_join(
+                        [
+                            _bench_text("benchmark_std_4k"),
+                            f" #{run}: {exc}",
+                        ],
+                        sep="",
+                    )
+                )
             finally:
                 self._end_step()
         if samples:
@@ -8051,11 +10282,15 @@ class BenchmarkRunner:
                 if isinstance(item.get("engine_step_ms"), (int, float))
             ]
             engine_step = statistics.median(engine_values) if engine_values else None
-            extras = [t("benchmark_note_median")]
+            extras: list[Any] = [_bench_text("benchmark_note_median")]
             if not warmup_ok:
-                extras.append(t("benchmark_note_warmup_failed"))
+                extras.append(_bench_text("benchmark_note_warmup_failed"))
             if errors:
-                extras.append(t("benchmark_note_partial", failed=len(errors), total=3))
+                extras.append(
+                    _bench_text(
+                        "benchmark_note_partial", failed=len(errors), total=3
+                    )
+                )
             latest_metrics = dict(samples[-1])
             latest_metrics["engine_step_ms"] = engine_step
             note = self._row_note(latest_metrics, extras)
@@ -8092,18 +10327,28 @@ class BenchmarkRunner:
                 "std_4k",
                 {
                     **self._failed_row("std_4k", errors[-1] if errors else "4K/128 failed"),
-                    "note": t("benchmark_note_warmup_failed") if not warmup_ok else "",
+                    "note": (
+                        _bench_text("benchmark_note_warmup_failed")
+                        if not warmup_ok
+                        else ""
+                    ),
                 },
             )
 
-        self._begin_step(t("benchmark_step_32k"))
+        self._begin_step(_bench_text("benchmark_step_32k"))
         try:
             sample = self._synthetic_sample("32k", 32768, 512)
             if sample.get("prefill_tok_s") is None or sample.get("decode_tok_s") is None:
                 raise BenchmarkError("missing throughput timing")
             self._log(
-                f"{t('benchmark_std_32k')}: prefill {self._fmt(sample.get('prefill_tok_s'))} tok/s · "
-                f"decode {self._fmt(sample.get('decode_tok_s'))} tok/s"
+                _bench_join(
+                    [
+                        _bench_text("benchmark_std_32k"),
+                        f": prefill {self._fmt(sample.get('prefill_tok_s'))} tok/s · "
+                        f"decode {self._fmt(sample.get('decode_tok_s'))} tok/s",
+                    ],
+                    sep="",
+                )
             )
             self._update_row(
                 "std_32k",
@@ -8116,7 +10361,9 @@ class BenchmarkRunner:
                     "completion_tokens": int(sample.get("completion_tokens") or 512),
                     "requested_prompt_tokens": 32768,
                     "requested_completion_tokens": 512,
-                    "note": self._row_note(sample, [t("benchmark_note_long")]),
+                    "note": self._row_note(
+                        sample, [_bench_text("benchmark_note_long")]
+                    ),
                     "error": "",
                     "verified": sample.get("verified"),
                     "token_fallback": bool(sample.get("token_fallback")),
@@ -8125,25 +10372,28 @@ class BenchmarkRunner:
         except BenchmarkCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
-            self._log(f"{t('benchmark_std_32k')}: {exc}")
+            self._log(
+                _bench_join(
+                    [_bench_text("benchmark_std_32k"), f": {exc}"], sep=""
+                )
+            )
             self._update_row("std_32k", self._failed_row("std_32k", str(exc)))
         finally:
             self._end_step()
 
     def _run_long(self) -> None:
-        t = lambda key, **kwargs: translate(self.lang, key, **kwargs)
         if "long" not in self._selected_groups:
             return
         if not self.long_levels:
-            self._begin_step(t("benchmark_step_long", label="—"))
+            self._begin_step(_bench_text("benchmark_step_long", label="—"))
             try:
-                self._log(t("benchmark_note_long_unavailable"))
+                self._log(_bench_text("benchmark_note_long_unavailable"))
             finally:
                 self._end_step()
             return
         for index, level in enumerate(self.long_levels):
             label = str(level.get("label") or "")
-            self._begin_step(t("benchmark_step_long", label=label))
+            self._begin_step(_bench_text("benchmark_step_long", label=label))
             try:
                 sample = self._synthetic_sample(
                     f"long-{index}",
@@ -8152,10 +10402,10 @@ class BenchmarkRunner:
                 )
                 if sample.get("prefill_tok_s") is None or sample.get("decode_tok_s") is None:
                     raise BenchmarkError("missing throughput timing")
-                extras: list[str] = []
+                extras: list[Any] = []
                 if level.get("full_context"):
                     extras.append(
-                        t(
+                        _bench_text(
                             "benchmark_note_long_full_context",
                             input=int(sample.get("prompt_tokens") or level["input_tokens"]),
                         )
@@ -8200,27 +10450,44 @@ class BenchmarkRunner:
                 self._end_step()
 
     def _run_concurrent(self) -> None:
-        t = lambda key, **kwargs: translate(self.lang, key, **kwargs)
-        self._begin_step(t("benchmark_step_concurrent", count=self.concurrency))
+        self._begin_step(
+            _bench_text("benchmark_step_concurrent", count=self.concurrency)
+        )
         try:
             row = self._concurrent_measurement()
             self._update_row("concurrent_4k", row)
             self._log(
-                f"{t('benchmark_concurrent_row', count=self.concurrency)}: "
-                f"prefill {self._fmt(row.get('prefill_tok_s'))} tok/s · "
-                f"decode {self._fmt(row.get('decode_tok_s'))} tok/s per stream · "
-                f"aggregate {self._fmt(row.get('decode_aggregate_tok_s'))} tok/s"
+                _bench_join(
+                    [
+                        _bench_text(
+                            "benchmark_concurrent_row", count=self.concurrency
+                        ),
+                        f": prefill {self._fmt(row.get('prefill_tok_s'))} tok/s · "
+                        f"decode {self._fmt(row.get('decode_tok_s'))} tok/s per stream · "
+                        f"aggregate {self._fmt(row.get('decode_aggregate_tok_s'))} tok/s",
+                    ],
+                    sep="",
+                )
             )
         except BenchmarkCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
-            self._log(f"{t('benchmark_concurrent_row', count=self.concurrency)}: {exc}")
+            self._log(
+                _bench_join(
+                    [
+                        _bench_text(
+                            "benchmark_concurrent_row", count=self.concurrency
+                        ),
+                        f": {exc}",
+                    ],
+                    sep="",
+                )
+            )
             self._update_row("concurrent_4k", self._failed_row("concurrent_4k", str(exc)))
         finally:
             self._end_step()
 
     def _concurrent_measurement(self) -> dict[str, Any]:
-        t = lambda key, **kwargs: translate(self.lang, key, **kwargs)
         count = self.concurrency
         jobs = [
             self._build_repeat_prompt(
@@ -8364,15 +10631,17 @@ class BenchmarkRunner:
             if isinstance(value, (int, float))
         ]
         engine_step = statistics.median(engine_values) if engine_values else None
-        extras = [t("benchmark_note_concurrent")]
+        extras: list[Any] = [_bench_text("benchmark_note_concurrent")]
         if engine_step is not None:
             extras.append(
-                t("benchmark_note_engine_step", value=f"{float(engine_step):.1f}")
+                _bench_text(
+                    "benchmark_note_engine_step", value=f"{float(engine_step):.1f}"
+                )
             )
         if expected_any and not verified:
-            extras.append(t("benchmark_note_unverified"))
+            extras.append(_bench_text("benchmark_note_unverified"))
         if any(bool(record["stream"].get("token_fallback")) for record in records):
-            extras.append(t("benchmark_note_fallback_tokens"))
+            extras.append(_bench_text("benchmark_note_fallback_tokens"))
         return {
             "status": "ok",
             "prefill_tok_s": prefill_tok_s,
@@ -8390,44 +10659,48 @@ class BenchmarkRunner:
             "concurrency": count,
             "shared_decode_s": window_s,
             "prefill_source": "headers",
-            "note": " · ".join(extras),
+            "note": _bench_join(extras),
             "error": "",
             "verified": verified if expected_any else None,
             "token_fallback": any(bool(record["stream"].get("token_fallback")) for record in records),
         }
 
     def _run_real(self) -> None:
-        t = lambda key, **kwargs: translate(self.lang, key, **kwargs)
         for key in BENCHMARK_REAL_TASKS:
-            label = t(BENCHMARK_REAL_LABEL_KEYS[key])
-            self._begin_step(t("benchmark_step_real", task=label))
+            label = _bench_text(BENCHMARK_REAL_LABEL_KEYS[key])
+            self._begin_step(_bench_text("benchmark_step_real", task=label))
             try:
-                row = self._real_measurement(key, label)
+                row = self._real_measurement(key, BENCHMARK_REAL_LABEL_KEYS[key])
                 self._update_row(key, row)
                 thinking_part = ""
                 if isinstance(row.get("thinking_tok_s"), (int, float)):
                     thinking_part = f" · thinking {self._fmt(row.get('thinking_tok_s'))} tok/s"
                 self._log(
-                    f"{label}: prefill {self._fmt(row.get('prefill_tok_s'))} tok/s · "
-                    f"body decode {self._fmt(row.get('decode_tok_s'))} tok/s"
-                    f"{thinking_part} · "
-                    f"{row.get('completion_tokens', 0)} tokens"
-                    + (
-                        f" · accept {float(row['acceptance_rate']) * 100.0:.1f}%"
-                        if isinstance(row.get("acceptance_rate"), (int, float))
-                        else ""
+                    _bench_join(
+                        [
+                            label,
+                            f": prefill {self._fmt(row.get('prefill_tok_s'))} tok/s · "
+                            f"body decode {self._fmt(row.get('decode_tok_s'))} tok/s"
+                            f"{thinking_part} · "
+                            f"{row.get('completion_tokens', 0)} tokens"
+                            + (
+                                f" · accept {float(row['acceptance_rate']) * 100.0:.1f}%"
+                                if isinstance(row.get("acceptance_rate"), (int, float))
+                                else ""
+                            ),
+                        ],
+                        sep="",
                     )
                 )
             except BenchmarkCancelled:
                 raise
             except Exception as exc:  # noqa: BLE001
-                self._log(f"{label}: {exc}")
+                self._log(_bench_join([label, f": {exc}"], sep=""))
                 self._update_row(key, self._failed_row(key, str(exc)))
             finally:
                 self._end_step()
 
     def _real_measurement(self, task: str, label: str) -> dict[str, Any]:
-        t = lambda key, **kwargs: translate(self.lang, key, **kwargs)
         prompt, tokenized = self._fit_real_prompt(task)
         payload: dict[str, Any] = {
             "model": self.model,
@@ -8489,27 +10762,32 @@ class BenchmarkRunner:
         if prefill_tok_s is None or (decode_tok_s is None and thinking_tok_s is None):
             raise BenchmarkError("missing throughput timing for real task")
         finish_reason = str(stream.get("finish_reason") or "")
-        extras: list[str] = []
+        extras: list[Any] = []
         if prefill_source == "engine":
-            extras.append(t("benchmark_note_prefill_engine"))
+            extras.append(_bench_text("benchmark_note_prefill_engine"))
         elif prefill_source == "replay":
-            extras.append(t("benchmark_note_prefill_replay"))
+            extras.append(_bench_text("benchmark_note_prefill_replay"))
         if completion_tokens >= BENCHMARK_REAL_OUTPUT_CAP:
-            extras.append(t("benchmark_note_real_cap", limit=BENCHMARK_REAL_OUTPUT_CAP))
+            extras.append(
+                _bench_text(
+                    "benchmark_note_real_cap",
+                    limit=BENCHMARK_REAL_OUTPUT_CAP,
+                )
+            )
         else:
             extras.append(
-                t(
+                _bench_text(
                     "benchmark_note_real_early",
                     tokens=completion_tokens,
                     limit=BENCHMARK_REAL_OUTPUT_CAP,
                 )
             )
         if stream.get("token_fallback"):
-            extras.append(t("benchmark_note_fallback_tokens"))
+            extras.append(_bench_text("benchmark_note_fallback_tokens"))
         if acceptance_rate is not None:
             if acceptance_length is not None:
                 extras.append(
-                    t(
+                    _bench_text(
                         "benchmark_note_acceptance",
                         rate=f"{acceptance_rate * 100.0:.1f}",
                         length=f"{acceptance_length:.2f}",
@@ -8517,7 +10795,7 @@ class BenchmarkRunner:
                 )
             else:
                 extras.append(
-                    t(
+                    _bench_text(
                         "benchmark_note_acceptance_rate",
                         rate=f"{acceptance_rate * 100.0:.1f}",
                     )
@@ -8529,14 +10807,14 @@ class BenchmarkRunner:
         )
         if thinking_active:
             extras.append(
-                t(
+                _bench_text(
                     "benchmark_note_reasoning_split",
                     reasoning=reasoning_tokens,
                     body=content_tokens,
                 )
             )
             if content_tokens <= 0:
-                extras.append(t("benchmark_note_no_body"))
+                extras.append(_bench_text("benchmark_note_no_body"))
         return {
             "status": "ok",
             "prefill_tok_s": prefill_tok_s,
@@ -8558,7 +10836,7 @@ class BenchmarkRunner:
             "prefill_source": prefill_source,
             "thinking": self.thinking,
             "finish_reason": finish_reason,
-            "note": " · ".join(extras),
+            "note": _bench_join(extras),
             "error": "",
             "verified": None,
             "token_fallback": bool(stream.get("token_fallback")),
@@ -8638,8 +10916,7 @@ class BenchmarkRunner:
                     self._run_concurrent()
                 else:
                     self._log(
-                        translate(
-                            self.lang,
+                        _bench_text(
                             "benchmark_note_concurrent_disabled",
                             max_seqs=self.max_num_seqs,
                         )
@@ -8659,11 +10936,11 @@ class BenchmarkRunner:
                     for key, row in self._rows.items():
                         if row.get("status") in {"pending", "running"}:
                             row["status"] = "cancelled"
-                            row["note"] = translate(self.lang, "benchmark_row_cancelled")
+                            row["note"] = _bench_text("benchmark_row_cancelled")
                     for row in self._long_rows:
                         if row.get("status") in {"pending", "running"}:
                             row["status"] = "cancelled"
-                            row["note"] = translate(self.lang, "benchmark_row_cancelled")
+                            row["note"] = _bench_text("benchmark_row_cancelled")
                 elif error:
                     for key, row in self._rows.items():
                         if row.get("status") in {"pending", "running"}:
@@ -8677,11 +10954,11 @@ class BenchmarkRunner:
                     for key, row in self._rows.items():
                         if row.get("status") in {"pending", "running"}:
                             row["status"] = "skipped"
-                            row["note"] = translate(self.lang, "benchmark_row_not_run")
+                            row["note"] = _bench_text("benchmark_row_not_run")
                     for row in self._long_rows:
                         if row.get("status") in {"pending", "running"}:
                             row["status"] = "skipped"
-                            row["note"] = translate(self.lang, "benchmark_row_not_run")
+                            row["note"] = _bench_text("benchmark_row_not_run")
                 finished = time.time()
                 self._state["running"] = False
                 self._state["done"] = True
@@ -8690,20 +10967,41 @@ class BenchmarkRunner:
                 self._state["finished"] = finished
                 self._state["step"] = int(self._state.get("completed", 0))
                 elapsed = finished - float(self._state.get("started") or finished)
+                stamp = f"[{time.strftime('%H:%M:%S', time.localtime())}] "
                 if cancelled:
                     self._logs.append(
-                        f"[{time.strftime('%H:%M:%S', time.localtime())}] "
-                        f"{translate(self.lang, 'benchmark_progress_cancelled')}"
+                        _bench_join(
+                            [
+                                stamp,
+                                _bench_text("benchmark_progress_cancelled"),
+                            ],
+                            sep="",
+                        )
                     )
                 elif error:
                     self._logs.append(
-                        f"[{time.strftime('%H:%M:%S', time.localtime())}] "
-                        f"{translate(self.lang, 'benchmark_progress_failed', error=error)}"
+                        _bench_join(
+                            [
+                                stamp,
+                                _bench_text(
+                                    "benchmark_progress_failed", error=error
+                                ),
+                            ],
+                            sep="",
+                        )
                     )
                 else:
                     self._logs.append(
-                        f"[{time.strftime('%H:%M:%S', time.localtime())}] "
-                        f"{translate(self.lang, 'benchmark_done_toast', duration=format_benchmark_duration(elapsed))}"
+                        _bench_join(
+                            [
+                                stamp,
+                                _bench_text(
+                                    "benchmark_done_toast",
+                                    duration=format_benchmark_duration(elapsed),
+                                ),
+                            ],
+                            sep="",
+                        )
                     )
 
     def _begin_prepare(self) -> None:
@@ -8719,7 +11017,7 @@ class BenchmarkRunner:
                         self.long_levels,
                     )
         with self._lock:
-            self._state["current"] = translate(self.lang, "benchmark_progress_preparing")
+            self._state["current"] = _bench_text("benchmark_progress_preparing")
             self._state["step"] = 1
 
 
@@ -8747,9 +11045,35 @@ def _md_escape(value: Any) -> str:
     return str(value or "").replace("|", "\\|").replace("\n", " ")
 
 
-def build_benchmark_report(snapshot: dict[str, Any]) -> str:
+def benchmark_policy_summary(values: dict[str, Any]) -> str:
+    """Compact explicit-axis runtime policy label for historical snapshots."""
+    safety = str(values.get("SAFETY_DIAGNOSTICS", "") or "").strip()
+    graph = str(values.get("GRAPH_POLICY", "") or "").strip()
+    live = str(values.get("LIVE_METRICS", "") or "").strip()
+    if safety == "1":
+        return "safety-diagnostics"
+    if graph or live:
+        bits = []
+        if graph:
+            bits.append(f"graph={graph}")
+        if live:
+            bits.append(f"live={'on' if live != '0' else 'off'}")
+        return " ".join(bits)
+    mode = legacy_mode_label(values.get("MODE", ""))
+    return mode or "—"
+
+
+def build_benchmark_report(
+    snapshot: dict[str, Any], lang: str | None = None
+) -> str:
     """Build a human-readable Markdown summary of one benchmark run."""
-    lang = "zh" if str(snapshot.get("lang", "en")).startswith("zh") else "en"
+    lang = (
+        "zh"
+        if str(
+            lang if lang is not None else snapshot.get("lang", "en")
+        ).startswith("zh")
+        else "en"
+    )
     t = lambda key, **kwargs: translate(lang, key, **kwargs)
     environment = snapshot.get("environment") or {}
     project = environment.get("project") or {}
@@ -8863,7 +11187,7 @@ def build_benchmark_report(snapshot: dict[str, Any]) -> str:
         (t("benchmark_report_model_family"), config_snapshot.get("model_family") or environment.get("model_family") or "—"),
         (t("benchmark_report_quantization"), values.get("QUANTIZATION", "—")),
         (t("benchmark_report_profile"), snapshot.get("profile") or config_snapshot.get("profile") or "—"),
-        (t("benchmark_report_mode"), values.get("MODE", "—")),
+        (t("benchmark_report_mode"), benchmark_policy_summary(values)),
         (t("benchmark_report_context"), values.get("MAX_MODEL_LEN", "—")),
         (t("benchmark_report_max_seqs"), values.get("MAX_NUM_SEQS", "—")),
         (t("benchmark_report_kv_dtype"), values.get("KV_CACHE_DTYPE", "—")),
@@ -8914,7 +11238,9 @@ def build_benchmark_report(snapshot: dict[str, Any]) -> str:
     lines.append("| --- | --- | ---: | ---: | ---: | ---: | --- | --- |")
     for key in BENCHMARK_ROW_KEYS:
         row = rows.get(key) or {}
-        label = row.get("label") or benchmark_row_label(lang, key, int(snapshot.get("concurrency") or 2))
+        label = benchmark_row_label(
+            lang, key, int(snapshot.get("concurrency") or 2)
+        )
         prompt_t = row.get("prompt_tokens") or row.get("requested_prompt_tokens") or 0
         completion_t = row.get("completion_tokens") or row.get("requested_completion_tokens") or 0
         tokens_text = f"{prompt_t} / {completion_t}"

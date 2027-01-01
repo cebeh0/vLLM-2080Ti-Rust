@@ -34,6 +34,104 @@ JSON
 )
 
 (
+  models=$(mktemp -d)
+  trap 'rm -rf -- "$models"' EXIT
+  mkdir -p "$models/ct-nvfp4-model" "$models/fallback-FP8" "$models/ct-pack-nested"
+  mkdir -p "$models/qwen4-wrapper" "$models/qwen38-pack" "$models/unknown-int" \
+    "$models/ct-conflict-FP8" "$models/fallback-invalid-FP8" "$models/modelopt-fp8" \
+    "$models/inkling-modelopt-nvfp4" "$models/muse-modelopt-mixed" \
+    "$models/muse-ct-float" "$models/modelopt-mxfp8-FP8" "$models/ct-mxfp8-FP8"
+  cat > "$models/ct-nvfp4-model/config.json" <<'JSON'
+{"model_type":"qwen3_5","architectures":["Qwen3_5ForCausalLM"],
+ "quantization_config":{"quant_method":"compressed-tensors","format":"nvfp4-pack-quantized",
+   "config_groups":{"group_0":{"format":"nvfp4-pack-quantized","targets":["FusedMoE"],
+     "weights":{"num_bits":4,"type":"float","strategy":"tensor_group","group_size":16,"symmetric":true}}},
+   "ignore":["re:^(?!.*experts).*$","lm_head"]}}
+JSON
+  MODEL_FAMILY=qwen35
+  assert_eq compressed-tensors "$(guess_quantization "$models/ct-nvfp4-model")" "generic compressed-tensors NVFP4 detection"
+  cat > "$models/fallback-FP8/config.json" <<'JSON'
+{"model_type":"qwen3_5"}
+JSON
+  assert_eq fp8 "$(guess_quantization "$models/fallback-FP8")" "directory-name fallback after unrecognized config"
+  cat > "$models/ct-pack-nested/config.json" <<'JSON'
+{"model_type":"gemma4",
+ "quantization_config":{"quant_method":"compressed-tensors",
+   "config_groups":{"group_0":{"format":"pack-quantized","targets":["FusedMoE"]}}}}
+JSON
+  MODEL_FAMILY=gemma4
+  assert_eq compressed-tensors "$(guess_quantization "$models/ct-pack-nested")" "nested compressed-tensors format detection"
+  cat > "$models/qwen4-wrapper/config.json" <<'JSON'
+{"model_type":"qwen4_moe","text_config":{"quantization_config":{
+  "quant_method":"modelopt","quant_algo":"MIXED_PRECISION"}}}
+JSON
+  assert_eq modelopt_mixed "$(guess_quantization "$models/qwen4-wrapper")" "text_config modelopt mixed detection"
+  cat > "$models/qwen38-pack/config.json" <<'JSON'
+{"model_type":"qwen3_8","architectures":["Qwen3_8ForCausalLM"],
+ "quantization_config":{"quant_method":"compressed-tensors","format":"pack-quantized"}}
+JSON
+  MODEL_FAMILY=qwen35
+  assert_eq compressed-tensors "$(guess_quantization "$models/qwen38-pack")" "Qwen3.8 compressed-tensors detection"
+  cat > "$models/unknown-int/config.json" <<'JSON'
+{"model_type":"muse_glimmer",
+ "quantization_config":{"quant_method":"compressed-tensors","format":"int-quantized"}}
+JSON
+  assert_eq "" "$(guess_quantization "$models/unknown-int")" "unknown compressed-tensors format does not guess"
+  cat > "$models/ct-conflict-FP8/config.json" <<'JSON'
+{"model_type":"qwen3_5",
+ "quantization_config":{"quant_method":"compressed-tensors","format":"nvfp4-pack-quantized"}}
+JSON
+  assert_eq compressed-tensors "$(guess_quantization "$models/ct-conflict-FP8")" "config wins over conflicting directory name"
+  printf 'not json\n' > "$models/fallback-invalid-FP8/config.json"
+  assert_eq fp8 "$(guess_quantization "$models/fallback-invalid-FP8")" "invalid config falls back to directory name"
+  cat > "$models/modelopt-fp8/config.json" <<'JSON'
+{"model_type":"muse_glimmer","quantization_config":{"quant_method":"modelopt","quant_algo":"FP8"}}
+JSON
+  assert_eq modelopt "$(guess_quantization "$models/modelopt-fp8")" "modelopt FP8 detection"
+  cat > "$models/inkling-modelopt-nvfp4/config.json" <<'JSON'
+{"model_type":"inkling2","quantization_config":{"quant_method":"modelopt","quant_algo":"NVFP4"}}
+JSON
+  assert_eq "" "$(guess_quantization "$models/inkling-modelopt-nvfp4")" "unknown modelopt NVFP4 leaves auto-detection to vLLM"
+  cat > "$models/muse-modelopt-mixed/config.json" <<'JSON'
+{"model_type":"muse_glimmer","quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION"}}
+JSON
+  assert_eq modelopt_mixed "$(guess_quantization "$models/muse-modelopt-mixed")" "Muse modelopt mixed detection"
+  cat > "$models/muse-ct-float/config.json" <<'JSON'
+{"model_type":"muse_glimmer","quantization_config":{"quant_method":"compressed-tensors","format":"float-quantized"}}
+JSON
+  assert_eq "" "$(guess_quantization "$models/muse-ct-float")" "unrecognized compressed-tensors float format does not guess"
+  cat > "$models/modelopt-mxfp8-FP8/config.json" <<'JSON'
+{"model_type":"muse_glimmer","quantization_config":{"quant_method":"modelopt","quant_algo":"MXFP8"}}
+JSON
+  assert_eq "" "$(guess_quantization "$models/modelopt-mxfp8-FP8")" "unknown modelopt MXFP8 ignores fp8 directory name"
+  cat > "$models/ct-mxfp8-FP8/config.json" <<'JSON'
+{"model_type":"muse_glimmer","quantization_config":{"quant_method":"compressed-tensors","format":"mxfp8-quantized"}}
+JSON
+  assert_eq "" "$(guess_quantization "$models/ct-mxfp8-FP8")" "unknown compressed-tensors MXFP8 does not guess from directory name"
+  MODEL_DIR="$models/ct-nvfp4-model"
+  QUANTIZATION=humming
+  QUANTIZATION_USER_SELECTED=0
+  unset 'CONFIG_OVERRIDE_SOURCE[QUANTIZATION]'
+  refresh_quantization_after_model_select
+  assert_eq compressed-tensors "$QUANTIZATION" "profile humming is replaced on model switch"
+  QUANTIZATION=humming
+  QUANTIZATION_USER_SELECTED=1
+  refresh_quantization_after_model_select
+  assert_eq humming "$QUANTIZATION" "explicit humming survives model selection"
+  QUANTIZATION=humming
+  QUANTIZATION_USER_SELECTED=0
+  set_config_override QUANTIZATION humming cli
+  refresh_quantization_after_model_select
+  assert_eq humming "$QUANTIZATION" "CLI humming survives model selection"
+  unset 'CONFIG_OVERRIDE_SOURCE[QUANTIZATION]'
+  unset 'CONFIG_OVERRIDE_UNSET[QUANTIZATION]'
+  QUANTIZATION=fp8
+  QUANTIZATION_USER_SELECTED=0
+  refresh_quantization_after_model_select
+  assert_eq compressed-tensors "$QUANTIZATION" "auto-detected quantization replaces stale preset"
+)
+
+(
   unset REASONING_PARSER VLLM_DOCKER_IMAGE SM75_MUSE_TP2
   REQUESTED_VLLM_DOCKER_IMAGE=""
   export REQUESTED_VLLM_DOCKER_IMAGE
@@ -678,14 +776,38 @@ done
 (
   unset PROFILE_FILE
   PROFILE=2xT10/muse15-30b/int4/dflash7-int4kv-2x477K-text-image.env
-  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env" \
+  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x500K-text-image.env" \
     "$(resolve_profile_file)" 'Saved Muse INT4 profile name'
   PROFILE=2xT10/muse15-30b/int4/dflash2-int4kv-1x900K-text-image.env
   assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-1x1M-text-image.env" \
     "$(resolve_profile_file)" 'Archived Muse INT4 profile name'
   PROFILE=2xT10/muse15-30b/int4/dflash2-int4kv-2x360K-text-image.env
-  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env" \
+  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x500K-text-image.env" \
     "$(resolve_profile_file)" 'Archived Muse INT4 dual profile name'
+  PROFILE=muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env
+  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x500K-text-image.env" \
+    "$(resolve_profile_file)" 'Superseded Muse INT4 dual profile name'
+  PROFILE=muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x262K-text-image.env
+  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x220K-text-image.env" \
+    "$(resolve_profile_file)" 'Superseded Muse INT4 four-stream profile name'
+  PROFILE=muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x250K-text-image.env
+  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x220K-text-image.env" \
+    "$(resolve_profile_file)" 'Transitional Muse INT4 4x250K profile name'
+  PROFILE=muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x240K-text-image.env
+  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x220K-text-image.env" \
+    "$(resolve_profile_file)" 'Transitional Muse INT4 4x240K profile name'
+  PROFILE=muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x230K-text-image.env
+  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x220K-text-image.env" \
+    "$(resolve_profile_file)" 'Transitional Muse INT4 4x230K profile name'
+  PROFILE=muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x750K-text-image.env
+  assert_eq "$PROFILE_DIR/muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x500K-text-image.env" \
+    "$(resolve_profile_file)" 'Superseded Muse INT8 pipeline profile name'
+  PROFILE=qwen4-35b-a3b/quality/nvfp4_w4a16/4x16G/tp4/dflash2-fp16kv-2x200K-text-image.env
+  assert_eq "$PROFILE_DIR/qwen4-35b-a3b/quality/nvfp4_w4a16/4x16G/tp4/dflash2-fp16kv-2x262K-text-image.env" \
+    "$(resolve_profile_file)" 'Transitional Qwen4 quality profile name'
+  PROFILE=muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x262K-text-image.env
+  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x400K-text-image.env" \
+    "$(resolve_profile_file)" 'Renamed Muse INT4 FP8-KV profile name'
   PROFILE=2xT10/muse15-30b/nvfp4/dflash7-fp8kv-1x320K-text-image.env
   assert_eq "$PROFILE_DIR/muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-fp8kv-1x900K-text-image.env" \
     "$(resolve_profile_file)" 'Saved Muse NVFP4 profile name'
@@ -707,16 +829,47 @@ done
 )
 
 (
+  PROFILE_FILE="$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x262K-text-image.env"
+  assert_eq "$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x400K-text-image.env" \
+    "$(resolve_profile_file)" 'Saved Muse INT4 FP8-KV absolute profile path'
+)
+
+(
   CONFIG_OVERRIDE_SOURCE=()
   CONFIG_OVERRIDE_UNSET=()
   MODEL_DIR=$model_dir
   GPU_DEVICES=0,1
   TP_SIZE=2
   PP_SIZE=1
-  muse_profile="$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env"
+  muse_profile="$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x500K-text-image.env"
   apply_profile_overrides "$muse_profile"
   prepare_runtime_defaults
   assert_eq 32 "$RESOLVED_MUSE_INT4_FLASHINFER_STAGING_MIB" "Muse INT4 profile staging budget"
+  if profile_key_is_allowed MUSE_INT4_FLASHINFER_STAGING_MIB; then
+    echo "MUSE_INT4_FLASHINFER_STAGING_MIB must not be allowed in route profiles" >&2
+    exit 1
+  fi
+  staging_profile=$(mktemp)
+  trap 'rm -f -- "$staging_profile"' EXIT
+  cat > "$staging_profile" <<'ENV'
+MODEL_FAMILY=muse_glimmer
+MODEL_VARIANT=int4
+QUANTIZATION=fractional_q4
+KV_CACHE_DTYPE=int4_group32_swa_fp16
+MUSE_INT4_FLASHINFER_STAGING_MIB=16
+MAX_MODEL_LEN=262144
+GPU_UTIL=0.89
+MAX_NUM_SEQS=4
+MESSAGE_TYPE=text+image
+SPECULATIVE_METHOD=dflash
+SPECULATIVE_TOKENS=7
+ENV
+  if validate_profile_keys_for_launcher "$staging_profile" 2>/dev/null; then
+    echo "profile staging budget unexpectedly accepted" >&2
+    exit 1
+  fi
+  rm -f -- "$staging_profile"
+  trap - EXIT
 
   parse_launcher_args --set MUSE_INT4_FLASHINFER_STAGING_MIB=64
   apply_profile_overrides "$muse_profile"
@@ -748,10 +901,35 @@ done
   GPU_DEVICES=0,1
   TP_SIZE=2
   PP_SIZE=1
-  muse_profile="$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x262K-text-image.env"
+  muse_profile="$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x220K-text-image.env"
   apply_profile_overrides "$muse_profile"
   prepare_runtime_defaults
-  assert_eq 262144 "$MAX_MODEL_LEN" "Muse INT4 FP8-KV dual-stream context"
+  assert_eq 220000 "$MAX_MODEL_LEN" "Muse INT4 four-stream context"
+  assert_eq 4 "$MAX_NUM_SEQS" "Muse INT4 four-stream concurrency"
+  assert_eq 0.875 "$GPU_UTIL" "Muse INT4 four-stream GPU utilization"
+  assert_eq 1024 "$MAX_BATCHED_TOKENS" "Muse INT4 four-stream batch tokens"
+  assert_eq 32 "$RESOLVED_MUSE_INT4_FLASHINFER_STAGING_MIB" "Muse INT4 four-stream staging budget"
+  MUSE_INT4_FLASHINFER_STAGING_MIB=16
+  apply_profile_overrides "$muse_profile"
+  prepare_runtime_defaults
+  assert_eq 16 "$RESOLVED_MUSE_INT4_FLASHINFER_STAGING_MIB" "Muse INT4 Launcher staging override"
+  build_args 127.0.0.1
+  args=$(printf '%s\n' "${VLLM_ARGS[@]}")
+  grep -A1 -Fx -- '--kv-cache-dtype' <<<"$args" | grep -Fxq 'int4_group32'
+  ! grep -Fxq -- '--kv-cache-memory-bytes' <<<"$args"
+)
+
+(
+  CONFIG_OVERRIDE_SOURCE=()
+  CONFIG_OVERRIDE_UNSET=()
+  MODEL_DIR=$model_dir
+  GPU_DEVICES=0,1
+  TP_SIZE=2
+  PP_SIZE=1
+  muse_profile="$PROFILE_DIR/muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x400K-text-image.env"
+  apply_profile_overrides "$muse_profile"
+  prepare_runtime_defaults
+  assert_eq 400000 "$MAX_MODEL_LEN" "Muse INT4 FP8-KV dual-stream context"
   assert_eq 2 "$MAX_NUM_SEQS" "Muse INT4 FP8-KV concurrency"
   assert_eq 0.91 "$GPU_UTIL" "Muse INT4 FP8-KV GPU utilization"
   assert_eq "" "${KV_CACHE_MIB:-}" "Muse INT4 FP8-KV uses automatic KV memory"
@@ -762,6 +940,27 @@ done
   args=$(printf '%s\n' "${VLLM_ARGS[@]}")
   grep -A1 -Fx -- '--kv-cache-dtype' <<<"$args" | grep -Fxq 'fp8'
   grep -Fxq -- '--skip-mm-profiling' <<<"$args"
+  ! grep -Fxq -- '--kv-cache-memory-bytes' <<<"$args"
+)
+
+(
+  CONFIG_OVERRIDE_SOURCE=()
+  CONFIG_OVERRIDE_UNSET=()
+  MODEL_DIR=$model_dir
+  GPU_DEVICES=0,1
+  TP_SIZE=2
+  PP_SIZE=1
+  muse_profile="$PROFILE_DIR/muse15-30b/int4_w4a8/2x22G/tp2/dflash2-int4kv-3x1M-text-image.env"
+  apply_profile_overrides "$muse_profile"
+  prepare_runtime_defaults
+  assert_eq 1000000 "$MAX_MODEL_LEN" "Muse INT4 3x1M context"
+  assert_eq 3 "$MAX_NUM_SEQS" "Muse INT4 3x1M concurrency"
+  assert_eq 2048 "$MAX_BATCHED_TOKENS" "Muse INT4 3x1M prefill batch"
+  assert_eq 0.92 "$GPU_UTIL" "Muse INT4 3x1M GPU utilization"
+  assert_eq 32 "$RESOLVED_MUSE_INT4_FLASHINFER_STAGING_MIB" "Muse INT4 3x1M staging budget"
+  build_args 127.0.0.1
+  args=$(printf '%s\n' "${VLLM_ARGS[@]}")
+  grep -A1 -Fx -- '--kv-cache-dtype' <<<"$args" | grep -Fxq 'int4_group32'
   ! grep -Fxq -- '--kv-cache-memory-bytes' <<<"$args"
 )
 
@@ -895,7 +1094,7 @@ done
   ! grep -A1 -Fx -- '--kernel-config' <<<"$args" |
     grep -Fxq '{"linear_backend_per_quant":{"int8_w8a8":"humming"}}'
 
-  apply_profile_overrides "$PROFILE_DIR/muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x750K-text-image.env"
+  apply_profile_overrides "$PROFILE_DIR/muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x500K-text-image.env"
   TP_SIZE=2
   PP_SIZE=2
   build_args 127.0.0.1
@@ -904,10 +1103,28 @@ done
   ! grep -A1 -Fx -- '--kernel-config' <<<"$args" |
     grep -Fxq '{"linear_backend_per_quant":{"int8_w8a8":"humming"}}'
   assert_eq 31,21 "$MUSE_PP_LAYER_PARTITION" "Muse INT8 pipeline partition"
-  assert_eq 750000 "$MAX_MODEL_LEN" "Muse INT8 pipeline context"
+  assert_eq 500000 "$MAX_MODEL_LEN" "Muse INT8 pipeline context"
   assert_eq 2 "$MAX_NUM_SEQS" "Muse INT8 pipeline concurrency"
   assert_eq "" "${KV_CACHE_MIB:-}" "Muse INT8 pipeline uses automatic KV memory"
   assert_eq 0.91 "$GPU_UTIL" "Muse INT8 pipeline GPU utilization"
+
+  apply_profile_overrides "$PROFILE_DIR/muse15-30b/int8_w8a8/4x16G/tp4/dflash2-fp8kv-1x262K-text-image-wint8.env"
+  TP_SIZE=4
+  PP_SIZE=1
+  build_args 127.0.0.1
+  args=$(printf '%s\n' "${VLLM_ARGS[@]}")
+  grep -A1 -Fx -- '--quantization' <<<"$args" | grep -Fxq humming
+  assert_eq force "$VLLM_SM75_WINT8_LINEAR" "Muse INT8 per-warp kernel route"
+
+  apply_profile_overrides "$PROFILE_DIR/muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x500K-text-image-wint8.env"
+  TP_SIZE=2
+  PP_SIZE=2
+  build_args 127.0.0.1
+  args=$(printf '%s\n' "${VLLM_ARGS[@]}")
+  grep -A1 -Fx -- '--quantization' <<<"$args" | grep -Fxq humming
+  assert_eq force "$VLLM_SM75_WINT8_LINEAR" "Muse INT8 per-warp pipeline route"
+  assert_eq 31,21 "$MUSE_PP_LAYER_PARTITION" "Muse INT8 per-warp pipeline partition"
+  assert_eq 500000 "$MAX_MODEL_LEN" "Muse INT8 per-warp pipeline context"
 
 )
 
@@ -1013,6 +1230,253 @@ done
   apply_profile_overrides "$PROFILE_DIR/qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env"
   assert_eq "" "${QWEN4_PARALLEL:-}" "Qwen4 pipeline preset does not carry over"
   assert_eq "" "${QWEN4_PP_LAYER_PARTITION:-}" "Qwen4 pipeline partition does not carry over"
+)
+
+(
+  unset TP_SIZE PP_SIZE ENABLE_PREFIX_CACHING DISABLE_PREFIX_CACHING
+  unset SPECULATIVE_MODEL SPECULATIVE_CONFIG SPECULATIVE_METHOD SPECULATIVE_TOKENS
+  unset SPECULATIVE_ATTENTION_BACKEND SPECULATIVE_KV_CACHE_DTYPE SPECULATIVE_MAX_MODEL_LEN
+  unset SPECULATIVE_DRAFT_TP_SIZE SPECULATIVE_DISABLE_PADDED_DRAFTER_BATCH MTP_K
+  unset QWEN4_PARALLEL DECODE_CONTEXT_PARALLEL_SIZE KV_DISK_CACHE_DIR
+  unset VLLM_SM75_QSA_ATTN_CUDA VLLM_SM75_QSA_INDEXER_CUBLAS VLLM_QWEN4_SM75_TUNING QWEN4_QSA_PREFILL
+  CONFIG_OVERRIDE_SOURCE=()
+  CONFIG_OVERRIDE_UNSET=()
+  qsa_root=$(mktemp -d)
+  trap 'rm -rf "$qsa_root"' EXIT
+  mkdir -p "$qsa_root/Qwen4-35B-A3B-FP8" \
+    "$qsa_root/Qwen4-35B-A3B-NVFP4-RadixArk" \
+    "$qsa_root/Qwen4-35B-A3B-DFlash2" \
+    "$qsa_root/Qwen4-35B-A3B-DSpine2-b8" \
+    "$qsa_root/Qwen3.8-Flash-Next"
+  printf '%s\n' \
+    '{"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"max_position_embeddings":1048576},"quantization_config":{"quant_method":"fp8"}}' \
+    > "$qsa_root/Qwen4-35B-A3B-FP8/config.json"
+  printf '%s\n' \
+    '{"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],"text_config":{"max_position_embeddings":1048576},"quantization_config":{"quant_method":"modelopt","quant_algo":"MIXED_PRECISION"}}' \
+    > "$qsa_root/Qwen4-35B-A3B-NVFP4-RadixArk/config.json"
+  printf '%s\n' '{"architectures":["DFlash2DraftModel"]}' \
+    > "$qsa_root/Qwen4-35B-A3B-DFlash2/config.json"
+  printf '%s\n' '{"architectures":["Qwen4DSpine2DraftModel"]}' \
+    > "$qsa_root/Qwen4-35B-A3B-DSpine2-b8/config.json"
+  printf '%s\n' \
+    '{"model_type":"qwen4_exp","architectures":["Qwen4ExpForConditionalGeneration"],"text_config":{"max_position_embeddings":262144,"ple_layer_ids":[1]}}' \
+    > "$qsa_root/Qwen3.8-Flash-Next/config.json"
+  touch "$qsa_root/dummy.gguf" "$qsa_root/dummy-mm.safetensors"
+  GPU_DEVICES=10,11,12,13
+  MODE=fast
+  HF_HOME=$qsa_root
+  HF_HUB_CACHE=$qsa_root
+  nvidia-smi() {
+    if [[ "$*" == *compute_cap* ]]; then
+      printf '7.5\n7.5\n7.5\n7.5\n'
+    elif [[ "$*" == *uuid* ]]; then
+      printf 'GPU-test\nGPU-test\nGPU-test\nGPU-test\n'
+    else
+      printf 'GPU-test\n'
+    fi
+  }
+  recommend_gpu_rank_order() { return 0; }
+
+  assert_qsa_flags() {
+    local label=$1 want=${2:-1} opts
+    docker_server_options
+    opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+    if [[ "$want" == 0 ]]; then
+      grep -Fxq 'VLLM_SM75_QSA_ATTN_CUDA=0' <<<"$opts" || {
+        echo "QSA attention not disabled by default for $label" >&2
+        return 1
+      }
+      grep -Fxq 'VLLM_SM75_QSA_INDEXER_CUBLAS=0' <<<"$opts" || {
+        echo "QSA indexer not disabled by default for $label" >&2
+        return 1
+      }
+      return 0
+    fi
+    grep -Fxq 'VLLM_SM75_QSA_ATTN_CUDA=1' <<<"$opts" || {
+      echo "QSA attention not enabled for $label" >&2
+      return 1
+    }
+    grep -Fxq 'VLLM_SM75_QSA_INDEXER_CUBLAS=1' <<<"$opts" || {
+      echo "QSA indexer not enabled for $label" >&2
+      return 1
+    }
+  }
+
+  MODEL_DIR=$qsa_root/Qwen4-35B-A3B-FP8
+  SPECULATIVE_MODEL=$qsa_root/Qwen4-35B-A3B-DFlash2
+  apply_profile_overrides "$PROFILE_DIR/qwen4-35b-a3b/experimental/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x220K-text-image-dcp1.env"
+  prepare_runtime_defaults
+  assert_eq 4 "$TP_SIZE" "Qwen4 DCP1 tensor parallelism"
+  build_args 127.0.0.1
+  assert_qsa_flags "Qwen4 FP8 DCP1"
+
+  MODEL_DIR=$qsa_root/Qwen4-35B-A3B-NVFP4-RadixArk
+  apply_profile_overrides "$PROFILE_DIR/qwen4-35b-a3b/experimental/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-1x800K-text-image-dcp1.env"
+  prepare_runtime_defaults
+  assert_eq modelopt_mixed "$QUANTIZATION" "Qwen4 NVFP4 DCP1 quantization"
+  build_args 127.0.0.1
+  assert_qsa_flags "Qwen4 NVFP4 DCP1"
+
+  apply_profile_overrides "$PROFILE_DIR/qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-4x262K-text-image.env"
+  prepare_runtime_defaults
+  assert_eq 2 "$DECODE_CONTEXT_PARALLEL_SIZE" "Qwen4 NVFP4 DCP2 context parallel size"
+  build_args 127.0.0.1
+  assert_qsa_flags "Qwen4 NVFP4 DCP2"
+
+  MODEL_DIR=$qsa_root/Qwen4-35B-A3B-NVFP4-RadixArk
+  apply_profile_overrides "$PROFILE_DIR/qwen4-35b-a3b/quality/nvfp4_w4a16/4x16G/tp4/dflash2-fp16kv-2x262K-text-image.env"
+  prepare_runtime_defaults
+  assert_eq 2 "$DECODE_CONTEXT_PARALLEL_SIZE" "Qwen4 Quality DCP2 context parallel size"
+  assert_eq 262144 "$MAX_MODEL_LEN" "Qwen4 Quality 2x262K context"
+  assert_eq auto "$KV_CACHE_DTYPE" "Qwen4 Quality FP16 KV normalized to auto"
+  build_args 127.0.0.1
+  args=$(printf '%s\n' "${VLLM_ARGS[@]}")
+  grep -Fxq -- '--enable-hc-sp' <<<"$args" || {
+    echo "Qwen4 Quality did not enable HC sequence parallelism" >&2
+    exit 1
+  }
+  grep -A1 -Fx -- '--decode-context-parallel-size' <<<"$args" | grep -Fxq 2 || {
+    echo "Qwen4 Quality did not pass DCP2" >&2
+    exit 1
+  }
+  grep -A1 -Fx -- '--kv-cache-dtype' <<<"$args" | grep -Fxq auto || {
+    echo "Qwen4 Quality did not pass normalized FP16 KV dtype" >&2
+    exit 1
+  }
+  assert_qsa_flags "Qwen4 Quality FP16 DCP2" 0
+  docker_server_options
+  opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+  grep -Fxq 'VLLM_QWEN4_SM75_TUNING=1' <<<"$opts" || {
+    echo "Qwen4 Quality did not enable the SM75 tuned preset" >&2
+    exit 1
+  }
+  # QSA prefill flags are opt-in for Quality (default 0/0), via the route axis
+  # or explicit env variables.
+  QWEN4_QSA_PREFILL=1
+  assert_qsa_flags "Qwen4 Quality QSA opt-in" 1
+  QWEN4_QSA_PREFILL=0
+  export VLLM_SM75_QSA_ATTN_CUDA=1 VLLM_SM75_QSA_INDEXER_CUBLAS=1
+  assert_qsa_flags "Qwen4 Quality explicit QSA env" 1
+  unset VLLM_SM75_QSA_ATTN_CUDA VLLM_SM75_QSA_INDEXER_CUBLAS
+  # A non-eligible KV dtype must not inherit tuning/HC-SP/QSA flags, and
+  # forced QWEN4_SM75_TUNING=1 must fail instead of silently enabling them.
+  quality_bfloat16=$(mktemp)
+  sed -e 's/^KV_CACHE_DTYPE=.*/KV_CACHE_DTYPE=bfloat16/' \
+      -e '/^DECODE_CONTEXT_PARALLEL_SIZE=/d' \
+      "$PROFILE_DIR/qwen4-35b-a3b/quality/nvfp4_w4a16/4x16G/tp4/dflash2-fp16kv-2x262K-text-image.env" \
+      > "$quality_bfloat16"
+  apply_profile_overrides "$quality_bfloat16"
+  prepare_runtime_defaults
+  build_args 127.0.0.1
+  assert_eq 0 "${QWEN4_SM75_TUNING_RESOLVED:-}" "Qwen4 bfloat16 KV resolves SM75 tuning off"
+  args=$(printf '%s\n' "${VLLM_ARGS[@]}")
+  if grep -Fxq -- '--enable-hc-sp' <<<"$args"; then
+    echo "Qwen4 bfloat16 KV must not enable HC sequence parallelism" >&2
+    exit 1
+  fi
+  docker_server_options
+  opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+  if grep -Fxq 'VLLM_QWEN4_SM75_TUNING=1' <<<"$opts" ||
+     grep -Fxq 'VLLM_SM75_QSA_ATTN_CUDA=1' <<<"$opts"; then
+    echo "Qwen4 bfloat16 KV must not receive tuned/QSA flags" >&2
+    exit 1
+  fi
+  if ( export QWEN4_SM75_TUNING=1; build_args 127.0.0.1 >/dev/null 2>&1 ); then
+    echo "Qwen4 bfloat16 KV accepted forced QWEN4_SM75_TUNING=1" >&2
+    exit 1
+  fi
+  # Both PP1 TP4 and TP2xPP2 eligibility helpers reject non-FP8/FP16 KV.
+  for kv_bad in bfloat16 bogus; do
+    ( MODEL_FAMILY=qwen4_moe; TP_SIZE=4; PP_SIZE=1; QWEN4_PARALLEL="";
+      KV_CACHE_DTYPE=$kv_bad; qwen4_sm75_route_eligibility
+      assert_eq 0 "$QWEN4_SM75_TUNING_ELIGIBLE" "Qwen4 TP4 $kv_bad KV not eligible" )
+    ( MODEL_FAMILY=qwen4_moe; TP_SIZE=2; PP_SIZE=2; QWEN4_PARALLEL=tp2pp2;
+      QWEN4_LOOP=0; KV_CACHE_DTYPE=$kv_bad; qwen4_sm75_route_eligibility
+      assert_eq 0 "$QWEN4_SM75_TUNING_ELIGIBLE" "Qwen4 TP2xPP2 $kv_bad KV not eligible" )
+  done
+  # FP16/auto KV tuning is scoped to the validated NVFP4-weight Quality route.
+  ( MODEL_FAMILY=qwen4_moe; TP_SIZE=4; PP_SIZE=1; QWEN4_PARALLEL="";
+    QUANTIZATION=fp8; KV_CACHE_DTYPE=auto; DECODE_CONTEXT_PARALLEL_SIZE=2;
+    qwen4_sm75_route_eligibility
+    assert_eq 0 "$QWEN4_SM75_TUNING_ELIGIBLE" "Qwen4 FP8-weight auto-KV custom DCP2 not eligible" )
+  # fp8_e4m3 is accepted by the DCP2 validator and must resolve BLNHC too.
+  ( MODEL_FAMILY=qwen4_moe; TP_SIZE=4; PP_SIZE=1; QWEN4_PARALLEL="";
+    KV_CACHE_DTYPE=fp8_e4m3; DECODE_CONTEXT_PARALLEL_SIZE=2; VLLM_KV_CACHE_LAYOUT="";
+    assert_eq BLNHC "$(docker_resolved_kv_cache_layout)" "Qwen4 fp8_e4m3 DCP2 KV layout" )
+  rm -f "$quality_bfloat16"
+
+  MODEL_DIR=$qsa_root/Qwen4-35B-A3B-FP8
+  apply_profile_overrides "$PROFILE_DIR/qwen4-35b-a3b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x850K-text-image.env"
+  prepare_runtime_defaults
+  build_args 127.0.0.1
+  assert_qsa_flags "Qwen4 FP8 DCP2"
+
+  MODE=fast
+  unset MM_LIMIT_JSON MM_IMAGE_LIMIT LANGUAGE_MODEL_ONLY SKIP_MM_PROFILING
+  SPECULATIVE_MODEL=$qsa_root/Qwen4-35B-A3B-DSpine2-b8
+  apply_profile_overrides "$PROFILE_DIR/qwen4-35b-a3b/experimental/fp8_w8a16/4x16G/tp4/dspine2-fp8kv-1x131K-text-only.env"
+  prepare_runtime_defaults
+  build_args 127.0.0.1
+  assert_qsa_flags "Qwen4 DSpine2 DCP1"
+
+  SPECULATIVE_MODEL=$qsa_root/Qwen4-35B-A3B-DFlash2
+  apply_profile_overrides "$PROFILE_DIR/qwen4-35b-a3b/experimental/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x220K-text-image-dcp1.env"
+  prepare_runtime_defaults
+  build_args 127.0.0.1
+  export VLLM_SM75_QSA_ATTN_CUDA=0 VLLM_SM75_QSA_INDEXER_CUBLAS=0
+  docker_server_options
+  opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+  grep -Fxq 'VLLM_SM75_QSA_ATTN_CUDA=0' <<<"$opts"
+  grep -Fxq 'VLLM_SM75_QSA_INDEXER_CUBLAS=0' <<<"$opts"
+  ! grep -Fxq 'VLLM_SM75_QSA_ATTN_CUDA=1' <<<"$opts"
+  ! grep -Fxq 'VLLM_SM75_QSA_INDEXER_CUBLAS=1' <<<"$opts"
+  unset VLLM_SM75_QSA_ATTN_CUDA VLLM_SM75_QSA_INDEXER_CUBLAS
+
+  # Qwen3.8-Flash-Next is MODEL_FAMILY=qwen4 (Qwen4Exp), not qwen4_moe: the
+  # explicit tuning axis stays at its default "auto" but resolves off, so QSA
+  # defaults must be model-family gated.
+  unset QWEN4_SM75_TUNING VLLM_SM75_QSA_ATTN_CUDA VLLM_SM75_QSA_INDEXER_CUBLAS
+  MODEL_DIR=$qsa_root/Qwen3.8-Flash-Next
+  SPECULATIVE_MODEL=$qsa_root/Qwen4-35B-A3B-DFlash2
+  GGUF_FILE=$qsa_root/dummy.gguf
+  GGUF_MM_PROJ=$qsa_root/dummy-mm.safetensors
+  MODE=fast
+  apply_profile_overrides "$PROFILE_DIR/qwen38-flash-next/experimental/gguf_iq1_m_coder/4x16G/tp4/dflash2-fp8kv-3x262K-text-image.env"
+  prepare_runtime_defaults
+  assert_eq qwen4 "$MODEL_FAMILY" "Qwen3.8-Flash-Next model family"
+  assert_eq auto "${QWEN4_SM75_TUNING:-}" "Qwen3.8-Flash-Next keeps default QWEN4_SM75_TUNING=auto"
+  build_args 127.0.0.1
+  assert_eq 0 "${QWEN4_SM75_TUNING_RESOLVED:-}" "Qwen3.8-Flash-Next resolves tuning off"
+  assert_qsa_flags "Qwen3.8-Flash-Next GGUF route"
+
+  export VLLM_SM75_QSA_ATTN_CUDA=0 VLLM_SM75_QSA_INDEXER_CUBLAS=0
+  docker_server_options
+  opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+  grep -Fxq 'VLLM_SM75_QSA_ATTN_CUDA=0' <<<"$opts"
+  grep -Fxq 'VLLM_SM75_QSA_INDEXER_CUBLAS=0' <<<"$opts"
+  ! grep -Fxq 'VLLM_SM75_QSA_ATTN_CUDA=1' <<<"$opts"
+  ! grep -Fxq 'VLLM_SM75_QSA_INDEXER_CUBLAS=1' <<<"$opts"
+  unset VLLM_SM75_QSA_ATTN_CUDA VLLM_SM75_QSA_INDEXER_CUBLAS
+
+  apply_profile_overrides "$PROFILE_DIR/qwen38-flash-next/experimental/gguf_ud_q2_0/4x16G/tp4/dflash2-fp8kv-1x262K-text-image.env"
+  assert_eq qwen4 "$MODEL_FAMILY" "Qwen3.8-Flash-Next UD-Q2_0 model family"
+  apply_profile_overrides "$PROFILE_DIR/qwen38-flash-next/experimental/nvfp4_w4a16/8x16G/tp8/dflash2-fp8kv-3x240K-text-image.env"
+  assert_eq qwen4 "$MODEL_FAMILY" "Qwen3.8-Flash-Next NVFP4 model family"
+
+  MODEL_FAMILY=qwen35
+  docker_server_options
+  opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+  ! grep -Eq '^VLLM_SM75_QSA_(ATTN_CUDA|INDEXER_CUBLAS)=1$' <<<"$opts"
+
+  MODE=normal
+  SPECULATIVE_MODEL=$qsa_root/Qwen4-35B-A3B-DFlash2
+  apply_profile_overrides "$PROFILE_DIR/qwen4-35b-a3b/experimental/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x220K-text-image-dcp1.env"
+  prepare_runtime_defaults
+  build_args 127.0.0.1
+  docker_server_options
+  opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+  ! grep -Fxq 'VLLM_SM75_QSA_ATTN_CUDA=1' <<<"$opts"
+  ! grep -Fxq 'VLLM_SM75_QSA_INDEXER_CUBLAS=1' <<<"$opts"
 )
 
 (
@@ -1418,6 +1882,262 @@ args=$(printf '%s\n' "${VLLM_ARGS[@]}")
   apply_profile_overrides "$profile_file"
   assert_eq '' "${NCCL_P2P_LEVEL:-}" "empty CLI NCCL P2P override clears profile value"
   validate_nccl_p2p_level
+)
+
+(
+  unset PROFILE_FILE ENABLE_PREFIX_CACHING DISABLE_PREFIX_CACHING MAMBA_CACHE_MODE
+  unset SPECULATIVE_MODEL SPECULATIVE_CONFIG SPECULATIVE_METHOD SPECULATIVE_TOKENS
+  unset DECODE_CONTEXT_PARALLEL_SIZE QWEN4_LOOP QWEN4_PARALLEL
+  CONFIG_OVERRIDE_SOURCE=()
+  CONFIG_OVERRIDE_UNSET=()
+  tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' EXIT
+  mkdir -p "$tmp/Qwen4-AutoRound" "$tmp/Qwen4-DFlash2"
+  printf '%s\n' '{"model_type":"qwen4_moe","architectures":["Qwen4MoeForConditionalGeneration"],"max_position_embeddings":1048576,"quantization_config":{"quant_method":"compressed-tensors","provider":"auto-round","format":"pack-quantized"}}' \
+    > "$tmp/Qwen4-AutoRound/config.json"
+  printf '%s\n' '{"model_type":"qwen3","architectures":["DFlash2DraftModel"]}' \
+    > "$tmp/Qwen4-DFlash2/config.json"
+  MODEL_DIR=$tmp/Qwen4-AutoRound
+  HF_HOME=$tmp
+  HF_HUB_CACHE=$tmp
+  GPU_DEVICES=6,7
+  TP_SIZE=2
+  PP_SIZE=1
+  MODE=fast
+  nvidia-smi() {
+    if [[ "$*" == *compute_cap* ]]; then
+      printf '7.5\n7.5\n'
+    else
+      printf 'GPU-test\n'
+    fi
+  }
+  recommend_gpu_rank_order() { return 0; }
+  PROFILE_FILE="$PROFILE_DIR/qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image.env"
+  apply_profile_overrides "$PROFILE_FILE"
+  SPECULATIVE_MODEL=$tmp/Qwen4-DFlash2
+  for quant in compressed-tensors humming; do
+    QUANTIZATION=$quant
+    prepare_runtime_defaults
+    build_args 127.0.0.1
+    args=$(printf '%s\n' "${VLLM_ARGS[@]}")
+    grep -A1 -Fx -- '--quantization' <<<"$args" | grep -Fxq "$quant"
+    grep -Fxq -- '--enable-hc-sp' <<<"$args"
+    grep -A1 -Fx -- '--kv-cache-dtype' <<<"$args" | grep -Fxq fp8
+    docker_server_options
+    opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+    grep -Fxq 'VLLM_QWEN4_SM75_TUNING=1' <<<"$opts"
+  done
+)
+
+(
+  unset ALLOW_KV_OVERSUBSCRIPTION
+  parse_launcher_args --allow-kv-oversubscription
+  assert_eq 1 "${ALLOW_KV_OVERSUBSCRIPTION:-}" "KV oversubscription CLI flag"
+  parse_launcher_args --allow-kv-oversubscription=0
+  assert_eq 0 "${ALLOW_KV_OVERSUBSCRIPTION:-}" "KV oversubscription explicit value"
+  cache_dir=$(mktemp -d)
+  profile_file=$(mktemp)
+  trap 'rm -rf "$cache_dir"; rm -f "$profile_file"' EXIT
+  HF_HOME=$cache_dir/hf
+  HF_HUB_CACHE=$cache_dir/hf/hub
+  LOG_DIR=$cache_dir/logs
+  STATE_FILE=$LOG_DIR/start-manager.state
+  unset VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+
+  assert_eq 1 "$(normalize_cudagraph_memory_profile_value true)" "graph memory estimate true"
+  assert_eq 0 "$(normalize_cudagraph_memory_profile_value off)" "graph memory estimate off"
+  if normalize_cudagraph_memory_profile_value sometimes 2>/dev/null; then
+    echo "invalid graph memory estimate unexpectedly accepted" >&2
+    exit 1
+  fi
+  assert_eq "on (vLLM default)" "$(current_cudagraph_memory_profile_label)" "graph memory estimate default"
+  profile_key_is_allowed VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+
+  printf '%s\n' \
+    'MODEL_FAMILY=qwen4_moe' \
+    'VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0' > "$profile_file"
+  apply_profile_overrides "$profile_file"
+  assert_eq 0 "$VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS" "profile graph memory estimate"
+  summary=$(profile_summary "$profile_file")
+  grep -Eq 'VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS[[:space:]]+0' <<<"$summary" || {
+    echo "profile summary did not include graph memory estimate" >&2
+    exit 1
+  }
+
+  docker_runtime_options
+  printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}" | grep -Fxq VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS || {
+    echo "docker runtime did not forward VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS" >&2
+    exit 1
+  }
+
+  save_manager_state
+  grep -Fxq 'VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=0' "$STATE_FILE"
+  unset VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
+  load_manager_state
+  assert_eq 0 "$VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS" "graph memory estimate restored from manager state"
+
+  parse_launcher_args --vllm-memory-profiler-estimate-cudagraphs 0
+  assert_eq 0 "$VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS" "graph memory estimate CLI flag"
+)
+
+(
+  tmp=$(mktemp -d)
+  trap 'rm -rf -- "$tmp"' EXIT
+  cp "$ROOT/PROJECT_RELEASE.env" "$tmp/PROJECT_RELEASE.env"
+  printf '9.9.9-test\n' > "$tmp/VERSION"
+  # shellcheck source=/dev/null
+  source "$tmp/PROJECT_RELEASE.env"
+  assert_eq "9.9.9-test" "$FORK_RELEASE" "release metadata derives version from VERSION"
+  assert_eq \
+    "vllm-2080ti:9.9.9-test-nemo-vllm0.36.0rc1.dev217" \
+    "$NEMO_DOCKER_IMAGE" \
+    "Nemo image tag derives from VERSION"
+  repo_version=$(tr -d '[:space:]' < "$ROOT/VERSION")
+  grep -Fq "Current: v$repo_version" "$ROOT/README.md" || {
+    echo "README.md does not display the current version v$repo_version" >&2
+    exit 1
+  }
+  grep -Fq "当前版本：v$repo_version" "$ROOT/README.zh-CN.md" || {
+    echo "README.zh-CN.md does not display the current version v$repo_version" >&2
+    exit 1
+  }
+)
+
+(
+  unset VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC NCCL_P2P_DISABLE
+  unset CUSTOM_ALL_REDUCE_MODE DISABLE_CUSTOM_ALL_REDUCE
+  MODEL_DIR=$model_dir
+  RUNTIME_ROOT=$model_dir
+  HF_HOME=$model_dir
+  HF_HUB_CACHE=$model_dir
+  GPU_DEVICES=0,1
+  TP_SIZE=2
+  PP_SIZE=1
+  DP_SIZE=1
+  MODEL_FAMILY=qwen35
+  MODEL_VARIANT=w4a16
+  QUANTIZATION=nvfp4
+  KV_CACHE_DTYPE=fp8
+  nvidia-smi() { printf 'GPU-test\n'; }
+  printf '%s\n' '{"model_type":"qwen3_5"}' > "$model_dir/config.json"
+
+  pcie_enabled() {
+    docker_server_options
+    printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}" |
+      grep -Fxq 'VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1'
+  }
+  pcie_disabled() {
+    ! pcie_enabled
+  }
+
+  is_on_sm75_gpu_set() { return 0; }
+  docker_t10_220k_prefix_cache() { return 1; }
+  recommend_gpu_rank_order() { return 0; }
+  pcie_enabled || {
+    echo "generic SM75 TP2 route did not auto-enable PCIe IPC" >&2
+    exit 1
+  }
+  assert_eq 'FlashInfer PCIe IPC with NCCL fallback' \
+    "$(current_custom_all_reduce_label)" \
+    "generic PCIe IPC label"
+
+  export VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0
+  docker_server_options
+  opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+  grep -Fxq 'VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0' <<<"$opts" || {
+    echo "explicit PCIe IPC disable was not forwarded" >&2
+    exit 1
+  }
+  pcie_disabled || {
+    echo "explicit PCIe IPC disable was overridden" >&2
+    exit 1
+  }
+  assert_eq 'NCCL' "$(current_custom_all_reduce_label)" "explicit PCIe IPC off label"
+  unset VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC
+
+  NCCL_P2P_DISABLE=1 pcie_disabled || {
+    echo "NCCL_P2P_DISABLE=1 must disable auto PCIe IPC" >&2
+    exit 1
+  }
+  unset NCCL_P2P_DISABLE
+  CUSTOM_ALL_REDUCE_MODE=off pcie_disabled || {
+    echo "CUSTOM_ALL_REDUCE_MODE=off must disable auto PCIe IPC" >&2
+    exit 1
+  }
+  unset CUSTOM_ALL_REDUCE_MODE
+  DISABLE_CUSTOM_ALL_REDUCE=1 pcie_disabled || {
+    echo "DISABLE_CUSTOM_ALL_REDUCE=1 must disable auto PCIe IPC" >&2
+    exit 1
+  }
+  unset DISABLE_CUSTOM_ALL_REDUCE
+
+  TP_SIZE=1
+  PP_SIZE=4
+  pcie_disabled || {
+    echo "TP1 x PP4 has no TP all-reduce and must not auto-enable PCIe IPC" >&2
+    exit 1
+  }
+  TP_SIZE=2
+  PP_SIZE=1
+
+  is_on_sm75_gpu_set() { return 1; }
+  pcie_disabled || {
+    echo "non-SM75 route must not auto-enable PCIe IPC" >&2
+    exit 1
+  }
+  is_on_sm75_gpu_set() { return 0; }
+
+  recommend_gpu_rank_order() { return 1; }
+  pcie_disabled || {
+    echo "unverified GPU rank order must not auto-enable PCIe IPC" >&2
+    exit 1
+  }
+  recommend_gpu_rank_order() { return 0; }
+
+  docker_t10_220k_prefix_cache() { return 0; }
+  pcie_disabled || {
+    echo "Qwen3.8 2x220K prefix-cache exception must keep NCCL" >&2
+    exit 1
+  }
+)
+
+(
+  unset VLLM_DFLASH_PREP_SEQ_LENS
+  CONFIG_OVERRIDE_SOURCE=()
+  CONFIG_OVERRIDE_UNSET=()
+  validate_dflash_prep_seq_lens
+  for value in 0 1 2; do
+    export VLLM_DFLASH_PREP_SEQ_LENS=$value
+    validate_dflash_prep_seq_lens
+  done
+  for value in 3 -1 true "1 "; do
+    export VLLM_DFLASH_PREP_SEQ_LENS="$value"
+    if validate_dflash_prep_seq_lens >/dev/null 2>&1; then
+      echo "invalid VLLM_DFLASH_PREP_SEQ_LENS=$value unexpectedly accepted" >&2
+      exit 1
+    fi
+  done
+  unset VLLM_DFLASH_PREP_SEQ_LENS
+
+  parse_launcher_args --set VLLM_DFLASH_PREP_SEQ_LENS=2
+  assert_eq 2 "$VLLM_DFLASH_PREP_SEQ_LENS" "DFlash prefetch --set"
+  validate_dflash_prep_seq_lens
+  parse_launcher_args --vllm-dflash-prep-seq-lens 1
+  assert_eq 1 "$VLLM_DFLASH_PREP_SEQ_LENS" "DFlash prefetch CLI flag"
+  validate_dflash_prep_seq_lens
+
+  GPU_DEVICES=0,1
+  TP_SIZE=2
+  MODEL_DIR=$model_dir
+  HF_HOME=$model_dir
+  HF_HUB_CACHE=$model_dir
+  nvidia-smi() { printf 'GPU-test\n'; }
+  docker_runtime_options
+  opts=$(printf '%s\n' "${DOCKER_RUNTIME_OPTIONS[@]}")
+  grep -Fxq 'VLLM_DFLASH_PREP_SEQ_LENS' <<<"$opts" || {
+    echo "VLLM_DFLASH_PREP_SEQ_LENS was not forwarded to docker" >&2
+    exit 1
+  }
 )
 
 echo "launcher_profile_schema_ok"

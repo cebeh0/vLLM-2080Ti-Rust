@@ -3,7 +3,8 @@
 Language: English | [简体中文](README.zh-CN.md)
 
 Profile files are organized by model, quantization, hardware capacity, and
-topology. Experimental routes add an `experimental/` level under each model:
+topology. Experimental routes add an `experimental/` level under each model,
+and fidelity-first routes add a `quality/` level:
 
 ```text
 profiles/
@@ -27,13 +28,17 @@ profiles/
 │   │   │   └── tp4/
 │   │   └── 4x22G/
 │   │       └── tp4/
-│   └── experimental/
+│   ├── experimental/
 │       ├── nvfp4_w4a16/
 │       │   ├── 2x16G/
 │       │   │   └── tp2/
 │       │   └── 4x16G/
 │       │       └── tp4/
 │       └── fp8_w8a16/
+│           └── 4x16G/
+│               └── tp4/
+│   └── quality/
+│       └── nvfp4_w4a16/
 │           └── 4x16G/
 │               └── tp4/
 ├── qwen38-27b/
@@ -127,6 +132,9 @@ notes under `profiles/<model>/README.md` (and `README.zh-CN.md`).
   neither.
 - **Topology**: tensor/pipeline layout, such as `tp2`, `tp4`, `tp8`, `tp2pp2`,
   or `pp4`.
+- **Kernel variant suffix**: a `-wint8` suffix on a Muse INT8 route selects the
+  self-developed SM75 W8A8 per-warp kernel (`VLLM_SM75_WINT8_LINEAR=force`);
+  the same route without the suffix uses the default Humming kernel.
 
 Select a model guide for model weights, Profile files, and benchmarks:
 
@@ -135,9 +143,9 @@ Select a model guide for model weights, Profile files, and benchmarks:
 | [Qwen4 35B-A3B](qwen4-35b-a3b/README.md) | INT4 W4A16, NVFP4 W4A16, FP8 W8A16 | 2x22G TP2; 4x22G TP4; 2x16G TP2; 4x16G TP4 / TP2 × PP2 |
 | [Qwen3.8-27B](qwen38-27b/README.md) | INT4 W4A16, NVFP4 W4A16, FP8 W8A16 | 2x22G TP2; 2x16G TP2; 4x16G TP4 |
 | [Qwen3.6-35B-A3B](qwen36-35b/README.md) | FP8 W8A16 | 2x22G TP2 |
-| [Inkling 2 Mini](inkling-2-mini/README.md) | Inkling 2 official | 2x22G TP2; 2x16G TP2; 4x16G TP4 |
-| [Muse-Glimmer 1.5 30B](muse15-30b/README.md) | INT4 W4A8, NVFP4 W4A16, INT8 W8A8, FP8 W8A16 | 2x16G TP2; 4x16G TP4 / TP2 × PP2 |
-| [NemoChonk Nano 95B](nemochonk-nano/README.md) | MXFP8 / MXFP4 | 4x16G PP4 |
+| [Inkling 2 Mini](inkling-2-mini/README.md) | NVFP4 W4A16 | 2x22G TP2; 2x16G TP2; 4x16G TP4 |
+| [Muse-Glimmer 1.5 30B](muse15-30b/README.md) | INT4 W4A8, NVFP4 W4A16, INT8 W8A8, FP8 W8A16 | 2x22G TP2; 2x16G TP2; 4x16G TP4 / TP2 × PP2 |
+| [NemoChonk Nano 95B](nemochonk-nano/README.md) | MXFP8 W8A16 / MXFP4 W4A16 | 4x16G PP4 |
 | [Qwen3.8 Flash Next](qwen38-flash-next/README.md) | GGUF IQ1_M Coder, GGUF UD-Q2_0, NVFP4 W4A16 | 8x16G TP8; 4x16G TP4 |
 | [DeepSeek V4.1 Flash 1017 Coder](deepseek-v41-flash-1017/README.md) | GGUF IQ2_XXS | 8x16G TP8 |
 
@@ -146,6 +154,15 @@ files also set `EXPERIMENTAL=1`, and their model guide marks the corresponding
 sections and routes as experimental. In the classic Launcher, open
 **Profile preset → Experimental profiles**; the Launcher Console shows them in
 the model hierarchy.
+
+Quality-first routes live under `profiles/<model>/quality/`. They keep the
+same profile format but trade throughput and context capacity for lower
+numerical drift (for example FP16 target KV on Qwen4, or FP8 target KV with
+FP16 draft KV on Muse). Regular routes remain the default for maximum context
+and throughput and stay selectable; when a quality route matches the model
+family, quantization, and GPU count, the Launcher Console auto-apply prefers it
+as the quality-first default. The validator enforces the allowed KV precision
+for each quality subtree.
 
 The Launcher also resolves legacy hardware-first paths and historical profile
 filenames in saved state and scripts to the new layout, including the

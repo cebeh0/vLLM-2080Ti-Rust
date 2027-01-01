@@ -40,9 +40,9 @@ required_keys=(
 allowed_key() {
   case "$1" in
     MODE|EXPERIMENTAL|MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION|KV_CACHE_DTYPE|KV_CACHE_MIB|MUSE_PARALLEL|MUSE_PP_LAYER_PARTITION|QWEN4_PARALLEL|QWEN4_PP_LAYER_PARTITION|NEMO_KV_GPU_MIB|NEMO_PARALLEL|NEMO_PP_LAYER_PARTITION|VLLM_KV_CACHE_LAYOUT|DECODE_CONTEXT_PARALLEL_SIZE|NCCL_P2P_LEVEL|MAX_MODEL_LEN|GPU_UTIL|\
-MUSE_INT4_FLASHINFER_STAGING_MIB|NEMO_FLASHINFER_STAGING_MIB|NEMO_INDEXER_PREFILL_MAX_TOKENS|INKLING_PREFIX_TILE|\
+NEMO_FLASHINFER_STAGING_MIB|NEMO_INDEXER_PREFILL_MAX_TOKENS|INKLING_PREFIX_TILE|VLLM_SM75_WINT8_LINEAR|\
 MAX_BATCHED_TOKENS|MAX_NUM_SEQS|LONG_PREFILL_TOKEN_THRESHOLD|NO_ASYNC_SCHEDULING|\
-MESSAGE_TYPE|MM_PROCESSOR_KWARGS|SKIP_MM_PROFILING|SPECULATIVE_METHOD|SPECULATIVE_MODEL|SPECULATIVE_TOKENS|SPECULATIVE_DRAFT_SAMPLE_METHOD|ENABLE_YARN|QWEN4_LOOP|QWEN4_MOE_TOP_K|QWEN4_MOE_NORM_CALIBRATION)
+MESSAGE_TYPE|MM_PROCESSOR_KWARGS|SKIP_MM_PROFILING|SPECULATIVE_METHOD|SPECULATIVE_MODEL|SPECULATIVE_TOKENS|SPECULATIVE_DRAFT_SAMPLE_METHOD|ENABLE_YARN|QWEN4_LOOP|QWEN4_MOE_TOP_K|QWEN4_MOE_NORM_CALIBRATION|QWEN4_SM75_TUNING|QWEN4_QSA_PREFILL|QWEN4_HC_SP)
       return 0
       ;;
     *)
@@ -84,10 +84,14 @@ expected_profiles=(
   muse15-30b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-1x1M-text-image.env
   muse15-30b/fp8_w8a16/4x16G/tp2pp2/dflash2-fp8kv-2x560K-text-image.env
   muse15-30b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env
-  muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x262K-text-image.env
+  muse15-30b/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x400K-text-image.env
   muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-1x1M-text-image.env
-  muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env
-  muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x750K-text-image.env
+  muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x500K-text-image.env
+  muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-4x220K-text-image.env
+  muse15-30b/int4_w4a8/2x22G/tp2/dflash2-int4kv-3x1M-text-image.env
+  muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x500K-text-image-wint8.env
+  muse15-30b/int8_w8a8/4x16G/tp2pp2/dflash2-fp8kv-2x500K-text-image.env
+  muse15-30b/int8_w8a8/4x16G/tp4/dflash2-fp8kv-1x262K-text-image-wint8.env
   muse15-30b/int8_w8a8/4x16G/tp4/dflash2-fp8kv-1x262K-text-image.env
   muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-fp8kv-1x900K-text-image.env
   muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x1M-text-image.env
@@ -99,6 +103,7 @@ expected_profiles=(
   muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-2x1M-text-image.env
   muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-4x512K-text-image.env
   muse15-30b/nvfp4_w4a16/4x16G/tp4/dflash2-nvfp4kv-8x256K-text-image.env
+  muse15-30b/quality/int4_w4a8/2x16G/tp2/dflash2-fp8kv-2x400K-text-image.env
   nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/mtp3-fp8kv-pp4-2x500K-host-kv-text-image.env
   nemochonk-nano/experimental/mxfp8_mxfp4/4x16G/pp4/nomtp-nvfp4kv-pp4-1x368K-gpu-kv-text-only.env
   nemochonk-nano/mxfp8_mxfp4/4x16G/pp4/mtp3-fp8kv-pp4-1x56K-gpu-kv-text-image.env
@@ -176,6 +181,7 @@ expected_profiles=(
   qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env
   qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-2x524K-text-image.env
   qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-4x262K-text-image.env
+  qwen4-35b-a3b/quality/nvfp4_w4a16/4x16G/tp4/dflash2-fp16kv-2x262K-text-image.env
 )
 mapfile -t expected_profiles < <(printf '%s\n' "${expected_profiles[@]}" | sort)
 
@@ -194,15 +200,20 @@ while IFS= read -r -d '' file; do
     profile_error "$rel" "fast/normal must be selected by the launcher, not profile directories"
   fi
 
-  # Official profiles follow [<model>/experimental/]<quantization>/... layout.
+  # Official profiles follow [<model>/(experimental|quality)/]<quantization>/... layout.
   # Local and Console-saved user profiles are exempt from the official matrix.
   rel_experimental=0
+  rel_quality=0
   path_rel=$rel
   if [[ "$rel" != local/* && "/$rel/" != */user/* ]]; then
     IFS='/' read -r -a rel_parts <<< "$rel"
     layout_ok=0
-    if (( ${#rel_parts[@]} == 6 )) && [[ "${rel_parts[1]}" == experimental ]]; then
-      rel_experimental=1
+    if (( ${#rel_parts[@]} == 6 )) && [[ "${rel_parts[1]}" == experimental || "${rel_parts[1]}" == quality ]]; then
+      if [[ "${rel_parts[1]}" == experimental ]]; then
+        rel_experimental=1
+      else
+        rel_quality=1
+      fi
       rel_parts=("${rel_parts[0]}" "${rel_parts[2]}" "${rel_parts[3]}" "${rel_parts[4]}" "${rel_parts[5]}")
       path_rel="${rel_parts[0]}/${rel_parts[1]}/${rel_parts[2]}/${rel_parts[3]}/${rel_parts[4]}"
       layout_ok=1
@@ -210,7 +221,7 @@ while IFS= read -r -d '' file; do
       path_rel=$rel
       layout_ok=1
     else
-      profile_error "$rel" "profiles must use <model>/<quantization>/<hardware>/<topology>/<route>.env or <model>/experimental/<quantization>/<hardware>/<topology>/<route>.env"
+      profile_error "$rel" "profiles must use <model>/<quantization>/<hardware>/<topology>/<route>.env, <model>/experimental/<quantization>/<hardware>/<topology>/<route>.env, or <model>/quality/<quantization>/<hardware>/<topology>/<route>.env"
     fi
     if (( layout_ok )); then
       rel_model=${rel_parts[0]}
@@ -268,8 +279,8 @@ while IFS= read -r -d '' file; do
   done
 
   mode=$(read_profile_value "$file" MODE)
-  if [[ -n "$mode" && "$mode" != fast && "$mode" != normal ]]; then
-    profile_error "$rel" "MODE may be omitted or set to fast/normal, got $mode"
+  if [[ -n "$mode" && "$mode" != safe && "$mode" != normal && "$mode" != fast && "$mode" != aggressive ]]; then
+    profile_error "$rel" "MODE may be omitted or set to safe/normal/fast/aggressive, got $mode"
   fi
 
   experimental=$(read_profile_value "$file" EXPERIMENTAL)
@@ -294,6 +305,19 @@ while IFS= read -r -d '' file; do
       profile_error "$rel" "unsupported KV_CACHE_DTYPE=$kv"
       ;;
   esac
+  if (( rel_quality )); then
+    case "$(read_profile_value "$file" MODEL_FAMILY)" in
+      qwen4_moe)
+        [[ "$kv" == float16 ]] || profile_error "$rel" "Qwen4 quality profiles require KV_CACHE_DTYPE=float16"
+        ;;
+      muse_glimmer)
+        [[ "$kv" == fp8 || "$kv" == float16 ]] || profile_error "$rel" "Muse quality profiles require KV_CACHE_DTYPE=fp8 or float16"
+        ;;
+      *)
+        profile_error "$rel" "quality profiles are not supported for this model family"
+        ;;
+    esac
+  fi
 
   layout=$(read_profile_value "$file" VLLM_KV_CACHE_LAYOUT)
   case "$layout" in
@@ -314,6 +338,12 @@ while IFS= read -r -d '' file; do
   case "$draft_sampling" in
     ""|greedy|probabilistic) ;;
     *) profile_error "$rel" "unsupported SPECULATIVE_DRAFT_SAMPLE_METHOD=$draft_sampling" ;;
+  esac
+
+  qsa_prefill=$(read_profile_value "$file" QWEN4_QSA_PREFILL)
+  case "$qsa_prefill" in
+    ""|auto|0|1) ;;
+    *) profile_error "$rel" "unsupported QWEN4_QSA_PREFILL=$qsa_prefill" ;;
   esac
 
   top_k=$(read_profile_value "$file" QWEN4_MOE_TOP_K)
@@ -350,12 +380,6 @@ while IFS= read -r -d '' file; do
   if [[ -n "$inkling_prefix_tile" && ( ! "$inkling_prefix_tile" =~ ^[1-9][0-9]*$ ||
         "$(read_profile_value "$file" MODEL_FAMILY)" != inkling2 ) ]]; then
     profile_error "$rel" "INKLING_PREFIX_TILE requires a positive integer on an Inkling2 profile"
-  fi
-  muse_staging_mib=$(read_profile_value "$file" MUSE_INT4_FLASHINFER_STAGING_MIB)
-  if [[ -n "$muse_staging_mib" && ( ! "$muse_staging_mib" =~ ^[1-9][0-9]*$ ||
-        "$kv" != int4_group32_swa_fp16 ||
-        "$(read_profile_value "$file" MODEL_FAMILY)" != muse_glimmer ) ]]; then
-    profile_error "$rel" "MUSE_INT4_FLASHINFER_STAGING_MIB requires a positive integer on a Muse INT4 KV profile"
   fi
   muse_parallel=$(read_profile_value "$file" MUSE_PARALLEL)
   if [[ -n "$muse_parallel" && ( "$muse_parallel" != tp2pp2 ||
@@ -423,8 +447,14 @@ while IFS= read -r -d '' file; do
       [[ -z "$qwen4_parallel" && -z "$qwen4_partition" ]] ||
         profile_error "$rel" "the tp4 directory uses TP4 x PP1 without Qwen4 TP2 x PP2 fields"
       if [[ "$experimental" != 1 ]]; then
-        [[ "$(read_profile_value "$file" DECODE_CONTEXT_PARALLEL_SIZE)" == 2 ]] ||
-          profile_error "$rel" "Qwen4 TP4 4xT10 profiles require DECODE_CONTEXT_PARALLEL_SIZE=2"
+        if (( rel_quality )); then
+          quality_dcp=$(read_profile_value "$file" DECODE_CONTEXT_PARALLEL_SIZE)
+          [[ "$quality_dcp" == 2 ]] ||
+            profile_error "$rel" "Qwen4 quality TP4 profiles require DECODE_CONTEXT_PARALLEL_SIZE=2"
+        else
+          [[ "$(read_profile_value "$file" DECODE_CONTEXT_PARALLEL_SIZE)" == 2 ]] ||
+            profile_error "$rel" "Qwen4 TP4 4xT10 profiles require DECODE_CONTEXT_PARALLEL_SIZE=2"
+        fi
         [[ "$(read_profile_value "$file" SPECULATIVE_METHOD)" == dflash &&
            "$(read_profile_value "$file" SPECULATIVE_TOKENS)" == 7 ]] ||
           profile_error "$rel" "Qwen4 TP4 4xT10 profiles require DFlash2 with seven draft tokens"
@@ -482,6 +512,12 @@ while IFS= read -r -d '' file; do
   if [[ -n "$no_async_scheduling" && "$no_async_scheduling" != 0 && "$no_async_scheduling" != 1 ]]; then
     profile_error "$rel" "NO_ASYNC_SCHEDULING must be 0 or 1 when present"
   fi
+
+  wint8_linear=$(read_profile_value "$file" VLLM_SM75_WINT8_LINEAR)
+  case "$wint8_linear" in
+    ""|auto|force|off) ;;
+    *) profile_error "$rel" "unsupported VLLM_SM75_WINT8_LINEAR=$wint8_linear" ;;
+  esac
 
   gpu_util=$(read_profile_value "$file" GPU_UTIL)
   if ! awk -v value="$gpu_util" 'BEGIN { exit !(value ~ /^0([.][0-9]+)?$/ && value > 0 && value < 1) }'; then
@@ -578,7 +614,7 @@ while IFS= read -r -d '' file; do
   fi
   case "$profile_name" in
     *fp16kv-*) [[ "$kv" == float16 ]] || profile_error "$rel" "fp16kv filename requires KV_CACHE_DTYPE=float16" ;;
-    dflash2-nvfp4kv-*|mtp[1-9]*-nvfp4kv-*|nomtp-nvfp4kv-*) [[ "$kv" == nvfp4 ]] || profile_error "$rel" "nvfp4kv filename requires KV_CACHE_DTYPE=nvfp4" ;;
+    *nvfp4kv-*) [[ "$kv" == nvfp4 || "$kv" == nvfp4_ds_mla ]] || profile_error "$rel" "nvfp4kv filename requires KV_CACHE_DTYPE=nvfp4 or nvfp4_ds_mla" ;;
     *fp8kv-*) [[ "$kv" == fp8 || "$kv" == fp8_ds_mla ]] || profile_error "$rel" "fp8kv filename requires FP8 KV" ;;
     *tq4nc-*) [[ "$kv" == turboquant_4bit_nc ]] || profile_error "$rel" "tq4nc filename requires KV_CACHE_DTYPE=turboquant_4bit_nc" ;;
     *tqk8v4-*) [[ "$kv" == turboquant_k8v4 ]] || profile_error "$rel" "tqk8v4 filename requires KV_CACHE_DTYPE=turboquant_k8v4" ;;
@@ -595,8 +631,10 @@ while IFS= read -r -d '' file; do
     mtp|dflash|dspark)
       [[ "$speculative_tokens" =~ ^[1-9][0-9]*$ ]] || \
         profile_error "$rel" "$speculative_method requires positive SPECULATIVE_TOKENS"
-      if [[ "$speculative_method" == dspark && "$(read_profile_value "$file" MODEL_FAMILY)" != inkling2 ]]; then
-        profile_error "$rel" "SPECULATIVE_METHOD=dspark requires MODEL_FAMILY=inkling2"
+      if [[ "$speculative_method" == dspark ]] &&
+         [[ "$(read_profile_value "$file" MODEL_FAMILY)" != inkling2 &&
+            "$(read_profile_value "$file" MODEL_FAMILY)" != deepseek_v41 ]]; then
+        profile_error "$rel" "SPECULATIVE_METHOD=dspark requires MODEL_FAMILY=inkling2 or deepseek_v41"
       fi
       ;;
     *)
@@ -630,9 +668,9 @@ if [[ "$PROFILE_DIR" == "$ROOT/profiles" ]]; then
     "2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-2x1M-text-only.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-2x750K-text-image.env"
     "2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-4x512K-text-only.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-4x375K-text-image.env"
     "2xT10/muse15-30b/int4/dflash7-int4kv-1x1048K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-1x1M-text-image.env"
-    "2xT10/muse15-30b/int4/dflash7-int4kv-2x477K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env"
+    "2xT10/muse15-30b/int4/dflash7-int4kv-2x477K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x500K-text-image.env"
     "2xT10/muse15-30b/int4/dflash2-int4kv-1x900K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-1x1M-text-image.env"
-    "2xT10/muse15-30b/int4/dflash2-int4kv-2x360K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x650K-text-image.env"
+    "2xT10/muse15-30b/int4/dflash2-int4kv-2x360K-text-image.env|muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x500K-text-image.env"
     "2xT10/muse15-30b/nvfp4/dflash2-nvfp4kv-8x256K-text-only.env|muse15-30b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-8x170K-text-image.env"
     "4xT10/muse15-30b/fp8/tp4/dflash2-fp8kv-1x180K-text-image.env|muse15-30b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env"
     "4xT10/muse15-30b/fp8/tp4/dflash2-fp8kv-1x1M-text-only.env|muse15-30b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-1x1M-text-image.env"
@@ -668,7 +706,10 @@ if [[ "$PROFILE_DIR" == "$ROOT/profiles" ]]; then
       profile_error "$legacy" "legacy nvfp4kv alias target does not use KV_CACHE_DTYPE=nvfp4"
     fi
   done
-  mapfile -t actual_profiles < <(find "$PROFILE_DIR" -type f -name '*.env' ! -path "$PROFILE_DIR/local/*" -printf '%P\n' | sort)
+  mapfile -t actual_profiles < <(
+    find "$PROFILE_DIR" -type f -name '*.env' \
+      ! -path "$PROFILE_DIR/local/*" ! -path "*/user/*" -printf '%P\n' | sort
+  )
   if (( ${#actual_profiles[@]} != ${#expected_profiles[@]} )); then
     profile_error "<profile-matrix>" "expected exactly ${#expected_profiles[@]} official profiles, found ${#actual_profiles[@]}"
   else

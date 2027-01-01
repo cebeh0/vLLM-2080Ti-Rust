@@ -23,6 +23,22 @@ Useful options include `--model-dir`, `--speculative-model`, `--profile`,
 launcher/runtime settings. Do not add Prefix Cache, Mamba cache, GPU, DP size, port, or
 model-path fields to a profile; the validator rejects them.
 
+Use `--preflight` after resolving a configuration to run read-only host checks
+before starting Docker or loading a model: checkpoint and draft visibility,
+profile readability, writable log/state/runtime paths, TCP port availability,
+runtime image presence, selected GPU visibility/SM75/memory state, and disk KV
+storage/fingerprint checks. It exits with status `1` if any check fails.
+`--preflight-json` emits the same report as one JSON object for scripts and CI;
+warnings are reported but do not fail the command.
+
+```bash
+./launcher.sh \
+  --model-dir /path/to/Qwen3.8-27B-INT4 \
+  --profile qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-fp8kv-1x262K-text-only.env \
+  --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
+  --port 8000 --preflight
+```
+
 Prefix Cache is a global launcher setting and defaults to enabled. Use
 `--set DISABLE_PREFIX_CACHING=1` to turn it off. Routes that require Prefix
 Cache to be disabled are listed under **Experimental profiles**.
@@ -41,6 +57,48 @@ correctness evidence.
 
 Select `--service-scope lan` (local + LAN) to serve browser clients on the local network. Cross-origin requests and Private Network Access preflights are allowed by default in LAN mode. Under **Advanced options**, API allowed origins can be left empty to use the scope default, set to a JSON array of allowed origins, or set to `[]` to disable cross-origin access. For LLM Speed Chat, a restricted example is `--api-allowed-origins '["https://weicj.github.io"]'`. Each origin uses the scheme, host and optional port, without a URL path. Local-only mode defaults to `[]`. If the browser prompts for Local Network Access, grant it to the client site.
 
+## Instance presets
+
+Route profiles under `profiles/` ship with the repository and only carry route
+fields. An **instance preset** is a user-owned snapshot of the complete service
+configuration: model and draft paths, served name, port/scope/CORS endpoint,
+GPU topology, route/profile fields and global chat/tool/reasoning/prefix-cache
+defaults. Presets are saved outside the repository in
+`${XDG_CONFIG_HOME:-~/.config}/vllm-2080ti/instance-presets` by default, so they
+stay private to the user and are never shipped or committed. Set
+`LAUNCHER_INSTANCE_PRESET_DIR` to place them elsewhere.
+
+```bash
+# Save the resolved configuration (model path, endpoint, GPUs, profile, chat defaults)
+./launcher.sh \
+  --model-dir /path/to/Muse-Glimmer-1.5-30B-INT4 \
+  --profile muse15-30b/int4_w4a8/2x16G/tp2/dflash2-int4kv-2x500K-text-image.env \
+  --speculative-model /path/to/Muse-Glimmer-1.5-30B-INT4-assistant \
+  --served-name muse-500k --port 8000 --service-scope lan \
+  --gpu-devices 0,1 --mode fast \
+  --save-instance-preset muse-2x500k
+
+# One-command switch/launch from the saved preset (CLI/env still override preset values)
+./launcher.sh --instance-preset muse-2x500k
+./launcher.sh --instance-preset muse-2x500k --port 8010 --print-config
+
+# Inspect, export, import under a new name, and delete presets
+./launcher.sh --list-instance-presets
+./launcher.sh --export-instance-preset muse-2x650k /path/to/muse-2x650k.json
+./launcher.sh --import-instance-preset /path/to/muse-2x650k.json \
+  --instance-preset-name muse-copy
+./launcher.sh --delete-instance-preset muse-copy
+```
+
+Precedence is CLI > environment > instance preset > profile/default. A preset
+is self-contained: if a route profile it references is not present in the
+current `PROFILE_DIR`, the launcher warns and keeps the saved field values.
+Files are JSON (`vllm-2080ti.instance-preset/v1`) and are parsed without
+executing shell code; legacy shell `start-manager.state` snapshots can also be
+imported with `--import-instance-preset`. Machine-local launcher paths
+(`LOG_DIR`, `STATE_FILE`, `RUNTIME_ROOT`, `PROFILE_DIR`, `TEMPLATE_DIR`) and
+shell-control variables are not stored in presets. `--save-instance-preset`
+saves and exits without starting a service.
 
 ## Prefill scheduling
 
@@ -57,6 +115,90 @@ of `1` allows prefill every step. A longer interval gives active decode more
 steps while new prompts wait longer for their first token. The scheduler
 can relax the interval when requests back up.
 
+## KV cache oversubscription
+
+By default the launcher requires the startup KV pool to admit the configured
+worst case, `MAX_NUM_SEQS × MAX_MODEL_LEN` tokens, and vLLM reserves the full
+input sequence length before admitting a request (`--scheduler-reserve-full-isl`,
+on by default in vLLM 0.34.0). This prevents long prompts from queuing behind a
+KV pool that can never hold them at full context.
+
+Enable `--allow-kv-oversubscription` (or `ALLOW_KV_OVERSUBSCRIPTION=1`, or
+`--set ALLOW_KV_OVERSUBSCRIPTION=1`; the classic Advanced options and Launcher
+console Service settings expose the same toggle) to bypass only the launcher
+worst-case multi-stream admission failure and pass `--no-scheduler-reserve-full-isl`
+to vLLM. The startup KV pool must still hold at least one full `MAX_MODEL_LEN`
+context; oversubscription never permits a pool smaller than a single request's
+configured context. vLLM then admits requests against current KV availability
+instead of charging every request's full context up front. For example, a
+2M-token KV pool can serve `MAX_NUM_SEQS=8` with `MAX_MODEL_LEN=1048576` while
+the active requests' combined live KV stays within capacity; streams whose
+combined context exceeds the pool wait and may be preempted and recomputed,
+so admission does not guarantee completion.
+
+This is not a capacity increase: it changes admission only. Leave headroom for
+prefill activations and verify the live KV sum under the target workload. The
+default remains off.
+
+## SM75/mainline GPU compatibility
+
+When every selected GPU reports SM75, the launcher keeps the native SM75
+runtime and settings. Non-SM75, mixed SM75/non-SM75, pre-SM75 and unknown
+selections automatically fall back to vLLM mainline compatibility mode using
+the same repository image: SM75-only settings stay saved but are not applied,
+KV precision resolves to `auto`, and startup warnings list the ignored keys.
+SM75-only routes such as DeepSeek V4.1 GGUF, NemoChonk, Qwen Flash-Next and
+Looped Qwen4 fail early with a clear error. `--force-sm75-features` or
+`FORCE_SM75_FEATURES=1` (also available as the confirmed console switch) forces
+SM75 features on non-SM75 GPUs at your own risk; launcher hard guards still
+apply.
+
+## Generic SM75 W8A8 linear path
+
+`VLLM_SM75_WINT8_LINEAR=auto` (default) keeps shipped W8 routes on Humming;
+`force` selects the generic SM75 W8A8 kernel and `off` disables it. The
+`--quantization sm75_wint8` override selects the same path explicitly. The
+shipped Muse INT8 `-wint8` profiles set `VLLM_SM75_WINT8_LINEAR=force`. W8A8 is
+lossy compared with the Humming default, so these profile variants are opt-in.
+
+## SM75 FlashInfer PCIe all-reduce
+
+On SM75 multi-GPU routes, custom all-reduce is enabled by default and FlashInfer's
+PCIe IPC all-reduce is selected automatically when all of the following hold:
+`TP_SIZE > 1`, `NCCL_P2P_DISABLE` is not `1`, custom all-reduce is not disabled
+(`CUSTOM_ALL_REDUCE_MODE=off` or `DISABLE_CUSTOM_ALL_REDUCE=1`), all selected
+GPUs report compute capability 7.5, the launcher's GPU rank-order check succeeds,
+and `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC` is not set explicitly. This policy
+is model-family independent and applies to Qwen4, Qwen3.5/3.8, Muse, DeepSeek and
+other SM75 routes. TP1 x PP-only layouts are not changed.
+
+An explicit `VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0` or `1` always wins. At
+startup the launcher still verifies P2P access across every TP pair and adjacent
+PP pair; on failure it falls back to NCCL shared-memory transport, forces
+`VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0`, and adds
+`--disable-custom-all-reduce`. `--print-config` reports the selected mode under
+`Custom all-reduce`. The Qwen3.8 2x220K prefix-cache route is intentionally
+excluded and keeps NCCL.
+
+## FlashInfer speculative seq_lens prefetch
+
+The SM75 image includes an opt-in FlashInfer metadata prefetch adapted from
+[lepoulet1/VLLM-SM75-lepoulet](https://github.com/lepoulet1/VLLM-SM75-lepoulet)
+(Apache-2.0, commit `7851c990bcb4c087ba85b056b4084b5dc32e12e7`,
+`docker/sm75/patches/dflash/0001-dflash-prep-seq-lens.patch`). It is available to
+any speculative route whose target uses the FlashInfer attention backend, not
+only Muse DFlash2. `VLLM_DFLASH_PREP_SEQ_LENS=0|1|2` defaults to `0` (off):
+mode `1` reuses exact `seq_lens` copied to the host on a side stream; mode `2`
+also verifies every reused value against the original synchronous read and raises
+on a mismatch. New, finished or preempted requests, prefill batches, pipeline or
+data parallelism, PCP and adaptive verification keep the original synchronous
+path.
+
+Enable it with `--vllm-dflash-prep-seq-lens 1` (or
+`--set VLLM_DFLASH_PREP_SEQ_LENS=2` for verification). The launcher rejects
+values other than `0`, `1`, or `2` and passes the exported variable to the
+container. `--print-config` reports it under `FlashInfer spec prefetch`.
+
 ## SWA next-turn prefix retention
 
 Prefix caching normally reuses only the full-attention KV blocks of a completed
@@ -70,8 +212,11 @@ request releases its blocks, the patch caches the sliding-window tail and
 refreshes the prefix checkpoints at the recently-used end of the free queue.
 
 This is a global launcher setting, not a route-profile field, and it is off
-by default. It requires prefix caching and is skipped for EAGLE/MTP
-speculative decoding; DFlash2 on Muse INT4 is supported. Enable it with
+by default. It requires prefix caching and applies to sliding-window attention
+groups; EAGLE/MTP speculative decoding (`use_eagle` groups) skips it, while
+DFlash2 on Muse INT4/FP8 remains supported. It is available for SWA routes
+such as Muse; hybrid full-attention/linear-attention routes without SWA layers
+(such as Qwen4 and Qwen3.5/3.8) are unaffected. Enable it with
 `--prefix-cache-next-turn-retention 1` (or
 `--set PREFIX_CACHE_NEXT_TURN_RETENTION=1`); the launcher exports
 `VLLM_SWA_NEXT_TURN_RETENTION=1` to the container. Use
@@ -97,7 +242,7 @@ next-turn on, interval 17920` and adds `--env VLLM_SWA_NEXT_TURN_RETENTION=1`
 to the server command. Without `--print-config`, the same command starts the
 service.
 
-On Superserver T10s 6–7 with Muse-Glimmer 1.5 30B INT4 (TP2, DFlash2/7,
+On a same-PCIe-switch 2 × T10 pair with Muse-Glimmer 1.5 30B INT4 (TP2, DFlash2/7,
 `dflash2-int4kv-1x1M-text-image.env`, fast mode, greedy decoding, retention
 interval 17,920, three seeds), enabling next-turn retention on the same
 patched image raised turn-2 prefix-cache reuse from 6,848 to 7,040 tokens on
@@ -110,8 +255,9 @@ and 7,040/98 cache counts and token-identical outputs to the patched image
 with retention off. The 200-token turn-1 and decode outputs matched
 token-for-token; multi-turn greedy outputs shared 24–26 turn-2 prefix tokens
 and then diverged because cached and recomputed KV paths are not numerically
-identical. This is an experimental opt-in feature validated only on this
-route, not a default profile setting.
+identical. This is an opt-in option, not a default profile setting. The
+launcher console exposes it under **Cache** as **SWA next-turn prefix
+retention** together with the retention interval.
 
 ## Looped Qwen4
 
@@ -183,14 +329,92 @@ cache data while the service is stopped. `KV_DISK_CPU_BYTES` limits only host
 RAM staging. The launcher fixes `PYTHONHASHSEED=0` when disk caching is enabled
 and rejects another value, so block hashes stay stable across restarts.
 
-Disk KV caching is unavailable for Muse-Glimmer text and image routes on
-vLLM 0.34.0. The OffloadingConnector `kv_role: kv_both` role makes vLLM treat
-the disabled (`limit=0`) video modality as an embedding-only modality and
-inflates the encoder budget from 4,096 to 76,800 tokens, causing startup encoder
-profiling to run out of memory. The launcher rejects this combination; disable
-disk KV or use a text-only route until upstream vLLM fixes it.
-See [issue #324](https://github.com/weicj/vLLM-2080Ti-Definitive/issues/324)
-and [vllm-project/vllm#76843](https://github.com/vllm-project/vllm/issues/76843).
+The connector adds a fixed per-step scheduler/worker cost during prefill that is
+not proportional to the bytes stored. In a community Muse-Glimmer 1.5 30B NVFP4
+probe (text+image, FP8 KV, DFlash2/7, 2 × RTX 2080Ti 22 GB, 64,000-token
+prompt), cold prefill took about 36 s with the connector in `full`,
+`fixed:32768`, and `auto` modes, versus about 16 s without it; the scope policy
+reduced disk bytes and restart reuse scope, not cold prefill time. Idle free
+VRAM was also lower with the connector (~0.69 GB/card versus ~1.42 GB/card
+without in that probe), so reserve GPU memory headroom when sizing KV budgets.
+
+With host IPC enabled (for example `ipc: host` in Docker Compose), the CPU
+staging tier maps `/dev/shm/vllm_offload_<engine_id>.mmap` (plus per-rank shard
+suffixes when applicable), sized from the staging allocation. A normal engine
+shutdown unlinks it, but an abrupt container restart or kill can leave the old
+`engine_id` file behind; each restart allocates a new one, so `/dev/shm` can
+grow by gigabytes per restart. After stopping the service, check `/dev/shm` and
+remove stale `vllm_offload_*.mmap` files manually only while no running engine
+uses them. Do not delete mmap files of a live engine.
+
+The checkpoint content fingerprint is cached under
+`.cache/checkpoint-fingerprints` by default. A cached digest is reused only
+after the resolved target/draft roots, the full checkpoint file set, and every
+file's device/inode/size/mtime/ctime identity match; any change or corrupt
+entry triggers a full re-hash. Set `CHECKPOINT_FINGERPRINT_CACHE_DIR` to move
+the cache or `CHECKPOINT_FINGERPRINT_CACHE=0` to disable it.
+
+Disk KV caching supports Muse-Glimmer text and image routes. vLLM 0.34.0
+treated the in-engine OffloadingConnector `kv_role: kv_both` role as a
+disaggregated KV consumer, which made the disabled (`limit=0`) video modality
+look like an embedding-only modality and inflated the encoder budget from 4,096
+to 76,800 tokens, causing startup encoder profiling to run out of memory. The
+shared runtime patch excludes `OffloadingConnector` from that consumer check,
+so the encoder budget stays at 4,096 tokens. See
+[issue #324](https://github.com/weicj/vLLM-2080Ti-Definitive/issues/324) and
+[vllm-project/vllm#76843](https://github.com/vllm-project/vllm/issues/76843).
+On a 2 × T10 host, a Muse-Glimmer-1.5-30B-INT4 probe after
+restart reused 2,944 and 2,368 prompt tokens (677/677 filesystem chunk hits,
+180,244,480 bytes read back) with the encoder budget at 4,096 tokens and no
+startup OOM. A separate image-prompt probe of the same route with an image
+plus short text (342 prompt tokens, 164 image tokens) created 320 cache tokens
+and 29 MiB across 113 files on its first run. After restarting with the same
+disk-cache directory, the same image prompt completed with HTTP 200,
+`cached_tokens=320`, and `created_cache_tokens=0`, again with the encoder
+budget at 4,096 tokens and no startup OOM.
+
+### Prefix scope policy
+
+The disk tier keys every chunk by its content-addressed block-hash chain, so a
+reused prompt prefix is already shareable regardless of the tail. The scope
+policy controls how much of each prompt is persisted and looked up:
+
+| Setting | Meaning |
+| --- | --- |
+| `full` (or `all`, default) | Cache the full prompt prefix (vLLM's upstream behavior). |
+| `KV_DISK_CACHE_SCOPE=auto` (opt-in) | Compare each prompt with the last `auto:<window>` completed prompt prefills (default window `30`) and use their longest common token prefix. If the shared prefix is shorter than `KV_DISK_CACHE_MIN_TOKENS` (default `512`), fall back to `KV_DISK_CACHE_RATIO` of the prompt. |
+| `auto:<window>` | Same automatic policy with a custom recent-prefill window, from 1 to 64. |
+| `fixed:<tokens>` or plain `<tokens>` | Cache only the first N prompt tokens. |
+| `ratio:<fraction>` or `ratio:<percent>` | Cache the first fraction of the prompt; `KV_DISK_CACHE_RATIO` is the default fraction (`75` or `75%` means `0.75`). |
+
+The selected cap is clamped to the prompt and aligned down to the connector
+hash stride and every KV-cache group's chunk alignment (including SWA and
+Mamba groups), and the scope boundary is retained as a sparse SWA/Mamba store
+checkpoint, so lookups at the stored boundary still hit after a restart. When
+legacy EAGLE/MTP draft groups (without lookahead hashes) are present, lookup
+keeps vLLM's next-token proof-chunk check, so the served hit is conservatively
+one alignment unit below the selected cap (and may round down further for
+coarser mixed-group chunks); the store retains a dense SWA tail inside the cap
+so that reduced boundary and its proof chunk are available, and a prompt whose
+next token differs at the proof position drops the unverified tail instead of
+reusing stale draft KV. `full` remains the default and keeps upstream behavior.
+The `auto` comparison history is in-memory per engine process (at most 64
+completed prompt prefills; `auto:<window>` inspects at most the newest 64), is
+not persisted across restarts, and is not shared between connector instances;
+the first request after restart therefore uses the ratio fallback. A prompt is
+recorded only after its full prefill completes; aborted, failed, ignored, or
+partial requests are not recorded. The policy is
+designed for agent workloads where every request shares a stable system prompt
+and changes only the trailing context: the first request warms the cache (using
+the ratio fallback), and later requests narrow persistence and lookup to the
+shared system-prefix boundary. Because a growing multi-turn conversation can
+persist its newest tail only on the following turn, use `full` when immediate
+tail persistence matters, or use a fixed token count when the shared prefix
+length is known.
+
+The launcher console exposes the directory at **System → paths → Disk KV cache
+directory** and the three scope fields under **Settings → Cache**. They are persisted
+in launcher state and can also be passed with `--set`.
 
 ```bash
 ./launcher.sh \
@@ -198,6 +422,9 @@ and [vllm-project/vllm#76843](https://github.com/vllm-project/vllm/issues/76843)
   --gpu-devices 0,1,2,3 --tp-size 4 \
   --set KV_DISK_CACHE_DIR=/path/to/ssd-cache \
   --set KV_DISK_CPU_BYTES=4294967296 \
+  --set KV_DISK_CACHE_SCOPE=auto \
+  --set KV_DISK_CACHE_RATIO=75 \
+  --set KV_DISK_CACHE_MIN_TOKENS=512 \
   --print-config
 ```
 
@@ -207,3 +434,7 @@ for `vllm:kv_offload_tiering_active_cascade_jobs` to return to zero. Compare
 `vllm:external_prefix_cache_hits_total` and the filesystem tier's
 `vllm:kv_offload_tiering_chunk_hits_total` and
 `vllm:kv_offload_tiering_read_bytes_total` after restarting.
+
+Validated on a 2 × T10 host with the opt-in `auto` scope after a
+service restart: Qwen4-35B-A3B-W4A16 reused 2,304 prompt tokens on both probe
+requests (6/6 filesystem chunk hits).

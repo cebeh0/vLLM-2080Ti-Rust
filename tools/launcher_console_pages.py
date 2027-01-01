@@ -518,8 +518,8 @@ class RenderMixin:
         pages = [
             ("home", "nav_home"),
             ("models", "nav_models"),
-            ("profiles", "nav_profiles"),
             ("topology", "nav_topology"),
+            ("profiles", "nav_profiles"),
             ("settings", "nav_settings"),
             ("monitor", "nav_monitor"),
             ("chat", "nav_chat"),
@@ -623,8 +623,8 @@ class RenderMixin:
         css = [
             ("home", "nav_home"),
             ("models", "nav_models"),
-            ("profiles", "nav_profiles"),
             ("topology", "nav_topology"),
+            ("profiles", "nav_profiles"),
             ("settings", "nav_settings"),
             ("monitor", "nav_monitor"),
             ("chat", "nav_chat"),
@@ -810,6 +810,9 @@ class RenderMixin:
             return
         hero_h = 7 if h >= 22 else 6
         ok, message = self.validate_launch_config()
+        if ok and self.cached_runtime_image_state() == "missing":
+            ok = False
+            message = t("runtime_image_missing")
         route = self.active_route()
         launch = self.launch_snapshot()
         self._card(
@@ -882,6 +885,7 @@ class RenderMixin:
             "start": t("start"),
             "stop": t("stop"),
             "restart": t("restart"),
+            "build": t("build_image_running") if self.build_snapshot().get("running") else t("build_image"),
             "chat": t("open_chat"),
             "monitor": t("open_monitor"),
         }
@@ -889,7 +893,7 @@ class RenderMixin:
             labels["start"] = t("launch_modal_title")
         for idx, action in enumerate(actions):
             label = labels.get(action, action)
-            primary = action in {"start", "stop"} and not (launch.get("running") and action == "start")
+            primary = action in {"start", "stop", "build"} and not (launch.get("running") and action == "start")
             if launch.get("running") and action == "start":
                 primary = False
             danger = action == "stop"
@@ -915,7 +919,7 @@ class RenderMixin:
             row_y = iy + 3
             summary_bits = [
                 f"{t('label_port')} {self.config.get('PORT', '8000')}",
-                f"{t('label_mode')} {self.config.get('MODE', 'fast')}",
+                f"{t('label_mode')} {self.policy_summary_text()}",
                 f"{t('label_scope')} {self.config.get('SERVICE_SCOPE', 'local')}",
                 f"{t('label_seqs')} {self.max_concurrent_slots()}",
             ]
@@ -989,7 +993,7 @@ class RenderMixin:
             profile_sub = t("home_profile_recommended", count=matches) if matches else ""
         live_sub = t("home_live_metrics_on" if self.ui_state.live_metrics else "home_live_metrics_off")
         runtime_bits = [
-            f"{t('label_mode')} {self.config.get('MODE', 'fast')}",
+            f"{t('label_mode')} {self.policy_summary_text()}",
             f"{t('label_port')} {self.config.get('PORT', '8000')}",
             f"{t('label_scope')} {self.config.get('SERVICE_SCOPE', 'local')}",
             f"{t('label_seqs')} {self.max_concurrent_slots()}",
@@ -1098,6 +1102,14 @@ class RenderMixin:
             (gpu_count > 0, t("topology_gpus"), str(gpu_count)),
             (self.max_concurrent_slots() > 0, t("max_concurrency"), str(self.max_concurrent_slots())),
         ]
+        if self.image_manager.script.is_file():
+            image_state = self.cached_runtime_image_state()
+            if image_state == "present":
+                items.insert(1, (True, t("home_runtime_image"), self.current_runtime_image().split(":", 1)[-1]))
+            elif image_state == "missing":
+                items.insert(1, (False, t("home_runtime_image"), t("runtime_image_missing_short")))
+            else:
+                items.insert(1, (None, t("home_runtime_image"), t("runtime_image_checking") if self._image_checking else t("runtime_image_unknown")))
         for idx, (state, label, value) in enumerate(items):
             if idx >= ih:
                 break
@@ -1714,7 +1726,8 @@ class RenderMixin:
         entries = [] if show_all else self.profile_tree_entries()
         selected = self.selected_profile()
         selected_entry = None if show_all else self.selected_profile_entry()
-        top_h = 4
+        # Row 0 filter, row 1 regular actions, row 2 gap, row 3 highlighted guide.
+        top_h = 6
         self._card(cv, x, y, w, top_h, title=t("profiles_title"), subtitle=t("profiles_subtitle"), bg=theme.panel, border=theme.edge, accent_top=True)
         ix, iy, iw, ih = cv.content_rect(x, y, w, top_h)
         if iw < 8 or ih < 1:
@@ -1781,6 +1794,20 @@ class RenderMixin:
                 max_width=max_w,
             )
             bx += bw + 1
+        guide_y = row_y + 2
+        if guide_y < iy + ih:
+            guide_prefix = "✦ " if self.glyphs.unicode else "* "
+            guide_label = f"{guide_prefix}{t('profiles_guide')}"
+            self._button(
+                cv,
+                ix,
+                guide_y,
+                guide_label,
+                ("profiles_guide",),
+                primary=True,
+                bg_override=theme.panel,
+                max_width=iw,
+            )
         active_text = f"{t('profile_active')}: {self.config.profile}" if self.config.profile else t("home_profile_none")
         active_w = ui.display_width(active_text)
         if bx + active_w + 2 < ix + iw:
@@ -2080,17 +2107,73 @@ class RenderMixin:
                         cv.put_text(gx, yrow, "▸" if self.glyphs.unicode else ">", fg=theme.info, bg=bg, bold=True)
                     mark = check if selected else empty
                     cv.put_text(gx + 2, yrow, f"[{mark}]", fg=theme.ok if selected else theme.muted, bg=bg, bold=selected)
-                    label = f"GPU {gpu.index}  {gpu.name}"
+                    arch_class = gpu.arch_class()
+                    is_sm75_gpu = arch_class == "sm75"
                     mem = ""
                     if gpu.memory_total:
                         mem = t("gpu_memory", used=gpu.memory_used, total=gpu.memory_total)
                     mem_w = ui.display_width(mem)
                     show_mem = gw >= 38 and mem_w + 8 < gw
-                    avail = gw - 9 - (mem_w + 1 if show_mem else 0)
+                    mem_reserve = mem_w + 1 if show_mem else 0
+                    index_text = f"GPU {gpu.index}"
+                    arch_badge = gpu.arch_badge(self.lang)
+                    badge_text = f"[{arch_badge}]" if arch_badge else ""
+                    index_x = gx + 7
+                    index_w = ui.display_width(index_text)
+                    index_fg = (
+                        theme.accent_text
+                        if selected and is_sm75_gpu
+                        else theme.muted
+                    )
+                    cv.put_text(
+                        index_x,
+                        yrow,
+                        ui.clip_text(index_text, max(3, gw - 7 - mem_reserve), ellipsis=self.glyphs.ellipsis),
+                        fg=index_fg,
+                        bg=bg,
+                        bold=selected or focused,
+                        max_width=max(3, gw - 7 - mem_reserve),
+                    )
+                    badge_x = index_x + index_w + 1
+                    badge_avail = max(0, gw - (badge_x - gx) - mem_reserve - 1)
+                    badge_w = min(ui.display_width(badge_text), badge_avail) if badge_text else 0
+                    if badge_w > 0:
+                        badge_fg = (
+                            theme.ok
+                            if arch_class == "sm75"
+                            else (theme.danger if arch_class == "unsupported_legacy" else theme.warn)
+                        )
+                        cv.put_text(
+                            badge_x,
+                            yrow,
+                            ui.clip_text(badge_text, badge_w, ellipsis=self.glyphs.ellipsis),
+                            fg=badge_fg,
+                            bg=bg,
+                            max_width=badge_w,
+                        )
+                    name_x = badge_x + badge_w + (1 if badge_w > 0 else 0)
+                    avail = max(0, gw - (name_x - gx) - mem_reserve - 1)
                     if show_mem:
                         cv.put_text(gx + gw - mem_w, yrow, mem, fg=theme.muted, bg=bg, max_width=mem_w)
-                    label_fg = theme.accent_text if selected else (theme.info if focused else theme.ink_soft)
-                    cv.put_text(gx + 7, yrow, ui.clip_text(label, max(6, avail), ellipsis=self.glyphs.ellipsis), fg=label_fg, bg=bg, bold=selected or focused, max_width=max(6, avail))
+                    if avail >= 4:
+                        label_fg = (
+                            theme.accent_text
+                            if selected and is_sm75_gpu
+                            else (
+                                theme.ink_soft
+                                if selected or focused
+                                else (theme.ink_soft if is_sm75_gpu else theme.muted)
+                            )
+                        )
+                        cv.put_text(
+                            name_x,
+                            yrow,
+                            ui.clip_text(gpu.name, avail, ellipsis=self.glyphs.ellipsis),
+                            fg=label_fg,
+                            bg=bg,
+                            bold=selected or focused,
+                            max_width=avail,
+                        )
                     cv.add_hit(gx, yrow, gw, 1, ("topo_gpu", gpu.index))
         if right_w < 24:
             return
@@ -2280,15 +2363,97 @@ class RenderMixin:
         fx, fy, fw, fh = cv.content_rect(field_x, y, field_w, h)
         if fw < 8 or fh < 2:
             return
+        arch_policy = self.current_arch_policy()
+        show_arch_banner = (
+            arch_policy.gpu_arch_class in {"non_sm75", "unsupported_legacy", "unknown"}
+            or arch_policy.mixed_arch
+            or arch_policy.force_sm75
+        )
+        banner_h = 0
+        if show_arch_banner:
+            if arch_policy.force_sm75:
+                banner_key = "arch_banner_forced"
+                mode_key = "arch_mode_forced"
+            elif arch_policy.mixed_arch:
+                banner_key = "arch_banner_mixed"
+                mode_key = "arch_mode_compat"
+            elif arch_policy.gpu_arch_class == "unsupported_legacy":
+                banner_key = "arch_banner_legacy"
+                mode_key = "arch_mode_compat"
+            elif arch_policy.gpu_arch_class == "non_sm75":
+                banner_key = "arch_banner_compat"
+                mode_key = "arch_mode_compat"
+            else:
+                banner_key = "arch_banner_unknown"
+                mode_key = "arch_mode_compat"
+            box_bg = ui.mix_hex(
+                theme.panel,
+                theme.danger if arch_policy.force_sm75 else theme.warn,
+                0.10,
+            )
+            desc_lines = ui.wrap_text(t(banner_key), max(8, fw - 4))
+            # Reserve the last banner row for the switch even on short terminals;
+            # keep the mode title plus up to three description rows when space allows.
+            max_desc_lines = max(0, min(3, fh - 3))
+            desc_lines = desc_lines[:max_desc_lines]
+            banner_h = min(fh, 1 + len(desc_lines) + 1)
+            cv.fill(fx, fy, fw, banner_h, bg=box_bg)
+            mode_fg = theme.danger if arch_policy.force_sm75 else theme.warn
+            if banner_h >= 2:
+                cv.put_text(
+                    fx + 1,
+                    fy,
+                    ui.clip_text(t(mode_key), fw - 2, ellipsis=self.glyphs.ellipsis),
+                    fg=mode_fg,
+                    bg=box_bg,
+                    bold=True,
+                    max_width=fw - 2,
+                )
+                for idx, line in enumerate(desc_lines):
+                    if idx + 1 >= banner_h - 1:
+                        break
+                    cv.put_text(
+                        fx + 2,
+                        fy + 1 + idx,
+                        ui.clip_text(line, fw - 3, ellipsis=self.glyphs.ellipsis),
+                        fg=theme.ink_soft,
+                        bg=box_bg,
+                        max_width=fw - 3,
+                    )
+            if banner_h >= 2:
+                switch_y = fy + banner_h - 1
+            else:
+                # Only one row is available: render the switch itself so it
+                # remains reachable even in a minimal-height settings pane.
+                switch_y = fy
+            if self.glyphs.unicode:
+                glyph = "●" if arch_policy.force_sm75 else "○"
+            else:
+                glyph = "*" if arch_policy.force_sm75 else "o"
+            switch_label = f"{glyph} {t('arch_switch_label')}"
+            self._button(
+                cv,
+                fx + 1,
+                switch_y,
+                switch_label,
+                ("settings_toggle_sm75_override",),
+                primary=arch_policy.force_sm75,
+                danger=arch_policy.force_sm75,
+                bg_override=box_bg,
+                max_width=max(8, fw - 2),
+            )
         if cat_name == "model":
             hint = t("settings_model_hint") if model_locked else t("settings_model_fields", family=data.family_label(family))
         elif cat_name == "advanced":
             hint = t("settings_advanced_hint")
         else:
             hint = t("settings_field_hint")
-        cv.put_text(fx, fy, ui.clip_text(hint, fw, ellipsis=self.glyphs.ellipsis), fg=theme.muted, bg=theme.panel, max_width=fw)
-        fields_y = fy + 1
-        fields_h = fh - 1
+        hint_y = fy + banner_h
+        show_hint = fh - banner_h >= 1
+        if show_hint:
+            cv.put_text(fx, hint_y, ui.clip_text(hint, fw, ellipsis=self.glyphs.ellipsis), fg=theme.muted, bg=theme.panel, max_width=fw)
+        fields_y = hint_y + (1 if show_hint else 0)
+        fields_h = max(0, fh - banner_h - (1 if show_hint else 0))
         if model_locked:
             box_bg = model_tint
             box_h = min(fields_h, 5)
@@ -2330,7 +2495,10 @@ class RenderMixin:
             model_specific = data.is_model_specific_key(spec.key)
             custom_override = spec.key == "__custom_override__"
             numeric = self.setting_is_numeric(spec)
-            if custom_override:
+            disabled_field = self.is_setting_disabled(spec)
+            if disabled_field:
+                bg = theme.panel_alt if selected else ui.mix_hex(theme.panel, theme.bg, 0.25)
+            elif custom_override:
                 bg = override_selected_tint if selected else override_tint
             elif model_specific:
                 bg = model_selected_tint if selected else model_tint
@@ -2338,7 +2506,11 @@ class RenderMixin:
                 bg = theme.accent_tint if selected else theme.panel
             cv.fill(fx, yrow, content_w, row_h, bg=bg)
             if selected:
-                marker_color = override_color if custom_override else (model_color if model_specific else theme.accent)
+                marker_color = (
+                    theme.muted
+                    if disabled_field
+                    else (override_color if custom_override else (model_color if model_specific else theme.accent))
+                )
                 cv.put_text(fx, yrow, "▌" if self.glyphs.unicode else "|", fg=marker_color, bg=bg)
             label = self.field_label(spec)
             badge_w = 0
@@ -2348,7 +2520,10 @@ class RenderMixin:
                 badge_w = min(ui.display_width(badge), content_w // 2)
                 cv.put_text(fx + content_w - badge_w, yrow, ui.clip_text(badge, badge_w, ellipsis=self.glyphs.ellipsis), fg=model_color, bg=bg, bold=True, max_width=badge_w)
                 badge_w += 1
-            if custom_override:
+            if disabled_field:
+                prefix = "⊘ " if self.glyphs.unicode else "x "
+                label_fg = theme.muted
+            elif custom_override:
                 prefix = "＋ " if self.glyphs.unicode else "+ "
                 label_fg = override_color
             elif model_specific:
@@ -2366,6 +2541,8 @@ class RenderMixin:
                 vfg = theme.muted
             elif kind == "empty":
                 vfg = theme.faint
+            elif kind == "disabled":
+                vfg = theme.muted
             elif custom_override:
                 vfg = theme.warn
             elif model_specific:
@@ -2373,7 +2550,7 @@ class RenderMixin:
             else:
                 vfg = theme.ink_soft
             display = value_text
-            if spec.kind == "choice":
+            if spec.kind == "choice" and not disabled_field:
                 display = f"{value_text} ▾" if self.glyphs.unicode else f"{value_text} v"
             elif kind in {"on", "off"}:
                 glyph = self.glyphs.bullet if kind == "on" and self.glyphs.unicode else ("○" if self.glyphs.unicode else "o")
@@ -2386,7 +2563,7 @@ class RenderMixin:
             value_x = fx + 3 + (2 if model_specific else 0)
             arrow_w = 3
             arrow_gap = 1
-            show_arrows = numeric and content_w >= 30
+            show_arrows = numeric and content_w >= 30 and not disabled_field
             arrows_w = arrow_w * 2 + arrow_gap + 1 if show_arrows else 0
             value_max = max(4, content_w - (value_x - fx) - 1 - arrows_w)
             cv.put_text(
@@ -2607,24 +2784,7 @@ class RenderMixin:
         cached = getattr(self, "_project_metadata_cache", None)
         if cached is not None:
             return cached
-        meta: dict[str, str] = {}
-        try:
-            text = (self.root / "PROJECT_RELEASE.env").read_text(
-                encoding="utf-8", errors="replace"
-            )
-        except OSError:
-            text = ""
-        for raw_line in text.splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            key, value = line.split("=", 1)
-            key = key.strip()
-            value = value.strip()
-            if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-                value = value[1:-1]
-            if key:
-                meta[key] = value
+        meta = data.read_project_metadata(self.root)
         self._project_metadata_cache = meta
         return meta
 
@@ -4508,8 +4668,12 @@ class RenderMixin:
             self._draw_modal_notes(cv, modal)
         elif kind == "launch":
             self._draw_modal_launch(cv, modal)
+        elif kind == "build":
+            self._draw_modal_build(cv, modal)
         elif kind == "benchmark_results":
             self._draw_modal_benchmark_results(cv, modal)
+        elif kind == "profile_guide":
+            self._draw_modal_profile_guide(cv, modal)
 
     def _modal_frame(self, cv: ui.Canvas, w: int, h: int, title: str, *, border: str | None = None) -> tuple[int, int, int, int, int, int, int, int]:
         theme = self.theme
@@ -4592,6 +4756,207 @@ class RenderMixin:
         self._button(cv, cancel_x, row_y, cancel_label, ("modal_cancel",), bg_override=theme.panel_alt, max_width=cancel_w)
         self._button(cv, ok_x, row_y, ok_label, ("modal_ok",), primary=True, max_width=ok_w, bg_override=theme.panel_alt)
 
+    def _draw_modal_profile_guide(self, cv: ui.Canvas, modal: dict[str, Any]) -> None:
+        theme = self.theme
+        t = self.tr
+        mode = modal.get("mode")
+        items = list(modal.get("items", [])) if mode == "choice" else []
+        if mode == "choice":
+            frame_h = min(cv.height - 3, max(9, len(items) + 8))
+        else:
+            frame_h = min(cv.height - 3, 12)
+        x, y, w, h, ix, iy, iw, ih = self._modal_frame(cv, 78, frame_h, str(modal.get("title", "")))
+        if iw < 8 or ih < 4:
+            return
+        row = iy
+        progress = str(modal.get("progress", ""))
+        if progress:
+            cv.put_text(ix, row, ui.clip_text(progress, iw), fg=theme.muted, bg=theme.panel_alt, max_width=iw)
+            row += 1
+        if mode == "choice":
+            subtitle = str(modal.get("subtitle", ""))
+            if subtitle:
+                cv.put_text(
+                    ix,
+                    row,
+                    ui.clip_text(subtitle, iw, ellipsis=self.glyphs.ellipsis),
+                    fg=theme.accent_text,
+                    bg=theme.panel_alt,
+                    bold=True,
+                    max_width=iw,
+                )
+                row += 1
+            note = str(modal.get("note", ""))
+            if note:
+                wrapped = ui.wrap_text(note, max(8, iw - 2))
+                if wrapped:
+                    cv.put_text(
+                        ix,
+                        row,
+                        ui.clip_text(wrapped[0], iw, ellipsis=self.glyphs.ellipsis),
+                        fg=theme.muted,
+                        bg=theme.panel_alt,
+                        max_width=iw,
+                    )
+                    row += 1
+            buttons_y = iy + ih - 1
+            hint_y = max(row, buttons_y - 1)
+            items_y = row
+            available = max(1, hint_y - items_y)
+            visible = min(len(items), available) if items else 1
+            if not items:
+                cv.put_text(ix + 1, items_y, t("no_matches"), fg=theme.muted, bg=theme.panel_alt)
+            selected = max(0, min(len(items) - 1, int(modal.get("selected", 0)))) if items else 0
+            modal["selected"] = selected
+            scroll = int(modal.get("scroll", 0))
+            if selected < scroll:
+                scroll = selected
+            elif selected >= scroll + visible:
+                scroll = selected - visible + 1
+            scroll = max(0, min(max(0, len(items) - visible), scroll))
+            modal["scroll"] = scroll
+            for offset in range(visible):
+                idx = scroll + offset
+                if idx >= len(items):
+                    break
+                value, label, desc = items[idx]
+                yrow = items_y + offset
+                is_selected = idx == selected
+                bg = theme.accent_tint if is_selected else theme.panel_alt
+                cv.fill(ix, yrow, iw, 1, bg=bg)
+                if is_selected:
+                    cv.put_text(ix, yrow, "▌" if self.glyphs.unicode else "|", fg=theme.accent, bg=bg)
+                number = f"{idx + 1}. "
+                desc_w = ui.display_width(desc) if desc else 0
+                show_desc = bool(desc) and iw >= 36 and desc_w + 12 < iw
+                label_room = iw - 3 - (desc_w + 1 if show_desc else 0) - len(number)
+                cv.put_text(
+                    ix + 2,
+                    yrow,
+                    ui.clip_text(number + str(label), max(4, label_room), ellipsis=self.glyphs.ellipsis),
+                    fg=theme.accent_text if is_selected else theme.ink,
+                    bg=bg,
+                    bold=is_selected,
+                    max_width=max(4, label_room),
+                )
+                if show_desc:
+                    cv.put_text(ix + iw - desc_w, yrow, desc, fg=theme.muted, bg=bg, max_width=desc_w)
+                cv.add_hit(ix, yrow, iw, 1, ("modal_choice", idx))
+            cv.put_text(
+                ix,
+                hint_y,
+                ui.clip_text(t("modal_hint_choice"), iw, ellipsis=self.glyphs.ellipsis),
+                fg=theme.faint,
+                bg=theme.panel_alt,
+                max_width=iw,
+            )
+        else:
+            label = str(modal.get("label", ""))
+            cv.put_text(
+                ix,
+                row,
+                ui.clip_text(label, iw, ellipsis=self.glyphs.ellipsis),
+                fg=theme.accent_text,
+                bg=theme.panel_alt,
+                bold=True,
+                max_width=iw,
+            )
+            row += 1
+            field_y = row
+            cv.fill(ix, field_y, iw, 1, bg=theme.panel_high)
+            ui.draw_input_text(
+                cv,
+                ix + 1,
+                field_y,
+                max(4, iw - 2),
+                modal["buffer"],
+                placeholder=str(modal.get("placeholder", "")),
+                bg=theme.panel_high,
+                focused=True,
+                max_lines=1,
+                placeholder_fg=theme.faint,
+            )
+            cv.add_hit(ix, field_y, iw, 1, ("modal_block",))
+            row += 1
+            error = str(modal.get("error", ""))
+            buttons_y = iy + ih - 1
+            if error:
+                cv.put_text(
+                    ix,
+                    row,
+                    ui.clip_text(error, iw, ellipsis=self.glyphs.ellipsis),
+                    fg=theme.danger,
+                    bg=theme.panel_alt,
+                    bold=True,
+                    max_width=iw,
+                )
+                row += 1
+            note = str(modal.get("note", ""))
+            if note:
+                for line in ui.wrap_text(note, max(8, iw - 2))[:3]:
+                    if row >= buttons_y - 1:
+                        break
+                    cv.put_text(
+                        ix,
+                        row,
+                        ui.clip_text(line, iw, ellipsis=self.glyphs.ellipsis),
+                        fg=theme.muted,
+                        bg=theme.panel_alt,
+                        max_width=iw,
+                    )
+                    row += 1
+            hint_y = max(row, buttons_y - 1)
+            cv.put_text(
+                ix,
+                hint_y,
+                ui.clip_text(t("modal_hint_text"), iw, ellipsis=self.glyphs.ellipsis),
+                fg=theme.faint,
+                bg=theme.panel_alt,
+                max_width=iw,
+            )
+        buttons_y = iy + ih - 1
+        session = getattr(self, "_profile_guide_session", None) or {}
+        if session.get("history"):
+            back_label = t("profile_guide_back")
+            self._button(
+                cv,
+                ix,
+                buttons_y,
+                back_label,
+                ("profile_guide_back",),
+                bg_override=theme.panel_alt,
+                max_width=ui.display_width(f"[ {back_label} ]"),
+            )
+        cancel_label = t("cancel")
+        next_label = (
+            t("profile_guide_start")
+            if modal.get("step") in {"retry", "retry_mode"}
+            else t("profile_guide_next")
+        )
+        next_w = ui.display_width(f"[ {next_label} ]")
+        cancel_w = ui.display_width(f"[ {cancel_label} ]")
+        next_x = ix + iw - next_w
+        cancel_x = next_x - cancel_w - 1
+        self._button(
+            cv,
+            cancel_x,
+            buttons_y,
+            cancel_label,
+            ("modal_cancel",),
+            bg_override=theme.panel_alt,
+            max_width=cancel_w,
+        )
+        self._button(
+            cv,
+            next_x,
+            buttons_y,
+            next_label,
+            ("modal_ok",),
+            primary=True,
+            max_width=next_w,
+            bg_override=theme.panel_alt,
+        )
+
     def _draw_modal_choice(self, cv: ui.Canvas, modal: dict[str, Any]) -> None:
         theme = self.theme
         items = list(modal.get("items", []))
@@ -4665,15 +5030,27 @@ class RenderMixin:
         cancel_w = ui.display_width(f"[ {cancel_label} ]")
         confirm_x = ix + iw - confirm_w
         cancel_x = confirm_x - cancel_w - 1
-        self._button(cv, cancel_x, row_y, cancel_label, ("modal_cancel",), bg_override=theme.panel_alt, max_width=cancel_w)
+        safe_select = bool(modal.get("default_cancel"))
+        selected = int(modal.get("selected", 1)) if safe_select else 1
+        self._button(
+            cv,
+            cancel_x,
+            row_y,
+            cancel_label,
+            ("modal_cancel",),
+            selected=safe_select and selected == 0,
+            bg_override=theme.panel_alt,
+            max_width=cancel_w,
+        )
         self._button(
             cv,
             confirm_x,
             row_y,
             confirm_label,
             ("modal_ok",),
-            primary=True,
+            primary=selected == 1,
             danger=bool(modal.get("danger")),
+            selected=safe_select and selected == 1,
             max_width=confirm_w,
             bg_override=theme.panel_alt,
         )
@@ -4961,6 +5338,150 @@ class RenderMixin:
             )
             bx -= 1
 
+    def _draw_modal_build(self, cv: ui.Canvas, modal: dict[str, Any]) -> None:
+        theme = self.theme
+        t = self.tr
+        snapshot = self.build_snapshot()
+        running = bool(snapshot.get("running"))
+        cancelling = bool(snapshot.get("cancelling"))
+        cancelled = bool(snapshot.get("cancelled"))
+        rc = snapshot.get("rc")
+        if running:
+            title = t("build_cancelling") if cancelling else t("build_modal_title")
+            border = theme.warn if cancelling else theme.accent
+        elif cancelled:
+            title = t("build_cancelled")
+            border = theme.warn
+        elif rc == 0:
+            title = t("build_modal_done")
+            border = theme.ok
+        else:
+            title = t("build_modal_failed")
+            border = theme.danger
+        width, height = cv.width, cv.height
+        frame_w = min(96, width - 8)
+        frame_h = min(30, height - 4)
+        x, y, w, h, ix, iy, iw, ih = self._modal_frame(cv, frame_w, frame_h, title, border=border)
+        if iw < 8 or ih < 4:
+            return
+        elapsed = max(0.0, time.time() - float(snapshot.get("started") or time.time()))
+        row_y = iy
+        if running:
+            status = (
+                f"{self.spinner} {t('build_cancelling')}  {elapsed:.0f}s"
+                if cancelling
+                else f"{self.spinner} {t('build_modal_running')}  {elapsed:.0f}s"
+            )
+            status_color = theme.warn
+            hint = t("build_cancelling_status") if cancelling else t("build_hint_cancel")
+        elif cancelled:
+            status = f"{'!' if self.glyphs.unicode else 'x'} {t('build_cancelled')}"
+            status_color = theme.warn
+            hint = t("build_cancelled_hint")
+        elif rc == 0:
+            status = f"{'✓' if self.glyphs.unicode else '+'} {t('build_modal_done')}"
+            status_color = theme.ok
+            hint = t("build_done_hint")
+        else:
+            status = f"{'✖' if self.glyphs.unicode else 'x'} {t('build_modal_failed')}"
+            status_color = theme.danger
+            hint = t("build_failed_hint")
+        cv.put_text(ix, row_y, ui.clip_text(status, iw, ellipsis=self.glyphs.ellipsis), fg=status_color, bg=theme.panel_alt, bold=True, max_width=iw)
+        if hint:
+            hw = ui.display_width(hint)
+            if ui.display_width(status) + hw + 4 < iw:
+                cv.put_text(ix + iw - hw, row_y, hint, fg=theme.muted, bg=theme.panel_alt, max_width=hw)
+        log_y = iy + 1
+        log_h = max(1, ih - 2)
+        lines = snapshot.get("lines", [])
+        total = len(lines)
+        modal["log_total"] = total
+        modal["log_visible"] = log_h
+        max_top = max(0, total - log_h)
+        if self.build_log_top is None:
+            top = max_top
+        else:
+            top = max(0, min(max_top, self.build_log_top))
+            if top >= max_top:
+                self.build_log_top = None
+        scrollable = total > log_h
+        text_w = max(8, iw - (1 if scrollable else 0))
+        if not lines:
+            cv.put_text(ix, log_y, ui.clip_text(t("build_modal_running"), text_w, ellipsis=self.glyphs.ellipsis), fg=theme.faint, bg=theme.panel_alt, italic=True, max_width=text_w)
+        else:
+            visible = lines[top : top + log_h]
+            for idx, line in enumerate(visible):
+                lower = line.lower()
+                if "error" in lower or "failed" in lower or line.startswith("✖"):
+                    color = theme.danger
+                elif "warn" in lower:
+                    color = theme.warn
+                elif line.startswith("$"):
+                    color = theme.accent_text
+                else:
+                    color = theme.ink_soft
+                cv.put_text(
+                    ix,
+                    log_y + idx,
+                    ui.clip_text(line, text_w, ellipsis=self.glyphs.ellipsis),
+                    fg=color,
+                    bg=theme.panel_alt,
+                    max_width=text_w,
+                )
+        cv.add_hit(ix, log_y, iw, log_h, ("build_log_scroll",), wheel=True)
+        if scrollable:
+            self._scrollbar(
+                cv,
+                ix + iw - 1,
+                log_y,
+                log_h,
+                total=total,
+                visible=log_h,
+                top=top,
+                bg=theme.panel_alt,
+                target="build_log",
+            )
+        buttons_y = iy + ih - 1
+        specs: list[tuple[str, object, bool, bool]] = []
+        if running:
+            if cancelling:
+                specs = [(t("hide"), ("modal_close",), False, False)]
+            else:
+                specs = [
+                    (t("build_cancel"), ("build_cancel",), True, True),
+                    (t("hide"), ("modal_close",), False, False),
+                ]
+        elif cancelled:
+            specs = [(t("close"), ("modal_close",), False, False)]
+        elif rc == 0:
+            specs = [
+                (t("build_start_service"), ("modal_build_start",), True, False),
+                (t("close"), ("modal_close",), False, False),
+            ]
+        else:
+            specs = [
+                (t("build_retry"), ("build_retry",), True, False),
+                (t("close"), ("modal_close",), False, False),
+            ]
+        bx = ix + iw
+        for label, action, primary, danger in reversed(specs):
+            bw = ui.display_width(f"[ {label} ]")
+            if bx - bw < ix:
+                break
+            bx -= bw
+            self._button(
+                cv,
+                bx,
+                buttons_y,
+                label,
+                action,
+                primary=primary,
+                danger=danger,
+                bg_override=theme.panel_alt,
+                max_width=bw,
+            )
+            bx -= 1
+
     # ------------------------------------------------------------------
     # Instances page
     # ------------------------------------------------------------------
@@ -5031,6 +5552,18 @@ class RenderMixin:
                 items.append((t("instances_start"), ("instance_start", active_id), {"primary": True}))
             items.append((t("instances_refresh"), ("instance_refresh",), {}))
             self._button_flow(cv, ix, iy + 1, iw, items)
+            if ih >= 3:
+                self._button_flow(
+                    cv,
+                    ix,
+                    iy + 2,
+                    iw,
+                    [
+                        (t("presets_load"), ("preset_load",), {}),
+                        (t("presets_save"), ("preset_save",), {}),
+                        (t("presets_import"), ("preset_import",), {}),
+                    ],
+                )
         body_y = y + hero_h + 1
         body_h = h - hero_h - 1
         if body_h < 4:
@@ -6506,6 +7039,22 @@ class RenderMixin:
         theme = self.theme
         t = self.tr
         snapshot = modal.get("snapshot") or {}
+        if modal.get("benchmark_live") and hasattr(self, "benchmark_snapshot"):
+            try:
+                latest = self.benchmark_snapshot()
+            except Exception:  # noqa: BLE001 - keep modal rendering alive
+                latest = None
+            if latest and not latest.get("running"):
+                snapshot = latest
+                modal["snapshot"] = latest
+        button_keys = modal.get("button_i18n")
+        if button_keys:
+            modal_buttons = list(modal.get("buttons") or [])
+            for idx, key in enumerate(button_keys):
+                if idx < len(modal_buttons):
+                    _, callback = modal_buttons[idx]
+                    modal_buttons[idx] = (t(str(key)), callback)
+            modal["buttons"] = modal_buttons
         rows = list(snapshot.get("rows") or [])
         long_rows = list(snapshot.get("long") or [])
         selected_long_rows = [row for row in long_rows if row.get("selected")]

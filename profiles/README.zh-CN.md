@@ -2,7 +2,7 @@
 
 语言：[English](README.md) | 简体中文
 
-Profile 文件按模型、量化、硬件容量和拓扑组织；实验性路线在各自模型目录下增加 `experimental/` 层级：
+Profile 文件按模型、量化、硬件容量和拓扑组织；实验性路线在各自模型目录下增加 `experimental/` 层级，质量优先路线增加 `quality/` 层级：
 
 ```text
 profiles/
@@ -26,13 +26,17 @@ profiles/
 │   │   │   └── tp4/
 │   │   └── 4x22G/
 │   │       └── tp4/
-│   └── experimental/
+│   ├── experimental/
 │       ├── nvfp4_w4a16/
 │       │   ├── 2x16G/
 │       │   │   └── tp2/
 │       │   └── 4x16G/
 │       │       └── tp4/
 │       └── fp8_w8a16/
+│           └── 4x16G/
+│               └── tp4/
+│   └── quality/
+│       └── nvfp4_w4a16/
 │           └── 4x16G/
 │               └── tp4/
 ├── qwen38-27b/
@@ -113,6 +117,8 @@ profiles/
 - **量化**：检查点权重格式及运行时权重/激活方案，例如 `int4_w4a8`、`nvfp4_w4a16`、`fp8_w8a16`、`int4_w4a16`、`int8_w8a8`、`mxfp8_mxfp4`、`inkling2` 或 `gguf_iq2_xxs`。KV cache 精度仍是路线参数（`KV_CACHE_DTYPE`），并继续编码在路线文件名中。
 - **硬件容量**：`<卡数>x<每卡容量>G`。`2x22G` 与 `4x22G` 分别表示两张和四张 22 GiB RTX 2080 Ti；`2x16G`、`4x16G` 和 `8x16G` 分别表示 2、4、8 张 16 GiB Tesla T10。四卡 2080 Ti TP4 配置跨两个 NVLink 岛，需要 BAR1 P2P 内核模块和 `NCCL_P2P_LEVEL=SYS`；2x22G 配置位于单个桥内，无需上述设置。
 - **拓扑**：张量并行/流水线并行布局，例如 `tp2`、`tp4`、`tp8`、`tp2pp2` 或 `pp4`。
+- **Kernel 变体后缀**：Muse INT8 路线文件名带 `-wint8` 后缀时显式使用
+  `VLLM_SM75_WINT8_LINEAR=force` 自研 SM75 W8A8 per-warp kernel；不带后缀的同档路线使用默认 Humming kernel。
 
 选择对应模型指南查看模型权重、Profile 文件和基准数据：
 
@@ -121,13 +127,15 @@ profiles/
 | [Qwen4 35B-A3B](qwen4-35b-a3b/README.zh-CN.md) | INT4 W4A16、NVFP4 W4A16、FP8 W8A16 | 2x22G TP2；4x22G TP4；2x16G TP2；4x16G TP4 / TP2 × PP2 |
 | [Qwen3.8-27B](qwen38-27b/README.zh-CN.md) | INT4 W4A16、NVFP4 W4A16、FP8 W8A16 | 2x22G TP2；2x16G TP2；4x16G TP4 |
 | [Qwen3.6-35B-A3B](qwen36-35b/README.zh-CN.md) | FP8 W8A16 | 2x22G TP2 |
-| [Inkling 2 Mini](inkling-2-mini/README.zh-CN.md) | Inkling 2 官方权重 | 2x22G TP2；2x16G TP2；4x16G TP4 |
-| [Muse-Glimmer 1.5 30B](muse15-30b/README.zh-CN.md) | INT4 W4A8、NVFP4 W4A16、INT8 W8A8、FP8 W8A16 | 2x16G TP2；4x16G TP4 / TP2 × PP2 |
-| [NemoChonk Nano 95B](nemochonk-nano/README.zh-CN.md) | MXFP8 / MXFP4 | 4x16G PP4 |
+| [Inkling 2 Mini](inkling-2-mini/README.zh-CN.md) | NVFP4 W4A16 | 2x22G TP2；2x16G TP2；4x16G TP4 |
+| [Muse-Glimmer 1.5 30B](muse15-30b/README.zh-CN.md) | INT4 W4A8、NVFP4 W4A16、INT8 W8A8、FP8 W8A16 | 2x22G TP2；2x16G TP2；4x16G TP4 / TP2 × PP2 |
+| [NemoChonk Nano 95B](nemochonk-nano/README.zh-CN.md) | MXFP8 W8A16 / MXFP4 W4A16 | 4x16G PP4 |
 | [Qwen3.8 Flash Next](qwen38-flash-next/README.zh-CN.md) | GGUF IQ1_M Coder、GGUF UD-Q2_0、NVFP4 W4A16 | 8x16G TP8；4x16G TP4 |
 | [DeepSeek V4.1 Flash 1017 Coder](deepseek-v41-flash-1017/README.zh-CN.md) | GGUF IQ2_XXS | 8x16G TP8 |
 
 实验档放在 `profiles/<模型>/experimental/` 下。其 Profile 文件同时设置 `EXPERIMENTAL=1`，对应模型指南将相关章节和路线标为实验性。经典 Launcher 在 **Profile preset → Experimental profiles** 中选择；Launcher Console 在模型层级中显示它们。
+
+质量优先路由放在 `profiles/<模型>/quality/` 下。它们沿用相同 Profile 格式，但用更低的吞吐和上下文容量换取更小的数值漂移（例如 Qwen4 使用 FP16 主 KV，Muse 使用 FP8 主 KV 加 FP16 草稿 KV）。常规路由保留给最大上下文与吞吐场景并仍可选择；当 quality 路由匹配模型家族、量化和 GPU 数量时，Launcher Console 的自动匹配会优先选用它作为质量优先默认。校验脚本会检查每个 quality 子树允许的 KV 精度。
 
 Launcher 也会把旧版按硬件优先的路径和历史 Profile 文件名（保存在状态文件或脚本中）解析到新目录结构（含各模型下的 `experimental/` 目录）。新脚本和状态应使用新路径。
 

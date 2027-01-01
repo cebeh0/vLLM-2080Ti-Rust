@@ -7,6 +7,15 @@ if [[ "${VLLM_RUNTIME_BACKEND:-docker}" != docker ]]; then
 fi
 VLLM_DOCKER_IMAGE=${VLLM_DOCKER_IMAGE:-vllm-2080ti:${FORK_RELEASE}-vllm${DOCKER_VLLM_VERSION}}
 
+docker_sm75_features_enabled() {
+  if declare -F sm75_features_enabled >/dev/null 2>&1; then
+    sm75_features_enabled
+  else
+    # Standalone unit-test callers keep the legacy SM75 behavior.
+    return 0
+  fi
+}
+
 docker_runtime_options() {
   local hf_dir hf_hub_dir var
   hf_dir=${HF_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/huggingface}
@@ -33,6 +42,16 @@ docker_runtime_options() {
   done
   # Pass exported vLLM settings by name so credentials are not printed in argv.
   while IFS= read -r var; do
+    if ! docker_sm75_features_enabled; then
+      case "$var" in
+        VLLM_SM75_*|VLLM_QWEN4_*|VLLM_MUSE_*|VLLM_NEMO_*|VLLM_INKLING_*|\
+        VLLM_TURBOQUANT_*|VLLM_DFLASH_*|VLLM_KV_CACHE_LAYOUT|\
+        VLLM_SWA_*|VLLM_ACTIVATION_*|VLLM_QWEN_AUDIT_*|VLLM_INT8KV_*|\
+        VLLM_SPARSE_INDEXER_*|VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC|\
+        VLLM_USE_BREAKABLE_CUDAGRAPH)
+          continue ;;
+      esac
+    fi
     case "$var" in
       VLLM_USE_V2_MODEL_RUNNER|VLLM_SM75_SPEC_SYNC_MODE|VLLM_ALLOW_MAMBA_SPEC_FULL_CUDAGRAPH|VLLM_KV_CACHE_LAYOUT|VLLM_DOCKER_*|VLLM_RUNTIME_BACKEND) ;;
       VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC|VLLM_USE_BREAKABLE_CUDAGRAPH|\
@@ -62,7 +81,11 @@ docker_resolved_kv_cache_layout() {
   fi
 
   if [[ "${MODEL_FAMILY:-}" == qwen4_moe || -n "${FLASH_NEXT_ROUTE:-}" ]] &&
-     [[ ( "${KV_CACHE_DTYPE:-}" == fp8 || "${KV_CACHE_DTYPE:-}" == nvfp4 ) &&
+     [[ ( "${KV_CACHE_DTYPE:-}" == fp8 || "${KV_CACHE_DTYPE:-}" == fp8_e4m3 ||
+          "${KV_CACHE_DTYPE:-}" == nvfp4 ||
+          ( "${MODEL_FAMILY:-}" == qwen4_moe && "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 2 &&
+            ( "${KV_CACHE_DTYPE:-}" == auto || "${KV_CACHE_DTYPE:-}" == float16 ||
+              "${KV_CACHE_DTYPE:-}" == fp16 ) ) ) &&
         ( -z "${FLASH_NEXT_ROUTE:-}" || "${PP_SIZE:-1}" == 1 ) ]]; then
     printf 'BLNHC\n'
     return 0
@@ -117,6 +140,7 @@ muse_int4_kv_selected() {
 
 muse_runtime_options() {
   MUSE_RUNTIME_OPTIONS=()
+  docker_sm75_features_enabled || return 0
   if muse_int4_kv_selected; then
     MUSE_RUNTIME_OPTIONS+=(--env "VLLM_MUSE_INT4_FLASHINFER_STAGING_MIB=$RESOLVED_MUSE_INT4_FLASHINFER_STAGING_MIB")
   fi
@@ -159,19 +183,37 @@ muse_nvfp4_humming_selected() {
     { muse_fast_runtime_selected && [[ "$KV_CACHE_DTYPE" == fp8 ]]; }
 }
 
+# FlashInfer PCIe IPC all-reduce is a generic SM75 multi-GPU optimization.
+# Keep explicit overrides authoritative, skip non-TP layouts (no TP all-reduce),
+# require a validated P2P rank order, and preserve the known Qwen3.8 2x220K
+# prefix-cache route that intentionally uses NCCL.
+docker_pcie_ipc_auto_eligible() {
+  docker_sm75_features_enabled || return 1
+  [[ -n "${GPU_DEVICES:-}" &&
+     "${NCCL_P2P_DISABLE:-0}" != 1 &&
+     "${CUSTOM_ALL_REDUCE_MODE:-}" != off &&
+     "${DISABLE_CUSTOM_ALL_REDUCE:-0}" != 1 &&
+     ! -v VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC ]] || return 1
+  (( ${TP_SIZE:-1} > 1 )) || return 1
+  is_on_sm75_gpu_set 2>/dev/null || return 1
+  ! docker_t10_220k_prefix_cache 2>/dev/null || return 1
+  recommend_gpu_rank_order "${GPU_DEVICES}" "${TP_SIZE}" \
+    "${PP_SIZE:-1}" "${DP_SIZE:-1}" >/dev/null 2>&1
+}
+
 docker_server_options() {
   local draft file cache_dir gpu_uuids gpu uuid layout
   local -a indices=() uuids=()
   docker_runtime_options || return 1
   muse_runtime_options
   DOCKER_RUNTIME_OPTIONS+=("${MUSE_RUNTIME_OPTIONS[@]}")
-  if [[ "${QWEN_SM75_PREFER_HUMMING:-0}" == 1 ]]; then
+  if docker_sm75_features_enabled && [[ "${QWEN_SM75_PREFER_HUMMING:-0}" == 1 ]]; then
     DOCKER_RUNTIME_OPTIONS+=(--env VLLM_SM75_PREFER_HUMMING=1)
   fi
-  if [[ "${MODEL_FAMILY:-}" == inkling2 ]]; then
+  if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == inkling2 ]]; then
     DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_INKLING_PREFIX_TILE=$RESOLVED_INKLING_PREFIX_TILE")
   fi
-  if [[ "${MODEL_FAMILY:-}" == nemochonk ]]; then
+  if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == nemochonk ]]; then
     DOCKER_RUNTIME_OPTIONS+=(
       --env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
       --env VLLM_NEMO_FLASHINFER_PREFILL=1
@@ -184,7 +226,7 @@ docker_server_options() {
       DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_PP_LAYER_PARTITION=$NEMO_PP_LAYER_PARTITION")
     fi
   fi
-  if [[ "${MODEL_FAMILY:-}" == nemochonk && -n "${NEMO_KV_GPU_MIB:-}" ]]; then
+  if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == nemochonk && -n "${NEMO_KV_GPU_MIB:-}" ]]; then
     DOCKER_RUNTIME_OPTIONS+=(
       --env "VLLM_NEMO_KV_GPU_MIB=$NEMO_KV_GPU_MIB"
       --env "VLLM_NEMO_KV_CPU_MIB=$((KV_CACHE_MIB - NEMO_KV_GPU_MIB))"
@@ -197,10 +239,10 @@ docker_server_options() {
       )
     fi
   fi
-  if [[ "${MODEL_FAMILY:-}" == nemochonk && "${MESSAGE_TYPE:-}" == text+image ]]; then
+  if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == nemochonk && "${MESSAGE_TYPE:-}" == text+image ]]; then
     DOCKER_RUNTIME_OPTIONS+=(--env VLLM_MAX_IMAGE_PIXELS=262144)
   fi
-  if [[ "${MODEL_FAMILY:-}" == qwen4_moe && "${KV_CACHE_DTYPE:-}" == nvfp4 ]]; then
+  if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == qwen4_moe && "${KV_CACHE_DTYPE:-}" == nvfp4 ]]; then
     DOCKER_RUNTIME_OPTIONS+=(
       --env VLLM_QWEN4_NVFP4_KV=1
       --env VLLM_USE_V2_MODEL_RUNNER=1
@@ -214,11 +256,11 @@ docker_server_options() {
       DOCKER_RUNTIME_OPTIONS+=(--env VLLM_QWEN_AUDIT_COMPACT_KV=0)
     fi
   fi
-  if [[ "${MODEL_FAMILY:-}" == qwen4_moe && "${QWEN4_PARALLEL:-}" == tp2pp2 &&
+  if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == qwen4_moe && "${QWEN4_PARALLEL:-}" == tp2pp2 &&
         -n "${QWEN4_PP_LAYER_PARTITION:-}" ]]; then
     DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_PP_LAYER_PARTITION=$QWEN4_PP_LAYER_PARTITION")
   fi
-  if [[ -n "${FLASH_NEXT_ROUTE:-}" ]]; then
+  if docker_sm75_features_enabled && [[ -n "${FLASH_NEXT_ROUTE:-}" ]]; then
     local compact_kv=1 expandable_segments=True
     if (( ${PP_SIZE:-1} > 1 )); then
       compact_kv=0
@@ -239,12 +281,6 @@ docker_server_options() {
       --env "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:$expandable_segments"
       --env "VLLM_ENGINE_READY_TIMEOUT_S=${VLLM_ENGINE_READY_TIMEOUT_S:-${START_TIMEOUT:-900}}"
     )
-    if [[ "${NCCL_P2P_DISABLE:-0}" != 1 &&
-          "${CUSTOM_ALL_REDUCE_MODE:-}" != off &&
-          "${DISABLE_CUSTOM_ALL_REDUCE:-0}" != 1 &&
-          ! -v VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC ]]; then
-      DOCKER_RUNTIME_OPTIONS+=(--env VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1)
-    fi
     if [[ "$FLASH_NEXT_ROUTE" == gguf ]]; then
       DOCKER_RUNTIME_OPTIONS+=(--env VLLM_QWEN_AUDIT_COMPACT_Q2=1
         --env VLLM_QWEN_AUDIT_GROUPED_PREFILL=1
@@ -256,10 +292,9 @@ docker_server_options() {
       fi
     fi
   fi
-  if [[ "${QWEN4_SM75_TUNING:-0}" == 1 ]]; then
+  if docker_sm75_features_enabled && [[ "${QWEN4_SM75_TUNING:-0}" == 1 ]]; then
     DOCKER_RUNTIME_OPTIONS+=(
       --env VLLM_QWEN4_SM75_TUNING=1
-      --env VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1
     )
     # The environment loop forwards only exported variables.
     if ! compgen -e -X '!VLLM_QWEN4_SM75_GDN_WARPS' >/dev/null; then
@@ -269,21 +304,33 @@ docker_server_options() {
       DOCKER_RUNTIME_OPTIONS+=(--env VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32)
     fi
   fi
-  if [[ "${QWEN4_SM75_TUNING:-0}" == 1 && "$TP_SIZE" == 2 ]] ||
-     { [[ "${QUANTIZATION:-}" == fp8 ]] && is_qwen4_t10_dcp2_static_kv_profile; }; then
+  if docker_sm75_features_enabled && { [[ "${MODEL_FAMILY:-}" == qwen4 ]] ||
+     { [[ "${MODEL_FAMILY:-}" == qwen4_moe ]] && [[ "${QWEN4_SM75_TUNING:-0}" == 1 ]]; }; }; then
+    # QSA models share the native QSA prefill paths. Qwen4Exp routes
+    # (MODEL_FAMILY=qwen4, including Qwen3.8-Flash-Next) never set
+    # QWEN4_SM75_TUNING, so gate them on the model family; the runtime guards
+    # the kernels by SM75, FP16 dtype and head/shape constraints. Qwen4Moe
+    # keeps its tuned-route gate. Inject both flags for a uniform QSA route
+    # policy; the indexer cuBLAS gate currently accepts Qwen4Moe only. Keep
+    # explicit user overrides, including =0 to fall back to the Triton paths.
+    # QWEN4_QSA_PREFILL=0 defaults the route to 0/0; explicit env/--set always wins.
+    local qsa_prefill_default=1
+    if [[ "${QWEN4_QSA_PREFILL:-auto}" == 0 ]]; then
+      qsa_prefill_default=0
+    fi
     if [[ ! -v VLLM_SM75_QSA_INDEXER_CUBLAS ]]; then
-      DOCKER_RUNTIME_OPTIONS+=(--env VLLM_SM75_QSA_INDEXER_CUBLAS=1)
+      DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_SM75_QSA_INDEXER_CUBLAS=$qsa_prefill_default")
     fi
     if [[ ! -v VLLM_SM75_QSA_ATTN_CUDA ]]; then
-      DOCKER_RUNTIME_OPTIONS+=(--env VLLM_SM75_QSA_ATTN_CUDA=1)
+      DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_SM75_QSA_ATTN_CUDA=$qsa_prefill_default")
     fi
   fi
-  if [[ "${MODEL_FAMILY:-}" == qwen4_moe && "$TP_SIZE" == 2 &&
+  if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == qwen4_moe && "$TP_SIZE" == 2 &&
         ! -v VLLM_SPARSE_INDEXER_MAX_LOGITS_MB ]]; then
     # Keep QSA's long-prefill scratch within the headroom of a 16 GiB GPU.
     DOCKER_RUNTIME_OPTIONS+=(--env VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=32)
   fi
-  if [[ "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
+  if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
     local shard_dir index shard resolved
     shard_dir=$(dirname -- "$GGUF_FILE")
     docker_runtime_mount "$shard_dir" readonly || return 1
@@ -301,15 +348,10 @@ docker_server_options() {
     fi
   fi
   layout=$(docker_resolved_kv_cache_layout)
-  if [[ -n "$layout" ]]; then
+  if docker_sm75_features_enabled && [[ -n "$layout" ]]; then
     DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_KV_CACHE_LAYOUT=$layout")
   fi
-  if [[ ! -v VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC &&
-        "${NCCL_P2P_DISABLE:-0}" != 1 &&
-        "${CUSTOM_ALL_REDUCE_MODE:-}" != off &&
-        "${DISABLE_CUSTOM_ALL_REDUCE:-0}" != 1 ]] &&
-     is_docker_tp4_t10_qwen_profile && ! docker_t10_220k_prefix_cache &&
-     recommend_gpu_rank_order "$GPU_DEVICES" "$TP_SIZE" "${PP_SIZE:-1}" "${DP_SIZE:-1}" >/dev/null 2>&1; then
+  if docker_pcie_ipc_auto_eligible; then
     DOCKER_RUNTIME_OPTIONS+=(--env VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1)
   fi
   IFS=, read -r -a indices <<<"$GPU_DEVICES"
