@@ -10,6 +10,7 @@
 // Each test binary uses a subset of these helpers.
 #![allow(dead_code)]
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -113,6 +114,92 @@ pub fn normalize_module_ids(cubin: &mut [u8]) -> Vec<Vec<u8>> {
         }
     }
     ids
+}
+
+// --- Machine code of kernels -------------------------------------------------
+
+/// Contents of the sections of a name, one per copy of the kernel.
+pub type Sections = BTreeMap<String, Vec<Vec<u8>>>;
+
+/// What the driver runs of the kernels in `library`: of every kernel the
+/// machine code, the constants and the attributes (parameters, registers).
+///
+/// The files themselves cannot be equal. nvcc names internal symbols after
+/// the path of the source file (left out here, see [`without_path`]) and its
+/// own process id, and libraries that
+/// nvcc links itself (the image's `norm.so`, `embed.so`) carry one more cubin
+/// without a kernel. A kernel that several source files instantiate is in the
+/// library as often.
+pub fn kernel_sections(library: &Path, tag: &str) -> Sections {
+    let mut sections = Sections::new();
+    for (_, cubin) in extract_cubins(library, &scratch_dir(tag)) {
+        let kernels = vllm_sys::cubin::kernel_names(&cubin).unwrap();
+        for (name, data) in elf_sections(&cubin) {
+            let of_kernel = [".text.", ".nv.info.", ".nv.constant0.", ".nv.constant2."]
+                .iter()
+                .filter_map(|prefix| name.strip_prefix(prefix))
+                .any(|kernel| kernels.iter().any(|k| k == kernel));
+            if of_kernel {
+                let name = without_path(&name);
+                sections.entry(name).or_default().push(data.to_vec());
+            }
+        }
+    }
+    sections.values_mut().for_each(|copies| copies.sort());
+    sections
+}
+
+/// The name of a kernel in an anonymous namespace without the eight digits
+/// that nvcc computes from the path of the source file.
+fn without_path(name: &str) -> String {
+    const NAMESPACE: &str = "_GLOBAL__N__";
+    match name.split_once(NAMESPACE) {
+        Some((before, after)) => format!("{before}{NAMESPACE}{}", &after[8..]),
+        None => name.to_owned(),
+    }
+}
+
+/// Name and contents of the sections of a little-endian 64-bit ELF file.
+fn elf_sections(elf: &[u8]) -> Vec<(String, &[u8])> {
+    let int = |at: usize, len: usize| -> usize {
+        elf[at..at + len]
+            .iter()
+            .rev()
+            .fold(0, |value, &byte| value << 8 | usize::from(byte))
+    };
+    let (table, size, count) = (int(40, 8), int(58, 2), int(60, 2));
+    let header = |n: usize| table + n * size;
+    let contents = |n: usize| &elf[int(header(n) + 24, 8)..][..int(header(n) + 32, 8)];
+    let names = contents(int(62, 2));
+    const SHT_NOBITS: usize = 8;
+    (0..count)
+        .filter(|&n| int(header(n) + 4, 4) != SHT_NOBITS)
+        .map(|n| {
+            let name = &names[int(header(n), 4)..];
+            let end = name.iter().position(|&b| b == 0).unwrap();
+            (
+                String::from_utf8(name[..end].to_vec()).unwrap(),
+                contents(n),
+            )
+        })
+        .collect()
+}
+
+pub fn assert_same_kernels(what: &str, ours: &Sections, theirs: &Sections, kernels: usize) {
+    let code = theirs.keys().filter(|name| name.starts_with(".text."));
+    assert_eq!(code.count(), kernels, "{what}: kernels of the reference");
+    let only_in = |a: &Sections, b: &Sections| -> Vec<String> {
+        let names = a.keys().filter(|name| !b.contains_key(*name));
+        names.cloned().collect()
+    };
+    let other = (only_in(ours, theirs), only_in(theirs, ours));
+    assert!(
+        other.0.is_empty() && other.1.is_empty(),
+        "{what}: only in the port, only in the reference: {other:#?}"
+    );
+    for (name, data) in theirs {
+        assert!(ours[name] == *data, "{what}: {name} differs");
+    }
 }
 
 // --- Golden files ----------------------------------------------------------

@@ -38,9 +38,11 @@ fn fork_kernels_are_identical_to_the_image() {
             extract_cubins(Path::new(lib), &scratch_dir(&format!("cubins-ours-{n}")))
         })
         .collect();
+    // The one of qsa_det_topk.cu came with v0.3.9 and is not in this image;
+    // det_topk.rs compares it.
     assert_eq!(
         ours.len(),
-        FORK_PYBIND_LIBRARIES.len(),
+        FORK_PYBIND_LIBRARIES.len() + 1,
         "one cubin per extension"
     );
     let mut ours: Vec<Vec<u8>> = ours
@@ -70,7 +72,7 @@ fn fork_kernels_are_identical_to_the_image() {
         });
         ours.remove(position);
     }
-    assert!(ours.is_empty());
+    assert_eq!(ours.len(), 1);
 }
 
 #[test]
@@ -94,6 +96,7 @@ const SM75_FORK_SCHEMAS: &[(&str, &str)] = &[
     ("sm75_fork::gdn_forward_varlen", "sm75_fork::gdn_forward_varlen(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!)? initial_state, float scale, Tensor cu_seqlens) -> Tensor[]"),
     ("sm75_fork::gdn_forward_varlen_checkpoints", "sm75_fork::gdn_forward_varlen_checkpoints(Tensor q, Tensor k, Tensor v, Tensor gate, Tensor beta, Tensor(a!) initial_state, float scale, Tensor cu_seqlens, Tensor(b!) checkpoints, Tensor checkpoint_starts, int checkpoint_interval) -> Tensor[]"),
     ("sm75_fork::qsa_attn_wmma_launch", "sm75_fork::qsa_attn_wmma_launch(Tensor q, Tensor k_cache, Tensor v_cache, Tensor indices, Tensor block_table, Tensor token_to_req, Tensor(a!) partial_output, Tensor(b!) partial_lse, Tensor(c!) output, Tensor output_gate, float softmax_scale, float output_scale, int num_splits, bool return_lse, Tensor lut) -> ()"),
+    ("sm75_fork::canonicalize_topk", "sm75_fork::canonicalize_topk(Tensor logits, Tensor visible, Tensor(a!) indices, int block_topk) -> ()"),
 ];
 
 const SM75_FLASHQLA_SCHEMAS: &[(&str, &str)] = &[

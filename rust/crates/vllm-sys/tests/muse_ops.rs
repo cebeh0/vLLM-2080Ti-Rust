@@ -7,17 +7,20 @@
 //! products) against `norm.so`, `embed.so` and `libw4a8.so` of its image, the
 //! two FlashInfer attention modules against the ones it JIT-compiled. All of them lie in
 //! `$RUSTPORT_GOLDEN_DIR/p8-kernels` (`cached_ops/` is FlashInfer's directory
-//! of that name). Runs inside `vllm-2080ti:0.3.5-post8-vllm0.34.0` with a GPU.
+//! of that name). The INT4 products are those of v0.3.9: their values are
+//! compared with v0.3.8, their machine code with what the fork's recipe makes
+//! of `w4a8.cu`. Runs inside `vllm-2080ti:0.3.5-post8-vllm0.34.0` with a GPU.
 
 mod common;
 
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use common::{
-    assert_finite, assert_tensor_matches, extract_cubins, humming_kernel_names, read_manifest,
-    run_golden_script, scratch_dir, tensor_bytes, tensor_from_file,
+    assert_finite, assert_same_kernels, assert_tensor_matches, extract_cubins,
+    humming_kernel_names, kernel_sections, read_manifest, run_golden_script, scratch_dir,
+    tensor_bytes, tensor_from_file, Sections,
 };
 use serde_json::Value as Json;
 use vllm_sys::flashinfer::{self, FlashInferModule, SM75_ENABLE_PDL};
@@ -66,90 +69,6 @@ const REFERENCE_ATTENTION: [(FlashInferModule, &str); 2] = [
 
 // --- Machine code ----------------------------------------------------------
 
-/// Contents of the sections of a name, one per copy of the kernel.
-type Sections = BTreeMap<String, Vec<Vec<u8>>>;
-
-/// What the driver runs of the kernels in `library`: of every kernel the
-/// machine code, the constants and the attributes (parameters, registers).
-///
-/// The files themselves cannot be equal. nvcc names internal symbols after
-/// the path of the source file (left out here, see [`without_path`]) and its
-/// own process id, and libraries that
-/// nvcc links itself (the image's `norm.so`, `embed.so`) carry one more cubin
-/// without a kernel. A kernel that several source files instantiate is in the
-/// library as often.
-fn kernel_sections(library: &Path, tag: &str) -> Sections {
-    let mut sections = Sections::new();
-    for (_, cubin) in extract_cubins(library, &scratch_dir(tag)) {
-        let kernels = vllm_sys::cubin::kernel_names(&cubin).unwrap();
-        for (name, data) in elf_sections(&cubin) {
-            let of_kernel = [".text.", ".nv.info.", ".nv.constant0.", ".nv.constant2."]
-                .iter()
-                .filter_map(|prefix| name.strip_prefix(prefix))
-                .any(|kernel| kernels.iter().any(|k| k == kernel));
-            if of_kernel {
-                let name = without_path(&name);
-                sections.entry(name).or_default().push(data.to_vec());
-            }
-        }
-    }
-    sections.values_mut().for_each(|copies| copies.sort());
-    sections
-}
-
-/// The name of a kernel in an anonymous namespace without the eight digits
-/// that nvcc computes from the path of the source file.
-fn without_path(name: &str) -> String {
-    const NAMESPACE: &str = "_GLOBAL__N__";
-    match name.split_once(NAMESPACE) {
-        Some((before, after)) => format!("{before}{NAMESPACE}{}", &after[8..]),
-        None => name.to_owned(),
-    }
-}
-
-/// Name and contents of the sections of a little-endian 64-bit ELF file.
-fn elf_sections(elf: &[u8]) -> Vec<(String, &[u8])> {
-    let int = |at: usize, len: usize| -> usize {
-        elf[at..at + len]
-            .iter()
-            .rev()
-            .fold(0, |value, &byte| value << 8 | usize::from(byte))
-    };
-    let (table, size, count) = (int(40, 8), int(58, 2), int(60, 2));
-    let header = |n: usize| table + n * size;
-    let contents = |n: usize| &elf[int(header(n) + 24, 8)..][..int(header(n) + 32, 8)];
-    let names = contents(int(62, 2));
-    const SHT_NOBITS: usize = 8;
-    (0..count)
-        .filter(|&n| int(header(n) + 4, 4) != SHT_NOBITS)
-        .map(|n| {
-            let name = &names[int(header(n), 4)..];
-            let end = name.iter().position(|&b| b == 0).unwrap();
-            (
-                String::from_utf8(name[..end].to_vec()).unwrap(),
-                contents(n),
-            )
-        })
-        .collect()
-}
-
-fn assert_same_kernels(what: &str, ours: &Sections, theirs: &Sections, kernels: usize) {
-    let code = theirs.keys().filter(|name| name.starts_with(".text."));
-    assert_eq!(code.count(), kernels, "{what}: kernels of the reference");
-    let only_in = |a: &Sections, b: &Sections| -> Vec<String> {
-        let names = a.keys().filter(|name| !b.contains_key(*name));
-        names.cloned().collect()
-    };
-    let other = (only_in(ours, theirs), only_in(theirs, ours));
-    assert!(
-        other.0.is_empty() && other.1.is_empty(),
-        "{what}: only in the port, only in the reference: {other:#?}"
-    );
-    for (name, data) in theirs {
-        assert!(ours[name] == *data, "{what}: {name} differs");
-    }
-}
-
 #[test]
 fn the_muse_kernels_are_identical_to_the_image() {
     let ours = kernel_sections(Path::new(SM75_MUSE_LIBRARY), "muse-ours");
@@ -157,9 +76,36 @@ fn the_muse_kernels_are_identical_to_the_image() {
     for (file, sha256) in REFERENCE_MUSE {
         let path = reference_kernels().join(file);
         assert_eq!(sha256_file(&path).unwrap(), sha256, "{file}");
-        theirs.extend(kernel_sections(&path, &format!("muse-{file}")));
+        if file != "libw4a8.so" {
+            theirs.extend(kernel_sections(&path, &format!("muse-{file}")));
+        }
     }
-    assert_same_kernels("sm75_muse", &ours, &theirs, 16);
+    let dir = scratch_dir("muse-recipe");
+    let w4a8 = build_w4a8(&dir);
+    theirs.extend(kernel_sections(&w4a8, "muse-recipe-w4a8"));
+    fs::remove_dir_all(&dir).unwrap();
+    assert_same_kernels("sm75_muse", &ours, &theirs, 17);
+}
+
+/// `libw4a8.so` by the command of the fork's `docker/sm75/runtime/muse/build.sh`.
+fn build_w4a8(dir: &Path) -> PathBuf {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../docker/sm75/runtime/muse/vllm_sm75_muse/w4a8.cu");
+    let library = dir.join("libw4a8.so");
+    let output = Command::new("/usr/local/cuda/bin/nvcc")
+        .args(["-O3", "-std=c++17", "-arch=sm_75", "--shared"])
+        .args(["-Xcompiler", "-fPIC"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .expect("nvcc of the reference image");
+    assert!(
+        output.status.success(),
+        "nvcc failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    library
 }
 
 #[test]
@@ -406,6 +352,24 @@ fn int4_matches(dir: &Path, manifest: &Json) {
             ])
             .unwrap();
         assert_tensor_matches(&name, "sum alone", dir, &out, &case["residual"]);
+
+        // v0.3.9 adds the parts first and has the norms of a single tensor follow.
+        let parts = [Arg::Tensor(&own), Arg::Tensor(&peer), Arg::Int(1)];
+        let whole = single("aten::add", "Tensor", &parts);
+        let out = empty();
+        Operator::find("sm75_muse::norm", "")
+            .unwrap()
+            .call(&[
+                Arg::Tensor(&whole),
+                Arg::Tensor(&w),
+                Arg::Tensor(&hidden),
+                Arg::Tensor(&out),
+                Arg::Double(eps(case, "eps")),
+            ])
+            .unwrap();
+        assert_tensor_matches(&name, "norm of the sum", dir, &out, &case["residual"]);
+        let x = QuantizedRows::normed(&out, &next, eps(case, "next_eps")).unwrap();
+        check(&format!("{name}, added before"), case, &x, &to_hidden);
     }
 }
 

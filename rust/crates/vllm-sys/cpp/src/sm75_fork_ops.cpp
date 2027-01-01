@@ -4,12 +4,12 @@
 //
 // Registers the entry points of the fork's SM75 extensions as torch operators
 // in the namespace sm75_fork. The extensions themselves are the fork sources
-// docker/sm75/runtime/qwen4/gdn_checkpoints.cu (MIT) and qsa_sm75_paged.cu
-// (Apache-2.0, kernel contributed by cghgoe in weicj/vLLM-2080Ti-Definitive#279),
-// compiled unchanged except that their PYBIND11_MODULE block is cut off
-// (CMakeLists.txt). In the reference image the same functions are reached
-// through that pybind11 block; the schemas below list the same parameters in
-// the same order. Writes are annotated: with an initial state the GDN kernels
+// docker/sm75/runtime/qwen4/gdn_checkpoints.cu (MIT), qsa_sm75_paged.cu
+// (Apache-2.0, kernel contributed by cghgoe in weicj/vLLM-2080Ti-Definitive#279)
+// and qsa_det_topk.cu (Apache-2.0, since v0.3.9), compiled unchanged except that
+// their PYBIND11_MODULE block is cut off (CMakeLists.txt). In the reference image
+// the same functions are reached through that pybind11 block; the schemas below
+// list the same parameters in the same order. Writes are annotated: with an initial state the GDN kernels
 // store the final state into that tensor (gdn_checkpoints.cu: final_state =
 // h0) and return it as the second list element.
 
@@ -44,6 +44,10 @@ void qsa_attn_wmma_launch(const at::Tensor& q, const at::Tensor& k_cache,
                           const at::Tensor& output, const at::Tensor& output_gate,
                           double softmax_scale, double output_scale, int64_t num_splits,
                           bool return_lse, const at::Tensor& lut);
+
+// qsa_det_topk.cu, through qsa_det_topk_entry.inc
+void qsa_det_topk_canonicalize(const at::Tensor& logits, const at::Tensor& visible,
+                               const at::Tensor& indices, int64_t block_topk);
 
 // The environment as the reference's launcher leaves it for this library
 // (tools/docker_runtime.sh, QWEN4_SM75_TUNING=1): two warps per block of the
@@ -98,6 +102,9 @@ TORCH_LIBRARY(sm75_fork, m) {
       "Tensor block_table, Tensor token_to_req, Tensor(a!) partial_output, "
       "Tensor(b!) partial_lse, Tensor(c!) output, Tensor output_gate, float softmax_scale, "
       "float output_scale, int num_splits, bool return_lse, Tensor lut) -> ()");
+  m.def(
+      "canonicalize_topk(Tensor logits, Tensor visible, Tensor(a!) indices, int block_topk) "
+      "-> ()");
 }
 
 TORCH_LIBRARY_IMPL(sm75_fork, CUDA, m) {
@@ -105,4 +112,5 @@ TORCH_LIBRARY_IMPL(sm75_fork, CUDA, m) {
   m.impl("gdn_forward_varlen", &gdn_forward_varlen);
   m.impl("gdn_forward_varlen_checkpoints", &gdn_forward_varlen_checkpoints_op);
   m.impl("qsa_attn_wmma_launch", &qsa_attn_wmma_launch);
+  m.impl("canonicalize_topk", &qsa_det_topk_canonicalize);
 }

@@ -147,8 +147,11 @@ def product(codes, params, x, m, n, k, npad):
 
 POST_EPS, EPS, INNER = 1e-8, 1e-5, 9984
 quantized = []
-# (outputs, inputs, rows): a rank's qkv with one row, an odd number of outputs, o_proj, lm_head
-for n, k, m in ((2304, HIDDEN, 1), (1001, 512, 8), (HIDDEN, 2048, 129), (3000, HIDDEN, 300)):
+# (outputs, inputs, rows): a rank's qkv with one row, an odd number of outputs, o_proj, lm_head,
+# and the sizes of a step that only decodes, for which v0.3.9 has kernels of its own
+for n, k, m in ((2304, HIDDEN, 1), (1001, 512, 8), (HIDDEN, 2048, 129), (3000, HIDDEN, 300),
+                *((1001, 512, m) for m in (2, 7, 9, 15, 16, 17, 31, 32, 33, 47, 63, 64, 65)),
+                *((HIDDEN, 2048, m) for m in (1, 8, 24, 64))):
     x = halves(m, k, scale=4)
     q = rows(m, k)
     call("quantize", x, *q, m, k)

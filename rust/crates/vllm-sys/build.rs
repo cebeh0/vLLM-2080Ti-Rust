@@ -82,7 +82,7 @@ fn main() {
         &manifest_dir,
         "VLLM_FORK_SOURCE_DIR",
         "docker/sm75/runtime/qwen4",
-        &["gdn_checkpoints.cu", "qsa_sm75_paged.cu"],
+        &["gdn_checkpoints.cu", "qsa_det_topk.cu", "qsa_sm75_paged.cu"],
     );
     let flashqla_dir = source_dir(
         &manifest_dir,

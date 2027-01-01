@@ -5,14 +5,15 @@
 # Builds, against libtorch of the reference image (torch 2.14.0+cu130):
 #   libvllm_shim.so       C ABI between Rust and libtorch, plus NCCL 2.31.2 of
 #                         the image for the TP collectives
-#   libvllm_sm75_fork.so  the fork's SM75 GDN and QSA-paged extensions without
-#                         their pybind11 block, registered as torch operators
+#   libvllm_sm75_fork.so  the fork's SM75 GDN and QSA-paged extensions and its
+#                         repeatable block selection (v0.3.9) without their
+#                         pybind11 block, registered as torch operators
 #   libvllm_sm75_flashqla.so  the fork's legacy FlashQLA GDN extension
 #                         (flash_qla_legacy_gdn) the same way; a library of its
 #                         own because it defines the same host functions
 #                         (gdn_forward, gdn_forward_varlen) as the GDN above
 #   libvllm_sm75_muse.so  the fork's packed embedding, norm and INT4 products of Muse Glimmer
-#                         (v0.3.8), registered as torch operators
+#                         (v0.3.9), registered as torch operators
 #   libflashinfer_<m>.so  FlashInfer 0.7.3 TVM-FFI modules norm, sampling, topk,
 #                         pcie_ipc_comm and the attention of Muse Glimmer
 #                         (batch_prefill_fp8, batch_prefill_fp8_window), built
@@ -84,8 +85,9 @@ install(TARGETS vllm_shim LIBRARY DESTINATION lib)
 # docker/sm75/runtime/qwen4/build-sm75.py. The nvcc command below repeats the flags of
 # the build.ninja that load() writes in the reference image, in the same order.
 # Only the PYBIND11_MODULE block at the end of each file is cut off; it is the
-# only code that needs Python. The SASS of both builds is compared in
-# vllm-sys/tests/fork_ops.rs.
+# only code that needs Python. In its place comes cpp/src/<extension>_entry.inc,
+# if there is one: a function for an entry point that only the file itself sees.
+# The SASS of both builds is compared in vllm-sys/tests/{fork_ops,det_topk}.rs.
 
 set(VLLM_FORK_SOURCE_DIR "" CACHE PATH "docker/sm75/runtime/qwen4 directory of the fork")
 set(VLLM_FLASHQLA_SOURCE_DIR "" CACHE PATH "tools/flashqla_sm75_patches directory of the fork")
@@ -100,7 +102,7 @@ function(vllm_fork_cuda_object out_var source_dir source expected_sha256 extensi
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}")
   file(SHA256 "${src}" actual_sha256)
   if(NOT actual_sha256 STREQUAL expected_sha256)
-    message(FATAL_ERROR "${src}: SHA-256 ${actual_sha256}, expected ${expected_sha256} (v0.3.5-post8)")
+    message(FATAL_ERROR "${src}: SHA-256 ${actual_sha256}, expected ${expected_sha256} (v0.3.9)")
   endif()
   file(READ "${src}" content)
   string(FIND "${content}" "PYBIND11_MODULE(" pybind_pos)
@@ -108,6 +110,12 @@ function(vllm_fork_cuda_object out_var source_dir source expected_sha256 extensi
     message(FATAL_ERROR "${src}: no PYBIND11_MODULE block")
   endif()
   string(SUBSTRING "${content}" 0 ${pybind_pos} stripped)
+  set(entry "${CMAKE_CURRENT_SOURCE_DIR}/src/${extension_name}_entry.inc")
+  if(EXISTS "${entry}")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${entry}")
+    file(READ "${entry}" entry_content)
+    string(APPEND stripped "${entry_content}")
+  endif()
   set(generated "${CMAKE_CURRENT_BINARY_DIR}/fork/${source}")
   set(previous "")
   if(EXISTS "${generated}")
@@ -143,8 +151,13 @@ vllm_fork_cuda_object(gdn_object "${VLLM_FORK_SOURCE_DIR}" gdn_checkpoints.cu
 vllm_fork_cuda_object(qsa_paged_object "${VLLM_FORK_SOURCE_DIR}" qsa_sm75_paged.cu
   6052e5730b641ae05988e6e09a35af6dca68fa72203356fdc61cc4774b2e246d
   qwen4_sm75_qsa_paged --use_fast_math)
+# Since v0.3.9: puts the block selection of the QSA indexer into one fixed order.
+vllm_fork_cuda_object(qsa_det_topk_object "${VLLM_FORK_SOURCE_DIR}" qsa_det_topk.cu
+  9d4c3744e4103eec56f22147c3be3c5e866e6d05ce27b421519f462482be8293
+  qsa_det_topk -std=c++20)
 
-add_library(vllm_sm75_fork SHARED src/sm75_fork_ops.cpp "${gdn_object}" "${qsa_paged_object}")
+add_library(vllm_sm75_fork SHARED src/sm75_fork_ops.cpp "${gdn_object}" "${qsa_paged_object}"
+  "${qsa_det_topk_object}")
 target_compile_features(vllm_sm75_fork PRIVATE cxx_std_20)
 target_compile_options(vllm_sm75_fork PRIVATE -Wall -Wextra -Werror ${VLLM_TORCH_CXX_FLAGS})
 target_link_libraries(vllm_sm75_fork PRIVATE ${TORCH_LIBRARIES} CUDA::cudart)
@@ -172,7 +185,7 @@ install(TARGETS vllm_sm75_flashqla LIBRARY DESTINATION lib)
 
 # --- Muse Glimmer: packed embedding, norm and INT4 products ----------------------
 #
-# docker/sm75/runtime/muse/build.sh of the fork (v0.3.8) makes one library per
+# docker/sm75/runtime/muse/build.sh of the fork (v0.3.9) makes one library per
 # file with the nvcc flags below; the reference calls them through ctypes. The
 # port links all into one library behind torch operators. The machine code of
 # both builds is compared in vllm-sys/tests/muse_ops.rs.
@@ -192,18 +205,18 @@ endfunction()
 
 set(muse_w4a8_header "${VLLM_MUSE_SOURCE_DIR}/runtime/muse/vllm_sm75_muse/w4a8_kernel.h")
 vllm_require_sha256("${muse_w4a8_header}"
-  a8e561056ad58a1e3fada8bef71f178146b933be3206f6f1cc3a5ed6c0e9fc87 "fork v0.3.8")
+  a8e561056ad58a1e3fada8bef71f178146b933be3206f6f1cc3a5ed6c0e9fc87 "fork v0.3.9")
 set(muse_objects "")
 foreach(unit
     norm:693e80d6e3debafe37c1c5a0ce993472a670c721ecb5ce243387b746930e1c4b
     embed:b0ea723a17327123b550548be0714604d4e4eb1b90b26e28f4a400f742e83af5
-    w4a8:6bd23944e2fc0d83f3430f5eb91b8dacfbe9526ebc4c74d3716db627f59d2cd0)
+    w4a8:a3a53b754e2711fecd52341eb74370a409c9f4eaa0d0aee86d5104ffc9b5596a)
   string(REPLACE ":" ";" unit "${unit}")
   list(GET unit 0 name)
   list(GET unit 1 expected_sha256)
   set(src "${VLLM_MUSE_SOURCE_DIR}/runtime/muse/vllm_sm75_muse/${name}.cu")
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${src}")
-  vllm_require_sha256("${src}" "${expected_sha256}" "fork v0.3.8")
+  vllm_require_sha256("${src}" "${expected_sha256}" "fork v0.3.9")
   set(object "${CMAKE_CURRENT_BINARY_DIR}/fork/muse_${name}.o")
   add_custom_command(
     OUTPUT "${object}"

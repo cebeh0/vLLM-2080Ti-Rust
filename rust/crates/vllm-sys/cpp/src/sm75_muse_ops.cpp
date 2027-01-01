@@ -19,6 +19,7 @@
 #include <torch/library.h>
 
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <tuple>
@@ -366,8 +367,12 @@ void w4a8_sum_norm(const at::Tensor& x, int64_t received, const at::Tensor& resi
                "muse_w4a8_fused_norm_residual");
 }
 
-// For the current device.
+// For the current device. Since v0.3.9 w4a8_gemm_pipeline_copy ends the process
+// unless this variable is set: the fork adds the parts in a kernel of their own
+// until it has tried a time limit for the wait. Both ways give the same values
+// (vllm-sys/tests/muse_ops.rs).
 void w4a8_enable_peer(int64_t peer_device) {
+  TORCH_CHECK(setenv("VLLM_MUSE_W4A8_PEER_TRUST_INITIALIZED", "1", 1) == 0, "setenv failed");
   check_status(muse_w4a8_enable_peer(to_int(peer_device, "device")), "muse_w4a8_enable_peer");
 }
 

@@ -59,7 +59,7 @@ use crate::ops;
 use crate::own::{self, OwnKernels};
 use crate::pages::Pages;
 use crate::qsa_prefill::{self, FastPrefill, Splits, CUBLAS_INDEXER};
-use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
+use crate::runtime::{cdiv, grid_dim, load_sm75_fork, next_power_of_2, Runtime};
 use crate::step_buffer::{StepBuffer, StepSignature};
 use crate::weights::{QsaWeights, TpRank, PARAM_DTYPE};
 
@@ -1527,8 +1527,32 @@ fn persistent_topk(
     )
 }
 
-/// `qsa_indexer._topk`: `persistent_topk`, unless the runtime replays a
-/// recorded selection (the A6 replay test).
+/// `canonicalize_topk` of the fork's `qsa_det_topk.cu`, since v0.3.9:
+/// `persistent_topk` fills the rows that see more than `k` blocks in the order
+/// in which its threads finish, and picks among equal scores the same way.
+/// Afterwards such a row holds its blocks in ascending order, and of those with
+/// the lowest score that still fits the ones with the lowest numbers.
+fn canonicalize_topk(
+    logits: &Tensor,
+    visible_blocks: &Tensor,
+    block_indices: &Tensor,
+    k: i64,
+) -> Result<()> {
+    load_sm75_fork()?;
+    ops::call_void(
+        "sm75_fork::canonicalize_topk",
+        "",
+        &[
+            Arg::Tensor(logits),
+            Arg::Tensor(visible_blocks),
+            Arg::Tensor(block_indices),
+            Arg::Int(k),
+        ],
+    )
+}
+
+/// `qsa_indexer._topk`: `persistent_topk` and [`canonicalize_topk`], unless the
+/// runtime replays a recorded selection (the A6 replay test).
 fn select_top_blocks(
     rt: &Runtime,
     logits: &Tensor,
@@ -1548,7 +1572,8 @@ fn select_top_blocks(
         workspace,
         k,
         max_seq_len,
-    )
+    )?;
+    canonicalize_topk(logits, visible_blocks, block_indices, k)
 }
 
 /// One rank's `Qwen4ExpQSAAttention` of a layer.
