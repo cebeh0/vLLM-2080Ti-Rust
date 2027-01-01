@@ -172,11 +172,11 @@ fn verifying_steps_of_as_many_requests_look_the_same_to_a_graph() {
             assert_eq!(graph, Some(n), "{what}");
             let first = first.unwrap_or_else(|| panic!("{what}: no signature"));
             // Embeddings, positions, three of each GDN group and of the PLE,
-            // ten of the QSA.
+            // nine of the QSA.
             let gdn = (layout.groups.iter())
                 .filter(|&&r| r == GroupRole::Gdn)
                 .count();
-            assert_eq!(first.num_tensors(), 2 + 3 * (gdn + 1) + 10, "{what}");
+            assert_eq!(first.num_tensors(), 2 + 3 * (gdn + 1) + 9, "{what}");
             signatures.push((what, first));
         }
         // The same again, after all the others and a step of another kind,
