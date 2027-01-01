@@ -75,6 +75,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
             new_kernels: NewKernels::NONE,
+            kv_scales: None,
         };
     }
     let multi = [
@@ -90,6 +91,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
             new_kernels: NewKernels::NONE,
+            kv_scales: None,
         };
     }
     if route.name == MUSE.name {
@@ -99,6 +101,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
             new_kernels: NewKernels::NONE,
+            kv_scales: None,
         };
     }
     if route.name == MUSE_INT4.name {
@@ -108,6 +111,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
             new_kernels: NewKernels::NONE,
+            kv_scales: None,
         };
     }
     if route.name == NVFP4_KV.name {
@@ -117,6 +121,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
             triton_aot: aot.join("triton"),
             humming_aot: aot.join("humming"),
             new_kernels: NewKernels::NONE,
+            kv_scales: None,
         };
     }
     assert_eq!(
@@ -129,6 +134,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
         triton_aot: common::triton_aot_dir(),
         humming_aot: common::humming_aot_dir(),
         new_kernels: NewKernels::NONE,
+        kv_scales: None,
     }
 }
 

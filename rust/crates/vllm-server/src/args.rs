@@ -13,7 +13,7 @@ use vllm_core::DraftMetricsLevel;
 use vllm_media::load::Settings;
 use vllm_model::ngram::NgramRows;
 use vllm_model::NewKernels;
-use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS};
+use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS, KV_SCALES_VARIABLE};
 use vllm_runner::route::{Mode, PrefillPace, Route, MUSE};
 use vllm_text::parser::ParserConfig;
 use vllm_text::pyjson::{loads, Dict, Value};
@@ -57,8 +57,9 @@ The directories default to RUSTPORT_MODEL_DIR, RUSTPORT_TRITON_AOT and RUSTPORT_
 Without the last two, RUSTPORT_KERNELS names the kernels of all routes; those of this one are
 in ROUTE/triton and ROUTE/humming below it. The key defaults to VLLM_API_KEY. The limits for
 loading images are the reference's variables (VLLM_IMAGE_FETCH_TIMEOUT, VLLM_MAX_IMAGE_PIXELS
-and so on). Unless PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF says otherwise, the GPU
-memory is in expandable segments.";
+and so on). VLLM_SM75_KV_SCALE_FILE names a file with scales for the FP8 KV cache of Qwen4.
+Unless PYTORCH_ALLOC_CONF or PYTORCH_CUDA_ALLOC_CONF says otherwise, the GPU memory is in
+expandable segments.";
 
 /// The parsers, for reasoning and for tools, by the model they belong to.
 const PARSERS: [(&str, ChatFormat); 2] = [
@@ -413,6 +414,9 @@ impl Given {
                 triton_aot: triton_aot.into(),
                 humming_aot,
                 new_kernels: self.new_kernels.unwrap_or(NewKernels::ALL),
+                kv_scales: env(KV_SCALES_VARIABLE)
+                    .filter(|file| !file.is_empty())
+                    .map(PathBuf::from),
             },
             devices,
             host: self.host,
@@ -661,6 +665,17 @@ mod tests {
     }
 
     const DIRS: &str = "--route fp8kv4x --model /m --triton-aot /t --humming-aot /h";
+
+    #[test]
+    fn the_scales_of_the_kv_cache_come_from_the_originals_variable() {
+        let given = |file| {
+            let args = parse(DIRS, &[("VLLM_SM75_KV_SCALE_FILE", file)]);
+            args.unwrap().files.kv_scales
+        };
+        assert_eq!(given("/scales.json"), Some("/scales.json".into()));
+        assert_eq!(given(""), None);
+        assert_eq!(parse(DIRS, &[]).unwrap().files.kv_scales, None);
+    }
 
     #[test]
     fn defaults_are_those_of_the_reference() {

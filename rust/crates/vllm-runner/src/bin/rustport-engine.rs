@@ -51,7 +51,9 @@ use vllm_runner::engine_parity::{
     ScheduleTape, TapeConfig, TapeWriter, TapedExecutor, TopkTape,
 };
 use vllm_runner::kv_cache::{KvLayout, KvPlan};
-use vllm_runner::rank::{DraftSetup, KvBlockCount, RankSetup, RouteFiles, DFLASH_DRAFTS};
+use vllm_runner::rank::{
+    DraftSetup, KvBlockCount, RankSetup, RouteFiles, DFLASH_DRAFTS, KV_SCALES_VARIABLE,
+};
 use vllm_runner::request::RouteSampling;
 use vllm_runner::route::{Mode, PrefillPace, Route};
 use vllm_runner::runner::Runner;
@@ -128,6 +130,7 @@ fn parse_args() -> Result<Args> {
             triton_aot: need(triton_aot, "--triton-aot (or RUSTPORT_TRITON_AOT)")?,
             humming_aot: need(humming_aot, "--humming-aot (or RUSTPORT_HUMMING_AOT)")?,
             new_kernels,
+            kv_scales: env_dir(KV_SCALES_VARIABLE),
         },
         devices,
         route: route

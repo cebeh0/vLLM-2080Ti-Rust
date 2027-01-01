@@ -37,7 +37,9 @@ use vllm_loader::Checkpoint;
 use vllm_model::dflash::{DraftConfig, DraftWeights};
 use vllm_model::humming::{HummingKernels, WeightRepack};
 use vllm_model::muse::{MuseConfig, MuseVisionConfig, MuseVisionWeights, MuseWeights};
-use vllm_model::{ops, ModelWeights, TextConfig, TpRank, VisionConfig, VisionWeights};
+use vllm_model::{
+    ops, KvScales, LayerType, ModelWeights, TextConfig, TpRank, VisionConfig, VisionWeights,
+};
 use vllm_sys::library::{load_reference_libraries, load_sm75_muse, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
 
@@ -108,9 +110,60 @@ fn check_rank(
     );
     let mut named = weights.named_tensors();
     named.extend(tower.named_tensors());
-    compare(rank, &named, &manifest, |name| {
+    let problems = compare(rank, &named, &manifest, |name| {
         RETIRED.iter().any(|r| name.ends_with(r))
-    })
+    });
+    check_kv_scales(weights, config, rank);
+    problems
+}
+
+/// The scales of a file end up in the QSA layers they are for; a file without
+/// one of the layers is refused.
+fn check_kv_scales(weights: ModelWeights, config: &TextConfig, rank: usize) {
+    let layers: Vec<usize> = (0..config.layer_types.len())
+        .filter(|&l| config.layer_types[l] == LayerType::IndexedAttention)
+        .collect();
+    let scales_of = |l: usize| (0.01 + l as f64 / 1e3, 0.1 + l as f64 / 1e2);
+    let file = |layers: &[usize], tag: &str| {
+        let entries: Vec<String> = layers
+            .iter()
+            .map(|&l| {
+                let (k, v) = scales_of(l);
+                let name = format!("language_model.model.layers.{l}.self_attn.attn");
+                format!(r#""{name}": {{"k_scale": {k}, "v_scale": {v}}}"#)
+            })
+            .collect();
+        let text = format!(
+            r#"{{"schema": "qwen4_fp8_kv_scales_v1", "kv_cache_dtype": "fp8",
+                "expected_layers": {}, "layers": {{{}}}}}"#,
+            layers.len(),
+            entries.join(", ")
+        );
+        let path = std::env::temp_dir().join(format!("kv-scales-{tag}-{rank}.json"));
+        std::fs::write(&path, text).unwrap();
+        let scales = KvScales::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        scales
+    };
+    let weights = weights.with_kv_scales(&file(&layers, "whole")).unwrap();
+    let mut seen = 0;
+    for (name, t) in weights.named_tensors() {
+        let is_key = name.ends_with("._k_scale");
+        if !is_key && !name.ends_with("._v_scale") {
+            continue;
+        }
+        let layer: usize = name.split('.').nth(3).unwrap().parse().unwrap();
+        let (k, v) = scales_of(layer);
+        let expected = if is_key { k as f32 } else { v as f32 };
+        assert_eq!(t.to_vec::<f32>().unwrap(), [expected], "{name}");
+        seen += 1;
+    }
+    assert_eq!(seen, 2 * layers.len());
+    let error = weights.with_kv_scales(&file(&layers[1..], "short"));
+    assert!(error
+        .unwrap_err()
+        .to_string()
+        .contains("has no language_model"));
 }
 
 /// The differences between the tensors `named` of a rank and the manifest;

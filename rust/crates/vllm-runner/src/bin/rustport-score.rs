@@ -38,7 +38,9 @@ use vllm_runner::engine::{
     RequestOutput,
 };
 use vllm_runner::kv_cache::KvLayout;
-use vllm_runner::rank::{DraftSetup, KvBlockCount, KvSizing, RankSetup, RouteFiles, DFLASH_DRAFTS};
+use vllm_runner::rank::{
+    DraftSetup, KvBlockCount, KvSizing, RankSetup, RouteFiles, DFLASH_DRAFTS, KV_SCALES_VARIABLE,
+};
 use vllm_runner::route::{Mode, Route};
 use vllm_runner::runner::Runner;
 use vllm_runner::score::{ScoreText, Shape};
@@ -134,6 +136,7 @@ fn parse_args() -> Result<Args> {
             triton_aot: need(triton_aot, "--triton-aot (or RUSTPORT_TRITON_AOT)")?,
             humming_aot: need(humming_aot, "--humming-aot (or RUSTPORT_HUMMING_AOT)")?,
             new_kernels,
+            kv_scales: env_dir(KV_SCALES_VARIABLE),
         },
         devices,
         route: route

@@ -27,10 +27,13 @@ use vllm_model::model::TextModel;
 use vllm_model::muse::{
     MuseConfig, MuseModel, MuseVisionConfig, MuseVisionEncoder, MuseVisionWeights, MuseWeights,
 };
+use vllm_model::qsa::KvCacheDtype;
 use vllm_model::quant::WeightQuant;
 use vllm_model::sampler::{ReasoningMarkers, SamplerConfig};
 use vllm_model::vision::{VisionConfig, VisionTower, VisionWeights};
-use vllm_model::{ModelConfig, ModelFamily, ModelWeights, NewKernels, Runtime, TextConfig, TpRank};
+use vllm_model::{
+    KvScales, ModelConfig, ModelFamily, ModelWeights, NewKernels, Runtime, TextConfig, TpRank,
+};
 use vllm_sys::cuda::MemInfo;
 use vllm_sys::dist::{
     dcp_group_ranks, GraphInputs, GroupCommunicator, ProcessGroup, TpCommunicator,
@@ -101,7 +104,14 @@ pub struct RouteFiles {
     pub humming_aot: PathBuf,
     /// This port's own kernels that take the place of the original's.
     pub new_kernels: NewKernels,
+    /// The scales of Qwen4's FP8 KV cache ([`KV_SCALES_VARIABLE`]); without a
+    /// file they are 1.0.
+    pub kv_scales: Option<PathBuf>,
 }
+
+/// The environment variable that names the file of [`RouteFiles::kv_scales`],
+/// the fork's.
+pub const KV_SCALES_VARIABLE: &str = "VLLM_SM75_KV_SCALE_FILE";
 
 impl RouteFiles {
     /// The cubins of the new kernels (`rust/kernels/build.sh`), next to the
@@ -375,6 +385,15 @@ impl RankSetup<'_> {
         }
     }
 
+    /// What a file of KV scales is refused with on a route that has none.
+    fn no_kv_scales(&self) -> Error {
+        Error::new(format!(
+            "{KV_SCALES_VARIABLE} is set, but route {} has no scales: only Qwen4 with an FP8 KV \
+             cache has",
+            self.route.name
+        ))
+    }
+
     /// [`RankSetup::run_with`] for a Qwen4 checkpoint.
     fn run_qwen4<R>(
         &self,
@@ -387,7 +406,13 @@ impl RankSetup<'_> {
         let device = Device::Cuda(place.device_index);
         let kernels = HummingKernels::open(&self.files.humming_aot)?;
         let repack = WeightRepack::for_checkpoint(&kernels, place.device_index, self.ckpt.dir())?;
-        let weights = ModelWeights::load(self.ckpt, config, tp, device, &repack)?;
+        let mut weights = ModelWeights::load(self.ckpt, config, tp, device, &repack)?;
+        if let Some(file) = &self.files.kv_scales {
+            if self.route.kv_cache_dtype != KvCacheDtype::Fp8 {
+                return Err(self.no_kv_scales());
+            }
+            weights = weights.with_kv_scales(&KvScales::read(file)?)?;
+        }
         let new_kernels = self.files.new_kernels.of(ModelFamily::Qwen4);
         let rt = Runtime::new(place.device_index, &self.files.triton_aot)?
             .with_new_kernels(new_kernels, &self.files.own_kernels())?;
@@ -430,6 +455,9 @@ impl RankSetup<'_> {
         blocks: KvBlockCount,
         f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
     ) -> Result<R> {
+        if self.files.kv_scales.is_some() {
+            return Err(self.no_kv_scales());
+        }
         load_sm75_muse()?;
         let Place { comm, tp, .. } = place;
         let device = Device::Cuda(place.device_index);

@@ -45,6 +45,7 @@ use crate::config::{LayerType, TextConfig};
 use crate::embedding::{VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::hc::GatedResidualWeights;
 use crate::humming::{permute_group_scales, WeightRepack};
+use crate::kv_scales::KvScales;
 use crate::linear::{Int4Weight, LinearWeight, Nvfp4Weight};
 use crate::ops;
 use crate::quant::{ExpertFormat, WeightQuant, FP8_BLOCK, INT4_GROUP_SIZE};
@@ -560,6 +561,20 @@ impl ModelWeights {
                 None
             },
         })
+    }
+
+    /// `Qwen4ExpQSAAttention._apply_fp8_kv_scales`: gives every QSA layer its
+    /// scales from `scales` in place of the 1.0 it is loaded with.
+    pub fn with_kv_scales(mut self, scales: &KvScales) -> Result<Self> {
+        for (l, layer) in self.layers.iter_mut().enumerate() {
+            if let MixerWeights::Qsa(q) = &mut layer.mixer {
+                let given = scales.layer(l)?;
+                let full = |like: &Tensor, v| ops::full(&[], v, DType::F32, like.device()?);
+                q.k_scale = full(&q.k_scale, given.k)?;
+                q.v_scale = full(&q.v_scale, given.v)?;
+            }
+        }
+        Ok(self)
     }
 
     /// Every tensor under the reference's runtime name (parameters and

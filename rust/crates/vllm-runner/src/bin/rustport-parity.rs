@@ -143,6 +143,7 @@ fn parse_args() -> Result<Args> {
             triton_aot: need(triton_aot, "--triton-aot (or RUSTPORT_TRITON_AOT)")?,
             humming_aot: need(humming_aot, "--humming-aot (or RUSTPORT_HUMMING_AOT)")?,
             new_kernels: NewKernels::NONE,
+            kv_scales: None,
         },
         devices,
         route,
