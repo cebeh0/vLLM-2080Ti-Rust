@@ -550,11 +550,13 @@ get_cmake() {
             --require-hashes --target /toolchain/py -r /toolchain/cmake.txt
 }
 
-# Kernels stay until an update of the repository brings another recipe for them.
+# Kernels stay until an update of the repository brings another recipe for them
+# or another release of the original to build them from.
 # Those without a note of theirs were not built here and are left alone.
 get_kernels() {
     local recipe built=$home/kernels/$route
     recipe=$(git rev-parse --verify --quiet "HEAD:rust/kernels-aot/routes/$profile") || recipe=unknown
+    recipe+=" $REFERENCE"
     if [[ -f $built.recipe && $(<"$built.recipe") != "$recipe" ]]; then
         rm -r "$built" "$built.recipe"
     fi
