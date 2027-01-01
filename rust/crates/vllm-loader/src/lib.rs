@@ -9,6 +9,8 @@
 //! The model-specific weight transformations (dtype casts, fusions, quantized
 //! layouts) live with the model; this crate only moves bytes.
 
+#![forbid(unsafe_code)]
+
 pub mod checkpoint;
 pub mod safetensors;
 

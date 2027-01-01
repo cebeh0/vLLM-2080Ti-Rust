@@ -36,6 +36,7 @@ import dataclasses
 import gc
 import itertools
 import json
+import os
 import random
 import re
 import sys
@@ -612,6 +613,38 @@ def edge_bodies(name, valid):
             yield {"messages": [{"role": "assistant", "content": "x", field: value}, {"role": "user", "content": "x"}], **ids}
 
 
+def damaged(rng, body, bodies, names):
+    """`body` with a few of its values changed, wherever they are."""
+    body = copy.deepcopy(body)
+
+    def walk(box):
+        for key in list(box) if isinstance(box, dict) else range(len(box)):
+            yield box, key
+            if isinstance(box[key], (dict, list)):
+                yield from walk(box[key])
+
+    for _ in range(rng.choice((1, 1, 2, 3, 6))):
+        places = list(walk(body))
+        if not places:
+            break
+        box, key = rng.choice(places)
+        kind = rng.random()
+        if kind < 0.45:
+            box[key] = copy.deepcopy(bodies.anything())
+        elif kind < 0.6:
+            del box[key]
+        elif kind < 0.7:
+            box[key] = [box[key]]
+        elif kind < 0.85:
+            other, name = rng.choice(places)
+            box[key] = copy.deepcopy(other[name])
+        elif isinstance(box, dict):
+            box[rng.choice(names)] = box.pop(key)
+        else:
+            box.insert(key, copy.deepcopy(box[key]))
+    return body
+
+
 def raw_bodies(valid):
     """Bodies that are no JSON object, with the content types that may come."""
     text = json.dumps(valid)
@@ -665,7 +698,8 @@ def part_check(args, name):
     from vllm.entrypoints.serve.tokenize.serving import ServingTokenization
 
     path, count = CHECKS[name]
-    rng = random.Random(f"check-{name}")
+    seed = os.environ.get("GOLDEN_SEED", "")
+    rng = random.Random(f"check-{name}{seed}")
     seen = {}
     result = {}
 
@@ -721,6 +755,8 @@ def part_check(args, name):
                 bodies.fields(body, list(DetokenizeRequest.model_fields), rng.choice((0, 0, 1)))
                 if rng.random() < 0.1:
                     body.pop("tokens", None)
+            if seed and rng.random() < 0.7:
+                body = damaged(rng, body, bodies, ["type", "text", "role", "content", "function", "name", "image_url", "tool_calls", "arguments", *chat])
             for key in ("response_format", "structured_outputs"):  # these need the grammar library
                 value = body.get(key)
                 if isinstance(value, dict) and (value.get("type") == "structural_tag" or value.get("structural_tag") is not None):

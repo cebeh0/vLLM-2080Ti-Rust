@@ -9,6 +9,8 @@
 //! `/health` answers once the model is loaded. SIGTERM and SIGINT end the
 //! server.
 
+#![forbid(unsafe_code)]
+
 use std::ffi::OsString;
 use std::process::ExitCode;
 

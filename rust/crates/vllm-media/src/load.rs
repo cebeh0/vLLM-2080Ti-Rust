@@ -330,7 +330,7 @@ impl Loader {
         let mut authorization = None;
         http::check(&mut url, &mut authorization)?;
         let request = http::request(&url, authorization.as_deref())?;
-        Ok((url.host.clone(), url.port(), request))
+        Ok((url.name(), url.port(), request))
     }
 
     /// `ImageMediaIO.load_bytes`

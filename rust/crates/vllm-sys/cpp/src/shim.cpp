@@ -1914,8 +1914,11 @@ int32_t vs_nccl_comm_init_rank(int32_t device, int32_t nranks, const uint8_t* id
 
 void vs_nccl_comm_abort(vs_nccl_comm* c) {
   if (c != nullptr && c->comm != nullptr) {
-    c10::cuda::CUDAGuard guard(c->device);
-    (void)ncclCommAbort(c->comm);
+    // Setting the device can throw; nothing may be thrown into Rust.
+    guarded([&] {
+      c10::cuda::CUDAGuard guard(c->device);
+      (void)ncclCommAbort(c->comm);
+    });
     c->comm = nullptr;
   }
 }
@@ -1923,8 +1926,10 @@ void vs_nccl_comm_abort(vs_nccl_comm* c) {
 void vs_nccl_comm_free(vs_nccl_comm* c) {
   if (c != nullptr) {
     if (c->comm != nullptr) {
-      c10::cuda::CUDAGuard guard(c->device);
-      (void)ncclCommDestroy(c->comm);
+      guarded([&] {
+        c10::cuda::CUDAGuard guard(c->device);
+        (void)ncclCommDestroy(c->comm);
+      });
     }
     delete c;
   }

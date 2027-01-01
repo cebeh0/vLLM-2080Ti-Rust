@@ -11,6 +11,8 @@
 //! one value the port has anyway, or it is refused. None is dropped without
 //! a word.
 
+#![forbid(unsafe_code)]
+
 pub mod cancel;
 pub mod cards;
 pub mod checkpoint;

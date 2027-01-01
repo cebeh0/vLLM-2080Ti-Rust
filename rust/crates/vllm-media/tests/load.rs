@@ -357,5 +357,23 @@ fn urls() {
         }
     }
     check(failures, cases.len());
-    assert!(beyond_ascii < 50, "{beyond_ascii} names are refused");
+    let few = beyond_ascii * 50 < cases.len();
+    assert!(few, "{beyond_ascii} names are refused");
+}
+
+/// The client asks for one of several dots behind a name, the server hears of
+/// none.
+#[test]
+fn dots_behind_a_name() {
+    let loader = Loader::new(Settings::from_env(|_| None).unwrap(), Vec::new());
+    for (url, name) in [
+        ("http://a.invalid/", "a.invalid"),
+        ("http://a.invalid./", "a.invalid."),
+        ("http://a.invalid../", "a.invalid."),
+        ("http://a.invalid..../", "a.invalid."),
+    ] {
+        let (host, port, request) = loader.first_request(url).unwrap();
+        assert_eq!((&*host, port), (name, 80));
+        assert!(request.contains("\r\nHost: a.invalid\r\n"), "{request}");
+    }
 }

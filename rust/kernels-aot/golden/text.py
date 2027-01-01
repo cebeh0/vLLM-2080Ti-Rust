@@ -30,6 +30,7 @@ import base64
 import hashlib
 import io
 import json
+import os
 import random
 import struct
 import sys
@@ -96,7 +97,7 @@ def sweep_text(c):
 
 def part_tokens(args):
     tok = load_tokenizer(args.model)
-    rng = random.Random(7)
+    rng = random.Random(SEED + 7)
 
     surfaces = tok.convert_ids_to_tokens(list(range(len(tok))))
     sweep = []
@@ -179,6 +180,9 @@ def part_tokens(args):
 
 # ---------------------------------------------------------------- encode
 
+# Another number makes other random cases than those of the tests.
+SEED = int(os.environ.get("GOLDEN_SEED", 0))
+
 WORDS = (
     "the quick brown Fox jumps OVER lazy dogs don't I'm we'LL they'VE it'S he'd you'Re "
     "fn main() { let x = 3; } def f(x): return x**2 // 0x1F3A 3.14159 1,234,567 e-mail@x.org "
@@ -237,7 +241,7 @@ CHOSEN = [
 
 def part_encode(args):
     tok = load_tokenizer(args.model)
-    rng = random.Random(11)
+    rng = random.Random(SEED + 11)
     specials = list(tok.special_tokens)[:33] * 4 + list(tok.special_tokens)
     out = Out(args.out / "encode.jsonl")
     differ = 0
@@ -549,7 +553,7 @@ def part_chat(args):
         tool_parser="qwen4", reasoning_parser="qwen4",
     )
     specials = list(tok.special_tokens)[:33] * 4 + list(tok.special_tokens)
-    rng = random.Random(13)
+    rng = random.Random(SEED + 13)
 
     # The ids before the multi-modal processor expands the placeholders.
     prompts = []
@@ -695,7 +699,7 @@ def part_chat(args):
 
 
 def part_json(args):
-    rng = random.Random(17)
+    rng = random.Random(SEED + 17)
     out = Out(args.out / "json.jsonl")
     texts = [
         "", " ", "null", "true", "false", "nul", "0", "-0", "-0.0", "0.0", "01", "-", "+1", "1.", ".5", "1e5", "1E+5",

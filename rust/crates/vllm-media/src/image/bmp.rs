@@ -329,12 +329,18 @@ impl Reader for Bmp<'_> {
                     return Err(Raised::value("not enough image data"));
                 }
             }
-            Coding::Raw(row) if row < (width * self.samples.bits()).div_ceil(8) => failed = true,
             Coding::Raw(row) => {
                 let data = self.file.data.get(self.start..).unwrap_or(&[]);
-                let left = unpack_rows(data, row, self.samples, self.from_top, &mut raster);
-                if let Some(left) = left {
-                    return Err(truncated(left));
+                // The decoder looks at the length of a row once it has data.
+                if data.is_empty() {
+                    return Err(truncated(0));
+                }
+                failed = row < (width * self.samples.bits()).div_ceil(8);
+                if !failed {
+                    let left = unpack_rows(data, row, self.samples, self.from_top, &mut raster);
+                    if let Some(left) = left {
+                        return Err(truncated(left));
+                    }
                 }
             }
         }
@@ -396,6 +402,27 @@ mod tests {
         assert_eq!(unpack(Samples::Rgb565, 3, &[0xff, 0x07]), [0, 255, 255]);
         assert_eq!(unpack(Samples::Rgb555, 3, &[0x21, 0x04]), [8, 8, 8]);
         assert_eq!(unpack(BGRX, 3, &[1, 2, 3, 4]), [3, 2, 1]);
+    }
+
+    /// A row of eight gray pixels of 4 bits has 4 bytes, and Pillow wants 8. Its
+    /// decoder says so once there is data.
+    #[test]
+    fn nothing_at_the_offset_comes_before_short_rows() {
+        let image = |offset: u32| {
+            let mut file = b"BM\0\0\0\0\0\0\0\0".to_vec();
+            file.extend(offset.to_le_bytes());
+            for number in [40_u32, 8, 1, 1 | 4 << 16, 0, 0, 0, 0, 0, 0] {
+                file.extend(number.to_le_bytes());
+            }
+            file.extend((0..16).flat_map(|gray| [gray, gray, gray, 0]));
+            file.extend([0x12, 0x34, 0, 0]);
+            file
+        };
+        let load = |file: &[u8]| Bmp::open(file).unwrap().load();
+        let short = Raised::os("bad configuration when reading image file");
+        assert_eq!(load(&image(118)), Err(short));
+        assert_eq!(load(&image(122)), Err(truncated(0)));
+        assert_eq!(load(&image(5000)), Err(truncated(0)));
     }
 
     #[test]

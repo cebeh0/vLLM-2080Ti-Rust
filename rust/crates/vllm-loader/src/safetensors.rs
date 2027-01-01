@@ -249,11 +249,16 @@ impl SafetensorsFile {
         len: usize,
     ) -> Result<Vec<u8>> {
         let shape = &info.shape;
-        if dim >= shape.len() || start + len > shape[dim] {
+        let end = start.checked_add(len);
+        if dim >= shape.len() || end.map_or(true, |end| end > shape[dim]) {
             return Err(Error::new(format!(
                 "{}: narrow({dim}, {start}, {len}) out of range for shape {shape:?}",
                 self.path.display()
             )));
+        }
+        // The other dimensions of a tensor without elements may be anything.
+        if info.len == 0 {
+            return Ok(Vec::new());
         }
         let elem = info.dtype.size_in_bytes();
         let inner: usize = shape[dim + 1..].iter().product::<usize>() * elem;

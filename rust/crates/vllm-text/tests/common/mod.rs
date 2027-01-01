@@ -25,7 +25,9 @@ pub fn golden(run: &str, file: &str) -> String {
 }
 
 /// The cases of a JSONL golden. Python writes infinity as JSON does not know
-/// it; it becomes a string.
+/// it; it becomes a string. With `RUSTPORT_DAMAGE_GOLDENS` they are others than
+/// the recorded ones (`GOLDEN_SEED` in `kernels-aot/golden/text.sh`) and may be
+/// of any number.
 pub fn lines(run: &str, file: &str, count: usize) -> Vec<Json> {
     let cases: Vec<Json> = golden(run, file)
         .lines()
@@ -34,7 +36,12 @@ pub fn lines(run: &str, file: &str, count: usize) -> Vec<Json> {
             Err(_) => serde_json::from_str(&line.replace("-Infinity", "\"-inf\"")).unwrap(),
         })
         .collect();
-    assert_eq!(cases.len(), count, "{file}");
+    let other = std::env::var_os("RUSTPORT_DAMAGE_GOLDENS").is_some();
+    assert!(
+        other || cases.len() == count,
+        "{file}: {} cases",
+        cases.len()
+    );
     cases
 }
 
@@ -72,6 +79,7 @@ pub fn ids(v: &Json) -> Vec<u32> {
     list.iter().map(|id| id.as_u64().unwrap() as u32).collect()
 }
 
+#[allow(dead_code)]
 pub fn assert_error(got: &ClientError, want: &Json, context: &dyn std::fmt::Display) {
     assert_eq!(got.message, want["message"].as_str().unwrap(), "{context}");
     assert_eq!(got.parameter, want["parameter"].as_str(), "{context}");

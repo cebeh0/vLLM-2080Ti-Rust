@@ -281,7 +281,9 @@ pub(crate) fn process_inputs(
         .with_value(start)
         .into());
     }
-    Ok(route.complete(params)?)
+    let params = route.complete(params)?;
+    params.verify_sampler_limits()?;
+    Ok(params)
 }
 
 /// `_validate_prompt_len`, with the advice for a model that takes images.

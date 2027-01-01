@@ -99,6 +99,10 @@
 #                       passed to the container when set: the kernel recorder of
 #                       parity/trace and its output directory, both as paths
 #                       inside the container (the repository is at /repo)
+#   RUSTPORT_DAMAGE_*   passed to the container: how long the tests with damaged
+#                       input go on, and with which (vllm-text/tests/common/
+#                       damage.rs); ..._GOLDENS=1 if RUSTPORT_GOLDEN_DIR has
+#                       other random cases (kernels-aot/golden/text.sh)
 set -euo pipefail
 
 image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
@@ -205,7 +209,8 @@ parity_dir=${RUSTPORT_PARITY_DIR:-$HOME/rustport/parity}
 if [[ -d $parity_dir ]]; then
     cache_args+=(-v "$parity_dir:$parity_dir:ro" -e RUSTPORT_PARITY_DIR="$parity_dir")
 fi
-for name in PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF CUDA_INJECTION64_PATH RUSTPORT_TRACE_OUT; do
+for name in PYTORCH_ALLOC_CONF PYTORCH_CUDA_ALLOC_CONF CUDA_INJECTION64_PATH RUSTPORT_TRACE_OUT \
+    "${!RUSTPORT_DAMAGE_@}"; do
     if [[ -n ${!name:-} ]]; then
         cache_args+=(-e "$name=${!name}")
     fi

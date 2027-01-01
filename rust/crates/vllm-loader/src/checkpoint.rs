@@ -50,6 +50,16 @@ impl HostTensor {
                 self.shape
             )));
         }
+        let mut shape = self.shape.clone();
+        shape[dim] = len;
+        // The other dimensions of a tensor without elements may be anything.
+        if self.bytes.is_empty() && self.shape.contains(&0) {
+            return Ok(HostTensor {
+                dtype: self.dtype,
+                shape,
+                bytes: Vec::new(),
+            });
+        }
         let elem = self.dtype.size_in_bytes();
         let inner = self.shape[dim + 1..].iter().product::<usize>() * elem;
         let outer: usize = self.shape[..dim].iter().product();
@@ -68,8 +78,6 @@ impl HostTensor {
             let from = o * stride + start * inner;
             bytes.extend_from_slice(&self.bytes[from..from + run]);
         }
-        let mut shape = self.shape.clone();
-        shape[dim] = len;
         Ok(HostTensor {
             dtype: self.dtype,
             shape,

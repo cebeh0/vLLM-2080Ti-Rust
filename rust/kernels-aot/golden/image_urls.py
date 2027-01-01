@@ -492,7 +492,7 @@ def part_urls(args):
         kinds = {}
         with open(args.out / "urls.jsonl", "w") as out:
             port = site.names["{base}"].split(":")[1]
-            for url in url_cases(random.Random(130)):
+            for url in url_cases(random.Random(int(os.environ.get("GOLDEN_SEED", 130)))):
                 url = url.replace("{port}", port)
                 site.asked.clear()
                 connected.clear()

@@ -16,6 +16,10 @@
 #   its image processor, all from the image of its reference (v0.3.8).
 #   GOLDEN_GPUS=all lets the containers see the GPUs (no part uses their memory).
 #   GOLDEN_DRAFT=<dir> is the draft model, for the part serve-drafts.
+#   GOLDEN_SEED=<number> makes other random cases than those of the tests; of
+#   http_server.py and image.py only in the parts check-*, broken and urls, and
+#   most of the requests are damaged then. The tests take them with
+#   RUSTPORT_GOLDEN_DIR and RUSTPORT_DAMAGE_GOLDENS=1.
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport):
 #   env.txt, <part>.log, out/
 set -euo pipefail
@@ -63,9 +67,11 @@ if [[ -n "${GOLDEN_DRAFT:-}" ]]; then
 fi
 GPUS=()
 [[ -z "${GOLDEN_GPUS:-}" ]] || GPUS=(--gpus "$GOLDEN_GPUS")
+SEED=()
+[[ -z "${GOLDEN_SEED:-}" ]] || SEED=(-e GOLDEN_SEED="$GOLDEN_SEED")
 pids=()
 for PART in "${PARTS[@]}"; do
-  docker run --rm "${GPUS[@]}" --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
+  docker run --rm "${GPUS[@]}" "${SEED[@]}" --network none --user "$(id -u):$(id -g)" -e HOME=/tmp \
     --mount "type=bind,source=$HERE,target=/rp-golden,readonly" \
     --mount "type=bind,source=$MODEL,target=$MODEL,readonly" \
     --mount "type=bind,source=$OUT,target=$OUT" "${DRAFT[@]}" \

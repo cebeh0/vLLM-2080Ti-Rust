@@ -35,8 +35,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from text import (  # noqa: E402
-    BARE, STRICT, WEATHER, Out, call, chosen_requests, dump, error, ids_hash, load_renderer, png,
-    random_requests, random_text, sweep_text,
+    BARE, SEED, STRICT, WEATHER, Out, call, chosen_requests, dump, error, ids_hash, load_renderer,
+    png, random_requests, random_text, sweep_text,
 )
 
 
@@ -58,7 +58,7 @@ def names_of(tok):
 def part_tokens(args):
     tok = load_tokenizer(args.model)
     inner = tok._tokenizer
-    rng = random.Random(7)
+    rng = random.Random(SEED + 7)
 
     surfaces = tok.convert_ids_to_tokens(list(range(len(tok))))
     sweep = []
@@ -149,7 +149,7 @@ CHOSEN = [
 
 def part_encode(args):
     tok = load_tokenizer(args.model)
-    rng = random.Random(11)
+    rng = random.Random(SEED + 11)
     names = names_of(tok)
     out = Out(args.out / "encode.jsonl")
     for text in CHOSEN + [random_text(rng, names) for _ in range(20000)]:
@@ -296,7 +296,7 @@ def part_chat(args):
         chat_template_content_format="auto", enable_auto_tools=True,
         tool_parser="muse_glimmer", reasoning_parser="muse_glimmer",
     )
-    rng = random.Random(13)
+    rng = random.Random(SEED + 13)
 
     # The prompt's text as the template made it, and what it was made with.
     prompts = []

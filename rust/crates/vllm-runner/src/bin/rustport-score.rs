@@ -24,6 +24,8 @@
 //! that many texts, by default one. The directories default as in
 //! `rustport-parity`.
 
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;

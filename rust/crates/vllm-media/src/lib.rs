@@ -10,6 +10,8 @@
 //! step by step, also where a file is damaged. [`load`] gets the files, from
 //! the request itself or over HTTP.
 
+#![forbid(unsafe_code)]
+
 mod http;
 pub mod image;
 pub mod load;

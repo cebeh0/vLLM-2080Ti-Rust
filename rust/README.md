@@ -151,6 +151,19 @@ One test needs the very image the port was developed with: `fork_ops` in `vllm-s
 
 The tests need the GPUs of the reference host. There is no CPU fallback. They have to run one at a time (`--test-threads=1`): side by side, two tests that load the model do not fit onto the cards, and a graph capture fails and waits for the other rank forever. `RUSTPORT_AOT_MULTI` names the directory with the kernels of the routes for several requests (`route-<size>/`). They occupy the GPUs for the better part of an hour. As long as `llama-swap` uses the GPUs, they should still not run. `RUSTPORT_GPUS` changes the GPU selection (value for `docker --gpus`), `RUSTPORT_JOBS` the number of compile jobs (default 8; ki-rig has 12 cores and 64 GB RAM).
 
+### Damaged input
+
+The files `tests/damaged.rs` of `vllm-text`, `vllm-media`, `vllm-loader` and `vllm-server` give the port random and damaged input, without the cards. With the other tests each runs for about a second, with the same cases every time. For a longer run with other cases, with every overflow reported:
+
+```bash
+export RUSTPORT_GPUS=none RUSTPORT_DAMAGE_SECONDS=600 RUSTPORT_DAMAGE_SEED=2
+rust/scripts/cargo-in-reference.sh test --release \
+  --config profile.release.overflow-checks=true --config profile.release.debug-assertions=true \
+  -p vllm-server --test damaged -- --nocapture
+```
+
+An error is reported with the number of its first case. `RUSTPORT_DAMAGE_CASE` repeats this one alone and prints it, `RUSTPORT_DAMAGE_THREADS` leaves cores free. The comparison with the original can get other cases as well: `GOLDEN_SEED` sets the seed of the scripts in `kernels-aot/golden/`, and with `RUSTPORT_DAMAGE_GOLDENS=1` the tests accept recordings with other numbers of cases. What came of it is in [`FINDINGS-CODE-CHECK.md`](../docs/rust-port/FINDINGS-CODE-CHECK.md).
+
 ## Starting the server
 
 `rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `nvfp4kv1x`, `nvfp4kv2x`, `int4align` and `nvfp4kv` for Qwen4-35B-A3B and `muse` (NVFP4 weights) and `museint4` (INT4 weights) for Muse Glimmer 1.5 30B.

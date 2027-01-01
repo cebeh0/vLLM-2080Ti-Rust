@@ -12,6 +12,8 @@
 //! Pure CPU bookkeeping: nothing here touches the GPU. The runner gets the
 //! block ids this crate hands out and moves the states between them.
 
+#![forbid(unsafe_code)]
+
 pub mod encoder_cache;
 pub mod kv;
 mod py_set;
