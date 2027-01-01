@@ -173,7 +173,7 @@ Only the 30 texts that the model did not write count for the limits. Its answers
 | Muse Glimmer, ordered and unordered Humming kernels | −0.0005 ± 0.0006 | 0.0311 | 98.5 % |
 | Muse Glimmer, prompt and unordered | −0.0002 ± 0.0006 | 0.0321 | 98.4 % |
 
-Qwen4 does not repeat itself in the three long texts: above 2,048 tokens the original's choice of attention blocks is not repeatable (deviation A6). All shorter texts repeat bit for bit.
+Qwen4 does not repeat itself in the three long texts: above 2,048 tokens the original's choice of attention blocks is not repeatable (deviation A6). All shorter texts repeat bit for bit. Since 2027-01-01 the longer ones do too ([FINDINGS-V039](FINDINGS-V039.md) §2).
 
 **Limits,** set on 2026-12-29 before a new kernel was judged by them. On the 30 texts, against the original's kernels in the same mode and shape:
 
@@ -525,7 +525,7 @@ McNemar's test gives p = 0.55 for all of them together. The two large routes hav
 | Qwen4, up to 2,048 tokens | all 32 |
 | Qwen4, above | none of 18 |
 
-Above 2,048 tokens Qwen4 does not repeat itself with the original's kernels either: `persistent_topk`, which chooses the blocks to attend to, returns them in another order each time (deviation A6). It stays the original's.
+Above 2,048 tokens Qwen4 does not repeat itself with the original's kernels either: `persistent_topk`, which chooses the blocks to attend to, returns them in another order each time (deviation A6). It stays the original's. Since 2027-01-01 a second kernel of the original puts its choice into one order ([FINDINGS-V039](FINDINGS-V039.md) §2).
 
 **A long run** per model (`run_soak.sh`), the same 84 requests again and again:
 
@@ -600,7 +600,7 @@ A decode step has 8 rows per request, and these kernels take up to 16. So with t
 | Clippy, fmt and tests green, no stubs | met |
 | Original's kernels selected: parity bitwise as before | met, all replay tests of both models |
 | New kernels selected: the three tests within their limits | met, sections 5 and 6 |
-| The same request gives the same answer again, as before | met, section 9. Qwen4 above 2,048 tokens does not, as before |
+| The same request gives the same answer again, as before | met, section 9. Qwen4 above 2,048 tokens does not, as before; since 2027-01-01 it does |
 | Qwen4 1×1M `fast`, decode at least 1.15 × the port's before | met: 1.258 at 4K, 1.248 at 32K |
 | Muse Glimmer, first token after an image at most 0.8 of the original's time | **not met: 0.94.** The user accepted "not slower than the original" for the time being on 2026-12-29. Sums in FP16 reach it, 0.72 in the benchmark (section 13), but miss one limit of test 2 (section 7) |
 | No shipped route slower in any mode | met, see 10.2 |

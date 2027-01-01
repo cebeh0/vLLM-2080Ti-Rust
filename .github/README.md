@@ -39,7 +39,7 @@ What the port has over the original, and what each model gains from it on two RT
 | **More room on the cards** | KV cache, tokens | 1.12M&nbsp;→&nbsp;**1.15M** | 2.51M → **2.56M** | 2.60M → **2.66M** |
 | | In how many of the four modes a profile for several requests starts ³ | 2&nbsp;×&nbsp;524K: 0&nbsp;→&nbsp;**2**<br>3&nbsp;×&nbsp;300K: 2&nbsp;→&nbsp;**4** | one request only | one request only |
 | **Profile for these cards** | 1M tokens on 2 × 22 GB, FP8 KV cache | both have one | **only the port** ⁴ | **only the port** ⁴ |
-| **Answers that repeat** | Same requests in the same order, same answers ⁶ | both, up to 2 048 tokens | **only the port** | both |
+| **Answers that repeat** | Same requests in the same order, same answers ⁶ | **the port** at any length, the original up to 2 048 tokens | **only the port** | both |
 | **Sums in FP16**, an&nbsp;option&nbsp;⁵ | Reading a prompt, tokens/s | not for this model | 1 600 → **2 219** (1.39&nbsp;×) | not for these weights |
 | | First token after an image | | 369 → **264 ms** | |
 | **[Status page](#status-page)** | Speed and sensors in the browser | **yes** | **yes** | **yes** |
@@ -53,7 +53,7 @@ What the port has over the original, and what each model gains from it on two RT
 <sub>³ With the draft model and an FP8 KV cache, on the test machine. 4 × 262K does not start on either side. With an NVFP4 KV cache 2 × 524K starts on both, in `fast`, the only mode it has.</sub><br>
 <sub>⁴ The 18 profiles for this model in the original's v0.3.8 are for cards with 16 GB. Its v0.3.9 has one for 22 GB, with INT4 weights and an INT4 KV cache.</sub><br>
 <sub>⁵ `FP16_SUMS=1`, for NVFP4 weights, off by default because it computes a little less exactly.</sub><br>
-<sub>⁶ On both sides a prompt of Muse Glimmer that comes from the prefix cache the second time can get another answer, because it is computed in other steps.</sub><br>
+<sub>⁶ On both sides a prompt of Muse Glimmer that comes from the prefix cache the second time can get another answer, because it is computed in other steps. Compared with v0.3.8, as everything here. v0.3.9 of the original fixes both gaps, with Qwen4 by a kernel the port has taken over from it; the port has not been compared with v0.3.9 yet. Not for the INT4 profile of Qwen4: it does not repeat itself on either side.</sub><br>
 <sub>⁷ Here the new kernels are those of the draft model only. The rest comes from the server and from computing two products of every layer in one call of the original's kernel.</sub>
 
 ## Speed

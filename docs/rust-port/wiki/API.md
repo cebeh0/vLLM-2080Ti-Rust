@@ -35,7 +35,7 @@ curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/
 - `max_tokens` counts both. If it is small, the answer may end before it has begun.
 - `"stream": true` sends the answer piece by piece, `"stream_options": {"include_usage": true}` the token counts at the end.
 - The usual parameters of vLLM are there, for example `top_p`, `top_k`, `repetition_penalty`, `stop`, `seed`, `n`, `logprobs`. With the draft model `min_p` and `logit_bias` are refused, as in vLLM.
-- With `temperature` 0 or a `seed`, the same requests in the same order give the same answers: with Muse Glimmer at any length, with Qwen4 up to 2 048 tokens. With Muse Glimmer the second answer to a prompt can still be another one than the first, because the prompt then comes from the prefix cache and the model rounds differently.
+- With `temperature` 0 or a `seed`, the same requests in the same order give the same answers, at any length. With Muse Glimmer the second answer to a prompt can still be another one than the first, because the prompt then comes from the prefix cache and the model rounds differently.
 
 ## Thinking
 

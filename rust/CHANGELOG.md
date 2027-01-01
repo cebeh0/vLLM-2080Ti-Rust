@@ -26,6 +26,10 @@ There is no ready-made image to download: it would contain NVIDIA's CUDA librari
 
 ## Not released yet
 
+- **Qwen4 repeats its answers at every length.** The same requests in the same order now give the same answers above 2 048 tokens as well, thanks to a kernel from the original's v0.3.9. The INT4 profile of Qwen4, which is for T10, still does not repeat itself ([details](../docs/rust-port/FINDINGS-V039.md)).
+- **Scales for the FP8 KV cache of Qwen4** from a file, through the original's `VLLM_SM75_KV_SCALE_FILE` and `VLLM_SM75_KV_SCALE_EXPECT_LAYERS`. There is no file with the port.
+- **The launcher understands the fields v0.3.9 has in the place of the modes:** `GRAPH_POLICY`, `QWEN4_SM75_TUNING`, `QWEN4_HC_SP` and `LIVE_METRICS`, in the combinations the port has modes for. `MODE` works as before ([details](../docs/rust-port/LAUNCHER.md#the-fields-of-v039)).
+- **The original's v0.3.9 is merged,** and its new INT4 kernel for Muse Glimmer is in use, with the same results. The port has not been compared with that release as a whole yet.
 - **Qwen4 compared with v0.3.8 of the original** on all eight profiles, six of them until now only with v0.3.5-post8: the same answers with the original's kernels, and answers 1.12 to 1.26 times as fast with the port's ([details](../docs/rust-port/FINDINGS-V038.md)). Nothing in the program changes with it.
 - **Muse Glimmer 1.5 30B with INT4 weights,** Meta's own checkpoint with its draft model: a second profile, `int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image`. The setup installs it with `--model muse --route museint4`. The answers are those of the original bit for bit with its kernels. Prompts are read as quickly as by the original, 2.2 to 2.4 times as fast as with NVFP4 weights, and answers are written 1.20 times as fast as by the original ([details](../docs/rust-port/FINDINGS-MUSE-INT4.md)).
 - **Correction:** README and wiki said that Muse Glimmer answers the same request the same way every time. That holds for the same requests in the same order. The second answer to a prompt can be another one than the first, because the prompt then comes from the prefix cache; the original does the same.
