@@ -280,9 +280,9 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 
 ### Phase 10 – Muse Glimmer 1.5 30B with INT4 weights
 
-Chosen by the user on 2026-12-31, and the plan approved the same day: [PLAN-MUSE-INT4.md](PLAN-MUSE-INT4.md), results in [FINDINGS-MUSE-INT4.md](FINDINGS-MUSE-INT4.md). It is about faster prompts; the decode was expected to be slower at first than what the port has with NVFP4.
+**Completed, accepted by the user on 2027-01-01.** Chosen on 2026-12-31, and the plan approved the same day: [PLAN-MUSE-INT4.md](PLAN-MUSE-INT4.md), results in [FINDINGS-MUSE-INT4.md](FINDINGS-MUSE-INT4.md). It is about faster prompts; the decode was expected to be slower at first than what the port has with NVFP4.
 
-**Result (2027-01-01, not accepted yet):** the answers are those of the original bit for bit with its kernels. Prompts are read 2.2 to 2.4 times as fast as with NVFP4 weights, as quickly as by the original, and answers are written 1.20 times as fast as by the original, 1 to 3 % slower than with NVFP4 weights.
+**Result:** the answers are those of the original bit for bit with its kernels. Prompts are read 2.2 to 2.4 times as fast as with NVFP4 weights, as quickly as by the original, and answers are written 1.20 times as fast as by the original, 1 to 3 % slower than with NVFP4 weights.
 
 ### Later – NVFP4 checkpoints of Qwen4 in another packing
 
