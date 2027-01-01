@@ -15,7 +15,7 @@
 
 ## Against memory that is short
 
-Two cards have 44 GB, and a context of a million tokens has to fit beside the model. Three things make it possible: weights with 4 bits (NVFP4 or INT4), a KV cache with 8 bits instead of 16, and nothing else on the cards. That is why the profiles name exact lengths, and why another program on a card can prevent the start.
+Two cards have 44 GB, and a context of a million tokens has to fit beside the model. Three things make it possible: weights with 4 bits (NVFP4, for Muse Glimmer also INT4), a KV cache with 8 bits instead of 16, and nothing else on the cards. That is why the profiles name exact lengths, and why another program on a card can prevent the start.
 
 ## The way of a model into the port
 

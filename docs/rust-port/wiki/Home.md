@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Rust port of vLLM 2080 Ti Definitive Edition (github.com/weicj/vLLM-2080Ti-Definitive), based on upstream vLLM (github.com/vllm-project/vllm). -->
 
-A server for large language models in Rust, for **two RTX 2080 Ti with 22 GB each**. It runs Qwen4-35B-A3B and Muse Glimmer 1.5 30B with text and images, up to 1 048 576 tokens of context and an OpenAI-compatible API, and needs no Python at run time.
+A server for large language models in Rust, made for one kind of machine: **two RTX 2080 Ti with 22 GB each, connected with NVLink**. It runs Qwen4-35B-A3B and Muse Glimmer 1.5 30B with text and images, up to 1 048 576 tokens of context and an OpenAI-compatible API, and needs no Python at run time.
 
 It is a port of [vLLM 2080 Ti Definitive Edition](https://github.com/weicj/vLLM-2080Ti-Definitive) by [weicj](https://github.com/weicj), "the original" in this wiki, which is based on [vLLM](https://github.com/vllm-project/vllm). It is an independent project: neither weicj nor the vLLM project maintains or supports it.
 

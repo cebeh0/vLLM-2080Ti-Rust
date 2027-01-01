@@ -164,4 +164,4 @@ Open decision: The build step needs Python with Triton. This is a build dependen
 | Shape-dependent Triton specializations too numerous | build time/size | enumerate and measure; decision per kernel after approval |
 | Nondeterminism of the reference itself (split-K, atomic reductions) | token parity not achievable | Phase 2 first checks reference against reference. On a deviation: stop, document with measured values, ask |
 | libtorch version | ABI break on a reference update | version coupled to the reference wheel, check in the build |
-| Routes without target hardware (4×T10, DCP2, TP4) | cannot be measured on site | keep the status "not validated"; needs access to 4×T10 |
+| Routes without target hardware (4×T10, DCP2, TP4) | cannot be measured on site | no longer in the port since 2027-01-01, which is for two RTX 2080 Ti with 22 GB and NVLink alone |

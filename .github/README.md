@@ -5,7 +5,7 @@
   <img src="assets/hero.svg" width="100%" alt="vLLM 2080 Ti Rust: large language models on two RTX 2080 Ti">
 </p>
 
-A server for large language models in Rust, for two RTX 2080 Ti with 22 GB each. It runs **Qwen4-35B-A3B** and **Muse Glimmer 1.5 30B** with text and images, up to 1 048 576 tokens of context and an OpenAI-compatible API, and needs no Python at run time.
+A server for large language models in Rust, made for one kind of machine: **two RTX 2080 Ti with 22 GB each, connected with NVLink**. It runs **Qwen4-35B-A3B** and **Muse Glimmer 1.5 30B** with text and images, up to 1 048 576 tokens of context and an OpenAI-compatible API, and needs no Python at run time.
 
 <p align="center">
   <a href="#what-it-adds">What it adds</a> ·
@@ -23,11 +23,11 @@ It is a port of **[vLLM 2080 Ti Definitive Edition](https://github.com/weicj/vLL
 
 ## What it adds
 
-What the port has over the original, and what each model gains from it on two RTX 2080 Ti with 22 GB. Numbers read original → **port**, both as shipped: mode `fast`, with the draft model.
+What the port has over the original, and what each model gains from it on two RTX 2080 Ti with 22 GB and NVLink. Numbers read original → **port**, both as shipped: mode `fast`, with the draft model.
 
 | Feature | What it changes | Qwen4&#8209;35B&#8209;A3B | Muse Glimmer, NVFP4 weights | Muse Glimmer, INT4 weights |
 |---|---|---|---|---|
-| **New GPU kernels** | Answers, tokens/s | 423 → **529** (1.25&nbsp;×) | 255 → **321** (1.26&nbsp;×) | 267 → **319** (1.20&nbsp;×)&nbsp;⁷ |
+| **New GPU kernels** | Answers, tokens/s | 423 → **529** (1.25&nbsp;×) | 255 → **321** (1.26&nbsp;×) | 267 → **319** (1.20&nbsp;×)&nbsp;⁶ |
 | **Server in Rust, no Python** | First token, short prompt | 93 → **35 ms** | 92 → **87 ms** | 50 → **41 ms** |
 | | First token after an image | 122 → **83 ms** | 368 → **344 ms** | 213 → **188 ms** |
 | | CPU time per token | 6.9 → **0.4 ms** | 10.9 → **0.5 ms** | 10.7 → **0.6 ms** |
@@ -39,7 +39,6 @@ What the port has over the original, and what each model gains from it on two RT
 | **More room on the cards** | KV cache, tokens | 1.12M&nbsp;→&nbsp;**1.15M** | 2.51M → **2.56M** | 2.60M → **2.66M** |
 | | In how many of the four modes a profile for several requests starts ³ | 2&nbsp;×&nbsp;524K: 0&nbsp;→&nbsp;**2**<br>3&nbsp;×&nbsp;300K: 2&nbsp;→&nbsp;**4** | one request only | one request only |
 | **Profile for these cards** | 1M tokens on 2 × 22 GB, FP8 KV cache | both have one | **only the port** ⁴ | **only the port** ⁴ |
-| **Answers that repeat** | Same requests in the same order, same answers ⁶ | **the port** at any length, the original up to 2 048 tokens | **only the port** | both |
 | **Sums in FP16**, an&nbsp;option&nbsp;⁵ | Reading a prompt, tokens/s | not for this model | 1 600 → **2 219** (1.39&nbsp;×) | not for these weights |
 | | First token after an image | | 369 → **264 ms** | |
 | **[Status page](#status-page)** | Speed and sensors in the browser | **yes** | **yes** | **yes** |
@@ -51,10 +50,9 @@ What the port has over the original, and what each model gains from it on two RT
 <sub>¹ With Qwen4's table of n-grams on disk. In RAM, which the launcher prefers if there is room, it takes 19 GiB more on both sides.</sub><br>
 <sub>² The original's values are from an earlier measurement than the port's, see [all numbers](#all-numbers).</sub><br>
 <sub>³ With the draft model and an FP8 KV cache, on the test machine. 4 × 262K does not start on either side. With an NVFP4 KV cache 2 × 524K starts on both, in `fast`, the only mode it has.</sub><br>
-<sub>⁴ The 18 profiles for this model in the original's v0.3.8 are for cards with 16 GB. Its v0.3.9 has one for 22 GB, with INT4 weights and an INT4 KV cache.</sub><br>
+<sub>⁴ The original has one profile for this model on 22 GB, with INT4 weights and an INT4 KV cache. Its others are for cards with 16 GB.</sub><br>
 <sub>⁵ `FP16_SUMS=1`, for NVFP4 weights, off by default because it computes a little less exactly.</sub><br>
-<sub>⁶ On both sides a prompt of Muse Glimmer that comes from the prefix cache the second time can get another answer, because it is computed in other steps. Compared with v0.3.8, as everything here. v0.3.9 of the original fixes both gaps, with Qwen4 by a kernel the port has taken over from it; the port has not been compared with v0.3.9 yet. Not for the INT4 profile of Qwen4: it does not repeat itself on either side.</sub><br>
-<sub>⁷ Here the new kernels are those of the draft model only. The rest comes from the server and from computing two products of every layer in one call of the original's kernel.</sub>
+<sub>⁶ Here the new kernels are those of the draft model only. The rest comes from the server and from computing two products of every layer in one call of the original's kernel.</sub>
 
 ## Speed
 
@@ -91,7 +89,7 @@ The new kernels round less often than the original's, so their answers are not t
 
 Every kernel was also compared with the same computation in FP64, and the probabilities of recorded texts with those of the original's kernels ([`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md)).
 
-**`NEW_KERNELS=none` gives the original's answers.** Up to 2 048 tokens of context the port then gives the same tokens as the original, bit for bit, with NVFP4 weights and greedy sampling or a seed. Above that, and with INT4, the original does not repeat itself exactly; there the port stays within the original's own spread. With Muse Glimmer and NVFP4 weights the original does not repeat itself at any length. The port uses kernels with one more of the original's patches, which fixes that, and gives the same tokens as the original with this patch, up to the full context. Compared with the unpatched original it stays within that one's own spread. With Muse Glimmer's INT4 weights the original repeats itself, and the port gives the same bits, compared up to 1 047 239 tokens. Only in one of 57 chats with pictures the original's first probabilities were off, because it [frees memory too early](../docs/rust-port/FINDINGS-MUSE-INT4.md#9-the-original-lets-go-of-a-product-too-early).
+**`NEW_KERNELS=none` gives the original's answers.** The port then gives the same tokens as the original's v0.3.10, bit for bit, with greedy sampling or a seed. That was compared on all eight profiles, with text up to 256 155 tokens, with pictures, and with several requests at a time ([`FINDINGS-V039.md`](../docs/rust-port/FINDINGS-V039.md) §7).
 
 <a name="all-numbers"></a>
 <details>
@@ -137,8 +135,6 @@ The other profiles of Qwen4 in `fast`, decode after 4 096 / 32 768 tokens, one r
 | 4 × 262K ⁷ | does not start | 425.9 / 419.9 | 535.9 / 526.8 |
 | NVFP4 KV cache, 1 × 1M | 405.2 / 391.9 | 403.8 / 390.0 | 456.2 / 439.1 |
 | NVFP4 KV cache, 2 × 524K | 408.6 / 397.6 | 406.0 / 394.9 | 459.1 / 445.5 |
-| NVFP4 KV cache, 1 × 208K | 409.8 / 400.9 | 408.9 / 399.1 | 462.1 / 449.7 |
-| INT4 weights, 1 × 420K | 473.0 / 467.7 | 470.6 / 465.0 | 558.5 / 550.6 |
 
 All of them read prompts about as quickly as 1 × 1M, and with an NVFP4 KV cache long ones a little quicker: 6 000 instead of 5 650 tokens per second.
 
@@ -183,11 +179,11 @@ Around the kernels, `fast`, original / port:
 | RAM and swap taken from the system, table in RAM | 27.0 / 22.5 GiB | has no table | has no table |
 | KV cache, tokens | 1 124 224 / 1 149 441 | 2 512 916 / 2 558 378 | 2 602 374 / 2 659 447 |
 
-- **Models:** the checkpoints [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI, with its table of n-grams in RAM where nothing else is said, and [Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) by Bzzimmy, and for INT4 [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) by Meta, each with its DFlash2 draft model, 7 draft tokens, FP8 KV cache, 1 × 1M profile. The two T10 profiles of Qwen4, INT4 and NVFP4 KV, ran on the same cards.
+- **Models:** the checkpoints [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI, with its table of n-grams in RAM where nothing else is said, and [Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) by Bzzimmy, and for INT4 [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) by Meta, each with its DFlash2 draft model, 7 draft tokens, FP8 KV cache, 1 × 1M profile.
 - **Machine:** two RTX 2080 Ti with 22 GB and an NVLink bridge, 260 W per card, Ryzen 5 5600X, 64 GB RAM.
 - **Original:** release v0.3.8, for Qwen4's 1 × 1M in these tables v0.3.5-post8, on the same machine with the same prompts, in turns with the port. With one request at a time both releases are equally fast on Qwen4, on 1 × 1M and 3 × 300K within 1 %.
 - **Text:** the launcher's benchmark, whose short text repeats. It shows what the cards can do and compares both sides; it does not predict the speed of a chat.
-- **Values:** the median of four runs per side in `fast`, and of two for the port's other modes and for the port with the original's kernels on 2 × 524K with FP8 KV cache, on 1 × 208K and with INT4 weights of Qwen4; of Muse Glimmer with INT4 weights four per side in `fast` and two in `safe`; three to six runs in the earlier measurement, which the other modes of the original and Qwen4's start and RAM are from.
+- **Values:** the median of four runs per side in `fast`, and of two for the port's other modes and for the port with the original's kernels on 2 × 524K with FP8 KV cache; of Muse Glimmer with INT4 weights four per side in `fast` and two in `safe`; three to six runs in the earlier measurement, which the other modes of the original and Qwen4's start and RAM are from.
 
 Method and details: [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md) §10, §11 and §13, [`FINDINGS-V038.md`](../docs/rust-port/FINDINGS-V038.md) §6, for INT4 weights of Muse Glimmer [`FINDINGS-MUSE-INT4.md`](../docs/rust-port/FINDINGS-MUSE-INT4.md) §15, for the earlier measurement [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §24 and [`FINDINGS-MUSE.md`](../docs/rust-port/FINDINGS-MUSE.md) §19.
 
@@ -245,10 +241,10 @@ More in [`ARCHITECTURE.md`](../docs/rust-port/ARCHITECTURE.md) and, about the ne
 
 | You need | |
 |---|---|
-| Cards | **2 × RTX 2080 Ti with 22 GB** (modified cards). Nothing else is supported |
-| System | Linux on x86_64 with the NVIDIA driver, Docker and its NVIDIA runtime. On Ubuntu the setup installs what is missing of them, if you want it to. Tested on one machine: Ubuntu 26.04, driver 580.196.07, NVLink bridge, 64 GB RAM |
+| Cards | **2 × RTX 2080 Ti with 22 GB** (modified cards) **and an NVLink bridge** between them. Nothing else is supported |
+| System | Linux on x86_64 with the NVIDIA driver, Docker and its NVIDIA runtime. On Ubuntu the setup installs what is missing of them, if you want it to. Tested on one machine: Ubuntu 26.04, driver 580.196.07, 64 GB RAM |
 | Disk | about 100 GB for Qwen4: 49 GB for the models, the rest for the original's image, the port's image, kernels and build. About 70 GB for Muse Glimmer, which has 18 to 19 GB of models |
-| Model | Qwen4-35B-A3B in NVFP4 or INT4, or Muse Glimmer 1.5 30B in NVFP4 or INT4, with the DFlash2 draft model that belongs to it |
+| Model | Qwen4-35B-A3B in NVFP4, or Muse Glimmer 1.5 30B in NVFP4 or INT4, with the DFlash2 draft model that belongs to it |
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/cebeh0/vLLM-2080Ti-Rust/main/rust/setup.sh | bash
@@ -260,14 +256,13 @@ By default only your own machine reaches the server. If you open it with `SERVIC
 
 ## What it does not do
 
-The original supports many more cards and models. If you have other cards or want another model, use the original.
+The port is for two RTX 2080 Ti with 22 GB and NVLink, and everything in it is made and measured for them. The original supports many more cards and models: if you have other cards or want another model, use the original.
 
+- **Other cards, or another number of them:** not supported, and the code for it is not there. So the original's profiles for T10 cards and for four cards do not run, among them the only one it has for Qwen4 with INT4 weights.
 - **Other models of the original:** Qwen3.8-27B, Qwen3.6-35B-A3B, Inkling and the rest are not ported, nor are MTP and TurboQuant.
-- **Newer releases of the original:** its v0.3.9 of 2026-12-31 is neither merged nor compared yet. Its v0.3.8 is merged here, with its own launcher and profiles, and every profile that runs here [was compared with it](../docs/rust-port/FINDINGS-V038.md). Two defaults stay those of v0.3.5-post8: with an FP8 KV cache the port reads long prompts in large pieces beside other answers, and the T10 profile with NVFP4 KV cache has no prefix cache. The port does not have activation steering.
-- **Four cards:** parts are built, but nothing has run on four cards and the server cannot start there.
-- **T10 cards:** two of the eight profiles of Qwen4 are the original's T10 profiles. They were measured on 2080 Ti only and stay as they are: further work goes into the profiles for two 2080 Ti.
+- **Newer releases of the original:** its v0.3.10 of 2027-01-01 is merged here, with its own launcher and profiles, and every profile that runs here [was compared with it](../docs/rust-port/FINDINGS-V039.md). One default stays that of v0.3.5-post8: with an FP8 KV cache the port reads long prompts in large pieces beside other answers. The port does not have activation steering.
 - **Several requests at full length:** with DFlash2, 4 × 262K does not fit into the memory and does not start in any mode. 2 × 524K starts in `fast` and `safe`, with an NVFP4 KV cache in `fast`, and 3 × 300K in all four modes.
-- **Muse Glimmer:** two profiles, 1 × 1M with NVFP4 or INT4 weights and FP8 KV cache, and not the original's 18, nor INT8 or FP8 weights or an INT4 or NVFP4 KV cache. The new kernels for its decode layers are for NVFP4 weights only. With NVFP4 weights the edited checkpoint by Bzzimmy is measured; Meta's own one starts and gave the same answers as the original in a short test. With INT4 weights it is Meta's own.
+- **Muse Glimmer:** two profiles, 1 × 1M with NVFP4 or INT4 weights and FP8 KV cache, and not the original's own, nor INT8 or FP8 weights or an INT4 or NVFP4 KV cache. The new kernels for its decode layers are for NVFP4 weights only. With NVFP4 weights the edited checkpoint by Bzzimmy is measured; Meta's own one starts and gave the same answers as the original in a short test. With INT4 weights it is Meta's own.
 - **API:** beam search, enforced grammars (JSON schema, regex) and video are refused with an error.
 
 ## Documents

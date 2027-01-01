@@ -5,7 +5,7 @@
 <rect x="0" y="0" width="420" height="122" rx="12" fill="#faf1ec"/>
 <text x="16" y="27" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">Qwen4-35B-A3B</text>
 <text x="404" y="27" font-size="14" font-weight="600" text-anchor="end" fill="#1f1a17">Ready to use</text>
-<text x="16" y="48" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">NVFP4 and INT4, up to 1M tokens</text>
+<text x="16" y="48" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">NVFP4, up to 1M tokens</text>
 <path d="M34 76L382 76" stroke="#c9c0b9" stroke-width="3"/>
 <path d="M34 76L382 76" stroke="#c9501a" stroke-width="3"/>
 <circle cx="34" cy="76" r="12" fill="#c9501a"/><path d="M29 76.5l3.6 3.8 6.6 -7.8" fill="none" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>

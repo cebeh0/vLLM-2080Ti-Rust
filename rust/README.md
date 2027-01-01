@@ -63,7 +63,7 @@ The scripts may note that a cache and a checkpoint under `/opt/ki-server` were n
 # 2. The crates. Apart from step 1 nothing else is downloaded.
 rust/scripts/cargo-in-reference.sh fetch --locked
 
-# 3. The kernels of all ten routes, from the recipes in kernels-aot/routes. For one alone:
+# 3. The kernels of all eight routes, from the recipes in kernels-aot/routes. For one alone:
 #    rust/image/kernels.sh ~/rustport/kernels fp8kv1x
 rust/image/kernels.sh
 
@@ -155,7 +155,7 @@ An error is reported with the number of its first case. `RUSTPORT_DAMAGE_CASE` r
 
 ## Starting the server
 
-`rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `nvfp4kv1x`, `nvfp4kv2x`, `int4align` and `nvfp4kv` for Qwen4-35B-A3B and `muse` (NVFP4 weights) and `museint4` (INT4 weights) for Muse Glimmer 1.5 30B.
+`rustport-server` serves one route with the precompiled kernels that `kernels-aot` has generated for it. What it can and cannot do is in [`FINDINGS-PHASE5.md`](../docs/rust-port/FINDINGS-PHASE5.md) §16 to §19. Routes are `fp8kv1x`, `fp8kv2x`, `fp8kv3x`, `fp8kv4x`, `nvfp4kv1x` and `nvfp4kv2x` for Qwen4-35B-A3B, `muse` (NVFP4 weights) and `museint4` (INT4 weights) for Muse Glimmer 1.5 30B.
 
 ```bash
 export RUSTPORT_NETWORK=host

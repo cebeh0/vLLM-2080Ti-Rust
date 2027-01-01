@@ -5,7 +5,7 @@
 
 ## Not planned
 
-- **Other cards.** The kernels are made for the RTX 2080 Ti, and there is no other hardware to test on.
+- **Other cards, or more than two.** The kernels are made for the RTX 2080 Ti, and there is no other hardware to test on.
 - **A ready-made image.** It would contain NVIDIA's CUDA libraries, which must not be passed on.
 
 What is planned, and what has been decided so far, is in [`PHASE-PLAN.md`](../PHASE-PLAN.md).

@@ -31,7 +31,7 @@ After any stop, run the same line again: it goes on where it was.
 | the image rustport:… is not there | `rust/image/build.sh` builds it, or run the setup again |
 | Note: other programs hold … MiB of card … | Stop them: the profiles need nearly the whole memory. A desktop on one of the cards counts, too. `nvidia-smi` shows who it is |
 | the KV cache holds … tokens in requests of full length, … are needed | The memory is not enough for all requests of this profile at full length. Take [another profile or mode](Models-and-profiles.md#which-profile). The option `--allow-tight-kv` in the message is one of the server, the launcher does not have it |
-| the port has no kernels for this | The profile or a changed setting is none of the [seven the port has](Models-and-profiles.md#the-full-names). `MAX_MODEL_LEN` and its like cannot be changed, because the kernels are built for them |
+| the port has no kernels for this | The profile or a changed setting is none of [those the port has](Models-and-profiles.md#the-full-names). `MAX_MODEL_LEN` and its like cannot be changed, because the kernels are built for them |
 | no answer after START_TIMEOUT=900 s | A slow disk needs longer: `--start-timeout 1800` |
 
 ## It is slower than in the tables

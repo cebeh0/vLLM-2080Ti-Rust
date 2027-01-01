@@ -63,7 +63,7 @@ The sensors are read only while a page is open, at most twice a second for all p
 
 ## The profiles it accepts
 
-A profile is found by its values, not by its name; a copy works. The port has kernels for these ten:
+A profile is found by its values, not by its name; a copy works. The port has kernels for these eight, all for two cards with 22 GB:
 
 | Profile | `--route` of the server |
 |---|---|
@@ -73,8 +73,6 @@ A profile is found by its values, not by its name; a copy works. The port has ke
 | `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image` | `fp8kv4x` |
 | `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image` | `nvfp4kv1x`, only `fast` with drafts |
 | `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image` | `nvfp4kv2x`, only `fast` with drafts |
-| `qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image` | `int4align` |
-| `qwen4-35b-a3b/nvfp4_w4a16/2x16G/tp2/dflash2-nvfp4kv-1x208K-text-image` | `nvfp4kv`, only `fast` with drafts |
 | `muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | `muse` |
 | `muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image` | `museint4` |
 
@@ -91,14 +89,13 @@ The launcher reads from the checkpoint which model it is; `MODEL_FAMILY` and the
 | `PLE_PLACEMENT` | `auto`, `ssd`, `ram` | only `auto`: the model has no N-gram table |
 | `MAMBA_CACHE_MODE` | `align` with prefix caching | none: the model has no Mamba states |
 
-The launcher takes the defaults of one release of the original: `v0.3.8` for Muse and for the two profiles of Qwen4 that came with it (`nvfp4kv1x`, `nvfp4kv2x`), `v0.3.5-post8` for the others, which were ported from it. In these four lines `v0.3.10` is like `v0.3.8`:
+The launcher takes the defaults of one release of the original: `v0.3.8` for Muse and for the two profiles of Qwen4 that came with it (`nvfp4kv1x`, `nvfp4kv2x`), `v0.3.5-post8` for the others, which were ported from it. In these three lines `v0.3.10` is like `v0.3.8`:
 
 | Without a value | `v0.3.5-post8` | `v0.3.8` to `v0.3.10` |
 |---|---|---|
 | `API_ALLOWED_ORIGINS` | `["*"]` | `[]`, with `SERVICE_SCOPE=lan` `["*"]` |
 | `LONG_PREFILL_TOKEN_THRESHOLD` | 2560 with drafts and several requests, else none | 128 |
 | `PREFILL_SCHEDULE_INTERVAL` | 1: it has no such setting | 4 |
-| Prefix caching with NVFP4 KV | off | on |
 
 The second and third line say how a long prompt is read while other requests are answered. With `LONG_PREFILL_TOKEN_THRESHOLD=128 PREFILL_SCHEDULE_INTERVAL=4` a profile for several requests works like `v0.3.8`: answers that are being written go on 1.4 to 2.5 times as fast beside long prompts, a new long prompt waits 1.5 to 1.8 times as long for its first token, and all together get about a fifth less output (measured on 2×524K and 3×300K with an FP8 KV cache, [FINDINGS-V038](FINDINGS-V038.md) §5). With one request at a time and with short chats nothing changes.
 
@@ -135,7 +132,7 @@ Since v0.3.10 the original has files with measured scales for the FP8 KV cache o
 - **Which file:** the one whose `config_sha256` in `manifest.json` is that of the checkpoint's `config.json`, else the one that names the checkpoint's directory and its format. For any other checkpoint there are none, and the launcher shows `KV scales: none`. That goes for `Qwen4-35B-A3B-UNCENSORED-NVFP4`, with which the port was measured.
 - **Your own file:** `VLLM_SM75_KV_SCALE_FILE`, a path from the root on this machine. The launcher gives the container that one file, read-only. With `VLLM_SM75_KV_SCALE_EXPECT_LAYERS` the server checks how many layers it has.
 - **None at all:** `QWEN4_SM75_DEFAULT_KV_SCALES=0`.
-- **`safe`** never has any, and a KV cache in NVFP4 has none. The profile with INT4 weights for T10 takes a file, but gets none without being told, unlike in v0.3.10: it stays as it was compared.
+- **`safe`** never has any, and a KV cache in NVFP4 has none.
 
 Making such a file is a matter for the original (`tools/build_qwen4_kv_scales.py`).
 
@@ -187,8 +184,8 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `DEFAULT_CHAT_TEMPLATE_KWARGS` | JSON, for example `{"enable_thinking":false}` | none | option |
 | `ENABLE_AUTO_TOOL_CHOICE` | `1` turns tool calling on | `0` | option |
 | `TOOL_CALL_PARSER` | the model's | the model's with `ENABLE_AUTO_TOOL_CHOICE=1` | option |
-| `ENABLE_PREFIX_CACHING` | on, only with the profile `1x208K` for NVFP4 KV off; another value is refused | as the profile needs it | option |
-| `DISABLE_PREFIX_CACHING` | the opposite | as the profile needs it | option |
+| `ENABLE_PREFIX_CACHING` | on; another value is refused | `1` | option |
+| `DISABLE_PREFIX_CACHING` | the opposite | `0` | option |
 | `MAMBA_CACHE_MODE` | Qwen4: `align` with prefix caching; another value is refused | as the profile needs it | option |
 | `ENABLE_PROMPT_TOKENS_DETAILS` | cached tokens in the usage | `1` | option |
 | `DISABLE_LOG_STATS` | `1`: no lines with statistics in the log | `1`, in `safe` `0` | option |

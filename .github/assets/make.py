@@ -51,7 +51,7 @@ AROUND = [
 # stations, then the numbers of those being worked on.
 STATIONS = ["Record", "Text", "Match", "Full speed", "Images", "Measure", "Release"]
 MODELS = [
-    ("Qwen4-35B-A3B", "NVFP4 and INT4, up to 1M tokens", "Ready to use", 7, ()),
+    ("Qwen4-35B-A3B", "NVFP4, up to 1M tokens", "Ready to use", 7, ()),
     ("Muse Glimmer 1.5 30B", "NVFP4 and INT4, up to 1M tokens", "Ready to use", 7, ()),
     ("The next model", "when it comes out", "Planned", 0, ()),
 ]

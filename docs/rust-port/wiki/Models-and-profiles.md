@@ -5,7 +5,7 @@
 
 | | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
 |---|---|---|
-| Weights | NVFP4, or INT4 (W4A16) | NVFP4, or INT4 (W4A8) |
+| Weights | NVFP4 | NVFP4, or INT4 (W4A8) |
 | Input | text and images | text and images |
 | Context | up to 1 048 576 tokens | up to 1 048 576 tokens |
 | Requests at the same time | up to 3 at full length | 1 |
@@ -26,8 +26,6 @@ A profile says how many requests of which length share the memory of the cards. 
 | Qwen4 NVFP4, `dflash2-fp8kv-4x262K-text-image` | 4 × 262 144 | in none: the memory does not hold four requests of full length |
 | Qwen4 NVFP4, `dflash2-nvfp4kv-1x1M-text-image` | 1 × 1 048 576 | in `fast`, the only mode the original allows with an NVFP4 KV cache |
 | Qwen4 NVFP4, `dflash2-nvfp4kv-2x524K-text-image` | 2 × 524 288 | in `fast`, likewise |
-| Qwen4 INT4, `dflash2-fp8kv-1x420K-text-image` | 1 × 420 000 | in all modes. A profile of the original for T10 cards |
-| Qwen4 NVFP4, `dflash2-nvfp4kv-1x208K-text-image` | 1 × 208 896 | in `fast`. A profile of the original for T10 cards |
 | Muse Glimmer NVFP4, `dflash2-fp8kv-1x1M-text-image` | 1 × 1 048 576 | in all modes. The setup takes this one with `--model muse` |
 | Muse Glimmer INT4, `dflash2-fp8kv-1x1M-text-image` | 1 × 1 048 576 | in all modes. The setup takes it with `--model muse --route museint4` |
 
