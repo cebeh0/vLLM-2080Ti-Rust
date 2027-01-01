@@ -21,13 +21,13 @@ humming::launch_process_input arguments, maps every id back to its <hash>
 through the cubins in CUBINS (build.py's output), checks that every layer and
 step used the same tables and writes them by hash to OUT.
 
-Routes with INT4 linear layers (HummingLinearKernel) also launch dense GEMMs:
-humming::launch_kernel without sorted_ids, one table per layer shape
+A route without experts (Muse Glimmer with NVFP4 weights) launches dense GEMMs
+instead: humming::launch_kernel without sorted_ids, one table per layer shape
 (shape_n, shape_k), the stream-K rows as the heuristic chose them. With
 --dense-out they are written there, keyed by shape_n (the scale's last
 dimension) and shape_k (the input's last dimension); without it a tape with
-dense launches is an error. Routes without MoE layers (Muse Glimmer) have
-only these: there --out is left out, and a tape with MoE launches is an error.
+dense launches is an error. There --out is left out, and a tape with MoE
+launches is an error.
 
 A tape is one of the op tape (parity/tape) or a capture's humming-tape
 (capture/sitecustomize.py). The tables depend on the layers, not on the mode:
