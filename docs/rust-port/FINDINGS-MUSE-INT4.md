@@ -3,7 +3,7 @@
 
 # Findings on Muse Glimmer 1.5 30B with INT4 weights
 
-Results of Phase 10 ([PLAN-MUSE-INT4](PLAN-MUSE-INT4.md)), in the order of its building blocks. Sections 14 and 15 have the merged products and the speed at 260 W.
+Results of Phase 10 ([PLAN-MUSE-INT4](PLAN-MUSE-INT4.md)), in the order of its building blocks. Sections 14 and 15 have the merged products and the speed at 260 W, section 16 the acceptance.
 
 The reference is the original's unchanged `v0.3.8` with Meta's INT4 checkpoint and the port's own profile, `rust/profiles/muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env`: FP8 KV, DFlash2 with 7 drafts, one request, 1,048,576 tokens, 94 % of the GPU memory.
 
@@ -273,3 +273,19 @@ Median in tokens/s, smallest and largest value in brackets:
 All are met.
 
 **Own kernels for the decode** (section 6 of the plan): not worth it for now. A step takes 24.6 ms in the trace, with NVFP4 and its own kernels M2 and M3 23.3 ms. If a set of its own brought INT4 to the same value, a decode would be 1.05 times as fast (inferred).
+
+## 16. Acceptance
+
+**The user accepted the phase on 2027-01-01.**
+
+| Criterion (section 7 of the plan) | Result |
+|---|---|
+| clippy, format and tests green, no stub | met: every test file of every crate, 603 tests, none failed and none ignored |
+| Parity up to 2 048 tokens | bitwise equal in every mode, text and images, and at every other length of the set up to 256,155 tokens. One value differs, in a chat of 100,723 tokens, where the original lets go of a product too early (sections 8 and 9) |
+| Speed in `fast`, at most 1 % below the original | prefill 1.006 and 1.004, decode 1.196 and 1.196 times the original's (section 15) |
+| Host targets | all met (section 15) |
+| Runtime without Python | start, answers and stop through launcher and image (section 10) |
+| Muse Glimmer with NVFP4 and Qwen4 unchanged | with the original's kernels in `fast`, 50 prompts each: Muse Glimmer answers all of them bit for bit as before this phase (run `p10-main-muse` against `p9-b11-muse-none`), Qwen4 1×1M all 32 up to 2 048 tokens (`p10-main-fp8kv1x` against `p12t-fp8kv1x-port`). Above that its block selection is not repeatable (deviation A6) |
+
+- **NVFP4 stays the default for Muse Glimmer;** INT4 is offered beside it (`--route museint4` in the setup). It reads prompts more than twice as fast and writes answers 1 to 3 % slower.
+- **No decode kernels of its own for INT4** for now, see the end of section 15.

@@ -3,7 +3,7 @@
 
 # Phase 10 – Muse Glimmer 1.5 30B with INT4 weights: plan
 
-As of: 2026-12-31. **Approved by the user on 2026-12-31 with all five proposals of section 9.** Results are in [FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md). The plan was written without GPU runs, model downloads or builds. It is based on:
+As of: 2026-12-31. **Approved by the user on 2026-12-31 with all five proposals of section 9, and completed on 2027-01-01.** Results are in [FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md). The plan was written without GPU runs, model downloads or builds. It is based on:
 - the original at `v0.3.8`: `docker/sm75/runtime/muse/`, `docker/sm75/patches/muse/`, `profiles/muse15-30b/` and `docs/muse-glimmer-benchmarks.md`;
 - the public file lists, configurations and tensor names of Meta's INT4 release;
 - the port at `32c59cc429` with its measurements of Muse Glimmer.
