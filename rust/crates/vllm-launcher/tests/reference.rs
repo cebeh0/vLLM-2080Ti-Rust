@@ -814,6 +814,21 @@ fn beside_the_recording() {
     );
     assert!(!settings.server_args().concat().contains("secret"));
 
+    // v0.3.9's scales for the FP8 KV cache, which the mode safe drops.
+    let scales = [
+        ("VLLM_SM75_KV_SCALE_FILE", "/model/scales.json"),
+        ("VLLM_SM75_KV_SCALE_EXPECT_LAYERS", "8"),
+    ];
+    let given = derive("2ti", &model, &[], &scales).unwrap();
+    assert_eq!(
+        given.environment,
+        scales.map(|(name, value)| (name, value.to_owned()))
+    );
+    let given = derive("2ti", &model, &["--mode", "safe"], &scales).unwrap();
+    assert_eq!(given.environment, []);
+    let dropped = (given.notes.iter()).filter(|note| note.contains("not used in the mode safe"));
+    assert_eq!(dropped.count(), 2);
+
     // The table is as large as the reference finds it.
     let engram: Value = serde_json::from_str(&read(QWEN4_RUN, "engram.json")).unwrap();
     let tables = engram["tables"].as_object().unwrap();
@@ -908,42 +923,131 @@ fn beside_the_recording() {
     assert_eq!(problems, ["MODE", "PORT", "GPU_UTIL"]);
 }
 
+/// The settings of the first profile of a model on two 2080 Ti.
+fn of_family(family: Family, more: &[&str]) -> Result<Settings, Vec<String>> {
+    let (run, model, draft) = match family {
+        Family::Muse => (
+            MUSE_RUN,
+            "RUSTPORT_MODEL_DIR_MUSE",
+            "RUSTPORT_MODEL_DIR_MUSE_DRAFT",
+        ),
+        Family::Qwen4 => (QWEN4_RUN, "RUSTPORT_MODEL_DIR", "RUSTPORT_MODEL_DIR_DRAFT"),
+    };
+    let sets: Value = serde_json::from_str(&read(run, "cards.json")).unwrap();
+    let dir = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
+    let (model, draft) = (dir(model), dir(draft));
+    let route = ROUTES.iter().find(|route| route.family == family).unwrap();
+    let args = ["--model-dir", &model, "--speculative-model", &draft];
+    let profile = ["--profile", route.profile];
+    let args = args.iter().chain(&profile).chain(more);
+    let options = Options::parse(args.map(|arg| (*arg).to_owned()), None).unwrap();
+    Settings::derive(&options, &repository(), &cards(&sets["2ti"]), None)
+}
+
+/// The fields v0.3.9 has in the place of the modes. What each leads to there
+/// is from its own command lines (`FINDINGS-V039.md`, section 5).
+#[test]
+fn runtime_policy() {
+    let of = |family: Family, more: &str| {
+        let more: Vec<&str> = more.split(' ').filter(|arg| !arg.is_empty()).collect();
+        let more: Vec<&str> = more.iter().flat_map(|set| ["--set", set]).collect();
+        of_family(family, &more)
+    };
+    let both_off = "QWEN4_SM75_TUNING=0 QWEN4_HC_SP=0";
+    for (family, more, mode) in [
+        (Family::Qwen4, "", "fast"),
+        (Family::Qwen4, "GRAPH_POLICY=auto", "fast"),
+        (Family::Qwen4, "GRAPH_POLICY=full_decode_only", "fast"),
+        (Family::Qwen4, "QWEN4_SM75_TUNING=1 QWEN4_HC_SP=1", "fast"),
+        (Family::Qwen4, "MODE=normal GRAPH_POLICY=default", "normal"),
+        (
+            Family::Qwen4,
+            "MODE=normal GRAPH_POLICY=piecewise",
+            "normal",
+        ),
+        (Family::Qwen4, "MODE=normal GRAPH_POLICY=eager", "safe"),
+        (Family::Qwen4, "MODE=safe GRAPH_POLICY=default", "normal"),
+        (Family::Qwen4, "MODE=aggressive", "aggressive"),
+        (Family::Qwen4, "MODE=aggressive QWEN4_HC_SP=1", "fast"),
+        (Family::Qwen4, "MODE=safe SAFETY_DIAGNOSTICS=0", "safe"),
+        (Family::Muse, "GRAPH_POLICY=auto", "fast"),
+        (Family::Muse, "GRAPH_POLICY=full_decode_only", "fast"),
+        (Family::Muse, "GRAPH_POLICY=default", "normal"),
+        (Family::Muse, "GRAPH_POLICY=eager", "safe"),
+        (Family::Muse, "QWEN4_SM75_TUNING=0 QWEN4_HC_SP=auto", "fast"),
+    ] {
+        let settings = of(family, more).unwrap_or_else(|why| panic!("{more}: {why:?}"));
+        assert_eq!(settings.mode, mode, "{family:?} {more}");
+    }
+    let normal = of(Family::Qwen4, &format!("GRAPH_POLICY=default {both_off}")).unwrap();
+    assert_eq!(normal.mode, "normal");
+    let safe = of(Family::Qwen4, &format!("GRAPH_POLICY=eager {both_off}")).unwrap();
+    assert_eq!(safe.mode, "safe");
+
+    for (family, more, named) in [
+        (Family::Qwen4, "GRAPH_POLICY=eager", "MODE=safe"),
+        (Family::Qwen4, "GRAPH_POLICY=default", "MODE=normal"),
+        (Family::Qwen4, both_off, "MODE=fast"),
+        (Family::Qwen4, "QWEN4_HC_SP=0", "MODE=fast"),
+        (
+            Family::Qwen4,
+            "MODE=normal QWEN4_SM75_TUNING=1",
+            "MODE=fast",
+        ),
+        (
+            Family::Qwen4,
+            "GRAPH_POLICY=full_and_piecewise",
+            "full_decode_only",
+        ),
+        (Family::Qwen4, "GRAPH_POLICY=or", "full_decode_only"),
+        (Family::Qwen4, "QWEN4_SM75_TUNING=yes", "auto, 0 or 1"),
+        (Family::Qwen4, "SAFETY_DIAGNOSTICS=1", "FP16 KV cache"),
+        (Family::Muse, "GRAPH_POLICY=piecewise", "no such graphs"),
+        (Family::Muse, "QWEN4_HC_SP=1", "only Qwen4"),
+        (Family::Muse, "QWEN4_SM75_TUNING=1", "only Qwen4"),
+    ] {
+        let problems = of(family, more).map(|s| s.mode).unwrap_err();
+        assert_eq!(problems.len(), 1, "{more}: {problems:?}");
+        assert!(problems[0].contains(named), "{more}: {problems:?}");
+    }
+
+    // The statistics in the log, under the new name and the old one.
+    for (more, quiet) in [
+        ("", true),
+        ("MODE=safe", false),
+        ("LIVE_METRICS=1", false),
+        ("LIVE_METRICS=0", true),
+        ("MODE=safe LIVE_METRICS=0", true),
+        ("DISABLE_LOG_STATS=0", false),
+        ("DISABLE_LOG_STATS=0 LIVE_METRICS=1", false),
+        ("DISABLE_LOG_STATS=1 LIVE_METRICS=0", true),
+    ] {
+        let args = of(Family::Qwen4, more).unwrap().server_args();
+        let given = args.iter().any(|arg| arg == "--disable-log-stats");
+        assert_eq!(given, quiet, "{more}");
+    }
+    let problems = of(Family::Qwen4, "DISABLE_LOG_STATS=1 LIVE_METRICS=1").unwrap_err();
+    assert!(problems[0].contains("opposite"), "{problems:?}");
+}
+
 /// Only Muse Glimmer has kernels that add up in FP16, and they are off.
 #[test]
 fn sums_in_fp16() {
-    let of = |family: Family, model: &str, draft: &str, more: &[&str]| {
-        let run = if family == Family::Muse {
-            MUSE_RUN
-        } else {
-            QWEN4_RUN
-        };
-        let sets: Value = serde_json::from_str(&read(run, "cards.json")).unwrap();
-        let dir = |name: &str| std::env::var(name).unwrap_or_else(|_| panic!("{name}"));
-        let (model, draft) = (dir(model), dir(draft));
-        let route = ROUTES.iter().find(|route| route.family == family).unwrap();
-        let args = ["--model-dir", &model, "--speculative-model", &draft];
-        let profile = ["--profile", route.profile];
-        let args = args.iter().chain(&profile).chain(more);
-        let options = Options::parse(args.map(|arg| (*arg).to_owned()), None).unwrap();
-        Settings::derive(&options, &repository(), &cards(&sets["2ti"]), None)
-    };
-    let muse = ["RUSTPORT_MODEL_DIR_MUSE", "RUSTPORT_MODEL_DIR_MUSE_DRAFT"];
-    let qwen4 = ["RUSTPORT_MODEL_DIR", "RUSTPORT_MODEL_DIR_DRAFT"];
     for (more, on) in [
         (&[][..], false),
         (&["--fp16-sums", "0"], false),
         (&["--fp16-sums"], true),
         (&["--set", "FP16_SUMS=1"], true),
     ] {
-        let settings = of(Family::Muse, muse[0], muse[1], more).unwrap();
+        let settings = of_family(Family::Muse, more).unwrap();
         let given = settings.server_args().iter().any(|a| a == "--fp16-sums");
         assert_eq!(given, on, "{more:?}");
         let line = format!("  {:<21} {}\n", "Sums in FP16:", u8::from(on));
         assert!(settings.summary().contains(&line), "{}", settings.summary());
     }
-    let settings = of(Family::Qwen4, qwen4[0], qwen4[1], &["--fp16-sums", "0"]).unwrap();
+    let settings = of_family(Family::Qwen4, &["--fp16-sums", "0"]).unwrap();
     assert!(!settings.summary().contains("Sums in FP16"));
-    let problems = of(Family::Qwen4, qwen4[0], qwen4[1], &["--fp16-sums"]).unwrap_err();
+    let problems = of_family(Family::Qwen4, &["--fp16-sums"]).unwrap_err();
     assert!(problems[0].contains("FP16_SUMS=1"), "{problems:?}");
 }
 
@@ -968,7 +1072,7 @@ fn profiles() {
     let of_qwen4 = Some(Family::Qwen4);
     for (dir, count, family) in [
         (golden, 76, of_qwen4),
-        (fork, 121, of_qwen4),
+        (fork, 127, of_qwen4),
         (own, 2, Some(Family::Muse)),
     ] {
         let mut files = Vec::new();

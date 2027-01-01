@@ -268,13 +268,6 @@ fn nothing_is_made_if_the_start_cannot_work() {
     let problem = "the image rustport:none is not there: rust/image/build.sh builds it";
     assert_eq!(no_image, failed(problem));
 
-    let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, settings.port)).unwrap();
-    let Err(End::Failed(problem)) = machine.start() else {
-        panic!("the port is taken");
-    };
-    assert!(problem.contains("another program may use it"), "{problem}");
-    drop(taken);
-
     // More than any machine has.
     let mut large = settings.clone();
     (large.table_in_ram, large.table_bytes) = (true, Some(1 << 60));
@@ -282,6 +275,14 @@ fn nothing_is_made_if_the_start_cannot_work() {
         panic!("the table does not fit");
     };
     assert!(problem.contains("PLE_PLACEMENT=ssd"), "{problem}");
+
+    // Last: a program another test starts at the same time can hold the port a
+    // little longer than this one.
+    let _taken = TcpListener::bind((Ipv4Addr::LOCALHOST, settings.port)).unwrap();
+    let Err(End::Failed(problem)) = machine.start() else {
+        panic!("the port is taken");
+    };
+    assert!(problem.contains("another program may use it"), "{problem}");
     assert!(!machine.has_container());
     assert!(!machine.top.join("logs").exists());
 }

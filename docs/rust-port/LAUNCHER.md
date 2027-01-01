@@ -109,6 +109,25 @@ For Muse the port differs from the reference on purpose in two places:
 - **Tool calling:** `ENABLE_AUTO_TOOL_CHOICE=1` alone takes the parser `muse_glimmer`. The reference takes `qwen3_xml`, which is not the format of this model.
 - **Without `QUANTIZATION`** the port reads the format from the checkpoint and runs the route. The reference then starts without the route's kernels.
 
+### The fields of v0.3.9
+
+In v0.3.9 a mode is a short name for a value of each of four fields, and a field that is given wins over the mode. `MODE` works in the port as before. Three of the fields are understood too, in the combinations the port has modes for:
+
+| `GRAPH_POLICY` | `QWEN4_SM75_TUNING`, `QWEN4_HC_SP` | Qwen4 | Muse |
+|---|---|---|---|
+| `auto`, `full_decode_only` | `auto` or `1`, both | `fast` | `fast` |
+| `default` | `0`, both | `normal` | `normal` |
+| `piecewise` | `0`, both | `normal` | refused |
+| `eager` | `0`, both | `safe` | `safe` |
+
+For Muse the two fields of Qwen4 play no part, and `1` is refused, as in the original. For Qwen4 the original also takes other combinations, for example `GRAPH_POLICY=eager` alone, which keeps the faster kernels. The port refuses them and names those it has.
+
+Three things differ from v0.3.9:
+
+- **`MODE=aggressive`** stays what it was up to v0.3.8. In v0.3.9 it is the same as `fast` for Qwen4, and an error for Muse. Together with one of the fields the port reads it as v0.3.9 does.
+- **`MODE=safe`** keeps the KV cache of the profile, and its drafts unless they are turned off. In v0.3.9 it also takes an FP16 KV cache and no drafts; that is `SAFETY_DIAGNOSTICS=1`, which the port does not have.
+- **Statistics in the log** are off without being told, in v0.3.9 on (`LIVE_METRICS`).
+
 ## Settings
 
 A test keeps these four lists the same as the program's table (`vllm-launcher/src/keys.rs`).
@@ -123,6 +142,9 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `PROFILE_FILE` | any other profile file; goes before `PROFILE` | none | option |
 | `PROFILE_DIR` | where the profiles are | `profiles/` and `rust/profiles/` in the repository, or `profiles/` next to the program or above it | option |
 | `MODE` | `fast`, `normal`, `aggressive`, `safe`; `stable` means `safe`, `speed` means `normal` | `fast` | option, profile |
+| `GRAPH_POLICY` | a field of v0.3.9, see [below](#the-fields-of-v039): `auto`, `full_decode_only`, `default`, `piecewise`, `eager` | as the mode has it | option, profile |
+| `QWEN4_SM75_TUNING` | the same, for Qwen4: `auto`, `1`, `0` | as the mode has it | option, profile |
+| `QWEN4_HC_SP` | the same, for Qwen4: `auto`, `1`, `0` | as the mode has it | option, profile |
 | `GPU_DEVICES` | two cards as `nvidia-smi` counts them, `0,1` | the first two 2080 Ti, else `CUDA_VISIBLE_DEVICES`, else `0,1` | option |
 | `CUDA_VISIBLE_DEVICES` | read only without `GPU_DEVICES` and without two 2080 Ti | none | option |
 | `TP_SIZE` | `2` | `2` | option |
@@ -159,6 +181,7 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `MAMBA_CACHE_MODE` | Qwen4: `align` with prefix caching; another value is refused | as the profile needs it | option |
 | `ENABLE_PROMPT_TOKENS_DETAILS` | cached tokens in the usage | `1` | option |
 | `DISABLE_LOG_STATS` | `1`: no lines with statistics in the log | `1`, in `safe` `0` | option |
+| `LIVE_METRICS` | the opposite, as v0.3.9 names it | `0`, in `safe` `1` | option, profile |
 | `DASHBOARD` | `0`: without the status page at `/dashboard`; not in the reference | `1` | option |
 | `NEW_KERNELS` | `all`, `none` or names with commas between them: GPU kernels of the port in the place of the original's ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md)). They are faster and round differently; `none` gives the original's answers bit for bit; not in the reference | `all` | option |
 | `FP16_SUMS` | Muse Glimmer with NVFP4 weights: `1` adds up in FP16 in its matrix products. Prompts are read in about three quarters of the time, a little less exactly ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md), section 7); not in the reference | `0` | option |
@@ -180,6 +203,8 @@ The server reads these from its environment. The launcher shows their names, not
 | `VLLM_ENFORCE_STRICT_TOOL_CALLING` | option |
 | `VLLM_API_KEY` | `--set` |
 | `VLLM_QWEN4_SM75_GDN_WARPS` | `--set` |
+| `VLLM_SM75_KV_SCALE_FILE` | `--set`; not in the mode `safe`. Scales for the FP8 KV cache of Qwen4, a path the server sees |
+| `VLLM_SM75_KV_SCALE_EXPECT_LAYERS` | `--set`; not in the mode `safe`. The number of layers that file has to have |
 | `VLLM_IMAGE_FETCH_TIMEOUT` | `--set` |
 | `VLLM_MEDIA_FETCH_MAX_RETRIES` | `--set` |
 | `VLLM_MEDIA_URL_ALLOW_REDIRECTS` | `--set` |
@@ -200,6 +225,7 @@ The port behaves like this anyway. The launcher accepts the value and refuses an
 | Setting | Value | Reason |
 |---|---|---|
 | `VLLM_KV_CACHE_LAYOUT` | `BLNHC` | the KV pages have this layout; those of Muse `BLHNC` |
+| `SAFETY_DIAGNOSTICS` | `0` | it needs an FP16 KV cache, which the port does not have; GRAPH_POLICY=eager or MODE=safe runs without graphs |
 | `ENABLE_YARN` | `0` | the port does not stretch the context |
 | `NO_ASYNC_SCHEDULING` | `0` | the port schedules as the asynchronous way does |
 | `QWEN4_LOOP` | `0` | the port does not have Looped Qwen4 |

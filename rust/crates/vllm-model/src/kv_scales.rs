@@ -85,6 +85,11 @@ impl KvScales {
         Ok(Self { layers })
     }
 
+    /// The number of layers the file names.
+    pub fn num_layers(&self) -> usize {
+        self.layers.len()
+    }
+
     /// The scales of decoder layer `l` of the text model.
     pub fn layer(&self, l: usize) -> Result<LayerScales> {
         let name = format!("language_model.model.layers.{l}.self_attn.attn");

@@ -84,6 +84,17 @@ const MODE: &str = "the mode decides this";
 pub const KEYS: &[Key] = &[
     // The profile's.
     key("MODE", Used).profile(),
+    // `RUNTIME_POLICY_FIELDS` of v0.3.9, which the modes stand for.
+    key(
+        "SAFETY_DIAGNOSTICS",
+        Only("0", "it needs an FP16 KV cache, which the port does not have; GRAPH_POLICY=eager or MODE=safe runs without graphs"),
+    )
+    .switch()
+    .profile(),
+    key("GRAPH_POLICY", Used).profile(),
+    key("QWEN4_SM75_TUNING", Used).profile(),
+    key("QWEN4_HC_SP", Used).profile(),
+    key("LIVE_METRICS", Used).switch().profile(),
     key("MODEL_FAMILY", Used).profile(),
     key("MODEL_VARIANT", Used).profile(),
     key("QUANTIZATION", Used).profile(),
@@ -291,6 +302,8 @@ pub const KEYS: &[Key] = &[
     // Read by the server.
     key("VLLM_API_KEY", Passed),
     key("VLLM_QWEN4_SM75_GDN_WARPS", Passed),
+    key("VLLM_SM75_KV_SCALE_FILE", Passed),
+    key("VLLM_SM75_KV_SCALE_EXPECT_LAYERS", Passed),
     key("VLLM_IMAGE_FETCH_TIMEOUT", Passed),
     key("VLLM_MEDIA_FETCH_MAX_RETRIES", Passed),
     key("VLLM_MEDIA_URL_ALLOW_REDIRECTS", Passed),
@@ -307,6 +320,11 @@ pub const KEYS: &[Key] = &[
 
 pub fn find(name: &str) -> Option<&'static Key> {
     KEYS.iter().find(|key| key.name == name)
+}
+
+/// Settings the reference's mode `safe` drops (`apply_safety_diagnostics`).
+pub fn dropped_by_safe(name: &str) -> bool {
+    name.starts_with("VLLM_SM75_KV_SCALE_")
 }
 
 /// The key of an option, `GPU_UTIL` for `--gpu-util`.
@@ -335,6 +353,6 @@ mod tests {
         assert!(of_flag("--GPU-UTIL").is_none());
         // Known, but with --set only, as in the reference.
         assert!(of_flag("--mtp-k").is_none());
-        assert_eq!(KEYS.iter().filter(|key| key.profile).count(), 24);
+        assert_eq!(KEYS.iter().filter(|key| key.profile).count(), 29);
     }
 }

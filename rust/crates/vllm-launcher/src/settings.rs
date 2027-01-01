@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::cards::{Card, Cards};
 use crate::checkpoint::{self, Checkpoint, Family};
-use crate::keys::{Rule, KEYS};
+use crate::keys::{self, Rule, KEYS};
 use crate::options::{on_or_off, Given, Options};
 use crate::profile;
 use crate::routes::{self, Release, Route, ROUTES};
@@ -312,7 +312,7 @@ impl Settings {
         let route = values.route(checkpoint.as_ref(), family);
         values.rules(family);
 
-        let mode = values.mode();
+        let mode = values.mode(family);
         let draft = values.draft(checkpoint.as_ref());
         values.mode_fits(mode, draft.is_some(), route);
         values.prefix_caching(route);
@@ -364,7 +364,7 @@ impl Settings {
                 s > 0
             });
         let prompt_tokens_details = values.on("ENABLE_PROMPT_TOKENS_DETAILS", true);
-        let disable_log_stats = values.on_exactly("DISABLE_LOG_STATS", mode != "safe");
+        let disable_log_stats = values.without_statistics(mode);
         let dashboard = values.on("DASHBOARD", true);
         let new_kernels = values.checked(
             "NEW_KERNELS",
@@ -402,7 +402,16 @@ impl Settings {
             let name = model_dir.as_deref()?.file_name()?;
             Some(name.to_string_lossy().into_owned())
         });
-        let environment = values.environment();
+        let mut environment = values.environment();
+        if mode == "safe" {
+            environment.retain(|(name, _)| {
+                let keep = !keys::dropped_by_safe(name);
+                if !keep {
+                    notes.push(format!("{name} is not used in the mode safe"));
+                }
+                keep
+            });
+        }
         let or = |text: String, default: &str| match text.as_str() {
             "" => default.to_owned(),
             _ => text,
@@ -733,9 +742,81 @@ impl Values<'_> {
         }
     }
 
+    /// `MODE`, or what the fields make of it that v0.3.9 has in its place
+    /// (`runtime_policy_apply_legacy_mode`): the mode stands for a value of
+    /// each, and one that is given wins. The port has the combinations of its
+    /// modes only.
+    fn mode(&mut self, family: Option<Family>) -> &'static str {
+        let mode = self.named_mode();
+        let fields = ["GRAPH_POLICY", "QWEN4_SM75_TUNING", "QWEN4_HC_SP"];
+        if fields.iter().all(|name| self.text(name).is_none()) {
+            return mode;
+        }
+        let before = self.problems.len();
+        let known = "auto, default, eager, piecewise or full_decode_only";
+        let graphs = self.checked("GRAPH_POLICY", known, |policy| {
+            matches!(
+                policy,
+                "auto" | "default" | "eager" | "piecewise" | "full_decode_only"
+            )
+        });
+        let kernels = ["QWEN4_SM75_TUNING", "QWEN4_HC_SP"]
+            .map(|name| self.checked(name, "auto, 0 or 1", |on| matches!(on, "auto" | "0" | "1")));
+        let is_muse = family == Some(Family::Muse);
+        for name in ["QWEN4_SM75_TUNING", "QWEN4_HC_SP"] {
+            if is_muse && self.text(name) == Some("1") {
+                self.problem(name, "only Qwen4 has this");
+            }
+        }
+        if self.problems.len() > before {
+            return mode;
+        }
+
+        let (its_graphs, its_kernels) = match mode {
+            "safe" => ("eager", "0"),
+            "normal" => ("default", "0"),
+            _ => ("auto", "auto"),
+        };
+        let or = |text: String, default: &str| match text.as_str() {
+            "" => default.to_owned(),
+            _ => text,
+        };
+        let graphs = or(graphs, its_graphs);
+        let [tuning, hc_sp] = kernels.map(|on| or(on, its_kernels));
+        // The original's command line for Muse is the same for all but two.
+        match (graphs.as_str(), is_muse, tuning != "0", hc_sp != "0") {
+            ("eager", true, ..) | ("eager", _, false, false) => "safe",
+            ("default", true, ..) | ("default" | "piecewise", false, false, false) => "normal",
+            ("auto" | "full_decode_only", true, ..)
+            | ("auto" | "full_decode_only", false, true, true) => "fast",
+            ("piecewise", true, ..) => {
+                self.problem("GRAPH_POLICY", "the port has no such graphs for this model");
+                mode
+            }
+            _ => {
+                self.problems.push(format!(
+                    "GRAPH_POLICY={graphs} QWEN4_SM75_TUNING={tuning} QWEN4_HC_SP={hc_sp}: the \
+                     port has auto or full_decode_only with both on (MODE=fast), default or \
+                     piecewise with both 0 (MODE=normal) and eager with both 0 (MODE=safe)"
+                ));
+                mode
+            }
+        }
+    }
+
+    /// `DISABLE_LOG_STATS`, or `LIVE_METRICS`, which v0.3.9 has in its place.
+    fn without_statistics(&mut self, mode: &str) -> bool {
+        let without = self.on_exactly("DISABLE_LOG_STATS", mode != "safe");
+        let live = self.on("LIVE_METRICS", !without);
+        if live == without && self.text("DISABLE_LOG_STATS").is_some() {
+            self.problem("LIVE_METRICS", "DISABLE_LOG_STATS says the opposite");
+        }
+        !live
+    }
+
     /// `normalize_mode`. The reference says that another value is wrong and
     /// goes on with it.
-    fn mode(&mut self) -> &'static str {
+    fn named_mode(&mut self) -> &'static str {
         let mode = match self.text("MODE") {
             None => "fast",
             Some("stable") => "safe",

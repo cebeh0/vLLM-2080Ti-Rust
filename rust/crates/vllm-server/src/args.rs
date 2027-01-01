@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use vllm_core::DraftMetricsLevel;
 use vllm_media::load::Settings;
 use vllm_model::ngram::NgramRows;
-use vllm_model::NewKernels;
+use vllm_model::{KvScales, NewKernels};
 use vllm_runner::rank::{RouteFiles, DFLASH_DRAFTS, KV_SCALES_VARIABLE};
 use vllm_runner::route::{Mode, PrefillPace, Route, MUSE};
 use vllm_text::parser::ParserConfig;
@@ -414,9 +414,7 @@ impl Given {
                 triton_aot: triton_aot.into(),
                 humming_aot,
                 new_kernels: self.new_kernels.unwrap_or(NewKernels::ALL),
-                kv_scales: env(KV_SCALES_VARIABLE)
-                    .filter(|file| !file.is_empty())
-                    .map(PathBuf::from),
+                kv_scales: kv_scales(&env)?,
             },
             devices,
             host: self.host,
@@ -517,6 +515,32 @@ impl SpecConfig {
             tp_size,
         })
     }
+}
+
+/// The number of layers the file of KV scales has to have, if it is set.
+const KV_SCALE_LAYERS: &str = "VLLM_SM75_KV_SCALE_EXPECT_LAYERS";
+
+/// `resolve_fp8_kv_scales`: the file of the KV cache's scales. Each rank reads
+/// it again; here only its number of layers is compared with the expected one.
+fn kv_scales(env: &impl Fn(&str) -> Option<String>) -> Result<Option<PathBuf>, String> {
+    let given = |name: &str| env(name).filter(|value| !value.is_empty());
+    let file = given(KV_SCALES_VARIABLE).map(PathBuf::from);
+    let Some(layers) = given(KV_SCALE_LAYERS) else {
+        return Ok(file);
+    };
+    let Some(path) = &file else {
+        return Err(format!("{KV_SCALE_LAYERS} needs {KV_SCALES_VARIABLE}"));
+    };
+    let layers: usize = number(KV_SCALE_LAYERS, &layers)?;
+    let found = KvScales::read(path).map_err(|e| e.to_string())?;
+    if found.num_layers() != layers {
+        return Err(format!(
+            "{KV_SCALE_LAYERS} is {layers}, but {} has {}",
+            path.display(),
+            found.num_layers()
+        ));
+    }
+    Ok(file)
 }
 
 /// `EngramConfig`: `disk_offload` goes before `cpu_offload`, which is on by
@@ -665,6 +689,26 @@ mod tests {
     }
 
     const DIRS: &str = "--route fp8kv4x --model /m --triton-aot /t --humming-aot /h";
+
+    #[test]
+    fn the_expected_layers_need_a_file_with_as_many() {
+        let given = |env: &[(&str, &str)]| parse(DIRS, env).map(|args| args.files.kv_scales);
+        assert_eq!(given(&[(KV_SCALE_LAYERS, "")]).unwrap(), None);
+        assert!(given(&[(KV_SCALE_LAYERS, "1")]).is_err());
+
+        let path = std::env::temp_dir().join(format!("kv-scales-{}.json", std::process::id()));
+        let layer = r#"{"a": {"k_scale": 0.5, "v_scale": 0.5}}"#;
+        let head =
+            r#""schema": "qwen4_fp8_kv_scales_v1", "kv_cache_dtype": "fp8", "expected_layers": 1"#;
+        std::fs::write(&path, format!("{{{head}, \"layers\": {layer}}}")).unwrap();
+        let file = path.to_str().unwrap();
+        let with = |layers| given(&[(KV_SCALES_VARIABLE, file), (KV_SCALE_LAYERS, layers)]);
+        assert_eq!(with("1").unwrap(), Some(path.clone()));
+        for wrong in ["2", "0", "one"] {
+            assert!(with(wrong).is_err(), "{wrong}");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn the_scales_of_the_kv_cache_come_from_the_originals_variable() {
