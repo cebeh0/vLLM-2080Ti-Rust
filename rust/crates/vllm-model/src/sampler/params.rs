@@ -21,6 +21,10 @@ use vllm_sys::{Error, Result};
 use vllm_text::pyjson::float_repr;
 use vllm_text::ClientError;
 
+use super::logit_bias::{
+    MAX_NUM_ALLOWED_TOKEN_IDS, MAX_NUM_LOGIT_BIAS_TOKENS, MAX_NUM_STOP_TOKEN_IDS,
+};
+
 /// Of the checks whose errors go to the client.
 type Checked<T> = std::result::Result<T, ClientError>;
 
@@ -353,6 +357,54 @@ impl SamplingParams {
             }
         }
         Ok(())
+    }
+
+    /// What the sampler has room for. The reference looks at these limits only
+    /// in its workers, after the request has been accepted, and the error
+    /// there ends the server. Here the request is refused, with the worker's
+    /// text. Needs the final stop tokens and the tokens of the bad words.
+    pub fn verify_sampler_limits(&self) -> Checked<()> {
+        let at_most = |name: &'static str, n: usize, max: usize, message: &str| {
+            if n <= max {
+                return Ok(());
+            }
+            let message = message
+                .replace("{n}", &n.to_string())
+                .replace("{max}", &max.to_string());
+            Err(ClientError::of(name, message).with_value(n))
+        };
+        at_most(
+            "allowed_token_ids",
+            self.allowed_token_ids.as_ref().map_or(0, Vec::len),
+            MAX_NUM_ALLOWED_TOKEN_IDS,
+            "Too many allowed token IDs: {n}. The max size is {max}.",
+        )?;
+        at_most(
+            "logit_bias",
+            self.logit_bias.len(),
+            MAX_NUM_LOGIT_BIAS_TOKENS,
+            "Too many logit bias tokens: {n}. The max size is {max}.",
+        )?;
+        if self.min_tokens > 0 {
+            at_most(
+                "stop_token_ids",
+                self.all_stop_token_ids.len(),
+                MAX_NUM_STOP_TOKEN_IDS,
+                "Too many stop tokens: {n}. The max size is {max}.",
+            )?;
+        }
+        at_most(
+            "bad_words",
+            self.bad_words_token_ids.len(),
+            MAX_NUM_BAD_WORDS,
+            "Too many bad words: {n}. The max number is {max}.",
+        )?;
+        at_most(
+            "bad_words",
+            self.bad_words_token_ids.iter().map(Vec::len).sum(),
+            MAX_BAD_WORDS_TOTAL_TOKENS,
+            "Too many total bad word tokens: {n}. The max is {max}.",
+        )
     }
 
     /// `update_from_generation_config(generation_config, eos_token_id)`:
@@ -949,6 +1001,63 @@ mod tests {
             ..SamplingParams::default()
         };
         assert!(infinite.to_json().is_err());
+    }
+
+    #[test]
+    fn what_the_sampler_has_no_room_for() {
+        let ids = |n: i64| (0..n).collect::<Vec<i64>>();
+        let refused = |p: SamplingParams| p.verify_sampler_limits().unwrap_err();
+        let allowed = |n| SamplingParams {
+            allowed_token_ids: Some(ids(n)),
+            ..Default::default()
+        };
+        assert_eq!(allowed(1024).verify_sampler_limits(), Ok(()));
+        let error = refused(allowed(1025));
+        assert_eq!(error.parameter, Some("allowed_token_ids"));
+        assert_eq!(
+            error.message,
+            "Too many allowed token IDs: 1025. The max size is 1024."
+        );
+        let biased = |n| SamplingParams {
+            logit_bias: ids(n).into_iter().map(|id| (id, 1.0)).collect(),
+            ..Default::default()
+        };
+        assert_eq!(biased(1024).verify_sampler_limits(), Ok(()));
+        assert_eq!(refused(biased(1025)).parameter, Some("logit_bias"));
+        // The eos counts, and only min_tokens needs the stop tokens.
+        let stops = |n, min_tokens| {
+            let mut p = SamplingParams {
+                stop_token_ids: ids(n),
+                min_tokens,
+                ..Default::default()
+            }
+            .finalize()
+            .unwrap();
+            let none = serde_json::json!({});
+            p.update_from_generation_config(&none, Some(500)).unwrap();
+            p
+        };
+        assert_eq!(stops(127, 1).verify_sampler_limits(), Ok(()));
+        assert_eq!(stops(128, 0).verify_sampler_limits(), Ok(()));
+        assert_eq!(
+            refused(stops(128, 1)).message,
+            "Too many stop tokens: 129. The max size is 128."
+        );
+        let words = |lens: &[i64]| {
+            let mut p = SamplingParams::default();
+            p.set_bad_words_token_ids(lens.iter().map(|&n| ids(n)).collect());
+            p
+        };
+        assert_eq!(words(&[1000, 24]).verify_sampler_limits(), Ok(()));
+        assert_eq!(words(&[1; 128]).verify_sampler_limits(), Ok(()));
+        assert_eq!(
+            refused(words(&[1000, 25])).message,
+            "Too many total bad word tokens: 1025. The max is 1024."
+        );
+        assert_eq!(
+            refused(words(&[1; 129])).message,
+            "Too many bad words: 129. The max number is 128."
+        );
     }
 
     #[test]
