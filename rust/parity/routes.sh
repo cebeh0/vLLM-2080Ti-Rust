@@ -72,7 +72,7 @@
 #   museint4 muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 #            (Phase 10), the port's own profile, too: the route muse with Meta's
 #            INT4 weights and their draft model. The original has INT4 profiles
-#            for 2 x 16 GB only.
+#            for 2 x 16 GB, and since v0.3.9 one for 2 x 22 GB with INT4 KV.
 #
 # Prefix caching: the routes of Phases 2 to 4 run their parity reference
 # without it (--set DISABLE_PREFIX_CACHING=1, PARITY_PREFIX_SETS), so their
