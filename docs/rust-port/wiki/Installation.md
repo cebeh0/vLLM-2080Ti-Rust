@@ -49,7 +49,7 @@ On other systems the setup installs nothing and says what to do. The instruction
 
 ## By hand
 
-The same steps one by one, for your own directories or a checkout you already have, are in the [quick start](../../../rust/README.md#quick-start), for Muse Glimmer with a [few steps more](../../../rust/README.md#muse-glimmer-15-30b).
+The same steps one by one, for your own directories or a checkout you already have, are in the [quick start](../../../rust/README.md#quick-start), for Muse Glimmer [with other files](../../../rust/README.md#muse-glimmer-15-30b).
 
 ## Updating
 

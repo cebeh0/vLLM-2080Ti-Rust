@@ -223,7 +223,7 @@ Every model takes the same way into the port. It is released when it gives the o
 | 6 | **Measure** | Speed, memory and start against the original on the same cards |
 | 7 | **Release** | Profile, kernels, launcher and documents |
 
-**Muse Glimmer 1.5 30B** has two profiles, both with an FP8 KV cache for one request of up to 1M tokens: one for NVFP4 weights, the setup's choice, and one for Meta's INT4 weights. Its kernels are built from a newer release of the original, so it needs [a few steps more](../rust/README.md#muse-glimmer-15-30b).
+**Muse Glimmer 1.5 30B** has two profiles, both with an FP8 KV cache for one request of up to 1M tokens: one for NVFP4 weights, the setup's choice, and one for Meta's INT4 weights. It is set up in the same steps as Qwen4, [with other files](../rust/README.md#muse-glimmer-15-30b).
 
 **New models** are meant to follow as they come out. The port checks itself against the original, so a model has to run there first.
 
