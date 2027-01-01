@@ -755,6 +755,14 @@ impl Url {
         })
     }
 
+    /// The name to look up: the client takes several dots at its end for one.
+    pub fn name(&self) -> String {
+        match self.host.strip_suffix("..") {
+            Some(host) => format!("{}.", host.trim_end_matches('.')),
+            None => self.host.clone(),
+        }
+    }
+
     /// `host_port_subcomponent`, the `Host` header.
     pub fn authority(&self) -> String {
         let host = self.host.trim_end_matches('.');

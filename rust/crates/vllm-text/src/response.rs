@@ -35,7 +35,9 @@ impl LogprobStyle {
     pub fn completion(logprobs: Option<i64>, all: bool, as_token_ids: bool) -> Self {
         Self {
             top: match logprobs {
-                Some(n) if n != -1 && !all => Some(usize::try_from(n + 1).unwrap_or(0)),
+                Some(n) if n != -1 && !all => {
+                    Some(usize::try_from(n.saturating_add(1)).unwrap_or(0))
+                }
                 _ => None,
             },
             as_token_ids,

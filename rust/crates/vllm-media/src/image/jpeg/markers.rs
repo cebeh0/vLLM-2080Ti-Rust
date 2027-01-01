@@ -357,14 +357,14 @@ impl Markers {
 
     /// `get_sof`
     fn frame(&mut self, marker: u8, p: &mut Parameters) -> Step<()> {
+        if self.frame.is_some() {
+            return Err(Stop::Broken);
+        }
         let length = usize::from(p.word()?);
         let _precision = p.byte()?;
         let (height, width) = (p.word()?.into(), p.word()?.into());
         let count = usize::from(p.byte()?);
-        if self.frame.is_some() || width == 0 || height == 0 || count == 0 {
-            return Err(Stop::Broken);
-        }
-        if length != 8 + 3 * count {
+        if width == 0 || height == 0 || count == 0 || length != 8 + 3 * count {
             return Err(Stop::Broken);
         }
         let mut components = Vec::with_capacity(count);
@@ -529,6 +529,23 @@ mod tests {
         assert_eq!(restart(b"\xff\xd6", 3), (Ok(()), 0, 2, 4));
         assert_eq!(restart(b"\xff\xd9", 3), (Ok(()), 0xd9, 2, 4));
         assert_eq!(restart(b"\xff\x02\xff", 3).0, Err(Stop::Suspended));
+    }
+
+    /// libjpeg-turbo refuses it at once, also if the file ends there.
+    #[test]
+    fn a_second_frame_is_an_error() {
+        let frame = b"\xff\xd8\xff\xc0\0\x0b\x08\0\x01\0\x01\x01\x01\x11\0";
+        for (rest, stop) in [
+            (&b""[..], Stop::Suspended),
+            (b"\xff", Stop::Suspended),
+            (b"\xff\xc0", Stop::Broken),
+            (b"\xff\xc9", Stop::Broken),
+            (b"\xff\xc4", Stop::Suspended),
+        ] {
+            let data = [frame, rest].concat();
+            let read = Markers::new().read(&mut source(&data));
+            assert_eq!(read.unwrap_err(), stop, "{rest:x?}");
+        }
     }
 
     #[test]

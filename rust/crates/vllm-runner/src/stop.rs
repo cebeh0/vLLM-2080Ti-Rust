@@ -45,7 +45,8 @@ pub fn stop_params(
         Some(r) => Some(RepetitionDetection {
             max_pattern_size: count("max_pattern_size", r.max_pattern_size)?,
             min_pattern_size: count("min_pattern_size", r.min_pattern_size)?,
-            min_count: count("min_count", r.min_count)?,
+            // Any number goes with a detection that is off; below 2 it is.
+            min_count: usize::try_from(r.min_count).unwrap_or(0),
         }),
     };
     Ok(StopParams {
@@ -92,6 +93,13 @@ mod tests {
         let mut req = Request::new("r", vec![1; prompt_len], stop, None, None, None);
         req.append_output_token_ids(outputs);
         check_stop(&req, 100)
+    }
+
+    #[test]
+    fn a_detection_that_is_off_takes_any_count() {
+        let mut p = params("{}");
+        p.repetition_detection = Some(Detection::new(0, 0, -1).unwrap());
+        assert_eq!(verdict(&p, 9, &[7; 12]), None);
     }
 
     #[test]

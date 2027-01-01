@@ -496,10 +496,13 @@ pub(crate) fn has_non_text_content(messages: Option<&Value>) -> bool {
                 let Value::Dict(part) = part else {
                     return false;
                 };
-                // A type that is no text does not get past the schema.
-                let kind = part.get_str("type");
-                MEDIA_KEYS.iter().any(|key| part.contains_key(key))
-                    || kind.is_some_and(|kind| !TEXT_PART_TYPES.contains(&kind))
+                let text = match part.get("type") {
+                    None => true,
+                    Some(Value::Str(kind)) => TEXT_PART_TYPES.contains(&kind.as_str()),
+                    // Some schemas let it pass.
+                    Some(_) => false,
+                };
+                !text || MEDIA_KEYS.iter().any(|key| part.contains_key(key))
             }),
             _ => false,
         };
@@ -825,5 +828,34 @@ fn prompt_list_length(body: &Dict) -> Checked {
             refuse("prompt_embeds", embeds.len())
         }
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vllm_text::pyjson::loads;
+
+    use super::*;
+
+    #[test]
+    fn content_that_is_no_text() {
+        let asked = |messages: &str| has_non_text_content(Some(&loads(messages).unwrap()));
+        for text in [
+            r#""image_url""#,
+            r#"[1, {"content": "image_url"}, {"reasoning": {"type": "text"}}]"#,
+            r#"[{"content": ["image_url", {}, {"type": "thinking"}, {"text": "a"}]}]"#,
+        ] {
+            assert!(!asked(text), "{text}");
+        }
+        for other in [
+            r#"[{"reasoning_content": {"type": "prompt_embeds"}}]"#,
+            r#"[{"content": [{"type": "image_url"}]}]"#,
+            r#"[{"content": [{"type": "text", "image_url": null}]}]"#,
+            // No name of a type, which messages of a tool may have.
+            r#"[{"content": [{"type": null, "text": "a"}]}]"#,
+            r#"[{"content": [{}, {"type": {"a": 1}, "text": "a"}]}]"#,
+        ] {
+            assert!(asked(other), "{other}");
+        }
     }
 }

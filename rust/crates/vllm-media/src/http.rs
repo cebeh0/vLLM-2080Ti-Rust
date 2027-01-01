@@ -192,7 +192,7 @@ impl Client {
                 "Cannot connect to host {host}:{port} ssl:default [{e}]"
             ))
         };
-        let stream = match connect(&url.host, url.port(), deadline) {
+        let stream = match connect(&url.name(), url.port(), deadline) {
             Ok(stream) => stream,
             Err(e) if e.kind() == ErrorKind::TimedOut => {
                 return Err(Error::Network(format!("Connection timeout to host {url}")));
