@@ -5,10 +5,10 @@
 //! The routes the port runs, with the parameters of their parity reference
 //! (`rust/parity/routes.sh`: the route's profile in mode `safe` without
 //! speculative decoding; that of Phases 2 to 4, `fp8kv`, also without prefix
-//! caching: `fp8kv1x` is the launcher's version). [`Route::in_mode`] makes them those of another mode. The
-//! values come from the profiles, from what the launcher and
-//! `tools/docker_runtime.sh` of the reference make of them, and from the
-//! reference's server logs.
+//! caching: `fp8kv1x` is the launcher's version). [`Route::in_mode`] makes
+//! them those of another mode. The values come from the profiles, from what
+//! the launcher and `tools/docker_runtime.sh` of the reference make of them,
+//! and from the reference's server logs.
 
 use vllm_model::ngram::NgramRows;
 use vllm_model::qsa::KvCacheDtype;
