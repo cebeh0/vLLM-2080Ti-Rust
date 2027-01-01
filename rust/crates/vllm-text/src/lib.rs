@@ -14,6 +14,8 @@
 //! come from a request keep Python's semantics ([`pyjson`]), because the
 //! reference prints them into the prompt with `json.dumps`.
 
+#![forbid(unsafe_code)]
+
 pub mod bad_words;
 pub mod chat;
 mod detokenizer;

@@ -4,6 +4,8 @@
 
 //! `rustport-launcher`: see [`vllm_launcher`].
 
+#![forbid(unsafe_code)]
+
 use std::io::{stdin, stdout, IsTerminal, StdinLock, Stdout};
 use std::path::PathBuf;
 use std::process::ExitCode;

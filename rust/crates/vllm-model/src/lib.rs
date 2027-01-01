@@ -9,6 +9,8 @@
 //! Qwen4-Exp (`vllm/models/qwen4_exp/nvidia` of the reference image) is here
 //! at the top, Muse Glimmer in [`muse`]; [`family`] tells them apart.
 
+#![forbid(unsafe_code)]
+
 pub mod config;
 pub mod cores;
 pub mod dcp;

@@ -39,6 +39,8 @@
 //! build with feature `sim-tp`: ranks that share a GPU exchange the TP
 //! group's tensors through the host, as the simulated reference does.
 
+#![forbid(unsafe_code)]
+
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};

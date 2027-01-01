@@ -7,6 +7,8 @@
 //! and `/metrics` (Phase 5, building block 10). The status page at
 //! `/dashboard` is an addition of the port.
 
+#![forbid(unsafe_code)]
+
 mod app;
 pub mod args;
 pub mod body;
