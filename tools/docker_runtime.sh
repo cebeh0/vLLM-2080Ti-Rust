@@ -2,10 +2,12 @@
 # Shared by build.sh and the host-side launcher.
 VLLM_DOCKER_COMMAND=${VLLM_DOCKER_COMMAND:-docker}
 if [[ "${VLLM_RUNTIME_BACKEND:-docker}" != docker ]]; then
-  printf 'This branch uses Docker. Use the 0.2.x release line for native builds.\n' >&2
+  printf 'This branch uses Docker. Use a tagged 0.2.x release for native builds.\n' >&2
   exit 1
 fi
 VLLM_DOCKER_IMAGE=${VLLM_DOCKER_IMAGE:-vllm-2080ti:${FORK_RELEASE}-vllm${DOCKER_VLLM_VERSION}}
+_DOCKER_RUNTIME_SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+DOCKER_RUNTIME_QWEN4_KV_SCALE_MANIFEST=${DOCKER_RUNTIME_QWEN4_KV_SCALE_MANIFEST:-"$_DOCKER_RUNTIME_SCRIPT_DIR/../docker/sm75/runtime/qwen4/kv_scales/manifest.json"}
 
 docker_sm75_features_enabled() {
   if declare -F sm75_features_enabled >/dev/null 2>&1; then
@@ -55,7 +57,8 @@ docker_runtime_options() {
     case "$var" in
       VLLM_USE_V2_MODEL_RUNNER|VLLM_SM75_SPEC_SYNC_MODE|VLLM_ALLOW_MAMBA_SPEC_FULL_CUDAGRAPH|VLLM_KV_CACHE_LAYOUT|VLLM_DOCKER_*|VLLM_RUNTIME_BACKEND) ;;
       VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC|VLLM_USE_BREAKABLE_CUDAGRAPH|\
-      VLLM_SM75_QSA_INDEXER_CUBLAS|VLLM_SM75_QSA_ATTN_CUDA|VLLM_QWEN4_SM75_GDN_WARPS)
+      VLLM_SM75_QSA_INDEXER_CUBLAS|VLLM_SM75_QSA_ATTN_CUDA|\
+      VLLM_SM75_QSA_INDEXER_DECODE_WMMA|VLLM_QWEN4_SM75_GDN_WARPS)
         DOCKER_RUNTIME_OPTIONS+=(--env "$var=${!var}") ;;
       VLLM_MUSE_INT4_FLASHINFER_STAGING_MIB|VLLM_NEMO_FLASHINFER_STAGING_MIB|VLLM_NEMO_INDEXER_PREFILL_MAX_TOKENS|VLLM_INKLING_PREFIX_TILE) ;;
       VLLM_*) DOCKER_RUNTIME_OPTIONS+=(--env "$var") ;;
@@ -71,6 +74,141 @@ docker_runtime_mount() {
   # Docker parses --mount as CSV, including paths with commas or quotes.
   local option="\"type=bind\",\"source=${source//\"/\"\"}\",\"target=${path//\"/\"\"}\""
   DOCKER_RUNTIME_OPTIONS+=(--mount "${option}${mode:+,$mode}")
+}
+
+docker_runtime_configure_qwen4_kv_calibration() {
+  local scale_file=${VLLM_SM75_KV_SCALE_FILE:-}
+  local calibrate_out=${VLLM_SM75_KV_CALIBRATE_OUT:-}
+  if [[ -n "$scale_file" && -n "$calibrate_out" ]]; then
+    echo "ERROR: VLLM_SM75_KV_SCALE_FILE and VLLM_SM75_KV_CALIBRATE_OUT are mutually exclusive; run calibration first, then serve with the generated scale file." >&2
+    return 1
+  fi
+  if [[ -n "$scale_file" ]]; then
+    if [[ "$scale_file" != /* ]]; then
+      echo "ERROR: VLLM_SM75_KV_SCALE_FILE must be an absolute host path, got '$scale_file'." >&2
+      return 1
+    fi
+    if [[ ! -f "$scale_file" ]]; then
+      echo "ERROR: VLLM_SM75_KV_SCALE_FILE='$scale_file' does not exist or is not a regular file." >&2
+      return 1
+    fi
+    # The launcher forwards the env var verbatim, so mount the exact host file
+    # read-only at the same path inside the container.
+    docker_runtime_mount "$scale_file" readonly || return 1
+  fi
+  if [[ -n "$calibrate_out" ]]; then
+    if [[ "$calibrate_out" != /* ]]; then
+      echo "ERROR: VLLM_SM75_KV_CALIBRATE_OUT must be an absolute host path, got '$calibrate_out'." >&2
+      return 1
+    fi
+    local calibrate_pp=${PP_SIZE:-1} calibrate_dp=${DP_SIZE:-1}
+    if [[ "$calibrate_pp" != 1 || "$calibrate_dp" != 1 ]]; then
+      echo "ERROR: VLLM_SM75_KV_CALIBRATE_OUT requires PP_SIZE=1 and DP_SIZE=1 (TP-global collection writes one rank-0 file); got DP=$calibrate_dp, PP=$calibrate_pp." >&2
+      return 1
+    fi
+    local calibrate_dir
+    calibrate_dir=$(dirname -- "$calibrate_out")
+    if [[ -z "$calibrate_dir" || "$calibrate_dir" == "/" ]]; then
+      echo "ERROR: VLLM_SM75_KV_CALIBRATE_OUT must be inside a dedicated directory (not '/')." >&2
+      return 1
+    fi
+    if [[ -e "$calibrate_out" && ! -f "$calibrate_out" ]]; then
+      echo "ERROR: VLLM_SM75_KV_CALIBRATE_OUT='$calibrate_out' exists and is not a regular file." >&2
+      return 1
+    fi
+    mkdir -p -- "$calibrate_dir" || return 1
+    # The collector writes atomically via tmp+rename, so mount the parent
+    # directory read-write rather than a single bind-mounted file.
+    docker_runtime_mount "$calibrate_dir" || return 1
+  fi
+  return 0
+}
+
+# Qwen4-family (Qwen4 and Qwen3.8-Flash-Next) FP8 KV routes default to the
+# bundled per-layer calibrated dequant scales for the selected checkpoint.
+# Scales depend on the checkpoint weights (not on the serving
+# route/topology/looped mode), so selection is by model config identity in the
+# bundled manifest; an explicit scale file or calibration run still wins, and
+# QWEN4_SM75_DEFAULT_KV_SCALES=0 opts out in the launcher.
+qwen4_sm75_default_kv_scale_file() {
+  # SM75 kernels/scales are suppressed in mainline compatibility mode.
+  docker_sm75_features_enabled || return 1
+  case "${MODEL_FAMILY:-}" in
+    qwen4_moe|qwen4) ;;
+    *) return 1 ;;
+  esac
+  case "${KV_CACHE_DTYPE:-}" in
+    fp8|fp8_e4m3) ;;
+    *) return 1 ;;
+  esac
+  [[ "${QWEN4_SM75_DEFAULT_KV_SCALES:-1}" != 0 ]] || return 1
+  if [[ -n "${VLLM_SM75_KV_SCALE_FILE:-}" || -n "${VLLM_SM75_KV_CALIBRATE_OUT:-}" ]]; then
+    return 1
+  fi
+  local model_dir=${MODEL_DIR:-}
+  [[ -n "$model_dir" && -r "$model_dir/config.json" ]] || return 1
+  [[ -r "${DOCKER_RUNTIME_QWEN4_KV_SCALE_MANIFEST:-}" ]] || return 1
+  python3 - "$DOCKER_RUNTIME_QWEN4_KV_SCALE_MANIFEST" "$model_dir/config.json" <<'PY_QWEN4_KV_SCALE'
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+manifest_path, config_path = sys.argv[1], sys.argv[2]
+try:
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    config_bytes = Path(config_path).read_bytes()
+    config = json.loads(config_bytes)
+except (OSError, ValueError):
+    raise SystemExit(1)
+if not isinstance(manifest, dict) or manifest.get("schema") != "qwen4_kv_scale_manifest_v1":
+    raise SystemExit(1)
+models = manifest.get("models")
+if not isinstance(models, list):
+    raise SystemExit(1)
+config_sha = hashlib.sha256(config_bytes).hexdigest()
+text_config = config.get("text_config") if isinstance(config, dict) else None
+if not isinstance(text_config, dict):
+    text_config = {}
+quant = config.get("quantization_config") if isinstance(config, dict) else None
+if not isinstance(quant, dict):
+    quant = text_config.get("quantization_config")
+if not isinstance(quant, dict):
+    quant = {}
+quant_method = quant.get("quant_method")
+quant_algo = quant.get("quant_algo")
+formats = set()
+if isinstance(quant.get("format"), str):
+    formats.add(quant["format"])
+groups = quant.get("config_groups")
+if isinstance(groups, dict):
+    for group in groups.values():
+        if isinstance(group, dict) and isinstance(group.get("format"), str):
+            formats.add(group["format"])
+model_basename = Path(config_path).parent.name
+for entry in models:
+    if not isinstance(entry, dict):
+        continue
+    name = entry.get("file")
+    if not isinstance(name, str) or not name or "/" in name or name.startswith("."):
+        continue
+    if entry.get("config_sha256") == config_sha:
+        print(f"/opt/qwen4-kv-scales/{name}")
+        raise SystemExit(0)
+    if entry.get("model_basename") != model_basename:
+        continue
+    if entry.get("quant_method") != quant_method:
+        continue
+    expected_algo = entry.get("quant_algo")
+    if expected_algo is not None and expected_algo != quant_algo:
+        continue
+    expected_formats = entry.get("formats") or []
+    if expected_formats and not set(expected_formats) & formats:
+        continue
+    print(f"/opt/qwen4-kv-scales/{name}")
+    raise SystemExit(0)
+raise SystemExit(1)
+PY_QWEN4_KV_SCALE
 }
 
 docker_resolved_kv_cache_layout() {
@@ -121,9 +259,11 @@ docker_resolved_kv_cache_layout() {
 }
 
 muse_fast_runtime_selected() {
+  # The weight variant is derived from the checkpoint; do not reject a Muse
+  # NVFP4 route merely because its quantization label is not modelopt_mixed.
   [[ "${MODEL_FAMILY:-}" == muse_glimmer &&
      "${TP_SIZE:-1}" == 2 && "${PP_SIZE:-1}" == 1 &&
-     "${MODEL_VARIANT:-}" == nvfp4 && "${QUANTIZATION:-}" == modelopt_mixed ]] || return 1
+     "${MODEL_VARIANT:-}" == nvfp4 ]] || return 1
   case "${KV_CACHE_DTYPE:-}" in
     fp8|nvfp4) return 0 ;;
     float16)
@@ -174,7 +314,7 @@ muse_nvfp4_parallel_supported() {
 
 muse_nvfp4_flashinfer_selected() {
   [[ "${MODEL_FAMILY:-}" == muse_glimmer && "${MODEL_VARIANT:-}" == nvfp4 &&
-     "${QUANTIZATION:-}" == modelopt_mixed && "${KV_CACHE_DTYPE:-}" == nvfp4 ]] &&
+     "${KV_CACHE_DTYPE:-}" == nvfp4 ]] &&
     muse_nvfp4_parallel_supported
 }
 
@@ -325,6 +465,14 @@ docker_server_options() {
       DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_SM75_QSA_ATTN_CUDA=$qsa_prefill_default")
     fi
   fi
+  if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == qwen4_moe ]] &&
+     [[ "${QWEN4_SM75_TUNING:-0}" == 1 ]] &&
+     [[ "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" == 1 ]] &&
+     [[ ! -v VLLM_SM75_QSA_INDEXER_DECODE_WMMA ]]; then
+    # Launcher Qwen4-specific opt-in; depends on SM75 tuning and explicit
+    # env/--set VLLM_* wins.
+    DOCKER_RUNTIME_OPTIONS+=(--env VLLM_SM75_QSA_INDEXER_DECODE_WMMA=1)
+  fi
   if docker_sm75_features_enabled && [[ "${MODEL_FAMILY:-}" == qwen4_moe && "$TP_SIZE" == 2 &&
         ! -v VLLM_SPARSE_INDEXER_MAX_LOGITS_MB ]]; then
     # Keep QSA's long-prefill scratch within the headroom of a 16 GiB GPU.
@@ -406,6 +554,11 @@ docker_server_options() {
       docker_runtime_mount "$file" readonly || return 1
     fi
   done
+  docker_runtime_configure_qwen4_kv_calibration || return 1
+  local qwen4_default_kv_scale=""
+  if qwen4_default_kv_scale=$(qwen4_sm75_default_kv_scale_file); then
+    DOCKER_RUNTIME_OPTIONS+=(--env "VLLM_SM75_KV_SCALE_FILE=$qwen4_default_kv_scale")
+  fi
   if [[ -n "${KV_DISK_CACHE_DIR:-}" ]]; then
     docker_runtime_mount "$KV_DISK_CACHE_DIR" || return 1
   fi

@@ -73,8 +73,22 @@ CONSOLE_ARGS=()
 #                            supported Qwen4 SM75 route).
 #   QWEN4_HC_SP=auto|0|1    (default auto: Qwen4 HyperConnection sequence
 #                            parallelism (--enable-hc-sp) on the validated
-#                            PP1 condition only; 1 also enables the
-#                            experimental TP2xPP2 condition; 0 disables).
+#                            PP1 condition only; 1 requires that PP1 route and
+#                            fails fast on PP>1 because the runtime rejects
+#                            --enable-hc-sp when PP!=1; 0 disables).
+#   QWEN4_QSA_INDEXER_DECODE_WMMA=0|1 (default 0: opt-in SM75 WMMA QSA decode
+#                            indexer; on a tuning-eligible route 1 automatically
+#                            enables QWEN4_SM75_TUNING=1, while ineligible routes
+#                            keep the Triton fallback; forwards
+#                            VLLM_SM75_QSA_INDEXER_DECODE_WMMA=1 for Qwen4 MoE
+#                            SM75 runs unless an explicit env/--set overrides
+#                            it; QWEN4_SM75_TUNING=0 automatically disables it).
+#   QWEN4_SM75_DEFAULT_KV_SCALES=0|1 (default 1: inject the bundled per-layer
+#                            calibrated FP8 KV scale file matching the Qwen4-
+#                            family checkpoint selected in MODEL_DIR; 0
+#                            disables the default injection and serves
+#                            uncalibrated FP8 KV unless an explicit scale file
+#                            is supplied).
 #   LIVE_METRICS=0|1         (default 1: engine stats enabled, exposes
 #                            Prometheus /metrics; 0 passes --disable-log-stats).
 # Legacy MODE (safe|normal|fast|aggressive, plus stable/speed aliases) is a
@@ -85,7 +99,7 @@ CONSOLE_ARGS=()
 CANONICAL_LAUNCH_MODES=(safe normal fast aggressive)
 GRAPH_POLICY_VALUES=(eager default auto piecewise full_decode_only full_and_piecewise)
 TRISTATE_VALUES=(auto 0 1)
-RUNTIME_POLICY_FIELDS=(SAFETY_DIAGNOSTICS GRAPH_POLICY QWEN4_SM75_TUNING QWEN4_HC_SP LIVE_METRICS)
+RUNTIME_POLICY_FIELDS=(SAFETY_DIAGNOSTICS GRAPH_POLICY QWEN4_SM75_TUNING QWEN4_HC_SP QWEN4_QSA_INDEXER_DECODE_WMMA QWEN4_SM75_DEFAULT_KV_SCALES LIVE_METRICS)
 # Keys derived from explicit policy fields (never persisted, never read from
 # inherited env as user intent; only CLI/--set overrides win).
 MODE_DERIVED_KEYS=(
@@ -1331,6 +1345,8 @@ ROUTE_PROFILE_KEYS=(
   QWEN4_HC_SP
   LIVE_METRICS
   QWEN4_SM75_TUNING
+  QWEN4_QSA_INDEXER_DECODE_WMMA
+  QWEN4_SM75_DEFAULT_KV_SCALES
   QWEN4_QSA_PREFILL
   EXPERIMENTAL
   MODEL_FAMILY
@@ -1378,6 +1394,8 @@ PROFILE_RESET_KEYS=(
   QWEN4_HC_SP
   LIVE_METRICS
   QWEN4_SM75_TUNING
+  QWEN4_QSA_INDEXER_DECODE_WMMA
+  QWEN4_SM75_DEFAULT_KV_SCALES
   QWEN4_QSA_PREFILL
   EXPERIMENTAL
   MODEL_FAMILY
@@ -1447,6 +1465,8 @@ NON_INTERACTIVE_CONFIG_KEYS=(
   QWEN4_HC_SP
   LIVE_METRICS
   QWEN4_SM75_TUNING
+  QWEN4_QSA_INDEXER_DECODE_WMMA
+  QWEN4_SM75_DEFAULT_KV_SCALES
   FORCE_SM75_FEATURES
   OPTIMIZATION_LEVEL
   PORT
@@ -1508,6 +1528,8 @@ NON_INTERACTIVE_BOOLEAN_KEYS=(
   ENABLE_YARN
   ENABLE_PROMPT_TOKENS_DETAILS
   DISABLE_PREFIX_CACHING
+  QWEN4_QSA_INDEXER_DECODE_WMMA
+  QWEN4_SM75_DEFAULT_KV_SCALES
   VLLM_ENFORCE_STRICT_TOOL_CALLING
   VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
   ENFORCE_EAGER
@@ -2240,9 +2262,64 @@ reset_route_profile_fields() {
   done
 }
 
+profile_key_supported_for_family() {
+  local key=$1
+  local family=$2
+  case "$key" in
+    MUSE_PARALLEL|MUSE_PP_LAYER_PARTITION)
+      [[ "$family" == muse_glimmer ]]
+      ;;
+    QWEN4_PARALLEL|QWEN4_PP_LAYER_PARTITION)
+      [[ "$family" == qwen4_moe ]]
+      ;;
+    QWEN4_*)
+      [[ "$family" == qwen4_moe || "$family" == qwen4 ]]
+      ;;
+    MUSE_*)
+      [[ "$family" == muse_glimmer ]]
+      ;;
+    NEMO_*)
+      [[ "$family" == nemochonk ]]
+      ;;
+    INKLING_*)
+      [[ "$family" == inkling2 ]]
+      ;;
+    GGUF_*)
+      [[ "$family" == qwen4 || "$family" == qwen4_moe || "$family" == deepseek_v41 ]]
+      ;;
+    DECODE_CONTEXT_PARALLEL_SIZE)
+      [[ "$family" == qwen4_moe ]]
+      ;;
+    VLLM_SM75_PREFER_HUMMING)
+      [[ "$family" == qwen4_moe || "$family" == qwen35 || "$family" == qwen35moe ]]
+      ;;
+    DEEPSEEK_MARLIN)
+      [[ "$family" == deepseek_v41 ]]
+      ;;
+    *)
+      return 0
+      ;;
+  esac
+}
+
+profile_reference_family() {
+  local file=$1
+  local family line key value
+  family=$(read_profile_value "$file" MODEL_FAMILY)
+  if [[ -z "$family" ]]; then
+    while IFS='=' read -r key value; do
+      if [[ "$key" == MODEL_FAMILY ]]; then
+        family=$value
+        break
+      fi
+    done < <(profile_path_metadata_hints "$file")
+  fi
+  printf '%s\n' "$family"
+}
+
 profile_key_is_allowed() {
   case "$1" in
-    MODE|SAFETY_DIAGNOSTICS|GRAPH_POLICY|QWEN4_HC_SP|LIVE_METRICS|QWEN4_SM75_TUNING|QWEN4_QSA_PREFILL|EXPERIMENTAL|MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION|KV_CACHE_DTYPE|KV_CACHE_MIB|MUSE_PARALLEL|MUSE_PP_LAYER_PARTITION|QWEN4_PARALLEL|QWEN4_PP_LAYER_PARTITION|NEMO_KV_GPU_MIB|NEMO_PARALLEL|NEMO_PP_LAYER_PARTITION|VLLM_KV_CACHE_LAYOUT|VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS|DECODE_CONTEXT_PARALLEL_SIZE|NCCL_P2P_LEVEL|ENABLE_YARN|MAX_MODEL_LEN|GPU_UTIL|NEMO_FLASHINFER_STAGING_MIB|NEMO_INDEXER_PREFILL_MAX_TOKENS|INKLING_PREFIX_TILE|\
+    MODE|SAFETY_DIAGNOSTICS|GRAPH_POLICY|QWEN4_HC_SP|LIVE_METRICS|QWEN4_SM75_TUNING|QWEN4_QSA_INDEXER_DECODE_WMMA|QWEN4_SM75_DEFAULT_KV_SCALES|QWEN4_QSA_PREFILL|EXPERIMENTAL|MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION|KV_CACHE_DTYPE|KV_CACHE_MIB|MUSE_PARALLEL|MUSE_PP_LAYER_PARTITION|QWEN4_PARALLEL|QWEN4_PP_LAYER_PARTITION|NEMO_KV_GPU_MIB|NEMO_PARALLEL|NEMO_PP_LAYER_PARTITION|VLLM_KV_CACHE_LAYOUT|VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS|DECODE_CONTEXT_PARALLEL_SIZE|NCCL_P2P_LEVEL|ENABLE_YARN|MAX_MODEL_LEN|GPU_UTIL|NEMO_FLASHINFER_STAGING_MIB|NEMO_INDEXER_PREFILL_MAX_TOKENS|INKLING_PREFIX_TILE|\
 MAX_BATCHED_TOKENS|MAX_NUM_SEQS|LONG_PREFILL_TOKEN_THRESHOLD|NO_ASYNC_SCHEDULING|\
 SPECULATIVE_METHOD|SPECULATIVE_MODEL|SPECULATIVE_TOKENS|SPECULATIVE_DRAFT_SAMPLE_METHOD|MESSAGE_TYPE|MM_PROCESSOR_KWARGS|SKIP_MM_PROFILING|QWEN4_LOOP|QWEN4_MOE_TOP_K|QWEN4_MOE_NORM_CALIBRATION|VLLM_SM75_WINT8_LINEAR)
       return 0
@@ -2388,7 +2465,18 @@ apply_profile_overrides() {
   validate_profile_keys_for_launcher "$file" || return 1
 
   local key value profile_mode profile_mode_value
+  local previous_family=${MODEL_FAMILY:-}
+  local target_family="" profile_family="" detected_target_family=""
   reset_route_profile_fields
+  target_family=${MODEL_FAMILY:-$previous_family}
+  if ! config_key_has_override MODEL_FAMILY && [[ -n "${MODEL_DIR:-}" && -d "$MODEL_DIR" ]]; then
+    detected_target_family=$(guess_model_family "$MODEL_DIR")
+    if [[ -n "$detected_target_family" && "$detected_target_family" != qwen ]]; then
+      target_family=$detected_target_family
+    fi
+  fi
+  [[ "$target_family" == qwen ]] && target_family=""
+  profile_family=$(profile_reference_family "$file")
   profile_mode=$(read_profile_value "$file" MODE)
   if [[ -n "$profile_mode" ]]; then
     profile_mode_value=$(normalize_mode_value "$profile_mode") || {
@@ -2418,6 +2506,18 @@ apply_profile_overrides() {
     [[ -n "$key" ]] || continue
     [[ "$key" == MODE ]] && continue
     config_key_has_override "$key" && continue
+    if [[ -n "$target_family" && -n "$profile_family" && "$target_family" != "$profile_family" ]]; then
+      case "$key" in
+        MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION)
+          # A cross-family profile is a context reference only; it must not
+          # replace the selected checkpoint's model metadata.
+          continue
+          ;;
+      esac
+      if ! profile_key_supported_for_family "$key" "$target_family"; then
+        continue
+      fi
+    fi
     value=$(read_profile_value "$file" "$key")
     if [[ "$key" == GPU_UTIL ]]; then
       value=$(docker_profile_gpu_util "$file" "$value")
@@ -2440,6 +2540,16 @@ apply_profile_overrides() {
     export MODE
     runtime_policy_apply_legacy_mode "$PROFILE_MODE_LEGACY_VALUE" "profile $file" || return 1
     PROFILE_MODE_APPLIED=1
+  fi
+  # Profiles no longer need to carry checkpoint metadata. Fill missing legacy
+  # fields from the profile path as a fallback, then let the selected MODEL_DIR
+  # metadata take precedence (explicit CLI/env overrides still win).
+  if [[ -z "$target_family" || -z "$profile_family" || "$target_family" == "$profile_family" ]]; then
+    apply_profile_path_metadata_hints "$file"
+  fi
+  if [[ -z "${MODEL_FAMILY:-}" && -n "$target_family" ]]; then
+    MODEL_FAMILY=$target_family
+    export MODEL_FAMILY
   fi
 }
 
@@ -2822,12 +2932,8 @@ is_qwen4_t10_dcp2_static_kv_profile() {
   [[ "${QWEN4_SM75_TUNING_RESOLVED:-0}" == 1 &&
      "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 2 && -z "${KV_DISK_CACHE_DIR:-}" ]] || return 1
   profile_file=$(resolve_profile_file) || return 1
-  if [[ "${QUANTIZATION:-}" == fp8 ]]; then
-    [[ "$profile_file" == "$PROFILE_DIR"/qwen4-35b-a3b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-@(1x850K|2x360K|3x200K)-text-image.env ]]
-  else
-    [[ "${QUANTIZATION:-}" == modelopt_mixed &&
-       "$profile_file" == "$PROFILE_DIR"/qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-4x262K-text-image.env ]]
-  fi
+  [[ "$profile_file" == "$PROFILE_DIR"/qwen4-35b-a3b/fp8_w8a16/4x16G/tp4/dflash2-fp8kv-@(1x850K|2x360K|3x200K)-text-image.env ||
+     "$profile_file" == "$PROFILE_DIR"/qwen4-35b-a3b/nvfp4_w4a16/4x16G/tp4/dflash2-fp8kv-4x262K-text-image.env ]]
 }
 
 is_docker_tp4_t10_qwen_profile() {
@@ -3085,6 +3191,8 @@ save_manager_state() {
     printf 'QWEN4_HC_SP=%q\n' "${QWEN4_HC_SP:-auto}"
     printf 'LIVE_METRICS=%q\n' "${LIVE_METRICS:-1}"
     printf 'QWEN4_SM75_TUNING=%q\n' "${QWEN4_SM75_TUNING:-auto}"
+    printf 'QWEN4_QSA_INDEXER_DECODE_WMMA=%q\n' "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}"
+    printf 'QWEN4_SM75_DEFAULT_KV_SCALES=%q\n' "${QWEN4_SM75_DEFAULT_KV_SCALES:-1}"
     printf 'FORCE_SM75_FEATURES=%q\n' "${FORCE_SM75_FEATURES:-0}"
     printf 'PORT=%q\n' "${PORT:-8000}"
     printf 'SERVICE_SCOPE=%q\n' "${SERVICE_SCOPE:-local}"
@@ -3144,36 +3252,10 @@ list_profiles() {
 }
 
 list_profiles_for_model() {
-  local family=$1
-  local quantization=${2:-}
-  local profile profile_file profile_family profile_variant profile_quantization
-
-  while IFS= read -r profile; do
-    [[ -n "$profile" ]] || continue
-    profile_file="$PROFILE_DIR/$profile"
-    profile_family=$(read_profile_value "$profile_file" MODEL_FAMILY)
-    profile_variant=$(read_profile_value "$profile_file" MODEL_VARIANT)
-
-    if ! model_families_match "$family" "$profile_family"; then
-      continue
-    fi
-
-    if [[ "$family" == qwen* && "$quantization" == fp8 && "$profile_variant" != fp8 ]]; then
-      continue
-    fi
-    if [[ "$family" == qwen* && -n "$quantization" && "$quantization" != fp8 && "$profile_variant" == fp8 ]]; then
-      continue
-    fi
-    if [[ "$family" == qwen4_moe && "$profile_family" == qwen4_moe && -n "$quantization" ]]; then
-      profile_quantization=$(read_profile_value "$profile_file" QUANTIZATION)
-      if [[ "$quantization" != "$profile_quantization" &&
-            ( "$quantization" == compressed-tensors || "$profile_quantization" == compressed-tensors ) ]]; then
-        continue
-      fi
-    fi
-
-    printf '%s\n' "$profile"
-  done < <(list_profiles)
+  # Profiles are context/route references, not a model-metadata allowlist. Show
+  # every profile so an operator can reuse any context budget that fits; the
+  # launcher derives actual model family/quantization from MODEL_DIR at launch.
+  list_profiles
 }
 
 model_families_match() {
@@ -4681,6 +4763,7 @@ apply_non_sm75_compat_gate() {
     "${ROUTE_PROFILE_KEYS[@]}" "${NON_INTERACTIVE_CONFIG_KEYS[@]}"
     "${INSTANCE_PRESET_EXTRA_KEYS[@]}"
     VLLM_SM75_QSA_INDEXER_CUBLAS VLLM_SM75_QSA_ATTN_CUDA
+    VLLM_SM75_QSA_INDEXER_DECODE_WMMA
     VLLM_SM75_QSA_GDN_WARPS VLLM_QWEN4_SM75_GDN_WARPS
     VLLM_SM75_SPEC_SYNC_MODE
   )
@@ -4794,11 +4877,10 @@ select_model_path() {
   printf '%s\n' "$selected"
 }
 
-qwen4_fp8_mtp_draft() {
+qwen4_mtp_draft() {
   local draft=$1
   [[ -r "$draft/config.json" ]] || return 1
-  [[ "$(model_family_from_config "$draft" 2>/dev/null)" == qwen4_moe &&
-     "$(MODEL_FAMILY=qwen4_moe guess_quantization "$draft" 2>/dev/null)" == fp8 ]] || return 1
+  [[ "$(model_family_from_config "$draft" 2>/dev/null)" == qwen4_moe ]] || return 1
 
   python3 - "$draft/config.json" <<'PY_MTP'
 import json
@@ -5666,16 +5748,27 @@ Notes:
         topology/quantization/KV conditions match; 1 requires a supported
         route and fails fast otherwise; 0 disables).
       QWEN4_HC_SP=auto|0|1 (default auto: --enable-hc-sp on the validated Qwen4
-        PP1 route only; TP2xPP2 is off by default; 1 also enables the
-        experimental TP2xPP2 path with a warning; 0 disables).
+        PP1 route only; TP2xPP2 and other PP>1 routes stay off; 1 requires a
+        validated PP1 route and fails fast on PP>1 because the runtime rejects
+        --enable-hc-sp when PP!=1; 0 disables).
+      QWEN4_QSA_INDEXER_DECODE_WMMA=0|1 (default 0: opt-in SM75 WMMA QSA
+        decode indexer; on a tuning-eligible route 1 automatically enables
+        QWEN4_SM75_TUNING=1, while ineligible routes keep the Triton fallback;
+        forwards VLLM_SM75_QSA_INDEXER_DECODE_WMMA=1 unless an explicit
+        env/--set overrides it; QWEN4_SM75_TUNING=0 automatically disables it).
+      QWEN4_SM75_DEFAULT_KV_SCALES=0|1 (default 1: inject the bundled
+        calibrated FP8 KV scale file matching the selected Qwen4-family
+        checkpoint; 0 disables the bundled default and serves uncalibrated
+        FP8 KV unless VLLM_SM75_KV_SCALE_FILE is set explicitly).
   - Legacy MODE presets (deprecated, warned about; explicit fields win):
       safe -> SAFETY_DIAGNOSTICS=1; normal -> GRAPH_POLICY=default,
       QWEN4_SM75_TUNING=0, QWEN4_HC_SP=0; fast -> GRAPH_POLICY=auto,
       QWEN4_SM75_TUNING=auto, QWEN4_HC_SP=auto; aggressive -> GRAPH_POLICY=auto,
       QWEN4_SM75_TUNING=auto, QWEN4_HC_SP=1. VLLM_AGGRESSIVE_ALLOWLIST was
       removed (error if present).
-  - Host memory gate: startup requires MemAvailable >= VLLM_MIN_MEM_AVAILABLE_GIB
-    (default 60 GiB for concurrent 2xT10 services; set 0 to disable).
+  - Host memory warning: startup warns but never blocks when MemAvailable is
+    below 16 GiB. VLLM_MIN_MEM_AVAILABLE_GIB overrides the warning threshold
+    (deprecated as a gate; set 0 to silence the warning).
   - Local + LAN enables browser CORS and Private Network Access by default.
     In Advanced options, set API allowed origins to [] to disable cross-origin
     access or a JSON list to restrict allowed sites. Empty uses the scope default.
@@ -6183,9 +6276,18 @@ save_current_profile_menu() {
   write_profile_entry "$target_file.tmp" QWEN4_HC_SP "${QWEN4_HC_SP:-auto}"
   write_profile_entry "$target_file.tmp" LIVE_METRICS "${LIVE_METRICS:-1}"
   write_profile_entry "$target_file.tmp" QWEN4_SM75_TUNING "${QWEN4_SM75_TUNING:-auto}"
-  write_profile_entry "$target_file.tmp" MODEL_FAMILY "${MODEL_FAMILY:-}"
-  write_profile_entry "$target_file.tmp" MODEL_VARIANT "${MODEL_VARIANT:-}"
-  write_profile_entry "$target_file.tmp" QUANTIZATION "${QUANTIZATION:-}"
+  write_profile_entry "$target_file.tmp" QWEN4_QSA_INDEXER_DECODE_WMMA "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}"
+  write_profile_entry "$target_file.tmp" QWEN4_SM75_DEFAULT_KV_SCALES "${QWEN4_SM75_DEFAULT_KV_SCALES:-1}"
+  if config_key_has_override MODEL_FAMILY && [[ -n "${MODEL_FAMILY:-}" ]]; then
+    write_profile_entry "$target_file.tmp" MODEL_FAMILY "$MODEL_FAMILY"
+  fi
+  if config_key_has_override MODEL_VARIANT && [[ -n "${MODEL_VARIANT:-}" ]]; then
+    write_profile_entry "$target_file.tmp" MODEL_VARIANT "$MODEL_VARIANT"
+  fi
+  if { config_key_has_override QUANTIZATION || [[ "${QUANTIZATION_USER_SELECTED:-0}" == 1 ]]; } &&
+     [[ -n "${QUANTIZATION:-}" ]]; then
+    write_profile_entry "$target_file.tmp" QUANTIZATION "$QUANTIZATION"
+  fi
   write_profile_entry "$target_file.tmp" KV_CACHE_MIB "${KV_CACHE_MIB:-}"
   write_profile_entry "$target_file.tmp" MUSE_PARALLEL "${MUSE_PARALLEL:-}"
   write_profile_entry "$target_file.tmp" MUSE_PP_LAYER_PARTITION "${MUSE_PP_LAYER_PARTITION:-}"
@@ -7055,11 +7157,15 @@ runtime_parameter_menu() {
     if [[ "${MODEL_FAMILY:-}" == qwen4 || "${MODEL_FAMILY:-}" == qwen4_moe ]]; then
       choices=("PLE placement: $(requested_ple_placement)" "${choices[@]}")
     fi
+    if [[ "${MODEL_FAMILY:-}" == qwen4 ]]; then
+      choices+=("Qwen4 calibrated FP8 KV scales: $(ui_policy_qwen4_kvscale_label)")
+    fi
     if [[ "${MODEL_FAMILY:-}" == qwen4_moe ]]; then
       choices=("Qwen4 routed experts: $(current_qwen4_moe_label)"
         "Looped Qwen4: ${QWEN4_LOOP:-0}"
         "Qwen4 SM75 tuned kernels: $(ui_policy_qwen4_tuning_label)"
-        "Qwen4 HC-SP: $(ui_policy_qwen4_hcsp_label)" "${choices[@]}")
+        "Qwen4 HC-SP: $(ui_policy_qwen4_hcsp_label)"
+        "Qwen4 WMMA decode indexer: $(ui_policy_qwen4_wmma_label)" "${choices[@]}")
     fi
     selected=$(menu_select "Runtime parameter" "Return" "${choices[@]}") || return 0
     case "$selected" in
@@ -7180,8 +7286,15 @@ runtime_parameter_menu() {
       "Live metrics"*)
         select_runtime_policy_menu || true
         ;;
-      "Qwen4 SM75 tuned kernels:"*|"Qwen4 HC-SP:"*)
+      "Qwen4 SM75 tuned kernels:"*|"Qwen4 HC-SP:"*|\
+      "Qwen4 WMMA decode indexer:"*)
         select_qwen4_runtime_menu || true
+        ;;
+      "Qwen4 calibrated FP8 KV scales:"*)
+        local answer
+        answer=$(prompt_segmented "Qwen4 calibrated FP8 KV scales (bundled defaults for matching checkpoints)" "$(ui_policy_qwen4_kvscale_value)" 1 0) || continue
+        QWEN4_SM75_DEFAULT_KV_SCALES=$answer
+        save_manager_state
         ;;
       "Advanced options")
         advanced_parameter_menu || continue
@@ -7208,8 +7321,12 @@ ui_policy_safety_value() { case "${SAFETY_DIAGNOSTICS:-0}" in 1) printf '1\n' ;;
 ui_policy_live_value() { case "${LIVE_METRICS:-1}" in 1) printf '1\n' ;; *) printf '0\n' ;; esac; }
 ui_policy_qwen4_tuning_value() { case "${QWEN4_SM75_TUNING:-auto}" in 1) printf '1\n' ;; 0) printf '0\n' ;; *) printf 'auto\n' ;; esac; }
 ui_policy_qwen4_hcsp_value() { case "${QWEN4_HC_SP:-auto}" in 1) printf '1\n' ;; 0) printf '0\n' ;; *) printf 'auto\n' ;; esac; }
+ui_policy_qwen4_wmma_value() { case "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" in 1) printf '1\n' ;; *) printf '0\n' ;; esac; }
 ui_policy_qwen4_tuning_label() { ui_policy_tri_label "${QWEN4_SM75_TUNING:-auto}"; }
 ui_policy_qwen4_hcsp_label() { ui_policy_tri_label "${QWEN4_HC_SP:-auto}"; }
+ui_policy_qwen4_wmma_label() { ui_policy_bool_label "$(ui_policy_qwen4_wmma_value)"; }
+ui_policy_qwen4_kvscale_value() { case "${QWEN4_SM75_DEFAULT_KV_SCALES:-1}" in 0) printf '0\n' ;; *) printf '1\n' ;; esac; }
+ui_policy_qwen4_kvscale_label() { ui_policy_bool_label "$(ui_policy_qwen4_kvscale_value)"; }
 
 # Legacy state/profile value normalize (also keeps state readable).
 ui_policy_graph_value() { case "${1:-auto}" in auto|eager|default|piecewise|full_decode_only|full_and_piecewise) printf '%s\n' "$1" ;; *) return 1 ;; esac; }
@@ -7256,32 +7373,63 @@ select_qwen4_runtime_menu() {
     choice=$(menu_select "Qwen4 runtime options" "Return" \
       "Qwen4 SM75 tuned kernels: $(ui_policy_qwen4_tuning_label)" \
       "Qwen4 HC-SP: $(ui_policy_qwen4_hcsp_label)" \
+      "Qwen4 WMMA decode indexer: $(ui_policy_qwen4_wmma_label)" \
+      "Qwen4 calibrated FP8 KV scales: $(ui_policy_qwen4_kvscale_label)" \
       "Return") || return 0
     case "$choice" in
       "Qwen4 SM75 tuned kernels:"*)
         local answer
-        answer=$(prompt_segmented "Qwen4 SM75 tuned kernels (Qwen4+SM75 only)" "$(ui_policy_qwen4_tuning_value)" auto 0 1) || continue
+        answer=$(prompt_segmented "Qwen4 SM75 tuned kernels (Qwen4+SM75 only; 0 also disables the WMMA decode indexer)" "$(ui_policy_qwen4_tuning_value)" auto 0 1) || continue
         case "$answer" in
           1) QWEN4_SM75_TUNING=1 ;;
-          0) QWEN4_SM75_TUNING=0 ;;
-          *) QWEN4_SM75_TUNING=auto ;;
+          0)
+            QWEN4_SM75_TUNING=0
+            if [[ "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" == 1 ]]; then
+              QWEN4_QSA_INDEXER_DECODE_WMMA=0
+              echo "QWEN4_SM75_TUNING=0 disables QWEN4_QSA_INDEXER_DECODE_WMMA." >&2
+            fi
+            ;;
+          *)
+            QWEN4_SM75_TUNING=auto
+            ;;
         esac
         save_manager_state
         ;;
       "Qwen4 HC-SP:"*)
         local answer
-        answer=$(prompt_segmented "Qwen4 HC-SP (PP1 only; TP2xPP2 on is experimental)" "$(ui_policy_qwen4_hcsp_value)" auto 0 1) || continue
+        answer=$(prompt_segmented "Qwen4 HC-SP (PP1 only; PP>1 is rejected)" "$(ui_policy_qwen4_hcsp_value)" auto 0 1) || continue
         case "$answer" in
           1)
             QWEN4_HC_SP=1
             if [[ "${PP_SIZE:-1}" != 1 || "${QWEN4_PARALLEL:-}" == tp2pp2 ]]; then
-              echo "WARNING: Qwen4 HC-SP is PP1-only; enabling it on TP2xPP2 keeps the old experimental path and is not validated." >&2
+              echo "WARNING: Qwen4 HC-SP is PP1-only; PP>1 routes fail fast at launch." >&2
               pause_enter
             fi
             ;;
           0) QWEN4_HC_SP=0 ;;
           *) QWEN4_HC_SP=auto ;;
         esac
+        save_manager_state
+        ;;
+      "Qwen4 WMMA decode indexer:"*)
+        local answer previous_tuning=${QWEN4_SM75_TUNING:-auto}
+        answer=$(prompt_segmented "Qwen4 WMMA QSA decode indexer (opt-in; enabling also enables Qwen4 SM75 tuning)" "$(ui_policy_qwen4_wmma_value)" 0 1) || continue
+        QWEN4_QSA_INDEXER_DECODE_WMMA=$answer
+        if [[ "$answer" == 1 && "$previous_tuning" != 1 ]]; then
+          qwen4_sm75_route_eligibility || true
+          if [[ "${QWEN4_SM75_TUNING_ELIGIBLE:-0}" == 1 ]]; then
+            QWEN4_SM75_TUNING=1
+            echo "Qwen4 WMMA decode indexer requires Qwen4 SM75 tuning; enabled QWEN4_SM75_TUNING=1." >&2
+          else
+            echo "Qwen4 route is not SM75-tuning eligible; WMMA decode indexer will use the Triton fallback." >&2
+          fi
+        fi
+        save_manager_state
+        ;;
+      "Qwen4 calibrated FP8 KV scales:"*)
+        local answer
+        answer=$(prompt_segmented "Qwen4 calibrated FP8 KV scales (bundled defaults for matching checkpoints)" "$(ui_policy_qwen4_kvscale_value)" 1 0) || continue
+        QWEN4_SM75_DEFAULT_KV_SCALES=$answer
         save_manager_state
         ;;
       Return) return 0 ;;
@@ -7839,175 +7987,185 @@ stop_service() {
 }
 
 model_family_from_config() {
-  local config_file=${1%/}/config.json
-  [[ -f "$config_file" ]] || return 1
-
-  python3 - "$config_file" "${1%/}" <<'PY'
-import json
-import re
-import sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as config_stream:
-        config = json.load(config_stream)
-except (OSError, json.JSONDecodeError):
-    raise SystemExit(1)
-
-text_config = config.get("text_config")
-if not isinstance(text_config, dict):
-    text_config = {}
-identifiers = [config.get("model_type", ""), text_config.get("model_type", "")]
-identifiers.extend(config.get("architectures") or [])
-identifiers.extend(text_config.get("architectures") or [])
-normalized = " ".join(str(value).lower().replace("-", "_") for value in identifiers)
-compact = re.sub(r"[^a-z0-9]+", "", normalized)
-configs = (config, text_config)
-directory = (sys.argv[2] if len(sys.argv) > 2 else "").lower()
-
-if any(isinstance(cfg, dict) and cfg.get("hybrid_layer_pattern") and cfg.get("gdp") for cfg in configs):
-    print("nemochonk")
-elif "deepseek_v41" in normalized or "deepseekv41" in compact:
-    print("deepseek_v41")
-elif (
-    "mistral_large5" in normalized
-    or "mistral_large_5" in normalized
-    or "mistrallarge5" in compact
-    or "nemochonk" in compact
-):
-    print("nemochonk")
-elif "muse_glimmer" in normalized or "museglimmer" in compact:
-    print("muse_glimmer")
-elif any(token in directory for token in ("nemochonk", "nemo-chonk", "nemo_chonk")):
-    print("nemochonk")
-elif any(token in directory for token in ("muse-glimmer", "muse_glimmer", "museglimmer")):
-    print("muse_glimmer")
-elif "deepseek" in directory and ("v4.1" in directory or "v41" in directory):
-    print("deepseek_v41")
-elif "qwen4_moe" in normalized or "qwen4moe" in compact:
-    print("qwen4_moe")
-elif "qwen4" in compact:
-    print("qwen4")
-elif "qwen3_5_moe" in normalized or "qwen35moe" in compact:
-    print("qwen35moe")
-elif (
-    "qwen3_5" in normalized
-    or "qwen3.5" in normalized
-    or "qwen3_8" in normalized
-    or "qwen3.8" in normalized
-    or "qwen35" in compact
-    or "qwen38" in compact
-):
-    print("qwen35")
-elif "gemma4" in compact:
-    print("gemma4")
-elif "inkling2" in compact:
-    print("inkling2")
-else:
-    raise SystemExit(1)
-PY
+  local dir=${1:-}
+  [[ -n "$dir" && -d "$dir" ]] || return 1
+  local detected=""
+  detected=$(python3 "$MANAGER_ROOT/tools/launcher_model_metadata.py" --dir "$dir" --field family 2>/dev/null || true)
+  [[ -n "$detected" ]] || return 1
+  printf '%s\n' "$detected"
 }
 
 guess_model_family() {
   local dir=${1:-}
-  local dir_l=${dir,,}
-  local detected
-
-  detected=$(model_family_from_config "$dir" 2>/dev/null || true)
+  local detected=""
+  [[ -n "$dir" ]] || { echo qwen; return 0; }
+  detected=$(python3 "$MANAGER_ROOT/tools/launcher_model_metadata.py" --dir "$dir" --field family 2>/dev/null || true)
   if [[ -n "$detected" ]]; then
     printf '%s\n' "$detected"
-    return 0
+  else
+    echo qwen
   fi
-
-  case "$dir_l" in
-    *nemochonk*|*nemo-chonk*|*nemo_chonk*) echo nemochonk ;;
-    *muse-glimmer*|*muse_glimmer*|*museglimmer*) echo muse_glimmer ;;
-    *deepseek*v4.1*|*deepseek*v41*) echo deepseek_v41 ;;
-    *gemma*) echo gemma4 ;;
-    *inkling-2*|*inkling2*) echo inkling2 ;;
-    *qwen4*|*flash-next*|*flash_next*) echo qwen4 ;;
-    *qwen*moe*|*moe*qwen*) echo qwen35moe ;;
-    *qwen3.5*|*qwen3_5*|*qwen35*|*qwen3.6*|*qwen36*|*qwen3.8*|*qwen3_8*|*qwen38*) echo qwen35 ;;
-    *) echo qwen ;;
-  esac
 }
 
 guess_quantization() {
-  local dir=${1,,}
-  local config=${1:+$1/config.json}
+  local dir=${1:-}
   local detected=""
-  if [[ -n "$config" && -r "$config" ]]; then
-    detected=$(python3 - "$config" <<'PY_QUANT'
-import json
-import sys
-
-try:
-    with open(sys.argv[1], encoding="utf-8") as stream:
-        config = json.load(stream)
-except (OSError, ValueError):
-    raise SystemExit(0)
-if not isinstance(config, dict):
-    raise SystemExit(0)
-text_config = config.get("text_config")
-if not isinstance(text_config, dict):
-    text_config = {}
-quant = config.get("quantization_config")
-if not isinstance(quant, dict):
-    quant = {}
-if not quant:
-    quant = text_config.get("quantization_config") or {}
-    if not isinstance(quant, dict):
-        quant = {}
-method = quant.get("quant_method")
-if method == "modelopt":
-    algo = str(quant.get("quant_algo") or "")
-    if algo == "MIXED_PRECISION":
-        method = "modelopt_mixed"
-    elif algo == "FP8":
-        method = "modelopt"
-    else:
-        # Leave unknown ModelOpt variants (NVFP4, MXFP8, custom
-        # algorithms) to vLLM's config-driven auto-detection.
-        method = None
-formats = set()
-if isinstance(quant.get("format"), str):
-    formats.add(quant["format"])
-groups = quant.get("config_groups")
-if isinstance(groups, dict):
-    for group in groups.values():
-        if isinstance(group, dict) and isinstance(group.get("format"), str):
-            formats.add(group["format"])
-if method in {"fp8", "modelopt", "modelopt_mixed"} or (
-    method == "compressed-tensors"
-    and bool(formats & {"pack-quantized", "nvfp4-pack-quantized"})
-):
-    print(method)
-elif quant:
-    # An explicit quantization config is authoritative: do not fall back to
-    # directory-name heuristics when its variant is unrecognized.
-    print("__no_guess__")
-PY_QUANT
-  )
+  if [[ -n "$dir" ]]; then
+    detected=$(python3 "$MANAGER_ROOT/tools/launcher_model_metadata.py" --dir "$dir" --field quantization 2>/dev/null || true)
   fi
   if [[ "$detected" == "__no_guess__" ]]; then
     return 0
   elif [[ -n "$detected" ]]; then
     printf '%s\n' "$detected"
-  elif [[ "$dir" == *fp8* ]]; then
+    return 0
+  fi
+  local dir_l=${dir,,}
+  if [[ "$dir_l" == *fp8* ]]; then
     echo fp8
-  elif [[ "$dir" == *gptq* ]]; then
+  elif [[ "$dir_l" == *gptq* ]]; then
     echo gptq_marlin
-  elif [[ "$dir" == *awq* ]]; then
+  elif [[ "$dir_l" == *awq* ]]; then
     echo awq_marlin
-  elif [[ "$dir" == *quark* ]]; then
+  elif [[ "$dir_l" == *quark* ]]; then
     echo quark
   else
     echo ""
   fi
 }
 
+guess_model_variant() {
+  local dir=${1:-${MODEL_DIR:-}}
+  [[ -n "$dir" ]] || return 0
+  python3 "$MANAGER_ROOT/tools/launcher_model_metadata.py" --dir "$dir" --field variant 2>/dev/null || true
+}
+
+profile_path_metadata_hints() {
+  local file=${1:-}
+  [[ -n "$file" && -f "$file" ]] || return 0
+  local rel="" abs profile_abs
+  case "$file" in
+    "$PROFILE_DIR"/*)
+      rel=${file#"$PROFILE_DIR"/}
+      ;;
+    *)
+      abs=$(realpath -m -- "$file" 2>/dev/null || printf '%s' "$file")
+      profile_abs=$(realpath -m -- "$PROFILE_DIR" 2>/dev/null || printf '%s' "$PROFILE_DIR")
+      if [[ "$abs" == "$profile_abs"/* ]]; then
+        rel=${abs#"$profile_abs"/}
+      fi
+      ;;
+  esac
+  [[ -n "$rel" ]] || return 0
+  python3 "$MANAGER_ROOT/tools/launcher_model_metadata.py" --profile-relative "$rel" 2>/dev/null || true
+}
+
+apply_profile_path_metadata_hints() {
+  local file=${1:-}
+  local line key value
+  while IFS= read -r line; do
+    [[ "$line" == *=* ]] || continue
+    key=${line%%=*}
+    value=${line#*=}
+    case "$key" in
+      MODEL_FAMILY|MODEL_VARIANT|QUANTIZATION) ;;
+      *) continue ;;
+    esac
+    [[ -n "$value" ]] || continue
+    config_key_has_override "$key" && continue
+    [[ -n "${!key:-}" ]] && continue
+    printf -v "$key" '%s' "$value"
+    export "$key"
+    if [[ "$key" == QUANTIZATION ]]; then
+      QUANTIZATION_USER_SELECTED=0
+    fi
+  done < <(profile_path_metadata_hints "$file")
+}
+
+# Resolve checkpoint metadata from the selected MODEL_DIR. Explicit CLI/env
+# overrides always win. Profile metadata is only a legacy fallback for unknown
+# checkpoints; a mismatch must never reject a route that can actually start.
+resolve_model_metadata() {
+  local dir=${MODEL_DIR:-}
+  [[ -n "$dir" && -d "$dir" ]] || return 0
+  local detected_family="" detected_quant="" detected_variant="" has_metadata=0
+  local gguf_route_variant_hint=0 gguf_route_quant_hint=0 qwen4_gguf_route=0
+  [[ "${MODEL_VARIANT:-}" == flash-next-gguf ]] && gguf_route_variant_hint=1
+  [[ "${QUANTIZATION:-}" == gguf ]] && gguf_route_quant_hint=1
+  if [[ -f "$dir/config.json" || -f "$dir/params.json" || -f "$dir/hf_quant_config.json" ]] ||
+     compgen -G "$dir/*.gguf" >/dev/null; then
+    has_metadata=1
+  fi
+  detected_family=$(python3 "$MANAGER_ROOT/tools/launcher_model_metadata.py" --dir "$dir" --field family-authoritative 2>/dev/null || true)
+  if ! config_key_has_override MODEL_FAMILY; then
+    if [[ -n "$detected_family" ]]; then
+      MODEL_FAMILY=$detected_family
+      export MODEL_FAMILY
+    fi
+  fi
+  if [[ -z "${MODEL_FAMILY:-}" ]]; then
+    detected_family=$(guess_model_family "$dir")
+    if [[ -n "$detected_family" ]]; then
+      MODEL_FAMILY=$detected_family
+      export MODEL_FAMILY
+    fi
+  fi
+  if [[ "${MODEL_FAMILY:-}" == qwen4 ]] &&
+     { [[ -n "${GGUF_FILE:-}" ]] || (( gguf_route_variant_hint || gguf_route_quant_hint )); }; then
+    # Flash Next GGUF uses a base config/tokenizer directory for MODEL_DIR and
+    # keeps the actual GGUF shard in GGUF_FILE. The base config carries no
+    # weight metadata, so preserve the GGUF route hint from the profile.
+    qwen4_gguf_route=1
+  fi
+
+  if ! config_key_has_override QUANTIZATION; then
+    detected_quant=$(guess_quantization "$dir")
+    if (( qwen4_gguf_route )) && [[ -z "$detected_quant" ]]; then
+      detected_quant=gguf
+    fi
+    if [[ "${MODEL_FAMILY:-}" == deepseek_v41 ]]; then
+      # The DeepSeek loader selects its checkpoint quantization itself. A
+      # legacy profile value must not block startup.
+      QUANTIZATION=none
+      detected_quant=""
+    elif [[ -z "$detected_quant" && "${MODEL_FAMILY:-}" == inkling2 ]]; then
+      detected_quant=inkling2
+    elif [[ -z "$detected_quant" && "${MODEL_FAMILY:-}" == muse_glimmer ]]; then
+      case "${dir,,}" in
+        *fractional_q4*|*int4*) detected_quant=fractional_q4 ;;
+        *humming*|*int8*) detected_quant=humming ;;
+      esac
+    fi
+    if [[ -n "$detected_quant" ]]; then
+      QUANTIZATION=$detected_quant
+      QUANTIZATION_USER_SELECTED=0
+      export QUANTIZATION
+    elif (( has_metadata )) && [[ "${MODEL_FAMILY:-}" != deepseek_v41 ]]; then
+      # An explicit checkpoint config with no recognized quantization label
+      # must not inherit stale legacy profile metadata; let vLLM auto-detect.
+      QUANTIZATION=""
+      QUANTIZATION_USER_SELECTED=0
+      export QUANTIZATION
+    fi
+  fi
+
+  if ! config_key_has_override MODEL_VARIANT; then
+    detected_variant=$(guess_model_variant "$dir")
+    if (( qwen4_gguf_route )) && [[ -z "$detected_variant" ]]; then
+      detected_variant=flash-next-gguf
+    fi
+    if [[ -n "$detected_variant" ]]; then
+      MODEL_VARIANT=$detected_variant
+      export MODEL_VARIANT
+    elif (( has_metadata )); then
+      MODEL_VARIANT=""
+      export MODEL_VARIANT
+    fi
+  fi
+  return 0
+}
+
 refresh_quantization_after_model_select() {
   local detected
-  detected=$(guess_quantization "${MODEL_DIR:-}")
   # Humming is an explicit runtime opt-in. Do not let config auto-detection
   # replace a user-selected quantization backend when changing target models.
   if [[ "${QUANTIZATION:-}" == humming ]] &&
@@ -8015,8 +8173,31 @@ refresh_quantization_after_model_select() {
        [[ "${QUANTIZATION_USER_SELECTED:-0}" == 1 ]]; }; then
     return 0
   fi
+  detected=$(guess_quantization "${MODEL_DIR:-}")
+  if [[ -z "$detected" ]]; then
+    case "${MODEL_FAMILY:-}" in
+      inkling2) detected=inkling2 ;;
+      muse_glimmer)
+        case "${MODEL_DIR,,}" in
+          *fractional_q4*|*int4*) detected=fractional_q4 ;;
+          *humming*|*int8*) detected=humming ;;
+        esac
+        ;;
+    esac
+  fi
   QUANTIZATION=$detected
   QUANTIZATION_USER_SELECTED=0
+  local detected_variant
+  detected_variant=$(guess_model_variant "${MODEL_DIR:-}")
+  if [[ -n "$detected_variant" ]]; then
+    MODEL_VARIANT=$detected_variant
+    export MODEL_VARIANT
+  elif [[ -n "${MODEL_DIR:-}" && -d "$MODEL_DIR" ]] &&
+       { [[ -f "$MODEL_DIR/config.json" || -f "$MODEL_DIR/params.json" || -f "$MODEL_DIR/hf_quant_config.json" ]] ||
+         compgen -G "$MODEL_DIR/*.gguf" >/dev/null; }; then
+    MODEL_VARIANT=""
+    export MODEL_VARIANT
+  fi
 }
 
 guess_precision_scheme() {
@@ -8142,6 +8323,41 @@ runtime_policy_safe_is_explicit() {
   return 1
 }
 
+# Keep the Qwen4 WMMA decode indexer coupled to the Qwen4 SM75 tuning preset:
+# - Enabling WMMA automatically sets QWEN4_SM75_TUNING=1. An explicit CLI/env
+#   WMMA=1 also overrides a tuning=0 value coming only from a profile/state.
+# - Disabling tuning (QWEN4_SM75_TUNING=0) always disables WMMA. If both are
+#   explicitly set to those conflicting values, tuning stays off and WMMA is
+#   cleared with a warning.
+# Only Qwen4 MoE routes use this dependency; non-Qwen4 invalid WMMA=1 values
+# must still fail with the model-family error in build_args.
+apply_qwen4_wmma_dependency() {
+  [[ "${MODEL_FAMILY:-}" == qwen4_moe ]] || return 0
+  local tuning=${QWEN4_SM75_TUNING:-auto}
+  local wmma=${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}
+  local tuning_src=${CONFIG_OVERRIDE_SOURCE[QWEN4_SM75_TUNING]:-}
+  local wmma_src=${CONFIG_OVERRIDE_SOURCE[QWEN4_QSA_INDEXER_DECODE_WMMA]:-}
+  [[ "$wmma" == 1 ]] || return 0
+  if [[ "$tuning" == 0 ]]; then
+    if [[ ( "$wmma_src" == cli || "$wmma_src" == env ) &&
+          "$tuning_src" != cli && "$tuning_src" != env ]]; then
+      QWEN4_SM75_TUNING=1
+    else
+      QWEN4_QSA_INDEXER_DECODE_WMMA=0
+      echo "WARNING: QWEN4_SM75_TUNING=0 disables QWEN4_QSA_INDEXER_DECODE_WMMA." >&2
+    fi
+  elif [[ "$tuning" == auto ]]; then
+    qwen4_sm75_route_eligibility || true
+    if [[ "${QWEN4_SM75_TUNING_ELIGIBLE:-0}" == 1 ]]; then
+      QWEN4_SM75_TUNING=1
+    else
+      QWEN4_QSA_INDEXER_DECODE_WMMA=0
+      echo "WARNING: route is not Qwen4 SM75-tuning eligible; disabling QWEN4_QSA_INDEXER_DECODE_WMMA and keeping Triton fallback." >&2
+    fi
+  fi
+  return 0
+}
+
 apply_runtime_policy_safe() {
   # Non-bypassable SAFETY_DIAGNOSTICS=1 enforcement. Explicit hard conflicts
   # (precision, KV, graph compilation, spec route, tuned kernels) fail fast;
@@ -8248,13 +8464,21 @@ apply_runtime_policy_safe() {
     fi
   fi
   mode_set_forced QWEN4_HC_SP 0 "safety diagnostics (no tuned kernels)"
+  if [[ "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" != 0 ]]; then
+    conflicts+=("QWEN4_QSA_INDEXER_DECODE_WMMA=${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}->off")
+    if [[ "$strict" == 1 && "$legacy_preset" != 1 && "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" == 1 ]]; then
+      hard+=("QWEN4_QSA_INDEXER_DECODE_WMMA=1 conflicts with SAFETY_DIAGNOSTICS=1 (no tuned/custom kernels)")
+    fi
+  fi
+  mode_set_forced QWEN4_QSA_INDEXER_DECODE_WMMA 0 "safety diagnostics (no tuned/custom kernels)"
   QWEN4_SM75_TUNING_RESOLVED=0
   # Runtime env flags are forwarded verbatim by tools/docker_runtime.sh. Force
   # the Qwen4 SM75 tuning switches off even when a parent shell still exports
   # them, so the safety oracle cannot inherit a tuned kernel path.
   local sm75_env
   for sm75_env in VLLM_QWEN4_SM75_TUNING VLLM_SM75_QSA_ATTN_CUDA \
-      VLLM_SM75_QSA_INDEXER_CUBLAS VLLM_QWEN4_SM75_FUSED_FRAGMENTS \
+      VLLM_SM75_QSA_INDEXER_CUBLAS VLLM_SM75_QSA_INDEXER_DECODE_WMMA \
+      VLLM_QWEN4_SM75_FUSED_FRAGMENTS \
       VLLM_QWEN4_SM75_STRIDED_GDN_VERIFY; do
     if [[ -n "${!sm75_env:-}" && "${!sm75_env}" != 0 ]]; then
       conflicts+=("${sm75_env}=${!sm75_env}->0")
@@ -8262,7 +8486,7 @@ apply_runtime_policy_safe() {
     export "${sm75_env}=0"
   done
   for sm75_env in VLLM_QWEN4_SM75_GDN_WARPS VLLM_SM75_KV_SCALE_FILE \
-      VLLM_SM75_KV_SCALE_EXPECT_LAYERS; do
+      VLLM_SM75_KV_SCALE_EXPECT_LAYERS VLLM_SM75_KV_CALIBRATE_OUT; do
     if [[ -n "${!sm75_env:-}" ]]; then
       conflicts+=("${sm75_env}=${!sm75_env}->unset")
       unset "$sm75_env" || true
@@ -8400,12 +8624,17 @@ apply_runtime_policy() {
   GRAPH_POLICY=${GRAPH_POLICY:-auto}
   QWEN4_SM75_TUNING=${QWEN4_SM75_TUNING:-auto}
   QWEN4_HC_SP=${QWEN4_HC_SP:-auto}
+  QWEN4_QSA_INDEXER_DECODE_WMMA=${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}
+  QWEN4_SM75_DEFAULT_KV_SCALES=${QWEN4_SM75_DEFAULT_KV_SCALES:-1}
   LIVE_METRICS=${LIVE_METRICS:-1}
   if [[ "${EFFECTIVE_ARCH_MODE:-sm75_native}" == "mainline_compat" ]]; then
     QWEN4_SM75_TUNING=0
     QWEN4_HC_SP=0
+    QWEN4_QSA_INDEXER_DECODE_WMMA=0
+    QWEN4_SM75_DEFAULT_KV_SCALES=0
   fi
-  export SAFETY_DIAGNOSTICS GRAPH_POLICY QWEN4_SM75_TUNING QWEN4_HC_SP LIVE_METRICS
+  export SAFETY_DIAGNOSTICS GRAPH_POLICY QWEN4_SM75_TUNING QWEN4_HC_SP \
+    QWEN4_QSA_INDEXER_DECODE_WMMA QWEN4_SM75_DEFAULT_KV_SCALES LIVE_METRICS
 
   validate_runtime_policy_fields || return 1
 
@@ -8419,6 +8648,11 @@ apply_runtime_policy() {
     legacy_disable_log_stats=${DISABLE_LOG_STATS:-}
   fi
   mode_clear_derived_values
+  # Re-apply the WMMA/tuning dependency after derived-value cleanup: tuning is
+  # also a mode-derived key, so a prerequisite promoted from WMMA defaults must
+  # not be dropped by mode_clear_derived_values.
+  apply_qwen4_wmma_dependency
+  export QWEN4_SM75_TUNING QWEN4_QSA_INDEXER_DECODE_WMMA
 
   # LIVE_METRICS canonical; legacy DISABLE_LOG_STATS is read-only compatibility.
   # A stale DISABLE_LOG_STATS value (e.g. exported env after an explicit
@@ -8679,15 +8913,13 @@ validate_dspine2_route() {
   is_dspine2_route || return 0
 
   if [[ "${MODEL_FAMILY:-}" != qwen4_moe ||
-        "${MODEL_VARIANT:-}" != fp8 ||
-        "${QUANTIZATION:-}" != fp8 ||
         "${KV_CACHE_DTYPE:-}" != fp8 ||
         "${TP_SIZE:-1}" != 4 ||
         "${PP_SIZE:-1}" != 1 ||
         "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" != 1 ||
         "${QWEN4_LOOP:-0}" != 0 ||
         "$(docker_resolved_kv_cache_layout)" != BLNHC ]]; then
-    echo "ERROR: DSpine2 requires Qwen4 FP8 weights/KV, TP4 x PP1, DCP1 and BLNHC." >&2
+    echo "ERROR: DSpine2 requires Qwen4 FP8 KV, TP4 x PP1, DCP1 and BLNHC." >&2
     return 1
   fi
   if [[ ! "${MAX_MODEL_LEN:-}" =~ ^[1-9][0-9]*$ ]] ||
@@ -8878,6 +9110,20 @@ validate_runtime_policy_fields() {
       errors=1
       ;;
   esac
+  case "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" in
+    0|1) ;;
+    *)
+      echo "ERROR: QWEN4_QSA_INDEXER_DECODE_WMMA must be 0 or 1 (got ${QWEN4_QSA_INDEXER_DECODE_WMMA:-})." >&2
+      errors=1
+      ;;
+  esac
+  case "${QWEN4_SM75_DEFAULT_KV_SCALES:-1}" in
+    0|1) ;;
+    *)
+      echo "ERROR: QWEN4_SM75_DEFAULT_KV_SCALES must be 0 or 1 (got ${QWEN4_SM75_DEFAULT_KV_SCALES:-})." >&2
+      errors=1
+      ;;
+  esac
   case "${LIVE_METRICS:-1}" in
     0|1) ;;
     *)
@@ -8999,6 +9245,10 @@ _validate_mode_kv_policy_probe() {
       echo "ERROR: SAFETY_DIAGNOSTICS=1 forbids QWEN4_HC_SP=1." >&2
       errors=1
     fi
+    if [[ "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" == 1 ]]; then
+      echo "ERROR: SAFETY_DIAGNOSTICS=1 forbids QWEN4_QSA_INDEXER_DECODE_WMMA=1 custom kernels." >&2
+      errors=1
+    fi
     if is_dspine2_route; then
       echo "ERROR: SAFETY_DIAGNOSTICS=1 forbids the DSpine2 route." >&2
       errors=1
@@ -9014,6 +9264,56 @@ _validate_mode_kv_policy_probe() {
       echo "ERROR: ENFORCE_EAGER=1 conflicts with GRAPH_POLICY=${GRAPH_POLICY:-auto} (use GRAPH_POLICY=eager)." >&2
       errors=1
     fi
+  fi
+  # Qwen4 FP8 KV scale injection / calibration collector paths. The launcher
+  # forwards these env vars verbatim, so require absolute host paths that it
+  # can bind-mount at the same path inside the container.
+  local kv_scale_file=${VLLM_SM75_KV_SCALE_FILE:-}
+  local kv_calibrate_out=${VLLM_SM75_KV_CALIBRATE_OUT:-}
+  local kv_scale_expect=${VLLM_SM75_KV_SCALE_EXPECT_LAYERS:-}
+  if [[ -n "$kv_scale_file" && -n "$kv_calibrate_out" ]]; then
+    echo "ERROR: VLLM_SM75_KV_SCALE_FILE and VLLM_SM75_KV_CALIBRATE_OUT are mutually exclusive; run calibration first, then serve with the generated scale file." >&2
+    errors=1
+  fi
+  if [[ -n "$kv_scale_file" ]]; then
+    if [[ "$kv_scale_file" != /* ]]; then
+      echo "ERROR: VLLM_SM75_KV_SCALE_FILE must be an absolute host path, got '$kv_scale_file'." >&2
+      errors=1
+    elif [[ ! -f "$kv_scale_file" ]]; then
+      echo "ERROR: VLLM_SM75_KV_SCALE_FILE='$kv_scale_file' does not exist or is not a regular file." >&2
+      errors=1
+    fi
+    if [[ ( "${MODEL_FAMILY:-}" == qwen4_moe || "${MODEL_FAMILY:-}" == qwen4 ) && "$kv" != fp8 && "$kv" != fp8_e4m3 ]]; then
+      echo "ERROR: VLLM_SM75_KV_SCALE_FILE requires FP8 KV_CACHE_DTYPE (fp8/fp8_e4m3); got '${kv:-unset}'." >&2
+      errors=1
+    fi
+  fi
+  if [[ -n "$kv_calibrate_out" ]]; then
+    if [[ "$kv_calibrate_out" != /* ]]; then
+      echo "ERROR: VLLM_SM75_KV_CALIBRATE_OUT must be an absolute host path, got '$kv_calibrate_out'." >&2
+      errors=1
+    elif [[ "$(dirname -- "$kv_calibrate_out")" == "/" ]]; then
+      echo "ERROR: VLLM_SM75_KV_CALIBRATE_OUT must be inside a dedicated directory (not '/')." >&2
+      errors=1
+    elif [[ -e "$kv_calibrate_out" && ! -f "$kv_calibrate_out" ]]; then
+      echo "ERROR: VLLM_SM75_KV_CALIBRATE_OUT='$kv_calibrate_out' exists and is not a regular file." >&2
+      errors=1
+    fi
+    if [[ ( "${MODEL_FAMILY:-}" == qwen4_moe || "${MODEL_FAMILY:-}" == qwen4 ) && "$kv" != fp8 && "$kv" != fp8_e4m3 ]]; then
+      echo "ERROR: VLLM_SM75_KV_CALIBRATE_OUT requires FP8 KV_CACHE_DTYPE (fp8/fp8_e4m3); got '${kv:-unset}'." >&2
+      errors=1
+    fi
+    if [[ "${PP_SIZE:-1}" != 1 || "${DP_SIZE:-1}" != 1 ]]; then
+      echo "ERROR: VLLM_SM75_KV_CALIBRATE_OUT requires PP_SIZE=1 and DP_SIZE=1; TP-only calibration keeps one rank-0 writer. Got DP=${DP_SIZE:-1}, PP=${PP_SIZE:-1}." >&2
+      errors=1
+    fi
+  fi
+  if [[ -n "$kv_scale_expect" && ! "$kv_scale_expect" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: VLLM_SM75_KV_SCALE_EXPECT_LAYERS must be a positive integer, got '$kv_scale_expect'." >&2
+    errors=1
+  elif [[ -n "$kv_scale_expect" && -z "$kv_scale_file" ]]; then
+    echo "ERROR: VLLM_SM75_KV_SCALE_EXPECT_LAYERS is set without VLLM_SM75_KV_SCALE_FILE." >&2
+    errors=1
   fi
   validate_aggressive_allowlist || errors=1
   return "$errors"
@@ -9061,19 +9361,19 @@ qwen_sm75_prefers_humming() {
 
 # Determine whether the current route qualifies for the Qwen4 SM75 tuned-kernel
 # preset and the validated PP1 HC-SP path. Sets:
-#   QWEN4_SM75_TUNING_ELIGIBLE (route/topology/quantization/KV match)
+#   QWEN4_SM75_TUNING_ELIGIBLE (route/topology/KV match)
 #   QWEN4_SM75_HC_SP_ELIGIBLE   (PP1 validated HC-SP route)
 # This is the single source of truth used by both build_args and print_review.
 qwen4_sm75_kv_cache_dtype_eligible() {
+  # The tuning preset is selected by hardware/capability, not by checkpoint
+  # quantization metadata or the profile filename.
   case "${KV_CACHE_DTYPE:-}" in
     fp8|fp8_e4m3|nvfp4) return 0 ;;
-    # FP16 main KV is validated on the TP4/PP1 DCP2 Quality route. Keep the
-    # existing TP2/TP2xPP2 eligibility unchanged until those combinations are
-    # covered by the capability-based gate cleanup.
+    # FP16/auto main KV tuning stays scoped to the validated TP4/PP1 DCP2 route
+    # regardless of the checkpoint weight-quantization label.
     auto|float16|fp16)
       [[ "${TP_SIZE:-}" == 4 && "${PP_SIZE:-1}" == 1 &&
-         "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 2 &&
-         "${QUANTIZATION:-}" == modelopt_mixed ]] && return 0
+         "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 2 ]] && return 0
       ;;
   esac
   return 1
@@ -9084,17 +9384,10 @@ qwen4_sm75_route_eligibility() {
   QWEN4_SM75_HC_SP_ELIGIBLE=0
   [[ "${MODEL_FAMILY:-}" == qwen4_moe ]] || return 0
   qwen4_sm75_kv_cache_dtype_eligible || return 0
-  local qwen4_profile
-  qwen4_profile=$(resolve_profile_file 2>/dev/null) || qwen4_profile=""
   if [[ "${PP_SIZE:-1}" == 1 &&
         "${QWEN4_LOOP:-0}" == 0 &&
-        ( ( "${TP_SIZE:-}" == 4 &&
-            ( "${QUANTIZATION:-}" == modelopt_mixed || "${QUANTIZATION:-}" == fp8 ) ) ||
-          ( "${TP_SIZE:-}" == 2 && "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 1 &&
-            ( "${QUANTIZATION:-}" == modelopt_mixed ||
-              ( ( "${QUANTIZATION:-}" == compressed-tensors || "${QUANTIZATION:-}" == humming ) &&
-                "${MODEL_VARIANT:-}" == w4a16 &&
-                "$qwen4_profile" == "$PROFILE_DIR"/qwen4-35b-a3b/int4_w4a16/2x16G/tp2/* ) ) ) ) &&
+        ( ( "${TP_SIZE:-}" == 4 ) ||
+          ( "${TP_SIZE:-}" == 2 && "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 1 ) ) &&
         "${NCCL_P2P_DISABLE:-0}" != 1 &&
         "${VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:-1}" != 0 &&
         "${CUSTOM_ALL_REDUCE_MODE:-}" != off && "${DISABLE_CUSTOM_ALL_REDUCE:-0}" != 1 &&
@@ -9107,8 +9400,7 @@ qwen4_sm75_route_eligibility() {
   if [[ "${PP_SIZE:-1}" == 2 &&
         "${QWEN4_PARALLEL:-}" == tp2pp2 &&
         "${QWEN4_LOOP:-0}" == 0 &&
-        ( "${TP_SIZE:-}" == 2 &&
-          ( "${QUANTIZATION:-}" == modelopt_mixed || "${QUANTIZATION:-}" == fp8 ) ) &&
+        "${TP_SIZE:-}" == 2 &&
         "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" == 1 &&
         "${NCCL_P2P_DISABLE:-0}" != 1 &&
         "${VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC:-1}" != 0 &&
@@ -9136,13 +9428,25 @@ resolve_qwen4_sm75_tuning() {
   case "${QWEN4_SM75_TUNING:-auto}" in
     1)
       if [[ "${QWEN4_SM75_TUNING_ELIGIBLE}" != 1 ]]; then
+        if [[ "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" == 1 ]]; then
+          QWEN4_QSA_INDEXER_DECODE_WMMA=0
+          QWEN4_SM75_TUNING=auto
+          echo "WARNING: route is not Qwen4 SM75-tuning eligible; disabling QWEN4_QSA_INDEXER_DECODE_WMMA and keeping Triton fallback." >&2
+          return 0
+        fi
         echo "ERROR: QWEN4_SM75_TUNING=1 requires Qwen4 DFlash on SM75 with a supported route/topology/quantization/KV (TP2/PP1, TP4/PP1, TP2xPP2; FP8/NVFP4/FP16 KV where the route supports it)." >&2
         return 1
       fi
       QWEN4_SM75_TUNING_RESOLVED=1
       ;;
     0) QWEN4_SM75_TUNING_RESOLVED=0 ;;
-    auto) QWEN4_SM75_TUNING_RESOLVED=${QWEN4_SM75_TUNING_ELIGIBLE} ;;
+    auto)
+      QWEN4_SM75_TUNING_RESOLVED=${QWEN4_SM75_TUNING_ELIGIBLE}
+      if [[ "${QWEN4_SM75_TUNING_RESOLVED}" != 1 && "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" == 1 ]]; then
+        QWEN4_QSA_INDEXER_DECODE_WMMA=0
+        echo "WARNING: route is not Qwen4 SM75-tuning eligible; disabling QWEN4_QSA_INDEXER_DECODE_WMMA and keeping Triton fallback." >&2
+      fi
+      ;;
     *)
       echo "ERROR: QWEN4_SM75_TUNING must be auto, 0, or 1 (got ${QWEN4_SM75_TUNING:-})." >&2
       return 1
@@ -9230,25 +9534,33 @@ build_args() {
     fi
   fi
   resolve_qwen4_sm75_tuning || return 1
-  if [[ "$MODEL_FAMILY" == qwen4_moe && "${QWEN4_SM75_HC_SP_ELIGIBLE}" == 1 ]]; then
-    case "${QWEN4_HC_SP:-auto}" in
-      0) ;;
-      1|auto) VLLM_ARGS+=(--enable-hc-sp) ;;
-    esac
-  elif [[ "$MODEL_FAMILY" == qwen4_moe && "${QWEN4_SM75_TUNING_ELIGIBLE}" == 1 && "${QWEN4_HC_SP:-auto}" == 1 ]]; then
-    # TP2xPP2 explicit opt-in: keep the old experimental hc_sp_tp2pp2 capability.
-    VLLM_ARGS+=(--enable-hc-sp)
-    echo "WARNING: QWEN4_HC_SP=1 on Qwen4 TP2xPP2 enables the experimental, unvalidated HC-SP path (HC-SP is normally PP1-only)." >&2
+  if [[ "$MODEL_FAMILY" != qwen4_moe && "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" == 1 ]]; then
+    echo "ERROR: QWEN4_QSA_INDEXER_DECODE_WMMA=1 is only supported for Qwen4 (qwen4_moe) models." >&2
+    return 1
+  fi
+  if [[ "$MODEL_FAMILY" == qwen4_moe && "${QWEN4_QSA_INDEXER_DECODE_WMMA:-0}" == 1 &&
+        "${QWEN4_SM75_TUNING_RESOLVED:-0}" != 1 ]]; then
+    # Defensive guard for direct build_args callers/tests that bypass
+    # apply_runtime_policy: WMMA only takes effect when tuning resolves on.
+    QWEN4_QSA_INDEXER_DECODE_WMMA=0
   fi
   if [[ "$MODEL_FAMILY" != qwen4_moe && "${QWEN4_HC_SP:-auto}" == 1 ]]; then
     echo "ERROR: QWEN4_HC_SP=1 is only supported for Qwen4 (qwen4_moe) models." >&2
     return 1
   fi
-  if [[ "$MODEL_FAMILY" == qwen4_moe && "${QWEN4_HC_SP:-auto}" == 1 ]]; then
-    if [[ "${QWEN4_SM75_HC_SP_ELIGIBLE}" != 1 && "${QWEN4_SM75_TUNING_ELIGIBLE}" != 1 ]]; then
-      echo "ERROR: QWEN4_HC_SP=1 requires a supported Qwen4 route (SM75, PP1 validated route, or TP2xPP2 experimental); got PP=${PP_SIZE:-1}, TP=${TP_SIZE:-1}, QWEN4_PARALLEL=${QWEN4_PARALLEL:-}." >&2
-      return 1
-    fi
+  if [[ "$MODEL_FAMILY" == qwen4_moe && "${QWEN4_HC_SP:-auto}" == 1 &&
+        "${PP_SIZE:-1}" != 1 ]]; then
+    echo "ERROR: QWEN4_HC_SP=1 requires a PP1 Qwen4 route (the runtime rejects --enable-hc-sp when PP!=1). Got PP=${PP_SIZE:-1}, TP=${TP_SIZE:-1}, KV_CACHE_DTYPE=${KV_CACHE_DTYPE:-}, QWEN4_PARALLEL=${QWEN4_PARALLEL:-}. Use QWEN4_HC_SP=0 or auto for PP>1 routes." >&2
+    return 1
+  fi
+  if [[ "$MODEL_FAMILY" == qwen4_moe ]]; then
+    case "${QWEN4_HC_SP:-auto}" in
+      1) VLLM_ARGS+=(--enable-hc-sp) ;;
+      auto)
+        [[ "${QWEN4_SM75_HC_SP_ELIGIBLE}" == 1 ]] && VLLM_ARGS+=(--enable-hc-sp)
+        ;;
+      0) ;;
+    esac
   fi
   if [[ "${QWEN_FLASH_HAS_PLE:-0}" == 1 ]]; then
     case "$RESOLVED_PLE_PLACEMENT" in
@@ -10352,24 +10664,29 @@ host_mem_available_gib() {
 }
 
 host_memory_gate() {
-  # Refuse to launch when the host has too little free memory for concurrent
-  # services. VLLM_MIN_MEM_AVAILABLE_GIB=0 disables the gate.
-  local min_gib=${VLLM_MIN_MEM_AVAILABLE_GIB:-60}
-  local available
-  if [[ ! "$min_gib" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: VLLM_MIN_MEM_AVAILABLE_GIB must be a nonnegative integer (got ${min_gib})." >&2
-    return 1
+  # Host memory is advisory: never block a launch on it. Warn below 16 GiB by
+  # default; the legacy VLLM_MIN_MEM_AVAILABLE_GIB override changes only the
+  # warning threshold (0 disables the warning). This function keeps its old
+  # name for compatibility with existing callers and tests.
+  local warn_gib=16 raw="${VLLM_MIN_MEM_AVAILABLE_GIB:-}" available
+  if [[ -n "$raw" ]]; then
+    if [[ "$raw" =~ ^[0-9]+$ ]]; then
+      warn_gib=$raw
+      if (( warn_gib > 0 )); then
+        echo "WARNING: VLLM_MIN_MEM_AVAILABLE_GIB is deprecated as a hard gate; host memory is now warning-only (default 16 GiB). Using ${warn_gib} GiB as the warning threshold." >&2
+      fi
+    else
+      echo "WARNING: ignoring invalid VLLM_MIN_MEM_AVAILABLE_GIB (got ${raw}); using the default 16 GiB warning threshold." >&2
+    fi
   fi
-  (( min_gib > 0 )) || return 0
+  (( warn_gib > 0 )) || return 0
   available=$(host_mem_available_gib || true)
   if [[ -z "$available" ]]; then
-    echo "WARNING: cannot read MemAvailable from ${VLLM_MEMINFO_FILE:-/proc/meminfo}; skipping host memory gate (required ${min_gib} GiB)." >&2
+    echo "WARNING: cannot read MemAvailable from ${VLLM_MEMINFO_FILE:-/proc/meminfo}; skipping host memory warning." >&2
     return 0
   fi
-  if (( available < min_gib )); then
-    echo "ERROR: host MemAvailable is ${available} GiB, below VLLM_MIN_MEM_AVAILABLE_GIB=${min_gib} GiB." >&2
-    echo "ERROR: free host memory, stop other services, or lower/disable the gate (VLLM_MIN_MEM_AVAILABLE_GIB=0)." >&2
-    return 1
+  if (( available < warn_gib )); then
+    echo "WARNING: host MemAvailable is ${available} GiB, below the ${warn_gib} GiB warning threshold; startup will continue (this check no longer blocks launches)." >&2
   fi
   return 0
 }
@@ -10480,13 +10797,15 @@ launch_server() {
   echo "  TQ diagnostics: $(current_tq_diagnostics_label)"
   echo "  Strict tool calling: VLLM_ENFORCE_STRICT_TOOL_CALLING=${VLLM_ENFORCE_STRICT_TOOL_CALLING:-0}"
   echo "  Activation steering: $(current_activation_steering_label)"
-  echo "  Host memory gate: MemAvailable $(host_mem_available_gib || true) GiB, requires >= ${VLLM_MIN_MEM_AVAILABLE_GIB:-60} GiB (0 disables)"
+  local host_mem_warn_gib=${VLLM_MIN_MEM_AVAILABLE_GIB:-16}
+  [[ "$host_mem_warn_gib" =~ ^[0-9]+$ ]] || host_mem_warn_gib=16
+  echo "  Host memory warning: MemAvailable $(host_mem_available_gib || true) GiB, warns below ${host_mem_warn_gib} GiB (0 disables; never blocks)"
   echo "  Served name: $SERVED_NAME"
   echo "  Model: $MODEL_DIR"
   echo "  Bind: $host_arg:$PORT"
   echo "  Arch mode: ${EFFECTIVE_ARCH_MODE:-sm75_native} (caps=${EFFECTIVE_GPU_CAPS_DISPLAY:-unknown})"
 
-  host_memory_gate || return 1
+  host_memory_gate
 
   start_server_process "$pid_file" "$log_file" || return 1
 
@@ -10927,13 +11246,7 @@ prepare_runtime_defaults() {
     VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS=$(normalize_cudagraph_memory_profile_value "$VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS") || return 1
     export VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
   fi
-  local detected_model_family
-  detected_model_family=$(guess_model_family "$MODEL_DIR")
-  if [[ -z "${MODEL_FAMILY:-}" ]] || {
-    [[ "$MODEL_FAMILY" == "qwen" ]] && ! config_key_has_explicit_value MODEL_FAMILY
-  }; then
-    MODEL_FAMILY=$detected_model_family
-  fi
+  resolve_model_metadata || return 1
   sm75_compat_route_guard || return 1
   if [[ -n "${QWEN4_MOE_TOP_K:-}" || -n "${QWEN4_MOE_NORM_CALIBRATION:-}" ]]; then
     if [[ "$MODEL_FAMILY" != qwen4_moe || ! "${QWEN4_MOE_TOP_K:-}" =~ ^[1-9][0-9]*$ ||
@@ -11147,7 +11460,7 @@ prepare_runtime_defaults() {
         "$MODEL_FAMILY" != muse_glimmer ]]; then
     local nvfp4_route
     nvfp4_route="${PP_SIZE:-1}:$(effective_speculative_method):$(effective_speculative_tokens)"
-    if [[ "$MODEL_FAMILY" != qwen4_moe || "$QUANTIZATION" != modelopt_mixed ]] ||
+    if [[ "$MODEL_FAMILY" != qwen4_moe ]] ||
        ! mode_allows_graph_compilation || ! mode_allows_fast_features || [[
           "$TP_SIZE" != 2 ||
           "${DECODE_CONTEXT_PARALLEL_SIZE:-1}" != 1 || "${QWEN4_LOOP:-0}" == 1 ||
@@ -11155,7 +11468,7 @@ prepare_runtime_defaults() {
           "${DISABLE_HYBRID_KV_CACHE_MANAGER:-0}" == 1 ||
           ( -n "${MAMBA_CACHE_MODE:-}" && "${MAMBA_CACHE_MODE:-}" != align ) ]] ||
        ! is_on_sm75_gpu_set; then
-      echo "ERROR: NVFP4 KV requires Qwen4 NVFP4, SM75 TP2, a graph-enabled fast/aggressive tier, DCP1 and mamba align." >&2
+      echo "ERROR: NVFP4 KV requires Qwen4 SM75 TP2 x PP1 with a graph-enabled fast/aggressive tier, DCP1 and mamba align." >&2
       return 1
     fi
     case "$nvfp4_route" in
@@ -11174,8 +11487,8 @@ prepare_runtime_defaults() {
           local draft_model
           draft_model=$(effective_speculative_model)
           if [[ -z "$draft_model" || "$draft_model" -ef "$MODEL_DIR" ]] ||
-             ! qwen4_fp8_mtp_draft "$draft_model"; then
-            echo "ERROR: Qwen4 NVFP4 KV TP2 x PP2 MTP requires a separate FP8 MTP draft checkpoint via SPECULATIVE_MODEL." >&2
+             ! qwen4_mtp_draft "$draft_model"; then
+            echo "ERROR: Qwen4 NVFP4 KV TP2 x PP2 MTP requires a separate Qwen4 MoE MTP draft checkpoint via SPECULATIVE_MODEL." >&2
             return 1
           fi
         fi
@@ -11187,7 +11500,7 @@ prepare_runtime_defaults() {
     esac
   fi
   if [[ "${KV_CACHE_DTYPE:-}" == nvfp4 && "$MODEL_FAMILY" == muse_glimmer ]]; then
-    if [[ "$QUANTIZATION" != modelopt_mixed ]] || ! mode_allows_graph_compilation || ! mode_allows_fast_features || [[
+    if ! mode_allows_graph_compilation || ! mode_allows_fast_features || [[
           "$(effective_speculative_method)" != dflash ||
           "$(effective_speculative_tokens)" != 7 ]] ||
        ! muse_nvfp4_parallel_supported || ! is_on_sm75_gpu_set ||
@@ -11402,6 +11715,8 @@ Launch summary:
   Graph policy:         ${GRAPH_POLICY:-auto} (source: ${GRAPH_POLICY_SOURCE:-default}) -> $(resolved_graph_mode 2>/dev/null || printf 'invalid')
   Qwen4 SM75 tuning:    ${QWEN4_SM75_TUNING:-auto} (resolved: ${QWEN4_SM75_TUNING_RESOLVED:-0})
   Qwen4 HC-SP:          ${QWEN4_HC_SP:-auto}
+  Qwen4 WMMA decode indexer: ${QWEN4_QSA_INDEXER_DECODE_WMMA:-0} (requires Qwen4 SM75 tuning)
+  Qwen4 calibrated FP8 KV scales: ${QWEN4_SM75_DEFAULT_KV_SCALES:-1}
   Live metrics:         ${LIVE_METRICS:-1} (DISABLE_LOG_STATS=${DISABLE_LOG_STATS:-0})
   Legacy mode preset:   ${LEGACY_MODE_VALUE:-none}${LEGACY_MODE_SOURCE:+ (source: $LEGACY_MODE_SOURCE)}
   Effective launch env: ENFORCE_EAGER=${ENFORCE_EAGER:-<unset>} KV_CACHE_DTYPE=${KV_CACHE_DTYPE:-<unset>} SPECULATIVE_METHOD=${SPECULATIVE_METHOD:-<unset>} SPECULATIVE_TOKENS=${SPECULATIVE_TOKENS:-<unset>}

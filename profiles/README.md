@@ -185,16 +185,25 @@ the filename encodes the runtime route. For example,
 `qwen4-35b-a3b/fp8_w8a16/4x16G/tp2pp2/mtp3-fp8kv-1x1M-text-image.env` is a
 four-T10 TP2 × PP2 FP8 route with MTP/3 and FP8 KV.
 Muse pipeline profiles can set `MUSE_PP_LAYER_PARTITION` to two comma-separated positive decoder layer counts totaling 52, for example `29,23`.
-Qwen4 TP2 × PP2 profiles set `QWEN4_PARALLEL=tp2pp2` and a `QWEN4_PP_LAYER_PARTITION` of two comma-separated positive decoder layer counts totaling 40, for example `21,19` or `22,18`. Qwen4 NVFP4 KV TP2 × PP2 profiles use MTP with the FP8 checkpoint as draft (`SPECULATIVE_MODEL=Qwen4-35B-A3B-FP8`); a relative draft path is resolved against the NVFP4 target directory's parent when it already exists, otherwise override `SPECULATIVE_MODEL` with the absolute FP8 checkpoint path. In fast mode the launcher enables the SM75 tuned QSA/GDN/PCIe kernel environment for TP2 × PP2 without `--enable-hc-sp`, because HC sequence parallelism is restricted to PP1 in the runtime; the FP8 four-stream MTP profile uses 1,024-token chunks to keep the tuned four-card peak spread below 3%. Qwen4 FP8 KV TP2 × PP2 incremental DFlash2 profiles use `SPECULATIVE_METHOD=dflash`, `SPECULATIVE_TOKENS=7`, and `SPECULATIVE_MODEL=Qwen4-35B-A3B-DFlash2`; they require the `docker/sm75/patches/qwen4/dflash2-pp2.patch` runtime patch and keep `QWEN4_PP_LAYER_PARTITION` in `20,20`, `21,19`, `22,18`, or `23,17` so auxiliary capture layers stay on ordered PP stages.
+Qwen4 TP2 × PP2 profiles set `QWEN4_PARALLEL=tp2pp2` and a `QWEN4_PP_LAYER_PARTITION` of two comma-separated positive decoder layer counts totaling 40, for example `21,19` or `22,18`. Qwen4 NVFP4 KV TP2 × PP2 profiles use MTP with the FP8 checkpoint as draft (`SPECULATIVE_MODEL=Qwen4-35B-A3B-FP8`); a relative draft path is resolved against the NVFP4 target directory's parent when it already exists, otherwise override `SPECULATIVE_MODEL` with the absolute FP8 checkpoint path. In fast mode the launcher enables the SM75 tuned QSA/GDN/PCIe kernel environment for TP2 × PP2 without `--enable-hc-sp`, because HC sequence parallelism is restricted to PP1 in the runtime and forcing `QWEN4_HC_SP=1` on PP>1 fails fast; the FP8 four-stream MTP profile uses 1,024-token chunks to keep the tuned four-card peak spread below 3%. Qwen4 FP8 KV TP2 × PP2 incremental DFlash2 profiles use `SPECULATIVE_METHOD=dflash`, `SPECULATIVE_TOKENS=7`, and `SPECULATIVE_MODEL=Qwen4-35B-A3B-DFlash2`; they require the `docker/sm75/patches/qwen4/dflash2-pp2.patch` runtime patch and keep `QWEN4_PP_LAYER_PARTITION` in `20,20`, `21,19`, `22,18`, or `23,17` so auxiliary capture layers stay on ordered PP stages.
 Match the filename to the route values. The context label uses decimal thousands, so
 `MAX_MODEL_LEN=262144` appears as `262K`. Set `SPECULATIVE_METHOD` to
 `none`, `mtp`, `dflash`, or `dspark` and set `SPECULATIVE_TOKENS` to the
 draft length. DSpark loads its draft from the official Inkling checkpoint.
 
-Use one `KEY=value` per line. Required fields are `MODEL_FAMILY`,
-`MODEL_VARIANT`, `QUANTIZATION`, `KV_CACHE_DTYPE`, `MAX_MODEL_LEN`,
-`GPU_UTIL`, `MAX_NUM_SEQS`, `MESSAGE_TYPE`, `SPECULATIVE_METHOD`, and
-`SPECULATIVE_TOKENS`. [Example Profile](qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-fp8kv-1x262K-text-only.env)
+A Profile is a context and memory reference for a route, not a hard model
+metadata constraint. Checkpoint properties (`MODEL_FAMILY`, `MODEL_VARIANT`,
+`QUANTIZATION`) are derived from `MODEL_DIR` (`config.json`, GGUF metadata, and
+`hf_quant_config.json`/`params.json` when available). Explicit CLI/environment
+overrides win; legacy values in a Profile are used only as a fallback when
+checkpoint metadata is unavailable, and a metadata mismatch does not reject a
+route that the runtime can start.
+
+Use one `KEY=value` per line. Required fields are `KV_CACHE_DTYPE`,
+`MAX_MODEL_LEN`, `GPU_UTIL`, `MAX_NUM_SEQS`, `MESSAGE_TYPE`,
+`SPECULATIVE_METHOD`, and `SPECULATIVE_TOKENS`. The legacy metadata keys
+`MODEL_FAMILY`, `MODEL_VARIANT`, and `QUANTIZATION` remain optional for local
+Profiles. [Example Profile](qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-fp8kv-1x262K-text-only.env)
 
 The launcher selects the KV page layout and displays it in `--print-config`.
 Existing `VLLM_KV_CACHE_LAYOUT` overrides still take precedence.

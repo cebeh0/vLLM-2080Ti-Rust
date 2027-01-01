@@ -151,15 +151,22 @@ Launcher 也会把旧版按硬件优先的路径和历史 Profile 文件名（�
 目录编码模型、量化、硬件容量和拓扑，文件名编码运行时路线。例如
 `qwen4-35b-a3b/fp8_w8a16/4x16G/tp2pp2/mtp3-fp8kv-1x1M-text-image.env` 是四卡 T10 TP2 × PP2、MTP/3、FP8 KV 路线。
 Muse 流水线 Profile 可用 `MUSE_PP_LAYER_PARTITION` 设置两个阶段的解码层数，例如 `29,23`。两个正整数用逗号分隔，总和必须为 52。
-Qwen4 TP2 × PP2 Profile 设置 `QWEN4_PARALLEL=tp2pp2`，并用 `QWEN4_PP_LAYER_PARTITION` 设置两个阶段的解码层数。两个正整数用逗号分隔，总和必须为 40，例如 `21,19` 或 `22,18`。Qwen4 NVFP4 KV TP2 × PP2 档使用 MTP，草稿权重来自 FP8 检查点（`SPECULATIVE_MODEL=Qwen4-35B-A3B-FP8`）；相对草稿路径会在 NVFP4 目标目录的父目录下解析，若该目录不存在，请用 `SPECULATIVE_MODEL` 覆盖为 FP8 检查点的绝对路径。Fast 模式下 Launcher 会为 TP2 × PP2 启用 SM75 tuned QSA/GDN/PCIe 内核环境但不传入 `--enable-hc-sp`，因为运行时将 HC sequence parallelism 限定在 PP1；FP8 四路 MTP 档使用 1,024 token 分块以保持 tuned 四卡峰值差低于 3%。Qwen4 FP8 KV TP2 × PP2 的 DFlash2 增量档使用 `SPECULATIVE_METHOD=dflash`、`SPECULATIVE_TOKENS=7` 和 `SPECULATIVE_MODEL=Qwen4-35B-A3B-DFlash2`，需要 `docker/sm75/patches/qwen4/dflash2-pp2.patch` 运行时补丁，并把 `QWEN4_PP_LAYER_PARTITION` 保持在 `20,20`、`21,19`、`22,18` 或 `23,17`，以保证辅助捕获层按顺序分布在各 PP 阶段。
+Qwen4 TP2 × PP2 Profile 设置 `QWEN4_PARALLEL=tp2pp2`，并用 `QWEN4_PP_LAYER_PARTITION` 设置两个阶段的解码层数。两个正整数用逗号分隔，总和必须为 40，例如 `21,19` 或 `22,18`。Qwen4 NVFP4 KV TP2 × PP2 档使用 MTP，草稿权重来自 FP8 检查点（`SPECULATIVE_MODEL=Qwen4-35B-A3B-FP8`）；相对草稿路径会在 NVFP4 目标目录的父目录下解析，若该目录不存在，请用 `SPECULATIVE_MODEL` 覆盖为 FP8 检查点的绝对路径。Fast 模式下 Launcher 会为 TP2 × PP2 启用 SM75 tuned QSA/GDN/PCIe 内核环境但不传入 `--enable-hc-sp`，因为运行时将 HC sequence parallelism 限定在 PP1，且在 PP>1 强制 `QWEN4_HC_SP=1` 会快速失败；FP8 四路 MTP 档使用 1,024 token 分块以保持 tuned 四卡峰值差低于 3%。Qwen4 FP8 KV TP2 × PP2 的 DFlash2 增量档使用 `SPECULATIVE_METHOD=dflash`、`SPECULATIVE_TOKENS=7` 和 `SPECULATIVE_MODEL=Qwen4-35B-A3B-DFlash2`，需要 `docker/sm75/patches/qwen4/dflash2-pp2.patch` 运行时补丁，并把 `QWEN4_PP_LAYER_PARTITION` 保持在 `20,20`、`21,19`、`22,18` 或 `23,17`，以保证辅助捕获层按顺序分布在各 PP 阶段。
 上下文按十进制千位标记，例如 `MAX_MODEL_LEN=262144` 写作 `262K`。
 `SPECULATIVE_METHOD` 可选 `none`、`mtp`、`dflash` 或 `dspark`，草稿长度由
 `SPECULATIVE_TOKENS` 设置。DSpark 从 Inkling 官方权重目录加载草稿。
 
-每行写一个 `KEY=value`。必填字段为 `MODEL_FAMILY`、`MODEL_VARIANT`、
-`QUANTIZATION`、`KV_CACHE_DTYPE`、`MAX_MODEL_LEN`、`GPU_UTIL`、
-`MAX_NUM_SEQS`、`MESSAGE_TYPE`、`SPECULATIVE_METHOD` 和
-`SPECULATIVE_TOKENS`。[Profile 示例](qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-fp8kv-1x262K-text-only.env)
+Profile 是路线的上下文与显存预算参考，不是模型元数据的硬约束。检查点属性
+（`MODEL_FAMILY`、`MODEL_VARIANT`、`QUANTIZATION`）由 Launcher 从 `MODEL_DIR`
+（`config.json`、GGUF 元数据，以及可用的 `hf_quant_config.json`/`params.json`）
+自动推导。显式 CLI/环境变量覆盖优先；Profile 中的旧式元数据字段仅在无法读取检查点
+元数据时作为回退，元数据不一致不会拒绝运行时能够启动的路线。
+
+每行写一个 `KEY=value`。必填字段为 `KV_CACHE_DTYPE`、`MAX_MODEL_LEN`、
+`GPU_UTIL`、`MAX_NUM_SEQS`、`MESSAGE_TYPE`、`SPECULATIVE_METHOD` 和
+`SPECULATIVE_TOKENS`。旧式元数据字段 `MODEL_FAMILY`、`MODEL_VARIANT`、
+`QUANTIZATION` 仍作为本地 Profile 的可选字段保留。
+[Profile 示例](qwen38-27b/int4_w4a16/2x16G/tp2/mtp3-fp8kv-1x262K-text-only.env)
 
 Launcher 自动选择 KV 页布局，可用 `--print-config` 查看。已有的
 `VLLM_KV_CACHE_LAYOUT` 显式设置依然优先。双 RTX 2080 Ti 的 Inkling DSpark 档显式指定 `LBNHC`。

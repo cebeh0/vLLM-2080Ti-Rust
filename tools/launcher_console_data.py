@@ -36,9 +36,11 @@ from typing import Any, Iterable, Mapping, Sequence
 try:  # pragma: no cover - import style depends on how the module is loaded
     from .launcher_ui import Line, Segment, Style, Theme, clip_text, display_width, st, wrap_segments, wrap_text
     from . import launcher_presets as presets
+    from . import launcher_model_metadata as model_metadata
 except ImportError:  # pragma: no cover
     from launcher_ui import Line, Segment, Style, Theme, clip_text, display_width, st, wrap_segments, wrap_text
     import launcher_presets as presets
+    import launcher_model_metadata as model_metadata
 
 PresetStore = presets.PresetStore
 PresetError = presets.PresetError
@@ -1147,8 +1149,8 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "update_log": "Update log",
         "update_no_log": "No update log yet. Press C to check or U to update.",
         "update_confirm_title": "Run runtime update",
-        "update_confirm_body": "Run ./update.sh now? Services continue running but may need a restart after the update.",
-        "update_confirm_build_body": "Run ./update.sh and rebuild the runtime image? This can take a while.",
+        "update_confirm_body": "Run ./update.sh on the {channel} channel now? Services continue running but may need a restart after the update.",
+        "update_confirm_build_body": "Run ./update.sh on the {channel} channel and rebuild the runtime image? This can take a while.",
         "update_confirm_run": "Run update",
         "update_started": "Update started",
         "update_done": "Update finished successfully",
@@ -1157,7 +1159,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "update_error": "Update check failed: {error}",
         "update_busy": "Another update is already running",
         "update_no_script": "update.sh was not found in the repository root",
-        "update_hint": "C check · U update · B update+build · R rebuild · N notes · A auto-check · PgUp/PgDn log",
+        "update_hint": "C check · U update · B update+build · R rebuild · N notes · A auto-check · S stable · D dev · PgUp/PgDn log",
         "update_notes_title": "Update v{version} — release notes",
         "update_notes_empty": "No release notes were provided for this version.",
         "update_notes_unavailable": "No release notes available yet — run a check first.",
@@ -1169,6 +1171,12 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "update_auto_toggle": "Auto-check",
         "update_auto_enabled": "Startup update check enabled",
         "update_auto_disabled": "Startup update check disabled",
+        "update_channel": "Channel",
+        "update_channel_stable": "Stable",
+        "update_channel_dev": "Dev",
+        "update_channel_dev_with_ref": "Dev ({ref})",
+        "update_channel_set": "Update channel: {channel}",
+        "update_channel_busy": "Wait for the current update task to finish before switching channels",
         "modal_hint_notes": "↑↓/PgUp/PgDn scroll · ←→/Tab buttons · Enter confirm · Esc close",
         "field_optimization_level": "vLLM optimization level (-O0..-O3)",
         "field_prefill_interval": "Prefill schedule interval (steps)",
@@ -1258,7 +1266,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "modal_step_hint": "Click < > or press [ ] / < > to step the value · Enter confirms",
         "footer_instances": "N new · R rename · D delete · T/P restart · F refresh · F3/F4 switch · C chat · M monitor · Q quit",
         "footer_cache": "↑↓ select · Enter reuse · B bind · D delete · C clear all · R refresh",
-        "footer_update": "C check · U update · B update+build · R rebuild · N notes · A auto-check · PgUp/PgDn log",
+        "footer_update": "C check · U update · B update+build · R rebuild · N notes · A auto-check · S stable · D dev · PgUp/PgDn log",
         "footer_nav_menu": "↑↓ page · → enter · 1-9 jump · 0 update · ? help",
         "footer_settings_cat": "↑↓ category · → content · ←/Esc nav",
         "footer_system_cat": "↑↓ panel · → content · ←/Esc nav",
@@ -1267,8 +1275,8 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "chat_no_blocks": "No foldable blocks in this chat slot",
         "chat_block_focus": "Block {index}/{total}: {block}",
         "field_ctx_size_hint": "Qwen4 only supports DCP2 with TP4 × PP1, FP8/FP16 KV, BLNHC and DFlash2/looped AR.",
-        "help_key_tools": "Instances: F3/F4 switch globally, or click a row in the sidebar; click the header chip or INSTANCES header to open details. System holds runtime paths (Profile/Template dirs editable via directory browser; runtime root/tools/log/state/JIT/UI paths shown read-only), startup & runtime options (startup timeout, smoke-test skip, CUDA device order), appearance/language preferences, Help (full operations guide), About (project, author and runtime info), JIT cache and Update (JIT Cache: R/B/U/Enter/D/C; Update: C check, U update, B update+build, N notes, A startup auto-check).",
-        "help_source_update": "System → Update calls ./update.sh, auto-checks once at startup (A toggles), shows release notes before asking to update, and streams the log.",
+        "help_key_tools": "Instances: F3/F4 switch globally, or click a row in the sidebar; click the header chip or INSTANCES header to open details. System holds runtime paths (Profile/Template dirs editable via directory browser; runtime root/tools/log/state/JIT/UI paths shown read-only), startup & runtime options (startup timeout, smoke-test skip, CUDA device order), appearance/language preferences, Help (full operations guide), About (project, author and runtime info), JIT cache and Update (JIT Cache: R/B/U/Enter/D/C; Update: C check, U update, B update+build, N notes, A startup auto-check, S stable channel, D dev channel).",
+        "help_source_update": "System → Update calls ./update.sh, auto-checks once at startup (A toggles), follows the official stable release by default and can switch to the development branch dev (D), shows release notes before asking to update, and streams the log.",
         "help_source_cache": "System → JIT Cache lists .cache/vllm-docker-* style bundles with SHA keys, deletion and saved-config reuse.",
         "profiles_show_all": "Show all",
         "profiles_folders": "Folders",
@@ -1289,7 +1297,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "profile_guide_back": "Back",
         "profile_guide_next": "Next",
         "profile_guide_start": "Start service",
-        "profile_guide_dspine_requires": "DSpine2 requires a Qwen4 FP8 target model (MODEL_FAMILY=qwen4_moe, MODEL_VARIANT=fp8, QUANTIZATION=fp8).",
+        "profile_guide_dspine_requires": "DSpine2 requires a Qwen4 MoE target model (MODEL_FAMILY=qwen4_moe).",
         "profile_guide_dspark_requires": "DSpark requires an Inkling2 or DeepSeek-V4.1 target model.",
         "profile_guide_dspine_locked_note": "The DSpine2 route locks concurrency=1, text-only input, FP8 KV and context <= 131072.",
         "profile_guide_context_dspine_limit": "DSpine2 supports at most 131072 context tokens.",
@@ -1306,7 +1314,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "profile_guide_spec_dflash2": "DFlash2",
         "profile_guide_spec_dflash2_desc": "Default 7 draft tokens; separate DFlash2 draft model",
         "profile_guide_spec_dspine": "DSpine2",
-        "profile_guide_spec_dspine_desc": "Default 7 draft tokens; Qwen4 FP8 DSpine2 draft",
+        "profile_guide_spec_dspine_desc": "Default 7 draft tokens; Qwen4 DSpine2 draft",
         "profile_guide_spec_dspark": "DSpark",
         "profile_guide_spec_dspark_desc": "Default 7 draft tokens; Inkling2 / DeepSeek DSpark draft",
         "profile_guide_spec_mtp": "MTP",
@@ -1574,8 +1582,8 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "update_log": "更新日志",
         "update_no_log": "暂无更新日志。按 C 检查更新，按 U 开始更新。",
         "update_confirm_title": "执行运行时更新",
-        "update_confirm_body": "现在运行 ./update.sh 吗？运行中的服务会继续运行，但更新后可能需要重启。",
-        "update_confirm_build_body": "运行 ./update.sh 并重新构建运行时镜像吗？这可能需要一些时间。",
+        "update_confirm_body": "现在在“{channel}”更新渠道运行 ./update.sh 吗？运行中的服务会继续运行，但更新后可能需要重启。",
+        "update_confirm_build_body": "在“{channel}”更新渠道运行 ./update.sh 并重新构建运行时镜像吗？这可能需要一些时间。",
         "update_confirm_run": "开始更新",
         "update_started": "更新已开始",
         "update_done": "更新成功完成",
@@ -1584,7 +1592,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "update_error": "检查更新失败：{error}",
         "update_busy": "已有更新任务在运行",
         "update_no_script": "仓库根目录中未找到 update.sh",
-        "update_hint": "C 检查 · U 更新 · B 更新并构建 · R 重建 · N 更新说明 · A 自动检查 · PgUp/PgDn 日志",
+        "update_hint": "C 检查 · U 更新 · B 更新并构建 · R 重建 · N 更新说明 · A 自动检查 · S 正式版 · D 开发版 · PgUp/PgDn 日志",
         "update_notes_title": "v{version} 更新说明",
         "update_notes_empty": "该版本未提供更新说明。",
         "update_notes_unavailable": "暂无更新说明，请先检查更新。",
@@ -1596,6 +1604,12 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "update_auto_toggle": "自动检查",
         "update_auto_enabled": "已开启启动时自动检查更新",
         "update_auto_disabled": "已关闭启动时自动检查更新",
+        "update_channel": "渠道",
+        "update_channel_stable": "正式版",
+        "update_channel_dev": "开发版",
+        "update_channel_dev_with_ref": "开发版（{ref}）",
+        "update_channel_set": "更新渠道：{channel}",
+        "update_channel_busy": "当前更新任务进行中，完成后再切换渠道",
         "modal_hint_notes": "↑↓/PgUp/PgDn 滚动 · ←→/Tab 选按钮 · Enter 确认 · Esc 关闭",
         "field_optimization_level": "vLLM 优化级别（-O0..-O3）",
         "field_prefill_interval": "Prefill 调度间隔（步）",
@@ -1685,7 +1699,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "modal_step_hint": "点击 < > 或按 [ ] / < > 阶梯调整数值 · Enter 确认",
         "footer_instances": "N 新建 · R 重命名 · D 删除 · T/P 重启 · F 刷新 · F3/F4 切换 · C 对话 · M 监控 · Q 退出",
         "footer_cache": "↑↓ 选择 · Enter 复用 · B 绑定 · D 删除 · C 清空全部 · R 刷新",
-        "footer_update": "C 检查 · U 更新 · B 更新并构建 · R 重建 · N 更新说明 · A 自动检查 · PgUp/PgDn 日志",
+        "footer_update": "C 检查 · U 更新 · B 更新并构建 · R 重建 · N 更新说明 · A 自动检查 · S 正式版 · D 开发版 · PgUp/PgDn 日志",
         "footer_nav_menu": "↑↓ 页面 · → 进入 · 1-9 跳转 · 0 更新 · ? 帮助",
         "footer_settings_cat": "↑↓ 分类 · → 内容 · ←/Esc 导航",
         "footer_system_cat": "↑↓ 面板 · → 内容 · ←/Esc 导航",
@@ -1694,8 +1708,8 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "chat_no_blocks": "当前对话窗口没有可折叠的块",
         "chat_block_focus": "块 {index}/{total}：{block}",
         "field_ctx_size_hint": "Qwen4 仅在 TP4 × PP1、FP8/FP16 KV、BLNHC 与 DFlash2/循环 AR 下支持 DCP2。",
-        "help_key_tools": "实例：任意页面按 F3/F4，或点击侧栏列表切换；点击顶部实例标签或 INSTANCES 标题打开详情。系统页包含运行时与目录（配置/模板目录可用目录浏览器修改；运行时根目录/工具目录/日志/状态/JIT/UI 路径只读展示）、启动与运行环境（启动超时、跳过 smoke 测试、CUDA 设备顺序）、外观与界面偏好、帮助（完整操作指南）、关于（项目、作者与运行时信息）、JIT 缓存与更新（JIT 缓存：R/B/U/Enter/D/C；更新：C 检查、U 更新、B 更新并构建、N 更新说明、A 启动自动检查）。",
-        "help_source_update": "系统 → 更新调用仓库里的 ./update.sh；启动时自动检查一次（A 可关闭），发现新版本先展示更新说明再询问是否更新，日志实时滚动。",
+        "help_key_tools": "实例：任意页面按 F3/F4，或点击侧栏列表切换；点击顶部实例标签或 INSTANCES 标题打开详情。系统页包含运行时与目录（配置/模板目录可用目录浏览器修改；运行时根目录/工具目录/日志/状态/JIT/UI 路径只读展示）、启动与运行环境（启动超时、跳过 smoke 测试、CUDA 设备顺序）、外观与界面偏好、帮助（完整操作指南）、关于（项目、作者与运行时信息）、JIT 缓存与更新（JIT 缓存：R/B/U/Enter/D/C；更新：C 检查、U 更新、B 更新并构建、N 更新说明、A 启动自动检查、S 正式版渠道、D 开发版渠道）。",
+        "help_source_update": "系统 → 更新调用仓库里的 ./update.sh；启动时自动检查一次（A 可关闭），默认跟踪正式版 Release，可切换为开发分支 dev（D），发现新版本先展示更新说明再询问是否更新，日志实时滚动。",
         "help_source_cache": "系统 → JIT 缓存列出 .cache/vllm-docker-* 等缓存目录，可按 SHA 管理、删除并复用绑定的启动配置。",
         "profiles_show_all": "显示全部",
         "profiles_folders": "目录",
@@ -1716,7 +1730,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "profile_guide_back": "上一步",
         "profile_guide_next": "下一步",
         "profile_guide_start": "启动服务",
-        "profile_guide_dspine_requires": "DSpine2 需要 Qwen4 FP8 目标模型（MODEL_FAMILY=qwen4_moe、MODEL_VARIANT=fp8、QUANTIZATION=fp8）。",
+        "profile_guide_dspine_requires": "DSpine2 需要 Qwen4 MoE 目标模型（MODEL_FAMILY=qwen4_moe）。",
         "profile_guide_dspark_requires": "DSpark 需要 Inkling2 或 DeepSeek-V4.1 目标模型。",
         "profile_guide_dspine_locked_note": "DSpine2 路线锁定并发=1、仅文本、FP8 KV 且上下文 ≤ 131072。",
         "profile_guide_context_dspine_limit": "DSpine2 最多支持 131072 上下文 tokens。",
@@ -1733,7 +1747,7 @@ EXTRA_I18N: dict[str, dict[str, str]] = {
         "profile_guide_spec_dflash2": "DFlash2",
         "profile_guide_spec_dflash2_desc": "预测数默认 7；使用独立 DFlash2 草稿模型",
         "profile_guide_spec_dspine": "DSpine2",
-        "profile_guide_spec_dspine_desc": "预测数默认 7；Qwen4 FP8 专用 DSpine2 草稿",
+        "profile_guide_spec_dspine_desc": "预测数默认 7；Qwen4 专用 DSpine2 草稿",
         "profile_guide_spec_dspark": "DSpark",
         "profile_guide_spec_dspark_desc": "预测数默认 7；Inkling2 / DeepSeek DSpark 草稿",
         "profile_guide_spec_mtp": "MTP",
@@ -2541,6 +2555,8 @@ RUNTIME_POLICY_KEYS: tuple[str, ...] = (
     "LIVE_METRICS",
     "QWEN4_SM75_TUNING",
     "QWEN4_HC_SP",
+    "QWEN4_QSA_INDEXER_DECODE_WMMA",
+    "QWEN4_SM75_DEFAULT_KV_SCALES",
 )
 RUNTIME_POLICY_DEFAULTS: dict[str, str] = {
     "SAFETY_DIAGNOSTICS": "0",
@@ -2548,6 +2564,8 @@ RUNTIME_POLICY_DEFAULTS: dict[str, str] = {
     "LIVE_METRICS": "1",
     "QWEN4_SM75_TUNING": "auto",
     "QWEN4_HC_SP": "auto",
+    "QWEN4_QSA_INDEXER_DECODE_WMMA": "0",
+    "QWEN4_SM75_DEFAULT_KV_SCALES": "1",
 }
 GRAPH_POLICY_OPTIONS: tuple[str, ...] = (
     "eager",
@@ -2594,6 +2612,8 @@ PROFILE_KEYS: tuple[str, ...] = (
     "LIVE_METRICS",
     "QWEN4_SM75_TUNING",
     "QWEN4_HC_SP",
+    "QWEN4_QSA_INDEXER_DECODE_WMMA",
+    "QWEN4_SM75_DEFAULT_KV_SCALES",
     "EXPERIMENTAL",
     "MODEL_FAMILY",
     "MODEL_VARIANT",
@@ -2632,6 +2652,8 @@ PROFILE_KEYS: tuple[str, ...] = (
 )
 
 PROFILE_RESET_KEYS = tuple(k for k in PROFILE_KEYS if k not in {"MODE", *RUNTIME_POLICY_KEYS})
+
+DERIVED_METADATA_KEYS = frozenset({"MODEL_FAMILY", "MODEL_VARIANT", "QUANTIZATION"})
 
 PATH_KEYS = {
     "MODEL_DIR",
@@ -2709,6 +2731,8 @@ EXTRA_CONFIG_KEYS = (
     "LIVE_METRICS",
     "QWEN4_SM75_TUNING",
     "QWEN4_HC_SP",
+    "QWEN4_QSA_INDEXER_DECODE_WMMA",
+    "QWEN4_SM75_DEFAULT_KV_SCALES",
     "FORCE_SM75_FEATURES",
     "MODE",
     "PORT",
@@ -2793,6 +2817,8 @@ BOOLEAN_KEYS = {
     "DEEPSEEK_MARLIN",
     "SAFETY_DIAGNOSTICS",
     "LIVE_METRICS",
+    "QWEN4_SM75_DEFAULT_KV_SCALES",
+    "QWEN4_QSA_INDEXER_DECODE_WMMA",
     "FORCE_SM75_FEATURES",
 }
 
@@ -3041,136 +3067,18 @@ def read_json_file(path: Path) -> dict[str, Any]:
 
 
 def detect_model_family(path: str | Path) -> str:
-    directory = Path(path)
-    config = read_json_file(directory / "config.json") if (directory / "config.json").is_file() else {}
-    text_cfg = config.get("text_config") if isinstance(config.get("text_config"), dict) else {}
-    identifiers = [str(config.get("model_type", "")), str(text_cfg.get("model_type", ""))]
-    arch = config.get("architectures")
-    if isinstance(arch, list):
-        identifiers.extend(str(item) for item in arch)
-    text_arch = text_cfg.get("architectures") if isinstance(text_cfg, dict) else None
-    if isinstance(text_arch, list):
-        identifiers.extend(str(item) for item in text_arch)
-    normalized = " ".join(identifiers).lower().replace("-", "_")
-    compact = re.sub(r"[^a-z0-9]+", "", normalized)
-    # NemoChonk checkpoints use the Mistral Large 5 sparse-MQA layout and can
-    # wrap it in a Pixtral config. The raw HF config identifies it by these
-    # feature fields rather than by a stable model_type.
-    configs = [config] + ([text_cfg] if text_cfg else [])
-    if any(isinstance(cfg, dict) and cfg.get("hybrid_layer_pattern") and cfg.get("gdp") for cfg in configs):
-        return "nemochonk"
-    if "deepseek_v41" in normalized or "deepseekv41" in compact:
-        return "deepseek_v41"
-    if (
-        "mistral_large5" in normalized
-        or "mistral_large_5" in normalized
-        or "mistrallarge5" in compact
-        or "nemochonk" in compact
-    ):
-        return "nemochonk"
-    if "muse_glimmer" in normalized or "museglimmer" in compact:
-        return "muse_glimmer"
-    # Directory names are more reliable than the config model_type for
-    # DFlash draft/assistant checkpoints: their config is Qwen3-based even
-    # when they belong to a Muse or NemoChonk wrapper.
-    lower = str(path).lower()
-    if any(token in lower for token in ("nemochonk", "nemo-chonk", "nemo_chonk")):
-        return "nemochonk"
-    if "muse-glimmer" in lower or "muse_glimmer" in lower or "museglimmer" in lower:
-        return "muse_glimmer"
-    if "deepseek" in lower and ("v4.1" in lower or "v41" in lower):
-        return "deepseek_v41"
-    if "qwen4_moe" in normalized or "qwen4moe" in compact:
-        return "qwen4_moe"
-    if "qwen4" in compact:
-        return "qwen4"
-    if "qwen3_5_moe" in normalized or "qwen35moe" in compact:
-        return "qwen35moe"
-    if (
-        "qwen3_5" in normalized
-        or "qwen3.5" in normalized
-        or "qwen3_8" in normalized
-        or "qwen3.8" in normalized
-        or "qwen35" in compact
-        or "qwen38" in compact
-    ):
-        return "qwen35"
-    if "gemma4" in compact:
-        return "gemma4"
-    if "inkling2" in compact:
-        return "inkling2"
-    # DFlash draft configs (for example Qwen3.8 Flash Next) use Qwen3
-    # architectures; the directory name identifies the target family.
-    if "gemma" in lower:
-        return "gemma4"
-    if "inkling-2" in lower or "inkling2" in lower:
-        return "inkling2"
-    if any(token in lower for token in ("qwen4", "flash-next", "flash_next")):
-        return "qwen4"
-    if any(token in lower for token in ("qwen*moe", "moe*qwen")):
-        return "qwen35moe"
-    if any(
-        token in lower
-        for token in ("qwen3.5", "qwen3_5", "qwen35", "qwen3.6", "qwen36", "qwen3.8", "qwen38", "qwen3_8")
-    ):
-        return "qwen35"
-    if "qwen" in compact:
-        return "qwen"
-    return "qwen"
+    """Detect the model family from config.json, GGUF metadata, or directory name."""
+    return model_metadata.detect_family(path)
 
 
 def detect_quantization(path: str | Path, family: str | None = None) -> str:
-    directory = Path(path)
-    config = read_json_file(directory / "config.json") if (directory / "config.json").is_file() else {}
-    quant = config.get("quantization_config") if config else {}
-    text_cfg = config.get("text_config") if config else None
-    if not isinstance(quant, dict):
-        quant = {}
-    if isinstance(text_cfg, dict) and not quant:
-        quant = text_cfg.get("quantization_config") or {}
-        if not isinstance(quant, dict):
-            quant = {}
-    if isinstance(quant, dict):
-        method = quant.get("quant_method")
-        if method == "modelopt":
-            algo = str(quant.get("quant_algo") or "")
-            if algo == "MIXED_PRECISION":
-                method = "modelopt_mixed"
-            elif algo == "FP8":
-                method = "modelopt"
-            else:
-                # Leave unknown ModelOpt variants (NVFP4, MXFP8, custom
-                # algorithms) to vLLM's config-driven auto-detection.
-                method = None
-        if method in {"fp8", "modelopt", "modelopt_mixed"}:
-            return str(method)
-        formats: set[str] = set()
-        if isinstance(quant.get("format"), str):
-            formats.add(quant["format"])
-        groups = quant.get("config_groups")
-        if isinstance(groups, dict):
-            for group in groups.values():
-                if isinstance(group, dict) and isinstance(group.get("format"), str):
-                    formats.add(group["format"])
-        if method == "compressed-tensors" and formats & {
-            "pack-quantized",
-            "nvfp4-pack-quantized",
-        }:
-            return str(method)
-        if quant:
-            # An explicit quantization config is authoritative: do not fall
-            # back to directory-name heuristics when its variant is unknown.
-            return ""
-    lower = str(path).lower()
-    if "fp8" in lower:
-        return "fp8"
-    if "gptq" in lower:
-        return "gptq_marlin"
-    if "awq" in lower:
-        return "awq_marlin"
-    if "quark" in lower:
-        return "quark"
-    return ""
+    """Detect weight quantization metadata; empty means vLLM auto or unknown."""
+    value = model_metadata.detect_quantization(path, family)
+    return "" if value == "__no_guess__" else value
+
+
+def detect_variant(path: str | Path, family: str | None = None, quantization: str | None = None) -> str:
+    return model_metadata.detect_variant(path, family, quantization)
 
 
 def read_model_summary(path: str | Path) -> ModelSummary:
@@ -3343,14 +3251,15 @@ def scan_profiles(profile_dir: Path) -> list[ProfileInfo]:
             continue
         relative = str(path.relative_to(profile_dir))
         values = read_env_profile(path)
+        hints = model_metadata.profile_path_metadata_hints(relative)
         profiles.append(
             ProfileInfo(
                 path=path,
                 relative=relative,
                 values=values,
-                family=values.get("MODEL_FAMILY", ""),
-                variant=values.get("MODEL_VARIANT", ""),
-                quant=values.get("QUANTIZATION", ""),
+                family=values.get("MODEL_FAMILY", "") or hints["MODEL_FAMILY"],
+                variant=values.get("MODEL_VARIANT", "") or hints["MODEL_VARIANT"],
+                quant=values.get("QUANTIZATION", "") or hints["QUANTIZATION"],
                 kv_dtype=values.get("KV_CACHE_DTYPE", ""),
                 max_model_len=values.get("MAX_MODEL_LEN", ""),
                 max_num_seqs=values.get("MAX_NUM_SEQS", ""),
@@ -4254,6 +4163,8 @@ FIELD_SPECS: tuple[FieldSpec, ...] = (
     FieldSpec("LIVE_METRICS", "field_live_metrics", "service", "toggle"),
     FieldSpec("QWEN4_SM75_TUNING", "field_qwen4_sm75_tuning", "runtime", "choice", TRISTATE_OPTIONS, arch_scope="sm75"),
     FieldSpec("QWEN4_HC_SP", "field_qwen4_hc_sp", "runtime", "choice", TRISTATE_OPTIONS, arch_scope="sm75"),
+    FieldSpec("QWEN4_QSA_INDEXER_DECODE_WMMA", "field_qwen4_wmma_decode_indexer", "runtime", "toggle", arch_scope="sm75"),
+    FieldSpec("QWEN4_SM75_DEFAULT_KV_SCALES", "field_qwen4_default_kv_scales", "runtime", "toggle", arch_scope="sm75"),
     FieldSpec("OPTIMIZATION_LEVEL", "field_optimization_level", "runtime", "choice", ("", "0", "1", "2", "3")),
     FieldSpec("ATTENTION_BACKEND", "field_attention_backend", "runtime", "choice", ("", "FLASH_ATTN", "TRITON_ATTN", "FLASHINFER", "XFORMERS")),
     FieldSpec("VLLM_SM75_PREFER_HUMMING", "field_sm75_prefer_humming", "runtime", "choice", ("", "1", "0"), arch_scope="sm75"),
@@ -4546,6 +4457,7 @@ MODEL_GATED_PREFIXES: tuple[tuple[str, frozenset[str]], ...] = (
 )
 MODEL_GATED_KEYS: dict[str, frozenset[str]] = {
     "DECODE_CONTEXT_PARALLEL_SIZE": frozenset({"qwen4_moe"}),
+    "QWEN4_QSA_INDEXER_DECODE_WMMA": frozenset({"qwen4_moe"}),
     "VLLM_SM75_PREFER_HUMMING": frozenset({"qwen4_moe", "qwen35", "qwen35moe"}),
     "DEEPSEEK_MARLIN": frozenset({"deepseek_v41"}),
 }
@@ -4653,6 +4565,8 @@ EXTRA_LABELS: dict[str, dict[str, str]] = {
         "field_disable_log_stats": "Disable log stats (DISABLE_LOG_STATS, legacy)",
         "field_qwen4_sm75_tuning": "Qwen4 SM75 tuned kernels (QWEN4_SM75_TUNING)",
         "field_qwen4_hc_sp": "Qwen4 HC-SP (QWEN4_HC_SP)",
+        "field_qwen4_wmma_decode_indexer": "Qwen4 WMMA QSA decode indexer (QWEN4_QSA_INDEXER_DECODE_WMMA)",
+        "field_qwen4_default_kv_scales": "Qwen4 default calibrated FP8 KV scales (QWEN4_SM75_DEFAULT_KV_SCALES)",
         "field_port": "API port",
         "field_served_name": "Served model name",
         "field_scope": "Service scope",
@@ -4721,6 +4635,8 @@ EXTRA_LABELS: dict[str, dict[str, str]] = {
         "field_disable_log_stats": "关闭日志统计（DISABLE_LOG_STATS，旧参数）",
         "field_qwen4_sm75_tuning": "Qwen4 SM75 调优内核（QWEN4_SM75_TUNING）",
         "field_qwen4_hc_sp": "Qwen4 HC-SP（QWEN4_HC_SP）",
+        "field_qwen4_wmma_decode_indexer": "Qwen4 WMMA QSA 解码索引器（QWEN4_QSA_INDEXER_DECODE_WMMA）",
+        "field_qwen4_default_kv_scales": "Qwen4 默认校准 FP8 KV scale（QWEN4_SM75_DEFAULT_KV_SCALES）",
         "field_port": "API 端口",
         "field_served_name": "对外模型名",
         "field_scope": "服务范围",
@@ -4802,6 +4718,7 @@ class UiState:
     auto_match_profile: bool = True
     auto_open_chat: bool = True
     update_auto_check: bool = True
+    update_channel: str = "stable"
     live_metrics: bool = True
     temperature: float = 0.7
     max_tokens: int = 0
@@ -4830,6 +4747,7 @@ class UiState:
         state.auto_match_profile = bool(data.get("auto_match_profile", True))
         state.auto_open_chat = bool(data.get("auto_open_chat", True))
         state.update_auto_check = bool(data.get("update_auto_check", True))
+        state.update_channel = "dev" if str(data.get("update_channel", "")).strip().lower() == "dev" else "stable"
         state.live_metrics = bool(data.get("live_metrics", True))
         try:
             state.temperature = float(data.get("temperature", 0.7))
@@ -4863,6 +4781,7 @@ class UiState:
             "auto_match_profile": self.auto_match_profile,
             "auto_open_chat": self.auto_open_chat,
             "update_auto_check": self.update_auto_check,
+            "update_channel": self.update_channel,
             "live_metrics": self.live_metrics,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
@@ -5473,10 +5392,32 @@ class LauncherConfig:
                 if Path(resolved_file).is_file():
                     self.profile_file = resolved_file
                     self.base = read_env_profile(Path(resolved_file))
+        detected_metadata = self._checkpoint_metadata()
+        if detected_metadata:
+            for key in DERIVED_METADATA_KEYS:
+                detected = detected_metadata.get(key, "")
+                current = str(self.values.get(key, ""))
+                base_value = str(self.base.get(key, ""))
+                if not current or current == base_value:
+                    self.values[key] = detected
+        family = self.effective_family()
+        if not family:
+            family = str(self.base.get("MODEL_FAMILY", "")).strip().lower()
+        if family:
+            self._drop_unsupported_model_keys(family)
+        self._normalize_qwen4_wmma_dependency(family=family)
         self.explicit = set()
         for key, value in self.values.items():
             if key in PROFILE_KEYS:
                 if self.base.get(key) != value:
+                    if (
+                        key in DERIVED_METADATA_KEYS
+                        and value == detected_metadata.get(key, "")
+                    ):
+                        # Saved state carries derived checkpoint metadata.
+                        # Do not treat it as a user override when rebuilding
+                        # the explicit set after a restart.
+                        continue
                     self.explicit.add(key)
             elif (
                 key not in PATH_KEYS
@@ -5518,13 +5459,25 @@ class LauncherConfig:
             if base_prefix.lower() not in {"0", "false", "no", "off"}:
                 self.values["ENABLE_PREFIX_CACHING"] = "0"
                 self.explicit.add("ENABLE_PREFIX_CACHING")
-        family = self.effective_family()
-        if family:
-            self._drop_unsupported_model_keys(family)
         self.scan_profiles()
 
     def scan_profiles(self) -> None:
         self.profiles = scan_profiles(self.profile_dir)
+
+    def _checkpoint_metadata(self) -> dict[str, str]:
+        model_dir = self.values.get("MODEL_DIR", "")
+        if not model_dir or not Path(model_dir).is_dir():
+            return {}
+        if not model_metadata.has_checkpoint_metadata(model_dir):
+            return {}
+        family = detect_model_family(model_dir)
+        quant = detect_quantization(model_dir, family)
+        variant = detect_variant(model_dir, family, quant)
+        return {
+            "MODEL_FAMILY": family,
+            "MODEL_VARIANT": variant,
+            "QUANTIZATION": quant,
+        }
 
     def get(self, key: str, default: str = "") -> str:
         value = self.values.get(key)
@@ -5574,6 +5527,40 @@ class LauncherConfig:
         self.explicit.discard("REASONING_PARSER")
         self.state_raw.pop("REASONING_PARSER", None)
 
+    def _normalize_qwen4_wmma_dependency(
+        self, changed_key: str = "", *, mark_explicit: bool = False, family: str = ""
+    ) -> None:
+        """Keep the Qwen4 WMMA decode indexer coupled to Qwen4 SM75 tuning."""
+        family = (family or self.effective_family()).strip().lower()
+        if not family:
+            family = str(self.base.get("MODEL_FAMILY", "")).strip().lower()
+        if family != "qwen4_moe":
+            return
+        tuning = str(self.values.get("QWEN4_SM75_TUNING", "auto")).strip() or "auto"
+        wmma = str(self.values.get("QWEN4_QSA_INDEXER_DECODE_WMMA", "0")).strip() or "0"
+
+        def set_value(key: str, value: str) -> None:
+            self.values[key] = value
+            if mark_explicit:
+                self.explicit.add(key)
+
+        if changed_key == "QWEN4_QSA_INDEXER_DECODE_WMMA" and wmma == "1":
+            if tuning != "1":
+                set_value("QWEN4_SM75_TUNING", "1")
+            return
+        if changed_key == "QWEN4_SM75_TUNING":
+            if tuning == "0":
+                if wmma == "1":
+                    set_value("QWEN4_QSA_INDEXER_DECODE_WMMA", "0")
+            elif wmma == "1" and tuning != "1":
+                set_value("QWEN4_SM75_TUNING", "1")
+            return
+        if wmma == "1":
+            if tuning == "0":
+                set_value("QWEN4_QSA_INDEXER_DECODE_WMMA", "0")
+            elif tuning == "auto":
+                set_value("QWEN4_SM75_TUNING", "1")
+
     def set(self, key: str, value: str, *, explicit: bool = True) -> None:
         self.values[key] = value
         if explicit:
@@ -5618,6 +5605,18 @@ class LauncherConfig:
             self.scan_profiles()
         if key == "TEMPLATE_DIR":
             self.template_dir = Path(value).expanduser() if value else self.template_dir
+        if key in {
+            "MODEL_FAMILY",
+            "MODE",
+            "QWEN4_SM75_TUNING",
+            "QWEN4_QSA_INDEXER_DECODE_WMMA",
+        }:
+            changed = (
+                key
+                if key in {"QWEN4_SM75_TUNING", "QWEN4_QSA_INDEXER_DECODE_WMMA"}
+                else ""
+            )
+            self._normalize_qwen4_wmma_dependency(changed, mark_explicit=True)
 
     def launcher_text(self) -> str:
         if self._launcher_text is None:
@@ -5649,13 +5648,14 @@ class LauncherConfig:
             path = Path(self.profile_file)
             if path.is_file():
                 values = read_env_profile(path)
+                hints = model_metadata.profile_path_metadata_hints(self.profile)
                 return ProfileInfo(
                     path=path,
                     relative=self.profile,
                     values=values,
-                    family=values.get("MODEL_FAMILY", ""),
-                    variant=values.get("MODEL_VARIANT", ""),
-                    quant=values.get("QUANTIZATION", ""),
+                    family=values.get("MODEL_FAMILY", "") or hints["MODEL_FAMILY"],
+                    variant=values.get("MODEL_VARIANT", "") or hints["MODEL_VARIANT"],
+                    quant=values.get("QUANTIZATION", "") or hints["QUANTIZATION"],
                     kv_dtype=values.get("KV_CACHE_DTYPE", ""),
                     max_model_len=values.get("MAX_MODEL_LEN", ""),
                     max_num_seqs=values.get("MAX_NUM_SEQS", ""),
@@ -5684,10 +5684,33 @@ class LauncherConfig:
                 continue
             if self.values.get(key) == value:
                 self.values.pop(key, None)
+        model_dir = self.get("MODEL_DIR", "")
+        actual_family = ""
+        actual_quant = ""
+        actual_variant = ""
+        checkpoint_metadata = False
+        if model_dir and Path(model_dir).is_dir():
+            checkpoint_metadata = model_metadata.has_checkpoint_metadata(model_dir)
+            if checkpoint_metadata:
+                actual_family = detect_model_family(model_dir)
+                actual_quant = detect_quantization(model_dir, actual_family)
+                actual_variant = detect_variant(model_dir, actual_family, actual_quant)
+        applied_keys: set[str] = set()
         for key, value in info.values.items():
             if key in META_KEYS or key.startswith("LAST_"):
                 continue
+            if key in {"MODEL_FAMILY", "MODEL_VARIANT", "QUANTIZATION"} and checkpoint_metadata:
+                # The selected checkpoint owns its derived metadata; legacy
+                # profile labels must not replace it.
+                continue
+            if key == "MODEL_FAMILY" and actual_family:
+                continue
+            if key == "MODEL_VARIANT" and (actual_variant or actual_quant):
+                continue
+            if key == "QUANTIZATION" and actual_quant:
+                continue
             self.values[key] = value
+            applied_keys.add(key)
             self.explicit.discard(key)
         # Legacy profile MODE is loaded as a compatibility preset: fill axes
         # the profile did not set itself.
@@ -5696,11 +5719,37 @@ class LauncherConfig:
             for key, preset_value in LEGACY_MODE_PRESETS[profile_mode].items():
                 if not str(info.values.get(key, "")).strip() and key not in self.explicit:
                     self.values[key] = preset_value
+        # Profiles without metadata fall back to their path-derived reference
+        # metadata only when the selected checkpoint cannot provide it.
+        for key, fallback in (
+            ("MODEL_FAMILY", info.family),
+            ("MODEL_VARIANT", info.variant),
+            ("QUANTIZATION", info.quant),
+        ):
+            if not fallback:
+                continue
+            if key in applied_keys or key in META_KEYS:
+                continue
+            if checkpoint_metadata:
+                continue
+            if key == "MODEL_FAMILY" and actual_family:
+                continue
+            if key == "MODEL_VARIANT" and (actual_variant or actual_quant):
+                continue
+            if key == "QUANTIZATION" and actual_quant:
+                continue
+            if key in self.explicit:
+                continue
+            self.values[key] = fallback
+            applied_keys.add(key)
         self.base = {
             key: value
             for key, value in info.values.items()
-            if key not in META_KEYS and not key.startswith("LAST_")
+            if key not in META_KEYS and not key.startswith("LAST_") and key in applied_keys
         }
+        for key in ("MODEL_FAMILY", "MODEL_VARIANT", "QUANTIZATION"):
+            if key in applied_keys and key not in self.base:
+                self.base[key] = self.values.get(key, "")
         for key in RUNTIME_POLICY_KEYS:
             if key in self.values and key not in self.base:
                 self.base[key] = self.values[key]
@@ -5713,6 +5762,10 @@ class LauncherConfig:
                 family = detect_model_family(model_dir)
         if family:
             self._drop_unsupported_model_keys(family)
+        self._normalize_qwen4_wmma_dependency()
+        for key in ("QWEN4_SM75_TUNING", "QWEN4_QSA_INDEXER_DECODE_WMMA"):
+            if key in self.values:
+                self.base[key] = self.values[key]
         self.save_state()
 
     def clear_profile(self) -> None:
@@ -5741,29 +5794,33 @@ class LauncherConfig:
         self.set("SERVED_NAME", directory.name or "vllm")
         family = detect_model_family(directory)
         quant = detect_quantization(directory, family)
-        self.set("MODEL_FAMILY", family)
+        self.explicit.discard("MODEL_FAMILY")
+        self.set("MODEL_FAMILY", family, explicit=False)
         preserve_explicit_humming = (
             self.get("QUANTIZATION") == "humming"
             and "QUANTIZATION" in self.explicit
         )
         if preserve_explicit_humming:
             pass
-        elif quant:
-            self.set("QUANTIZATION", quant)
-        elif "QUANTIZATION" in self.values or "QUANTIZATION" in self.base:
-            # The new model has no safely mapped quantization (for example
-            # modelopt MXFP8). Keep an explicit empty override so a stale
-            # previous model/profile value cannot force the wrong quantizer.
-            self.set("QUANTIZATION", "")
+        else:
+            self.explicit.discard("QUANTIZATION")
+            if quant:
+                self.set("QUANTIZATION", quant, explicit=False)
+            elif "QUANTIZATION" in self.values or "QUANTIZATION" in self.base:
+                # The new model has no safely mapped quantization (for example
+                # modelopt MXFP8). Keep an empty non-explicit value so a stale
+                # previous model/profile value cannot force the wrong quantizer.
+                self.set("QUANTIZATION", "", explicit=False)
+        self.explicit.discard("MODEL_VARIANT")
+        self.set(
+            "MODEL_VARIANT",
+            detect_variant(directory, family, quant),
+            explicit=False,
+        )
         self.note_recent("target", text)
-        # Drop a profile that belongs to another model family; auto-match if enabled.
-        current = self.current_profile_info()
-        if current and current.family and family and current.family != family:
-            self.profile = ""
-            self.profile_file = ""
-            self.base = {}
-            self.explicit.difference_update(set(PROFILE_KEYS))
-            self._drop_stale_reasoning_parser(family)
+        # A profile is a context/route reference, not a model allowlist. Keep a
+        # selected profile as the context preset even if its old path belongs
+        # to another model family; auto-match may replace it when enabled.
         self.save_state()
         if self.ui_state.auto_match_profile:
             gpu_count = len(normalize_device_list(self.get("GPU_DEVICES", "")))
@@ -5818,16 +5875,6 @@ class LauncherConfig:
             "turboquant_k8v4",
         }
         defaults = {
-            "MODEL_FAMILY": family,
-            "MODEL_VARIANT": self.get("MODEL_VARIANT", "") or "custom",
-            "QUANTIZATION": (
-                effective_value_for_arch(
-                    "QUANTIZATION",
-                    self.get("QUANTIZATION", "") or "auto",
-                    arch_mode,
-                )[0]
-                or "auto"
-            ),
             "KV_CACHE_DTYPE": "auto" if arch_mode == "mainline_compat" else "fp16",
             "MAX_MODEL_LEN": str((model_summary.native_context if model_summary and model_summary.native_context else 0) or 131072),
             "GPU_UTIL": "0.92",
@@ -5841,6 +5888,10 @@ class LauncherConfig:
             value = self.get(key, "")
             if key == "MODE":
                 continue
+            if key in {"MODEL_FAMILY", "MODEL_VARIANT", "QUANTIZATION"} and not (
+                key in self.explicit and value
+            ):
+                continue
             if arch_mode == "mainline_compat":
                 if is_sm75_only_key(key):
                     continue
@@ -5851,7 +5902,12 @@ class LauncherConfig:
                 continue
             if key in {"QWEN4_SM75_TUNING", "QWEN4_HC_SP"} and value not in TRISTATE_OPTIONS:
                 continue
-            if key in {"SAFETY_DIAGNOSTICS", "LIVE_METRICS"} and value not in BOOL01_OPTIONS:
+            if key in {
+                "SAFETY_DIAGNOSTICS",
+                "LIVE_METRICS",
+                "QWEN4_QSA_INDEXER_DECODE_WMMA",
+                "QWEN4_SM75_DEFAULT_KV_SCALES",
+            } and value not in BOOL01_OPTIONS:
                 continue
             if key == "KV_CACHE_DTYPE" and value not in allowed_kv and not (
                 arch_mode == "mainline_compat" and value == "auto"
@@ -6340,8 +6396,11 @@ class LauncherConfig:
         if not self.state_raw:
             self.state_raw = {}
         family = self.effective_family()
+        if not family:
+            family = str(snapshot.get("model_family") or self.base.get("MODEL_FAMILY", "")).strip().lower()
         if family:
             self._drop_unsupported_model_keys(family)
+        self._normalize_qwen4_wmma_dependency(family=family)
         if save:
             self.save_state()
 
@@ -6650,13 +6709,23 @@ class JitCacheManager:
 # ---------------------------------------------------------------------------
 
 
+UPDATE_CHANNELS: tuple[str, ...] = ("stable", "dev")
+UPDATE_DEV_REF_DEFAULT = "dev"
+
+
+def normalize_update_channel(value: str) -> str:
+    text = str(value or "").strip().lower()
+    return "dev" if text in {"dev", "development", "mainline"} else "stable"
+
+
 class UpdateManager:
     """Run ./update.sh checks and updates without blocking the UI."""
 
-    def __init__(self, root: Path, *, timeout: float = 25.0):
+    def __init__(self, root: Path, *, timeout: float = 25.0, channel: str = "stable"):
         self.root = Path(root).resolve()
         self.script = self.root / "update.sh"
         self.timeout = timeout
+        self.channel = normalize_update_channel(channel)
         self._lock = threading.Lock()
         self._checking = False
         self.status: dict[str, Any] = self._local_status()
@@ -6675,6 +6744,8 @@ class UpdateManager:
             pass
         status: dict[str, Any] = {
             "mode": "archive",
+            "channel": self.channel,
+            "dev_ref": UPDATE_DEV_REF_DEFAULT if self.channel == "dev" else "",
             "local_version": version,
             "remote_version": "",
             "available": False,
@@ -6682,6 +6753,7 @@ class UpdateManager:
             "branch": "",
             "commit": "",
             "dirty": False,
+            "remote": "",
             "upstream": "",
             "git_behind": 0,
             "error": "",
@@ -6721,7 +6793,21 @@ class UpdateManager:
                 status["dirty"] = result.returncode == 0 and bool(result.stdout.strip())
             except (OSError, subprocess.SubprocessError):
                 pass
-            status["can_update"] = bool(status["script"] and status["upstream"] and not status["dirty"])
+            try:
+                result = subprocess.run(
+                    ["git", "-C", str(self.root), "remote"],
+                    capture_output=True,
+                    text=True,
+                    timeout=1.5,
+                    check=False,
+                )
+                remotes = result.stdout.split() if result.returncode == 0 else []
+                status["remote"] = remotes[0] if remotes else ""
+            except (OSError, subprocess.SubprocessError):
+                pass
+            status["can_update"] = bool(
+                status["script"] and status["remote"] and not status["dirty"]
+            )
         else:
             status["can_update"] = bool(status["script"])
         return status
@@ -6750,11 +6836,30 @@ class UpdateManager:
         with self._lock:
             self.lines.append(line[-1600:])
 
-    def check_sync(self) -> dict[str, Any]:
+    def set_channel(self, channel: str) -> bool:
+        normalized = normalize_update_channel(channel)
+        with self._lock:
+            if self._checking or self.running:
+                return False
+            changed = normalized != self.channel
+            self.channel = normalized
+        if changed:
+            local = self._local_status()
+            with self._lock:
+                self.status = {**local, "checked_at": 0.0}
+        return True
+
+    def check_sync(self, channel: str | None = None) -> dict[str, Any]:
+        if channel is not None:
+            with self._lock:
+                self.channel = normalize_update_channel(channel)
+        with self._lock:
+            active_channel = self.channel
         if not self.script.is_file():
             with self._lock:
                 self.status = {
                     **self._local_status(),
+                    "channel": active_channel,
                     "error": "update.sh was not found in the repository root",
                     "checked_at": time.time(),
                 }
@@ -6762,7 +6867,7 @@ class UpdateManager:
         env = dict(os.environ)
         try:
             result = subprocess.run(
-                ["bash", str(self.script), "--check", "--json"],
+                ["bash", str(self.script), "--check", "--json", "--channel", active_channel],
                 cwd=str(self.root),
                 capture_output=True,
                 text=True,
@@ -6784,10 +6889,16 @@ class UpdateManager:
                     break
             if not payload:
                 error = (result.stderr or result.stdout or f"update.sh exited {result.returncode}").strip()
-                payload = {**self._local_status(), "error": error[:800]}
+                payload = {**self._local_status(), "channel": active_channel, "error": error[:800]}
             elif result.returncode != 0 and not payload.get("error"):
                 payload["error"] = (result.stderr or "").strip()[:800] or f"update.sh exited {result.returncode}"
-            merged = {**self._local_status(), **payload, "checked_at": time.time(), "script": True}
+            merged = {
+                **self._local_status(),
+                **payload,
+                "channel": active_channel,
+                "checked_at": time.time(),
+                "script": True,
+            }
             merged["available"] = bool(merged.get("available"))
             merged["can_update"] = bool(merged.get("can_update"))
             merged["dirty"] = bool(merged.get("dirty"))
@@ -6799,15 +6910,18 @@ class UpdateManager:
             with self._lock:
                 self.status = {
                     **self._local_status(),
+                    "channel": active_channel,
                     "error": str(exc),
                     "checked_at": time.time(),
                 }
         return self.snapshot()
 
-    def check_async(self) -> bool:
+    def check_async(self, channel: str | None = None) -> bool:
         with self._lock:
             if self._checking or self.running:
                 return False
+            if channel is not None:
+                self.channel = normalize_update_channel(channel)
             self._checking = True
         thread = threading.Thread(target=self._check_worker, name="launcher-update-check", daemon=True)
         thread.start()
@@ -6820,23 +6934,27 @@ class UpdateManager:
             with self._lock:
                 self._checking = False
 
-    def start_update(self, *, build: bool = False) -> bool:
+    def start_update(self, *, build: bool = False, channel: str | None = None) -> bool:
         if not self.script.is_file():
             return False
+        active_channel = normalize_update_channel(channel if channel is not None else self.channel)
         with self._lock:
             if self.running:
                 return False
+            self.channel = active_channel
             self.running = True
             self.done = False
             self.rc = None
             self.started = time.time()
             self.lines.clear()
         self._log(
-            "$ bash update.sh --yes " + ("--build" if build else "--no-build")
+            "$ bash update.sh --yes "
+            + ("--build" if build else "--no-build")
+            + f" --channel {active_channel}"
         )
         thread = threading.Thread(
             target=self._update_worker,
-            args=(build,),
+            args=(build, active_channel),
             name="launcher-update-run",
             daemon=True,
         )
@@ -6844,13 +6962,21 @@ class UpdateManager:
         thread.start()
         return True
 
-    def _update_worker(self, build: bool) -> None:
+    def _update_worker(self, build: bool, channel: str) -> None:
         rc = 1
         try:
-            args = ["bash", str(self.script), "--yes", "--build" if build else "--no-build"]
+            args = [
+                "bash",
+                str(self.script),
+                "--yes",
+                "--build" if build else "--no-build",
+                "--channel",
+                channel,
+            ]
             env = dict(os.environ)
             env["ASSUME_YES"] = "1"
             env["UPDATE_BUILD"] = "1" if build else "0"
+            env["UPDATE_CHANNEL"] = channel
             proc = subprocess.Popen(
                 args,
                 cwd=str(self.root),
@@ -6875,11 +7001,13 @@ class UpdateManager:
                 self.running = False
                 self.done = True
                 self.rc = rc
+                self.channel = channel
                 if rc == 0:
                     local = self._local_status()
                     self.status = {
                         **self.status,
                         **local,
+                        "channel": channel,
                         "available": False,
                         "checked_at": time.time(),
                     }

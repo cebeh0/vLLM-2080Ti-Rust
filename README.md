@@ -8,11 +8,13 @@ Language: English | [简体中文](README.zh-CN.md)
 The definitive vLLM inference runtime for dual RTX 2080 Ti and other SM75 GPUs, including Tesla T10/T40/T4, TITAN RTX, and Quadro RTX 6000/8000.
 This hardware-focused fork maintains the SM75 patches, launcher profiles, and validation evidence needed to reproduce these Turing inference stacks.
 
-Stable: [v0.3.9](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.3.9)  
-Current: v0.3.9  
+Stable: [v0.3.10](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/tag/v0.3.10)
+
+Dev: [v0.3.10](https://github.com/weicj/vLLM-2080Ti-Definitive/tree/dev)
+
 [CHANGELOG](CHANGELOG.md)
 
-0.3.x deployments use Docker. Default image: official vLLM 0.34.0 base, CUDA 13.0 ([release metadata and digests](PROJECT_RELEASE.env)).
+Current releases use Docker. Default image: official vLLM 0.34.0 base, CUDA 13.0 ([release metadata and digests](PROJECT_RELEASE.env)).
 
 It is based on upstream vLLM; retain the upstream license and attribution to `github.com/weicj` in derivatives.
 [Join Discord community](https://discord.gg/VFqVVySdMS).
@@ -46,7 +48,7 @@ Detailed model cards and test methods are in the [Profile guide](profiles/README
 | 2 × T10 | TP2 | INT4 group32 | **2 × 500K** | 2 | 2,556 / 178 | 2,297 / 183 | 343 |
 | 2 × T10 | TP2 | FP8 | **2 × 400K** | 2 | 2,584 / 201 | 2,293 / 205 | 377 |
 | 2 × T10 | TP2 | INT4 group32 | **4 × 220K** | 4 | 2,551 / 179 | 2,288 / 179 | 459 |
-| 2 × 2080Ti 22G | TP2 | INT4 group32 | **3 × 1M** | 3 | Pending test | Pending test | Pending test |
+| 2 × 2080Ti 22G | TP2 | INT4 group32 | **3 × 1M** | 3 | — | — | — |
 
 #### NVFP4 (W4A16)
 
@@ -95,6 +97,8 @@ Detailed model cards and test methods are in the [Profile guide](profiles/README
 · **Speculative decoding** · Every row uses DFlash2 (n=7) with FP16 draft KV. Real-task decode depends on draft acceptance.
 
 · **Throughput** · Values are prefill / decode tok/s. Tests use high-acceptance synthetic continuation (high draft-token hit rate), so decode figures reflect that high-hit-rate scenario; concurrent decode reports aggregate throughput over the shared decode window.
+
+· **2080Ti 22G** · The 2 × 2080Ti 22G 3 × 1M INT4 profile is available in the profile guide; benchmark results are not shown yet.
 
 </details>
 
@@ -286,7 +290,15 @@ Detailed model cards and test methods are in the [Profile guide](profiles/README
 
 ## 🚀 Build And Launch
 
-Download the latest release from [GitHub Releases](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/latest) and use its source archive or release tag.
+Clone the repository or use a release archive from [GitHub Releases](https://github.com/weicj/vLLM-2080Ti-Definitive/releases/latest).
+
+```bash
+git clone --branch main https://github.com/weicj/vLLM-2080Ti-Definitive.git
+cd vLLM-2080Ti-Definitive
+```
+
+Use `--branch dev` to track development builds (`0.3.10-devN`), or check out a
+release tag for a fixed release.
 
 ### Build
 
@@ -342,16 +354,23 @@ NON_INTERACTIVE=1 ./launcher.sh
 
 ### Update
 
-`./update.sh` updates source files while keeping caches, logs and
-`profiles/local`; `--check [--json]` only reports status. For NemoChonk, run
-`./build.sh --with-nemochonk`; GHCR users pull the matching image.
+`./update.sh` updates Git checkouts and source archives while keeping caches,
+virtual environments, logs and `profiles/local`. The default `stable` channel
+checks and updates the latest official GitHub release; `--dev`
+(`--channel dev`) tracks the repository development branch (`dev`, override
+with `UPDATE_DEV_REF`) before it is released. `--check [--json]` reports status
+without updating; `--yes`, `--build`, `--no-build` and `--help` support
+scripts. The console auto-checks at startup and lets you switch between Stable
+and Dev in the Update panel (or with `S` / `D`). Rebuild with
+`./build.sh --with-nemochonk` when using NemoChonk, or pull the matching GHCR
+image when using GHCR.
 
 ## 🧭 Profiles
 
 See the [Profile guide](profiles/README.md) for layout and route fields.
 Multi-weight Qwen and Muse models use `profiles/<model>/<weight>/<hardware>/<topology>/`.
 
-Runtime policy uses explicit axes: `SAFETY_DIAGNOSTICS` (default off), `GRAPH_POLICY` (default `auto`), `LIVE_METRICS` (default on), plus Qwen4-only `QWEN4_SM75_TUNING` and `QWEN4_HC_SP` (TP2×PP2 HC-SP is an explicit experimental opt-in with a warning). Legacy `MODE` (`normal`, `fast`, `aggressive`, `safe`) is a deprecated compatibility preset; explicit fields win. `--mode` still works as a compatibility preset. `VLLM_AGGRESSIVE_ALLOWLIST` was removed and is an error if present. Profiles select route parameters only; the launcher owns GPU selection, port, model paths, chat template and reasoning defaults.
+Runtime policy uses explicit axes: `SAFETY_DIAGNOSTICS` (default off), `GRAPH_POLICY` (default `auto`), `LIVE_METRICS` (default on), plus Qwen4-family `QWEN4_SM75_TUNING`, `QWEN4_HC_SP` (HC-SP is validated only on PP1 Qwen4 routes; `QWEN4_HC_SP=1` on TP2×PP2/PP>1 fails fast because the runtime rejects `--enable-hc-sp` when PP!=1), and `QWEN4_SM75_DEFAULT_KV_SCALES` (default on; injects the bundled calibrated FP8 KV scale file matching the selected Qwen4/Qwen3.8-Flash-Next checkpoint; set `0` or `--set QWEN4_SM75_DEFAULT_KV_SCALES=0` to disable). Qwen4 MoE-only `QWEN4_QSA_INDEXER_DECODE_WMMA` (default `0`) exposes the opt-in SM75 WMMA decode indexer in the Qwen4 MoE Launcher menu; on a tuning-eligible route enabling it automatically sets `QWEN4_SM75_TUNING=1`, and setting `QWEN4_SM75_TUNING=0` automatically disables it. On an ineligible route the Launcher disables WMMA and keeps the Triton fallback rather than failing launch. The opt-in only takes effect when `QWEN4_SM75_TUNING` resolves on; on SM75 the Launcher forwards `VLLM_SM75_QSA_INDEXER_DECODE_WMMA=1` unless explicitly overridden, and non-Qwen4-MoE models reject `QWEN4_QSA_INDEXER_DECODE_WMMA=1`. Legacy `MODE` (`normal`, `fast`, `aggressive`, `safe`) is a deprecated compatibility preset; explicit fields win. `--mode` still works as a compatibility preset. `VLLM_AGGRESSIVE_ALLOWLIST` was removed and is an error if present. Profiles select route parameters only; the launcher owns GPU selection, port, model paths, chat template and reasoning defaults.
 
 ## ❓ Q&A
 
