@@ -25,14 +25,6 @@
 //! transposed and permuted). The QSA indexer projection is BF16 there, so
 //! it is not fused into `qkv_proj` (`fuse_indexer_projection` needs one
 //! quant method for both).
-//!
-//! The FP8 checkpoint (`quant::WeightQuant::Fp8Block`) quantizes only the
-//! routed experts: float8_e4m3fn weights with float32 scales per 128 x 128
-//! block, converted as `Fp8MoEMethod` does it on the Humming backend
-//! ([`fp8_experts`]). Its tensor names (`experts.<e>.<proj>.weight` and
-//! `.weight_scale_inv`) follow the FP8 checkpoints of the Qwen MoE family;
-//! the port has no copy of that checkpoint, so the names are not checked
-//! against it (status "not validated", FINDINGS-PHASE3.md, building block 11).
 
 use std::sync::mpsc;
 use std::thread;
@@ -48,7 +40,7 @@ use crate::humming::{permute_group_scales, WeightRepack};
 use crate::kv_scales::KvScales;
 use crate::linear::{Int4Weight, LinearWeight, Nvfp4Weight};
 use crate::ops;
-use crate::quant::{ExpertFormat, WeightQuant, FP8_BLOCK, INT4_GROUP_SIZE};
+use crate::quant::{ExpertFormat, WeightQuant, INT4_GROUP_SIZE};
 
 /// `--dtype half` of the route: the dtype of every parameter created
 /// without an explicit one. On SM75 the hyper-connection parameters take
@@ -147,15 +139,14 @@ pub enum MixerWeights {
 /// The routed experts after `convert_to_humming_moe_kernel_format`.
 #[derive(Debug)]
 pub struct ExpertWeights {
-    /// NVFP4, INT4 W4A16 (WNA16 oracle) or FP8 with block scales.
+    /// NVFP4, or INT4 W4A16 (WNA16 oracle).
     pub format: ExpertFormat,
-    /// int32 `[E, K / 16, N * bits / 2]` for `w13` (gate rows, then up
-    /// rows): `2 * N` for the 4-bit formats, `4 * N` for FP8.
+    /// int32 `[E, K / 16, 2 * N]` for `w13` (gate rows, then up rows).
     pub w13: Tensor,
-    /// int32 `[E, K / 16, N * bits / 2]` for `w2`.
+    /// int32 `[E, K / 16, 2 * N]` for `w2`.
     pub w2: Tensor,
     /// Group scales permuted per 64 channels: NVFP4 float8_e4m3fn
-    /// `[E, K / 16, N]`, INT4 and FP8 float16 `[E, K / 128, N]`.
+    /// `[E, K / 16, N]`, INT4 float16 `[E, K / 128, N]`.
     pub w13_scale: Tensor,
     pub w2_scale: Tensor,
     /// NVFP4 only: float32 `[E]`, the per-expert global scale (gate's,
@@ -1025,7 +1016,6 @@ fn load_moe(src: &Source<'_>, p: &str, d: &Dims, repack: &WeightRepack) -> Resul
         experts: match src.quant.experts()? {
             ExpertFormat::Nvfp4 => load_experts(src, &format!("{m}experts."), d, repack)?,
             ExpertFormat::Int4 => load_int4_experts(src, &format!("{m}experts."), d, repack)?,
-            ExpertFormat::Fp8Block => load_fp8_experts(src, &format!("{m}experts."), d, repack)?,
         },
     })
 }
@@ -1055,7 +1045,6 @@ fn load_experts(
     d: &Dims,
     repack: &WeightRepack,
 ) -> Result<ExpertWeights> {
-    require_repack_bits(repack, 4)?;
     let e_count = d.num_experts;
     let hidden_bytes = d.hidden / 2;
     let (i0, iln) = src.tp.shard(d.moe_intermediate)?;
@@ -1147,17 +1136,6 @@ fn load_experts(
     })
 }
 
-/// Fails unless `repack` moves `bits`-bit codes.
-pub(crate) fn require_repack_bits(repack: &WeightRepack, bits: i64) -> Result<()> {
-    if repack.weight_bits() != bits {
-        return Err(Error::new(format!(
-            "the weights need the {bits}-bit repack kernel, got the {}-bit one",
-            repack.weight_bits()
-        )));
-    }
-    Ok(())
-}
-
 /// Whether a 4-bit code of `packed` is 0 (value -8). Without one,
 /// `convert_symmetric_integer_weight` turns the codes into float4e0m3 and
 /// the layer runs other kernels than the route's uint4 ones.
@@ -1181,12 +1159,6 @@ fn require_uint4_codes(name: &str, packed: &[u8]) -> Result<()> {
 fn int4_layer(src: &Source<'_>, parts: &[&str]) -> Result<bool> {
     let mut int4 = None;
     for &name in parts {
-        if src.quant.is_fp8_linear(name) {
-            return Err(Error::new(format!(
-                "{name}: FP8 dense layer (Fp8LinearMethod, Marlin on SM75), which the port \
-                 does not implement: the FP8 checkpoint keeps every dense layer in BF16"
-            )));
-        }
         let quantized = src.quant.is_int4_linear(name);
         let packed = src.ckpt.contains(&format!("{name}.weight_packed"));
         if quantized != packed {
@@ -1337,7 +1309,6 @@ fn load_int4_experts(
     d: &Dims,
     repack: &WeightRepack,
 ) -> Result<ExpertWeights> {
-    require_repack_bits(repack, 4)?;
     let e_count = d.num_experts;
     let hidden_words = d.hidden / 8;
     let hidden_groups = d.hidden / INT4_GROUP_SIZE;
@@ -1402,247 +1373,6 @@ fn load_int4_experts(
         w2: packed(w2, d.hidden, bn)?,
         w13_scale: scales(w13_s, 2 * iln, hidden_groups)?,
         w2_scale: scales(w2_s, d.hidden, gn)?,
-        w13_scale_2: None,
-        w2_scale_2: None,
-    })
-}
-
-/// The FP8 routed experts of one layer: [`fp8_expert_slices`] after the
-/// quantization config has been checked to cover every expert projection,
-/// then [`fp8_experts`].
-fn load_fp8_experts(
-    src: &Source<'_>,
-    p: &str,
-    d: &Dims,
-    repack: &WeightRepack,
-) -> Result<ExpertWeights> {
-    for e in 0..d.num_experts {
-        let x = format!("{p}{e}.");
-        for proj in ["gate_proj", "up_proj", "down_proj"] {
-            if !src.quant.is_fp8_linear(&format!("{x}{proj}")) {
-                return Err(Error::new(format!(
-                    "{x}{proj}: excluded from FP8 by quantization_config, expected FP8 experts"
-                )));
-            }
-        }
-    }
-    let (shape, bytes) = fp8_expert_slices(
-        src.ckpt,
-        p,
-        src.tp,
-        d.num_experts,
-        d.hidden,
-        d.moe_intermediate,
-    )?;
-    fp8_experts(src.device, repack, shape, bytes)
-}
-
-/// One rank's FP8 routed experts as `Fp8MoEMethod` holds them after loading,
-/// before `process_weights_after_loading`: `RoutedExperts.load_weights` on the
-/// checkpoint's per-expert tensors `{prefix}{e}.{gate,up,down}_proj.weight`
-/// and `.weight_scale_inv` (`_load_w13`: gate rows then up rows of this
-/// rank's intermediate shard; `_load_w2`: this rank's input columns; the
-/// block scales of the `BLOCK` strategy likewise, in whole blocks).
-/// `moe_intermediate` is the full intermediate size. The shard must consist
-/// of whole 128-row blocks: else the reference refines or pads the blocks
-/// (`resolve_fp8_moe_weight_block_shape`), which TP2 and TP4 of the routes
-/// do not need and the port does not have.
-pub fn fp8_expert_slices(
-    ckpt: &Checkpoint,
-    prefix: &str,
-    tp: TpRank,
-    experts: usize,
-    hidden: usize,
-    moe_intermediate: usize,
-) -> Result<(Fp8ExpertShape, Fp8ExpertBytes)> {
-    let [block_n, block_k] = FP8_BLOCK;
-    let (i0, iln) = tp.shard(moe_intermediate)?;
-    if i0 % block_n != 0 || iln % block_n != 0 || hidden % block_k != 0 {
-        return Err(Error::new(format!(
-            "{prefix}: intermediate shard {i0}+{iln} or hidden size {hidden} not in whole \
-             {FP8_BLOCK:?} blocks (resolve_fp8_moe_weight_block_shape would refine or pad them)"
-        )));
-    }
-    let (s0, sn) = (i0 / block_n, iln / block_n);
-    let hidden_blocks = hidden / block_k;
-    let inter_blocks = moe_intermediate / block_k;
-    let mut w13 = Vec::with_capacity(experts * 2 * iln * hidden);
-    let mut w13_s = Vec::with_capacity(experts * 2 * sn * hidden_blocks * 4);
-    let mut w2 = Vec::with_capacity(experts * hidden * iln);
-    let mut w2_s = Vec::with_capacity(experts * (hidden / block_n) * sn * 4);
-    let fp8 = |name: &str, host: &HostTensor| -> Result<()> {
-        if host.dtype != DType::F8E4M3 {
-            return Err(Error::new(format!(
-                "{name}: {:?}, expected F8_E4M3",
-                host.dtype
-            )));
-        }
-        Ok(())
-    };
-    let f32_scale = |name: &str, host: &HostTensor| -> Result<()> {
-        if host.dtype != DType::F32 {
-            return Err(Error::new(format!(
-                "{name}: {:?}, expected F32",
-                host.dtype
-            )));
-        }
-        Ok(())
-    };
-    for e in 0..experts {
-        let x = format!("{prefix}{e}.");
-        for proj in ["gate_proj", "up_proj"] {
-            let name = format!("{x}{proj}.weight");
-            let w = ckpt.read_narrow(&name, 0, i0, iln)?;
-            expect_shape(&name, &w, &[iln, hidden])?;
-            fp8(&name, &w)?;
-            w13.extend_from_slice(&w.bytes);
-            let name = format!("{x}{proj}.weight_scale_inv");
-            let s = ckpt.read_narrow(&name, 0, s0, sn)?;
-            expect_shape(&name, &s, &[sn, hidden_blocks])?;
-            f32_scale(&name, &s)?;
-            w13_s.extend_from_slice(&s.bytes);
-        }
-        let name = format!("{x}down_proj.weight");
-        let down = ckpt.read(&name)?;
-        expect_shape(&name, &down, &[hidden, moe_intermediate])?;
-        fp8(&name, &down)?;
-        w2.extend_from_slice(&down.narrow(1, i0, iln)?.bytes);
-        let name = format!("{x}down_proj.weight_scale_inv");
-        let down_s = ckpt.read(&name)?;
-        expect_shape(&name, &down_s, &[hidden / block_n, inter_blocks])?;
-        f32_scale(&name, &down_s)?;
-        w2_s.extend_from_slice(&down_s.narrow(1, s0, sn)?.bytes);
-    }
-    Ok((
-        Fp8ExpertShape {
-            experts,
-            intermediate: iln,
-            hidden,
-        },
-        Fp8ExpertBytes {
-            w13,
-            w13_scale: w13_s,
-            w2,
-            w2_scale: w2_s,
-        },
-    ))
-}
-
-/// The shapes of one rank's FP8 experts.
-#[derive(Debug, Clone, Copy)]
-pub struct Fp8ExpertShape {
-    pub experts: usize,
-    /// This rank's intermediate size (`intermediate_size_per_partition`).
-    pub intermediate: usize,
-    pub hidden: usize,
-}
-
-/// One rank's FP8 expert parameters as `Fp8MoEMethod` holds them after
-/// loading, row-major:
-/// - `w13`: float8_e4m3fn `[E, 2 * I, H]` (gate rows, then up rows);
-/// - `w13_scale`: float32 `[E, 2 * I / 128, H / 128]` (`w13_weight_scale_inv`);
-/// - `w2`: float8_e4m3fn `[E, H, I]`;
-/// - `w2_scale`: float32 `[E, H / 128, I / 128]`.
-#[derive(Debug, Clone)]
-pub struct Fp8ExpertBytes {
-    pub w13: Vec<u8>,
-    pub w13_scale: Vec<u8>,
-    pub w2: Vec<u8>,
-    pub w2_scale: Vec<u8>,
-}
-
-/// `convert_to_fp8_moe_kernel_format` on the Humming backend (the SM75
-/// choice of `select_fp8_moe_backend`: Triton needs FP8 support, SM89, and
-/// `prioritize_humming` puts Humming ahead of Marlin), on the device:
-/// - `Fp8WeightSchema._convert_humming`: the weight bytes viewed as int32,
-///   four codes per word; the block scales repeated over the 128 rows of
-///   each block (`repeat_interleave(block_n, -2)`) and cast to float16
-///   (`.to(param_dtype)`), so Humming sees group scales over 128 inputs;
-/// - `transform_humming_tensors` for float8e4m3 weights with FP16
-///   activations on SM75 (no raw, flat or native-dequant layout):
-///   `weight_repack_nk<8, 16, ...>` and the scales transposed and permuted
-///   per 64 channels like the INT4 ones (`should_apply_bs_on_c` is false
-///   for group scales).
-pub fn fp8_experts(
-    device: Device,
-    repack: &WeightRepack,
-    shape: Fp8ExpertShape,
-    bytes: Fp8ExpertBytes,
-) -> Result<ExpertWeights> {
-    require_repack_bits(repack, 8)?;
-    let [block_n, block_k] = FP8_BLOCK;
-    let Fp8ExpertShape {
-        experts,
-        intermediate,
-        hidden,
-    } = shape;
-    if intermediate % block_n != 0 || hidden % block_k != 0 || hidden % block_n != 0 {
-        return Err(Error::new(format!(
-            "FP8 experts [{intermediate}, {hidden}] not in whole {FP8_BLOCK:?} blocks"
-        )));
-    }
-    let n13 = 2 * intermediate;
-    let check = |what: &str, got: usize, want: usize| -> Result<()> {
-        if got != want {
-            return Err(Error::new(format!(
-                "FP8 experts: {what} has {got} bytes, expected {want}"
-            )));
-        }
-        Ok(())
-    };
-    check("w13", bytes.w13.len(), experts * n13 * hidden)?;
-    check(
-        "w13_scale",
-        bytes.w13_scale.len(),
-        experts * (n13 / block_n) * (hidden / block_k) * 4,
-    )?;
-    check("w2", bytes.w2.len(), experts * hidden * intermediate)?;
-    check(
-        "w2_scale",
-        bytes.w2_scale.len(),
-        experts * (hidden / block_n) * (intermediate / block_k) * 4,
-    )?;
-    let weight = |b: Vec<u8>, n: usize, k: usize| -> Result<Tensor> {
-        let words = HostTensor {
-            dtype: DType::I32,
-            shape: vec![experts, n, k / 4],
-            bytes: b,
-        }
-        .to_tensor(device)?;
-        repack.repack(&words)
-    };
-    let scales = |b: &[u8], n: usize, k: usize| -> Result<Tensor> {
-        let groups = k / block_k;
-        let row = groups * 4;
-        // repeat_interleave(block_n, -2) on the float32 block scales.
-        let mut rows = Vec::with_capacity(experts * n * row);
-        for block_row in b.chunks_exact(row) {
-            for _ in 0..block_n {
-                rows.extend_from_slice(block_row);
-            }
-        }
-        let f32_scales = HostTensor {
-            dtype: DType::F32,
-            shape: vec![experts, n, groups],
-            bytes: rows,
-        }
-        .to_tensor(device)?;
-        let half = ops::to_dtype(&f32_scales, PARAM_DTYPE)?;
-        let half_bytes = ops::view_dtype(&half, DType::U8)?.to_vec::<u8>()?;
-        let permuted = permute_group_scales(&half_bytes, experts, n, groups, 2)?;
-        HostTensor {
-            dtype: DType::F16,
-            shape: vec![experts, groups, n],
-            bytes: permuted,
-        }
-        .to_tensor(device)
-    };
-    Ok(ExpertWeights {
-        format: ExpertFormat::Fp8Block,
-        w13_scale: scales(&bytes.w13_scale, n13, hidden)?,
-        w2_scale: scales(&bytes.w2_scale, hidden, intermediate)?,
-        w13: weight(bytes.w13, n13, hidden)?,
-        w2: weight(bytes.w2, hidden, intermediate)?,
         w13_scale_2: None,
         w2_scale_2: None,
     })

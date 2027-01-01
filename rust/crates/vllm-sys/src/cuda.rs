@@ -144,9 +144,8 @@ pub fn expandable_segments() -> Result<bool> {
 
 /// Turns expandable segments on, unless `PYTORCH_ALLOC_CONF` or
 /// `PYTORCH_CUDA_ALLOC_CONF` has settings: those stay as they are, and an
-/// empty variable is none. This is the rule by which the reference's launcher
-/// turns them on for 4 x T10. Every rank's process calls it before it
-/// allocates on its device. Returns whether they are on.
+/// empty variable is none. Every rank's process calls it before it allocates
+/// on its device. Returns whether they are on.
 pub fn default_to_expandable_segments() -> Result<bool> {
     let given = ["PYTORCH_ALLOC_CONF", "PYTORCH_CUDA_ALLOC_CONF"]
         .iter()

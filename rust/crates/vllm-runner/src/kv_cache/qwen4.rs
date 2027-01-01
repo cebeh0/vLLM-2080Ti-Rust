@@ -19,14 +19,6 @@
 //!   compressed and main caches, the draft's sliding-window KV). The
 //!   buckets are split into groups of equal repeats of their layer pattern,
 //!   and the state buckets are capped at the states a block holds.
-//! - Decode context parallelism (TP4 with DCP2): the GDN, PLE and ring
-//!   states are the same on both ranks of a DCP pair, the QSA main K/V is
-//!   split between them. The block size B stays the rank's page; the main
-//!   group's blocks span `B * dcp_size` tokens for the scheduler and the
-//!   block table (`resolve_dcp_kv_block_size`, `max_num_blocks_per_req`),
-//!   and a page holds the compressed keys of all of them. The reference's
-//!   planner for a faked TP4/DCP2 rank gave this layout
-//!   (`kernels-aot/golden/kv_dcp.py`, FINDINGS-PHASE4 §6).
 //!
 //! [`SpecKv`]: super::SpecKv
 
@@ -36,7 +28,7 @@ use vllm_model::gdn::{GdnDims, GdnState};
 use vllm_model::model::{LayerCache, MixerCache};
 use vllm_model::pages::Pages;
 use vllm_model::ple::{PleDims, PleState};
-use vllm_model::qsa::{CompressedPages, KvCacheDtype, QsaCache, QsaCacheLayout, QsaDims};
+use vllm_model::qsa::{KvCacheDtype, QsaCache, QsaCacheLayout, QsaDims};
 use vllm_model::runtime::cdiv;
 use vllm_model::{LayerType, TextConfig, TpRank};
 use vllm_sys::{Error, Result};
@@ -110,8 +102,7 @@ pub struct Qwen4Kv {
     pub main_page_bytes: i64,
     /// Rows of the raw-key ring.
     pub ring_size: i64,
-    /// Columns of the main group's block table: one per
-    /// `block_size * dcp_size` tokens.
+    /// Columns of the main group's block table.
     pub table_width: i64,
     pub layers: Vec<LayerPlacement>,
     gdn: GdnDims,
@@ -195,50 +186,12 @@ impl Bucket {
     }
 }
 
-/// `decode_context_parallel_size` for TP rank `tp` of the model, with the
-/// checks of `ParallelConfig` (TP divisible by DCP) and `ModelConfig` (DCP
-/// for GQA: TP above the KV heads, DCP at most TP over the KV heads, the
-/// query heads of a KV head divisible by DCP).
-fn check_dcp(config: &TextConfig, tp: TpRank, dcp_size: usize) -> Result<()> {
-    let world = tp.world;
-    if dcp_size == 0 || world % dcp_size != 0 {
-        return Err(Error::new(format!(
-            "tp_size={world} must be divisible by dcp_size={dcp_size}"
-        )));
-    }
-    if dcp_size == 1 {
-        return Ok(());
-    }
-    let heads_of = |n: i64| usize::try_from(n).map_err(|_| Error::new(format!("{n} heads")));
-    let kv_heads = heads_of(config.num_key_value_heads)?;
-    let heads = heads_of(config.num_attention_heads)?;
-    if kv_heads == 0 || world <= kv_heads {
-        return Err(Error::new(format!(
-            "DCP for GQA needs TP {world} above the {kv_heads} KV heads"
-        )));
-    }
-    if dcp_size > world / kv_heads {
-        return Err(Error::new(format!(
-            "DCP {dcp_size} exceeds {} for TP {world} and {kv_heads} KV heads",
-            world / kv_heads
-        )));
-    }
-    if (heads / kv_heads) % dcp_size != 0 {
-        return Err(Error::new(format!(
-            "{} query heads per KV head are not divisible by DCP {dcp_size}",
-            heads / kv_heads
-        )));
-    }
-    Ok(())
-}
-
 /// The layout of TP rank `tp` for a route's `settings`, which
 /// [`KvLayout::new`] has checked.
 pub(super) fn layout(config: &TextConfig, tp: TpRank, settings: &KvSettings) -> Result<KvLayout> {
     let KvSettings {
         max_model_len,
         kv_dtype,
-        dcp_size,
         prefix_caching,
         max_num_seqs,
         max_in_flight_tokens,
@@ -248,22 +201,6 @@ pub(super) fn layout(config: &TextConfig, tp: TpRank, settings: &KvSettings) -> 
     let gdn = GdnDims::new(config, tp)?.with_spec_tokens(num_spec);
     let ple = PleDims::new(config)?.with_spec_tokens(num_spec);
     let qsa = QsaDims::new(config, tp)?;
-    check_dcp(config, tp, dcp_size)?;
-    if dcp_size > 1 && spec.is_some() {
-        // SlidingWindowSpec.max_memory_usage_bytes: "DCP not support
-        // sliding window."
-        return Err(Error::new(
-            "a sliding-window draft with decode context parallelism",
-        ));
-    }
-    if dcp_size > 1 && kv_dtype != KvCacheDtype::Fp8 {
-        // Qwen4ExpQSAImpl: NVFP4 KV requires DCP1.
-        return Err(Error::new(
-            "decode context parallelism needs the fp8 KV cache",
-        ));
-    }
-    let dcp_rank = i64::try_from(tp.rank % dcp_size).map_err(|_| Error::new("DCP rank"))?;
-    let dcp_size = i64::try_from(dcp_size).map_err(|_| Error::new("DCP size"))?;
     // Registration order: a layer's PLE state, then its mixer; a QSA
     // layer registers its ring, its compressed keys, then its KV. The
     // draft model is loaded after the target.
@@ -305,7 +242,7 @@ pub(super) fn layout(config: &TextConfig, tp: TpRank, settings: &KvSettings) -> 
         Spec::Gdn | Spec::Ple => layer_page_bytes,
         Spec::Main => main_page_bytes,
         Spec::Ring => ring_size * qsa.ring_row_bytes(),
-        Spec::Compressed => qsa.compressed_rows(block_size, dcp_size) * qsa.compressed_row_bytes(),
+        Spec::Compressed => qsa.compressed_rows(block_size) * qsa.compressed_row_bytes(),
         Spec::Draft => block_size * draft.map_or(0, |d| d.row_bytes()),
     };
 
@@ -450,8 +387,6 @@ pub(super) fn layout(config: &TextConfig, tp: TpRank, settings: &KvSettings) -> 
         };
         mixers[layer] = Some(MixerPlacement::Qsa(QsaCacheLayout {
             block_size,
-            dcp_size,
-            dcp_rank,
             ring_size,
             kv_dtype,
             kv_offset,
@@ -484,9 +419,9 @@ pub(super) fn layout(config: &TextConfig, tp: TpRank, settings: &KvSettings) -> 
             return Err(Error::new(format!("more than one {role:?} group")));
         }
     }
-    // max_num_blocks_per_req over the DCP span, aligned by the rank's
-    // block size (get_block_table_width).
-    let max_blocks = cdiv(max_model_len, block_size * dcp_size);
+    // max_num_blocks_per_req, aligned by the block size
+    // (get_block_table_width).
+    let max_blocks = cdiv(max_model_len, block_size);
     let alignment = TABLE_TOKEN_ALIGNMENT / gcd(TABLE_TOKEN_ALIGNMENT, block_size);
     Ok(KvLayout {
         max_model_len,
@@ -495,8 +430,6 @@ pub(super) fn layout(config: &TextConfig, tp: TpRank, settings: &KvSettings) -> 
         max_in_flight_tokens,
         spec,
         block_size,
-        dcp_size,
-        dcp_rank,
         page_bytes,
         group_bytes,
         groups: roles,
@@ -536,22 +469,14 @@ impl Qwen4Kv {
             .ok_or_else(|| Error::new("no QSA layer"))
     }
 
-    /// How the indexer addresses the compressed keys
-    /// ([`QsaCacheLayout::compressed_pages`]) in the main group's pages of
-    /// `page_bytes`: with DCP those of the shared pool, the only plan DCP
-    /// runs with ([`KvLayout::pools`]).
-    pub fn qsa_compressed_pages(&self, page_bytes: i64) -> Result<CompressedPages> {
-        self.qsa_layout()?.compressed_pages(&self.qsa, page_bytes)
-    }
-
     /// The attention layers' parts of a block: the rings first, then the
     /// compressed keys and the main KV.
     pub(super) fn attention_parts(&self, layout: &KvLayout) -> Result<Vec<AttentionPart>> {
         let ring_group = layout.group_of(GroupRole::QsaRing)?;
         let main_group = layout.group_of(GroupRole::QsaMain)?;
         let ring = self.ring_size * self.qsa.ring_row_bytes();
-        let compressed = self.qsa.compressed_rows(layout.block_size, layout.dcp_size)
-            * self.qsa.compressed_row_bytes();
+        let compressed =
+            self.qsa.compressed_rows(layout.block_size) * self.qsa.compressed_row_bytes();
         let part = |group, offset, bytes| AttentionPart {
             group,
             offset,

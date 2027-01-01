@@ -14,7 +14,6 @@ use vllm_model::ngram::{ngram_context, ngram_eos_token_id};
 use vllm_model::rope::{RopeBuffer, SlotPositions, StepPositions};
 use vllm_model::step_buffer::{StepBuffer, StepSignature};
 use vllm_model::{Runtime, TextConfig};
-use vllm_sys::dist::GroupCommunicator;
 use vllm_sys::{DType, Error, Result, Tensor};
 
 use super::{AddedRequest, On, TargetBatch};
@@ -50,7 +49,6 @@ fn padding_mask(num_tokens: i64, rows: i64) -> Vec<u8> {
 #[derive(Debug)]
 pub(crate) struct Qwen4Target<'m, 'w, 'c> {
     model: &'m TextModel<'w, 'c>,
-    dcp: Option<&'m GroupCommunicator>,
     max_num_reqs: usize,
     /// Whether the requests verify drafts.
     drafts: bool,
@@ -87,17 +85,9 @@ impl<'m, 'w, 'c> Qwen4Target<'m, 'w, 'c> {
         kv: &KvCache,
         config: &RunnerConfig,
     ) -> Result<Self> {
-        let (rt, device) = (rank.rt, rank.rt.device());
+        let device = rank.rt.device();
         let (max_num_reqs, max_num_tokens) =
             (config.sampler.max_num_reqs, config.max_num_batched_tokens);
-        // compile_or_warm_up_model: the sampler's warm-up runs the model on
-        // min(max_num_seqs, max_num_batched_tokens) tokens before the first
-        // request; with DCP its correction kernels keep that run's variant.
-        if let Some(group) = rank.dcp {
-            let max_num_seqs =
-                i64::try_from(max_num_reqs).map_err(|_| Error::new("max_num_reqs too large"))?;
-            model.prime_dcp_contexts(rt, group, max_num_seqs.min(max_num_tokens))?;
-        }
         let align = config
             .prefix_caching
             .then(|| AlignStates::new(kv, config.max_model_len, max_num_reqs, device))
@@ -105,7 +95,6 @@ impl<'m, 'w, 'c> Qwen4Target<'m, 'w, 'c> {
         let int32 = |len: usize| StepBuffer::new(len as i64, DType::I32, device);
         Ok(Self {
             model,
-            dcp: rank.dcp,
             max_num_reqs,
             drafts: config.sampler.num_spec_tokens > 0,
             ngram,
@@ -232,7 +221,6 @@ impl<'m, 'w, 'c> Qwen4Target<'m, 'w, 'c> {
             gdn: &inputs.meta.gdn,
             ple: inputs.meta.ple.as_ref(),
             qsa: inputs.meta.qsa.as_ref(),
-            dcp: self.dcp,
         }
     }
 

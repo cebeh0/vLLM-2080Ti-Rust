@@ -5,7 +5,7 @@
 # Starts and stops the port as a user does: with rustport-launcher and the
 # runtime image, on the profile of a route of routes.sh. Sourced by run_http.sh
 # after server.sh and port.sh. Needs HERE, ROUTE, MODEL, PROFILE, DRAFT_MODEL,
-# PARITY_TP, PARITY_SETS and RUSTPORT_PLE_PLACEMENT.
+# PARITY_SETS and RUSTPORT_PLE_PLACEMENT.
 #
 # The settings are those that server.sh gives the reference's launcher, so both
 # launchers derive the rest from the same input. RUSTPORT_REF_DRAFT,
@@ -40,7 +40,7 @@ launcher_args() {
   esac
   launcher_cmd=("${RUSTPORT_LAUNCHER:-$HERE/../target/release/rustport-launcher}"
     --non-interactive --model-dir "$MODEL" --profile "$PROFILE" --mode "${RUSTPORT_REF_MODE:-safe}"
-    --gpu-devices 0,1 --tp-size "$PARITY_TP" --service-scope local --port 8000
+    --gpu-devices 0,1 --tp-size 2 --service-scope local --port 8000
     --set ENABLE_AUTO_TOOL_CHOICE=1 "${spec[@]}" "${ple[@]}" "${new[@]}" "${pace[@]}" "${PARITY_SETS[@]}" "$@")
 }
 

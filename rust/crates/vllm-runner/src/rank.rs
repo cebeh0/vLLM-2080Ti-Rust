@@ -35,9 +35,7 @@ use vllm_model::{
     KvScales, ModelConfig, ModelFamily, ModelWeights, NewKernels, Runtime, TextConfig, TpRank,
 };
 use vllm_sys::cuda::MemInfo;
-use vllm_sys::dist::{
-    dcp_group_ranks, GraphInputs, GroupCommunicator, ProcessGroup, TpCommunicator,
-};
+use vllm_sys::dist::{GraphInputs, ProcessGroup, TpCommunicator};
 use vllm_sys::library::load_sm75_muse;
 use vllm_sys::{cuda, Device, Error, Result};
 
@@ -169,27 +167,6 @@ pub struct RankSetup<'a> {
     pub draft: Option<&'a DraftSetup>,
 }
 
-/// The TP communicator of this rank: NCCL, as in the reference. Ranks that
-/// share a GPU (simulated TP4 on two GPUs, Phase 4, building block 8) get the host
-/// collectives of a test build with feature `sim-tp`; NCCL refuses two ranks
-/// of one communicator on one GPU.
-fn tp_communicator(group: &ProcessGroup, devices: &[i32]) -> Result<TpCommunicator> {
-    let shared = devices
-        .iter()
-        .enumerate()
-        .any(|(i, d)| devices[..i].contains(d));
-    if shared {
-        #[cfg(feature = "sim-tp")]
-        return TpCommunicator::new_simulated(group, devices);
-        #[cfg(not(feature = "sim-tp"))]
-        return Err(vllm_sys::Error::new(format!(
-            "devices {devices:?}: ranks share a GPU, which only a test build with feature \
-             sim-tp simulates"
-        )));
-    }
-    TpCommunicator::new(group, devices)
-}
-
 /// `ModelConfig.seed`: the route keeps vLLM's default 0 (server log of
 /// `p2-ref-a`, "seed=0").
 const ENGINE_SEED: u64 = 0;
@@ -277,18 +254,13 @@ impl RankSetup<'_> {
         Ok(value)
     }
 
-    /// Runs `work` while `comm` and `dcp` are open. If it fails or panics,
-    /// this rank says so and gives the communicators up at once
+    /// Runs `work` while `comm` is open. If it fails or panics,
+    /// this rank says so and gives the communicator up at once
     /// ([`ProcessGroup::report_failure`]): another rank may wait for this one
-    /// in a collective, and neither dropping the communicators nor the end of
+    /// in a collective, and neither dropping the communicator nor the end of
     /// the rank's CUDA modules may wait for that rank in turn.
-    fn in_group<R>(
-        &self,
-        comm: &TpCommunicator,
-        dcp: Option<&GroupCommunicator>,
-        work: impl FnOnce() -> Result<R>,
-    ) -> Result<R> {
-        self.in_group_with(comm, dcp, &mut (), |()| work(), |()| ())
+    fn in_group<R>(&self, comm: &TpCommunicator, work: impl FnOnce() -> Result<R>) -> Result<R> {
+        self.in_group_with(comm, &mut (), |()| work(), |()| ())
     }
 
     /// [`RankSetup::in_group`] for work on a `state` that outlives it and may
@@ -297,7 +269,6 @@ impl RankSetup<'_> {
     fn in_group_with<S, R>(
         &self,
         comm: &TpCommunicator,
-        dcp: Option<&GroupCommunicator>,
         state: &mut S,
         work: impl FnOnce(&mut S) -> Result<R>,
         release: impl FnOnce(&mut S),
@@ -310,9 +281,6 @@ impl RankSetup<'_> {
         self.group.report_failure(failure.as_ref().ok());
         release(state);
         comm.abort();
-        if let Some(dcp) = dcp {
-            dcp.abort();
-        }
         match failure {
             Ok(e) => Err(e),
             Err(payload) => panic::resume_unwind(payload),
@@ -326,30 +294,14 @@ impl RankSetup<'_> {
         blocks: KvBlockCount,
         f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
     ) -> Result<R> {
-        let comm = tp_communicator(self.group, self.devices)?;
-        // initialize_model_parallel builds the DCP groups after the TP
-        // group; a group of one rank has no communicator.
-        let dcp = match self.route.dcp_size {
-            1 => None,
-            size => Some(self.in_group(&comm, None, || {
-                GroupCommunicator::new(
-                    self.group,
-                    self.devices,
-                    &dcp_group_ranks(self.devices.len(), size)?,
-                    "dcp",
-                )
-            })?),
-        };
-        self.in_group(&comm, dcp.as_ref(), || {
-            self.run_with(&comm, dcp.as_ref(), device_index, blocks, f)
-        })
+        let comm = TpCommunicator::new(self.group, self.devices)?;
+        self.in_group(&comm, || self.run_with(&comm, device_index, blocks, f))
     }
 
-    /// [`RankSetup::run_sized`] with the rank's communicators.
+    /// [`RankSetup::run_sized`] with the rank's communicator.
     fn run_with<R>(
         &self,
         comm: &TpCommunicator,
-        dcp: Option<&GroupCommunicator>,
         device_index: i32,
         blocks: KvBlockCount,
         f: impl FnOnce(&mut Runner<'_, '_, '_>, &KvSizing) -> Result<R>,
@@ -374,7 +326,6 @@ impl RankSetup<'_> {
         let tp = TpRank::new(self.group.rank(), self.devices.len())?;
         let place = Place {
             comm,
-            dcp,
             device_index,
             tp,
             init,
@@ -405,7 +356,7 @@ impl RankSetup<'_> {
         let Place { comm, tp, .. } = place;
         let device = Device::Cuda(place.device_index);
         let kernels = HummingKernels::open(&self.files.humming_aot)?;
-        let repack = WeightRepack::for_checkpoint(&kernels, place.device_index, self.ckpt.dir())?;
+        let repack = WeightRepack::load(&kernels, place.device_index)?;
         let mut weights = ModelWeights::load(self.ckpt, config, tp, device, &repack)?;
         if let Some(file) = &self.files.kv_scales {
             if self.route.kv_cache_dtype != KvCacheDtype::Fp8 {
@@ -442,7 +393,6 @@ impl RankSetup<'_> {
             vision: vision.as_ref().map(VisionModel::Qwen4),
             rt: &rt,
             comm,
-            dcp: place.dcp,
         };
         self.run_model(on, draft.as_ref(), place, blocks, f)
     }
@@ -473,7 +423,6 @@ impl RankSetup<'_> {
             _ => Some(DenseKernels::open(
                 &self.files.humming_aot,
                 place.device_index,
-                self.ckpt.dir(),
             )?),
         };
         let humming = humming.as_ref();
@@ -502,7 +451,6 @@ impl RankSetup<'_> {
             vision: vision.as_ref().map(VisionModel::Muse),
             rt: &rt,
             comm,
-            dcp: place.dcp,
         };
         self.run_model(on, draft.as_ref(), place, blocks, f)
     }
@@ -552,7 +500,6 @@ impl RankSetup<'_> {
     ) -> Result<R> {
         let Place {
             comm,
-            dcp,
             device_index,
             tp,
             init,
@@ -584,7 +531,7 @@ impl RankSetup<'_> {
                     },
                     device: device_index,
                 };
-                let profile = self.in_group(comm, dcp, || {
+                let profile = self.in_group(comm, || {
                     measure_kv_blocks(inputs, init, gpu_memory_utilization)
                 })?;
                 let least = |own: u64| -> Result<u64> {
@@ -623,7 +570,7 @@ impl RankSetup<'_> {
             }
             f(runner, &sizing)
         };
-        self.in_group_with(comm, dcp, &mut runner, work, Runner::release_graphs)
+        self.in_group_with(comm, &mut runner, work, Runner::release_graphs)
     }
 }
 
@@ -631,7 +578,6 @@ impl RankSetup<'_> {
 #[derive(Clone, Copy)]
 struct Place<'a> {
     comm: &'a TpCommunicator,
-    dcp: Option<&'a GroupCommunicator>,
     device_index: i32,
     tp: TpRank,
     /// The device's memory before, for a KV pool that is measured.

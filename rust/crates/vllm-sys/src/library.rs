@@ -61,17 +61,13 @@ pub const REFERENCE_LIBRARIES: [ReferenceLibrary; 3] = [
 ];
 
 /// Fork extensions of the image without Python symbols (`TORCH_LIBRARY`, no
-/// pybind11): QSA-WMMA and DCP-direct (`qwen4_sm75::`, DCP2 path) and the
+/// pybind11): QSA-WMMA (`qwen4_sm75::`) and the
 /// SM75 NVFP4 Marlin GEMM (`_sm75_marlin::`). Loaded from the image like vLLM
 /// `_C`.
-pub const FORK_IMAGE_LIBRARIES: [ReferenceLibrary; 3] = [
+pub const FORK_IMAGE_LIBRARIES: [ReferenceLibrary; 2] = [
     ReferenceLibrary {
         relative_path: "vllm/models/qwen4_exp/nvidia/qwen4_sm75_qsa_wmma.so",
         sha256: "98e39ddb2e03346465e9c760cc56d8cbb799659fbeb980b05fc3da8b63c934a7",
-    },
-    ReferenceLibrary {
-        relative_path: "vllm/models/qwen4_exp/nvidia/qwen4_sm75_dcp_direct_fp32.so",
-        sha256: "c01bcac5ea60f546aed35e58e0d041817edb5afb33873730acdf4d09074ebddc",
     },
     ReferenceLibrary {
         relative_path: "_vllm_sm75_nvfp4_marlin.so",

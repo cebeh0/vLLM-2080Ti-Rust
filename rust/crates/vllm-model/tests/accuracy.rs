@@ -242,7 +242,7 @@ fn own_kernels_of_qwen4_are_as_exact_as_the_original() {
     let tp = TpRank::new(0, 2).unwrap();
     let humming = common::humming_aot_dir();
     let kernels = HummingKernels::open(&humming).unwrap();
-    let repack = WeightRepack::for_checkpoint(&kernels, 0, ckpt.dir()).unwrap();
+    let repack = WeightRepack::load(&kernels, 0).unwrap();
     let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
     let triton = common::triton_aot_dir();
     let original = Runtime::new(0, &triton).unwrap();
@@ -385,7 +385,7 @@ fn routing_of_padding_and_of_equal_experts() {
     let tp = TpRank::new(0, 2).unwrap();
     let humming = common::humming_aot_dir();
     let kernels = HummingKernels::open(&humming).unwrap();
-    let repack = WeightRepack::for_checkpoint(&kernels, 0, ckpt.dir()).unwrap();
+    let repack = WeightRepack::load(&kernels, 0).unwrap();
     let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
     let triton = common::triton_aot_dir();
     let original = Runtime::new(0, &triton).unwrap();
@@ -533,7 +533,7 @@ fn own_gated_delta_net_is_as_exact_as_the_original() {
     let tp = TpRank::new(0, 2).unwrap();
     let humming = common::humming_aot_dir();
     let kernels = HummingKernels::open(&humming).unwrap();
-    let repack = WeightRepack::for_checkpoint(&kernels, 0, ckpt.dir()).unwrap();
+    let repack = WeightRepack::load(&kernels, 0).unwrap();
     let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
     let triton = common::triton_aot_dir();
     let own = triton.with_file_name("own");
@@ -1056,7 +1056,7 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
     let tp = TpRank::new(0, 2).unwrap();
     let humming = common::humming_aot_dir();
     let kernels = HummingKernels::open(&humming).unwrap();
-    let repack = WeightRepack::for_checkpoint(&kernels, 0, ckpt.dir()).unwrap();
+    let repack = WeightRepack::load(&kernels, 0).unwrap();
     let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
     let one = common::triton_aot_dir();
     let [two, three, four] =
@@ -1069,15 +1069,12 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
     // The route's layout of layer 3, with the ring of a step with drafts.
     let layout = QsaCacheLayout {
         block_size: 2112,
-        dcp_size: 1,
-        dcp_rank: 0,
         ring_size: 12,
         kv_dtype: KvCacheDtype::Fp8,
         kv_offset: 1_351_680,
         compressed_offset: 0,
         ring_offset: 0,
     };
-    let compressed_pages = layout.compressed_pages(&d, PAGE_BYTES).unwrap();
     let numbers =
         |t: &Tensor| -> Vec<f64> { ops::contiguous(&exact(t)).unwrap().to_vec::<f64>().unwrap() };
     let turns = numbers(&ops::narrow(&cos_sin, 0, 0, 64).unwrap());
@@ -1131,21 +1128,12 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
                         ring_block,
                     })
                     .collect();
-                let buffers =
-                    QsaBuffers::new(requests, 64, table_width, &compressed_pages, device).unwrap();
+                let buffers = QsaBuffers::new(requests, 64, table_width, device).unwrap();
                 let drafts = QsaDrafts {
                     num_spec_tokens: DRAFTS,
                     max_seq_len: 64,
                 };
-                let meta = QsaMetadata::with_drafts(
-                    &table,
-                    &layout,
-                    &d,
-                    &compressed_pages,
-                    drafts,
-                    &buffers,
-                )
-                .unwrap();
+                let meta = QsaMetadata::with_drafts(&table, &layout, &d, drafts, &buffers).unwrap();
                 let places: Vec<i64> = computed.iter().flat_map(|&c| c..c + 1 + DRAFTS).collect();
                 let mut positions = vec![0_i64; 3 * 4097];
                 for (row, &place) in places.iter().enumerate() {

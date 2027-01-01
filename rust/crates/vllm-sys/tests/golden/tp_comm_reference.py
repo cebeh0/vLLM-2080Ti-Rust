@@ -110,8 +110,7 @@ PCIE_CONFIGS = [(0, 16, 128), (0, 1, 1024), (1, 32, 128), (1, 96, 64)]
 SPECIAL = [0.0, -0.0, float("inf"), float("-inf"), float("nan"), 65504.0, 6e-8, -6e-8]
 
 # tools/docker_runtime.sh sets VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=1 only
-# for the flash-next routes and some TP4 profiles; the parity server of this
-# route runs without it and logs ['CUSTOM', 'PYNCCL'].
+# for some profiles; the parity server of this route runs without it and logs ['CUSTOM', 'PYNCCL'].
 UNSET_FOR_PARITY = ("VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC",)
 
 

@@ -441,8 +441,8 @@ impl<'w> MoeBlock<'w> {
     /// process_input, then the sum over top-k. The NVFP4 oracle forces the
     /// routed output scale on SM75, so the w2 GEMM applies the router
     /// weights and the sum is unweighted (`already_weighted`); the INT4
-    /// experts (WNA16 oracle) and the FP8 experts leave the weighting to the
-    /// sum (`use_routed_output_scale` is only for float4e2m1 weights).
+    /// experts (WNA16 oracle) leave the weighting to the sum
+    /// (`use_routed_output_scale` is only for float4e2m1 weights).
     /// Returns this rank's partial `[tokens, hidden]`.
     pub fn routed_experts(&self, rt: &Runtime, x: &Tensor, routing: &Routing) -> Result<Tensor> {
         let MoeDims {

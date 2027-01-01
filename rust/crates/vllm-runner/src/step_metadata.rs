@@ -163,7 +163,6 @@ impl MetadataBuffers {
                     max_num_reqs as i64,
                     max_num_tokens,
                     qwen4.table_width,
-                    &qwen4.qsa_compressed_pages(layout.page_bytes)?,
                     device,
                 )
             })
@@ -404,9 +403,8 @@ impl MetadataBuffers {
             .collect::<Result<Vec<_>>>()?;
         let qwen4 = layout.qwen4()?;
         let (qsa_layout, dims) = (qwen4.qsa_layout()?, qwen4.qsa_dims());
-        let pages = qwen4.qsa_compressed_pages(layout.page_bytes)?;
         if num_spec == 0 {
-            return QsaMetadata::new(&qsa_requests, qsa_layout, dims, &pages, buffers);
+            return QsaMetadata::new(&qsa_requests, qsa_layout, dims, buffers);
         }
         let max_seq_len = (requests.iter())
             .map(|r| r.planned_computed_tokens + r.query_len)
@@ -416,7 +414,7 @@ impl MetadataBuffers {
             num_spec_tokens: num_spec,
             max_seq_len,
         };
-        QsaMetadata::with_drafts(&qsa_requests, qsa_layout, dims, &pages, drafts, buffers)
+        QsaMetadata::with_drafts(&qsa_requests, qsa_layout, dims, drafts, buffers)
     }
 }
 

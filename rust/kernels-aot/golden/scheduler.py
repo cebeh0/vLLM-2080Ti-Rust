@@ -26,7 +26,7 @@ Logged per scenario, in order:
 The loads are the KV-manager scenarios plus stop criteria, aborts, prompt
 logprobs, a prompt at the model's length limit and a queue under
 preemption; a subset runs again with the long-prefill threshold the
-launcher sets with DFlash (2560, from TP4 512). With a pool per group
+launcher sets with DFlash (2560) and two smaller ones. With a pool per group
 (NVFP4 KV) the loads that need a small shared pool give way to ones with
 small group pools (`group_pool_scenarios`), and the states hold every pool's
 free blocks.
@@ -78,9 +78,7 @@ from kv_manager import (  # noqa: E402
 
 EOS_TOKEN = 2
 # `long_prefill_token_threshold` as the launcher derives it with DFlash and
-# more than one sequence: 2560, from TP4 512 (launcher.sh:5301-5306); and as
-# the 4xT10 profile `qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image`
-# sets it: 1024.
+# more than one sequence: 2560 (launcher.sh:5301-5306); and two smaller ones.
 THRESHOLDS = (2560, 1024, 512)
 THRESHOLD_SCENARIOS = ("chunks_and_decode", "twins_same_step", "junction", "concurrent",
                        "preempt", "stops", "preempt_queue")

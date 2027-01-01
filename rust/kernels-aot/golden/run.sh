@@ -9,15 +9,13 @@
 # (kernels-aot/capture/sitecustomize.py: Triton specializations, Humming
 # kernel events) and the op tape hook (parity/tape/sitecustomize.py) loaded,
 # and copies Humming's NVRTC cache and Triton's cache out of the container.
-# The output directory has the layout of a capture run for
-# kernels-aot/humming/collect.py and triton/collect.py (env.txt,
-# trace/humming, trace/triton, humming/cache) plus triton-cache/ (the
-# reference cubins for golden/triton.sh), the script's own output and
-# trace/tape for moe_tables.py.
+# The output directory has the layout of a capture run (env.txt,
+# trace/humming, trace/triton, humming/cache) plus triton-cache/, the script's
+# own output and trace/tape.
 #
 # With RUSTPORT_GOLDEN_MODEL=<dir> the checkpoint is mounted read-only at the
-# same path, with the KV layout of the routes (VLLM_KV_CACHE_LAYOUT=BLNHC, as
-# tp_weights.sh), for scripts that build the reference model.
+# same path, with the KV layout of the routes (VLLM_KV_CACHE_LAYOUT=BLNHC), for
+# scripts that build the reference model.
 #
 # Usage: [RUSTPORT_GOLDEN_GPUS=0,1] [RUSTPORT_GOLDEN_MODEL=dir] run.sh <run-name> <script.py> [script args...]
 # Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport). RUSTPORT_IMAGE names another

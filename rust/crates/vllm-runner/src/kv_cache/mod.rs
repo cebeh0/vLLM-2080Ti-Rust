@@ -57,8 +57,6 @@ const DRAFT_KV_VALUE_BYTES: i64 = 2;
 pub struct KvSettings {
     pub max_model_len: i64,
     pub kv_dtype: KvCacheDtype,
-    /// `decode_context_parallel_size` (1: none).
-    pub dcp_size: usize,
     /// Prefix caching, for a model with Mamba states with
     /// `mamba_cache_mode=align`; else mode `none`.
     pub prefix_caching: bool,
@@ -192,12 +190,8 @@ pub struct KvLayout {
     pub max_num_seqs: usize,
     pub max_in_flight_tokens: i64,
     pub spec: Option<SpecKv>,
-    /// Tokens per block of the attention groups on this rank.
+    /// Tokens per block of the attention groups.
     pub block_size: i64,
-    /// `decode_context_parallel_size` and this rank's place in its DCP
-    /// group (`tp_rank % dcp_size`).
-    pub dcp_size: i64,
-    pub dcp_rank: i64,
     /// Bytes of the widest group's block: the block of the shared pool.
     pub page_bytes: i64,
     /// Bytes of each group's layers in a block: the page of its own pool.
@@ -282,8 +276,7 @@ impl KvLayout {
     }
 
     /// How group `g` grows in the steps of the runner's own block pools
-    /// ([`crate::blocks`]): the main group by blocks of
-    /// `block_size * dcp_size` tokens (`resolve_dcp_kv_block_size`).
+    /// ([`crate::blocks`]).
     pub fn group_kind(&self, g: usize) -> GroupKind {
         match self.groups[g] {
             GroupRole::Gdn | GroupRole::Ple => GroupKind::State {
@@ -292,7 +285,7 @@ impl KvLayout {
             GroupRole::QsaRing => GroupKind::State { blocks: 1 },
             GroupRole::QsaMain | GroupRole::Window | GroupRole::Full | GroupRole::Draft => {
                 GroupKind::Paged {
-                    block_size: self.block_size * self.dcp_size,
+                    block_size: self.block_size,
                 }
             }
         }
@@ -317,9 +310,7 @@ impl KvLayout {
                 return 1 + usize::from(self.prefix_caching) + self.speculative_blocks()
             }
             GroupRole::QsaRing => 1,
-            GroupRole::QsaMain | GroupRole::Full => {
-                cdiv(self.max_model_len, self.block_size * self.dcp_size)
-            }
+            GroupRole::QsaMain | GroupRole::Full => cdiv(self.max_model_len, self.block_size),
             GroupRole::Window | GroupRole::Draft => self
                 .window_of(g)
                 .map_or(0, |window| self.window_blocks(window)),
@@ -346,7 +337,7 @@ impl KvLayout {
     /// of its token's block, null blocks before it; the blocks of a sliding
     /// window stay in their columns when the window has passed them.
     pub fn table_width_of(&self, g: usize) -> usize {
-        let per_len = cdiv(self.max_model_len, self.block_size * self.dcp_size);
+        let per_len = cdiv(self.max_model_len, self.block_size);
         let per_len = usize::try_from(per_len).expect("block counts are positive");
         match self.groups[g] {
             GroupRole::Gdn | GroupRole::Ple if self.prefix_caching => {
@@ -384,11 +375,6 @@ impl KvLayout {
                 Ok(vec![pool; n])
             }
             KvPlan::Compact { spare_states } => {
-                if self.dcp_size > 1 {
-                    // The compact plan serves the NVFP4-KV routes only, which
-                    // run without DCP.
-                    return Err(Error::new("the compact QSA plan with DCP"));
-                }
                 let history = self.group_of(GroupRole::QsaMain)?;
                 let mut pools = vec![None; n];
                 let mut offset = 0;

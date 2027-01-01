@@ -24,22 +24,6 @@
 #            to 4,063 tokens of ordinary text (kernel capture c6-int4, with
 #            and without expandable segments; the memory profile reserves
 #            0.4 GiB of activations). GPU_UTIL sets only the KV cache size.
-#   simtp4   4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image, TP4 with
-#            DCP2, simulated on two GPUs (Phase 4, building block 8): two
-#            ranks per GPU, the TP group's collectives on the host
-#            (sim_tp4/sitecustomize.py, loaded by run_sim_tp4.sh). Needs the
-#            opt-in of allow_sim_tp4.sh in the fork copy, which also drops the
-#            launcher's DFlash2 requirement for DCP2 (decision 2 (a)). Two
-#            ranks share one GPU, so vLLM's memory profile counts the other
-#            rank's memory as its own (first start: "Available KV cache
-#            memory: -6.63 GiB"). The route therefore sets the KV cache to a
-#            fixed 1,024 MiB per rank (--kv-cache-memory-bytes through
-#            RUSTPORT_VLLM_EXTRA of the fork copy, which skips the profile and
-#            the extensible KV cache) and MAX_MODEL_LEN=262144 instead of the
-#            profile's 1,048,576, whose KV cache (3.4 GiB per rank) two ranks
-#            per 22 GiB GPU cannot hold. GPU_UTIL=0.47 of a GPU per rank only
-#            passes vLLM's start check. Not the reference's TP4 arithmetic
-#            (the sums run in rank order), not a validated route.
 #   fp8kv2x  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image
 #   fp8kv3x  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image
 #   fp8kv4x  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image
@@ -79,7 +63,7 @@
 # goldens stay reproducible; the routes of Phase 5 leave it to the launcher.
 #
 # RUSTPORT_REF_RELEASE names the release of the reference: 0.3.10 (default), 0.3.8
-# or 0.3.5-post8, the last not for Muse. simtp4 has 0.3.5-post8 only. Since v0.3.9
+# or 0.3.5-post8, the last not for Muse. Since v0.3.9
 # the block selection of Qwen4 has a fixed order, so above 2 048 tokens the port
 # can only agree bit for bit with 0.3.10 (FINDINGS-V039.md). The launcher of
 # 0.3.5-post8 reads long prompts at another pace while other requests decode
@@ -89,17 +73,14 @@
 # route's reference.
 #
 # select_route <fork-copy> sets ROUTE, MODEL, SERVED, PROFILE, MAX_MODEL_LEN
-# (the profile's, or the route's --set), MAX_NUM_SEQS (the profile's, 1 if it
-# has none), PARITY_TP (the TP size), PARITY_SETS
+# (the profile's), MAX_NUM_SEQS (the profile's, 1 if it has none), PARITY_SETS
 # (launcher --set arguments the parity reference adds for the route) and
 # PARITY_PREFIX_SETS (the --set that turns prefix caching off, or nothing).
 route_reference() {
   local route=${RUSTPORT_ROUTE:-fp8kv}
-  RELEASE=0.3.10
-  [[ $route != simtp4 ]] || RELEASE=0.3.5-post8
-  RELEASE=${RUSTPORT_REF_RELEASE:-$RELEASE}
+  RELEASE=${RUSTPORT_REF_RELEASE:-0.3.10}
   case $RELEASE:$route in
-    0.3.5-post8:muse* | 0.3.8:simtp4 | 0.3.10:simtp4)
+    0.3.5-post8:muse*)
       echo "no reference $RELEASE for $route" >&2; return 1 ;;
     0.3.5-post8:*) FORK=$1/ref-fork ;;
     0.3.8:* | 0.3.10:*) FORK=$1/ref-fork-$RELEASE ;;
@@ -126,7 +107,6 @@ select_route() {
   MODEL=/opt/ki-server/models/Qwen4-35B-A3B-UNCENSORED-NVFP4
   PARITY_SETS=()
   PARITY_PREFIX_SETS=(--set DISABLE_PREFIX_CACHING=1)
-  PARITY_TP=2
   case $ROUTE in
     fp8kv) PROFILE=2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env ;;
     fp8kv1x | fp8kv2x | fp8kv3x | fp8kv4x)
@@ -164,15 +144,6 @@ select_route() {
       PROFILE=2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image.env
       PARITY_SETS=(--set GPU_UTIL=0.95)
       ;;
-    simtp4)
-      PROFILE=4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image.env
-      grep -q RUSTPORT_SIM_TP4 "$fork/launcher.sh" ||
-        { echo "$fork lacks the simulated-TP4 opt-in (allow_sim_tp4.sh)" >&2; return 1; }
-      export RUSTPORT_SIM_TP4=1
-      PARITY_TP=4
-      PARITY_SETS=(--set GPU_UTIL=0.47 --set MAX_MODEL_LEN=262144)
-      export RUSTPORT_VLLM_EXTRA="--kv-cache-memory-bytes $((1024 * 1024 * 1024))"
-      ;;
     muse | museint4)
       MODEL=/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-Uncensored
       PROFILE=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env
@@ -209,11 +180,4 @@ select_route() {
   MAX_NUM_SEQS=$(sed -n 's/^MAX_NUM_SEQS=//p' "$fork/profiles/$PROFILE")
   MAX_NUM_SEQS=${MAX_NUM_SEQS:-1}
   [[ $MAX_NUM_SEQS =~ ^[0-9]+$ ]] || { echo "bad MAX_NUM_SEQS in $PROFILE" >&2; return 1; }
-  # A --set MAX_MODEL_LEN of the route replaces the profile's value.
-  local i
-  for ((i = 0; i + 1 < ${#PARITY_SETS[@]}; i++)); do
-    if [[ ${PARITY_SETS[i]} == --set && ${PARITY_SETS[i + 1]} == MAX_MODEL_LEN=* ]]; then
-      MAX_MODEL_LEN=${PARITY_SETS[i + 1]#MAX_MODEL_LEN=}
-    fi
-  done
 }

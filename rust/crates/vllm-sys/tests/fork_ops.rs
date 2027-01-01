@@ -108,7 +108,6 @@ const SM75_FLASHQLA_SCHEMAS: &[(&str, &str)] = &[
 /// image after `torch.ops.load_library(<library>)`.
 const FORK_IMAGE_SCHEMAS: &[(&str, &str)] = &[
     ("qwen4_sm75::qsa_wmma", "qwen4_sm75::qsa_wmma(Tensor q, Tensor k, Tensor v, Tensor indices, Tensor pages, float k_scale, float v_scale) -> (Tensor, Tensor)"),
-    ("qwen4_sm75::direct_dcp_a2a_lse_reduce", "qwen4_sm75::direct_dcp_a2a_lse_reduce(Tensor partial_output, Tensor partial_lse, Tensor? seq_lens, Tensor? query_start_loc, Tensor peer_output_ptrs, Tensor peer_lse_ptrs, Tensor peer_signal_ptrs, Tensor($0! -> ) received_output, Tensor($1! -> ) received_lse, Tensor($2! -> ) received_signal, Tensor($3! -> ) epoch, Tensor($4! -> ) combined_output, int world_size, int rank, int max_num_tokens, bool is_lse_base_on_e) -> ()"),
     ("_sm75_marlin::moe_wna16_marlin_gemm", "_sm75_marlin::moe_wna16_marlin_gemm(Tensor($0! -> ) a, Tensor? c_or_none, Tensor($1! -> ) b_q_weight, Tensor? b_bias_or_none, Tensor($2! -> ) b_scales, Tensor? global_scale, Tensor? b_zeros_or_none, Tensor($3! -> ) workspace, Tensor sorted_token_ids, Tensor($4! -> ) expert_ids, Tensor($5! -> ) num_tokens_past_padded, Tensor($6! -> ) topk_weights, int moe_block_size, int top_k, bool mul_topk_weights, int b_type_id, int size_m, int size_n, int size_k, bool use_atomic_add, bool use_fp32_reduce, bool is_zp_float, int thread_k, int thread_n, int blocks_per_sm) -> Tensor"),
 ];
 

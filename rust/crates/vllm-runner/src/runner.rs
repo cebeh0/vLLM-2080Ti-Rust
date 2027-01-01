@@ -80,7 +80,7 @@ use vllm_model::sampler::logprob::{
 use vllm_model::sampler::{Logprobs, Sampler, SamplerConfig, SamplingParams};
 use vllm_model::step_buffer::StepSignature;
 use vllm_model::Runtime;
-use vllm_sys::dist::{GraphInputs, GroupCommunicator, ProcessGroup, TpCommunicator};
+use vllm_sys::dist::{GraphInputs, ProcessGroup, TpCommunicator};
 use vllm_sys::{cuda, DType, Error, GraphPool, Result, Stream, Tensor};
 
 use crate::blocks::{BlockPools, GroupKind, RequestBlocks};
@@ -516,8 +516,6 @@ pub struct RankModel<'m, 'w, 'c> {
     pub vision: Option<VisionModel<'m, 'w>>,
     pub rt: &'m Runtime,
     pub comm: &'m TpCommunicator,
-    /// This rank's DCP group, with decode context parallelism.
-    pub dcp: Option<&'m GroupCommunicator>,
 }
 
 /// What the runner keeps per slot of Qwen4 on the GPU, read back (for tests).
@@ -539,7 +537,6 @@ pub struct Runner<'m, 'w, 'c> {
     target: Target<'m, 'w, 'c>,
     rt: &'m Runtime,
     comm: &'m TpCommunicator,
-    dcp: Option<&'m GroupCommunicator>,
     kv: KvCache,
     /// The draft model, with speculative decoding. Its K/V are in `kv`.
     draft: Option<DraftModel<'w>>,
@@ -589,7 +586,7 @@ pub fn profile_request_lens(config: &RunnerConfig, layout: &KvLayout) -> Result<
         *len += 1;
     }
     if layout.has_aligned_states() {
-        let block = layout.block_size * layout.dcp_size;
+        let block = layout.block_size;
         for len in &mut lens {
             *len = (*len).min(block);
         }
@@ -662,26 +659,11 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             vision,
             rt,
             comm,
-            dcp,
         } = rank;
         if config.max_num_batched_tokens <= 0 || config.max_model_len <= 0 {
             return Err(Error::new(format!("invalid runner config {config:?}")));
         }
-        // The DCP group must be the one the layout splits the KV for.
         let layout = kv.layout();
-        let wanted = (layout.dcp_size > 1).then(|| {
-            (
-                usize::try_from(layout.dcp_size).ok(),
-                usize::try_from(layout.dcp_rank).ok(),
-            )
-        });
-        let group = dcp.map(|g| (Some(g.world_size()), Some(g.rank())));
-        if group != wanted {
-            return Err(Error::new(format!(
-                "a KV layout of DCP rank {} of {} with DCP group {group:?}",
-                layout.dcp_rank, layout.dcp_size
-            )));
-        }
         if layout.prefix_caching != config.prefix_caching {
             return Err(Error::new(format!(
                 "a KV layout with prefix caching {} for a runner with {}",
@@ -736,7 +718,6 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
             target,
             rt,
             comm,
-            dcp,
             kv,
             config,
             drafts_forced: false,
@@ -1303,11 +1284,6 @@ impl<'m, 'w, 'c> Runner<'m, 'w, 'c> {
         if !self.config.has_graphs() || self.draft.is_none() {
             return Err(Error::new(
                 "CUDA graphs are captured in a mode that has them, with a draft model",
-            ));
-        }
-        if self.dcp.is_some() {
-            return Err(Error::new(
-                "CUDA graphs with decode context parallelism are not built",
             ));
         }
         if self.graphs.is_some() || !self.requests.is_empty() {

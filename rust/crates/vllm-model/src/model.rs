@@ -18,7 +18,7 @@
 //! ([`TextModel::embed`]). The forward itself runs on the GPU alone.
 
 use vllm_loader::Checkpoint;
-use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
+use vllm_sys::dist::TpCommunicator;
 use vllm_sys::{DType, Device, Error, Result, Tensor};
 
 use crate::config::TextConfig;
@@ -229,8 +229,6 @@ pub struct ModelStep<'a> {
     pub ple: Option<&'a PleMetadata>,
     /// The metadata of the QSA layers, for a model with them.
     pub qsa: Option<&'a QsaMetadata>,
-    /// This rank's DCP group, with decode context parallelism.
-    pub dcp: Option<&'a GroupCommunicator>,
 }
 
 impl ModelStep<'_> {
@@ -356,7 +354,6 @@ fn inputs_of<'a>(
             cache,
             meta: step.qsa.ok_or_else(|| missing("no QSA metadata"))?,
             positions: step.positions,
-            dcp: step.dcp,
         },
     };
     let ple = match (embeddings, &cache.ple) {
@@ -543,26 +540,6 @@ impl<'w, 'c> TextModel<'w, 'c> {
 
     pub fn layers(&self) -> &[DecoderLayer<'w>] {
         &self.layers
-    }
-
-    /// What the reference's startup run of `num_tokens` tokens leaves
-    /// behind with DCP: each QSA layer keeps the DCP correction's kernel
-    /// variant of that run ([`QsaLayer::prime_dcp_context`]).
-    pub fn prime_dcp_contexts(
-        &self,
-        rt: &Runtime,
-        dcp: &GroupCommunicator,
-        num_tokens: i64,
-    ) -> Result<()> {
-        let world =
-            i64::try_from(dcp.world_size()).map_err(|_| Error::new("DCP world size too large"))?;
-        let rank = i64::try_from(dcp.rank()).map_err(|_| Error::new("DCP rank too large"))?;
-        for layer in &self.layers {
-            if let Mixer::Qsa(qsa) = layer.mixer() {
-                qsa.prime_dcp_context(rt, num_tokens, world, rank)?;
-            }
-        }
-        Ok(())
     }
 
     /// Buffers for the embeddings of steps of up to `max_num_tokens` tokens.

@@ -21,11 +21,5 @@ vllm-model = { path = "../vllm-model" }
 vllm-sys = { path = "../vllm-sys" }
 vllm-text = { path = "../vllm-text" }
 
-[features]
-# Simulated tensor parallelism for tests only (Phase 4, building block 8): ranks that
-# share a GPU get vllm-sys's host collectives instead of NCCL. Never enabled in
-# a runtime build.
-sim-tp = ["vllm-sys/sim-tp"]
-
 [lints]
 workspace = true

@@ -144,75 +144,20 @@ of a run of the new release. So it was done for v0.3.10.
 
 ## Golden runs (without a route)
 
-For kernel paths without a checkpoint on the test machine, `golden/` executes
-the reference code in one process on synthetic data (Phase 3, building block
-11: the FP8 experts).
+For paths that need no server, `golden/` executes the reference code in one
+process.
 
-1. `golden/run.sh <run> <script.py>` starts the script in the reference image
-   on GPU 0, with `RUSTPORT_GOLDEN_GPUS=0,1` on both GPUs. Both test hooks are
-   loaded: the recording (`capture/sitecustomize.py`) and the op tape
-   (`parity/tape/sitecustomize.py`). The output `~/rustport/golden/<run>/` has
-   the layout of a recording (`env.txt` with `mode=golden`, `trace/triton`,
-   `trace/humming`, `humming/cache`), plus `trace/tape`, under `triton-cache/`
-   Triton's cache of the run and under `out/` the golden data of the script.
-2. `golden/recipe.sh <run-dir> golden/<run> <output>` writes the Humming
-   recipe to `golden/<run>/humming/` (checked in as for a route), reads the
-   dispatch tables from the tapes and builds the cubins without a GPU into
-   `<output>/humming`. Every cubin is checked against the reference.
-3. `golden/triton.sh <run-dir> golden/<run> <output>` does the same for
-   Triton: it merges the captured specializations, builds them without a GPU
-   into `<output>/triton` and compares every cubin with Triton's cache of the
-   run. The list with the expected cubins goes to
-   `golden/<run>/triton/specs.jsonl` (checked in). Unlike for a route,
-   `rules.json` adds nothing here: the golden test feeds in the same inputs
-   and needs exactly the variants of the run.
-
-`golden/fp8_moe.py` lets `Fp8MoEMethod` (Humming backend) compute one rank of
-the FP8 route (4 × T10, TP4) on synthetic block FP8 weights. The golden data
-(about 0.4 GB per run) stay on the test machine; `tests/fp8_experts.rs` in the
-crate `vllm-model` reads them via `RUSTPORT_GOLDEN_FP8` and the kernels via
-`RUSTPORT_AOT_FP8`.
+`golden/run.sh <run> <script.py>` starts the script in the reference image
+on GPU 0, with `RUSTPORT_GOLDEN_GPUS=0,1` on both GPUs. Both test hooks are
+loaded: the recording (`capture/sitecustomize.py`) and the op tape
+(`parity/tape/sitecustomize.py`). The output `~/rustport/golden/<run>/` has
+the layout of a recording (`env.txt` with `mode=golden`, `trace/triton`,
+`trace/humming`, `humming/cache`), plus `trace/tape`, under `triton-cache/`
+Triton's cache of the run and under `out/` the golden data of the script.
 
 `golden/nvfp4_moe.py` builds the reference's model from the NVFP4 checkpoint
-as one rank of TP2 or TP4 (faked groups as in `tp_weights.py`). Then it
-computes the routed NVFP4 experts (Humming) and the shared expert of one layer
-on fixed inputs (Phase 4, building block 7). `golden/run.sh` mounts the
-checkpoint read-only with `RUSTPORT_GOLDEN_MODEL=<dir>`. `golden/recipe.sh`
-turns the TP4 run into the recipe `golden/nvfp4-experts-tp4/humming` and
-builds it into `target/aot-nvfp4-tp4`. `tests/nvfp4_experts_tp4.rs` in the
-crate `vllm-model` reads the kernels via `RUSTPORT_AOT_NVFP4_TP4` and the runs
-`nvfp4-moe-tp2` and `nvfp4-moe-tp4` via `RUSTPORT_GOLDEN_DIR`.
-
-`golden/qsa_dcp.py` lets `Qwen4ExpQSAImpl._forward_qsa_dcp` compute a DCP pair
-of TP4/DCP2 on both GPUs (run `qsa-dcp`, Phase 4, building block 4): KV writes
-with the DCP slot mapping, localization, attention with LSE, correction,
-reduce-scatter and gate, on synthetic data. `golden/triton.sh` builds the
-Triton variants into `target/aot-qsa-dcp`; `tests/qsa_dcp.rs` in the crate
-`vllm-model` reads them via `RUSTPORT_AOT_QSA_DCP` and the golden data via
-`RUSTPORT_GOLDEN_DIR`.
-
-`golden/qsa_indexer_dcp.py` computes the reference's QSA indexer with DCP2 on
-GPU 0 (run `qsa-indexer-dcp`, Phase 4, building block 5): the spec of the
-compressed cache with DCP 1 and 2, metadata and compressed slots, storing the
-keys, scores, `persistent_topk` and expansion, on synthetic data.
-`golden/triton.sh` builds the variants into `target/aot-qsa-indexer-dcp`;
-`tests/qsa_indexer_dcp.rs` reads them via `RUSTPORT_AOT_QSA_INDEXER_DCP`.
-
-`parity/run_sim_tp4.sh` (Phase 4, building block 8) starts the parity
-reference as a simulated TP4 with DCP2: four ranks on two GPUs, the
-collectives of the TP group via the host. The run also records the kernels.
-`golden/triton.sh` turns this run into
-`golden/simtp4-parity/triton/specs.jsonl` and builds the variants into
-`target/aot-simtp4`. The Humming kernels of the run are those of
-`golden/nvfp4-experts-tp4/humming` (`target/aot-nvfp4-tp4`).
-`rustport-parity --route simtp4 --devices 0,1,0,1` (feature `sim-tp`) reads
-both via `RUSTPORT_TRITON_AOT` and `RUSTPORT_HUMMING_AOT`.
-
-`golden/kv_dcp.py` runs the reference's KV planner for individual ranks of the
-fp8 KV route (run `kv-dcp`, Phase 4, building block 6). It builds the model
-with faked TP and DCP groups and dummy weights, one container per rank
-(`golden/kv_dcp.sh`). Then it computes block size, specs, groups, tensor plan,
-width of the block table and the slot mappings of `BlockTables` for both ranks
-of a DCP pair. The run needs no Triton variants. `tests/kv_dcp.rs` in the
-crate `vllm-runner` reads the plans via `RUSTPORT_GOLDEN_DIR` and needs no
-GPU.
+as one of two ranks (`fake_group.py`). Then it computes the routed NVFP4
+experts (Humming) and the shared expert of one layer on fixed inputs.
+`golden/run.sh` mounts the checkpoint read-only with
+`RUSTPORT_GOLDEN_MODEL=<dir>`. `tests/nvfp4_experts.rs` in the crate
+`vllm-model` reads the run `nvfp4-moe-tp2` via `RUSTPORT_GOLDEN_DIR`.

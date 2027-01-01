@@ -64,7 +64,7 @@ from types import SimpleNamespace
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from tp_weights import fake_group  # noqa: E402
+from fake_group import fake_group  # noqa: E402
 
 MASK64 = (1 << 64) - 1
 STOP_TOKEN = 7

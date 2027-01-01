@@ -14,15 +14,6 @@
 //!   Humming WNA16 MoE backend), except the layers of `ignore`, which stay
 //!   BF16 (`UnquantizedLinearMethod`). Groups that target only the MTP
 //!   module do not concern the text model.
-//! - `fp8` with `weight_block_size` (the FP8 checkpoint of the 4xT10
-//!   profiles, `Fp8Config`): float8_e4m3fn weights with float32 scales per
-//!   block (`weight_scale_inv`) and dynamic activations. Layers named in
-//!   `modules_to_not_convert` (or `ignored_layers`) stay BF16, matched
-//!   exactly as `Fp8Config` does (`ignored_layers_match_mode = "exact"`).
-//!   In that checkpoint every linear layer of the text model is listed, so
-//!   only the routed experts are FP8 (`Fp8MoEMethod`, on SM75 the Humming
-//!   backend). FP8 dense layers (`Fp8LinearMethod`, Marlin on SM75) are not
-//!   part of the port; the loader refuses a checkpoint that has one.
 //! - `fractional_q4` (Muse Glimmer's INT4 checkpoints): every linear layer
 //!   and the embedding as 4-bit codes with an FP16 scale and offset over 256
 //!   input channels, activations in INT8 (`crate::w4a8`).
@@ -39,11 +30,6 @@ pub const INT4_GROUP_SIZE: usize = 128;
 /// The group size of fractional INT4 weights.
 pub const FRACTIONAL_GROUP_SIZE: usize = 256;
 
-/// The weight blocks the port implements for FP8 experts: `[128, 128]`
-/// (`[N, K]`), as in the FP8 checkpoint. Humming takes them as group scales
-/// over 128 input channels (`Fp8WeightSchema._convert_humming`).
-pub const FP8_BLOCK: [usize; 2] = [128, 128];
-
 /// The format of the routed experts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpertFormat {
@@ -51,8 +37,6 @@ pub enum ExpertFormat {
     Nvfp4,
     /// INT4 W4A16 (`CompressedTensorsWNA16MoEMethod`).
     Int4,
-    /// FP8 with block scales (`Fp8MoEMethod`).
-    Fp8Block,
 }
 
 /// How the checkpoint stores the text model's weights.
@@ -63,9 +47,6 @@ pub enum WeightQuant {
     /// `quant_method: compressed-tensors`: INT4 W4A16 linear layers, with
     /// the checkpoint names of the layers left in BF16.
     CompressedInt4 { ignore: BTreeSet<String> },
-    /// `quant_method: fp8` with `weight_block_size` [`FP8_BLOCK`]: FP8
-    /// layers, with the checkpoint names of the layers left in BF16.
-    Fp8Block { ignore: BTreeSet<String> },
     /// `quant_method: fractional_q4`: fractional INT4 throughout.
     FractionalInt4,
 }
@@ -134,37 +115,6 @@ pub(crate) fn check_fractional(q: &Value) -> Result<()> {
     }
 }
 
-/// `Fp8Config.from_config` for what the port implements: a serialized FP8
-/// checkpoint with [`FP8_BLOCK`] weight blocks and dynamic activations.
-fn fp8_block(q: &Value) -> Result<WeightQuant> {
-    if q["activation_scheme"] != "dynamic" {
-        return Err(err(format!(
-            "fp8 activation_scheme {}, the port implements dynamic",
-            q["activation_scheme"]
-        )));
-    }
-    let block = &q["weight_block_size"];
-    if *block != Value::from(FP8_BLOCK.to_vec()) {
-        return Err(err(format!(
-            "fp8 weight_block_size {block}, the port implements {FP8_BLOCK:?}"
-        )));
-    }
-    if !q["store_dtype"].is_null() {
-        return Err(err(format!("fp8 store_dtype {}", q["store_dtype"])));
-    }
-    // `ignored_layers`, or `modules_to_not_convert` when that is empty.
-    let ignore = match &q["ignored_layers"] {
-        Value::Array(list) if !list.is_empty() => {
-            string_set(&q["ignored_layers"], "ignored_layers")?
-        }
-        _ => match &q["modules_to_not_convert"] {
-            Value::Null => BTreeSet::new(),
-            list => string_set(list, "modules_to_not_convert")?,
-        },
-    };
-    Ok(WeightQuant::Fp8Block { ignore })
-}
-
 impl WeightQuant {
     /// Reads `quantization_config` of `<dir>/config.json`.
     pub fn from_checkpoint(dir: &Path) -> Result<Self> {
@@ -219,7 +169,6 @@ impl WeightQuant {
                 let ignore = string_set(&q["ignore"], "ignore")?;
                 Ok(Self::CompressedInt4 { ignore })
             }
-            Some("fp8") => fp8_block(q),
             Some("fractional_q4") => check_fractional(q).map(|()| Self::FractionalInt4),
             Some(other) => Err(err(format!(
                 "quant_method {other} is not part of the routes"
@@ -232,17 +181,8 @@ impl WeightQuant {
     /// `.weight`) holds INT4 weights.
     pub fn is_int4_linear(&self, name: &str) -> bool {
         match self {
-            Self::ModelOptNvfp4 | Self::Fp8Block { .. } | Self::FractionalInt4 => false,
+            Self::ModelOptNvfp4 | Self::FractionalInt4 => false,
             Self::CompressedInt4 { ignore } => !ignore.contains(name),
-        }
-    }
-
-    /// Whether the linear layer of checkpoint name `name` (without
-    /// `.weight`) holds FP8 weights (`Fp8Config.get_quant_method`).
-    pub fn is_fp8_linear(&self, name: &str) -> bool {
-        match self {
-            Self::ModelOptNvfp4 | Self::CompressedInt4 { .. } | Self::FractionalInt4 => false,
-            Self::Fp8Block { ignore } => !ignore.contains(name),
         }
     }
 
@@ -251,7 +191,6 @@ impl WeightQuant {
         match self {
             Self::ModelOptNvfp4 => Ok(ExpertFormat::Nvfp4),
             Self::CompressedInt4 { .. } => Ok(ExpertFormat::Int4),
-            Self::Fp8Block { .. } => Ok(ExpertFormat::Fp8Block),
             Self::FractionalInt4 => Err(err("fractional_q4 has no format for experts")),
         }
     }
@@ -325,62 +264,6 @@ mod tests {
             config[key] = other;
             assert!(WeightQuant::from_json(&config).is_err(), "{key}");
         }
-    }
-
-    /// The structure of the FP8 checkpoint's `quantization_config`, with a
-    /// few of its 809 `modules_to_not_convert` entries.
-    fn fp8_config() -> Value {
-        json!({
-            "quant_method": "fp8",
-            "weight_per_tensor": false,
-            "act_per_tensor": false,
-            "activation_scheme": "dynamic",
-            "weight_block_size": [128, 128],
-            "modules_to_not_convert": [
-                "lm_head",
-                "model.language_model.layers.0.linear_attn.in_proj_qkv",
-                "model.language_model.layers.3.self_attn.q_proj",
-                "model.language_model.layers.3.mlp.shared_expert.down_proj"
-            ],
-            "modules_to_convert": ["ple.ple_embedding.ngram_embedding"]
-        })
-    }
-
-    #[test]
-    fn fp8_checkpoint_config_is_read() {
-        let q = WeightQuant::from_json(&fp8_config()).unwrap();
-        assert_eq!(q.experts().unwrap(), ExpertFormat::Fp8Block);
-        assert!(!q.is_fp8_linear("model.language_model.layers.3.self_attn.q_proj"));
-        assert!(!q.is_fp8_linear("lm_head"));
-        // Exact names: a layer that is not listed is FP8.
-        assert!(q.is_fp8_linear("model.language_model.layers.3.self_attn.k_proj"));
-        assert!(!q.is_int4_linear("model.language_model.layers.3.self_attn.k_proj"));
-    }
-
-    #[test]
-    fn fp8_ignored_layers_take_precedence() {
-        let mut c = fp8_config();
-        c["ignored_layers"] = json!(["model.language_model.layers.3.self_attn.k_proj"]);
-        let q = WeightQuant::from_json(&c).unwrap();
-        assert!(!q.is_fp8_linear("model.language_model.layers.3.self_attn.k_proj"));
-        assert!(q.is_fp8_linear("lm_head"));
-        // An empty ignored_layers falls back to modules_to_not_convert.
-        c["ignored_layers"] = json!([]);
-        let q = WeightQuant::from_json(&c).unwrap();
-        assert!(!q.is_fp8_linear("lm_head"));
-    }
-
-    #[test]
-    fn unsupported_fp8_variants_are_refused() {
-        let mut c = fp8_config();
-        c["weight_block_size"] = json!([128, 64]);
-        assert!(WeightQuant::from_json(&c).is_err());
-        let mut c = fp8_config();
-        c["weight_block_size"] = Value::Null;
-        assert!(WeightQuant::from_json(&c).is_err());
-        let mut c = fp8_config();
-        c["activation_scheme"] = json!("static");
-        assert!(WeightQuant::from_json(&c).is_err());
     }
 
     #[test]

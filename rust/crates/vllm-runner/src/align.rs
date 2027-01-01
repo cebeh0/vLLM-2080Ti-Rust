@@ -287,12 +287,6 @@ impl AlignStates {
     pub fn new(kv: &KvCache, max_model_len: i64, max_reqs: usize, device: Device) -> Result<Self> {
         let layout = kv.layout();
         let block_size = layout.block_size;
-        if layout.dcp_size != 1 {
-            return Err(Error::new(format!(
-                "mode align with decode context parallelism {}",
-                layout.dcp_size
-            )));
-        }
         let roles = kv.group_roles();
         let groups: Vec<usize> = (0..roles.len())
             .filter(|&g| matches!(roles[g], GroupRole::Gdn | GroupRole::Ple))

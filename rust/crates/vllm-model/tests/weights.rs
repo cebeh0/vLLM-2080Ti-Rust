@@ -12,19 +12,12 @@
 //! `weight_shape` buffers of the INT4 checkpoint's layers
 //! (compressed-tensors' shape record; the forward reads none of them).
 //!
-//! TP2: the NVFP4 checkpoint against the tape run `p2-tape`, the INT4 W4A16
-//! checkpoint against `p3-tape-int4` (the reference served with two
-//! processes on two GPUs).
+//! Qwen4: the NVFP4 checkpoint against the tape run `p2-tape`, the INT4 W4A16
+//! checkpoint against `p3-tape-int4`.
 //!
 //! Muse Glimmer: its NVFP4 checkpoint against the tape run `p8-b5-tape` of
 //! v0.3.8, its draft model's against `p8-b7-tape`; the two INT4 ones against
 //! `p10-tape-text` and `p10-tape-draft`.
-//!
-//! TP4 (Phase 4, building block 2): both checkpoints against the golden runs
-//! `tp4-nvfp4` and `tp4-int4` of `kernels-aot/golden/tp_weights.py`, which
-//! loads the reference model as rank r of four with DCP 2 in one process on
-//! one GPU (the method reproduces `p2-tape` for TP2; FINDINGS-PHASE4.md §2).
-//! Here rank r loads on GPU r % 2, ranks 0 and 1 first, then 2 and 3.
 
 mod common;
 
@@ -73,34 +66,19 @@ fn sha256_hex(t: &Tensor) -> String {
         .collect()
 }
 
-/// Where a rank's reference manifest comes from.
-#[derive(Clone, Copy)]
-enum Reference<'a> {
-    /// A tape run of the served reference (`weights/rank<r>.jsonl`).
-    Tape(&'a str),
-    /// A golden run of `kernels-aot/golden/tp_weights.py`.
-    Golden(&'a str),
-}
-
-#[allow(clippy::too_many_arguments)]
 fn check_rank(
     ckpt: &Checkpoint,
     config: &TextConfig,
     rank: usize,
-    world: usize,
-    device: i32,
-    reference: Reference<'_>,
+    tape: &str,
     humming_aot: &Path,
 ) -> Vec<String> {
-    let manifest = match reference {
-        Reference::Tape(run) => common::weight_manifest_of(run, rank),
-        Reference::Golden(run) => common::golden_weight_manifest(run, rank),
-    };
+    let manifest = common::weight_manifest_of(tape, rank);
     let kernels = HummingKernels::open(humming_aot).unwrap();
-    let repack = WeightRepack::for_checkpoint(&kernels, device, ckpt.dir()).unwrap();
+    let repack = WeightRepack::load(&kernels, rank as i32).unwrap();
     let started = Instant::now();
-    let tp = TpRank::new(rank, world).unwrap();
-    let device = Device::Cuda(device);
+    let tp = TpRank::new(rank, GPUS).unwrap();
+    let device = Device::Cuda(rank as i32);
     let weights = ModelWeights::load(ckpt, config, tp, device, &repack).unwrap();
     let vision = VisionConfig::from_checkpoint(ckpt.dir(), config.rms_norm_eps).unwrap();
     let tower = VisionWeights::load(ckpt, &vision, tp, device).unwrap();
@@ -224,8 +202,7 @@ fn compare(
 fn weights_match_reference() {
     weights_match(
         &common::model_dir(),
-        2,
-        Reference::Tape(common::P2_TAPE),
+        common::P2_TAPE,
         &common::humming_aot_dir(),
     );
 }
@@ -234,58 +211,26 @@ fn weights_match_reference() {
 fn int4_weights_match_reference() {
     weights_match(
         &common::int4_model_dir(),
-        2,
-        Reference::Tape("p3-tape-int4"),
+        "p3-tape-int4",
         &common::kernels("int4align").join("humming"),
     );
 }
 
-#[test]
-fn tp4_weights_match_reference() {
-    weights_match(
-        &common::model_dir(),
-        4,
-        Reference::Golden("tp4-nvfp4"),
-        &common::humming_aot_dir(),
-    );
-}
-
-#[test]
-fn tp4_int4_weights_match_reference() {
-    weights_match(
-        &common::int4_model_dir(),
-        4,
-        Reference::Golden("tp4-int4"),
-        &common::kernels("int4align").join("humming"),
-    );
-}
-
-/// GPUs of the test host; with more ranks than GPUs the ranks load in
-/// waves, one rank per GPU at a time.
+/// The ranks, one per GPU.
 const GPUS: usize = 2;
 
-fn weights_match(dir: &Path, world: usize, reference: Reference<'_>, humming_aot: &Path) {
+fn weights_match(dir: &Path, tape: &str, humming_aot: &Path) {
     let ckpt = Checkpoint::open(dir).unwrap();
     let config = TextConfig::from_checkpoint(dir).unwrap();
-    let mut problems = Vec::new();
-    for wave in (0..world).collect::<Vec<_>>().chunks(GPUS) {
-        problems.extend(std::thread::scope(|s| {
-            let handles: Vec<_> = wave
-                .iter()
-                .map(|&rank| {
-                    let (ckpt, config) = (&ckpt, &config);
-                    let device = i32::try_from(rank % GPUS).unwrap();
-                    s.spawn(move || {
-                        check_rank(ckpt, config, rank, world, device, reference, humming_aot)
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap())
-                .collect::<Vec<String>>()
-        }));
-    }
+    let problems: Vec<String> = std::thread::scope(|s| {
+        let ranks: Vec<_> = (0..GPUS)
+            .map(|rank| {
+                let (ckpt, config) = (&ckpt, &config);
+                s.spawn(move || check_rank(ckpt, config, rank, tape, humming_aot))
+            })
+            .collect();
+        ranks.into_iter().flat_map(|r| r.join().unwrap()).collect()
+    });
     assert!(
         problems.is_empty(),
         "{} problems:\n{}",

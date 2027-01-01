@@ -252,7 +252,6 @@ pub(crate) struct Splits<'a> {
     pub softmax_scale: f64,
     pub output_scale: f64,
     pub num_splits: i64,
-    pub return_lse: bool,
 }
 
 /// `launch_paged_wmma`: the split-k attention with the fork's CUDA kernel.
@@ -298,7 +297,7 @@ pub(crate) fn launch_paged_wmma(
             Arg::Double(splits.softmax_scale),
             Arg::Double(splits.output_scale),
             Arg::Int(splits.num_splits),
-            Arg::Bool(splits.return_lse),
+            Arg::Bool(false), // return_lse
             Arg::Tensor(&fast.lut),
         ],
     )?;

@@ -35,8 +35,8 @@ use crate::nvfp4::{self, Rows, GROUP};
 use crate::quant::WeightQuant;
 use crate::w4a8;
 use crate::weights::{
-    announce_layers, expect_shape, push_linear, push_nvfp4, push_w4a8, require_repack_bits,
-    rotary_cos_sin_cache, usize_of, Source, TpRank, CKPT,
+    announce_layers, expect_shape, push_linear, push_nvfp4, push_w4a8, rotary_cos_sin_cache,
+    usize_of, Source, TpRank, CKPT,
 };
 
 /// The embedding on one rank: its rows of the checkpoint, unchanged.
@@ -263,10 +263,7 @@ impl<'a> MuseWeightLoader<'a> {
             None
         } else {
             check_quantization(ckpt.dir(), config.num_hidden_layers)?;
-            let repack =
-                repack.ok_or_else(|| Error::new("NVFP4 weights without a repack kernel"))?;
-            require_repack_bits(repack, 4)?;
-            Some(repack)
+            Some(repack.ok_or_else(|| Error::new("NVFP4 weights without a repack kernel"))?)
         };
         // More ranks than key and value heads would share them.
         if config.num_key_value_heads % i64::try_from(tp.world).unwrap_or(i64::MAX) != 0 {

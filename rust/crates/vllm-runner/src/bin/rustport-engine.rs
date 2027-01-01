@@ -232,7 +232,7 @@ fn drive(
     let pace = if c.long_prefill_token_threshold == PrefillPace::V0_3_8.token_threshold {
         PrefillPace::V0_3_8
     } else {
-        route.prefill_pace(num_drafts.is_some(), setup.group.world_size())
+        route.prefill_pace(num_drafts.is_some())
     };
     let settings = scheduler_config(route, pace, None, spec)?;
     // What the reference's scheduler ran with must be the route's.

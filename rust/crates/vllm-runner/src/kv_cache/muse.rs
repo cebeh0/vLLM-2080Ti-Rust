@@ -50,15 +50,14 @@ pub(super) fn layout(config: &MuseConfig, tp: TpRank, settings: &KvSettings) -> 
     let KvSettings {
         max_model_len,
         kv_dtype,
-        dcp_size,
         prefix_caching,
         max_num_seqs,
         max_in_flight_tokens,
         spec,
     } = *settings;
-    if kv_dtype != KvCacheDtype::Fp8 || dcp_size != 1 {
+    if kv_dtype != KvCacheDtype::Fp8 {
         return Err(Error::new(format!(
-            "Muse Glimmer with {kv_dtype:?} KV and DCP {dcp_size}: its route has fp8 KV and no DCP"
+            "Muse Glimmer with {kv_dtype:?} KV: its routes have fp8 KV"
         )));
     }
     let world = i64::try_from(tp.world).map_err(|_| Error::new("TP size"))?;
@@ -153,8 +152,6 @@ pub(super) fn layout(config: &MuseConfig, tp: TpRank, settings: &KvSettings) -> 
         max_in_flight_tokens,
         spec,
         block_size,
-        dcp_size: 1,
-        dcp_rank: 0,
         page_bytes: group_bytes.iter().copied().max().unwrap_or(0),
         group_bytes,
         groups: roles,
@@ -307,11 +304,6 @@ mod tests {
             |settings: KvSettings| KvLayout::new(&config, TpRank::new(0, 2).unwrap(), &settings);
         let route = MUSE.kv_settings();
         assert!(new(route).is_ok());
-        assert!(new(KvSettings {
-            dcp_size: 2,
-            ..route
-        })
-        .is_err());
         let nvfp4 = KvCacheDtype::Nvfp4;
         assert!(new(KvSettings {
             kv_dtype: nvfp4,

@@ -13,7 +13,6 @@
 
 pub mod config;
 pub mod cores;
-pub mod dcp;
 pub mod decoder;
 pub mod dflash;
 pub mod drafts;

@@ -56,33 +56,6 @@ pub fn kernels(route: &str) -> PathBuf {
     .join(route)
 }
 
-/// The kernels-aot output of the QSA-DCP golden run (`RUSTPORT_AOT_QSA_DCP`,
-/// built by `kernels-aot/golden/triton.sh`).
-pub fn qsa_dcp_aot_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("RUSTPORT_AOT_QSA_DCP")
-            .expect("RUSTPORT_AOT_QSA_DCP (run through scripts/cargo-in-reference.sh)"),
-    )
-}
-
-/// The kernels-aot output of the QSA indexer golden run with DCP
-/// (`RUSTPORT_AOT_QSA_INDEXER_DCP`, built by `kernels-aot/golden/triton.sh`).
-pub fn qsa_indexer_dcp_aot_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("RUSTPORT_AOT_QSA_INDEXER_DCP")
-            .expect("RUSTPORT_AOT_QSA_INDEXER_DCP (run through scripts/cargo-in-reference.sh)"),
-    )
-}
-
-/// The kernels-aot output (`humming/`) of the NVFP4 expert golden run of a
-/// TP4 rank (Phase 4, building block 7).
-pub fn nvfp4_tp4_aot_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("RUSTPORT_AOT_NVFP4_TP4")
-            .expect("RUSTPORT_AOT_NVFP4_TP4 (run through scripts/cargo-in-reference.sh)"),
-    )
-}
-
 /// The INT4 W4A16 checkpoint (`RUSTPORT_MODEL_DIR_INT4`).
 pub fn int4_model_dir() -> PathBuf {
     PathBuf::from(
@@ -161,7 +134,7 @@ impl MuseFiles {
     pub fn humming(&self, device_index: i32) -> vllm_sys::Result<Option<DenseKernels>> {
         let dir = kernels(self.kernels).join("humming");
         self.humming
-            .then(|| DenseKernels::open(&dir, device_index, &self.model_dir()))
+            .then(|| DenseKernels::open(&dir, device_index))
             .transpose()
     }
 }
@@ -217,16 +190,6 @@ pub fn golden_run_dir(run: &str) -> PathBuf {
 /// `manifest.json` of a golden run's output directory.
 pub fn golden_manifest(dir: &Path) -> Json {
     serde_json::from_str(&fs::read_to_string(dir.join("manifest.json")).unwrap()).unwrap()
-}
-
-/// The weight manifest of rank `rank` written by `kernels-aot/golden/
-/// tp_weights.py` in golden run `run` (same format as the tape's).
-pub fn golden_weight_manifest(run: &str, rank: usize) -> BTreeMap<String, ManifestEntry> {
-    weight_manifest_at(
-        &golden_run_dir(run)
-            .join("weights")
-            .join(format!("rank{rank}.jsonl")),
-    )
 }
 
 /// A weight manifest in the tape's format (`weights/rank<r>.jsonl`), by name.

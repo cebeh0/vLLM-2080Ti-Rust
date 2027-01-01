@@ -85,8 +85,6 @@ fn qsa_layout(layer: usize) -> QsaCacheLayout {
     let j = (layer / 4) as i64;
     QsaCacheLayout {
         block_size: QSA_BLOCK_SIZE,
-        dcp_size: 1,
-        dcp_rank: 0,
         ring_size: QSA_RING_SIZE,
         kv_dtype: KvCacheDtype::Fp8,
         kv_offset: QSA_KV_START + j * QSA_KV_BYTES,
@@ -154,7 +152,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
     let device = Device::Cuda(device_index);
     let tp = TpRank::new(rank, WORLD).unwrap();
     let kernels = HummingKernels::open(&common::humming_aot_dir()).unwrap();
-    let repack = WeightRepack::for_checkpoint(&kernels, device_index, ckpt.dir()).unwrap();
+    let repack = WeightRepack::load(&kernels, device_index).unwrap();
     let weights = ModelWeights::load(ckpt, config, tp, device, &repack).unwrap();
     let rt = Runtime::new(device_index, &common::triton_aot_dir()).unwrap();
     let dispatch = HummingDispatch::open(&kernels, &common::humming_aot_dir()).unwrap();
@@ -197,11 +195,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
     let embed_buffers = model.embed_buffers(MAX_NUM_TOKENS, device).unwrap();
     let rope = RopeBuffer::new(MAX_NUM_TOKENS, device).unwrap();
     let qsa_dims = QsaDims::new(config, tp).unwrap();
-    let qsa_pages = qsa_layout(3)
-        .compressed_pages(&qsa_dims, PAGE_BYTES)
-        .unwrap();
-    let qsa_buffers =
-        QsaBuffers::new(1, MAX_NUM_TOKENS, QSA_TABLE_WIDTH, &qsa_pages, device).unwrap();
+    let qsa_buffers = QsaBuffers::new(1, MAX_NUM_TOKENS, QSA_TABLE_WIDTH, device).unwrap();
     let slot = |block: i32| Tensor::from_slice(&[block], &[1], device).unwrap();
     let mut num_computed_tokens = 0;
     for (step, ids) in STEPS.into_iter().zip(&step_ids) {
@@ -241,7 +235,6 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
             }],
             &qsa_layout(3),
             &qsa_dims,
-            &qsa_pages,
             &qsa_buffers,
         )
         .unwrap();
@@ -270,7 +263,6 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
             gdn: &gdn_meta,
             ple: Some(&ple_meta),
             qsa: Some(&qsa_meta),
-            dcp: None,
         };
         let hidden = model
             .forward(&rt, &comm, &caches, &inputs)

@@ -87,10 +87,9 @@ fn size(name: &str, v: i64) -> Result<usize> {
 /// Each runner group becomes the reference's group: GDN and PLE are Mamba
 /// groups (`mamba_cache_mode` `align` with prefix caching, whose blocks are
 /// the attention block, else `none` with one block of `max_model_len`),
-/// the QSA ring a circular buffer of its rows (never cached, not split by
-/// DCP), the QSA main keys full attention of `block_size * dcp_size`
-/// tokens, Muse Glimmer's groups full attention or a sliding window, the
-/// draft's KV a sliding window. The layout knows whether the route caches
+/// the QSA ring a circular buffer of its rows (never cached), the QSA main
+/// keys full attention, Muse Glimmer's groups full attention or a sliding
+/// window, the draft's KV a sliding window. The layout knows whether the route caches
 /// prefixes (`prefix_caching`). The scheduler's block is the LCM
 /// of the groups' blocks; the hash
 /// block the GCD of the cacheable ones with prefix caching, else the
@@ -100,15 +99,7 @@ fn size(name: &str, v: i64) -> Result<usize> {
 pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig, ManagerConfig)> {
     let prefix_caching = layout.prefix_caching;
     let block = size("block_size", layout.block_size)?;
-    let dcp = size("dcp_size", layout.dcp_size)?;
     let max_model_len = size("max_model_len", layout.max_model_len)?;
-    if prefix_caching && dcp > 1 {
-        // No route caches with DCP, and the Mamba block of mode align
-        // under DCP is not derived here.
-        return Err(Error::new(
-            "prefix caching with decode context parallelism is not supported",
-        ));
-    }
     let mamba_block = if prefix_caching { block } else { max_model_len };
     let mamba = |spec: &str| KvCacheGroup {
         kind: CoreGroupKind::Mamba {
@@ -134,7 +125,7 @@ pub fn kv_cache_config(layout: &KvLayout, plan: KvPlan) -> Result<(KvCacheConfig
     };
     let full = |spec: &str| KvCacheGroup {
         kind: CoreGroupKind::FullAttention,
-        block_size: block * dcp,
+        block_size: block,
         prefix_cacheable: true,
         spec: spec.to_owned(),
     };

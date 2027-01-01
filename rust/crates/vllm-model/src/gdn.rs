@@ -1237,8 +1237,8 @@ impl<'w> GdnLayer<'w> {
                 k.sizes()?
             )));
         }
-        // The VLLM_QWEN4_SM75_TUNING branch applies to the four key heads
-        // of a TP4 rank.
+        // The VLLM_QWEN4_SM75_TUNING branch applies to four key heads, which
+        // a rank of two does not have.
         let nv = cdiv(v_dim, bv);
         let (q, k, v) = (
             ops::contiguous(q)?,

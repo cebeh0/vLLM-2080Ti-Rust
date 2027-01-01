@@ -19,7 +19,7 @@ use crate::nvfp4;
 use crate::ops;
 use crate::quant::WeightQuant;
 use crate::w4a8;
-use crate::weights::{push_linear, require_repack_bits, rotary_cos_sin_cache, Source, TpRank};
+use crate::weights::{push_linear, rotary_cos_sin_cache, Source, TpRank};
 
 /// `DFlashGroupedConv`: the kernel both sides start from and the projection
 /// that corrects it per token.
@@ -263,10 +263,7 @@ impl DraftWeights {
             (DraftFormat::Nvfp4, None) => {
                 return Err(Error::new("an NVFP4 draft without a repack kernel"))
             }
-            (DraftFormat::Nvfp4, Some(repack)) => {
-                require_repack_bits(repack, 4)?;
-                Format::Nvfp4(repack)
-            }
+            (DraftFormat::Nvfp4, Some(repack)) => Format::Nvfp4(repack),
         };
         let aux = i64::try_from(config.target_layer_ids.len())
             .map_err(|_| Error::new("too many target layers"))?;

@@ -13,7 +13,7 @@
 //! long prefill ([`crate::sequence_parallel`]). The routes run without MoE
 //! sequence parallelism, deepstack embeddings and the looped core.
 
-use vllm_sys::dist::{GroupCommunicator, TpCommunicator};
+use vllm_sys::dist::TpCommunicator;
 use vllm_sys::{Error, Result, Tensor};
 
 use crate::cores::{Core, Cores};
@@ -66,13 +66,12 @@ pub enum MixerStep<'a> {
         state: &'a GdnState,
         meta: &'a GdnMetadata,
     },
-    /// The layer's caches, the step's metadata, the int64 `[3, n]` view
-    /// of the rope positions and, with DCP, this rank's DCP group.
+    /// The layer's caches, the step's metadata and the int64 `[3, n]` view
+    /// of the rope positions.
     Qsa {
         cache: &'a QsaCache,
         meta: &'a QsaMetadata,
         positions: &'a Tensor,
-        dcp: Option<&'a GroupCommunicator>,
     },
 }
 
@@ -202,9 +201,8 @@ impl<'w> DecoderLayer<'w> {
                         cache,
                         meta,
                         positions,
-                        dcp,
                     },
-                ) => qsa.run_core(rt, comm, dcp, core, positions, cache, meta),
+                ) => qsa.run_core(rt, comm, core, positions, cache, meta),
                 _ => Err(self.other_mixer()),
             },
         }
@@ -299,18 +297,8 @@ impl<'w> DecoderLayer<'w> {
                     cache,
                     meta,
                     positions,
-                    dcp,
                 },
-            ) => qsa.forward(
-                rt,
-                comm,
-                dcp,
-                &mixed.block_input,
-                positions,
-                cache,
-                meta,
-                cores,
-            )?,
+            ) => qsa.forward(rt, comm, &mixed.block_input, positions, cache, meta, cores)?,
             (Mixer::Gdn(_), MixerStep::Qsa { .. }) | (Mixer::Qsa(_), MixerStep::Gdn { .. }) => {
                 return Err(self.other_mixer())
             }

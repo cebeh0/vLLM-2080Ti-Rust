@@ -248,7 +248,7 @@ impl PagedRequests {
                 .and_then(|pages| r.blocks.get(..pages))
                 .ok_or_else(|| Error::new(format!("{} blocks for {len} tokens", r.blocks.len())))?;
             for position in r.num_computed_tokens..len {
-                let slot = main_slot(r.blocks, position, page_size, 1, 0, 1)?;
+                let slot = main_slot(r.blocks, position, page_size)?;
                 out.slots.push(slot);
             }
             rows += r.query_len;

@@ -46,7 +46,7 @@ write_env() {
     date -Is
     echo "$2"
     echo "fork=$FORK fork_version=$(cat "$FORK/VERSION" 2>/dev/null)"
-    echo "route=$ROUTE profile=$PROFILE model=$MODEL tp=$PARITY_TP"
+    echo "route=$ROUTE profile=$PROFILE model=$MODEL tp=2"
     echo "parity sets: ${PARITY_SETS[*]}"
     echo "parity prefix sets: ${PARITY_PREFIX_SETS[*]}"
     echo "RUSTPORT_VLLM_EXTRA=${RUSTPORT_VLLM_EXTRA-<unset>}"
@@ -84,7 +84,7 @@ start_server() {
   [[ $ROUTE == muse* ]] || ple=(--ple-placement "${RUSTPORT_PLE_PLACEMENT:-ssd}")
   export SKIP_STARTUP_SMOKE=1
   if ! (cd "$FORK" && ./launcher.sh --non-interactive --model-dir "$MODEL" --profile "$PROFILE" \
-      --mode "$mode" --gpu-devices 0,1 --tp-size "$PARITY_TP" --pp-size 1 \
+      --mode "$mode" --gpu-devices 0,1 --tp-size 2 --pp-size 1 \
       --service-scope local --port 8000 --start-timeout 2400 \
       --set ENABLE_AUTO_TOOL_CHOICE=1 "${spec[@]}" \
       "${PARITY_PREFIX_SETS[@]}" "${PARITY_SETS[@]}" "${ple[@]}" \

@@ -19,8 +19,6 @@ mod graph;
 mod group;
 mod host;
 mod op;
-#[cfg(feature = "sim-tp")]
-mod sim_tp;
 mod stream;
 mod tensor;
 

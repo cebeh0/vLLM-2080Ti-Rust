@@ -158,8 +158,7 @@ fn drive(
 ) -> Result<()> {
     let mut texts = ScoreText::read_all(&args.texts)?;
     texts.truncate(args.first);
-    let world = setup.group.world_size();
-    let tp = TpRank::new(0, world)?;
+    let tp = TpRank::new(0, setup.group.world_size())?;
     let layout = KvLayout::new(setup.config, tp, &setup.kv_settings(tp)?)?;
     let (kv, manager) = kv_cache_config(&layout, sizing.plan)?;
     let spec = (setup.draft)
@@ -169,7 +168,7 @@ fn drive(
                 .map_err(|_| Error::new("negative number of drafts"))
         })
         .transpose()?;
-    let pace = args.route.prefill_pace(spec.is_some(), world);
+    let pace = args.route.prefill_pace(spec.is_some());
     let settings = scheduler_config(&args.route, pace, None, spec)?;
     let scheduler =
         Scheduler::new(settings, kv, &manager).map_err(|e| Error::new(e.to_string()))?;

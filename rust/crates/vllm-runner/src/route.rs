@@ -90,8 +90,6 @@ pub struct Route {
     pub kv_plan: KvPlan,
     pub max_model_len: i64,
     pub max_num_batched_tokens: i64,
-    /// `DECODE_CONTEXT_PARALLEL_SIZE` of the profile (1: none).
-    pub dcp_size: usize,
     /// `VLLM_USE_FLASHINFER_SAMPLER`: on unless `docker_runtime.sh` turns
     /// it off.
     pub flashinfer_sampler: bool,
@@ -132,7 +130,6 @@ pub const FP8_KV: Route = Route {
     kv_plan: KvPlan::Shared { num_blocks: 668 },
     max_model_len: 1_048_576,
     max_num_batched_tokens: 4096,
-    dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 1,
     prefix_caching: false,
@@ -168,7 +165,6 @@ pub const NVFP4_KV: Route = Route {
     },
     max_model_len: 208_896,
     max_num_batched_tokens: 2048,
-    dcp_size: 1,
     flashinfer_sampler: false,
     max_num_seqs: 1,
     prefix_caching: false,
@@ -216,7 +212,6 @@ pub const INT4: Route = Route {
     kv_plan: KvPlan::Shared { num_blocks: 819 },
     max_model_len: 420_000,
     max_num_batched_tokens: 4096,
-    dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 1,
     prefix_caching: false,
@@ -234,34 +229,6 @@ pub const INT4_ALIGN: Route = Route {
     ..INT4
 };
 
-/// `4xT10/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image`, TP4 with DCP2,
-/// as the parity reference runs it simulated on two GPUs (route `simtp4` of
-/// `rust/parity/routes.sh`, Phase 4, building block 8): two ranks per GPU, the TP
-/// group's collectives on the host in rank order. Two ranks per GPU cannot
-/// hold the profile's 1,048,576 tokens, so the reference runs with
-/// `MAX_MODEL_LEN=262144` and a fixed KV cache of 1 GiB per rank
-/// (`--kv-cache-memory-bytes`): 1,073,741,824 // 6,963,200 bytes per block
-/// = 154 blocks (server log of `p4-simtp4-ref`: "GPU KV cache size:
-/// 320,398 tokens", 154 / 126 blocks per request x 262,144). A test route,
-/// not a validated one; the port needs feature `sim-tp` for it.
-pub const SIM_TP4: Route = Route {
-    name: "simtp4",
-    family: ModelFamily::Qwen4,
-    kv_cache_dtype: KvCacheDtype::Fp8,
-    kv_plan: KvPlan::Shared { num_blocks: 154 },
-    max_model_len: 262_144,
-    max_num_batched_tokens: 4096,
-    dcp_size: 2,
-    flashinfer_sampler: true,
-    max_num_seqs: 1,
-    prefix_caching: false,
-    paced_prefills: false,
-    full_graphs: false,
-    broken_graphs: false,
-    sm75_tuning: false,
-    ngram_rows: NgramRows::File,
-};
-
 /// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image`: up to
 /// four requests at a time with fp8 KV, and prefix caching in mode `align`
 /// as the launcher sets it (decision 4 of `PLAN-PHASE5.md`). The reference
@@ -275,7 +242,6 @@ pub const FP8_KV_4X: Route = Route {
     kv_plan: KvPlan::Shared { num_blocks: 667 },
     max_model_len: 262_144,
     max_num_batched_tokens: 4096,
-    dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 4,
     prefix_caching: true,
@@ -297,7 +263,6 @@ pub const FP8_KV_3X: Route = Route {
     kv_plan: KvPlan::Shared { num_blocks: 668 },
     max_model_len: 300_000,
     max_num_batched_tokens: 4096,
-    dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 3,
     prefix_caching: true,
@@ -319,7 +284,6 @@ pub const FP8_KV_2X: Route = Route {
     kv_plan: KvPlan::Shared { num_blocks: 668 },
     max_model_len: 524_288,
     max_num_batched_tokens: 4096,
-    dcp_size: 1,
     flashinfer_sampler: true,
     max_num_seqs: 2,
     prefix_caching: true,
@@ -342,7 +306,6 @@ pub const MUSE: Route = Route {
     kv_plan: KvPlan::Shared { num_blocks: 47_900 },
     max_model_len: 1_048_576,
     max_num_batched_tokens: 2048,
-    dcp_size: 1,
     flashinfer_sampler: false,
     max_num_seqs: 1,
     prefix_caching: true,
@@ -364,11 +327,10 @@ pub const MUSE_INT4: Route = Route {
     ..MUSE
 };
 
-pub const ROUTES: [Route; 13] = [
+pub const ROUTES: [Route; 12] = [
     FP8_KV,
     NVFP4_KV,
     INT4,
-    SIM_TP4,
     FP8_KV_4X,
     FP8_KV_3X,
     FP8_KV_2X,
@@ -389,15 +351,16 @@ impl Route {
     /// The pace the route's launcher sets, unless the profile has one:
     /// v0.3.5-post8 limits the prefills only of routes with drafts and more
     /// than one request.
-    pub fn prefill_pace(&self, drafts: bool, tp_size: usize) -> PrefillPace {
-        let token_threshold = match (drafts, self.max_num_seqs, tp_size) {
-            _ if self.paced_prefills => return PrefillPace::V0_3_8,
-            (false, ..) | (_, 0 | 1, _) => 0,
-            (_, _, 0..=3) => 2560,
-            _ => 512,
-        };
+    pub fn prefill_pace(&self, drafts: bool) -> PrefillPace {
+        if self.paced_prefills {
+            return PrefillPace::V0_3_8;
+        }
         PrefillPace {
-            token_threshold,
+            token_threshold: if drafts && self.max_num_seqs > 1 {
+                2560
+            } else {
+                0
+            },
             ..PrefillPace::OFF
         }
     }
@@ -408,7 +371,6 @@ impl Route {
         KvSettings {
             max_model_len: self.max_model_len,
             kv_dtype: self.kv_cache_dtype,
-            dcp_size: self.dcp_size,
             prefix_caching: self.prefix_caching,
             max_num_seqs: self.max_num_seqs,
             max_in_flight_tokens: STEPS_IN_FLIGHT * self.max_num_batched_tokens,
@@ -423,13 +385,6 @@ impl Route {
         if mode != Mode::Safe && !drafts {
             return Err(Error::new(format!(
                 "mode {} needs a draft model",
-                mode.name()
-            )));
-        }
-        if mode != Mode::Safe && self.dcp_size > 1 {
-            return Err(Error::new(format!(
-                "route {}: mode {} with decode context parallelism is not ported",
-                self.name,
                 mode.name()
             )));
         }
@@ -499,7 +454,6 @@ mod tests {
         assert_eq!(Route::named("fp8kv1x").unwrap(), FP8_KV_1X);
         assert_eq!(Route::named("int4align").unwrap(), INT4_ALIGN);
         assert_eq!(Route::named("int4").unwrap(), INT4);
-        assert_eq!(Route::named("simtp4").unwrap(), SIM_TP4);
         assert_eq!(Route::named("fp8kv4x").unwrap(), FP8_KV_4X);
         assert_eq!(Route::named("fp8kv3x").unwrap(), FP8_KV_3X);
         assert_eq!(Route::named("fp8kv2x").unwrap(), FP8_KV_2X);
@@ -531,7 +485,6 @@ mod tests {
             assert_eq!(route.mode(), mode);
             assert_eq!(route.in_mode(Mode::Safe, true).unwrap(), FP8_KV_4X);
             assert!(FP8_KV_4X.in_mode(mode, false).is_err());
-            assert!(SIM_TP4.in_mode(mode, true).is_err());
             // The combinations with a recipe: every mode with FP8 KV, `safe`
             // and `fast` with NVFP4 KV.
             assert!(INT4_ALIGN.in_mode(mode, true).is_ok());
@@ -548,26 +501,17 @@ mod tests {
 
     #[test]
     fn long_prefills_are_limited_next_to_other_requests() {
-        for tp_size in [1, 2, 4] {
-            assert_eq!(FP8_KV_1X.prefill_pace(true, tp_size), PrefillPace::OFF);
-            assert_eq!(FP8_KV_4X.prefill_pace(false, tp_size), PrefillPace::OFF);
+        assert_eq!(FP8_KV_1X.prefill_pace(true), PrefillPace::OFF);
+        assert_eq!(FP8_KV_4X.prefill_pace(false), PrefillPace::OFF);
+        for drafts in [false, true] {
             for route in [MUSE, NVFP4_KV_1X, NVFP4_KV_2X] {
-                for drafts in [false, true] {
-                    let pace = route.prefill_pace(drafts, tp_size);
-                    assert_eq!((pace.token_threshold, pace.schedule_interval), (128, 4));
-                }
+                let pace = route.prefill_pace(drafts);
+                assert_eq!((pace.token_threshold, pace.schedule_interval), (128, 4));
             }
         }
-        for (route, tp_size, threshold) in [
-            (FP8_KV_2X, 2, 2560),
-            (FP8_KV_4X, 3, 2560),
-            (FP8_KV_4X, 4, 512),
-        ] {
-            let pace = route.prefill_pace(true, tp_size);
-            assert_eq!(
-                (pace.token_threshold, pace.schedule_interval),
-                (threshold, 1)
-            );
+        for route in [FP8_KV_2X, FP8_KV_4X] {
+            let pace = route.prefill_pace(true);
+            assert_eq!((pace.token_threshold, pace.schedule_interval), (2560, 1));
         }
     }
 }

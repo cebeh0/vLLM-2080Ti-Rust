@@ -79,25 +79,6 @@ impl ProcessGroup {
         }
     }
 
-    /// A second handle on the same links, for the host collectives of a
-    /// simulated TP group. Exchanges on either handle count as exchanges of
-    /// the group: all ranks must still call them in the same order.
-    #[cfg(feature = "sim-tp")]
-    pub(crate) fn try_clone(&self) -> Result<Self> {
-        let links = self
-            .links
-            .iter()
-            .map(UnixStream::try_clone)
-            .collect::<io::Result<Vec<_>>>()
-            .map_err(|e| Error::new(format!("cloning the rank links: {e}")))?;
-        Ok(Self {
-            rank: self.rank,
-            world_size: self.world_size,
-            links,
-            failed: AtomicBool::new(false),
-        })
-    }
-
     pub fn rank(&self) -> usize {
         self.rank
     }

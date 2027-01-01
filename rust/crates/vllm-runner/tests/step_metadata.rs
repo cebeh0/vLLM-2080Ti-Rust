@@ -146,7 +146,6 @@ impl Buffers {
             gdn: &meta.gdn,
             ple: meta.ple.as_ref(),
             qsa: meta.qsa.as_ref(),
-            dcp: None,
         };
         let graph = (self.full_graphs)
             .then(|| full_graph_requests(requests.iter(), NUM_SPEC))
