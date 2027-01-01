@@ -284,6 +284,14 @@ Chosen by the user on 2026-12-31, and the plan approved the same day: [PLAN-MUSE
 
 **Result (2027-01-01, not accepted yet):** the answers are those of the original bit for bit with its kernels. Prompts are read 2.2 to 2.4 times as fast as with NVFP4 weights, as quickly as by the original, and answers are written 1.20 times as fast as by the original, 1 to 3 % slower than with NVFP4 weights.
 
+### Later – NVFP4 checkpoints of Qwen4 in another packing
+
+Planned by the user on 2027-01-01 for the time after `v0.3.9-post1`; not started, nothing downloaded. The occasion is [Agent-Venus-35BA3B](https://huggingface.co/inclusionAI/Agent-Venus-35BA3B), a finetune of Qwen4-35B-A3B for agents, whose `config.json` has the sizes of the base model. What is known is from the model cards and configurations only:
+
+- The original checkpoint is not quantized and has 113.6 GB, too much for the two cards. [IteraCompute/Agent-Venus-35BA3B-NVFP4](https://huggingface.co/IteraCompute/Agent-Venus-35BA3B-NVFP4) (46.9 GB) has the routed experts in NVFP4 and the N-gram table in FP8, like the checkpoint in use here, but packed as `compressed-tensors` (`nvfp4-pack-quantized`).
+- Launcher and loader know NVFP4 for Qwen4 as written by ModelOpt only. They would have to learn the other packing; its tensor names were not looked at yet.
+- There is no DFlash2 draft model of its own for the original's format. The one for the base model should run, with how many accepted drafts has to be measured.
+
 ### Later – more checks of the code
 
 On 2026-12-29 the user asked to take [rustoria](https://github.com/uswuth/rustoria) into account, a collection of rules and checklists for Rust code written by AI agents (MIT, release of October 2026). It is guidance and no library, so nothing of it is copied or installed. Its lists for unsafe code, audits, production, tests and performance were compared with the port:
