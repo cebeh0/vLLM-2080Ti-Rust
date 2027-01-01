@@ -18,10 +18,14 @@ use crate::keys::{self, Rule, KEYS};
 use crate::options::{on_or_off, Given, Options};
 use crate::profile;
 use crate::routes::{self, Release, Route, ROUTES};
+use crate::scales;
 use crate::table;
 
 /// `MODE`, with the names the server has for it.
 pub const MODES: [&str; 4] = ["safe", "normal", "fast", "aggressive"];
+
+/// What v0.3.9 has in the place of a mode, besides `SAFETY_DIAGNOSTICS`.
+const MODE_FIELDS: [&str; 3] = ["GRAPH_POLICY", "QWEN4_SM75_TUNING", "QWEN4_HC_SP"];
 
 /// The names of `rustport-server --new-kernels`
 /// (`NewKernels` in `vllm-model/src/kernels.rs`).
@@ -39,6 +43,9 @@ const DRAFTS: &str = "7";
 
 /// `docker_runtime.sh` of the reference admits SM75 only.
 const COMPUTE_CAPABILITY: &str = "7.5";
+
+/// The server's variable for the file with scales.
+const KV_SCALES: &str = "VLLM_SM75_KV_SCALE_FILE";
 
 /// Images are scaled to this with NVFP4 KV, so that the memory suffices.
 const NVFP4_KV_IMAGES: &str = r#"{"size":{"shortest_edge":50176,"longest_edge":50176}}"#;
@@ -97,6 +104,9 @@ pub struct Settings {
     pub table_bytes: Option<u64>,
     /// Whether the table goes into RAM ([`Settings::place_table`]).
     pub table_in_ram: bool,
+    /// The file with scales for the FP8 KV cache, given or the reference's for
+    /// this checkpoint; the environment names it, too.
+    pub kv_scales: Option<PathBuf>,
     /// Variables for the server's environment.
     pub environment: Vec<(&'static str, String)>,
     pub start_timeout: u64,
@@ -402,6 +412,12 @@ impl Settings {
             let name = model_dir.as_deref()?.file_name()?;
             Some(name.to_string_lossy().into_owned())
         });
+        if values.is_safe_anyway() {
+            let fields = MODE_FIELDS
+                .iter()
+                .filter(|name| values.text(name).is_some());
+            notes.extend(fields.map(|name| format!("{name} is not used in the mode safe")));
+        }
         let mut environment = values.environment();
         if mode == "safe" {
             environment.retain(|(name, _)| {
@@ -412,6 +428,11 @@ impl Settings {
                 keep
             });
         }
+        let kv_scales = match mode {
+            // The reference's `safe` has another KV cache, without scales.
+            "safe" => None,
+            _ => values.kv_scales(&mut environment, home, model_dir.as_deref(), route),
+        };
         let or = |text: String, default: &str| match text.as_str() {
             "" => default.to_owned(),
             _ => text,
@@ -453,6 +474,7 @@ impl Settings {
                 ple_placement: or(ple_placement, "auto"),
                 table_bytes: table::bytes(&model_dir),
                 table_in_ram: false,
+                kv_scales,
                 environment,
                 start_timeout,
                 log_dir: log_dir.unwrap_or_else(|| home.join("run-logs")),
@@ -664,7 +686,10 @@ impl Values<'_> {
         cards
     }
 
-    /// The route with the values in force.
+    /// The route with the values in force. The format of the weights is the
+    /// checkpoint's, whatever the profile says of it, unless an option or the
+    /// environment gives it: `resolve_model_metadata` of v0.3.10, whose
+    /// profiles do not name it.
     fn route(
         &mut self,
         checkpoint: Option<&Checkpoint>,
@@ -673,21 +698,41 @@ impl Values<'_> {
         let of_checkpoint = checkpoint
             .map(|c| c.quantization.clone())
             .unwrap_or_default();
-        let quantization = self
-            .text("QUANTIZATION")
-            .unwrap_or(&of_checkpoint)
-            .to_owned();
+        let weights = |name: &str, own: Option<&str>| {
+            let given = self.options.value(name).filter(|value| !value.is_empty());
+            let value = given.or(own).or_else(|| self.text(name));
+            value.unwrap_or_default().to_owned()
+        };
+        let quantization = weights("QUANTIZATION", checkpoint.map(|c| c.quantization.as_str()));
+        let variant = weights("MODEL_VARIANT", checkpoint.map(Checkpoint::variant));
         let value = |name: &str| match name {
             "QUANTIZATION" => quantization.clone(),
+            "MODEL_VARIANT" => variant.clone(),
             "MAX_BATCHED_TOKENS" => self.text(name).unwrap_or("2048").to_owned(),
             "MAX_NUM_SEQS" => self.text(name).unwrap_or("1").to_owned(),
             _ => self.text(name).unwrap_or_default().to_owned(),
         };
+        let is_of_weights = |name: &str| matches!(name, "QUANTIZATION" | "MODEL_VARIANT");
+        // Nobody says what the weights are if there is no checkpoint, which
+        // is a problem of its own.
         let fits = |route: &&Route| {
             let mut values = route.values().into_iter();
-            values.all(|(name, wanted)| value(name) == wanted)
+            values.all(|(name, wanted)| {
+                let value = value(name);
+                value == wanted || checkpoint.is_none() && value.is_empty() && is_of_weights(name)
+            })
         };
         let Some(route) = routes::of(family).find(fits) else {
+            let is_given = ["QUANTIZATION", "MODEL_VARIANT"].map(|name| self.is_given(name));
+            let but_for_weights = |route: &&Route| {
+                let mut values = route.values().into_iter();
+                values.all(|(name, wanted)| is_of_weights(name) || value(name) == wanted)
+            };
+            let other = routes::of(family).find(but_for_weights);
+            if let (Some(other), Some(_), [false, false]) = (other, checkpoint, is_given) {
+                self.other_weights(&of_checkpoint, other);
+                return None;
+            }
             let values = ROUTES[0]
                 .values()
                 .map(|(name, _)| match value(name).as_str() {
@@ -708,17 +753,65 @@ impl Values<'_> {
             return None;
         };
         if checkpoint.is_some() && of_checkpoint != route.quantization {
-            let has = match of_checkpoint.as_str() {
-                "" => "another format",
-                format => format,
-            };
-            let why = format!(
-                "its weights are {has}, the profile's {}",
-                route.quantization
-            );
-            self.problem("MODEL_DIR", &why);
+            self.other_weights(&of_checkpoint, route);
         }
         Some(route)
+    }
+
+    fn other_weights(&mut self, of_checkpoint: &str, route: &Route) {
+        let has = match of_checkpoint {
+            "" => "another format",
+            format => format,
+        };
+        let why = format!(
+            "its weights are {has}, the profile's {}",
+            route.quantization
+        );
+        self.problem("MODEL_DIR", &why);
+    }
+
+    /// The file with scales for the FP8 KV cache, and its name for the server:
+    /// the one in `environment` or, unless it is switched off, the reference's
+    /// for the checkpoint (`docker_runtime_configure_qwen4_kv_calibration`).
+    fn kv_scales(
+        &mut self,
+        environment: &mut Vec<(&'static str, String)>,
+        home: &Path,
+        model_dir: Option<&Path>,
+        route: Option<&Route>,
+    ) -> Option<PathBuf> {
+        let by_default = self.checked("QWEN4_SM75_DEFAULT_KV_SCALES", "neither 1 nor 0", |on| {
+            matches!(on, "0" | "1")
+        });
+        let route = route?;
+        let given = |wanted: &str| {
+            let mut all = environment.iter();
+            let (_, value) = all.find(|(name, value)| *name == wanted && !value.is_empty())?;
+            Some(value.clone())
+        };
+        if let Some(file) = given(KV_SCALES) {
+            let file = PathBuf::from(file);
+            let why = if !route.takes_kv_scales() {
+                "only Qwen4 with an FP8 KV cache has scales"
+            } else if !file.is_absolute() {
+                "not a path from the root"
+            } else if !file.is_file() {
+                "no such file"
+            } else {
+                return Some(file);
+            };
+            self.problem(KV_SCALES, why);
+            return None;
+        }
+        if given("VLLM_SM75_KV_SCALE_EXPECT_LAYERS").is_some() {
+            let why = format!("there is no {KV_SCALES}");
+            self.problem("VLLM_SM75_KV_SCALE_EXPECT_LAYERS", &why);
+        }
+        let file = (by_default != "0" && route.has_kv_scales())
+            .then(|| scales::of_checkpoint(home, model_dir?))??;
+        environment.retain(|(name, _)| *name != KV_SCALES);
+        environment.push((KV_SCALES, file.to_string_lossy().into_owned()));
+        Some(file)
     }
 
     /// The settings with one value or none.
@@ -748,8 +841,7 @@ impl Values<'_> {
     /// modes only.
     fn mode(&mut self, family: Option<Family>) -> &'static str {
         let mode = self.named_mode();
-        let fields = ["GRAPH_POLICY", "QWEN4_SM75_TUNING", "QWEN4_HC_SP"];
-        if fields.iter().all(|name| self.text(name).is_none()) {
+        if MODE_FIELDS.iter().all(|name| self.text(name).is_none()) || self.is_safe_anyway() {
             return mode;
         }
         let before = self.problems.len();
@@ -802,6 +894,13 @@ impl Values<'_> {
                 mode
             }
         }
+    }
+
+    /// The mode `safe` stands for `SAFETY_DIAGNOSTICS=1`, too, and that one
+    /// overrides [`MODE_FIELDS`] (`mode_enforce_safe_runtime`).
+    fn is_safe_anyway(&self) -> bool {
+        matches!(self.text("MODE"), Some("safe" | "stable"))
+            && self.text("SAFETY_DIAGNOSTICS").is_none()
     }
 
     /// `DISABLE_LOG_STATS`, or `LIVE_METRICS`, which v0.3.9 has in its place.
@@ -891,7 +990,7 @@ impl Values<'_> {
         }
         if route.is_some_and(Route::has_nvfp4_kv) && (mode != "fast" || !drafts) {
             self.problems.push(format!(
-                "KV_CACHE_DTYPE=nvfp4: only with MODE=fast and drafts, as in the reference (MODE={mode})"
+                "KV_CACHE_DTYPE=nvfp4: the port has it with MODE=fast and drafts only (MODE={mode})"
             ));
         }
         let eager = mode == "safe";

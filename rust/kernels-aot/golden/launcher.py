@@ -231,9 +231,78 @@ MUSE_VALUES = {
 NVFP4_KV = "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-{}-text-image.env"
 NVFP4_KV_PROFILES = {"1x": NVFP4_KV.format("1x1M"), "2x": NVFP4_KV.format("2x524K")}
 
+# All of Qwen4 for 2 x 22 GB, for the launcher of v0.3.10.
+FP8_KV = "qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-{}-text-image.env"
+V0310_PROFILES = {
+    **{name[:2]: FP8_KV.format(name) for name in ("1x1M", "2x524K", "3x300K", "4x262K")},
+    "kv1x": NVFP4_KV_PROFILES["1x"], "kv2x": NVFP4_KV_PROFILES["2x"]}
 
-def nvfp4kv_cases(model, int4, draft):
-    """The launches of the two profiles with NVFP4 KV for 2 x 22 GB."""
+# What v0.3.9 has in the place of the modes, and what v0.3.10 adds.
+POLICY = {
+    "GRAPH_POLICY": ["auto", "default", "eager", "piecewise", "full_decode_only", "none", ""],
+    "QWEN4_SM75_TUNING": ["auto", "0", "1", "on", ""],
+    "QWEN4_HC_SP": ["auto", "0", "1", "on", ""],
+}
+NEW_VALUES = {
+    **POLICY,
+    "SAFETY_DIAGNOSTICS": ["0", "1", ""],
+    "LIVE_METRICS": ["0", "1", ""],
+    "QWEN4_SM75_DEFAULT_KV_SCALES": ["0", "1", "on", ""],
+    "QWEN4_QSA_INDEXER_DECODE_WMMA": ["0", "1", ""],
+}
+
+
+def v0310_cases(model, int4, draft, known, scales):
+    """What v0.3.10 brought: launches with its fields, and `known`, a directory
+    with the checkpoint under a name its list of scales has."""
+    result = []
+
+    def start(short, *extra, model_dir=model, draft_dir=draft):
+        args = ["--non-interactive", "--model-dir", model_dir, "--profile", V0310_PROFILES[short]]
+        if draft_dir:
+            args += ["--speculative-model", draft_dir]
+        return [*args, "--gpu-devices", "0,1", "--tp-size", "2", *extra]
+
+    def add(name, args, env=None, cards="2ti"):
+        result.append({"name": name, "args": args, "env": env or {}, "cards": cards})
+
+    # The modes' fields in all combinations, without a mode and over one.
+    for graph in POLICY["GRAPH_POLICY"][:5]:
+        for tuning in POLICY["QWEN4_SM75_TUNING"][:3]:
+            for hc_sp in POLICY["QWEN4_HC_SP"][:3]:
+                fields = ["--set", f"GRAPH_POLICY={graph}", "--set", f"QWEN4_SM75_TUNING={tuning}",
+                          "--set", f"QWEN4_HC_SP={hc_sp}"]
+                add(f"policy/{graph}/{tuning}/{hc_sp}", start("1x", *fields))
+    for mode in ("safe", "normal", "fast", "aggressive"):
+        for key, options in POLICY.items():
+            for value in options[:-1]:
+                add(f"policy-mode/{mode}/{key}/{value}",
+                    start("1x", "--mode", mode, "--set", f"{key}={value}"))
+
+    # The scales: the checkpoint's own, given ones, none.
+    off = ["--set", "QWEN4_SM75_DEFAULT_KV_SCALES=0"]
+    file = ["--set", f"VLLM_SM75_KV_SCALE_FILE={scales}"]
+    for short in V0310_PROFILES:
+        add(f"scales/{short}/known", start(short, model_dir=known))
+        add(f"scales/{short}/off", start(short, *off, model_dir=known))
+        add(f"scales/{short}/given", start(short, *file))
+    for mode in ("safe", "normal", "aggressive"):
+        add(f"scales/mode/{mode}/known", start("1x", "--mode", mode, model_dir=known))
+        add(f"scales/mode/{mode}/given", start("1x", "--mode", mode, *file))
+    add("scales/both", start("1x", *file, model_dir=known))
+    add("scales/given-off", start("1x", *file, *off))
+    add("scales/relative", start("1x", "--set", "VLLM_SM75_KV_SCALE_FILE=scales.json"))
+    add("scales/missing", start("1x", "--set", "VLLM_SM75_KV_SCALE_FILE=/none.json"))
+    layers = ["--set", "VLLM_SM75_KV_SCALE_EXPECT_LAYERS=10"]
+    add("scales/layers", start("1x", *file, *layers))
+    add("scales/layers-alone", start("1x", *layers))
+    add("scales/layers-known", start("1x", *layers, model_dir=known))
+    add("scales/int4", start("1x", model_dir=int4))
+    return result
+
+
+def nvfp4kv_cases(model, int4, draft, profiles=NVFP4_KV_PROFILES, values=VALUES):
+    """The launches of the two profiles with NVFP4 KV for 2 x 22 GB, or others."""
     result = []
 
     def start(profile, *extra, model_dir=model, draft_dir=draft):
@@ -245,7 +314,7 @@ def nvfp4kv_cases(model, int4, draft):
     def add(name, args, env=None, cards="2ti"):
         result.append({"name": name, "args": args, "env": env or {}, "cards": cards})
 
-    for short, profile in NVFP4_KV_PROFILES.items():
+    for short, profile in profiles.items():
         add(f"mode/{short}/default", start(profile))
         for mode in ("safe", "normal", "fast", "aggressive", "stable", "speed", "turbo"):
             add(f"mode/{short}/{mode}", start(profile, "--mode", mode))
@@ -258,15 +327,18 @@ def nvfp4kv_cases(model, int4, draft):
             "GPU_DEVICES": "0,1", "TP_SIZE": "2", "NON_INTERACTIVE": "1"})
         for cards in ("2ti-nop2p", "2t10", "3090+2ti"):
             add(f"cards/{short}/{cards}", start(profile), cards=cards)
-        for key, options in VALUES.items():
+        # One with FP8 KV and one with NVFP4 KV show what a setting does.
+        if values is not VALUES and short not in ("1x", "kv2x"):
+            continue
+        for key, options in values.items():
             for index, value in enumerate(options):
                 shown = value if value and len(value) < 30 and "/" not in value else (
                     f"value{index}" if value else "empty")
                 add(f"set/{short}/{key}/{shown}", start(profile, "--set", f"{key}={value}"))
                 if short == "1x":
                     add(f"export/{key}/{shown}", start(profile), {key: value})
-    one, two = NVFP4_KV_PROFILES.values()
-    for key in VALUES:
+    one, two = list(profiles.values())[:2]
+    for key in values:
         add(f"unset/{key}", start(one, "--unset", key))
     add("both/prefix", start(one, "--enable-prefix-caching", "--mamba-cache-mode", "align"))
     add("both/no-prefix", start(one, "--disable-prefix-caching", "--enable-prefix-caching"))
@@ -276,7 +348,7 @@ def nvfp4kv_cases(model, int4, draft):
     return result
 
 
-def muse_cases(profile, model, other, draft, others):
+def muse_cases(profile, model, other, draft, others, values=MUSE_VALUES):
     """The launches of Muse Glimmer; `other` is a checkpoint of Qwen4, `others`
     are checkpoint and draft model in the format of the other profile."""
     result = []
@@ -302,7 +374,7 @@ def muse_cases(profile, model, other, draft, others):
         "GPU_DEVICES": "0,1", "TP_SIZE": "2", "NON_INTERACTIVE": "1"})
     for cards in ("2ti-nop2p", "2t10", "3090+2ti"):
         add(f"cards/{cards}", start(), cards=cards)
-    for key, options in MUSE_VALUES.items():
+    for key, options in values.items():
         for index, value in enumerate(options):
             shown = value if value and len(value) < 30 and "/" not in value else (
                 f"value{index}" if value else "empty")
@@ -528,6 +600,9 @@ def main():
                         help="with --muse: the models of its other profile")
     parser.add_argument("--nvfp4kv", action="store_true",
                         help="the launches of the profiles with NVFP4 KV for 2 x 22 GB instead")
+    parser.add_argument("--v0310", nargs=2, metavar=("KNOWN", "SCALES"),
+                        help="the launches for v0.3.10: of all profiles of Qwen4 for 2 x 22 GB, "
+                        "with a directory its scales are for and a file with scales; or of --muse")
     args = parser.parse_args()
     out = args.out
 
@@ -537,13 +612,19 @@ def main():
         for profiles in (out / "profiles", args.reference / "profiles"):
             (profiles / args.muse).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(own, profiles / args.muse)
-    elif not args.nvfp4kv:
+    elif not args.nvfp4kv and not args.v0310:
         make_inputs(args.reference, out)
 
     (out / "cards.json").write_text(json.dumps(CARDS, indent=1) + "\n")
     if args.muse:
+        values = {**MUSE_VALUES, **NEW_VALUES} if args.v0310 else MUSE_VALUES
         todo = muse_cases(args.muse, str(args.model), str(args.int4), str(args.draft),
-                          args.other_format)
+                          args.other_format, values)
+    elif args.v0310:
+        write_engram(args, out)
+        models = str(args.model), str(args.int4), str(args.draft)
+        todo = nvfp4kv_cases(*models, V0310_PROFILES, {**VALUES, **NEW_VALUES})
+        todo += v0310_cases(*models, *args.v0310)
     else:
         write_engram(args, out)
         todo = nvfp4kv_cases(str(args.model), str(args.int4), str(args.draft))

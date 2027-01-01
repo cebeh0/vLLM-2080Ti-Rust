@@ -69,6 +69,10 @@ impl Settings {
             ("Parallel layout", "TP2 x PP1".into()),
             ("TP/PP rank layout", format!("TP0=[{devices}]")),
             ("KV precision", route.kv_cache_dtype.into()),
+            (
+                "KV scales",
+                (self.kv_scales.as_deref()).map_or("none".into(), |file| last(file).to_string()),
+            ),
             ("KV page layout", family.kv_page_layout().into()),
             (
                 "Prefix cache",

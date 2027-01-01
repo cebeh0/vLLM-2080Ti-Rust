@@ -117,6 +117,17 @@ fn quantization(config: &Value) -> &str {
 }
 
 impl Checkpoint {
+    /// `MODEL_VARIANT` of a checkpoint in one of the port's formats:
+    /// `detect_variant` of v0.3.10's `tools/launcher_model_metadata.py`.
+    pub fn variant(&self) -> &'static str {
+        match self.quantization.as_str() {
+            "modelopt_mixed" => "nvfp4",
+            "compressed-tensors" => "w4a16",
+            FRACTIONAL_INT4 => "int4",
+            _ => "",
+        }
+    }
+
     pub fn read(dir: &Path) -> Result<Self, String> {
         let config = config(dir)?;
         let names = [&config["model_type"], &config["text_config"]["model_type"]];

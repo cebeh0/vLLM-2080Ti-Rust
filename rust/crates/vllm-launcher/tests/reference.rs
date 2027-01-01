@@ -23,9 +23,9 @@ use serde_json::{json, Value};
 use vllm_launcher::checkpoint::Family;
 use vllm_launcher::keys::{Rule, KEYS};
 use vllm_launcher::profile::{resolve, today};
-use vllm_launcher::routes::{of, Route, ROUTES};
+use vllm_launcher::routes::{of, Release, Route, ROUTES};
 use vllm_launcher::settings::{home, profile_dirs, NEW_KERNELS};
-use vllm_launcher::{table, Cards, Options, Settings};
+use vllm_launcher::{scales, table, Cards, Options, Settings};
 use vllm_server::args::ServerArgs;
 
 /// Launches the reference starts and the port refuses, although their
@@ -93,8 +93,6 @@ const STRICTER_QWEN4: &[(&str, &str)] = &[
     ("set/4x/MODEL_VARIANT/", "MODEL_VARIANT"),
     ("set/kv/MODEL_VARIANT/", "MODEL_VARIANT"),
     ("export/MODEL_VARIANT/", "MODEL_VARIANT"),
-    ("unset/MODEL_VARIANT", "MODEL_VARIANT is not given"),
-    ("unset-export/MODEL_VARIANT", "MODEL_VARIANT is not given"),
     // Values no server starts with, or that mean something else than they say.
     (
         "set/*/API_ALLOWED_ORIGINS/nonsense",
@@ -108,6 +106,9 @@ const STRICTER_QWEN4: &[(&str, &str)] = &[
         "both/images-limit-json",
         "MM_IMAGE_LIMIT=3: MM_LIMIT_JSON is given, too",
     ),
+    // The configuration the routes have anyway.
+    ("set/*/ADDITIONAL_CONFIG_JSON/", "ADDITIONAL_CONFIG_JSON={"),
+    ("export/ADDITIONAL_CONFIG_JSON/", "ADDITIONAL_CONFIG_JSON={"),
     // With NVFP4 KV the reference overwrites these.
     ("set/kv/MM_PROCESSOR_KWARGS/", "MM_PROCESSOR_KWARGS="),
     ("set/kv/SKIP_MM_PROFILING/", "SKIP_MM_PROFILING="),
@@ -154,9 +155,8 @@ const STRICTER_MUSE_INT4: &[(&str, &str)] = &[
     // No effect in the reference, which goes by QUANTIZATION here.
     ("set/*/MODEL_VARIANT/", "MODEL_VARIANT"),
     ("export/MODEL_VARIANT/", "MODEL_VARIANT"),
-    ("unset/MODEL_VARIANT", "MODEL_VARIANT is not given"),
     // The server fails later with the models of the profile for NVFP4 weights.
-    ("model/other-format", "MODEL_DIR"),
+    ("model/other-format", "SPECULATIVE_MODEL="),
     ("draft/other-format", "SPECULATIVE_MODEL="),
 ];
 
@@ -167,7 +167,9 @@ const STRICTER_NVFP4_KV: &[(&str, &str)] = &[
     ("export/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
     ("set/*/MODEL_VARIANT/", "MODEL_VARIANT"),
     ("export/MODEL_VARIANT/", "MODEL_VARIANT"),
-    ("unset/MODEL_VARIANT", "MODEL_VARIANT is not given"),
+    // The configuration the routes have anyway.
+    ("set/*/ADDITIONAL_CONFIG_JSON/", "ADDITIONAL_CONFIG_JSON={"),
+    ("export/ADDITIONAL_CONFIG_JSON/", "ADDITIONAL_CONFIG_JSON={"),
     // The reference overwrites these.
     ("set/*/MM_PROCESSOR_KWARGS/", "MM_PROCESSOR_KWARGS="),
     ("export/MM_PROCESSOR_KWARGS/", "MM_PROCESSOR_KWARGS="),
@@ -187,6 +189,9 @@ const ON_THE_ROUTE_ALL_THE_SAME: &[&str] = &[
     "set/*/QUANTIZATION/empty",
     "export/QUANTIZATION/empty",
     "unset/QUANTIZATION",
+    "set/*/MODEL_VARIANT/empty",
+    "export/MODEL_VARIANT/empty",
+    "unset/MODEL_VARIANT",
 ];
 
 /// What v0.3.5-post8 would start without prefix caching is a profile of v0.3.8
@@ -199,11 +204,140 @@ const A_PROFILE_OF_V0_3_8: &[&str] =
 const PROFILES_OF_V0_3_5_POST8: &[&str] =
     &["set/*/KV_CACHE_DTYPE/fp8", "export/KV_CACHE_DTYPE/fp8"];
 
+/// Those of v0.3.10's launcher, for Qwen4 and for Muse Glimmer.
+const STRICTER_V0310: &[(&str, &str)] = &[
+    // No effect in the reference; the port says so instead of dropping it.
+    ("set/*/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
+    ("export/KV_CACHE_MIB/4096", "KV_CACHE_MIB=4096"),
+    // The reference starts this checkpoint with the kernels of another format.
+    ("set/*/MODEL_VARIANT/w4a16", "MODEL_VARIANT=w4a16"),
+    ("export/MODEL_VARIANT/w4a16", "MODEL_VARIANT=w4a16"),
+    // The reference warns and goes on without it.
+    ("set/*/ENFORCE_EAGER/1", "ENFORCE_EAGER=1"),
+    ("export/ENFORCE_EAGER/1", "ENFORCE_EAGER=1"),
+    // The reference takes these from options only.
+    (
+        "export/PER_REQUEST_SPEC_DECODE_METRICS/full",
+        "PER_REQUEST_SPEC_DECODE_METRICS=full",
+    ),
+    (
+        "export/SPECULATIVE_ATTENTION_BACKEND/",
+        "SPECULATIVE_ATTENTION_BACKEND=",
+    ),
+    (
+        "export/SPECULATIVE_KV_CACHE_DTYPE/",
+        "SPECULATIVE_KV_CACHE_DTYPE=",
+    ),
+    // Another way to compute the recurrent layers, and one without the
+    // configuration the routes have.
+    ("set/*/ADDITIONAL_CONFIG_JSON/", "ADDITIONAL_CONFIG_JSON={"),
+    ("export/ADDITIONAL_CONFIG_JSON/", "ADDITIONAL_CONFIG_JSON={"),
+    // A kernel of v0.3.10 that is off without being told.
+    (
+        "set/*/QWEN4_QSA_INDEXER_DECODE_WMMA/1",
+        "QWEN4_QSA_INDEXER_DECODE_WMMA=1",
+    ),
+    (
+        "export/QWEN4_QSA_INDEXER_DECODE_WMMA/1",
+        "QWEN4_QSA_INDEXER_DECODE_WMMA=1",
+    ),
+    // NVFP4 KV: up to v0.3.8 the reference had it for `fast` only, too.
+    ("mode/kv1x/", "KV_CACHE_DTYPE=nvfp4"),
+    ("mode/kv2x/", "KV_CACHE_DTYPE=nvfp4"),
+    // With it the reference overwrites these.
+    ("set/*/MM_PROCESSOR_KWARGS/", "MM_PROCESSOR_KWARGS="),
+    ("set/*/SKIP_MM_PROFILING/0", "SKIP_MM_PROFILING=0"),
+];
+const STRICTER_V0310_MUSE: &[(&str, &str)] = &[
+    // The profile's name of the draft model is one to download.
+    (
+        "nodraft/missing",
+        "SPECULATIVE_MODEL=meta-models/Muse-Glimmer-1.5-30B-",
+    ),
+    // Cards the port has not been run on.
+    ("cards/2ti-nop2p", "no direct access"),
+    // No effect in the reference.
+    ("set/*/PLE_PLACEMENT/", "PLE_PLACEMENT="),
+    ("export/PLE_PLACEMENT/", "PLE_PLACEMENT="),
+    (
+        "set/*/VLLM_SM75_PREFER_HUMMING/0",
+        "VLLM_SM75_PREFER_HUMMING=0",
+    ),
+    (
+        "export/VLLM_SM75_PREFER_HUMMING/0",
+        "VLLM_SM75_PREFER_HUMMING=0",
+    ),
+    (
+        "set/*/VLLM_SPARSE_INDEXER_MAX_LOGITS_MB/",
+        "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64",
+    ),
+    (
+        "export/VLLM_SPARSE_INDEXER_MAX_LOGITS_MB/",
+        "VLLM_SPARSE_INDEXER_MAX_LOGITS_MB=64",
+    ),
+    (
+        "set/*/ADDITIONAL_CONFIG_JSON/{}",
+        "ADDITIONAL_CONFIG_JSON={}",
+    ),
+    (
+        "export/ADDITIONAL_CONFIG_JSON/{}",
+        "ADDITIONAL_CONFIG_JSON={}",
+    ),
+    // The reference warns and goes on without it.
+    ("set/*/ENFORCE_EAGER/1", "ENFORCE_EAGER=1"),
+    ("export/ENFORCE_EAGER/1", "ENFORCE_EAGER=1"),
+    // The reference takes these from options only.
+    (
+        "export/PER_REQUEST_SPEC_DECODE_METRICS/full",
+        "PER_REQUEST_SPEC_DECODE_METRICS=full",
+    ),
+    (
+        "export/SPECULATIVE_ATTENTION_BACKEND/",
+        "SPECULATIVE_ATTENTION_BACKEND=",
+    ),
+    (
+        "export/SPECULATIVE_KV_CACHE_DTYPE/",
+        "SPECULATIVE_KV_CACHE_DTYPE=",
+    ),
+];
+
+/// Those with INT4 weights, besides [`STRICTER_V0310_MUSE`].
+const STRICTER_V0310_MUSE_INT4: &[(&str, &str)] = &[
+    // No effect in the reference, which goes by QUANTIZATION here.
+    ("set/*/MODEL_VARIANT/w4a16", "MODEL_VARIANT=w4a16"),
+    ("export/MODEL_VARIANT/w4a16", "MODEL_VARIANT=w4a16"),
+    // The server fails later with the models of the profile for NVFP4 weights.
+    ("model/other-format", "SPECULATIVE_MODEL="),
+    ("draft/other-format", "SPECULATIVE_MODEL="),
+];
+
+/// Launches of v0.3.10 the port runs in its own way.
+const V0310_ALL_THE_SAME: &[&str] = &[
+    // The reference drops the variable and takes what the mode has.
+    "export/PER_REQUEST_SPEC_DECODE_METRICS/",
+];
+/// Those of Muse Glimmer.
+const V0310_MUSE_ALL_THE_SAME: &[&str] = &[
+    "export/PER_REQUEST_SPEC_DECODE_METRICS/",
+    // As up to v0.3.8; the reference has no such mode for Muse any more.
+    "mode/aggressive",
+    // With an empty value the reference does not ask the checkpoint.
+    "set/*/MODEL_VARIANT/empty",
+    "export/MODEL_VARIANT/empty",
+    "unset/MODEL_VARIANT",
+];
+
+const KV_SCALES: &str = "VLLM_SM75_KV_SCALE_FILE";
+
 /// The golden runs of the launches.
 const QWEN4_RUN: &str = "p7-launcher";
 const MUSE_RUN: &str = "p8-launcher";
 const MUSE_INT4_RUN: &str = "p10-launcher-museint4";
 const NVFP4_KV_RUN: &str = "p10-launcher";
+/// Those of v0.3.10's launcher.
+const V0310_RUN: &str = "p11-launcher";
+const V0310_MUSE_RUN: &str = "p11-launcher-muse";
+const V0310_MUSE_INT4_RUN: &str = "p11-launcher-museint4";
 
 fn golden(run: &str) -> PathBuf {
     let base = std::env::var_os("RUSTPORT_GOLDEN_DIR");
@@ -249,7 +383,8 @@ fn options(case: &Value) -> Result<Options, String> {
 
 fn derive(case: &Value, sets: &Value, run: &str) -> Result<Settings, Vec<String>> {
     let options = options(case).map_err(|problem| vec![problem])?;
-    let ram = (![MUSE_RUN, MUSE_INT4_RUN].contains(&run)).then(|| {
+    let is_muse = [MUSE_RUN, MUSE_INT4_RUN, V0310_MUSE_RUN, V0310_MUSE_INT4_RUN].contains(&run);
+    let ram = (!is_muse).then(|| {
         let engram: Value = serde_json::from_str(&read(run, "engram.json")).unwrap();
         engram["available"].as_u64().unwrap()
     });
@@ -364,7 +499,9 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
     if take("--pipeline-parallel-size").is_some_and(|size| size != "1") {
         return Err("pipeline parallelism".into());
     }
+    // The launcher of v0.3.10 writes the JSON with a space in it.
     let config = take("--additional-config").unwrap_or_default();
+    let config = config.replace(' ', "");
     let own = match family {
         Family::Qwen4 => r#"{"gdn_prefill_backend":"flashqla_legacy"}"#,
         Family::Muse => "",
@@ -547,10 +684,14 @@ fn translate(case: &Value, tuned_all_the_same: bool, family: Family) -> Result<L
     Ok((flags, handed_on))
 }
 
-/// Whether a case gives a setting a value.
-fn says(case: &Value, name: &str) -> bool {
+/// The value a case gives a setting, empty ones aside.
+fn says_what(case: &Value, name: &str) -> Option<String> {
     let value = from_set(case, name).or(case["env"][name].as_str().map(str::to_owned));
-    value.is_some_and(|value| !value.is_empty())
+    value.filter(|value| !value.is_empty())
+}
+
+fn says(case: &Value, name: &str) -> bool {
+    says_what(case, name).is_some()
 }
 
 /// The value of `--set NAME=...` or `--name ...` in a case.
@@ -564,7 +705,8 @@ fn from_set(case: &Value, name: &str) -> Option<String> {
         let inline = arg
             .strip_prefix(&flag)
             .and_then(|rest| rest.strip_prefix('='));
-        let next = (*arg == flag).then(|| args.get(at + 1).map(String::as_str))?;
+        let next = args.get(at + 1).filter(|_| *arg == flag);
+        let next = next.map(String::as_str);
         set.or(inline).or(next).map(str::to_owned)
     });
     values.next()
@@ -606,14 +748,102 @@ fn launches_with_nvfp4_kv() {
     replay(NVFP4_KV_RUN, STRICTER_NVFP4_KV);
 }
 
+#[test]
+fn launches_of_v0_3_10() {
+    replay(V0310_RUN, STRICTER_V0310);
+}
+
+#[test]
+fn launches_of_v0_3_10_of_muse() {
+    replay(V0310_MUSE_RUN, STRICTER_V0310_MUSE);
+}
+
+#[test]
+fn launches_of_v0_3_10_of_muse_int4() {
+    let own = [STRICTER_V0310_MUSE, STRICTER_V0310_MUSE_INT4].concat();
+    replay(V0310_MUSE_INT4_RUN, &own);
+}
+
+/// A launch of v0.3.10's launcher as one of v0.3.8's: with the mode its graphs
+/// and kernels are those of. `Err`: the port has no such mode.
+fn with_its_mode(case: &Value, family: Family) -> Result<Value, String> {
+    let server = flags(&texts(&case["server"]));
+    let docker = environment(&texts(&case["docker"]));
+    let graphs = server.get("--compilation-config").map(String::as_str);
+    let graphs = match (server.contains_key("--enforce-eager"), graphs) {
+        (true, None) => "none",
+        (false, Some(config)) if config.contains("FULL_DECODE_ONLY") => "decode",
+        (false, Some(config)) if config.contains("PIECEWISE") => "pieces",
+        other => return Err(format!("graphs {other:?}")),
+    };
+    let tuned = docker.get("VLLM_QWEN4_SM75_TUNING") == Some(&Some("1".into()));
+    let mode = match (family, graphs, tuned, server.contains_key("--enable-hc-sp")) {
+        (Family::Muse, "none", ..) | (_, "none", false, false) => "safe",
+        // One command line for both there.
+        (Family::Muse, "decode", ..) if case["settings"]["GRAPH_POLICY"] == "default" => "normal",
+        (Family::Muse, "decode", ..) | (_, "decode", true, true) => "fast",
+        (Family::Qwen4, "pieces", false, false) => "normal",
+        other => return Err(format!("{other:?}")),
+    };
+    let mut case = case.clone();
+    case["settings"]["MODE"] = mode.into();
+    Ok(case)
+}
+
+/// What v0.3.10 sets without being told and the port does not: the routes of
+/// v0.3.5-post8 keep their pace of long prompts and the statistics stay off.
+fn set_without_being_told(case: &Value, route: &Route) -> Vec<&'static str> {
+    let quiet = ["LIVE_METRICS", "DISABLE_LOG_STATS"];
+    let mut flags = Vec::new();
+    if !quiet.iter().any(|name| says(case, name)) {
+        flags.push("--disable-log-stats");
+    }
+    let paced = [
+        ("API_ALLOWED_ORIGINS", "--allowed-origins"),
+        (
+            "LONG_PREFILL_TOKEN_THRESHOLD",
+            "--long-prefill-token-threshold",
+        ),
+        ("PREFILL_SCHEDULE_INTERVAL", "--prefill-schedule-interval"),
+    ];
+    if route.release == Release::V0_3_5Post8 {
+        let unsaid = paced.iter().filter(|(name, _)| !says(case, name));
+        flags.extend(unsaid.map(|(_, flag)| flag));
+    }
+    flags
+}
+
+/// The scales of the reference's launch: the file in its image or the given
+/// one, which has to be mounted.
+fn scales_of(case: &Value) -> Option<String> {
+    const IMAGE: &str = "/opt/qwen4-kv-scales/";
+    let docker = texts(&case["docker"]);
+    let file = match environment(&docker).remove("VLLM_SM75_KV_SCALE_FILE")? {
+        Some(file) => file.strip_prefix(IMAGE).unwrap().to_owned(),
+        None => {
+            let file = says_what(case, "VLLM_SM75_KV_SCALE_FILE").unwrap();
+            let mounted = format!("\"target={file}\"");
+            assert!(
+                docker.iter().any(|option| option.contains(&mounted)),
+                "{file}"
+            );
+            file
+        }
+    };
+    Some(file)
+}
+
 fn replay(run: &str, own: &[(&str, &str)]) {
     let family = match run {
-        MUSE_RUN | MUSE_INT4_RUN => Family::Muse,
+        MUSE_RUN | MUSE_INT4_RUN | V0310_MUSE_RUN | V0310_MUSE_INT4_RUN => Family::Muse,
         _ => Family::Qwen4,
     };
+    let is_v0310 = [V0310_RUN, V0310_MUSE_RUN, V0310_MUSE_INT4_RUN].contains(&run);
     let stricter_than = [STRICTER, own].concat();
     let runs_all_the_same = match run {
         MUSE_RUN | MUSE_INT4_RUN => ON_THE_ROUTE_ALL_THE_SAME,
+        V0310_RUN => V0310_ALL_THE_SAME,
+        _ if is_v0310 => V0310_MUSE_ALL_THE_SAME,
         QWEN4_RUN => A_PROFILE_OF_V0_3_8,
         _ => PROFILES_OF_V0_3_5_POST8,
     };
@@ -623,7 +853,7 @@ fn replay(run: &str, own: &[(&str, &str)]) {
             .any(|pattern| matches(pattern, name))
     };
     let sets: Value = serde_json::from_str(&read(run, "cards.json")).unwrap();
-    let (mut same, mut refused, mut stricter) = (0, 0, 0);
+    let (mut same, mut refused, mut stricter, mut its_own) = (0, 0, 0, 0);
     let mut used = BTreeSet::new();
     let mut wrong = Vec::new();
     let cases = read(run, "cases.jsonl");
@@ -646,13 +876,64 @@ fn replay(run: &str, own: &[(&str, &str)]) {
         let name = text(&case["name"]);
         let tuned = TUNED_ALL_THE_SAME.contains(&name);
         let reference = match case["exit"].as_i64() {
+            // Its `safe` is another thing: an FP16 KV cache and no drafts.
+            Some(0) if is_v0310 && case["settings"]["SAFETY_DIAGNOSTICS"] == "1" => {
+                match port {
+                    Ok(port) if port.mode == "safe" && port.kv_scales.is_none() => its_own += 1,
+                    // The port's `safe` keeps the KV cache of the profile.
+                    Err(problems)
+                        if problems.len() == 1
+                            && problems[0].starts_with("KV_CACHE_DTYPE=nvfp4: the port has it") =>
+                    {
+                        its_own += 1;
+                    }
+                    Err(problems) if says(case, "SAFETY_DIAGNOSTICS") => {
+                        assert!(
+                            problems[0].contains("FP16 KV cache"),
+                            "{name}: {problems:?}"
+                        );
+                        its_own += 1;
+                    }
+                    other => wrong.push(format!("{name}: {other:?}")),
+                }
+                continue;
+            }
+            Some(0) if is_v0310 => {
+                with_its_mode(case, family).and_then(|case| translate(&case, tuned, family))
+            }
             Some(0) => translate(case, tuned, family),
             _ => Err(text(&case["stderr"]).to_owned()),
         };
         match (port, reference) {
-            (Ok(_), Ok(_)) if run == NVFP4_KV_RUN && runs_all_the_same(name) => {}
-            (Ok(port), Ok((flags_, handed_on))) => {
-                let own = flags(&port.server_args());
+            (Ok(_), Ok(_)) if (run == NVFP4_KV_RUN || is_v0310) && runs_all_the_same(name) => {}
+            (Ok(port), Ok((mut flags_, mut handed_on))) => {
+                let mut own = flags(&port.server_args());
+                if is_v0310 {
+                    for flag in set_without_being_told(case, port.route) {
+                        own.remove(flag);
+                        flags_.remove(flag);
+                    }
+                    let scales = port
+                        .kv_scales
+                        .as_ref()
+                        .map(|file| match says(case, KV_SCALES) {
+                            true => file.to_string_lossy().into_owned(),
+                            false => file.file_name().unwrap().to_string_lossy().into_owned(),
+                        });
+                    if scales != scales_of(case) {
+                        wrong.push(format!(
+                            "{name}: {scales:?}, reference {:?}",
+                            scales_of(case)
+                        ));
+                    }
+                    if scales.is_some() {
+                        handed_on.insert(KV_SCALES.into());
+                    }
+                    // `fast` under another name there.
+                    if port.mode == "aggressive" {
+                        flags_.insert("--mode".into(), "aggressive".into());
+                    }
+                }
                 if own != flags_ {
                     wrong.push(format!("{name}: port {own:?}\n    reference {flags_:?}"));
                 }
@@ -681,7 +962,22 @@ fn replay(run: &str, own: &[(&str, &str)]) {
                 let uuids: Vec<&str> = port.cards.iter().map(|card| card.uuid.as_str()).collect();
                 let env = environment(&texts(&case["docker"]));
                 assert_eq!(env["CUDA_VISIBLE_DEVICES"], Some(uuids.join(",")), "{name}");
-                wrong.extend(summary(name, &port, text(&case["summary"])));
+                let mut reference = text(&case["summary"]).to_owned();
+                if is_v0310 {
+                    let unsaid = set_without_being_told(case, port.route);
+                    for (label, flag) in [
+                        ("API CORS origins:", "--allowed-origins"),
+                        ("Prefill threshold:", "--long-prefill-token-threshold"),
+                        ("Prefill interval:", "--prefill-schedule-interval"),
+                    ] {
+                        if unsaid.contains(&flag) {
+                            let lines = reference.lines();
+                            let rest = lines.filter(|line| !line.trim().starts_with(label));
+                            reference = rest.collect::<Vec<_>>().join("\n");
+                        }
+                    }
+                }
+                wrong.extend(summary(name, &port, &reference));
                 same += 1;
             }
             (Err(problems), Err(why)) => {
@@ -723,7 +1019,9 @@ fn replay(run: &str, own: &[(&str, &str)]) {
             }
         }
     }
-    println!("{same} the same, {refused} refused by both, {stricter} by the port only");
+    println!(
+        "{same} the same, {refused} refused by both, {stricter} by the port only, {its_own} safe"
+    );
     for (at, (pattern, _)) in stricter_than.iter().enumerate() {
         if !used.contains(&at) {
             wrong.push(format!("{pattern} is among the stricter ones for nothing"));
@@ -815,8 +1113,11 @@ fn beside_the_recording() {
     assert!(!settings.server_args().concat().contains("secret"));
 
     // v0.3.9's scales for the FP8 KV cache, which the mode safe drops.
+    let file = repository()
+        .join(scales::DIRECTORY)
+        .join("qwen4-35b-a3b-nvfp4-radixark.json");
     let scales = [
-        ("VLLM_SM75_KV_SCALE_FILE", "/model/scales.json"),
+        ("VLLM_SM75_KV_SCALE_FILE", file.to_str().unwrap()),
         ("VLLM_SM75_KV_SCALE_EXPECT_LAYERS", "8"),
     ];
     let given = derive("2ti", &model, &[], &scales).unwrap();
@@ -824,8 +1125,9 @@ fn beside_the_recording() {
         given.environment,
         scales.map(|(name, value)| (name, value.to_owned()))
     );
+    assert_eq!(given.kv_scales.as_ref(), Some(&file));
     let given = derive("2ti", &model, &["--mode", "safe"], &scales).unwrap();
-    assert_eq!(given.environment, []);
+    assert_eq!((given.environment, given.kv_scales), (vec![], None));
     let dropped = (given.notes.iter()).filter(|note| note.contains("not used in the mode safe"));
     assert_eq!(dropped.count(), 2);
 
@@ -966,7 +1268,13 @@ fn runtime_policy() {
             "normal",
         ),
         (Family::Qwen4, "MODE=normal GRAPH_POLICY=eager", "safe"),
-        (Family::Qwen4, "MODE=safe GRAPH_POLICY=default", "normal"),
+        (Family::Qwen4, "MODE=safe GRAPH_POLICY=default", "safe"),
+        (Family::Qwen4, "MODE=safe QWEN4_HC_SP=on", "safe"),
+        (
+            Family::Qwen4,
+            "MODE=safe SAFETY_DIAGNOSTICS=0 GRAPH_POLICY=default",
+            "normal",
+        ),
         (Family::Qwen4, "MODE=aggressive", "aggressive"),
         (Family::Qwen4, "MODE=aggressive QWEN4_HC_SP=1", "fast"),
         (Family::Qwen4, "MODE=safe SAFETY_DIAGNOSTICS=0", "safe"),

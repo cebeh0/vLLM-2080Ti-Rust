@@ -74,6 +74,11 @@ pub fn create_args(
     if let Some(draft) = &settings.draft {
         mounts.extend(self::mounts(&draft.model_dir)?);
     }
+    if let Some(file) = &settings.kv_scales {
+        let real = file.canonicalize();
+        let real = real.map_err(|e| format!("{}: {e}", file.display()))?;
+        mounts.insert(file.clone(), real);
+    }
     for (target, source) in mounts {
         let field = |name: &str, path: &Path| {
             let path = path.to_string_lossy().replace('"', "\"\"");

@@ -94,6 +94,14 @@ pub const KEYS: &[Key] = &[
     key("GRAPH_POLICY", Used).profile(),
     key("QWEN4_SM75_TUNING", Used).profile(),
     key("QWEN4_HC_SP", Used).profile(),
+    // Two more fields of v0.3.10.
+    key("QWEN4_SM75_DEFAULT_KV_SCALES", Used).switch().profile(),
+    key(
+        "QWEN4_QSA_INDEXER_DECODE_WMMA",
+        Only("0", "the port does not have this kernel, which the reference has as an option"),
+    )
+    .switch()
+    .profile(),
     key("LIVE_METRICS", Used).switch().profile(),
     key("MODEL_FAMILY", Used).profile(),
     key("MODEL_VARIANT", Used).profile(),
@@ -271,6 +279,15 @@ pub const KEYS: &[Key] = &[
         Only("32", "the kernels are built for it"),
     ),
     key("VLLM_SM75_QSA_INDEXER_CUBLAS", Refused(MODE)),
+    key(
+        "VLLM_SM75_QSA_INDEXER_DECODE_WMMA",
+        Only("0", "the port does not have this kernel, which the reference has as an option"),
+    )
+    .switch(),
+    key(
+        "VLLM_SM75_KV_CALIBRATE_OUT",
+        Refused("the port reads scales, it does not make them: the reference does"),
+    ),
     key("VLLM_SM75_QSA_ATTN_CUDA", Refused(MODE)),
     key("VLLM_QWEN4_SM75_TUNING", Refused(MODE)),
     key(
@@ -353,6 +370,6 @@ mod tests {
         assert!(of_flag("--GPU-UTIL").is_none());
         // Known, but with --set only, as in the reference.
         assert!(of_flag("--mtp-k").is_none());
-        assert_eq!(KEYS.iter().filter(|key| key.profile).count(), 29);
+        assert_eq!(KEYS.iter().filter(|key| key.profile).count(), 31);
     }
 }

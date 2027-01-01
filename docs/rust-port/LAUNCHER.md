@@ -91,9 +91,9 @@ The launcher reads from the checkpoint which model it is; `MODEL_FAMILY` and the
 | `PLE_PLACEMENT` | `auto`, `ssd`, `ram` | only `auto`: the model has no N-gram table |
 | `MAMBA_CACHE_MODE` | `align` with prefix caching | none: the model has no Mamba states |
 
-The launcher takes the defaults of one release of the original: `v0.3.8` for Muse and for the two profiles of Qwen4 that came with it (`nvfp4kv1x`, `nvfp4kv2x`), `v0.3.5-post8` for the others, which were ported from it. All of them are compared with `v0.3.8` ([FINDINGS-V038](FINDINGS-V038.md)). The two `launcher.sh` differ in what they set without being told:
+The launcher takes the defaults of one release of the original: `v0.3.8` for Muse and for the two profiles of Qwen4 that came with it (`nvfp4kv1x`, `nvfp4kv2x`), `v0.3.5-post8` for the others, which were ported from it. In these four lines `v0.3.10` is like `v0.3.8`:
 
-| Without a value | `v0.3.5-post8` | `v0.3.8` |
+| Without a value | `v0.3.5-post8` | `v0.3.8` to `v0.3.10` |
 |---|---|---|
 | `API_ALLOWED_ORIGINS` | `["*"]` | `[]`, with `SERVICE_SCOPE=lan` `["*"]` |
 | `LONG_PREFILL_TOKEN_THRESHOLD` | 2560 with drafts and several requests, else none | 128 |
@@ -104,10 +104,9 @@ The second and third line say how a long prompt is read while other requests are
 
 Each checkpoint of Muse has its own draft model: NVFP4 weights go with an NVFP4 draft model, Meta's INT4 weights (`fractional_q4` in its `config.json`) with the INT4 one. The launcher refuses the other pairs, because a route has the kernels for one of the two formats. `FP16_SUMS` is for NVFP4 weights only: the INT4 ones are added up in integers.
 
-For Muse the port differs from the reference on purpose in two places:
+For Muse the port differs from the reference on purpose in one place: `ENABLE_AUTO_TOOL_CHOICE=1` alone takes the parser `muse_glimmer`. The reference takes `qwen3_xml`, which is not the format of this model.
 
-- **Tool calling:** `ENABLE_AUTO_TOOL_CHOICE=1` alone takes the parser `muse_glimmer`. The reference takes `qwen3_xml`, which is not the format of this model.
-- **Without `QUANTIZATION`** the port reads the format from the checkpoint and runs the route. The reference then starts without the route's kernels.
+**What the weights are** the checkpoint says, in its `config.json`, as in v0.3.10. The profiles do not name it any more; if one does, the checkpoint goes before it. An option or a variable (`MODEL_FAMILY`, `MODEL_VARIANT`, `QUANTIZATION`) goes before both. If the profile is for other weights than the checkpoint has, the launcher says so and starts nothing. One of the three set to nothing (`MODEL_VARIANT=`) asks the checkpoint, too; the reference then starts Muse without the route's kernels.
 
 ### The fields of v0.3.9
 
@@ -122,11 +121,23 @@ In v0.3.9 a mode is a short name for a value of each of four fields, and a field
 
 For Muse the two fields of Qwen4 play no part, and `1` is refused, as in the original. For Qwen4 the original also takes other combinations, for example `GRAPH_POLICY=eager` alone, which keeps the faster kernels. The port refuses them and names those it has.
 
-Three things differ from v0.3.9:
+Four things differ from v0.3.9 and v0.3.10:
 
 - **`MODE=aggressive`** stays what it was up to v0.3.8. In v0.3.9 it is the same as `fast` for Qwen4, and an error for Muse. Together with one of the fields the port reads it as v0.3.9 does.
-- **`MODE=safe`** keeps the KV cache of the profile, and its drafts unless they are turned off. In v0.3.9 it also takes an FP16 KV cache and no drafts; that is `SAFETY_DIAGNOSTICS=1`, which the port does not have.
+- **`MODE=safe`** keeps the KV cache of the profile, and its drafts unless they are turned off. In v0.3.9 it also takes an FP16 KV cache and no drafts; that is `SAFETY_DIAGNOSTICS=1`, which the port does not have. As there, the three fields do not count beside `MODE=safe`, unless `SAFETY_DIAGNOSTICS=0` is given with it; the launcher says so.
 - **Statistics in the log** are off without being told, in v0.3.9 on (`LIVE_METRICS`).
+- **Variables count for every setting.** v0.3.9 takes some that belong to the mode from options only, for example `PER_REQUEST_SPEC_DECODE_METRICS`, and drops them without a word if they come from the environment.
+
+### Scales for the FP8 KV cache
+
+Since v0.3.10 the original has files with measured scales for the FP8 KV cache of some checkpoints of Qwen4-35B-A3B, in `docker/sm75/runtime/qwen4/kv_scales/`, and uses them without being told. The port does the same:
+
+- **Which file:** the one whose `config_sha256` in `manifest.json` is that of the checkpoint's `config.json`, else the one that names the checkpoint's directory and its format. For any other checkpoint there are none, and the launcher shows `KV scales: none`. That goes for `Qwen4-35B-A3B-UNCENSORED-NVFP4`, with which the port was measured.
+- **Your own file:** `VLLM_SM75_KV_SCALE_FILE`, a path from the root on this machine. The launcher gives the container that one file, read-only. With `VLLM_SM75_KV_SCALE_EXPECT_LAYERS` the server checks how many layers it has.
+- **None at all:** `QWEN4_SM75_DEFAULT_KV_SCALES=0`.
+- **`safe`** never has any, and a KV cache in NVFP4 has none. The profile with INT4 weights for T10 takes a file, but gets none without being told, unlike in v0.3.10: it stays as it was compared.
+
+Making such a file is a matter for the original (`tools/build_qwen4_kv_scales.py`).
 
 ## Settings
 
@@ -153,8 +164,8 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `SERVICE_SCOPE` | `local` answers this machine, `lan` others, too | `local` | option |
 | `API_ALLOWED_ORIGINS` | JSON array for CORS | as the model has it | option |
 | `MODEL_FAMILY` | `qwen4_moe`, `muse_glimmer` | from the profile, else the checkpoint's | option, profile |
-| `MODEL_VARIANT` | as in the profile | from the profile | option, profile |
-| `QUANTIZATION` | as in the profile | from the profile, else the checkpoint's | option, profile |
+| `MODEL_VARIANT` | `nvfp4`, `w4a16`, `int4` | the checkpoint's, else from the profile | option, profile |
+| `QUANTIZATION` | `modelopt_mixed`, `compressed-tensors`, `fractional_q4` | the checkpoint's, else from the profile | option, profile |
 | `KV_CACHE_DTYPE` | as in the profile | from the profile | option, profile |
 | `MAX_MODEL_LEN` | as in the profile: the kernels are built for it | from the profile | option, profile |
 | `MAX_BATCHED_TOKENS` | as in the profile: the kernels are built for it | from the profile, else 2048 | option, profile |
@@ -182,6 +193,7 @@ A test keeps these four lists the same as the program's table (`vllm-launcher/sr
 | `ENABLE_PROMPT_TOKENS_DETAILS` | cached tokens in the usage | `1` | option |
 | `DISABLE_LOG_STATS` | `1`: no lines with statistics in the log | `1`, in `safe` `0` | option |
 | `LIVE_METRICS` | the opposite, as v0.3.9 names it | `0`, in `safe` `1` | option, profile |
+| `QWEN4_SM75_DEFAULT_KV_SCALES` | `0`: without the original's scales for the FP8 KV cache, see [above](#scales-for-the-fp8-kv-cache) | `1` | option, profile |
 | `DASHBOARD` | `0`: without the status page at `/dashboard`; not in the reference | `1` | option |
 | `NEW_KERNELS` | `all`, `none` or names with commas between them: GPU kernels of the port in the place of the original's ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md)). They are faster and round differently; `none` gives the original's answers bit for bit; not in the reference | `all` | option |
 | `FP16_SUMS` | Muse Glimmer with NVFP4 weights: `1` adds up in FP16 in its matrix products. Prompts are read in about three quarters of the time, a little less exactly ([`FINDINGS-KERNELS.md`](FINDINGS-KERNELS.md), section 7); not in the reference | `0` | option |
@@ -203,7 +215,7 @@ The server reads these from its environment. The launcher shows their names, not
 | `VLLM_ENFORCE_STRICT_TOOL_CALLING` | option |
 | `VLLM_API_KEY` | `--set` |
 | `VLLM_QWEN4_SM75_GDN_WARPS` | `--set` |
-| `VLLM_SM75_KV_SCALE_FILE` | `--set`; not in the mode `safe`. Scales for the FP8 KV cache of Qwen4, a path the server sees |
+| `VLLM_SM75_KV_SCALE_FILE` | `--set`; not in the mode `safe`. Scales for the FP8 KV cache of Qwen4, a file on this machine, see [above](#scales-for-the-fp8-kv-cache) |
 | `VLLM_SM75_KV_SCALE_EXPECT_LAYERS` | `--set`; not in the mode `safe`. The number of layers that file has to have |
 | `VLLM_IMAGE_FETCH_TIMEOUT` | `--set` |
 | `VLLM_MEDIA_FETCH_MAX_RETRIES` | `--set` |
@@ -226,6 +238,8 @@ The port behaves like this anyway. The launcher accepts the value and refuses an
 |---|---|---|
 | `VLLM_KV_CACHE_LAYOUT` | `BLNHC` | the KV pages have this layout; those of Muse `BLHNC` |
 | `SAFETY_DIAGNOSTICS` | `0` | it needs an FP16 KV cache, which the port does not have; GRAPH_POLICY=eager or MODE=safe runs without graphs |
+| `QWEN4_QSA_INDEXER_DECODE_WMMA` | `0` | the port does not have this kernel, which the reference has as an option |
+| `VLLM_SM75_QSA_INDEXER_DECODE_WMMA` | `0` | the port does not have this kernel, which the reference has as an option |
 | `ENABLE_YARN` | `0` | the port does not stretch the context |
 | `NO_ASYNC_SCHEDULING` | `0` | the port schedules as the asynchronous way does |
 | `QWEN4_LOOP` | `0` | the port does not have Looped Qwen4 |
@@ -287,6 +301,7 @@ The port behaves like this anyway. The launcher accepts the value and refuses an
 | `NCCL_P2P_LEVEL` | the port picks the way between the cards itself |
 | `VLLM_SM75_QSA_INDEXER_CUBLAS` | the mode decides this |
 | `VLLM_SM75_QSA_ATTN_CUDA` | the mode decides this |
+| `VLLM_SM75_KV_CALIBRATE_OUT` | the port reads scales, it does not make them: the reference does |
 | `VLLM_QWEN4_SM75_TUNING` | the mode decides this |
 | `VLLM_QWEN4_NVFP4_KV` | KV_CACHE_DTYPE decides this |
 | `VLLM_QWEN_AUDIT_COMPACT_KV` | KV_CACHE_DTYPE decides this |

@@ -25,6 +25,7 @@ pub mod launch;
 pub mod options;
 pub mod profile;
 pub mod routes;
+pub mod scales;
 pub mod settings;
 pub mod summary;
 pub mod table;

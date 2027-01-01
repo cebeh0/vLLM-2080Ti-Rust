@@ -148,6 +148,17 @@ impl Route {
         ]
     }
 
+    /// The reference's own scales are used for its FP8 KV cache. Not with the
+    /// profile for 2 x T10, which stays as it was compared.
+    pub fn has_kv_scales(&self) -> bool {
+        self.takes_kv_scales() && self.quantization == "modelopt_mixed"
+    }
+
+    /// Scales for its FP8 KV cache can be given.
+    pub fn takes_kv_scales(&self) -> bool {
+        self.family == Family::Qwen4 && self.kv_cache_dtype == "fp8"
+    }
+
     /// Its weights are Meta's INT4 ones, which have kernels of their own.
     pub fn has_fractional_int4(&self) -> bool {
         self.quantization == FRACTIONAL_INT4
