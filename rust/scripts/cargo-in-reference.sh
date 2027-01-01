@@ -28,24 +28,17 @@
 #                       (default ~/rustport/parity)
 #   RUSTPORT_TRITON_AOT kernels-aot Triton output of the route, mounted
 #                       read-only at the same path and passed on (default
-#                       target/aot-route/triton of this workspace); the new
+#                       fp8kv1x/triton of RUSTPORT_KERNELS); the new
 #                       kernels (kernels/build.sh) are mounted from the
 #                       directory own next to it
 #   RUSTPORT_HUMMING_AOT
 #                       kernels-aot Humming output of the route, mounted
 #                       read-only at the same path and passed on (default
-#                       target/aot-route/humming of this workspace), with
+#                       fp8kv1x/humming of RUSTPORT_KERNELS), with
 #                       the directory humming-fp16-sums next to it
-#   RUSTPORT_AOT_NVFP4KV
-#                       kernels-aot output (triton/, humming/) of the NVFP4-KV
-#                       route, mounted read-only at the same path and passed
-#                       on (default target/aot-nvfp4kv of this workspace)
-#   RUSTPORT_AOT_MULTI  directory with the kernels-aot outputs (triton/,
-#                       humming/) of the routes with several requests,
-#                       route-4x262K, route-3x300K and route-2x524K,
-#                       mounted likewise (default target/aot-multi)
-#   RUSTPORT_AOT_INT4   kernels-aot output (triton/, humming/) of the INT4
-#                       route, mounted likewise (default target/aot-int4)
+#   RUSTPORT_KERNELS    the routes' kernels as image/kernels.sh builds them,
+#                       mounted read-only at the same path and passed on
+#                       (default ~/rustport/kernels)
 #   RUSTPORT_MODEL_DIR_DRAFT
 #                       DFlash2 draft checkpoint, mounted read-only at the same
 #                       path and passed on (default: Qwen4-35B-A3B-Dflash2 on
@@ -128,7 +121,11 @@ if [[ -d $model_dir ]]; then
 else
     echo "note: checkpoint $model_dir not found; tests that read it will fail" >&2
 fi
-triton_aot=${RUSTPORT_TRITON_AOT:-$workspace/target/aot-route/triton}
+kernels=${RUSTPORT_KERNELS:-$HOME/rustport/kernels}
+if [[ -d $kernels ]]; then
+    cache_args+=(-v "$kernels:$kernels:ro" -e RUSTPORT_KERNELS="$kernels")
+fi
+triton_aot=${RUSTPORT_TRITON_AOT:-$kernels/fp8kv1x/triton}
 if [[ -d $triton_aot ]]; then
     cache_args+=(-v "$triton_aot:$triton_aot:ro" -e RUSTPORT_TRITON_AOT="$triton_aot")
 fi
@@ -136,25 +133,13 @@ own_kernels=$(dirname "$triton_aot")/own
 if [[ -d $own_kernels ]]; then
     cache_args+=(-v "$own_kernels:$own_kernels:ro")
 fi
-humming_aot=${RUSTPORT_HUMMING_AOT:-$workspace/target/aot-route/humming}
+humming_aot=${RUSTPORT_HUMMING_AOT:-$kernels/fp8kv1x/humming}
 if [[ -d $humming_aot ]]; then
     cache_args+=(-v "$humming_aot:$humming_aot:ro" -e RUSTPORT_HUMMING_AOT="$humming_aot")
 fi
 fp16_sums=$(dirname "$humming_aot")/humming-fp16-sums
 if [[ -d $fp16_sums ]]; then
     cache_args+=(-v "$fp16_sums:$fp16_sums:ro")
-fi
-nvfp4kv_aot=${RUSTPORT_AOT_NVFP4KV:-$workspace/target/aot-nvfp4kv}
-if [[ -d $nvfp4kv_aot ]]; then
-    cache_args+=(-v "$nvfp4kv_aot:$nvfp4kv_aot:ro" -e RUSTPORT_AOT_NVFP4KV="$nvfp4kv_aot")
-fi
-multi_aot=${RUSTPORT_AOT_MULTI:-$workspace/target/aot-multi}
-if [[ -d $multi_aot ]]; then
-    cache_args+=(-v "$multi_aot:$multi_aot:ro" -e RUSTPORT_AOT_MULTI="$multi_aot")
-fi
-int4_aot=${RUSTPORT_AOT_INT4:-$workspace/target/aot-int4}
-if [[ -d $int4_aot ]]; then
-    cache_args+=(-v "$int4_aot:$int4_aot:ro" -e RUSTPORT_AOT_INT4="$int4_aot")
 fi
 int4_model_dir=${RUSTPORT_MODEL_DIR_INT4:-$HOME/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound}
 if [[ -d $int4_model_dir ]]; then

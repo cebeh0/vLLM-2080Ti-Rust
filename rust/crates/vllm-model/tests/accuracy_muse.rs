@@ -134,7 +134,7 @@ fn a_layer_of_muse_is_as_exact_as_the_original() {
     let tp = TpRank::new(0, 2).unwrap();
     let humming = common::MUSE_NVFP4.humming(0).unwrap().unwrap();
     let triton = common::MUSE_NVFP4.triton_aot();
-    let own = common::triton_aot_dir().with_file_name("own");
+    let own = common::kernels("muse").join("own");
     let rt = Runtime::new(0, &triton)
         .unwrap()
         .with_new_kernels(NewKernels::ALL.of(ModelFamily::Muse), &own)

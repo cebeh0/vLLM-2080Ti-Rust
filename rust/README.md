@@ -133,13 +133,12 @@ RUSTPORT_CHECK_HOST=NAME python3 rust/scripts/check.py   # the Rust part on anot
 ```bash
 rust/scripts/cargo-in-reference.sh fmt --check
 rust/scripts/cargo-in-reference.sh clippy --all-targets -- -D warnings
-export RUSTPORT_AOT_MULTI=~/rustport/aot
 rust/scripts/cargo-in-reference.sh test --release -- --test-threads=1
 ```
 
 One test needs the very image the port was developed with: `fork_ops` in `vllm-sys` compares with extensions that the reference compiles while its image is built, and nvcc puts process ids into them. With another build of the image their checksums differ. The server does not load them.
 
-The tests need the GPUs of the reference host. There is no CPU fallback. They have to run one at a time (`--test-threads=1`): side by side, two tests that load the model do not fit onto the cards, and a graph capture fails and waits for the other rank forever. `RUSTPORT_AOT_MULTI` names the directory with the kernels of the routes for several requests (`route-<size>/`). They occupy the GPUs for the better part of an hour. As long as `llama-swap` uses the GPUs, they should still not run. `RUSTPORT_GPUS` changes the GPU selection (value for `docker --gpus`), `RUSTPORT_JOBS` the number of compile jobs (default 8; ki-rig has 12 cores and 64 GB RAM).
+The tests need the GPUs of the reference host. There is no CPU fallback. They have to run one at a time (`--test-threads=1`): side by side, two tests that load the model do not fit onto the cards, and a graph capture fails and waits for the other rank forever. They take the kernels of all routes from `~/rustport/kernels`, where the setup builds them, or from the directory that `RUSTPORT_KERNELS` names. They occupy the GPUs for the better part of an hour. As long as `llama-swap` uses the GPUs, they should still not run. `RUSTPORT_GPUS` changes the GPU selection (value for `docker --gpus`), `RUSTPORT_JOBS` the number of compile jobs (default 8; ki-rig has 12 cores and 64 GB RAM).
 
 ### Damaged input
 

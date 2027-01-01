@@ -187,7 +187,7 @@ fn draft_model_runs_with_the_kernels_of_int4() {
 /// The precompiled Triton kernels of the run's route, those with DFlash2.
 fn triton_dir(route: &Route) -> PathBuf {
     match route.name == INT4_ALIGN.name {
-        true => common::multi_aot_dir("int4").join("triton"),
+        true => common::kernels("int4align").join("triton"),
         false => route_files(route).triton_aot,
     }
 }

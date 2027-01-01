@@ -46,32 +46,14 @@ pub fn triton_aot_dir() -> PathBuf {
     )
 }
 
-/// The kernels-aot output (`triton/`, `humming/`) of the NVFP4-KV route
-/// (`RUSTPORT_AOT_NVFP4KV`).
-pub fn nvfp4kv_aot_dir() -> PathBuf {
+/// The kernels of a route (`triton/`, `humming/`, `own/`) as `image/kernels.sh`
+/// builds them, under the names it gives them: `$RUSTPORT_KERNELS/<route>`.
+pub fn kernels(route: &str) -> PathBuf {
     PathBuf::from(
-        std::env::var("RUSTPORT_AOT_NVFP4KV")
-            .expect("RUSTPORT_AOT_NVFP4KV (run through scripts/cargo-in-reference.sh)"),
+        std::env::var("RUSTPORT_KERNELS")
+            .expect("RUSTPORT_KERNELS (run through scripts/cargo-in-reference.sh)"),
     )
-}
-
-/// The kernels-aot output (`triton/`, `humming/`) of a route with several
-/// requests, `size` one of `4x262K`, `3x300K` and `2x524K`:
-/// `$RUSTPORT_AOT_MULTI/route-<size>`.
-pub fn multi_aot_dir(size: &str) -> PathBuf {
-    PathBuf::from(
-        std::env::var("RUSTPORT_AOT_MULTI")
-            .expect("RUSTPORT_AOT_MULTI (run through scripts/cargo-in-reference.sh)"),
-    )
-    .join(format!("route-{size}"))
-}
-
-/// The kernels-aot output of the INT4 route (`RUSTPORT_AOT_INT4`).
-pub fn int4_aot_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("RUSTPORT_AOT_INT4")
-            .expect("RUSTPORT_AOT_INT4 (run through scripts/cargo-in-reference.sh)"),
-    )
+    .join(route)
 }
 
 /// The kernels-aot output of the QSA-DCP golden run (`RUSTPORT_AOT_QSA_DCP`,
@@ -124,8 +106,8 @@ pub struct MuseFiles {
     /// The environment variable with the checkpoint; that of the draft model's
     /// has `_DRAFT` behind it.
     model: &'static str,
-    /// `$RUSTPORT_AOT_MULTI/route-<aot>`
-    aot: &'static str,
+    /// Its name in [`kernels`].
+    kernels: &'static str,
     /// Whether the linear layers are Humming's.
     humming: bool,
     /// The tape run without drafts.
@@ -139,7 +121,7 @@ pub struct MuseFiles {
 /// The route with NVFP4 weights.
 pub const MUSE_NVFP4: MuseFiles = MuseFiles {
     model: "RUSTPORT_MODEL_DIR_MUSE",
-    aot: "muse",
+    kernels: "muse",
     humming: true,
     tape: "p8-b5-tape",
     draft_tape: "p8-b7-tape",
@@ -149,7 +131,7 @@ pub const MUSE_NVFP4: MuseFiles = MuseFiles {
 /// The route with fractional INT4 weights.
 pub const MUSE_INT4: MuseFiles = MuseFiles {
     model: "RUSTPORT_MODEL_DIR_MUSE_INT4",
-    aot: "museint4",
+    kernels: "museint4",
     humming: false,
     tape: "p10-tape-text",
     draft_tape: "p10-tape-draft",
@@ -172,12 +154,12 @@ impl MuseFiles {
     }
 
     pub fn triton_aot(&self) -> PathBuf {
-        multi_aot_dir(self.aot).join("triton")
+        kernels(self.kernels).join("triton")
     }
 
     /// The Humming kernels on device `device_index`, if the route has any.
     pub fn humming(&self, device_index: i32) -> vllm_sys::Result<Option<DenseKernels>> {
-        let dir = multi_aot_dir(self.aot).join("humming");
+        let dir = kernels(self.kernels).join("humming");
         self.humming
             .then(|| DenseKernels::open(&dir, device_index, &self.model_dir()))
             .transpose()

@@ -49,7 +49,7 @@ fn i32s(v: &Json) -> Vec<i32> {
 fn runtime(kv_dtype: KvCacheDtype) -> Runtime {
     let triton = match kv_dtype {
         KvCacheDtype::Fp8 => common::triton_aot_dir(),
-        KvCacheDtype::Nvfp4 => common::nvfp4kv_aot_dir().join("triton"),
+        KvCacheDtype::Nvfp4 => common::kernels("nvfp4kv").join("triton"),
     };
     Runtime::new(0, &triton).unwrap()
 }

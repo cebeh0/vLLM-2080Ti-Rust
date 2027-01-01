@@ -24,14 +24,14 @@ use vllm_model::{ops, Runtime};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
 
-/// The routes' kernel sets (`RUSTPORT_AOT_MULTI/route-<name>`) and how many
+/// The routes' kernel sets (`common::kernels`) and how many
 /// requests each serves at a time.
 const ROUTES: [(&str, usize); 6] = [
-    ("1x1M", 1),
-    ("2x524K", 2),
-    ("3x300K", 3),
-    ("4x262K", 4),
-    ("int4", 1),
+    ("fp8kv1x", 1),
+    ("fp8kv2x", 2),
+    ("fp8kv3x", 3),
+    ("fp8kv4x", 4),
+    ("int4align", 1),
     ("nvfp4kv", 1),
 ];
 
@@ -285,7 +285,7 @@ fn drafts_are_verified_as_by_the_reference() {
     let mut compared = BTreeSet::new();
     let mut problems = Vec::new();
     for (route, max_requests) in ROUTES {
-        let rt = Runtime::new(0, &common::multi_aot_dir(route).join("triton")).unwrap();
+        let rt = Runtime::new(0, &common::kernels(route).join("triton")).unwrap();
         let mut report = Report::default();
         let mut count = 0;
         for case in cases {
@@ -295,11 +295,11 @@ fn drafts_are_verified_as_by_the_reference() {
             }
         }
         eprintln!(
-            "route-{route}: {count} cases, {} reference tensors",
+            "{route}: {count} cases, {} reference tensors",
             report.compared.len()
         );
         compared.append(&mut report.compared);
-        problems.extend((report.problems.iter()).map(|p| format!("route-{route}: {p}")));
+        problems.extend((report.problems.iter()).map(|p| format!("{route}: {p}")));
     }
     assert!(
         problems.is_empty(),

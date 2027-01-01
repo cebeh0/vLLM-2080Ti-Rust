@@ -236,7 +236,7 @@ fn int4_weights_match_reference() {
         &common::int4_model_dir(),
         2,
         Reference::Tape("p3-tape-int4"),
-        &common::int4_aot_dir().join("humming"),
+        &common::kernels("int4align").join("humming"),
     );
 }
 
@@ -256,7 +256,7 @@ fn tp4_int4_weights_match_reference() {
         &common::int4_model_dir(),
         4,
         Reference::Golden("tp4-int4"),
-        &common::int4_aot_dir().join("humming"),
+        &common::kernels("int4align").join("humming"),
     );
 }
 

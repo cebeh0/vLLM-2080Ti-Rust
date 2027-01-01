@@ -153,7 +153,7 @@ fn fp8_experts_match_the_reference_golden_data() {
     }
     assert!(problems.is_empty(), "conversion:\n{}", problems.join("\n"));
 
-    let rt = Runtime::new(DEVICE, &common::int4_aot_dir().join("triton")).unwrap();
+    let rt = Runtime::new(DEVICE, &common::kernels("int4align").join("triton")).unwrap();
     let dispatch = HummingDispatch::open(&kernels, &aot).unwrap();
     let unused = || Tensor::empty(&[0], DType::F16, device).unwrap();
     let weights = MoeWeights {

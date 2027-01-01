@@ -538,12 +538,12 @@ fn own_gated_delta_net_is_as_exact_as_the_original() {
     let triton = common::triton_aot_dir();
     let own = triton.with_file_name("own");
     // For one request, for two, three and four.
-    let several = |size| common::multi_aot_dir(size).join("triton");
+    let several = |route| common::kernels(route).join("triton");
     let kernels = [
         triton,
-        several("2x524K"),
-        several("3x300K"),
-        several("4x262K"),
+        several("fp8kv2x"),
+        several("fp8kv3x"),
+        several("fp8kv4x"),
     ];
     let runtimes = kernels.map(|triton| {
         let new = Runtime::new(0, &triton).unwrap();
@@ -860,7 +860,7 @@ fn own_sparse_attention_is_as_exact_as_the_original() {
     let mut worse = Vec::new();
     // The width of the block table goes with the route.
     let [two, three, four] =
-        ["2x524K", "3x300K", "4x262K"].map(|size| common::multi_aot_dir(size).join("triton"));
+        ["fp8kv2x", "fp8kv3x", "fp8kv4x"].map(|route| common::kernels(route).join("triton"));
     for (rows, requests, table_width, triton) in [
         (1, 1, 498, &one),
         (8, 1, 498, &one),
@@ -1060,7 +1060,7 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
     let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
     let one = common::triton_aot_dir();
     let [two, three, four] =
-        ["2x524K", "3x300K", "4x262K"].map(|size| common::multi_aot_dir(size).join("triton"));
+        ["fp8kv2x", "fp8kv3x", "fp8kv4x"].map(|route| common::kernels(route).join("triton"));
     let own = one.with_file_name("own");
     let loader = WeightLoader::new(&ckpt, &config, tp, device).unwrap();
     let cos_sin = loader.rotary_cos_sin().unwrap();

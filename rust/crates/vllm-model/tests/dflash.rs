@@ -330,7 +330,7 @@ fn random_requests(random: &mut Random) -> Vec<Request> {
 #[test]
 fn inputs_kernel_matches_a_model_on_the_host() {
     load_reference_libraries(Path::new(DEFAULT_SITE_PACKAGES)).unwrap();
-    let triton = common::multi_aot_dir("4x262K").join("triton");
+    let triton = common::kernels("fp8kv4x").join("triton");
     let rt = Runtime::new(DEVICE, &triton).unwrap();
     let device = rt.device();
     let inputs = DraftInputs::new(&rt, LIMITS, MASK_TOKEN, BLOCK_SIZE, 1).unwrap();

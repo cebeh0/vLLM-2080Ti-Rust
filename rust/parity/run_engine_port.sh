@@ -9,18 +9,21 @@
 # requests.jsonl, schedule/port.jsonl, with speculative decoding
 # spec/port.jsonl, port.log, compare.log.
 #
-# Usage: run_engine_port.sh <name> <run> [--topk]
-#   --topk  take the run's recorded QSA block selections (deviation A6); every
-#           request must then be equal, not only those within the indexer budget
+# Usage: run_engine_port.sh <name> <run> [--topk|--exact]
+#   --topk   take the run's recorded QSA block selections (deviation A6); every
+#            request must then be equal, not only those within the indexer budget
+#   --exact  every request must be equal without that: for a run of v0.3.9 or
+#            later, which selects in a fixed order
 #
 # The port runs in the mode of the run. A run with speculative decoding (Phase 6)
 # gets the draft model of server.sh.
-# With several requests at a time it can only be equal with --topk or if all of
-# its requests stay within the indexer budget (FINDINGS-PHASE6.md section 3.4).
+# With several requests at a time and a run of v0.3.8 or older it can only be
+# equal with --topk or if all of its requests stay within the indexer budget
+# (FINDINGS-PHASE6.md section 3.4).
 #
 # Muse has no block selections: there every request must be equal.
 #
-# RUSTPORT_AOT_MULTI  the routes' kernels (default $RUSTPORT_BASE/aot)
+# RUSTPORT_SERVER_AOT  the route's kernels (default $RUSTPORT_BASE/kernels/<route>)
 set -euo pipefail
 NAME=$1 RUN=$2 TOPK=${3:-}
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -28,20 +31,15 @@ BASE=${RUSTPORT_BASE:-$HOME/rustport}
 SRC=$BASE/parity/$RUN OUT=$BASE/parity/$NAME
 [[ -f "$SRC/requests.jsonl" ]] || { echo "no run $SRC" >&2; exit 1; }
 [[ ! -e "$OUT" ]] || { echo "run exists: $OUT" >&2; exit 1; }
-[[ -z $TOPK || $TOPK == --topk ]] || { echo "unknown argument $TOPK" >&2; exit 64; }
+[[ -z $TOPK || $TOPK == --topk || $TOPK == --exact ]] || { echo "unknown argument $TOPK" >&2; exit 64; }
+EXACT=${TOPK:+--exact}
+[[ $TOPK != --exact ]] || TOPK=
 ROUTE=$(sed -n 's/^engine route=//p' "$SRC/env.txt")
 case $ROUTE in
-  fp8kv1x) SIZE=1x1M ;;
-  fp8kv2x) SIZE=2x524K ;;
-  fp8kv3x) SIZE=3x300K ;;
-  fp8kv4x) SIZE=4x262K ;;
-  nvfp4kv1x) SIZE=nvfp4kv-1x1M ;;
-  nvfp4kv2x) SIZE=nvfp4kv-2x524K ;;
-  muse | museint4) SIZE=$ROUTE ;;
+  fp8kv[1-4]x | nvfp4kv[12]x | muse | museint4) ;;
   *) echo "no route of an engine run in $SRC/env.txt" >&2; exit 1 ;;
 esac
 MODEL=()
-EXACT=${TOPK:+--exact}
 DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2  # routes.sh
 if [[ $ROUTE == muse* ]]; then
   [[ -z $TOPK ]] || { echo "Muse has no block selections" >&2; exit 64; }
@@ -63,9 +61,8 @@ case ${LAUNCH:=safe draft=0} in
 esac
 MODE=${LAUNCH% draft=*}
 export RUSTPORT_MODEL_DIR_DRAFT=$DRAFT_MODEL
-export RUSTPORT_AOT_MULTI=${RUSTPORT_AOT_MULTI:-$BASE/aot}
-export RUSTPORT_TRITON_AOT=$RUSTPORT_AOT_MULTI/route-$SIZE/triton
-export RUSTPORT_HUMMING_AOT=$RUSTPORT_AOT_MULTI/route-$SIZE/humming
+AOT=${RUSTPORT_SERVER_AOT:-$BASE/kernels/$ROUTE}
+export RUSTPORT_TRITON_AOT=$AOT/triton RUSTPORT_HUMMING_AOT=$AOT/humming
 if systemctl is-active --quiet llama-swap; then echo "llama-swap is active" >&2; exit 2; fi
 # A server that just stopped may take a moment to hand its memory back.
 for try in $(seq 1 30); do

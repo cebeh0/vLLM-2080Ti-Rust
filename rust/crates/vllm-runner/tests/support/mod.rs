@@ -69,7 +69,7 @@ pub const INT4_TAPE: TapeRoute = TapeRoute {
 /// The checkpoint and kernels of `route`.
 pub fn route_files(route: &Route) -> RouteFiles {
     if route.name == INT4.name {
-        let aot = common::int4_aot_dir();
+        let aot = common::kernels("int4align");
         return RouteFiles {
             model_dir: common::int4_model_dir(),
             triton_aot: aot.join("triton"),
@@ -79,13 +79,13 @@ pub fn route_files(route: &Route) -> RouteFiles {
         };
     }
     let multi = [
-        (FP8_KV_4X.name, "4x262K"),
-        (FP8_KV_3X.name, "3x300K"),
-        (FP8_KV_2X.name, "2x524K"),
-        (FP8_KV_1X.name, "1x1M"),
+        (FP8_KV_4X.name, "fp8kv4x"),
+        (FP8_KV_3X.name, "fp8kv3x"),
+        (FP8_KV_2X.name, "fp8kv2x"),
+        (FP8_KV_1X.name, "fp8kv1x"),
     ];
-    if let Some((_, size)) = multi.iter().find(|(name, _)| *name == route.name) {
-        let aot = common::multi_aot_dir(size);
+    if let Some((_, kernels)) = multi.iter().find(|(name, _)| *name == route.name) {
+        let aot = common::kernels(kernels);
         return RouteFiles {
             model_dir: common::model_dir(),
             triton_aot: aot.join("triton"),
@@ -95,7 +95,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
         };
     }
     if route.name == MUSE.name {
-        let aot = common::multi_aot_dir("muse");
+        let aot = common::kernels("muse");
         return RouteFiles {
             model_dir: common::MUSE_NVFP4.model_dir(),
             triton_aot: aot.join("triton"),
@@ -105,7 +105,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
         };
     }
     if route.name == MUSE_INT4.name {
-        let aot = common::multi_aot_dir("museint4");
+        let aot = common::kernels("museint4");
         return RouteFiles {
             model_dir: common::MUSE_INT4.model_dir(),
             triton_aot: aot.join("triton"),
@@ -115,7 +115,7 @@ pub fn route_files(route: &Route) -> RouteFiles {
         };
     }
     if route.name == NVFP4_KV.name {
-        let aot = common::nvfp4kv_aot_dir();
+        let aot = common::kernels("nvfp4kv");
         return RouteFiles {
             model_dir: common::model_dir(),
             triton_aot: aot.join("triton"),
