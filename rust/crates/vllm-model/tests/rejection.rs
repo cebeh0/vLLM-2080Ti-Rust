@@ -4,7 +4,7 @@
 
 //! Speculative decoding's sampler against the reference's own rejection
 //! sampler on the golden data of `rust/parity/rejection_golden.py` (run
-//! `p6-rejection` under `RUSTPORT_PARITY_DIR`): per case and step the drafts
+//! `p11-rejection` under `RUSTPORT_PARITY_DIR`): per case and step the drafts
 //! as verified, the logits they were verified on, the accepted tokens, the
 //! counts and the logprobs of every row must equal the reference's bit for
 //! bit. The cases run on the kernels of every route that can meet their
@@ -47,7 +47,7 @@ impl Golden {
     fn open() -> Self {
         let parity = std::env::var("RUSTPORT_PARITY_DIR")
             .expect("RUSTPORT_PARITY_DIR (run through scripts/cargo-in-reference.sh)");
-        let dir = PathBuf::from(parity).join("p6-rejection");
+        let dir = PathBuf::from(parity).join("p11-rejection");
         let text = std::fs::read_to_string(dir.join("cases.json")).unwrap();
         let index: Json = serde_json::from_str(&text).unwrap();
         let file = SafetensorsFile::open(&dir.join("golden.safetensors")).unwrap();

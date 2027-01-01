@@ -476,12 +476,9 @@ pub fn unified_attention(
     });
     // Scale caches of a quantized cache and their strides.
     args.extend([TritonArg::None; 8]);
-    args.push(int(0)); // KVQuantMode.NONE
-    if !causal {
-        // The kernel of the reference that runs these drafts, v0.3.8,
-        // has two constants more: INT4 K/V in groups of 32 and NVFP4.
-        args.extend([no, no]);
-    }
+    // KVQuantMode.NONE, then the fork's own two since v0.3.8: INT4 K/V in
+    // groups of 32 and NVFP4.
+    args.extend([int(0), no, no]);
     args.extend([
         TritonArg::Float(FP8_RANGE.0),
         TritonArg::Float(FP8_RANGE.1),

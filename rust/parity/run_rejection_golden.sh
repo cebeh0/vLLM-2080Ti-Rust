@@ -8,7 +8,7 @@
 #   $RUSTPORT_BASE/parity/<run>/golden.safetensors
 #   $RUSTPORT_BASE/parity/<run>/cases.json
 #
-# Usage: run_rejection_golden.sh <run-name>      (the Rust test reads p6-rejection)
+# Usage: run_rejection_golden.sh <run-name>      (the Rust test reads p11-rejection)
 # GPU=0 (the default) names the GPU.
 set -euo pipefail
 RUN=$1

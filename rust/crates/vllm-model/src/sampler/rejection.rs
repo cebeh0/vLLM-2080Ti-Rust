@@ -206,12 +206,12 @@ fn rejection_sample(
         &args,
     )?;
 
-    // Which drafts hold. The logsumexps are for draft logits; without them
-    // the next kernel does not read them.
+    // Which drafts hold. The logsumexps, each as its maximum and the rest, are
+    // for draft logits; without them the next kernel does not read them.
     let sampled = empty(&[num_reqs, v.num_spec + 1], DType::I64)?;
     let num_sampled = empty(&[num_reqs], DType::I32)?;
-    let rejected_logsumexp = empty(&[num_reqs], DType::F32)?;
-    let draft_rejected_logsumexp = empty(&[num_reqs], DType::F32)?;
+    let rejected_logsumexp = empty(&[num_reqs, 2], DType::F32)?;
+    let draft_rejected_logsumexp = empty(&[num_reqs, 2], DType::F32)?;
     let args = [
         &with_stride(&sampled)?[..],
         &[
