@@ -40,8 +40,6 @@ use vllm_sys::{library, Arg, DType, Device, Error, Result, Tensor};
 use crate::config::TextConfig;
 use crate::cores::{rows_of_tokens, Core, Cores, GdnCore};
 use crate::drafts::{gather_rows, query_starts, rows_of, tokens_of, DraftStep};
-use crate::humming::DenseDispatch;
-use crate::linear::Linear;
 use crate::ops;
 use crate::own::{self, OwnKernels};
 use crate::pages::Pages;
@@ -656,8 +654,6 @@ pub struct GdnLayer<'w> {
     /// Module path in the reference (`language_model.model.layers.0.linear_attn`).
     name: String,
     w: &'w GdnWeights,
-    in_proj_qkvz: Linear<'w>,
-    out_proj: Linear<'w>,
     dims: GdnDims,
     /// `rms_norm_eps` (`layer_norm_epsilon`).
     eps: f64,
@@ -673,14 +669,7 @@ pub struct GdnLayer<'w> {
 }
 
 impl<'w> GdnLayer<'w> {
-    pub fn new(
-        name: String,
-        config: &TextConfig,
-        tp: TpRank,
-        w: &'w GdnWeights,
-        dense: &'w DenseDispatch,
-        rt: &Runtime,
-    ) -> Result<Self> {
+    pub fn new(name: String, config: &TextConfig, tp: TpRank, w: &'w GdnWeights) -> Result<Self> {
         load_flashqla()?;
         let dims = GdnDims::new(config, tp)?;
         let conv_silu = match config.hidden_act.as_str() {
@@ -710,8 +699,6 @@ impl<'w> GdnLayer<'w> {
             prefill_ops: FLASHQLA_GDN,
             name,
             w,
-            in_proj_qkvz: Linear::new(&w.in_proj_qkvz, Some(dense), rt)?,
-            out_proj: Linear::new(&w.out_proj, Some(dense), rt)?,
             dims,
             eps: config.rms_norm_eps,
             conv_silu,
@@ -805,7 +792,7 @@ impl<'w> GdnLayer<'w> {
             return self.own_partial(rt, own, hidden, state, verify);
         }
         let d = &self.dims;
-        let mixed_qkvz = self.in_proj_qkvz.forward(hidden)?;
+        let mixed_qkvz = ops::linear(hidden, &self.w.in_proj_qkvz)?;
         self.observe(rt, "in_proj_qkvz", &[&mixed_qkvz])?;
         let ba = ops::linear(hidden, &self.w.in_proj_ba)?;
         self.observe(rt, "in_proj_ba", &[&ba])?;
@@ -841,7 +828,7 @@ impl<'w> GdnLayer<'w> {
 
         let normed = self.gated_norm(rt, &core, &z)?;
         self.observe(rt, "norm", &[&normed])?;
-        self.out_proj.forward(&ops::flatten(&normed, -2, -1)?)
+        ops::linear(&ops::flatten(&normed, -2, -1)?, &self.w.out_proj)
     }
 
     /// The kernels of this port, if they are in use and can compute this step:
@@ -868,9 +855,6 @@ impl<'w> GdnLayer<'w> {
         if !rt.new_kernels().gated_delta_net || cores.recorder.is_some() {
             return Ok(None);
         }
-        let (Linear::Half(qkvz), Linear::Half(out)) = (&self.in_proj_qkvz, &self.out_proj) else {
-            return Ok(None);
-        };
         let d = &self.dims;
         let (rows, dim) = (meta.num_tokens, hidden.sizes()?[1]);
         let (value, conv) = (d.value_dim(), d.conv_dim());
@@ -884,11 +868,11 @@ impl<'w> GdnLayer<'w> {
             && self.conv_silu
             && self.gate_activation == "sigmoid"
             && own::is_plain(hidden, &[rows, dim])?
-            && own::is_plain(qkvz, &[conv + value, dim])?
+            && own::is_plain(&self.w.in_proj_qkvz, &[conv + value, dim])?
             && own::is_plain(&self.w.in_proj_ba, &[2 * d.num_v_heads, dim])?
             && own::is_plain(&self.conv_weights()?, &[conv, d.conv_kernel])?
             && own::is_plain(&self.w.norm, &[d.head_v_dim])?
-            && own::is_plain(out, &[dim, value])?
+            && own::is_plain(&self.w.out_proj, &[dim, value])?
             && state.conv.dtype()? == DType::F16
             && state.conv.strides()?[1..] == [1, conv];
         Ok(fits.then_some((own, verify)))
@@ -917,7 +901,7 @@ impl<'w> GdnLayer<'w> {
             GDN_IN_WARPS,
             (d.conv_dim() + value + 2 * heads) / 16,
             &[
-                KernelArg::Tensor(self.w.in_proj_qkvz.half()?),
+                KernelArg::Tensor(&self.w.in_proj_qkvz),
                 KernelArg::Tensor(&self.w.in_proj_ba),
                 KernelArg::Tensor(hidden),
                 KernelArg::Tensor(&self.conv_weights()?),
@@ -957,7 +941,7 @@ impl<'w> GdnLayer<'w> {
             GDN_OUT_WARPS,
             dim / 16,
             &[
-                KernelArg::Tensor(self.w.out_proj.half()?),
+                KernelArg::Tensor(&self.w.out_proj),
                 KernelArg::Tensor(&self.w.norm),
                 KernelArg::Tensor(&core),
                 KernelArg::Tensor(&z),

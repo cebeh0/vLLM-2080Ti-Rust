@@ -28,7 +28,7 @@ use crate::dflash::{SharedLayers, TargetHead};
 use crate::embedding::{vocab_parallel_embedding, VocabShard, DEFAULT_VOCAB_PADDING_SIZE};
 use crate::gdn::{GdnLayer, GdnMetadata, GdnState};
 use crate::hc::{GatedResidual, GatedResidualWeights};
-use crate::humming::HummingDispatch;
+use crate::humming::MoeDispatch;
 use crate::moe::MoeBlock;
 use crate::ngram::{NgramEmbedding, NgramRows, NgramTable};
 use crate::ops;
@@ -404,7 +404,7 @@ impl<'w, 'c> TextModel<'w, 'c> {
         tp: TpRank,
         weights: &'w ModelWeights,
         ckpt: &'c Checkpoint,
-        dispatch: &'w HummingDispatch,
+        dispatch: &'w MoeDispatch,
         rt: &Runtime,
     ) -> Result<Self> {
         if weights.layers.len() != config.layer_types.len() {
@@ -434,8 +434,6 @@ impl<'w, 'c> TextModel<'w, 'c> {
                     config,
                     tp,
                     gdn,
-                    &dispatch.dense,
-                    rt,
                 )?),
                 MixerWeights::Qsa(qsa) => {
                     let cos_sin = weights.rotary_cos_sin.as_ref().ok_or_else(|| {
@@ -447,8 +445,6 @@ impl<'w, 'c> TextModel<'w, 'c> {
                         tp,
                         qsa,
                         cos_sin,
-                        &dispatch.dense,
-                        rt,
                     )?)
                 }
             };
@@ -467,7 +463,7 @@ impl<'w, 'c> TextModel<'w, 'c> {
                 }
                 None => (None, None),
             };
-            let moe = MoeBlock::new(format!("{name}.mlp"), config, tp, &w.mlp, &dispatch.moe, rt)?;
+            let moe = MoeBlock::new(format!("{name}.mlp"), config, tp, &w.mlp, dispatch, rt)?;
             let attn_hc = hc(format!("{name}.attn_hyper_connection"), &w.attn_hc, true)?;
             let mlp_hc = hc(format!("{name}.mlp_hyper_connection"), &w.mlp_hc, true)?;
             layers.push(DecoderLayer::new(name, attn_hc, mlp_hc, ple, mixer, moe));

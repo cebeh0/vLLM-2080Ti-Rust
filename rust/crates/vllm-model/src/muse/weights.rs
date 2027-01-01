@@ -258,8 +258,9 @@ impl<'a> MuseWeightLoader<'a> {
         device: Device,
         repack: Option<&'a WeightRepack>,
     ) -> Result<Self> {
-        let src = Source::new(ckpt, tp, device)?;
-        let repack = if src.quant == WeightQuant::FractionalInt4 {
+        let src = Source { ckpt, tp, device };
+        let quant = WeightQuant::from_checkpoint(ckpt.dir())?;
+        let repack = if quant == WeightQuant::FractionalInt4 {
             None
         } else {
             check_quantization(ckpt.dir(), config.num_hidden_layers)?;

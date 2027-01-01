@@ -17,7 +17,6 @@ use crate::humming::WeightRepack;
 use crate::linear::LinearWeight;
 use crate::nvfp4;
 use crate::ops;
-use crate::quant::WeightQuant;
 use crate::w4a8;
 use crate::weights::{push_linear, rotary_cos_sin_cache, Source, TpRank};
 
@@ -268,12 +267,7 @@ impl DraftWeights {
         let aux = i64::try_from(config.target_layer_ids.len())
             .map_err(|_| Error::new("too many target layers"))?;
         let mut loader = Loader {
-            src: Source {
-                ckpt,
-                tp,
-                device,
-                quant: WeightQuant::ModelOptNvfp4,
-            },
+            src: Source { ckpt, tp, device },
             format,
             read: Vec::new(),
         };

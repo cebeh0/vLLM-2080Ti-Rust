@@ -20,9 +20,7 @@ use vllm_model::rope::RopeBuffer;
 use vllm_model::step_buffer::{StepBuffer, StepSignature};
 use vllm_model::{ModelConfig, TpRank};
 use vllm_runner::kv_cache::{DraftKv, GroupRole, KvLayout, KvSettings, SpecKv};
-use vllm_runner::route::{
-    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, NVFP4_KV_1X,
-};
+use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV_1X};
 use vllm_runner::step_metadata::{full_graph_requests, DraftTables, MetadataBuffers, StepRequest};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{DType, Device, Result, Tensor};
@@ -30,14 +28,7 @@ use vllm_sys::{DType, Device, Result, Tensor};
 const NUM_SPEC: i64 = 7;
 const MAX_NUM_TOKENS: i64 = 4096;
 const HIDDEN: i64 = 16;
-const ROUTES: [Route; 6] = [
-    FP8_KV_1X,
-    FP8_KV_2X,
-    FP8_KV_3X,
-    FP8_KV_4X,
-    INT4_ALIGN,
-    NVFP4_KV_1X,
-];
+const ROUTES: [Route; 5] = [FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, NVFP4_KV_1X];
 
 fn layout(config: &ModelConfig, route: &Route) -> KvLayout {
     let settings = KvSettings {

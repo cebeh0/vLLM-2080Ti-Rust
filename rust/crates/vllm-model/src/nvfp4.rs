@@ -135,7 +135,7 @@ fn to_humming(
         scale: src.raw(&HostTensor {
             dtype: DType::F8E4M3,
             shape: vec![k / GROUP, n],
-            bytes: permute_group_scales(&scale.bytes, 1, n, k / GROUP, 1)?,
+            bytes: permute_group_scales(&scale.bytes, 1, n, k / GROUP)?,
         })?,
         scale_2: src.raw(&HostTensor {
             dtype: DType::F32,

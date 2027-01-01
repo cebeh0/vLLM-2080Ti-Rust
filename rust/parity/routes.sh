@@ -6,20 +6,6 @@
 # kernels-aot/capture/capture.sh (not run). RUSTPORT_ROUTE picks one:
 #   fp8kv    2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-1x1M-text-image
 #            (the default; Phase 2)
-#   int4     2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image
-#            (Phase 3, building block 10), INT4 W4A16 weights. The model
-#            folder Qwen4-35B-A3B-W4A16-AutoRound-parity holds hard links to
-#            the downloaded weights and JSON files and the tokenizer and
-#            processor code of the NVFP4 checkpoint (byte-identical), so no
-#            code from the download runs; it leaves out scripts/, vllm-patch/
-#            and launch.sh. The parity reference runs with GPU_UTIL=0.95, the
-#            value of the 2x2080Ti profiles of this model (all with 4,096-token
-#            chunks), instead of the profile's 0.9685 (sized for 2 x T10
-#            16 GiB in mode fast): at 0.9685 the reference runs out of device
-#            memory on 2 x 2080 Ti in this mode at its first prefill of 3,000
-#            to 4,063 tokens of ordinary text (kernel capture c6-int4, with
-#            and without expandable segments; the memory profile reserves
-#            0.4 GiB of activations). GPU_UTIL sets only the KV cache size.
 #   fp8kv2x  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-2x524K-text-image
 #   fp8kv3x  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-3x300K-text-image
 #   fp8kv4x  2x2080Ti/qwen4-35b-a3b/nvfp4/dflash2-fp8kv-4x262K-text-image
@@ -30,8 +16,6 @@
 #   fp8kv1x  the profile of fp8kv with prefix caching as the launcher sets it
 #            (Phase 5, building block 11): what a server on this profile runs.
 #            fp8kv itself stays without it, so its goldens stay reproducible.
-#   int4align
-#            int4 with prefix caching as the launcher sets it, likewise.
 #   nvfp4kv1x  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image
 #   nvfp4kv2x  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image
 #            The profiles with NVFP4 KV for 2 x 22 GB, which came with v0.3.8.
@@ -54,9 +38,9 @@
 #            INT4 weights and their draft model. The original has INT4 profiles
 #            for 2 x 16 GB, and since v0.3.9 one for 2 x 22 GB with INT4 KV.
 #
-# Prefix caching: the routes of Phases 2 to 4 run their parity reference
-# without it (--set DISABLE_PREFIX_CACHING=1, PARITY_PREFIX_SETS), so their
-# goldens stay reproducible; the routes of Phase 5 leave it to the launcher.
+# Prefix caching: fp8kv, the route of Phases 2 to 4, runs its parity reference
+# without it (--set DISABLE_PREFIX_CACHING=1, PARITY_PREFIX_SETS), so its
+# goldens stay reproducible; the others leave it to the launcher.
 #
 # RUSTPORT_REF_RELEASE names the release of the reference: 0.3.10 (default), 0.3.8
 # or 0.3.5-post8, the last not for Muse. Since v0.3.9
@@ -128,12 +112,6 @@ select_route() {
         install -D -m 0644 "$(dirname "${BASH_SOURCE[0]}")/../../profiles/$own" "$fork/profiles/$PROFILE" || return 1
       fi
       ;;
-    int4 | int4align)
-      [[ $ROUTE == int4 ]] || PARITY_PREFIX_SETS=()
-      MODEL=$BASE/models/Qwen4-35B-A3B-W4A16-AutoRound-parity
-      PROFILE=2xT10/qwen4-35b-a3b/int4/dflash2-fp8kv-1x420K-text-image.env
-      PARITY_SETS=(--set GPU_UTIL=0.95)
-      ;;
     muse | museint4)
       MODEL=/opt/ki-server/models/Muse-Glimmer-1.5-30B-NVFP4-Uncensored
       PROFILE=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image.env
@@ -159,10 +137,7 @@ select_route() {
   esac
   if [[ $RELEASE != 0.3.5-post8 && $PROFILE == 2x* ]]; then
     # Since v0.3.8 the profiles are sorted by model.
-    local cards=2x22G weights=nvfp4_w4a16
-    [[ $PROFILE != 2xT10/* ]] || cards=2x16G
-    [[ $PROFILE != */int4/* ]] || weights=int4_w4a16
-    PROFILE=qwen4-35b-a3b/$weights/$cards/tp2/${PROFILE##*/}
+    PROFILE=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/${PROFILE##*/}
   fi
   SERVED=$(basename "$MODEL")
   MAX_MODEL_LEN=$(sed -n 's/^MAX_MODEL_LEN=//p' "$fork/profiles/$PROFILE")

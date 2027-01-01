@@ -26,7 +26,7 @@ IMAGE_ARGS+=(--limit-mm-per-prompt "{\"image\":$IMAGE_LIMIT,\"video\":0,\"audio\
 # What image/kernels.sh writes.
 aot_dir() {
   case $ROUTE in
-    fp8kv[1-4]x | int4align | nvfp4kv[12]x | muse | museint4) echo "$BASE/kernels/$ROUTE" ;;
+    fp8kv[1-4]x | nvfp4kv[12]x | muse | museint4) echo "$BASE/kernels/$ROUTE" ;;
     *) echo "rustport-server has no route $ROUTE" >&2; return 1 ;;
   esac
 }

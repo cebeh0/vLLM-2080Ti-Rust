@@ -27,7 +27,6 @@ routes=(
     fp8kv4x=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image
     nvfp4kv1x=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image
     nvfp4kv2x=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image
-    int4align=qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image
     muse=muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
     museint4=muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 )

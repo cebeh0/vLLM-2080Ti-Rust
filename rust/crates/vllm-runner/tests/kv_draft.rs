@@ -29,7 +29,7 @@ use vllm_runner::kv_cache::{
     DraftKv, GroupRole, KvLayout, KvPlan, KvSettings, MixerPlacement, SpecKv,
 };
 use vllm_runner::route::{
-    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, NVFP4_KV_1X, NVFP4_KV_2X,
+    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, MUSE, NVFP4_KV_1X, NVFP4_KV_2X,
 };
 
 use support::NVFP4_KV_208K;
@@ -43,7 +43,13 @@ const ROUTES: [(&str, Route); 10] = [
     ("3x300K", FP8_KV_3X),
     ("2x524K", FP8_KV_2X),
     ("1x1M", FP8_KV_1X),
-    ("1x420K-int4", INT4_ALIGN),
+    (
+        "1x420K-int4",
+        Route {
+            max_model_len: 420_000,
+            ..FP8_KV_1X
+        },
+    ),
     ("1x208K-nvfp4kv", NVFP4_KV_208K),
     ("2x208K-nvfp4kv", NVFP4_KV_208K),
     ("1x1M-batch9216", FP8_KV_1X),

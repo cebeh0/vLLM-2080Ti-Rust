@@ -29,8 +29,8 @@
 //!   loaded, but does not run.
 //!
 //! Qwen4's draft model computes the same on every route: the recordings also run
-//! with the kernels and the KV layout of the routes fp8kv2x, fp8kv3x and
-//! int4align, and must give the same bits.
+//! with the kernels and the KV layout of the routes fp8kv2x and fp8kv3x, and
+//! must give the same bits.
 
 #[path = "../../vllm-model/tests/common/mod.rs"]
 mod common;
@@ -39,7 +39,7 @@ mod support;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::rc::Rc;
 
 use vllm_loader::Checkpoint;
@@ -52,9 +52,7 @@ use vllm_model::muse::{MuseModel, MuseWeights};
 use vllm_model::weights::WeightLoader;
 use vllm_model::{ops, ModelConfig, ModelFamily, Runtime, TpRank};
 use vllm_runner::kv_cache::{DraftKv, KvCache, KvLayout, KvPlan, KvSettings, SpecKv};
-use vllm_runner::route::{
-    Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4_ALIGN, MUSE, MUSE_INT4,
-};
+use vllm_runner::route::{Route, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, MUSE, MUSE_INT4};
 use vllm_sys::dist::{run_ranks, test_args, ProcessGroup, TpCommunicator};
 use vllm_sys::library::{load_reference_libraries, load_sm75_muse, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, Device, Result, Tensor};
@@ -173,23 +171,6 @@ fn draft_model_runs_with_the_kernels_of_3x300k() {
     replay("draft_model_runs_with_the_kernels_of_3x300k", run);
 }
 
-#[test]
-fn draft_model_runs_with_the_kernels_of_int4() {
-    let run = DraftTape {
-        route: INT4_ALIGN,
-        ..ALONE
-    };
-    replay("draft_model_runs_with_the_kernels_of_int4", run);
-}
-
-/// The precompiled Triton kernels of the run's route, those with DFlash2.
-fn triton_dir(route: &Route) -> PathBuf {
-    match route.name == INT4_ALIGN.name {
-        true => common::kernels("int4align").join("triton"),
-        false => route_files(route).triton_aot,
-    }
-}
-
 /// The recorded steps with a sampling, in order: the draft model ran after
 /// each.
 fn recorded_steps(tape: &str, scenario: &str, rank: usize) -> Vec<usize> {
@@ -227,7 +208,7 @@ fn with_draft_model<R>(
     let device = Device::Cuda(device_index);
     let comm = TpCommunicator::new(group, &DEVICES)?;
     let tp = TpRank::new(rank, WORLD)?;
-    let rt = Runtime::new(device_index, &triton_dir(&run.route))?;
+    let rt = Runtime::new(device_index, &route_files(&run.route).triton_aot)?;
     let muse = if run.route.name == MUSE_INT4.name {
         common::MUSE_INT4
     } else {

@@ -20,9 +20,7 @@ use vllm_loader::Checkpoint;
 use vllm_model::dflash::{
     DraftConfig, DraftLimits, DraftModel, DraftShared, DraftWeights, TargetHead,
 };
-use vllm_model::humming::{
-    DenseDispatch, DenseKernels, HummingDispatch, HummingKernels, WeightRepack,
-};
+use vllm_model::humming::{DenseDispatch, DenseKernels, HummingKernels, MoeDispatch, WeightRepack};
 use vllm_model::model::TextModel;
 use vllm_model::muse::{
     MuseConfig, MuseModel, MuseVisionConfig, MuseVisionEncoder, MuseVisionWeights, MuseWeights,
@@ -367,7 +365,7 @@ impl RankSetup<'_> {
         let new_kernels = self.files.new_kernels.of(ModelFamily::Qwen4);
         let rt = Runtime::new(place.device_index, &self.files.triton_aot)?
             .with_new_kernels(new_kernels, &self.files.own_kernels())?;
-        let dispatch = HummingDispatch::open(&kernels, &self.files.humming_aot)?;
+        let dispatch = MoeDispatch::open(&kernels, &self.files.humming_aot)?;
         let aux_layers = self.aux_layers();
         let mut model = TextModel::new(config, tp, &weights, self.ckpt, &dispatch, &rt)?
             .with_aux_layers(&aux_layers)?;
@@ -420,7 +418,7 @@ impl RankSetup<'_> {
                 }
                 None
             }
-            _ => Some(DenseKernels::open(
+            WeightQuant::ModelOptNvfp4 => Some(DenseKernels::open(
                 &self.files.humming_aot,
                 place.device_index,
             )?),

@@ -65,7 +65,7 @@ const MUSE: Route = Route {
     ..FP8_KV_1X
 };
 
-pub const ROUTES: [Route; 9] = [
+pub const ROUTES: [Route; 8] = [
     FP8_KV_1X,
     Route {
         name: "fp8kv2x",
@@ -98,14 +98,6 @@ pub const ROUTES: [Route; 9] = [
         max_num_seqs: 2,
         ..NVFP4_KV_1X
     },
-    Route {
-        name: "int4align",
-        profile: "qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image.env",
-        model_variant: "w4a16",
-        quantization: "compressed-tensors",
-        max_model_len: 420_000,
-        ..FP8_KV_1X
-    },
     MUSE,
     Route {
         name: "museint4",
@@ -135,13 +127,7 @@ impl Route {
         ]
     }
 
-    /// The reference's own scales are used for its FP8 KV cache. Not with the
-    /// profile for 2 x T10, which stays as it was compared.
-    pub fn has_kv_scales(&self) -> bool {
-        self.takes_kv_scales() && self.quantization == "modelopt_mixed"
-    }
-
-    /// Scales for its FP8 KV cache can be given.
+    /// Its FP8 KV cache takes scales: given ones or the reference's own.
     pub fn takes_kv_scales(&self) -> bool {
         self.family == Family::Qwen4 && self.kv_cache_dtype == "fp8"
     }

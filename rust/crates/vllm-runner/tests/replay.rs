@@ -11,12 +11,8 @@
 //!
 //! The test runs a tape run's first three prompts, in the run's order, on
 //! fresh pools, for the FP8-KV route (`p2-tape`). Each was recorded from its
-//! first step. Not for the
-//! INT4 route: its reference differs from itself already below the budget
-//! (the routed experts, `tests/modules.rs`), which the recorded selections
-//! do not fix.
-//! very-long-64k was recorded only from its last chunks, so it cannot be
-//! replayed.
+//! first step. very-long-64k was recorded only from its last chunks, so it
+//! cannot be replayed.
 
 #[path = "../../vllm-model/tests/common/mod.rs"]
 mod common;

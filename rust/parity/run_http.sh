@@ -41,7 +41,7 @@
 #             runtime image (launched.sh). RUSTPORT_KV_BLOCKS has no effect: the
 #             KV cache is as large as the profile makes it.
 #
-# RUSTPORT_ROUTE      a route of routes.sh: fp8kv1x to fp8kv4x, int4align,
+# RUSTPORT_ROUTE      a route of routes.sh: fp8kv1x to fp8kv4x,
 #                     nvfp4kv1x, nvfp4kv2x, muse, museint4
 # RUSTPORT_KV_BLOCKS  the KV cache's block count on both sides (decision 5 of
 #                     PLAN-PHASE5.md), default 550, with drafts 510 on fp8kv1x

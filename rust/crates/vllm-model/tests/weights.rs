@@ -7,13 +7,10 @@
 //! shape, strides, dtype and the SHA-256 of its bytes.
 //!
 //! Not compared: aliases (the manifest marks a second name for storage it
-//! already listed), the routed experts' input scales, which
-//! `ModelOptNvFp4FusedMoE` retires on the Humming backend, and the
-//! `weight_shape` buffers of the INT4 checkpoint's layers
-//! (compressed-tensors' shape record; the forward reads none of them).
+//! already listed) and the routed experts' input scales, which
+//! `ModelOptNvFp4FusedMoE` retires on the Humming backend.
 //!
-//! Qwen4: the NVFP4 checkpoint against the tape run `p2-tape`, the INT4 W4A16
-//! checkpoint against `p3-tape-int4`.
+//! Qwen4: the NVFP4 checkpoint against the tape run `p2-tape`.
 //!
 //! Muse Glimmer: its NVFP4 checkpoint against the tape run `p8-b5-tape` of
 //! v0.3.8, its draft model's against `p8-b7-tape`; the two INT4 ones against
@@ -38,11 +35,9 @@ use vllm_sys::{cuda, DType, Device, Tensor};
 
 use common::MuseFiles;
 
-const RETIRED: [&str; 4] = [
+const RETIRED: [&str; 2] = [
     ".routed_experts.w13_input_scale",
     ".routed_experts.w2_input_scale",
-    ".weight_shape",
-    "_weight_shape",
 ];
 
 fn torch_dtype(dtype: DType) -> &'static str {
@@ -66,15 +61,9 @@ fn sha256_hex(t: &Tensor) -> String {
         .collect()
 }
 
-fn check_rank(
-    ckpt: &Checkpoint,
-    config: &TextConfig,
-    rank: usize,
-    tape: &str,
-    humming_aot: &Path,
-) -> Vec<String> {
-    let manifest = common::weight_manifest_of(tape, rank);
-    let kernels = HummingKernels::open(humming_aot).unwrap();
+fn check_rank(ckpt: &Checkpoint, config: &TextConfig, rank: usize) -> Vec<String> {
+    let manifest = common::weight_manifest_of(common::P2_TAPE, rank);
+    let kernels = HummingKernels::open(&common::humming_aot_dir()).unwrap();
     let repack = WeightRepack::load(&kernels, rank as i32).unwrap();
     let started = Instant::now();
     let tp = TpRank::new(rank, GPUS).unwrap();
@@ -198,35 +187,19 @@ fn compare(
     problems
 }
 
-#[test]
-fn weights_match_reference() {
-    weights_match(
-        &common::model_dir(),
-        common::P2_TAPE,
-        &common::humming_aot_dir(),
-    );
-}
-
-#[test]
-fn int4_weights_match_reference() {
-    weights_match(
-        &common::int4_model_dir(),
-        "p3-tape-int4",
-        &common::kernels("int4align").join("humming"),
-    );
-}
-
 /// The ranks, one per GPU.
 const GPUS: usize = 2;
 
-fn weights_match(dir: &Path, tape: &str, humming_aot: &Path) {
-    let ckpt = Checkpoint::open(dir).unwrap();
-    let config = TextConfig::from_checkpoint(dir).unwrap();
+#[test]
+fn weights_match_reference() {
+    let dir = common::model_dir();
+    let ckpt = Checkpoint::open(&dir).unwrap();
+    let config = TextConfig::from_checkpoint(&dir).unwrap();
     let problems: Vec<String> = std::thread::scope(|s| {
         let ranks: Vec<_> = (0..GPUS)
             .map(|rank| {
                 let (ckpt, config) = (&ckpt, &config);
-                s.spawn(move || check_rank(ckpt, config, rank, tape, humming_aot))
+                s.spawn(move || check_rank(ckpt, config, rank))
             })
             .collect();
         ranks.into_iter().flat_map(|r| r.join().unwrap()).collect()

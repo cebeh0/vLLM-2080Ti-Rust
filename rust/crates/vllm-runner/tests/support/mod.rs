@@ -24,7 +24,7 @@ use vllm_model::{ops, NewKernels};
 use vllm_runner::kv_cache::KvPlan;
 use vllm_runner::rank::RouteFiles;
 use vllm_runner::route::{
-    Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, INT4, MUSE, MUSE_INT4, NVFP4_KV_1X,
+    Route, FP8_KV, FP8_KV_1X, FP8_KV_2X, FP8_KV_3X, FP8_KV_4X, MUSE, MUSE_INT4, NVFP4_KV_1X,
 };
 
 use vllm_sys::{DType, Error, Result, Tensor};
@@ -76,24 +76,8 @@ pub const TAPED_NVFP4_KV: Route = Route {
     ..NVFP4_KV_208K
 };
 
-/// `RUSTPORT_ROUTE=int4 run_tape.sh p3-tape-int4` (Phase 3, block 10).
-pub const INT4_TAPE: TapeRoute = TapeRoute {
-    route: INT4,
-    tape: "p3-tape-int4",
-};
-
 /// The checkpoint and kernels of `route`.
 pub fn route_files(route: &Route) -> RouteFiles {
-    if route.name == INT4.name {
-        let aot = common::kernels("int4align");
-        return RouteFiles {
-            model_dir: common::int4_model_dir(),
-            triton_aot: aot.join("triton"),
-            humming_aot: aot.join("humming"),
-            new_kernels: NewKernels::NONE,
-            kv_scales: None,
-        };
-    }
     let multi = [
         (FP8_KV_4X.name, "fp8kv4x"),
         (FP8_KV_3X.name, "fp8kv3x"),

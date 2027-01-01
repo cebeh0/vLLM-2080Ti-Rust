@@ -504,7 +504,7 @@ impl MuseVisionWeights {
     ) -> Result<Self> {
         let c = config;
         let loader = Loader {
-            src: Source::new(ckpt, tp, device)?,
+            src: Source { ckpt, tp, device },
         };
         let half = |name: &str, shape: [i64; 2]| loader.plain(name, &shape, PARAM_DTYPE);
         let (hidden, projector) = (c.hidden_size, c.projector_hidden_size);

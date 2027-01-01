@@ -18,8 +18,7 @@ splits: 1/35 for three runs against four.
 Usage: permutation.py --port FILE.jsonl [FILE.jsonl ...]
                       --reference FILE.jsonl [FILE.jsonl ...] [--above 2048]
   --above    only prompts with more tokens of context than this (default 2048,
-             the QSA indexer budget; 0 for INT4, which repeats itself at no
-             length)
+             the QSA indexer budget)
   --answers  the files hold single answers (http_answers.py,
              http_image_answers.py): the distance is 1 if http_compare.py calls
              two answers different, else 0

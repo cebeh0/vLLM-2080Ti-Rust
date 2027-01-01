@@ -410,8 +410,8 @@ choose_model() {
     if [[ $route == museint4 ]]; then
         list=museint4 draft_list=museint4-draft name="Muse Glimmer 1.5 30B with INT4 weights"
     fi
-    # As in vllm-launcher/src/routes.rs. Those that do not start on these cards
-    # or need another checkpoint are for rust/image/kernels.sh.
+    # As in vllm-launcher/src/routes.rs, without fp8kv4x, which does not start
+    # on these cards: rust/image/kernels.sh builds its kernels.
     case $model:$route in
         qwen4:fp8kv1x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image ;;
         qwen4:fp8kv2x) profile=qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-2x524K-text-image ;;

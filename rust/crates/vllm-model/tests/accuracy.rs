@@ -22,7 +22,7 @@ use vllm_model::dflash::{
 use vllm_model::drafts::DraftStep;
 use vllm_model::gdn::{GdnDims, GdnLayer, GdnMetadata, GdnRequest, GdnState};
 use vllm_model::hc::{grouped_gemma_rmsnorm, hc_silu, GatedResidual, GatedResidualWeights, Mixed};
-use vllm_model::humming::{HummingDispatch, HummingKernels, WeightRepack};
+use vllm_model::humming::{HummingKernels, MoeDispatch, WeightRepack};
 use vllm_model::model::TEXT_MODEL;
 use vllm_model::moe::{MoeBlock, Routing};
 use vllm_model::pages::Pages;
@@ -243,7 +243,7 @@ fn own_kernels_of_qwen4_are_as_exact_as_the_original() {
     let humming = common::humming_aot_dir();
     let kernels = HummingKernels::open(&humming).unwrap();
     let repack = WeightRepack::load(&kernels, 0).unwrap();
-    let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
+    let dispatch = MoeDispatch::open(&kernels, &humming).unwrap();
     let triton = common::triton_aot_dir();
     let original = Runtime::new(0, &triton).unwrap();
     let new = Runtime::new(0, &triton).unwrap();
@@ -282,14 +282,7 @@ fn own_kernels_of_qwen4_are_as_exact_as_the_original() {
         };
         let attention = mixer("attn_hyper_connection", &w.attn_hc);
         let mlp = mixer("mlp_hyper_connection", &w.mlp_hc);
-        let moe = MoeBlock::new(
-            "mlp".to_owned(),
-            &config,
-            tp,
-            &w.mlp,
-            &dispatch.moe,
-            &original,
-        );
+        let moe = MoeBlock::new("mlp".to_owned(), &config, tp, &w.mlp, &dispatch, &original);
         let moe = moe.unwrap();
         for rows in ROWS {
             let [state, block, logits] =
@@ -386,7 +379,7 @@ fn routing_of_padding_and_of_equal_experts() {
     let humming = common::humming_aot_dir();
     let kernels = HummingKernels::open(&humming).unwrap();
     let repack = WeightRepack::load(&kernels, 0).unwrap();
-    let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
+    let dispatch = MoeDispatch::open(&kernels, &humming).unwrap();
     let triton = common::triton_aot_dir();
     let original = Runtime::new(0, &triton).unwrap();
     let new = Runtime::new(0, &triton).unwrap();
@@ -404,7 +397,7 @@ fn routing_of_padding_and_of_equal_experts() {
     (0..experts).for_each(|e| gate[e * hidden + e / 3] = f16::ONE);
     let sizes = [experts as i64, hidden as i64];
     w.gate = Tensor::from_slice(&gate, &sizes, device).unwrap();
-    let moe = MoeBlock::new("mlp".to_owned(), &config, tp, &w, &dispatch.moe, &original).unwrap();
+    let moe = MoeBlock::new("mlp".to_owned(), &config, tp, &w, &dispatch, &original).unwrap();
     for rows in [1, 8, 9, 16, 17, 24, 25, 32] {
         let x = Normal(rows).values(rows as i64 * config.hidden_size);
         let x = Tensor::from_slice(&x, &[rows as i64, config.hidden_size], device).unwrap();
@@ -445,10 +438,7 @@ struct Verify<'a> {
 fn exact_gdn(w: &GdnWeights, d: &GdnDims, eps: f64, step: &Verify<'_>) -> [Tensor; 2] {
     let values = |t: &Tensor| exact(&ops::contiguous(t).unwrap()).to_vec::<f64>().unwrap();
     let product = |w: &Tensor| values(&ops::linear(&exact(step.x), &exact(w)).unwrap());
-    let (qkvz, ba) = (
-        product(w.in_proj_qkvz.half().unwrap()),
-        product(&w.in_proj_ba),
-    );
+    let (qkvz, ba) = (product(&w.in_proj_qkvz), product(&w.in_proj_ba));
     let filter = values(&w.conv1d);
     let (a_log, dt_bias, norm) = (values(&w.a_log), values(&w.dt_bias), values(&w.norm));
     let sigmoid = |x: f64| 1.0 / (1.0 + (-x).exp());
@@ -514,7 +504,7 @@ fn exact_gdn(w: &GdnWeights, d: &GdnDims, eps: f64, step: &Verify<'_>) -> [Tenso
     let normed = Tensor::from_slice(&normed, &[tokens, d.value_dim()], device).unwrap();
     let states_sizes = [tokens, d.num_v_heads, d.head_v_dim, d.head_k_dim];
     [
-        ops::linear(&normed, &exact(w.out_proj.half().unwrap())).unwrap(),
+        ops::linear(&normed, &exact(&w.out_proj)).unwrap(),
         Tensor::from_slice(&states, &states_sizes, device).unwrap(),
     ]
 }
@@ -534,7 +524,6 @@ fn own_gated_delta_net_is_as_exact_as_the_original() {
     let humming = common::humming_aot_dir();
     let kernels = HummingKernels::open(&humming).unwrap();
     let repack = WeightRepack::load(&kernels, 0).unwrap();
-    let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
     let triton = common::triton_aot_dir();
     let own = triton.with_file_name("own");
     // For one request, for two, three and four.
@@ -566,14 +555,7 @@ fn own_gated_delta_net_is_as_exact_as_the_original() {
         let MixerWeights::Gdn(gdn) = &w.mixer else {
             panic!("layer {l} is no gated delta net")
         };
-        let layer = GdnLayer::new(
-            "gdn".to_owned(),
-            &config,
-            tp,
-            gdn,
-            &dispatch.dense,
-            original,
-        );
+        let layer = GdnLayer::new("gdn".to_owned(), &config, tp, gdn);
         let layer = layer.unwrap();
         // The layer's input at this place of a real text, 28 tokens.
         let [state, block, logits] = left_by(&dumps, l - 1, &w.attn_hc.down);
@@ -1057,7 +1039,6 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
     let humming = common::humming_aot_dir();
     let kernels = HummingKernels::open(&humming).unwrap();
     let repack = WeightRepack::load(&kernels, 0).unwrap();
-    let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
     let one = common::triton_aot_dir();
     let [two, three, four] =
         ["fp8kv2x", "fp8kv3x", "fp8kv4x"].map(|route| common::kernels(route).join("triton"));
@@ -1105,16 +1086,12 @@ fn own_rows_of_the_sparse_attention_are_as_exact_as_the_original() {
             });
             let original = &runtimes[0];
             let name = "qsa".to_owned();
-            let layer =
-                QsaLayer::new(name, &config, tp, qsa, &cos_sin, &dispatch.dense, original).unwrap();
+            let layer = QsaLayer::new(name, &config, tp, qsa, &cos_sin).unwrap();
             let x = mixer
                 .combine_and_mix(original, &state, &block, Some(&logits))
                 .unwrap()
                 .block_input;
-            let vllm_model::linear::LinearWeight::Half(qkv_proj) = &qsa.qkv_proj else {
-                panic!("layer {l}: the projection is quantized")
-            };
-            let qkv = ops::linear(&x, qkv_proj).unwrap();
+            let qkv = ops::linear(&x, &qsa.qkv_proj).unwrap();
             let count = (1 + DRAFTS) * requests;
             // An image's tokens differ in their three positions.
             let position = |place: i64| [place, place + 2, place / 2];

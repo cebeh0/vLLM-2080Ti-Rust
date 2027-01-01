@@ -20,7 +20,7 @@ use std::rc::Rc;
 
 use vllm_loader::Checkpoint;
 use vllm_model::gdn::{GdnDims, GdnMetadata, GdnRequest, GdnState};
-use vllm_model::humming::{HummingDispatch, HummingKernels, WeightRepack};
+use vllm_model::humming::{HummingKernels, MoeDispatch, WeightRepack};
 use vllm_model::model::{
     LayerCache, MixerCache, ModelStep, StepTokens, TextModel, LOGITS_PROCESSOR, TEXT_MODEL,
 };
@@ -155,7 +155,7 @@ fn run_rank(group: &ProcessGroup, ckpt: &Checkpoint, config: &TextConfig) -> Ran
     let repack = WeightRepack::load(&kernels, device_index).unwrap();
     let weights = ModelWeights::load(ckpt, config, tp, device, &repack).unwrap();
     let rt = Runtime::new(device_index, &common::triton_aot_dir()).unwrap();
-    let dispatch = HummingDispatch::open(&kernels, &common::humming_aot_dir()).unwrap();
+    let dispatch = MoeDispatch::open(&kernels, &common::humming_aot_dir()).unwrap();
     let model = TextModel::new(config, tp, &weights, ckpt, &dispatch, &rt).unwrap();
     assert_eq!(model.layers().len(), 40);
 

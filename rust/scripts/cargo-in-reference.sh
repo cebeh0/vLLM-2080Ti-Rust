@@ -43,10 +43,6 @@
 #                       DFlash2 draft checkpoint, mounted read-only at the same
 #                       path and passed on (default: Qwen4-35B-A3B-Dflash2 on
 #                       the ki-rig host)
-#   RUSTPORT_MODEL_DIR_INT4
-#                       INT4 W4A16 checkpoint of the INT4 route, mounted
-#                       read-only at the same path and passed on (default
-#                       ~/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound)
 #   RUSTPORT_MODEL_DIR_MUSE
 #                       Muse Glimmer 1.5 30B NVFP4 checkpoint, mounted read-only
 #                       at the same path and passed on (default: the checkpoint
@@ -123,10 +119,6 @@ fi
 fp16_sums=$(dirname "$humming_aot")/humming-fp16-sums
 if [[ -d $fp16_sums ]]; then
     cache_args+=(-v "$fp16_sums:$fp16_sums:ro")
-fi
-int4_model_dir=${RUSTPORT_MODEL_DIR_INT4:-$HOME/rustport/models/Qwen4-35B-A3B-W4A16-AutoRound}
-if [[ -d $int4_model_dir ]]; then
-    cache_args+=(-v "$int4_model_dir:$int4_model_dir:ro" -e RUSTPORT_MODEL_DIR_INT4="$int4_model_dir")
 fi
 draft_model_dir=${RUSTPORT_MODEL_DIR_DRAFT:-/opt/ki-server/models/Qwen4-35B-A3B-Dflash2}
 if [[ -d $draft_model_dir ]]; then

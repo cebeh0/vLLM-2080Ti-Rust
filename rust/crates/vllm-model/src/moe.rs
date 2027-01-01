@@ -20,7 +20,6 @@ use crate::cores::rows_of_tokens;
 use crate::humming::{LauncherTable, MoeDispatch};
 use crate::ops;
 use crate::own::{self, OwnKernels};
-use crate::quant::ExpertFormat;
 use crate::runtime::{cdiv, grid_dim, next_power_of_2, Runtime};
 use crate::weights::MoeWeights;
 use crate::{TextConfig, TpRank};
@@ -402,7 +401,7 @@ impl<'w> MoeBlock<'w> {
         table: &LauncherTable,
         a: &Tensor,
         weights: [&Tensor; 2],
-        bs2: Option<&Tensor>,
+        bs2: &Tensor,
         as2: Option<&Tensor>,
         c: &Tensor,
         alignment: &Alignment,
@@ -418,7 +417,7 @@ impl<'w> MoeBlock<'w> {
                 Arg::Tensor(a),
                 Arg::Tensor(b),
                 Arg::Tensor(bs),
-                bs2.map_or(Arg::None, Arg::Tensor),
+                Arg::Tensor(bs2),
                 Arg::None,
                 as2.map_or(Arg::None, Arg::Tensor),
                 Arg::None,
@@ -440,9 +439,7 @@ impl<'w> MoeBlock<'w> {
     /// the routes run it: no input quantization, SiLU-and-mul in
     /// process_input, then the sum over top-k. The NVFP4 oracle forces the
     /// routed output scale on SM75, so the w2 GEMM applies the router
-    /// weights and the sum is unweighted (`already_weighted`); the INT4
-    /// experts (WNA16 oracle) leave the weighting to the sum
-    /// (`use_routed_output_scale` is only for float4e2m1 weights).
+    /// weights and the sum is unweighted (`already_weighted`).
     /// Returns this rank's partial `[tokens, hidden]`.
     pub fn routed_experts(&self, rt: &Runtime, x: &Tensor, routing: &Routing) -> Result<Tensor> {
         let MoeDims {
@@ -498,13 +495,11 @@ impl<'w> MoeBlock<'w> {
         };
 
         let experts = &self.w.experts;
-        // w2_applies_router_weights: set by the NVFP4 oracle only.
-        let w2_applies_router_weights = experts.format == ExpertFormat::Nvfp4;
         self.gemm(
             &self.dispatch.w13,
             x,
             [&experts.w13, &experts.w13_scale],
-            experts.w13_scale_2.as_ref(),
+            &experts.w13_scale_2,
             None,
             &gate_up_output,
             &alignment,
@@ -526,17 +521,13 @@ impl<'w> MoeBlock<'w> {
             ],
         )?;
         // topk_weights.float().reshape(-1, 1).contiguous()
-        let as2 = if w2_applies_router_weights {
-            Some(ops::reshape(&routing.weights, &[-1, 1])?)
-        } else {
-            None
-        };
+        let as2 = ops::reshape(&routing.weights, &[-1, 1])?;
         self.gemm(
             &self.dispatch.w2,
             &quanted_down_input,
             [&experts.w2, &experts.w2_scale],
-            experts.w2_scale_2.as_ref(),
-            as2.as_ref(),
+            &experts.w2_scale_2,
+            Some(&as2),
             &down_output,
             alignment2.as_ref().unwrap_or(&alignment),
             1,
@@ -559,7 +550,7 @@ impl<'w> MoeBlock<'w> {
                 TritonArg::Bool(true),
                 TritonArg::Bool(false),
                 TritonArg::Bool(false),
-                TritonArg::Bool(w2_applies_router_weights),
+                TritonArg::Bool(true),
                 TritonArg::Int(top_k),
                 TritonArg::Int(hidden),
                 TritonArg::Int(block_k),

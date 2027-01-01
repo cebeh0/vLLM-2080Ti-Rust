@@ -26,12 +26,11 @@ use vllm_sys::{cuda, DType, Device, Tensor};
 
 /// The routes' kernel sets (`common::kernels`) and how many
 /// requests each serves at a time.
-const ROUTES: [(&str, usize); 7] = [
+const ROUTES: [(&str, usize); 6] = [
     ("fp8kv1x", 1),
     ("fp8kv2x", 2),
     ("fp8kv3x", 3),
     ("fp8kv4x", 4),
-    ("int4align", 1),
     ("nvfp4kv1x", 1),
     ("nvfp4kv2x", 2),
 ];

@@ -379,7 +379,7 @@ impl VisionWeights {
     ) -> Result<Self> {
         let c = config;
         let loader = Loader {
-            src: Source::new(ckpt, tp, device)?,
+            src: Source { ckpt, tp, device },
         };
         let (hidden, merged) = (c.hidden_size, c.merged_size());
         let blocks = (0..c.depth)

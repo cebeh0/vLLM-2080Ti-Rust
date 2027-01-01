@@ -4,9 +4,8 @@
 
 //! The routes the port runs, with the parameters of their parity reference
 //! (`rust/parity/routes.sh`: the route's profile in mode `safe` without
-//! speculative decoding; the routes of Phases 2 to 4 also without prefix
-//! caching, of which `fp8kv1x` and `int4align` are the launcher's
-//! versions). [`Route::in_mode`] makes them those of another mode. The
+//! speculative decoding; that of Phases 2 to 4, `fp8kv`, also without prefix
+//! caching: `fp8kv1x` is the launcher's version). [`Route::in_mode`] makes them those of another mode. The
 //! values come from the profiles, from what the launcher and
 //! `tools/docker_runtime.sh` of the reference make of them, and from the
 //! reference's server logs.
@@ -183,37 +182,6 @@ pub const NVFP4_KV_2X: Route = Route {
     ..NVFP4_KV_1X
 };
 
-/// `qwen4-35b-a3b/int4_w4a16/2x16G/tp2/dflash2-fp8kv-1x420K-text-image` on
-/// 2 x 2080 Ti with the INT4 W4A16 checkpoint (`compressed-tensors`):
-/// fp8 KV, all groups in one pool of the 819 blocks the reference measured
-/// (tape run `p3-tape-int4`). The parity reference runs with `GPU_UTIL=0.95`
-/// instead of the profile's 0.9685 (`rust/parity/routes.sh`: with 0.9685
-/// the first prefill of a few thousand tokens runs out of memory on the
-/// 2080 Ti), which sets the block count.
-pub const INT4: Route = Route {
-    name: "int4",
-    family: ModelFamily::Qwen4,
-    kv_cache_dtype: KvCacheDtype::Fp8,
-    kv_plan: KvPlan::Shared { num_blocks: 819 },
-    max_model_len: 420_000,
-    max_num_batched_tokens: 4096,
-    flashinfer_sampler: true,
-    max_num_seqs: 1,
-    prefix_caching: false,
-    paced_prefills: false,
-    full_graphs: false,
-    broken_graphs: false,
-    sm75_tuning: false,
-    ngram_rows: NgramRows::File,
-};
-
-/// [`INT4`] with prefix caching in mode `align`, as the launcher sets it.
-pub const INT4_ALIGN: Route = Route {
-    name: "int4align",
-    prefix_caching: true,
-    ..INT4
-};
-
 /// `qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-4x262K-text-image`: up to
 /// four requests at a time with fp8 KV, and prefix caching in mode `align`
 /// as the launcher sets it (decision 4 of `PLAN-PHASE5.md`). The reference
@@ -312,14 +280,12 @@ pub const MUSE_INT4: Route = Route {
     ..MUSE
 };
 
-pub const ROUTES: [Route; 11] = [
+pub const ROUTES: [Route; 9] = [
     FP8_KV,
-    INT4,
     FP8_KV_4X,
     FP8_KV_3X,
     FP8_KV_2X,
     FP8_KV_1X,
-    INT4_ALIGN,
     NVFP4_KV_1X,
     NVFP4_KV_2X,
     MUSE,
@@ -435,8 +401,6 @@ mod tests {
         assert_eq!(Route::named("nvfp4kv1x").unwrap(), NVFP4_KV_1X);
         assert_eq!(Route::named("nvfp4kv2x").unwrap(), NVFP4_KV_2X);
         assert_eq!(Route::named("fp8kv1x").unwrap(), FP8_KV_1X);
-        assert_eq!(Route::named("int4align").unwrap(), INT4_ALIGN);
-        assert_eq!(Route::named("int4").unwrap(), INT4);
         assert_eq!(Route::named("fp8kv4x").unwrap(), FP8_KV_4X);
         assert_eq!(Route::named("fp8kv3x").unwrap(), FP8_KV_3X);
         assert_eq!(Route::named("fp8kv2x").unwrap(), FP8_KV_2X);
@@ -470,7 +434,6 @@ mod tests {
             assert!(FP8_KV_4X.in_mode(mode, false).is_err());
             // The combinations with a recipe: every mode with FP8 KV, `safe`
             // and `fast` with NVFP4 KV.
-            assert!(INT4_ALIGN.in_mode(mode, true).is_ok());
             for route in [NVFP4_KV_1X, NVFP4_KV_2X] {
                 assert_eq!(route.in_mode(mode, true).is_ok(), mode == Mode::Fast);
             }

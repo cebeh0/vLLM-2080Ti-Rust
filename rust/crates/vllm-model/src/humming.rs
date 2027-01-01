@@ -196,11 +196,7 @@ impl HummingKernels {
 /// `RepackWeightKernel` for packed 4-bit weights with FP16 activations
 /// (`humming::repack_weight` as `transform_humming_weight` calls it:
 /// activation_bits 16, packed, no int-to-fp preprocessing, no zero point, no
-/// packed-K layout, no native dequant, interleave_mode 3). The kernel moves
-/// codes without reading them, so it serves the NVFP4 weights (float4e2m1) and
-/// the INT4 W4A16 layers alike (for uint4 weights with FP16 activations
-/// `transform_humming_weight` sets should_preprocess_for_int2fp only below 16
-/// activation bits or for bf16).
+/// packed-K layout, no native dequant, interleave_mode 3).
 #[derive(Debug)]
 pub struct WeightRepack {
     function: CubinFunction,
@@ -296,8 +292,8 @@ const PROCESS_INPUT_CLASS: &str = "humming.kernel.process_input.ProcessInputKern
 /// The table file `moe_tables.py` writes and kernels-aot's `build.py`
 /// copies into its output.
 pub const MOE_TABLES_FILE: &str = "moe-tables.json";
-/// The table file of the dense GEMMs (INT4 linear layers), written by
-/// `moe_tables.py --dense-out` next to the MoE tables.
+/// The table file of the dense GEMMs (a model without experts), written by
+/// `moe_tables.py --dense-out`.
 pub const DENSE_TABLES_FILE: &str = "dense-tables.json";
 
 /// One row of a GEMM dispatch table: `lo < m <= hi` launches `kernel` on
@@ -521,16 +517,13 @@ pub struct DenseDispatch {
 }
 
 impl DenseDispatch {
-    /// Registers every kernel the tables name (ids cached in `ids`) and
-    /// builds their launcher tables.
-    fn register(
-        kernels: &HummingKernels,
-        tables: &DenseTables,
-        ids: &mut HashMap<String, i64>,
-    ) -> Result<Self> {
+    /// Reads the dense tables of the kernels-aot output `dir`, registers every
+    /// kernel they name and builds their launcher tables.
+    pub fn open(kernels: &HummingKernels, dir: &Path) -> Result<Self> {
+        let mut ids = HashMap::new();
         let mut out = HashMap::new();
-        for t in &tables.tables {
-            let table = gemm_table(kernels, &t.rows, ids)?;
+        for t in &DenseTables::open(dir)?.tables {
+            let table = gemm_table(kernels, &t.rows, &mut ids)?;
             if out.insert((t.shape_n, t.shape_k), table).is_some() {
                 return Err(Error::new(format!(
                     "two dense tables for [{}, {}]",
@@ -539,12 +532,6 @@ impl DenseDispatch {
             }
         }
         Ok(Self { tables: out })
-    }
-
-    /// The dispatch of a route without MoE layers: reads the dense tables of
-    /// the kernels-aot output `dir` and registers every kernel they name.
-    pub fn open(kernels: &HummingKernels, dir: &Path) -> Result<Self> {
-        Self::register(kernels, &DenseTables::open(dir)?, &mut HashMap::new())
     }
 
     /// The `configs` table of a GEMM with `shape_n` outputs and `shape_k`
@@ -580,16 +567,14 @@ impl DenseKernels {
 }
 
 impl MoeDispatch {
-    /// Registers every kernel the tables name (from the kernels-aot output;
-    /// GEMM ids cached in `ids`) and builds the launcher tables with the
+    /// Reads the tables of the kernels-aot output `dir`, registers every kernel
+    /// they name, each cubin once, and builds the launcher tables with the
     /// returned ids.
-    fn register(
-        kernels: &HummingKernels,
-        tables: &MoeTables,
-        ids: &mut HashMap<String, i64>,
-    ) -> Result<Self> {
-        let w13 = gemm_table(kernels, &tables.w13, ids)?;
-        let w2 = gemm_table(kernels, &tables.w2, ids)?;
+    pub fn open(kernels: &HummingKernels, dir: &Path) -> Result<Self> {
+        let tables = MoeTables::open(dir)?;
+        let mut ids = HashMap::new();
+        let w13 = gemm_table(kernels, &tables.w13, &mut ids)?;
+        let w2 = gemm_table(kernels, &tables.w2, &mut ids)?;
         let mut values = Vec::with_capacity(tables.process_input.len() * 4);
         for row in &tables.process_input {
             let id_of = |hash: &str| -> Result<i64> {
@@ -615,52 +600,24 @@ impl MoeDispatch {
     }
 }
 
-/// The Humming GEMMs of a route, registered with the launcher: the MoE
-/// tables, and the dense tables when the route has INT4 linear layers
-/// (routes whose linear layers are all FP16 have no `dense-tables.json`).
-#[derive(Debug)]
-pub struct HummingDispatch {
-    pub moe: MoeDispatch,
-    pub dense: DenseDispatch,
-}
-
-impl HummingDispatch {
-    /// Reads the tables of the kernels-aot output `dir` and registers every
-    /// kernel they name, each cubin once.
-    pub fn open(kernels: &HummingKernels, dir: &Path) -> Result<Self> {
-        let mut ids = HashMap::new();
-        let moe = MoeDispatch::register(kernels, &MoeTables::open(dir)?, &mut ids)?;
-        let dense = if dir.join(DENSE_TABLES_FILE).is_file() {
-            DenseDispatch::register(kernels, &DenseTables::open(dir)?, &mut ids)?
-        } else {
-            DenseDispatch {
-                tables: HashMap::new(),
-            }
-        };
-        Ok(Self { moe, dense })
-    }
-}
-
 /// `transform_humming_weight_scale` for group scales applied on B
 /// (`to_apply_on_c=False`, not blockwise, no MX/UMMA): the scale `[E, N, G]`
-/// of `elem`-byte elements transposed to `[E, G, N]`, with the channels of
-/// every run of 64 permuted as `ws.view(-1, 64)[:, perm_new]`,
-/// `perm_new[8i + c] = 8c + i`. The bytes of each element are kept.
+/// of float8_e4m3fn transposed to `[E, G, N]`, with the channels of every run
+/// of 64 permuted as `ws.view(-1, 64)[:, perm_new]`, `perm_new[8i + c] = 8c + i`.
 pub fn permute_group_scales(
     bytes: &[u8],
     experts: usize,
     channels: usize,
     groups: usize,
-    elem: usize,
 ) -> Result<Vec<u8>> {
-    if bytes.len() != experts * channels * groups * elem || channels % 64 != 0 || elem == 0 {
+    if bytes.len() != experts * channels * groups || channels % 64 != 0 {
         return Err(Error::new(format!(
-            "{} scale bytes for [{experts}, {channels}, {groups}] of {elem} bytes \
+            "{} scale bytes for [{experts}, {channels}, {groups}] \
              (channels must be a multiple of 64)",
             bytes.len()
         )));
     }
-    let size = channels * groups * elem;
+    let size = channels * groups;
     let mut out = vec![0u8; bytes.len()];
     for e in 0..experts {
         let src = &bytes[e * size..(e + 1) * size];
@@ -669,9 +626,7 @@ pub fn permute_group_scales(
             for col in 0..channels {
                 let (q, i, c) = (col / 64, (col % 64) / 8, col % 8);
                 let n = 64 * q + 8 * c + i;
-                let to = (g * channels + col) * elem;
-                let from = (n * groups + g) * elem;
-                dst[to..to + elem].copy_from_slice(&src[from..from + elem]);
+                dst[g * channels + col] = src[n * groups + g];
             }
         }
     }
@@ -725,24 +680,10 @@ mod tests {
         let (e, n, g) = (2, 128, 3);
         let bytes: Vec<u8> = (0..e * n * g).map(|i| (i * 7 % 251) as u8).collect();
         assert_eq!(
-            permute_group_scales(&bytes, e, n, g, 1).unwrap(),
+            permute_group_scales(&bytes, e, n, g).unwrap(),
             reference_permutation(&bytes, e, n, g)
         );
-        assert!(permute_group_scales(&bytes[1..], e, n, g, 1).is_err());
-    }
-
-    #[test]
-    fn two_byte_scales_move_as_whole_elements() {
-        let (e, n, g) = (1, 64, 2);
-        // Element j holds the bytes (j, 255 - j) of a little-endian u16.
-        let elems: Vec<u8> = (0..e * n * g).map(|i| i as u8).collect();
-        let bytes: Vec<u8> = elems.iter().flat_map(|&j| [j, 255 - j]).collect();
-        let expected: Vec<u8> = reference_permutation(&elems, e, n, g)
-            .iter()
-            .flat_map(|&j| [j, 255 - j])
-            .collect();
-        assert_eq!(permute_group_scales(&bytes, e, n, g, 2).unwrap(), expected);
-        assert!(permute_group_scales(&bytes, e, n, g, 1).is_err());
+        assert!(permute_group_scales(&bytes[1..], e, n, g).is_err());
     }
 
     #[test]

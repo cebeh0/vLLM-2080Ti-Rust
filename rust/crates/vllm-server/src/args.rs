@@ -32,9 +32,8 @@ pub const USAGE: &str = "usage: rustport-server --route ROUTE [--mode safe|fast|
     [--speculative-config JSON] [--per-request-spec-decode-metrics none|summary|detailed]
     [--engram-config JSON] [--disable-log-stats] [--allow-tight-kv] [--disable-dashboard]
     [--new-kernels all|none|NAME,...] [--fp16-sums]
-ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, nvfp4kv1x, nvfp4kv2x, int4align, muse or
-museint4, set up as the launcher does; fp8kv and int4 are fp8kv1x and int4align without
-prefix caching.
+ROUTE is fp8kv1x, fp8kv2x, fp8kv3x, fp8kv4x, nvfp4kv1x, nvfp4kv2x, muse or museint4,
+set up as the launcher does; fp8kv is fp8kv1x without prefix caching.
 The mode is MODE of the launcher, safe by default; the others need a speculative config.
 The speculative config is the launcher's for DFlash2, {\"method\":\"dflash\",\"model\":DIR,
 \"num_speculative_tokens\":7,...}; the kernels must be those of the route with drafts.

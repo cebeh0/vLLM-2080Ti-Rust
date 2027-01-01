@@ -56,14 +56,6 @@ pub fn kernels(route: &str) -> PathBuf {
     .join(route)
 }
 
-/// The INT4 W4A16 checkpoint (`RUSTPORT_MODEL_DIR_INT4`).
-pub fn int4_model_dir() -> PathBuf {
-    PathBuf::from(
-        std::env::var("RUSTPORT_MODEL_DIR_INT4")
-            .expect("RUSTPORT_MODEL_DIR_INT4 (run through scripts/cargo-in-reference.sh)"),
-    )
-}
-
 /// The DFlash2 draft checkpoint (`RUSTPORT_MODEL_DIR_DRAFT`).
 pub fn draft_model_dir() -> PathBuf {
     PathBuf::from(

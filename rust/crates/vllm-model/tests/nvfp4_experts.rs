@@ -20,7 +20,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use vllm_loader::{Checkpoint, SafetensorsFile};
-use vllm_model::humming::{HummingDispatch, HummingKernels, WeightRepack};
+use vllm_model::humming::{HummingKernels, MoeDispatch, WeightRepack};
 use vllm_model::moe::{MoeBlock, Routing};
 use vllm_model::{Runtime, TextConfig, TpRank, WeightLoader};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
@@ -59,13 +59,13 @@ fn nvfp4_experts_match_the_reference() {
         .layer(layer, &repack)
         .unwrap();
     let rt = Runtime::new(DEVICE, &triton).unwrap();
-    let dispatch = HummingDispatch::open(&kernels, &humming).unwrap();
+    let dispatch = MoeDispatch::open(&kernels, &humming).unwrap();
     let block = MoeBlock::new(
         format!("{prefix}.experts"),
         &config,
         tp,
         &weights.mlp,
-        &dispatch.moe,
+        &dispatch,
         &rt,
     )
     .unwrap();

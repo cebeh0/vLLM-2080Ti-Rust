@@ -807,7 +807,7 @@ impl Values<'_> {
             let why = format!("there is no {KV_SCALES}");
             self.problem("VLLM_SM75_KV_SCALE_EXPECT_LAYERS", &why);
         }
-        let file = (by_default != "0" && route.has_kv_scales())
+        let file = (by_default != "0" && route.takes_kv_scales())
             .then(|| scales::of_checkpoint(home, model_dir?))??;
         environment.retain(|(name, _)| *name != KV_SCALES);
         environment.push((KV_SCALES, file.to_string_lossy().into_owned()));

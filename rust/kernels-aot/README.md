@@ -120,14 +120,13 @@ To check on the target machine, both examples load everything:
    - It checks that all layers and steps use the same tables.
    - It writes `humming/moe-tables.json` of the route. `humming/build.py`
      copies the file into the output.
-   - Routes with INT4 linear layers (`HummingLinearKernel`) additionally have
-     a dense table per layer shape (N × K per rank). With `--dense-out` the
-     script writes them to `humming/dense-tables.json`; without the option it
-     aborts if the tape contains such calls. The tables have up to 39 rows;
-     the tape hook therefore records the `configs` of the Humming calls in
-     full.
+   - A route without experts (Muse Glimmer with NVFP4 weights) has a dense table
+     per layer shape (N × K per rank) instead. With `--dense-out` the script
+     writes them to `humming/dense-tables.json`; without the option it aborts if
+     the tape contains such calls. The tables have up to 39 rows; the tape hook
+     therefore records the `configs` of the Humming calls in full.
 
-   The tables come from Humming's SM75 heuristic and, in the NVFP4 routes,
+   The tables come from Humming's SM75 heuristic and, for Qwen4's experts,
    vLLM's disabling of Stream-K. The port takes them over as route data, like
    the cubins themselves; the heuristic is not ported. Since Phase 6 the
    tables of every route are checked in all modes that the launcher allows for

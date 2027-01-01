@@ -1135,11 +1135,9 @@ fn beside_the_recording() {
 
     // The table is as large as the reference finds it.
     let engram: Value = serde_json::from_str(&read(QWEN4_RUN, "engram.json")).unwrap();
-    let tables = engram["tables"].as_object().unwrap();
-    assert_eq!(tables.len(), 2);
-    for (dir, bytes) in tables {
-        assert_eq!(table::bytes(Path::new(dir)), bytes.as_u64(), "{dir}");
-    }
+    let recorded = engram["tables"][&model].as_u64();
+    assert!(recorded.is_some());
+    assert_eq!(table::bytes(Path::new(&model)), recorded);
 
     // What auto means is decided anew when RAM becomes free.
     let settings = derive("2ti", &model, &[], &[]).unwrap();
@@ -1367,7 +1365,6 @@ fn profiles() {
     let fork = repository().join("profiles");
     let own = repository().join("rust/profiles");
     let model = PathBuf::from(std::env::var_os("RUSTPORT_MODEL_DIR").expect("RUSTPORT_MODEL_DIR"));
-    let int4 = std::env::var("RUSTPORT_MODEL_DIR_INT4").expect("RUSTPORT_MODEL_DIR_INT4");
     let draft = std::env::var("RUSTPORT_MODEL_DIR_DRAFT").expect("RUSTPORT_MODEL_DIR_DRAFT");
     let muse = std::env::var("RUSTPORT_MODEL_DIR_MUSE").expect("RUSTPORT_MODEL_DIR_MUSE");
     let muse_draft =
@@ -1406,7 +1403,6 @@ fn profiles() {
                     (muse_int4.as_str(), &muse_int4_draft)
                 }
                 Some(Family::Muse) => (muse.as_str(), &muse_draft),
-                _ if name.contains("/int4") => (int4.as_str(), &draft),
                 _ => (model.to_str().unwrap(), &draft),
             };
             let args = [

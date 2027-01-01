@@ -43,8 +43,6 @@ use vllm_sys::{Arg, DType, Device, Error, Result, Stream, Tensor};
 
 use crate::config::TextConfig;
 use crate::cores::{rows_of_tokens, Core, Cores, QsaCore};
-use crate::humming::DenseDispatch;
-use crate::linear::{Linear, LinearWeight};
 use crate::ops;
 use crate::own::{self, OwnKernels};
 use crate::pages::Pages;
@@ -1369,11 +1367,6 @@ pub struct QsaLayer<'w> {
     name: String,
     dims: QsaDims,
     w: &'w QsaWeights,
-    /// `qkv_proj`, with the indexer rows when they are fused into it.
-    qkv_proj: Linear<'w>,
-    /// The separate `indexer.index_qk_proj` when not fused.
-    index_qk_proj: Option<Linear<'w>>,
-    o_proj: Linear<'w>,
     /// The shared `rotary_emb.cos_sin_cache` (fp16 `[max_position, rotary_dim]`).
     cos_sin_cache: &'w Tensor,
     /// `_k_scale_float` and `_v_scale_float`.
@@ -1392,8 +1385,6 @@ impl<'w> QsaLayer<'w> {
         tp: TpRank,
         w: &'w QsaWeights,
         cos_sin_cache: &'w Tensor,
-        dense: &'w DenseDispatch,
-        rt: &Runtime,
     ) -> Result<Self> {
         let dims = QsaDims::new(config, tp)?;
         let host_scale = |t: &Tensor, what: &str| -> Result<f64> {
@@ -1402,27 +1393,13 @@ impl<'w> QsaLayer<'w> {
                 _ => Err(Error::new(format!("{name}: {what} is not a scalar"))),
             }
         };
-        let main_rows = 2 * dims.q_size() + 2 * dims.kv_size();
-        let (qkv_rows, index_rows) = match &w.index_qk_proj {
-            None => (main_rows + dims.index_qk_size(), None),
-            Some(index) => (main_rows, Some(index.sizes()?)),
-        };
-        let qkv_shape = match &w.qkv_proj {
-            LinearWeight::Half(t) => t.sizes()?,
-            LinearWeight::Int4(q) => vec![q.shape_n, q.shape_k],
-            LinearWeight::Nvfp4(q) => vec![q.outputs, q.shape_k],
-            LinearWeight::W4a8(q) => vec![q.outputs, q.inputs],
-        };
+        let qkv_rows = 2 * dims.q_size() + 2 * dims.kv_size() + dims.index_qk_size();
+        let qkv_shape = w.qkv_proj.sizes()?;
         if qkv_shape != [qkv_rows, dims.hidden] {
             return Err(Error::new(format!(
                 "{name}: qkv_proj {qkv_shape:?}, expected [{qkv_rows}, {}]",
                 dims.hidden
             )));
-        }
-        if let Some(index) = index_rows {
-            if index != [dims.index_qk_size(), dims.hidden] {
-                return Err(Error::new(format!("{name}: index_qk_proj {index:?}")));
-            }
         }
         let cache_sizes = cos_sin_cache.sizes()?;
         if cache_sizes.len() != 2 || cache_sizes[1] != dims.rotary_dim {
@@ -1431,9 +1408,6 @@ impl<'w> QsaLayer<'w> {
         Ok(Self {
             k_scale: host_scale(&w.k_scale, "k_scale")?,
             v_scale: host_scale(&w.v_scale, "v_scale")?,
-            qkv_proj: Linear::new(&w.qkv_proj, Some(dense), rt)?,
-            index_qk_proj: w.index_qk_proj.as_ref().map(Linear::Half),
-            o_proj: Linear::new(&w.o_proj, Some(dense), rt)?,
             name,
             dims,
             w,
@@ -1495,7 +1469,7 @@ impl<'w> QsaLayer<'w> {
                 meta.num_tokens
             )));
         }
-        let qkv = self.qkv_proj.forward(hidden)?;
+        let qkv = ops::linear(hidden, &self.w.qkv_proj)?;
         self.observe(rt, "qkv_proj", &[&qkv])?;
         if cores.recorder.is_none() {
             if let Some(own) = self.own_kernels(rt, &qkv, positions, cache, meta)? {
@@ -1512,23 +1486,8 @@ impl<'w> QsaLayer<'w> {
                 return self.project_output(rt, comm, &output);
             }
         }
-        let (qkv_main, projected_qk) = match &self.index_qk_proj {
-            None => two(
-                ops::split_with_sizes(
-                    &qkv,
-                    &[2 * d.q_size() + 2 * d.kv_size(), d.index_qk_size()],
-                    -1,
-                )?,
-                "qkv",
-            )?,
-            // Qwen4ExpQSAIndexer.forward without a fused projection:
-            // index_qk_proj(hidden_states).
-            Some(index) => {
-                let projected = index.forward(hidden)?;
-                self.observe(rt, "indexer.index_qk_proj", &[&projected])?;
-                (qkv.shallow_clone()?, projected)
-            }
-        };
+        let sizes = [2 * d.q_size() + 2 * d.kv_size(), d.index_qk_size()];
+        let (qkv_main, projected_qk) = two(ops::split_with_sizes(&qkv, &sizes, -1)?, "qkv")?;
         let (query, key, value, gate) = self.project_qkv_gate(rt, &qkv_main, positions)?;
         let attn_output = ops::new_empty(&qkv, &[n, d.heads, d.head_dim])?;
 
@@ -1559,7 +1518,7 @@ impl<'w> QsaLayer<'w> {
         attn_output: &Tensor,
     ) -> Result<Tensor> {
         let flat = ops::flatten(attn_output, -2, -1)?;
-        let partial = self.o_proj.forward(&flat)?;
+        let partial = ops::linear(&flat, &self.w.o_proj)?;
         let out = if self.reduce_results {
             comm.all_reduce(&partial)?
         } else {
@@ -1789,7 +1748,6 @@ impl<'w> QsaLayer<'w> {
         }
         let d = &self.dims;
         let fits = (1..=own::MAX_ROWS).contains(&meta.num_tokens)
-            && self.index_qk_proj.is_none()
             && [d.heads, d.kv_heads, d.head_dim] == [OWN_HEADS, 1, OWN_HEAD_DIM]
             && [d.index_heads, d.index_head_dim] == [OWN_INDEX_HEADS, OWN_INDEX_HEAD_DIM]
             && d.compress_ratio == OWN_COMPRESS_RATIO
