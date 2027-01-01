@@ -322,9 +322,7 @@ fn ctrl_c_takes_the_container_away() {
             std::thread::sleep(Duration::from_millis(20));
         }
         let pid = std::process::id().to_string();
-        let kill = Command::new("kill")
-            .args(["-INT", &pid])
-            .status();
+        let kill = Command::new("kill").args(["-INT", &pid]).status();
         SIGNALS.fetch_add(u32::from(kill.unwrap().success()), Ordering::SeqCst);
     });
     let begin = Instant::now();
