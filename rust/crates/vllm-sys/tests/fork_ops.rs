@@ -6,7 +6,7 @@
 //! QSA paged) and `libvllm_sm75_flashqla.so` (legacy FlashQLA GDN) against the
 //! pybind11 modules of the reference image, and the Python-free fork libraries
 //! loaded from the image. Runs inside
-//! `vllm-2080ti:0.3.5-post8-vllm0.34.0` with GPUs.
+//! `vllm-2080ti:0.3.10-vllm0.34.0` with GPUs.
 
 mod common;
 
@@ -38,8 +38,8 @@ fn fork_kernels_are_identical_to_the_image() {
             extract_cubins(Path::new(lib), &scratch_dir(&format!("cubins-ours-{n}")))
         })
         .collect();
-    // The one of qsa_det_topk.cu came with v0.3.9 and is not in this image;
-    // det_topk.rs compares it.
+    // det_topk.rs compares the one of qsa_det_topk.cu: its kernel's name holds
+    // a number that depends on the whole source file.
     assert_eq!(
         ours.len(),
         FORK_PYBIND_LIBRARIES.len() + 1,

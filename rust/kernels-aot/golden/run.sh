@@ -20,14 +20,15 @@
 # tp_weights.sh), for scripts that build the reference model.
 #
 # Usage: [RUSTPORT_GOLDEN_GPUS=0,1] [RUSTPORT_GOLDEN_MODEL=dir] run.sh <run-name> <script.py> [script args...]
-# Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport).
+# Writes $RUSTPORT_BASE/golden/<run-name> (default base ~/rustport). RUSTPORT_IMAGE names another
+# image than that of v0.3.5-post8; the recordings that need one say so.
 set -euo pipefail
 RUN=$1 SCRIPT=$2
 shift 2
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 RUST=$(cd "$HERE/../.." && pwd)
 BASE=${RUSTPORT_BASE:-$HOME/rustport}
-IMAGE=vllm-2080ti:0.3.5-post8-vllm0.34.0
+IMAGE=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
 GPUS=${RUSTPORT_GOLDEN_GPUS:-0}
 MODEL=${RUSTPORT_GOLDEN_MODEL:-}
 model_args=()

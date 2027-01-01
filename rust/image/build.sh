@@ -24,7 +24,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 workspace=$(dirname "$here")
 repo=$(dirname "$workspace")
 kernels=${1:-$HOME/rustport/kernels}
-reference=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
+reference=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.10-vllm0.34.0}
 toolchain=${RUSTPORT_TOOLCHAIN:-$HOME/rustport/toolchain}
 version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$workspace/Cargo.toml" | head -n 1)
 out=$workspace/target/image

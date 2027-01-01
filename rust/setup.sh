@@ -43,12 +43,9 @@ EOF
 REPOSITORY=${RUSTPORT_REPOSITORY:-https://github.com/cebeh0/vLLM-2080Ti-Rust.git}
 BRANCH=${RUSTPORT_BRANCH:-main}
 PUBLISHED=ghcr.io/weicj/vllm-2080ti-definitive
-# The names the build scripts expect, or those of their variables.
-REFERENCE=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
-REFERENCE_DIGEST=sha256:17cfa8b05e53894943d7bec549c628661cf3faf3ba374a946149c88035568dbc
-ORDERED=${RUSTPORT_IMAGE_MUSE:-vllm-2080ti-ordered:0.3.8-vllm0.34.0}
-REFERENCE_MUSE=${ORDERED/-ordered:/:}
-REFERENCE_MUSE_DIGEST=sha256:331df5d2a17b4950e986e4ecec307f5fff34961ec3447b1fb599ed2437b123eb
+# The name the build scripts expect, or that of their variable. The release is v0.3.10.
+REFERENCE=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.10-vllm0.34.0}
+REFERENCE_DIGEST=sha256:cd0cc886f64942fb2f27cc1452ddc68b8b3d05f5dbdcc024b9dd34ebad583bbe
 RUST=1.100.1
 RUSTUP=1.29.4
 RUSTUP_SHA256=dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13
@@ -633,17 +630,12 @@ main() {
     launch
 }
 
-# The image that builds the kernels of Muse. Those of the INT4 weights add up in
-# integers, so no order of the sums has to be fixed.
-muse_image() { if [[ $route == museint4 ]]; then echo "$REFERENCE_MUSE"; else echo "$ORDERED"; fi; }
-
 # What is about to happen, and whether there is room for it.
 plan() {
     local list
     # In GB, as measured; Docker's part and the rest may lie on two disks.
     local in_docker=0 in_home=0 fetched=0 building=0
     if ! has_image "$REFERENCE"; then in_docker=37 fetched=10; fi
-    if [[ $model == muse ]] && ! has_image "$(muse_image)" && ! has_image "$REFERENCE_MUSE"; then in_docker=$((in_docker + 1)); fi
     runtime=rustport:$(sed -n 's/^version = "\(.*\)"$/\1/p' "$repository/rust/Cargo.toml" | head -n 1)
     revision=$(git -C "$repository" describe --always --abbrev=40 --exclude '*' --dirty 2>/dev/null || echo unknown)
     has_image "$runtime" || in_docker=$((in_docker + 8))
@@ -680,10 +672,6 @@ build() {
         if [[ $list == "$draft_list" ]]; then download "$list" "$draft_dir"; else download "$list" "$model_dir"; fi
     done
     get_image "$REFERENCE" "$REFERENCE_DIGEST"
-    if [[ $model == muse ]] && ! has_image "$(muse_image)"; then
-        get_image "$REFERENCE_MUSE" "$REFERENCE_MUSE_DIGEST"
-        [[ $route == museint4 ]] || step "The image that builds the kernels of Muse" "$repository/rust/parity/ordered/build.sh" "$REFERENCE_MUSE"
-    fi
     [[ -x $tools/cargo/bin/cargo ]] || step "Rust $RUST, only in $home" get_rust
     [[ -x $tools/py/cmake/data/bin/cmake ]] || step "CMake, likewise" get_cmake
 
@@ -691,7 +679,7 @@ build() {
     cores=$(nproc)
     memory=$(awk '/^MemAvailable/ { print int($2 / 3000000) }' /proc/meminfo)
     export RUSTPORT_JOBS=$((memory < 1 ? 1 : memory < cores ? memory : cores))
-    export RUSTPORT_TOOLCHAIN=$tools RUSTPORT_GPUS=none RUSTPORT_IMAGE=$REFERENCE RUSTPORT_IMAGE_MUSE=$(muse_image)
+    export RUSTPORT_TOOLCHAIN=$tools RUSTPORT_GPUS=none RUSTPORT_IMAGE=$REFERENCE
     cd "$repository"
     step "The packages of the port" rust/scripts/cargo-in-reference.sh fetch --locked
     get_kernels

@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! C ABI to libtorch 2.14.0+cu130 and to the kernel libraries of the
-//! reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`.
+//! reference image `vllm-2080ti:0.3.10-vllm0.34.0`.
 //!
 //! This is the only crate of the port that contains `unsafe` code. Every
 //! `unsafe` block carries a `SAFETY` comment; the C++ side

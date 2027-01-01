@@ -38,8 +38,8 @@
 //!   `tests/dflash.rs`, which gives the draft model the recorded steps, with
 //!   several requests on fp8kv4x and with one on fp8kv1x and nvfp4kv.
 //!
-//! Runs in mode `fast` (Phase 6, building block 12): `p6-b12-tape`,
-//! `p6-b12-tape-1x`, `p6-b12-tape-nvfp4kv`. The port captures its CUDA graphs
+//! Runs in mode `fast` (Phase 6, building block 12): `p11-tape-fast`,
+//! `p11-tape-fast-1x`, `p11-tape-fast-nvfp4kv`. The port captures its CUDA graphs
 //! like the reference and runs the same steps in them, where neither side
 //! sees module outputs. The prefills take the ways of `fast` with the state's
 //! rows shared out over the ranks; fast-short and fast-alone dumped every
@@ -261,7 +261,8 @@ const DRAFTED_ALONE_NVFP4: DraftRun = DraftRun {
     ..DRAFTED_ALONE
 };
 
-/// `route` in mode `fast`.
+/// `route` in mode `fast`. Its tapes are of v0.3.10: since v0.3.9 the fork's
+/// attention kernel for short steps is built without fast math.
 const fn fast(route: Route) -> Route {
     Route {
         full_graphs: true,
@@ -271,7 +272,7 @@ const fn fast(route: Route) -> Route {
 }
 
 const FAST: DraftRun = DraftRun {
-    tape: "p6-b12-tape",
+    tape: "p11-tape-fast",
     route: fast(FP8_KV_4X),
     blocks: SHARED_BLOCKS,
     scenarios: &["fast-short", "spec-short", "fast-medium"],
@@ -284,7 +285,7 @@ const FAST: DraftRun = DraftRun {
 };
 
 const FAST_ALONE: DraftRun = DraftRun {
-    tape: "p6-b12-tape-1x",
+    tape: "p11-tape-fast-1x",
     route: fast(FP8_KV_1X),
     blocks: KvBlockCount::Fixed(510),
     scenarios: &["fast-alone", "fast-long"],
@@ -294,7 +295,7 @@ const FAST_ALONE: DraftRun = DraftRun {
 };
 
 const FAST_ALONE_NVFP4: DraftRun = DraftRun {
-    tape: "p6-b12-tape-nvfp4kv",
+    tape: "p11-tape-fast-nvfp4kv",
     route: fast(NVFP4_KV),
     blocks: KvBlockCount::Route,
     ..FAST_ALONE

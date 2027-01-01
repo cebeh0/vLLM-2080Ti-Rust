@@ -8,7 +8,7 @@
 // against libtorch, tvm_ffi and FlashInfer of the reference image.
 //
 // VLLM_TORCH_DIR        torch package directory (default: path inside the
-//                       reference image vllm-2080ti:0.3.5-post8-vllm0.34.0)
+//                       reference image vllm-2080ti:0.3.10-vllm0.34.0)
 // VLLM_FORK_SOURCE_DIR  docker/sm75/runtime/qwen4 of the fork (default: relative to
 //                       this crate inside the repository)
 // VLLM_FLASHQLA_SOURCE_DIR  tools/flashqla_sm75_patches of the fork (default:
@@ -99,7 +99,6 @@ fn main() {
             "runtime/muse/vllm_sm75_muse/norm.cu",
             "runtime/muse/vllm_sm75_muse/w4a8.cu",
             "runtime/muse/vllm_sm75_muse/w4a8_kernel.h",
-            "patches/muse/flashinfer-fp8-verify-tile-q.patch",
         ],
     );
 

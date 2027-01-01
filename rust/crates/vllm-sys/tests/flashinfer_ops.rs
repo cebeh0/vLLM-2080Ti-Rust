@@ -4,7 +4,7 @@
 
 //! FlashInfer 0.7.3 modules built ahead of time (`vllm_sys::flashinfer`)
 //! against the modules that FlashInfer JIT-compiled in the reference run.
-//! Runs inside `vllm-2080ti:0.3.5-post8-vllm0.34.0` with GPUs and the cache
+//! Runs inside `vllm-2080ti:0.3.10-vllm0.34.0` with GPUs and the cache
 //! directory of the reference run mounted at `$VLLM_REFERENCE_CACHE`
 //! (`rust/scripts/cargo-in-reference.sh` mounts it read-only).
 

@@ -4,7 +4,7 @@
 
 //! The QSA prefill ways of mode `fast` (Phase 6, building block 12) against the
 //! reference's functions on synthetic data in the shapes of a TP2 rank
-//! (`kernels-aot/golden/fast_prefill.py`, golden run `p6-fast-prefill`), bit
+//! (`kernels-aot/golden/fast_prefill.py`, golden run `p11-fast-prefill`), bit
 //! for bit, with the kernels the routes ship:
 //!
 //! - the short prefill of one request ([`short_prefill`]) and the fork's
@@ -33,7 +33,7 @@ use vllm_model::{ops, Runtime};
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
 use vllm_sys::{cuda, DType, Device, Tensor};
 
-const RUN: &str = "p6-fast-prefill";
+const RUN: &str = "p11-fast-prefill";
 
 fn int(v: &Json) -> i64 {
     v.as_i64().unwrap()

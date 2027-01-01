@@ -9,7 +9,7 @@
 # (docs/rust-port/FINDINGS-PHASE7.md, section 7). collect.py takes these files and
 # no others and stops if one of them has another SHA-256.
 #
-# SHA-256, path in the reference image vllm-2080ti:0.3.5-post8-vllm0.34.0, path in the runtime image
+# SHA-256, path in the reference image vllm-2080ti:0.3.10-vllm0.34.0, path in the runtime image
 5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
 755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a /usr/lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libc.so.6
 4dbcca3c01ca84d092b5b7b2610f5835b55fc70a0288dd9d766b40ac9386e2d9 /usr/lib/x86_64-linux-gnu/libdl.so.2 /usr/lib/x86_64-linux-gnu/libdl.so.2

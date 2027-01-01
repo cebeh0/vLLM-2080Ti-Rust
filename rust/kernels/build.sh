@@ -12,13 +12,13 @@
 # them unless --new-kernels none is given.
 #
 # Environment:
-#   RUSTPORT_IMAGE  reference image (default vllm-2080ti:0.3.5-post8-vllm0.34.0)
+#   RUSTPORT_IMAGE  reference image (default vllm-2080ti:0.3.10-vllm0.34.0)
 set -euo pipefail
 if [[ $# -ne 1 ]]; then
   echo "usage: $0 <out-dir>" >&2
   exit 2
 fi
-image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
+image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.10-vllm0.34.0}
 sources=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 mkdir -p "$1/own"
 out=$(cd "$1/own" && pwd)

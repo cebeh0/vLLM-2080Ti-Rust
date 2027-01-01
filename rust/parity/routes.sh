@@ -55,21 +55,20 @@
 #   nvfp4kv1x  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-1x1M-text-image
 #   nvfp4kv2x  qwen4-35b-a3b/nvfp4_w4a16/2x22G/tp2/dflash2-nvfp4kv-2x524K-text-image
 #            The profiles with NVFP4 KV for 2 x 22 GB, which came with v0.3.8.
-#            That release is their reference; its launcher turns prefix caching
-#            on and allows the mode fast with DFlash2 only. With
-#            RUSTPORT_REF_RELEASE=0.3.5-post8, the release the kernels of every
-#            Qwen4 route come from, they get a copy of the profile and prefix
-#            caching turned on, which that release left off with NVFP4 KV.
+#            Its launcher turns prefix caching on and allows the mode fast with
+#            DFlash2 only. With RUSTPORT_REF_RELEASE=0.3.5-post8 they get a copy
+#            of the profile and prefix caching turned on, which that release left
+#            off with NVFP4 KV.
 #   muse     muse15-30b/nvfp4_w4a16/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 #            (Phase 8), the port's own profile under rust/profiles, copied into
-#            the fork copy. Its reference is the fork's v0.3.8 and not
-#            v0.3.5-post8, and prefix caching stays as the launcher sets it: on.
+#            the fork copy. Prefix caching stays as the launcher sets it: on.
 #            The chat template writes today's date into the prompt, so the
 #            clients fix it (RUSTPORT_CHAT_KWARGS, reference.py). The launcher
 #            would parse Muse's tool calls as qwen3_xml, so the route names the
-#            model's own parser. RUSTPORT_REF_ORDERED=1 takes the image of
-#            ordered/ instead, a reference that repeats itself: Humming's
-#            kernels in v0.3.8 add FP16 partial sums in no fixed order.
+#            model's own parser. Humming's kernels in v0.3.8 add FP16 partial
+#            sums in no fixed order. RUSTPORT_REF_ORDERED=1 takes the image of
+#            ordered/ instead, a reference that repeats itself; since v0.3.9 the
+#            original has that patch for every model.
 #   museint4 muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image
 #            (Phase 10), the port's own profile, too: the route muse with Meta's
 #            INT4 weights and their draft model. The original has INT4 profiles
@@ -79,12 +78,12 @@
 # without it (--set DISABLE_PREFIX_CACHING=1, PARITY_PREFIX_SETS), so their
 # goldens stay reproducible; the routes of Phase 5 leave it to the launcher.
 #
-# RUSTPORT_REF_RELEASE names the release of the reference, 0.3.5-post8 or 0.3.8,
-# where it is not the route's own: that is 0.3.8 for Muse and the two routes with
-# NVFP4 KV for 2 x 22 GB, 0.3.5-post8 for the others. Nothing that computes
-# differs between the two for Qwen4, but the launcher of 0.3.8 reads long prompts
-# at another pace while other requests decode (FINDINGS-NVFP4KV.md); the port
-# gets the pace of the release it is compared with. Not for simtp4.
+# RUSTPORT_REF_RELEASE names the release of the reference: 0.3.10 (default), 0.3.8
+# or 0.3.5-post8, the last not for Muse. simtp4 has 0.3.5-post8 only. Since v0.3.9
+# the block selection of Qwen4 has a fixed order, so above 2 048 tokens the port
+# can only agree bit for bit with 0.3.10 (FINDINGS-V039.md). The launcher of
+# 0.3.5-post8 reads long prompts at another pace while other requests decode
+# (FINDINGS-NVFP4KV.md); the port gets the pace of the release it is compared with.
 #
 # route_reference <base> sets RELEASE, FORK (the fork copy), IMAGE and DRAFT_MODEL of the
 # route's reference.
@@ -96,20 +95,21 @@
 # PARITY_PREFIX_SETS (the --set that turns prefix caching off, or nothing).
 route_reference() {
   local route=${RUSTPORT_ROUTE:-fp8kv}
-  RELEASE=0.3.5-post8
-  [[ $route != muse* && $route != nvfp4kv[12]x ]] || RELEASE=0.3.8
+  RELEASE=0.3.10
+  [[ $route != simtp4 ]] || RELEASE=0.3.5-post8
   RELEASE=${RUSTPORT_REF_RELEASE:-$RELEASE}
   case $RELEASE:$route in
-    0.3.5-post8:muse* | 0.3.8:simtp4) echo "no reference $RELEASE for $route" >&2; return 1 ;;
+    0.3.5-post8:muse* | 0.3.8:simtp4 | 0.3.10:simtp4)
+      echo "no reference $RELEASE for $route" >&2; return 1 ;;
     0.3.5-post8:*) FORK=$1/ref-fork ;;
-    0.3.8:*) FORK=$1/ref-fork-0.3.8 ;;
-    *) echo "RUSTPORT_REF_RELEASE is 0.3.5-post8 or 0.3.8, not $RELEASE" >&2; return 1 ;;
+    0.3.8:* | 0.3.10:*) FORK=$1/ref-fork-$RELEASE ;;
+    *) echo "RUSTPORT_REF_RELEASE is 0.3.10, 0.3.8 or 0.3.5-post8, not $RELEASE" >&2; return 1 ;;
   esac
   IMAGE=vllm-2080ti:$RELEASE-vllm0.34.0
   DRAFT_MODEL=/opt/ki-server/models/Qwen4-35B-A3B-Dflash2
   case $route in
     muse | museint4)
-      if [[ ${RUSTPORT_REF_ORDERED:-0} == 1 ]]; then
+      if [[ ${RUSTPORT_REF_ORDERED:-0} == 1 && $RELEASE == 0.3.8 ]]; then
         IMAGE=vllm-2080ti-ordered:0.3.8-vllm0.34.0
         # The launcher's way to name another image.
         export VLLM_DOCKER_IMAGE=$IMAGE
@@ -142,7 +142,7 @@ select_route() {
       ;;
     nvfp4kv)
       PROFILE=2xT10/qwen4-35b-a3b/nvfp4/dflash2-nvfp4kv-1x208K-text-image.env
-      [[ $RELEASE == 0.3.8 ]] || grep -q RUSTPORT_ALLOW_NVFP4_KV_SAFE "$fork/launcher.sh" ||
+      [[ $RELEASE != 0.3.5-post8 ]] || grep -q RUSTPORT_ALLOW_NVFP4_KV_SAFE "$fork/launcher.sh" ||
         { echo "$fork lacks the NVFP4-KV opt-in (allow_nvfp4kv_safe.sh)" >&2; return 1; }
       export RUSTPORT_ALLOW_NVFP4_KV_SAFE=1
       ;;
@@ -183,14 +183,21 @@ select_route() {
       PARITY_PREFIX_SETS=()
       PARITY_SETS=(--set TOOL_CALL_PARSER=muse_glimmer)
       install -D -m 0644 "$(dirname "${BASH_SOURCE[0]}")/../profiles/$PROFILE" "$fork/profiles/$PROFILE" || return 1
+      if [[ $RELEASE == 0.3.8 ]]; then
+        # Its launcher does not ask the checkpoint for these.
+        local weights=(nvfp4 modelopt_mixed)
+        [[ $ROUTE != museint4 ]] || weights=(int4 fractional_q4)
+        printf '%s\n' MODEL_FAMILY=muse_glimmer "MODEL_VARIANT=${weights[0]}" "QUANTIZATION=${weights[1]}" \
+          >>"$fork/profiles/$PROFILE"
+      fi
       export RUSTPORT_CHAT_KWARGS='{"current_date": "2026-12-28"}'
       # http_answers.py: the model always thinks, at least a little.
       export RUSTPORT_QUIET_KWARGS='{"reasoning_effort": "low"}'
       ;;
     *) echo "unknown route $ROUTE" >&2; return 1 ;;
   esac
-  if [[ $RELEASE == 0.3.8 && $PROFILE == 2x* ]]; then
-    # That release sorts its profiles by model.
+  if [[ $RELEASE != 0.3.5-post8 && $PROFILE == 2x* ]]; then
+    # Since v0.3.8 the profiles are sorted by model.
     local cards=2x22G weights=nvfp4_w4a16
     [[ $PROFILE != 2xT10/* ]] || cards=2x16G
     [[ $PROFILE != */int4/* ]] || weights=int4_w4a16

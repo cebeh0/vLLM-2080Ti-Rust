@@ -4,7 +4,7 @@
 
 //! Triton launch convention: a kernel JIT-compiled by the Triton 3.8 of the
 //! reference image, launched once by Triton and once from Rust. Runs inside
-//! `vllm-2080ti:0.3.5-post8-vllm0.34.0` with a GPU.
+//! `vllm-2080ti:0.3.10-vllm0.34.0` with a GPU.
 
 mod common;
 

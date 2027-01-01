@@ -12,7 +12,7 @@ on one GPU (docs/rust-port/FINDINGS-PHASE2.md, section 1):
 
   docker run --rm --runtime nvidia -e NVIDIA_VISIBLE_DEVICES=0 -e HOME=/tmp \
     -v $PWD/topk_determinism.py:/t.py:ro --entrypoint python3 \
-    vllm-2080ti:0.3.5-post8-vllm0.34.0 /t.py
+    vllm-2080ti:0.3.10-vllm0.34.0 /t.py
 """
 import torch
 

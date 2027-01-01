@@ -11,7 +11,7 @@
 #   rust/scripts/cargo-in-reference.sh clippy --all-targets -- -D warnings
 #
 # Environment:
-#   RUSTPORT_IMAGE      reference image (default vllm-2080ti:0.3.5-post8-vllm0.34.0)
+#   RUSTPORT_IMAGE      reference image (default vllm-2080ti:0.3.10-vllm0.34.0)
 #   RUSTPORT_TOOLCHAIN  directory with rustup/, cargo/ and py/cmake (default ~/rustport/toolchain)
 #   RUSTPORT_GPUS       value for docker --gpus (default all); "none" gives the
 #                       container the driver library but no GPU device, for
@@ -105,7 +105,7 @@
 #                       other random cases (kernels-aot/golden/text.sh)
 set -euo pipefail
 
-image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
+image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.10-vllm0.34.0}
 toolchain=${RUSTPORT_TOOLCHAIN:-$HOME/rustport/toolchain}
 gpus=${RUSTPORT_GPUS:-all}
 jobs=${RUSTPORT_JOBS:-8}

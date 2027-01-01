@@ -23,18 +23,10 @@ elif [[ $ROUTE == muse* ]]; then
 fi
 IMAGE_ARGS+=(--limit-mm-per-prompt "{\"image\":$IMAGE_LIMIT,\"video\":0,\"audio\":0}")
 
+# What image/kernels.sh writes.
 aot_dir() {
-  local target=$HERE/../target
   case $ROUTE in
-    fp8kv1x) echo "$target/aot-route" ;;
-    fp8kv2x) echo "$BASE/aot/route-2x524K" ;;
-    fp8kv3x) echo "$BASE/aot/route-3x300K" ;;
-    fp8kv4x) echo "$BASE/aot/route-4x262K" ;;
-    int4align) echo "$target/aot-int4" ;;
-    nvfp4kv) echo "$target/aot-nvfp4kv" ;;
-    nvfp4kv1x) echo "$BASE/aot/route-nvfp4kv-1x1M" ;;
-    nvfp4kv2x) echo "$BASE/aot/route-nvfp4kv-2x524K" ;;
-    muse | museint4) echo "$BASE/aot/route-$ROUTE" ;;
+    fp8kv[1-4]x | int4align | nvfp4kv | nvfp4kv[12]x | muse | museint4) echo "$BASE/kernels/$ROUTE" ;;
     *) echo "rustport-server has no route $ROUTE" >&2; return 1 ;;
   esac
 }
@@ -79,8 +71,8 @@ start_port() {
     model=(--engram-config '{"disk_offload":true}')
   fi
   case $RELEASE in
-    # The launcher of v0.3.8, for every model.
-    0.3.8) model+=(--long-prefill-token-threshold 128 --prefill-schedule-interval 4) ;;
+    # The launcher since v0.3.8, for every model.
+    0.3.8 | 0.3.10) model+=(--long-prefill-token-threshold 128 --prefill-schedule-interval 4) ;;
     # That of v0.3.5-post8 for DFlash2 on two GPUs with several requests.
     *) [[ ${RUSTPORT_REF_DRAFT:-0} != 1 ]] || (( MAX_NUM_SEQS <= 1 )) ||
       model+=(--long-prefill-token-threshold 2560) ;;

@@ -21,7 +21,11 @@ of a TP2 rank of Qwen4-35B-A3B (8 query heads of 256, 1 KV head):
 
 Writes raw little-endian files and manifest.json to --out.
 
-Usage (on ki-rig): golden/run.sh p6-fast-prefill fast_prefill.py
+The fork's CUDA kernel is built without --use_fast_math since v0.3.9, which
+changes last bits of its results, so the run needs that image or a later one.
+
+Usage (on ki-rig):
+  RUSTPORT_IMAGE=vllm-2080ti:0.3.10-vllm0.34.0 golden/run.sh p11-fast-prefill fast_prefill.py
 """
 import argparse
 import json

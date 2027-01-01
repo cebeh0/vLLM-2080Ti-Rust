@@ -20,7 +20,7 @@ Plan and architecture are in [`docs/rust-port/`](../docs/rust-port/), above all 
 | `vllm-server` | The HTTP server on axum: validation of the requests, the OpenAI routes with and without streaming, `/tokenize`, `/metrics`, the status page `/dashboard`, the program `rustport-server`. |
 | `vllm-launcher` | The launcher `rustport-launcher`: settings, profiles, starting and stopping the server's container. Depends on none of the others. |
 
-`vllm-sys` loads vLLM `_C`, `_moe_C` and the Humming launcher from the reference image `vllm-2080ti:0.3.5-post8-vllm0.34.0`, for both models. Python is not needed for this. A library is loaded only if its SHA-256 matches the value in `src/library.rs`.
+`vllm-sys` loads vLLM `_C`, `_moe_C` and the Humming launcher from the reference image `vllm-2080ti:0.3.10-vllm0.34.0`, for both models. Python is not needed for this. A library is loaded only if its SHA-256 matches the value in `src/library.rs`.
 
 ## Setup in one line
 
@@ -44,11 +44,11 @@ The same by hand, from the checkout to the first chat, on a machine with two con
 
 **What has to be there first:**
 
-- **The reference image** `vllm-2080ti:0.3.5-post8-vllm0.34.0`, 36 GB. Exactly this release: the port checks its libraries by SHA-256. Either build it with `./build.sh` from a checkout of the original's tag `v0.3.5-post8` (not from this branch, which has a later release), or take the image that weicj publishes and give it the name the scripts expect:
+- **The reference image** `vllm-2080ti:0.3.10-vllm0.34.0`, 36 GB, the original's release v0.3.10. It is the only one, for both models. Exactly this release: the port checks its libraries by SHA-256. Either build it with `./build.sh` in this checkout, or take the image that weicj publishes and give it the name the scripts expect:
 
   ```bash
-  docker pull ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post8
-  docker tag ghcr.io/weicj/vllm-2080ti-definitive:v0.3.5-post8 vllm-2080ti:0.3.5-post8-vllm0.34.0
+  docker pull ghcr.io/weicj/vllm-2080ti-definitive:v0.3.10
+  docker tag ghcr.io/weicj/vllm-2080ti-definitive:v0.3.10 vllm-2080ti:0.3.10-vllm0.34.0
   ```
 
   Everything here was measured with an image from `build.sh`. With the published one the kernels have the same machine code, and the server starts and answers.
@@ -63,8 +63,8 @@ The scripts may note that a cache and a checkpoint under `/opt/ki-server` were n
 # 2. The crates. Apart from step 1 nothing else is downloaded.
 rust/scripts/cargo-in-reference.sh fetch --locked
 
-# 3. The kernels of Qwen4's eight routes, from the recipes in kernels-aot/routes. It notes that
-#    those of Muse Glimmer are left out: they need another reference image.
+# 3. The kernels of all ten routes, from the recipes in kernels-aot/routes. For one alone:
+#    rust/image/kernels.sh ~/rustport/kernels fp8kv1x
 rust/image/kernels.sh
 
 # 4. The runtime image and the launcher.
@@ -87,19 +87,10 @@ On a Ryzen 5 5600X the kernels take about 40 minutes and the image 6. The kernel
 
 The second model takes the same steps, with other files:
 
-- **A second reference image.** The libraries of both models come from the image above. The kernels of Muse are built with the original's release `v0.3.8`, in an image with one more of its own patches, so that the same requests give the same bits after every start ([FINDINGS-MUSE](../docs/rust-port/FINDINGS-MUSE.md) §2 and §3). In a checkout of the tag `v0.3.8`, here in `../vllm-0.3.8`:
-
-  ```bash
-  (cd ../vllm-0.3.8 && ./build.sh)    # vllm-2080ti:0.3.8-vllm0.34.0
-  rust/parity/ordered/build.sh        # vllm-2080ti-ordered:0.3.8-vllm0.34.0
-  ```
-
-  Or take the published `ghcr.io/weicj/vllm-2080ti-definitive:v0.3.8` and name it like the first line's image. It shares its large layers with the image above and needs only about 60 MB more.
-
 - **The checkpoint,** 17 GB. Measured is [Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored), an edited version of Meta's [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), which starts and gave the same answers as the original in a short test ([FINDINGS-MUSE](../docs/rust-port/FINDINGS-MUSE.md) §23).
 - **The draft model** [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), 1.8 GB.
 
-With the second image there, step 3 builds the kernels of both models. For Muse alone it is `rust/image/kernels.sh ~/rustport/kernels muse`. After step 4 the start is:
+For Muse alone step 3 is `rust/image/kernels.sh ~/rustport/kernels muse`. After step 4 the start is:
 
 ```bash
 rust/target/release/rustport-launcher --model-dir "$MODEL" --speculative-model "$DRAFT" \
@@ -109,11 +100,10 @@ rust/target/release/rustport-launcher --model-dir "$MODEL" --speculative-model "
 
 The last option lets the model call tools; without it the server refuses requests with `"tool_choice": "auto"`. The profile is the port's own and lies in `rust/profiles/`. It serves one request at a time with up to 1,048,576 tokens.
 
-**With INT4 weights** it is another profile, and three things differ:
+**With INT4 weights** it is another profile, and two things differ:
 
 - **The checkpoint** is Meta's [meta-models/Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4), 16 GB, with its own draft model [meta-models/Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant), 1.8 GB. The draft models of the two formats cannot be swapped.
-- **The kernels** come from the unchanged `vllm-2080ti:0.3.8-vllm0.34.0`; the image with ordered sums is not needed. For this route alone: `rust/image/kernels.sh ~/rustport/kernels museint4`.
-- **The profile** is `muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image`.
+- **The profile** is `muse15-30b/int4_w4a8/2x22G/tp2/dflash2-fp8kv-1x1M-text-image`. Its kernels alone: `rust/image/kernels.sh ~/rustport/kernels museint4`.
 
 ## Building and checking
 
@@ -127,7 +117,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o "$T/rustup-init.sh"
 RUSTUP_HOME=$T/rustup CARGO_HOME=$T/cargo sh "$T/rustup-init.sh" -y --no-modify-path \
     --profile minimal --default-toolchain stable -c clippy -c rustfmt
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$T:/toolchain" \
-    --entrypoint pip vllm-2080ti:0.3.5-post8-vllm0.34.0 \
+    --entrypoint pip vllm-2080ti:0.3.10-vllm0.34.0 \
     install --target /toolchain/py 'cmake>=3.26,<4'
 ```
 
@@ -170,8 +160,8 @@ An error is reported with the number of its first case. `RUSTPORT_DAMAGE_CASE` r
 
 ```bash
 export RUSTPORT_NETWORK=host
-export RUSTPORT_TRITON_AOT=~/rustport/aot/route-4x262K/triton
-export RUSTPORT_HUMMING_AOT=~/rustport/aot/route-4x262K/humming
+export RUSTPORT_TRITON_AOT=~/rustport/kernels/fp8kv4x/triton
+export RUSTPORT_HUMMING_AOT=~/rustport/kernels/fp8kv4x/humming
 rust/scripts/cargo-in-reference.sh run --release -p vllm-server --bin rustport-server -- \
     --route fp8kv4x --host 127.0.0.1 --port 8000 --served-model-name qwen4 \
     --gpu-memory-utilization 0.95 --reasoning-parser qwen4 --enable-prompt-tokens-details \
@@ -234,7 +224,7 @@ rust/image/kernels.sh ~/rustport/kernels    # the kernels, one directory per rou
 rust/image/build.sh ~/rustport/kernels      # the image with them
 ```
 
-`kernels.sh` leaves a route alone that is there already. A link to an output of `kernels-aot/build.sh` counts, too. Without further arguments it builds every route whose reference image is there, and `build.sh` takes every route it finds; both take route names after the directory, for example `rust/image/kernels.sh ~/rustport/kernels fp8kv1x`. A server without the kernels of its route says so and ends. The port's own kernels ([`kernels/`](kernels/)) are the same for all routes; `build.sh` compiles them itself. The server uses them by default; the launcher's `--new-kernels none` goes back to the original's, whose answers are the same as before bit for bit.
+`kernels.sh` leaves a route alone that is there already. A link to an output of `kernels-aot/build.sh` counts, too. Without further arguments it builds every route, and `build.sh` takes every route it finds; both take route names after the directory, for example `rust/image/kernels.sh ~/rustport/kernels fp8kv1x`. A server without the kernels of its route says so and ends. The port's own kernels ([`kernels/`](kernels/)) are the same for all routes; `build.sh` compiles them itself. The server uses them by default; the launcher's `--new-kernels none` goes back to the original's, whose answers are the same as before bit for bit.
 
 The first build takes a few minutes. After a change to the server only its layer is new. The image has about 4 GB; Docker shows more because it keeps the compressed layers, too.
 
@@ -265,7 +255,7 @@ python3 -I bench_report.py ~/rustport/bench/bench-*
 
 - Without further arguments, `run_http.sh` runs four steps: prompts with text, once more from the prefix cache, single requests and the launcher's startup checks. `http_report.sh` names a run that is missing steps. If there are several runs of both sides, `permutation.py` checks whether they differ above 2 048 tokens, with `--answers` the same for the single requests. A third argument selects the steps; `5678` are those with images, `9` is sampling with seed. `RUSTPORT_DEPTH=short` leaves out all prompts above 2 048 tokens.
 - `RUSTPORT_REF_DRAFT=1` makes `run_http.sh` run with DFlash2 on both sides. The port then always starts with `--allow-tight-kv`; the reference needs `RUSTPORT_ALLOW_TIGHT_KV=1` with several requests. The accepted drafts of every step are then compared too. `RUSTPORT_REF_MODE` sets the mode of both sides.
-- `RUSTPORT_REF_RELEASE=0.3.8` or `0.3.5-post8` picks the release of the original for a route of Qwen4, and the port then reads long prompts at the pace of that release. Without it, a route has the release its launcher defaults come from. `RUSTPORT_CLIENT_IMAGE` names the image that the prompts quote their sources from; runs that are compared need the same one. `RUSTPORT_PACE` sets the pace of the side `launcher` alone.
+- `RUSTPORT_REF_RELEASE` names the release of the original, `0.3.10` if nothing is said. The port then reads long prompts at the pace of that release. `0.3.8` is possible for both models, `0.3.5-post8` for Qwen4; above 2,048 tokens these two do not repeat their own answers for Qwen4. `RUSTPORT_CLIENT_IMAGE` names the image that the prompts quote their sources from; runs that are compared need the same one. `RUSTPORT_PACE` sets the pace of the side `launcher` alone.
 - `RUSTPORT_PLE_PLACEMENT=ram` puts the N-gram table into RAM on both sides; without it, both read its rows from the file.
 - `run_http.sh launcher <run>` starts the port with `rustport-launcher` and the runtime image instead of `cargo run`. The KV cache is then as large as the profile makes it, and the launcher decides where the N-gram table lies unless `RUSTPORT_PLE_PLACEMENT` says so. `RUSTPORT_ALLOW_TIGHT_KV=1` starts the container with the launcher's command line plus `--allow-tight-kv`.
 - `run_engine.sh` and `run_engine_port.sh` compare the engine without HTTP: the port admits every request at the same point as the reference, and schedule, drafts, tokens and logprobs must be the same. Above 2 048 tokens this works only with the recorded block selection (`RUSTPORT_TOPK=1` when recording, `--topk` for the port).

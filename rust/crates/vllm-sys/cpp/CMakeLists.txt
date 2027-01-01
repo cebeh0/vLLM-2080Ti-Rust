@@ -150,7 +150,7 @@ vllm_fork_cuda_object(gdn_object "${VLLM_FORK_SOURCE_DIR}" gdn_checkpoints.cu
   qwen4_sm75_gdn -DQWEN4_SM75_GDN_COLS=1)
 vllm_fork_cuda_object(qsa_paged_object "${VLLM_FORK_SOURCE_DIR}" qsa_sm75_paged.cu
   6052e5730b641ae05988e6e09a35af6dca68fa72203356fdc61cc4774b2e246d
-  qwen4_sm75_qsa_paged --use_fast_math)
+  qwen4_sm75_qsa_paged)
 # Since v0.3.9: puts the block selection of the QSA indexer into one fixed order.
 vllm_fork_cuda_object(qsa_det_topk_object "${VLLM_FORK_SOURCE_DIR}" qsa_det_topk.cu
   9d4c3744e4103eec56f22147c3be3c5e866e6d05ce27b421519f462482be8293
@@ -362,39 +362,18 @@ vllm_flashinfer_module(pcie_ipc_comm
 #   dtype_idx_i32_head_dim_qk_128_head_dim_vo_128_posenc_0_use_swa_<bool>_
 #   use_logits_cap_False_f16qk_False_kv_stride_equal
 # cpp/flashinfer/*.in hold what FlashInfer's templates give for them, with the
-# two values that differ left open. v0.3.8 of the fork patches the scheduler
-# (flashinfer-fp8-verify-tile-q.patch); the image this is built in is v0.3.5,
-# whose FlashInfer is otherwise the same, so the patch is applied here. Every
-# generated file must have the SHA-256 of the file in the reference's cache.
+# two values that differ left open. Since v0.3.8 the fork patches the scheduler
+# (flashinfer-fp8-verify-tile-q.patch), so the image has to be of that release or
+# a later one. Every file must have the SHA-256 of the file in the reference's
+# cache.
 #
 # batch_prefill.cu names kernels for Q tiles of 32 rows, which FlashInfer
 # compiles for heads of 512 and more dimensions only. The scheduler never picks
 # them here, and as in the reference they stay undefined in the library.
 
-set(prefill_patch "${VLLM_MUSE_SOURCE_DIR}/patches/muse/flashinfer-fp8-verify-tile-q.patch")
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${prefill_patch}")
-vllm_require_sha256("${prefill_patch}"
-  f29800f1fe10ee93b5e0fd7f9d42755e1a22418391f81d1306ed740f95e403be "fork v0.3.8")
 set(prefill_dir "${CMAKE_CURRENT_BINARY_DIR}/flashinfer/batch_prefill")
-set(prefill_patched "${prefill_dir}/patched/flashinfer/data")
-file(REMOVE_RECURSE "${prefill_dir}/patched")
-file(COPY "${VLLM_FLASHINFER_DATA}/include/flashinfer/attention/scheduler.cuh"
-  DESTINATION "${prefill_patched}/include/flashinfer/attention")
-file(COPY "${VLLM_FLASHINFER_DATA}/csrc/batch_prefill.cu"
-  "${VLLM_FLASHINFER_DATA}/csrc/batch_prefill_paged.cu" DESTINATION "${prefill_patched}/csrc")
-find_program(VLLM_PATCH_EXECUTABLE patch REQUIRED)
-execute_process(
-  COMMAND "${VLLM_PATCH_EXECUTABLE}" "--directory=${prefill_dir}/patched" --strip=1 --batch
-    --forward --fuzz=0 "--input=${prefill_patch}"
-  OUTPUT_VARIABLE prefill_output ERROR_VARIABLE prefill_output RESULT_VARIABLE prefill_result)
-if(NOT prefill_result EQUAL 0)
-  message(FATAL_ERROR "${prefill_patch} does not apply: ${prefill_output}")
-endif()
-set(prefill_scheduler "${prefill_dir}/include/flashinfer/attention/scheduler_muse_tileq_v1.cuh")
-configure_file("${prefill_patched}/include/flashinfer/attention/scheduler.cuh"
-  "${prefill_scheduler}" COPYONLY)
-vllm_require_sha256("${prefill_scheduler}"
-  8e5380a24942cb4fb3a4e8817bc99198430753f5f27260220c6e9224aef4f587 "FlashInfer of v0.3.8")
+vllm_require_sha256("${VLLM_FLASHINFER_DATA}/include/flashinfer/attention/scheduler_muse_tileq_v1.cuh"
+  8e5380a24942cb4fb3a4e8817bc99198430753f5f27260220c6e9224aef4f587 "FlashInfer since v0.3.8 of the fork")
 
 # Fills in <template> like configure_file, which would add a newline at the end.
 function(vllm_fill_in template output)
@@ -409,7 +388,7 @@ function(vllm_flashinfer_batch_prefill module USE_SLIDING_WINDOW config_sha256)
   set(dir "${prefill_dir}/${module}")
   vllm_fill_in(flashinfer/batch_prefill_config.inc.in "${dir}/batch_prefill_config.inc")
   vllm_require_sha256("${dir}/batch_prefill_config.inc" "${config_sha256}" "reference's cache")
-  configure_file("${prefill_patched}/csrc/batch_prefill.cu" "${dir}/batch_prefill.cu" COPYONLY)
+  configure_file("${VLLM_FLASHINFER_DATA}/csrc/batch_prefill.cu" "${dir}/batch_prefill.cu" COPYONLY)
   vllm_require_sha256("${dir}/batch_prefill.cu"
     6bd9fc14516c36e39079b170773ce8623c6a9993ba3a5a1304c0c2034afd8523 "reference's cache")
   configure_file("${VLLM_FLASHINFER_DATA}/csrc/batch_prefill_jit_binding.cu"
@@ -420,9 +399,6 @@ function(vllm_flashinfer_batch_prefill module USE_SLIDING_WINDOW config_sha256)
     "${dir}/batch_prefill_paged.cuh" COPYONLY)
   vllm_require_sha256("${dir}/batch_prefill_paged.cuh"
     70fef62609c646e81dc80ad30359435826d8e21f6dcf16d56c2523bcf713a7f4 "reference's cache")
-  # The patched scheduler includes its neighbours by relative names.
-  set(includes -isystem "${prefill_dir}/include"
-    -isystem "${VLLM_FLASHINFER_DATA}/include/flashinfer/attention")
   set(objects "")
   set(kernel_sha256 ${ARGN})
   set(masks kNone kCausal kCustom kMultiItemScoring)
@@ -433,12 +409,12 @@ function(vllm_flashinfer_batch_prefill module USE_SLIDING_WINDOW config_sha256)
       vllm_fill_in(flashinfer/batch_prefill_${kind}_kernel.cu.in "${dir}/${name}.cu")
       list(POP_FRONT kernel_sha256 expected_sha256)
       vllm_require_sha256("${dir}/${name}.cu" "${expected_sha256}" "reference's cache")
-      vllm_flashinfer_object(object ${module} ${name} "${dir}/${name}.cu" ${includes})
+      vllm_flashinfer_object(object ${module} ${name} "${dir}/${name}.cu")
       list(APPEND objects "${object}")
     endforeach()
   endforeach()
   foreach(name batch_prefill batch_prefill_jit_binding)
-    vllm_flashinfer_object(object ${module} ${name} "${dir}/${name}.cu" ${includes})
+    vllm_flashinfer_object(object ${module} ${name} "${dir}/${name}.cu")
     list(APPEND objects "${object}")
   endforeach()
   vllm_flashinfer_library(${module} ${objects})

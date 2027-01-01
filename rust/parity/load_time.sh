@@ -22,7 +22,7 @@ if [[ ${1:-} != --within ]]; then
   if [[ ${RUSTPORT_COLD:-0} == 1 ]]; then
     python3 -I "$HERE/cold_cache.py" "$HERE/../target/release"
     docker run --rm --mount "type=bind,source=$HERE,target=/rp-parity,readonly" --entrypoint python3 \
-      "${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}" -I /rp-parity/cold_cache.py --stay-under 512 /
+      "${RUSTPORT_IMAGE:-vllm-2080ti:0.3.10-vllm0.34.0}" -I /rp-parity/cold_cache.py --stay-under 512 /
   fi
   # cargo runs the program through this script, with the library path it sets.
   exec "$HERE/../scripts/cargo-in-reference.sh" \

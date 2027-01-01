@@ -28,7 +28,7 @@
 #   kernels-aot/build.sh <route-dir> <out-dir>
 #
 # Environment:
-#   RUSTPORT_IMAGE  reference image (default vllm-2080ti:0.3.5-post8-vllm0.34.0)
+#   RUSTPORT_IMAGE  reference image (default vllm-2080ti:0.3.10-vllm0.34.0)
 #   RUSTPORT_JOBS   parallel compiles (default 10; ki-rig has 12 cores, 64 GB RAM)
 #
 # <out-dir>/triton has the layout of a Triton cache, <out-dir>/humming one
@@ -39,7 +39,7 @@ if [[ $# -ne 2 ]]; then
   echo "usage: $0 <route-dir> <out-dir>" >&2
   exit 2
 fi
-image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
+image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.10-vllm0.34.0}
 jobs=${RUSTPORT_JOBS:-10}
 tools=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 route=$(cd "$1" && pwd)

@@ -13,7 +13,7 @@
 # none, as in port.sh) and RUSTPORT_FP16_SUMS count here, too.
 #
 #   RUSTPORT_PACE            how long prompts are read beside other requests: as
-#                            the launcher of 0.3.8 or 0.3.5-post8 has it, or own,
+#                            the launcher of 0.3.10, 0.3.8 or 0.3.5-post8 has it, or own,
 #                            the port's launcher's choice (default:
 #                            RUSTPORT_REF_RELEASE if that is set, else own)
 #   RUSTPORT_LAUNCHER        the program (default: target/release/rustport-launcher)
@@ -35,7 +35,7 @@ launcher_args() {
   [[ ${RUSTPORT_FP16_SUMS:-0} != 1 ]] || new+=(--fp16-sums)
   local -a pace=()
   case ${RUSTPORT_PACE:-${RUSTPORT_REF_RELEASE:-own}} in
-    0.3.8) pace=(--set LONG_PREFILL_TOKEN_THRESHOLD=128 --set PREFILL_SCHEDULE_INTERVAL=4) ;;
+    0.3.8 | 0.3.10) pace=(--set LONG_PREFILL_TOKEN_THRESHOLD=128 --set PREFILL_SCHEDULE_INTERVAL=4) ;;
     0.3.5-post8) pace=(--set LONG_PREFILL_TOKEN_THRESHOLD=2560 --set PREFILL_SCHEDULE_INTERVAL=1) ;;
   esac
   launcher_cmd=("${RUSTPORT_LAUNCHER:-$HERE/../target/release/rustport-launcher}"

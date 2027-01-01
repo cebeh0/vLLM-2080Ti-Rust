@@ -3,7 +3,7 @@
 // based on upstream vLLM (github.com/vllm-project/vllm).
 
 //! Kernel libraries of the reference image, loaded without Python.
-//! Runs inside `vllm-2080ti:0.3.5-post8-vllm0.34.0` with GPUs.
+//! Runs inside `vllm-2080ti:0.3.10-vllm0.34.0` with GPUs.
 
 use std::path::Path;
 

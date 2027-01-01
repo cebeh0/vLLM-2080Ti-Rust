@@ -7,7 +7,7 @@
 # target/trace/librustport_trace.so. Usage: build.sh
 # Environment: RUSTPORT_IMAGE as in scripts/cargo-in-reference.sh.
 set -euo pipefail
-image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.5-post8-vllm0.34.0}
+image=${RUSTPORT_IMAGE:-vllm-2080ti:0.3.10-vllm0.34.0}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 out=$(realpath -m "$here/../../target/trace")
 mkdir -p "$out"

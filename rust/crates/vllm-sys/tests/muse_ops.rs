@@ -9,7 +9,7 @@
 //! `$RUSTPORT_GOLDEN_DIR/p8-kernels` (`cached_ops/` is FlashInfer's directory
 //! of that name). The INT4 products are those of v0.3.9: their values are
 //! compared with v0.3.8, their machine code with what the fork's recipe makes
-//! of `w4a8.cu`. Runs inside `vllm-2080ti:0.3.5-post8-vllm0.34.0` with a GPU.
+//! of `w4a8.cu`. Runs inside `vllm-2080ti:0.3.10-vllm0.34.0` with a GPU.
 
 mod common;
 

@@ -38,7 +38,7 @@ pub const LIBRARIES_VARIABLE: &str = "RUSTPORT_LIBRARIES";
 pub struct ReferenceLibrary {
     /// Path below `site-packages`.
     pub relative_path: &'static str,
-    /// SHA-256 in the image `vllm-2080ti:0.3.5-post8-vllm0.34.0`.
+    /// SHA-256 in the image `vllm-2080ti:0.3.10-vllm0.34.0`.
     pub sha256: &'static str,
 }
 
@@ -67,15 +67,15 @@ pub const REFERENCE_LIBRARIES: [ReferenceLibrary; 3] = [
 pub const FORK_IMAGE_LIBRARIES: [ReferenceLibrary; 3] = [
     ReferenceLibrary {
         relative_path: "vllm/models/qwen4_exp/nvidia/qwen4_sm75_qsa_wmma.so",
-        sha256: "db44622379c29451fa8053ff3a56d7f68ca3724e07b0396ec57b588333520a63",
+        sha256: "98e39ddb2e03346465e9c760cc56d8cbb799659fbeb980b05fc3da8b63c934a7",
     },
     ReferenceLibrary {
         relative_path: "vllm/models/qwen4_exp/nvidia/qwen4_sm75_dcp_direct_fp32.so",
-        sha256: "9d97485a1f056ac662288bd97ed29dc308afacde21e797ad76cc0bb2f7d4e379",
+        sha256: "c01bcac5ea60f546aed35e58e0d041817edb5afb33873730acdf4d09074ebddc",
     },
     ReferenceLibrary {
         relative_path: "_vllm_sm75_nvfp4_marlin.so",
-        sha256: "f7159b361adfd30ee9c03f125aac385906e62e92461df9ba0a6df787076058d4",
+        sha256: "72711d8569e631c91dc0cc7264a47b7149297435a124bca03c0e6439b32c67a5",
     },
 ];
 
@@ -85,11 +85,11 @@ pub const FORK_IMAGE_LIBRARIES: [ReferenceLibrary; 3] = [
 pub const FORK_PYBIND_LIBRARIES: [ReferenceLibrary; 3] = [
     ReferenceLibrary {
         relative_path: "qwen4_sm75_gdn.so",
-        sha256: "b5c3bf1d5da0e201e5ef77dcd269d47c4d4dd109d733a794974a5b425a3bb3ad",
+        sha256: "28f02d299908ffdfb0ef8904e80861ab10663c65113f91f1b0b8e06a707cbaa6",
     },
     ReferenceLibrary {
         relative_path: "vllm/models/qwen4_exp/nvidia/ops/qwen4_sm75_qsa_paged.so",
-        sha256: "9b616dc6f5a0c9799a44173a24c5fd3cda85f54fbbbb065fe611ed0ac6864ae7",
+        sha256: "68ae2491d8713143bd7e81443257ffd5bf197536b42766019037d2bc34be764d",
     },
     ReferenceLibrary {
         relative_path: "flash_qla_legacy_gdn.so",

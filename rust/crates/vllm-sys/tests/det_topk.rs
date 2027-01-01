@@ -5,7 +5,7 @@
 //! `sm75_fork::canonicalize_topk`, the fork's `qsa_det_topk.cu` of v0.3.9: the
 //! same machine code as the extension the fork's own recipe builds, the same
 //! results, and the order they promise. Runs inside
-//! `vllm-2080ti:0.3.5-post8-vllm0.34.0` with GPUs.
+//! `vllm-2080ti:0.3.10-vllm0.34.0` with GPUs.
 
 mod common;
 
