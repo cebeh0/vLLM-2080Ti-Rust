@@ -22,6 +22,7 @@ Test-time only; the Rust runtime does not use Python.
 import argparse
 import hashlib
 import json
+import os
 import random
 import warnings
 from pathlib import Path
@@ -29,6 +30,9 @@ from pathlib import Path
 import numpy as np
 import torch
 from image import pattern, pil
+
+# Another number makes other random cases than those of the tests.
+SEED = int(os.environ.get("GOLDEN_SEED", 0))
 
 
 def image_processor(model):
@@ -54,7 +58,7 @@ def part_resize(args):
 
     processor = image_processor(args.model)
     unit = processor.patch_size * processor.merge_size
-    rng = random.Random(150)
+    rng = random.Random(SEED + 150)
     side = lambda: int(2 ** rng.uniform(0, rng.choice((5, 9, 12, 14))))
     with open(args.out / "resize.jsonl", "w") as out:
         for number in range(20000):

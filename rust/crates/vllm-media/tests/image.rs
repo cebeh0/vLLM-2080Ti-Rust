@@ -34,7 +34,13 @@ fn cases(run: &str, file: &str, count: usize) -> Vec<Json> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(cases.len(), count, "{file}");
+    // Other cases than the tests' own (`GOLDEN_SEED`) are as many as they are.
+    let other = std::env::var_os("RUSTPORT_DAMAGE_GOLDENS").is_some();
+    assert!(
+        other || cases.len() == count,
+        "{file}: {} cases",
+        cases.len()
+    );
     cases
 }
 

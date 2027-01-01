@@ -44,7 +44,13 @@ pub fn lines(file: &str, count: usize) -> Vec<Json> {
             })
         })
         .collect();
-    assert_eq!(cases.len(), count, "{file}");
+    // Other cases than the tests' own (`GOLDEN_SEED`) are as many as they are.
+    let other = std::env::var_os("RUSTPORT_DAMAGE_GOLDENS").is_some();
+    assert!(
+        other || cases.len() == count,
+        "{file}: {} cases",
+        cases.len()
+    );
     cases
 }
 
@@ -129,6 +135,39 @@ pub fn config_of(config: &str, first: &Json) -> ServerConfig {
         media: media(),
         dashboard: None,
     }
+}
+
+/// The server of Muse Glimmer.
+pub fn muse_config() -> ServerConfig {
+    let model = env("RUSTPORT_MODEL_DIR_MUSE");
+    ServerConfig {
+        served_model_names: vec!["muse".to_owned()],
+        model: model.to_str().unwrap().to_owned(),
+        system_fingerprint: "F".to_owned(),
+        chat_format: ChatFormat::Muse,
+        parsers: ParserConfig {
+            format: ChatFormat::Muse,
+            reasoning: true,
+            tools: true,
+            strict_tools: true,
+        },
+        default_chat_template_kwargs: Dict::new(),
+        enable_prompt_tokens_details: true,
+        speculative_decoding: false,
+        log_stats: true,
+        allowed_origins: vec!["*".into()],
+        api_keys: Vec::new(),
+        media: MediaConfig {
+            processor: image_processor(&model, &json!({})).unwrap(),
+            ..media()
+        },
+        dashboard: None,
+    }
+}
+
+pub fn muse_route() -> RouteSampling {
+    let model = env("RUSTPORT_MODEL_DIR_MUSE");
+    RouteSampling::from_model_dir(&model, 202_048, 262_144).unwrap()
 }
 
 /// What the goldens' server does with images: the launcher's options, and one

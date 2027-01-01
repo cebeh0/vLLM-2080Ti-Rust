@@ -39,6 +39,7 @@ import glob
 import hashlib
 import io
 import json
+import os
 import random
 import re
 import struct
@@ -1293,7 +1294,7 @@ def part_broken(args):
 
     # A damaged header may ask for a large image. Smaller limits than the
     # server's would change what is tested, so such files are left out.
-    out, rng, left = Out(args, "broken"), random.Random(60), 0
+    out, rng, left = Out(args, "broken"), random.Random(int(os.environ.get("GOLDEN_SEED", 60))), 0
     for name, data in all_files(args.model):
         if len(data) > 6000 or name.startswith("none"):
             continue

@@ -11,47 +11,18 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{env, media, start, Exchange};
+use common::{muse_config, muse_route, start, Exchange};
 use serde_json::{json, Value as Json};
 use vllm_core::FinishReason;
 use vllm_runner::engine::{EngineCommand, EngineEvent, EngineInbox, EngineRequest, RequestOutput};
-use vllm_runner::request::RouteSampling;
-use vllm_server::{image_processor, MediaConfig, ServerConfig, Service};
+use vllm_server::Service;
 use vllm_sys::library::{load_reference_libraries, DEFAULT_SITE_PACKAGES};
-use vllm_text::parser::ParserConfig;
-use vllm_text::pyjson::Dict;
-use vllm_text::ChatFormat;
 
 /// A picture of one pixel.
 const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 
 fn server() -> (Arc<Service>, EngineInbox) {
-    let model = env("RUSTPORT_MODEL_DIR_MUSE");
-    let config = ServerConfig {
-        served_model_names: vec!["muse".to_owned()],
-        model: model.to_str().unwrap().to_owned(),
-        system_fingerprint: "F".to_owned(),
-        chat_format: ChatFormat::Muse,
-        parsers: ParserConfig {
-            format: ChatFormat::Muse,
-            reasoning: true,
-            tools: true,
-            strict_tools: true,
-        },
-        default_chat_template_kwargs: Dict::new(),
-        enable_prompt_tokens_details: true,
-        speculative_decoding: false,
-        log_stats: true,
-        allowed_origins: vec!["*".into()],
-        api_keys: Vec::new(),
-        media: MediaConfig {
-            processor: image_processor(&model, &json!({})).unwrap(),
-            ..media()
-        },
-        dashboard: None,
-    };
-    let route = RouteSampling::from_model_dir(&model, 202_048, 262_144).unwrap();
-    start(config, &route)
+    start(muse_config(), &muse_route())
 }
 
 /// A chat, and what the engine gets of it, if anything.

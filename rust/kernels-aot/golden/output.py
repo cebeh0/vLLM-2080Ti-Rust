@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from text import Out, dump, error, load_tokenizer, random_text  # noqa: E402
+from text import SEED, Out, dump, error, load_tokenizer, random_text  # noqa: E402
 
 TOP = 248320
 STOP_TOKENS = (248046, 248044)
@@ -256,7 +256,7 @@ def case_of(proc):
 
 def part_text(args):
     tok = load_tokenizer(args.model)
-    rng = random.Random(81)
+    rng = random.Random(SEED + 81)
     gen = Tokens(tok, rng)
     out = Out(args.out / "text.jsonl")
     for case in range(6000):
@@ -343,7 +343,7 @@ def finish_of(rng, ids):
 
 def part_stop(args):
     tok = load_tokenizer(args.model)
-    rng = random.Random(82)
+    rng = random.Random(SEED + 82)
     gen = Tokens(tok, rng)
     out = Out(args.out / "stop.jsonl")
     seen = {}
@@ -438,7 +438,7 @@ def part_logprobs(args):
     from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
 
     tok = load_tokenizer(args.model)
-    rng = random.Random(83)
+    rng = random.Random(SEED + 83)
     gen = Tokens(tok, rng)
     servers = {}
     for name, cls in (("completion", OpenAIServingCompletion), ("chat", OpenAIServingChat)):
@@ -554,7 +554,7 @@ def part_words(args):
     from vllm.sampling_params import SamplingParams
 
     tok = load_tokenizer(args.model)
-    rng = random.Random(84)
+    rng = random.Random(SEED + 84)
     specials = Tokens(tok, rng).specials
 
     def encode(words):

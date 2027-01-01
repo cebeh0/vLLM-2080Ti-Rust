@@ -35,7 +35,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from output import Processor, spec_of, steps_of  # noqa: E402
-from text import Out, load_renderer, load_tokenizer, random_text  # noqa: E402
+from text import SEED, Out, load_renderer, load_tokenizer, random_text  # noqa: E402
 
 EOS = 248046
 PARSER = "qwen4"
@@ -401,7 +401,7 @@ def final_text(tok, ids, adjusted):
 
 def part_full(args):
     tok = load_tokenizer(args.model)
-    rng = random.Random(91)
+    rng = random.Random(SEED + 91)
     restart = count_ids()
     speech = Speech(tok, rng)
     classes = {config: parser_class(config, tok) for config in CONFIGS}
@@ -458,7 +458,7 @@ def summary(seen, result):
 
 def part_stream(args):
     tok = load_tokenizer(args.model)
-    rng = random.Random(92)
+    rng = random.Random(SEED + 92)
     restart = count_ids()
     speech = Speech(tok, rng)
     classes = {config: parser_class(config, tok) for config in CONFIGS}
@@ -522,7 +522,7 @@ def lagging(rng, tok, ids, adjusted):
 
 def part_lag(args):
     tok = load_tokenizer(args.model)
-    rng = random.Random(93)
+    rng = random.Random(SEED + 93)
     restart = count_ids()
     speech = Speech(tok, rng)
     classes = {config: parser_class(config, tok) for config in CONFIGS}
@@ -585,7 +585,7 @@ def part_args(args):
     """Every string against every schema, as whole outputs and token by token;
     calls with an odd body."""
     tok = load_tokenizer(args.model)
-    rng = random.Random(94)
+    rng = random.Random(SEED + 94)
     restart = count_ids()
     cls = parser_class("both", tok)
     out = Out(args.out / "args.jsonl")
