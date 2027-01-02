@@ -64,12 +64,12 @@ class Failed(Exception):
     """Ends the program with a message."""
 
 
-def git(*args, at=ROOT):
+def git(*args, at=ROOT, errors="strict"):
     done = subprocess.run(["git", *args], cwd=at, capture_output=True, check=False)
     if done.returncode:
         said = done.stderr.decode("utf-8", "replace").strip()
         raise Failed(f"git {args[0]}: {said}")
-    return done.stdout.decode("utf-8")
+    return done.stdout.decode("utf-8", errors)
 
 
 class Tree:

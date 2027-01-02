@@ -194,7 +194,10 @@ def commits(_):
     mail = done.stdout.decode().strip().lower()
     if mail and not PUBLIC_MAIL.fullmatch(mail):
         for commit in git("rev-list", new).split():
-            whole = git("show", "--format=raw", "--patch", "--no-ext-diff", "--text", commit)
+            # Git may cut the heading of a hunk inside a character. The address is found all the same.
+            whole = git(
+                "show", "--format=raw", "--patch", "--no-ext-diff", "--text", commit, errors="replace"
+            )
             if mail in whole.lower():
                 problems.append(f"{commit[:10]}: holds the mail address of the global git settings")
     where = ""
