@@ -19,7 +19,7 @@ allow a phase in that form, the deviation is justified and marked as a question 
 | A3 | Host targets after `nsys` | `nsys`/`ncu` are missing in the image and on the host. It was measured with the Torch profiler (CUPTI) and `/proc` | Targets below from this measurement. A follow-up measurement with `nsys` is optional and needs an installation on `ki-rig` |
 | A4 | Precompile or rewrite Triton kernels per kernel | Two fork kernels have the context length as `constexpr` (up to 4096 variants) | Precompile with enumeration; rewrite only after a separate approval per kernel |
 | A5 | No Python runtime dependency | The ahead-of-time build of the Triton and Humming kernels needs Python, Triton 3.8.0 and NVRTC 13.0 | Python only as a **build** dependency (container build), not at runtime |
-| A6 | Phase 2: token IDs exact over 50 prompts | The parity reference is bitwise equal against itself only up to 2 048 tokens of context. Above that, `torch.ops._C.persistent_topk` selects the QSA blocks non-deterministically on SM75. With a fixed selection it is bitwise equal over all 50 prompts ([FINDINGS-PHASE2.md](FINDINGS-PHASE2.md), section 1) | **Chosen on 2026-12-19 (option A):** up to 2 048 tokens of context the criterion stays unchanged. Above that a replay test per module with the recorded block selection of the reference checks, plus an end-to-end comparison against the measured spread of reference against reference. Reference and port keep `persistent_topk`. **INT4 (decided on 2026-12-23):** the spread applies at every length, because the reference does not repeat itself there even below 2 048 tokens. **Since 2027-01-01** the port has the original's second kernel of v0.3.9 behind `persistent_topk` and repeats itself at every length ([FINDINGS-V039.md](FINDINGS-V039.md) §2). A6 stays for comparisons with v0.3.8 and older |
+| A6 | Phase 2: token IDs exact over 50 prompts | The parity reference is bitwise equal against itself only up to 2 048 tokens of context. Above that, `torch.ops._C.persistent_topk` selects the QSA blocks non-deterministically on SM75. With a fixed selection it is bitwise equal over all 50 prompts ([FINDINGS-PHASE2.md](FINDINGS-PHASE2.md), section 1) | **Chosen on 2026-12-19 (option A):** up to 2 048 tokens of context the criterion stays unchanged. Above that a replay test per module with the recorded block selection of the reference checks, plus an end-to-end comparison against the measured spread of reference against reference. Reference and port keep `persistent_topk`. **INT4 (decided on 2026-12-23):** the spread applies at every length, because the reference does not repeat itself there even below 2 048 tokens. **Since 2027-01-01** the port has the original's second kernel of v0.3.9 behind `persistent_topk` and repeats itself at every length ([FINDINGS-V039.md](FINDINGS-V039.md) §2). A6 stays for comparisons with v0.3.8 and older; with v0.3.10 all eight profiles are bitwise equal without it (§7) |
 
 ## Host targets (proposal)
 
@@ -97,6 +97,7 @@ Completed on 2026-12-21. Result, open confirmations and carry-over into later ph
   - INT4 W4A16 (2 × T10)
   - FP8 weights (4 × T10)
 - Routes without target hardware keep the status "not validated".
+- Since 2027-01-01 the three are no longer in the port ([the decision](#only-two-rtx-2080-ti-with-nvlink)).
 
 ### Phase 4 – TP4 / DCP2
 
@@ -105,6 +106,7 @@ Completed on 2026-12-21 with the status "built, not validated". Result, open ite
 Plan approved on 2026-12-21: [PLAN-PHASE4.md](PLAN-PHASE4.md). Without four GPUs, building blocks 1 to 8 and 10 are built; building block 9 (parity on 4 × T10) follows with the hardware. Findings: [FINDINGS-PHASE4.md](FINDINGS-PHASE4.md). State per profile, across all phases: [STATUS.md](STATUS.md).
 
 - Only with access to 4 × T10. Without this hardware the phase is built and listed as "not validated".
+- Since 2027-01-01 it is no longer in the port ([the decision](#only-two-rtx-2080-ti-with-nvlink)), and building block 9 is dropped.
 
 ### Phase 5 – scheduler and HTTP server
 
@@ -118,7 +120,7 @@ Plan approved on 2026-12-21, with all proposals: [PLAN-PHASE5.md](PLAN-PHASE5.md
 
 ### Phase 6 – spec decode, CUDA graphs, start modes
 
-Completed for two cards on 2026-12-27. Acceptance and carry-over into Phase 7: [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), section 25. Part E (TP4 with DCP2) is not started.
+Completed for two cards on 2026-12-27. Acceptance and carry-over into Phase 7: [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), section 25. Part E (TP4 with DCP2) was not started and is dropped ([the decision](#only-two-rtx-2080-ti-with-nvlink)).
 
 Plan approved on 2026-12-23, with all proposals: [PLAN-PHASE6.md](PLAN-PHASE6.md). Part A (DFlash2 in `safe`), part B (`fast`), part C (`normal`, `aggressive`), part D (wrap-up for two cards), part E (TP4 with DCP2, only at the user's request). Findings: [FINDINGS-PHASE6.md](FINDINGS-PHASE6.md), building blocks 1 to 19 are done.
 
@@ -205,7 +207,9 @@ Checked on the test machine the same day: the kernels of the moved recipe `fp8kv
 
 **How further releases are handled:** every new release of weicj's fork is looked through for what concerns the port's models: kernels, bug fixes, new models. Only that is taken over. As the user decided on 2027-01-01, comparisons and tests are repeated only for the models for which the release can actually change something.
 
-**v0.3.9 is merged** since 2027-01-01, without a conflict ([FINDINGS-V039.md](FINDINGS-V039.md)). Taken over so far: the repeatable block selection of Qwen4, the new INT4 kernel of Muse Glimmer, and scales for the FP8 KV cache from a file. Not done yet, because it needs the release's image: the new rejection sampling, the attention kernel without fast math, the comparison of every profile, and the speed. That image is to be made from the announced `v0.3.9-post1`. As the user decided on 2027-01-01, the pull request with the port's two Muse profiles waits for it as well.
+**v0.3.9 is merged** since 2027-01-01, without a conflict ([FINDINGS-V039.md](FINDINGS-V039.md)). Taken over: the repeatable block selection of Qwen4, the new INT4 kernel of Muse Glimmer, and scales for the FP8 KV cache from a file.
+
+**v0.3.10 is merged** since the same day; it came in the place of the announced `v0.3.9-post1`. With its image came the rest: the new rejection sampling, the attention kernel without fast math, and one image to build both models from. All eight profiles for two cards with 22 GB were compared with it and are bitwise equal at every length, so deviation A6 is not needed with this reference. Measured at 260 W in the night to 2027-01-02, answers are written 1.24 to 1.25 times as fast as by v0.3.10 with an FP8 KV cache of Qwen4, 1.12 times with an NVFP4 KV cache, and with Muse Glimmer 1.24 times (NVFP4 weights) and 1.17 times (INT4 weights).
 
 ### Phase 9 – new GPU kernels
 
@@ -284,9 +288,17 @@ The rest is communication and host. In the prefill of 32 768 tokens QSA takes 25
 
 **Result:** the answers are those of the original bit for bit with its kernels. Prompts are read 2.2 to 2.4 times as fast as with NVFP4 weights, as quickly as by the original, and answers are written 1.20 times as fast as by the original, 1 to 3 % slower than with NVFP4 weights.
 
+### Only two RTX 2080 Ti with NVLink
+
+**Decided by the user on 2027-01-01:** the repository is adapted so that its focus is two RTX 2080 Ti with NVLink and nothing else. Done the same day:
+
+- **Taken out of the port:** the code for four cards (TP4, DCP2, FP8 weights of Qwen4's experts, the simulated run), the T10 profile with NVFP4 KV (1×208K) and the one with INT4 weights of Qwen4 (1×420K), with their kernels, tests and recordings' recipes. One commit each, so that one alone can come back. What was known about them is in [STATUS.md](STATUS.md#what-is-no-longer-in-the-port).
+- **Not touched:** the original's own files, among them its profiles for other cards, so that new releases can be merged without conflicts; and the findings and plans of earlier phases, which are records.
+- **Qwen4 with INT4 weights** could come back as a profile of the port's own for 2 × 22 GB. That is not planned.
+
 ### Later – NVFP4 checkpoints of Qwen4 in another packing
 
-Planned by the user on 2027-01-01 for the time after `v0.3.9-post1`; not started, nothing downloaded. The occasion is [Agent-Venus-35BA3B](https://huggingface.co/inclusionAI/Agent-Venus-35BA3B), a finetune of Qwen4-35B-A3B for agents, whose `config.json` has the sizes of the base model. What is known is from the model cards and configurations only:
+Planned by the user on 2027-01-01 for the time after v0.3.10 is done; not started, nothing downloaded. The occasion is [Agent-Venus-35BA3B](https://huggingface.co/inclusionAI/Agent-Venus-35BA3B), a finetune of Qwen4-35B-A3B for agents, whose `config.json` has the sizes of the base model. What is known is from the model cards and configurations only:
 
 - The original checkpoint is not quantized and has 113.6 GB, too much for the two cards. [IteraCompute/Agent-Venus-35BA3B-NVFP4](https://huggingface.co/IteraCompute/Agent-Venus-35BA3B-NVFP4) (46.9 GB) has the routed experts in NVFP4 and the N-gram table in FP8, like the checkpoint in use here, but packed as `compressed-tensors` (`nvfp4-pack-quantized`).
 - Launcher and loader know NVFP4 for Qwen4 as written by ModelOpt only. They would have to learn the other packing; its tensor names were not looked at yet.

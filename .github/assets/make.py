@@ -21,21 +21,21 @@ FONT = "system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, san
 BENCHMARK = "Benchmark text: nearly every draft is right"
 
 # 1 x 1M profiles, FP8 KV, `fast` with DFlash2 and 7 draft tokens, 2 x 260 W,
-# the port with its new kernels: docs/rust-port/FINDINGS-KERNELS.md, section
-# 10.1, INT4 weights FINDINGS-MUSE-INT4.md, section 15. Port, then original.
+# the port with its new kernels against v0.3.10: docs/rust-port/FINDINGS-V039.md,
+# section 8. Port, then original.
 SPEED = [
     # prompt, remark, decode, prefill
     ("Qwen4-35B-A3B, NVFP4 weights", [
-        ("4K prompt", "answers 1.25 × as fast", (529.2, 423.3), (6273, 6182)),
-        ("32K prompt", "answers 1.24 × as fast", (511.6, 411.9), (5671, 5640)),
+        ("4K prompt", "answers 1.25 × as fast", (526.2, 421.6), (6551, 6514)),
+        ("32K prompt", "answers 1.24 × as fast", (507.1, 409.6), (5673, 5652)),
     ]),
     ("Muse Glimmer 1.5 30B, NVFP4 weights", [
-        ("4K prompt", "answers 1.26 × as fast", (320.9, 254.7), (1595, 1602)),
-        ("32K prompt", "answers 1.26 × as fast", (331.8, 262.7), (1491, 1497)),
+        ("4K prompt", "answers 1.24 × as fast", (320.7, 258.7), (1601, 1606)),
+        ("32K prompt", "answers 1.24 × as fast", (331.7, 266.7), (1487, 1490)),
     ]),
     ("Muse Glimmer 1.5 30B, INT4 weights", [
-        ("4K prompt", "answers 1.20 × as fast", (319.3, 266.9), (3795, 3771)),
-        ("32K prompt", "answers 1.20 × as fast", (322.4, 269.7), (3265, 3253)),
+        ("4K prompt", "answers 1.17 × as fast", (321.0, 273.3), (3785, 3759)),
+        ("32K prompt", "answers 1.17 × as fast", (323.7, 275.5), (3250, 3242)),
     ]),
 ]
 # Qwen4 in `fast`. First token and CPU time are from the measurement of SPEED,

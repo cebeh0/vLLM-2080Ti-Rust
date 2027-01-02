@@ -15,70 +15,70 @@
 <path d="M540 108L540 234" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="129" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">4K prompt</text>
 <text x="0" y="149" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.25 × as fast</text>
-<path d="M190 112h232.7q4 0 4 4v12q0 4 -4 4h-232.7z" fill="#c9501a"/>
-<text x="433.747" y="127" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">529</text>
-<path d="M190 134h185.4q4 0 4 4v12q0 4 -4 4h-185.4z" fill="#8d8580"/>
-<text x="386.371" y="149" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">423</text>
-<path d="M540 112h242.4q4 0 4 4v12q0 4 -4 4h-242.4z" fill="#c9501a"/>
-<text x="793.439" y="127" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">6 273</text>
-<path d="M540 134h238.9q4 0 4 4v12q0 4 -4 4h-238.9z" fill="#8d8580"/>
-<text x="789.864" y="149" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">6 182</text>
+<path d="M190 112h231.4q4 0 4 4v12q0 4 -4 4h-231.4z" fill="#c9501a"/>
+<text x="432.405" y="127" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">526</text>
+<path d="M190 134h184.6q4 0 4 4v12q0 4 -4 4h-184.6z" fill="#8d8580"/>
+<text x="385.611" y="149" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">422</text>
+<path d="M540 112h253.4q4 0 4 4v12q0 4 -4 4h-253.4z" fill="#c9501a"/>
+<text x="804.361" y="127" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">6 551</text>
+<path d="M540 134h251.9q4 0 4 4v12q0 4 -4 4h-251.9z" fill="#8d8580"/>
+<text x="802.907" y="149" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">6 514</text>
 <text x="0" y="203" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">32K prompt</text>
 <text x="0" y="223" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.24 × as fast</text>
-<path d="M190 186h224.9q4 0 4 4v12q0 4 -4 4h-224.9z" fill="#c9501a"/>
-<text x="425.874" y="201" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">512</text>
-<path d="M190 208h180.3q4 0 4 4v12q0 4 -4 4h-180.3z" fill="#8d8580"/>
-<text x="381.271" y="223" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">412</text>
-<path d="M540 186h218.8q4 0 4 4v12q0 4 -4 4h-218.8z" fill="#c9501a"/>
-<text x="769.789" y="201" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">5 671</text>
-<path d="M540 208h217.6q4 0 4 4v12q0 4 -4 4h-217.6z" fill="#8d8580"/>
-<text x="768.571" y="223" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">5 640</text>
+<path d="M190 186h222.9q4 0 4 4v12q0 4 -4 4h-222.9z" fill="#c9501a"/>
+<text x="423.861" y="201" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">507</text>
+<path d="M190 208h179.2q4 0 4 4v12q0 4 -4 4h-179.2z" fill="#8d8580"/>
+<text x="380.242" y="223" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">410</text>
+<path d="M540 186h218.9q4 0 4 4v12q0 4 -4 4h-218.9z" fill="#c9501a"/>
+<text x="769.868" y="201" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">5 673</text>
+<path d="M540 208h218.0q4 0 4 4v12q0 4 -4 4h-218.0z" fill="#8d8580"/>
+<text x="769.043" y="223" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">5 652</text>
 <path d="M0 260L880 260" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="284" font-size="15" font-weight="600" text-anchor="start" fill="#6b625c">Muse Glimmer 1.5 30B, NVFP4 weights</text>
 <path d="M190 298L190 424" stroke="#c9c0b9" stroke-width="1"/>
 <path d="M540 298L540 424" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="319" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">4K prompt</text>
-<text x="0" y="339" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.26 × as fast</text>
-<path d="M190 302h139.6q4 0 4 4v12q0 4 -4 4h-139.6z" fill="#c9501a"/>
-<text x="340.561" y="317" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">321</text>
-<path d="M190 324h109.9q4 0 4 4v12q0 4 -4 4h-109.9z" fill="#8d8580"/>
-<text x="310.945" y="339" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">255</text>
-<path d="M540 302h58.7q4 0 4 4v12q0 4 -4 4h-58.7z" fill="#c9501a"/>
-<text x="609.661" y="317" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">1 595</text>
-<path d="M540 324h58.9q4 0 4 4v12q0 4 -4 4h-58.9z" fill="#8d8580"/>
-<text x="609.936" y="339" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1 602</text>
+<text x="0" y="339" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.24 × as fast</text>
+<path d="M190 302h139.5q4 0 4 4v12q0 4 -4 4h-139.5z" fill="#c9501a"/>
+<text x="340.471" y="317" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">321</text>
+<path d="M190 324h111.7q4 0 4 4v12q0 4 -4 4h-111.7z" fill="#8d8580"/>
+<text x="312.734" y="339" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">259</text>
+<path d="M540 302h58.9q4 0 4 4v12q0 4 -4 4h-58.9z" fill="#c9501a"/>
+<text x="609.896" y="317" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">1 601</text>
+<path d="M540 324h59.1q4 0 4 4v12q0 4 -4 4h-59.1z" fill="#8d8580"/>
+<text x="610.093" y="339" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1 606</text>
 <text x="0" y="393" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">32K prompt</text>
-<text x="0" y="413" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.26 × as fast</text>
+<text x="0" y="413" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.24 × as fast</text>
 <path d="M190 376h144.4q4 0 4 4v12q0 4 -4 4h-144.4z" fill="#c9501a"/>
-<text x="345.437" y="391" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">332</text>
-<path d="M190 398h113.5q4 0 4 4v12q0 4 -4 4h-113.5z" fill="#8d8580"/>
-<text x="314.524" y="413" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">263</text>
-<path d="M540 376h54.6q4 0 4 4v12q0 4 -4 4h-54.6z" fill="#c9501a"/>
-<text x="605.575" y="391" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">1 491</text>
-<path d="M540 398h54.8q4 0 4 4v12q0 4 -4 4h-54.8z" fill="#8d8580"/>
-<text x="605.811" y="413" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1 497</text>
+<text x="345.392" y="391" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">332</text>
+<path d="M190 398h115.3q4 0 4 4v12q0 4 -4 4h-115.3z" fill="#8d8580"/>
+<text x="316.313" y="413" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">267</text>
+<path d="M540 376h54.4q4 0 4 4v12q0 4 -4 4h-54.4z" fill="#c9501a"/>
+<text x="605.418" y="391" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">1 487</text>
+<path d="M540 398h54.5q4 0 4 4v12q0 4 -4 4h-54.5z" fill="#8d8580"/>
+<text x="605.536" y="413" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1 490</text>
 <path d="M0 450L880 450" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="474" font-size="15" font-weight="600" text-anchor="start" fill="#6b625c">Muse Glimmer 1.5 30B, INT4 weights</text>
 <path d="M190 488L190 614" stroke="#c9c0b9" stroke-width="1"/>
 <path d="M540 488L540 614" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="509" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">4K prompt</text>
-<text x="0" y="529" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.20 × as fast</text>
-<path d="M190 492h138.8q4 0 4 4v12q0 4 -4 4h-138.8z" fill="#c9501a"/>
-<text x="339.845" y="507" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">319</text>
-<path d="M190 514h115.4q4 0 4 4v12q0 4 -4 4h-115.4z" fill="#8d8580"/>
-<text x="316.403" y="529" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">267</text>
-<path d="M540 492h145.1q4 0 4 4v12q0 4 -4 4h-145.1z" fill="#c9501a"/>
-<text x="696.089" y="507" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">3 795</text>
-<path d="M540 514h144.1q4 0 4 4v12q0 4 -4 4h-144.1z" fill="#8d8580"/>
-<text x="695.146" y="529" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">3 771</text>
+<text x="0" y="529" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.17 × as fast</text>
+<path d="M190 492h139.6q4 0 4 4v12q0 4 -4 4h-139.6z" fill="#c9501a"/>
+<text x="340.605" y="507" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">321</text>
+<path d="M190 514h118.3q4 0 4 4v12q0 4 -4 4h-118.3z" fill="#8d8580"/>
+<text x="319.266" y="529" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">273</text>
+<path d="M540 492h144.7q4 0 4 4v12q0 4 -4 4h-144.7z" fill="#c9501a"/>
+<text x="695.696" y="507" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">3 785</text>
+<path d="M540 514h143.7q4 0 4 4v12q0 4 -4 4h-143.7z" fill="#8d8580"/>
+<text x="694.675" y="529" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">3 759</text>
 <text x="0" y="583" font-size="17" font-weight="600" text-anchor="start" fill="#1f1a17">32K prompt</text>
-<text x="0" y="603" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.20 × as fast</text>
-<path d="M190 566h140.2q4 0 4 4v12q0 4 -4 4h-140.2z" fill="#c9501a"/>
-<text x="341.232" y="581" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">322</text>
-<path d="M190 588h116.7q4 0 4 4v12q0 4 -4 4h-116.7z" fill="#8d8580"/>
-<text x="317.655" y="603" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">270</text>
-<path d="M540 566h124.3q4 0 4 4v12q0 4 -4 4h-124.3z" fill="#c9501a"/>
-<text x="675.268" y="581" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">3 265</text>
-<path d="M540 588h123.8q4 0 4 4v12q0 4 -4 4h-123.8z" fill="#8d8580"/>
-<text x="674.796" y="603" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">3 253</text>
+<text x="0" y="603" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">answers 1.17 × as fast</text>
+<path d="M190 566h140.8q4 0 4 4v12q0 4 -4 4h-140.8z" fill="#c9501a"/>
+<text x="341.813" y="581" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">324</text>
+<path d="M190 588h119.2q4 0 4 4v12q0 4 -4 4h-119.2z" fill="#8d8580"/>
+<text x="320.25" y="603" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">276</text>
+<path d="M540 566h123.7q4 0 4 4v12q0 4 -4 4h-123.7z" fill="#c9501a"/>
+<text x="674.679" y="581" font-size="14" font-weight="600" text-anchor="start" fill="#1f1a17">3 250</text>
+<path d="M540 588h123.4q4 0 4 4v12q0 4 -4 4h-123.4z" fill="#8d8580"/>
+<text x="674.364" y="603" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">3 242</text>
 </svg>

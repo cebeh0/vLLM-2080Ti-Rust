@@ -13,90 +13,90 @@
 <path d="M104 126L104 228" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="142" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">4K prompt</text>
 <text x="0" y="160" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.25 ×</text>
-<path d="M104 126h228.1q4 0 4 4v10q0 4 -4 4h-228.1z" fill="#c9501a"/>
-<text x="342.105" y="140" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">529</text>
-<path d="M104 146h181.7q4 0 4 4v10q0 4 -4 4h-181.7z" fill="#8d8580"/>
-<text x="295.658" y="160" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">423</text>
+<path d="M104 126h226.8q4 0 4 4v10q0 4 -4 4h-226.8z" fill="#c9501a"/>
+<text x="340.789" y="140" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">526</text>
+<path d="M104 146h180.9q4 0 4 4v10q0 4 -4 4h-180.9z" fill="#8d8580"/>
+<text x="294.912" y="160" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">422</text>
 <text x="0" y="200" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">32K prompt</text>
 <text x="0" y="218" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.24 ×</text>
-<path d="M104 184h220.4q4 0 4 4v10q0 4 -4 4h-220.4z" fill="#c9501a"/>
-<text x="334.386" y="198" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">512</text>
-<path d="M104 204h176.7q4 0 4 4v10q0 4 -4 4h-176.7z" fill="#8d8580"/>
-<text x="290.658" y="218" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">412</text>
+<path d="M104 184h218.4q4 0 4 4v10q0 4 -4 4h-218.4z" fill="#c9501a"/>
+<text x="332.412" y="198" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">507</text>
+<path d="M104 204h175.6q4 0 4 4v10q0 4 -4 4h-175.6z" fill="#8d8580"/>
+<text x="289.649" y="218" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">410</text>
 <path d="M0 242L420 242" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="263" font-size="14" font-weight="600" text-anchor="start" fill="#6b625c">Muse Glimmer 1.5 30B, NVFP4 weights</text>
 <path d="M104 276L104 378" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="292" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">4K prompt</text>
-<text x="0" y="310" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.26 ×</text>
+<text x="0" y="310" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.24 ×</text>
 <path d="M104 276h136.7q4 0 4 4v10q0 4 -4 4h-136.7z" fill="#c9501a"/>
-<text x="250.746" y="290" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">321</text>
-<path d="M104 296h107.7q4 0 4 4v10q0 4 -4 4h-107.7z" fill="#8d8580"/>
-<text x="221.711" y="310" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">255</text>
+<text x="250.658" y="290" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">321</text>
+<path d="M104 296h109.5q4 0 4 4v10q0 4 -4 4h-109.5z" fill="#8d8580"/>
+<text x="223.465" y="310" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">259</text>
 <text x="0" y="350" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">32K prompt</text>
-<text x="0" y="368" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.26 ×</text>
+<text x="0" y="368" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.24 ×</text>
 <path d="M104 334h141.5q4 0 4 4v10q0 4 -4 4h-141.5z" fill="#c9501a"/>
-<text x="255.526" y="348" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">332</text>
-<path d="M104 354h111.2q4 0 4 4v10q0 4 -4 4h-111.2z" fill="#8d8580"/>
-<text x="225.219" y="368" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">263</text>
+<text x="255.482" y="348" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">332</text>
+<path d="M104 354h113.0q4 0 4 4v10q0 4 -4 4h-113.0z" fill="#8d8580"/>
+<text x="226.974" y="368" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">267</text>
 <path d="M0 392L420 392" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="413" font-size="14" font-weight="600" text-anchor="start" fill="#6b625c">Muse Glimmer 1.5 30B, INT4 weights</text>
 <path d="M104 426L104 528" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="442" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">4K prompt</text>
-<text x="0" y="460" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.20 ×</text>
-<path d="M104 426h136.0q4 0 4 4v10q0 4 -4 4h-136.0z" fill="#c9501a"/>
-<text x="250.044" y="440" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">319</text>
-<path d="M104 446h113.1q4 0 4 4v10q0 4 -4 4h-113.1z" fill="#8d8580"/>
-<text x="227.061" y="460" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">267</text>
+<text x="0" y="460" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.17 ×</text>
+<path d="M104 426h136.8q4 0 4 4v10q0 4 -4 4h-136.8z" fill="#c9501a"/>
+<text x="250.789" y="440" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">321</text>
+<path d="M104 446h115.9q4 0 4 4v10q0 4 -4 4h-115.9z" fill="#8d8580"/>
+<text x="229.868" y="460" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">273</text>
 <text x="0" y="500" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">32K prompt</text>
-<text x="0" y="518" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.20 ×</text>
-<path d="M104 484h137.4q4 0 4 4v10q0 4 -4 4h-137.4z" fill="#c9501a"/>
-<text x="251.404" y="498" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">322</text>
-<path d="M104 504h114.3q4 0 4 4v10q0 4 -4 4h-114.3z" fill="#8d8580"/>
-<text x="228.289" y="518" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">270</text>
+<text x="0" y="518" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">1.17 ×</text>
+<path d="M104 484h138.0q4 0 4 4v10q0 4 -4 4h-138.0z" fill="#c9501a"/>
+<text x="251.974" y="498" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">324</text>
+<path d="M104 504h116.8q4 0 4 4v10q0 4 -4 4h-116.8z" fill="#8d8580"/>
+<text x="230.833" y="518" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">276</text>
 <text x="0" y="578" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">Reading: prefill, tokens/s</text>
 <path d="M0 590L420 590" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="611" font-size="14" font-weight="600" text-anchor="start" fill="#6b625c">Qwen4-35B-A3B, NVFP4 weights</text>
 <path d="M104 624L104 726" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="640" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">4K prompt</text>
 <text x="0" y="658" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
-<path d="M104 624h233.5q4 0 4 4v10q0 4 -4 4h-233.5z" fill="#c9501a"/>
-<text x="347.478" y="638" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">6 273</text>
-<path d="M104 644h230.0q4 0 4 4v10q0 4 -4 4h-230.0z" fill="#8d8580"/>
-<text x="344.033" y="658" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">6 182</text>
+<path d="M104 624h244.0q4 0 4 4v10q0 4 -4 4h-244.0z" fill="#c9501a"/>
+<text x="358.002" y="638" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">6 551</text>
+<path d="M104 644h242.6q4 0 4 4v10q0 4 -4 4h-242.6z" fill="#8d8580"/>
+<text x="356.601" y="658" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">6 514</text>
 <text x="0" y="698" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">32K prompt</text>
 <text x="0" y="716" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
-<path d="M104 682h210.7q4 0 4 4v10q0 4 -4 4h-210.7z" fill="#c9501a"/>
-<text x="324.688" y="696" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">5 671</text>
-<path d="M104 702h209.5q4 0 4 4v10q0 4 -4 4h-209.5z" fill="#8d8580"/>
-<text x="323.514" y="716" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">5 640</text>
+<path d="M104 682h210.8q4 0 4 4v10q0 4 -4 4h-210.8z" fill="#c9501a"/>
+<text x="324.764" y="696" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">5 673</text>
+<path d="M104 702h210.0q4 0 4 4v10q0 4 -4 4h-210.0z" fill="#8d8580"/>
+<text x="323.969" y="716" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">5 652</text>
 <path d="M0 740L420 740" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="761" font-size="14" font-weight="600" text-anchor="start" fill="#6b625c">Muse Glimmer 1.5 30B, NVFP4 weights</text>
 <path d="M104 774L104 876" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="790" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">4K prompt</text>
 <text x="0" y="808" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
-<path d="M104 774h56.4q4 0 4 4v10q0 4 -4 4h-56.4z" fill="#c9501a"/>
-<text x="170.382" y="788" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">1 595</text>
-<path d="M104 794h56.6q4 0 4 4v10q0 4 -4 4h-56.6z" fill="#8d8580"/>
-<text x="170.647" y="808" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">1 602</text>
+<path d="M104 774h56.6q4 0 4 4v10q0 4 -4 4h-56.6z" fill="#c9501a"/>
+<text x="170.609" y="788" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">1 601</text>
+<path d="M104 794h56.8q4 0 4 4v10q0 4 -4 4h-56.8z" fill="#8d8580"/>
+<text x="170.799" y="808" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">1 606</text>
 <text x="0" y="848" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">32K prompt</text>
 <text x="0" y="866" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
-<path d="M104 832h52.4q4 0 4 4v10q0 4 -4 4h-52.4z" fill="#c9501a"/>
-<text x="166.445" y="846" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">1 491</text>
-<path d="M104 852h52.7q4 0 4 4v10q0 4 -4 4h-52.7z" fill="#8d8580"/>
-<text x="166.672" y="866" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">1 497</text>
+<path d="M104 832h52.3q4 0 4 4v10q0 4 -4 4h-52.3z" fill="#c9501a"/>
+<text x="166.294" y="846" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">1 487</text>
+<path d="M104 852h52.4q4 0 4 4v10q0 4 -4 4h-52.4z" fill="#8d8580"/>
+<text x="166.407" y="866" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">1 490</text>
 <path d="M0 890L420 890" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="911" font-size="14" font-weight="600" text-anchor="start" fill="#6b625c">Muse Glimmer 1.5 30B, INT4 weights</text>
 <path d="M104 924L104 1026" stroke="#c9c0b9" stroke-width="1"/>
 <text x="0" y="940" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">4K prompt</text>
 <text x="0" y="958" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
-<path d="M104 924h139.7q4 0 4 4v10q0 4 -4 4h-139.7z" fill="#c9501a"/>
-<text x="253.668" y="938" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">3 795</text>
-<path d="M104 944h138.8q4 0 4 4v10q0 4 -4 4h-138.8z" fill="#8d8580"/>
-<text x="252.759" y="958" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">3 771</text>
+<path d="M104 924h139.3q4 0 4 4v10q0 4 -4 4h-139.3z" fill="#c9501a"/>
+<text x="253.289" y="938" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">3 785</text>
+<path d="M104 944h138.3q4 0 4 4v10q0 4 -4 4h-138.3z" fill="#8d8580"/>
+<text x="252.305" y="958" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">3 759</text>
 <text x="0" y="998" font-size="16" font-weight="600" text-anchor="start" fill="#1f1a17">32K prompt</text>
 <text x="0" y="1016" font-size="14" font-weight="400" text-anchor="start" fill="#6b625c">on par</text>
-<path d="M104 982h119.6q4 0 4 4v10q0 4 -4 4h-119.6z" fill="#c9501a"/>
-<text x="233.604" y="996" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">3 265</text>
-<path d="M104 1002h119.1q4 0 4 4v10q0 4 -4 4h-119.1z" fill="#8d8580"/>
-<text x="233.149" y="1016" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">3 253</text>
+<path d="M104 982h119.0q4 0 4 4v10q0 4 -4 4h-119.0z" fill="#c9501a"/>
+<text x="233.036" y="996" font-size="15" font-weight="600" text-anchor="start" fill="#1f1a17">3 250</text>
+<path d="M104 1002h118.7q4 0 4 4v10q0 4 -4 4h-118.7z" fill="#8d8580"/>
+<text x="232.733" y="1016" font-size="15" font-weight="400" text-anchor="start" fill="#6b625c">3 242</text>
 </svg>

@@ -3,7 +3,7 @@
 
 # State of the Rust port per profile
 
-As of: 2027-01-01. **The port is for two RTX 2080 Ti with 22 GB and NVLink** and has eight profiles for them: six of Qwen4-35B-A3B and [two of Muse Glimmer 1.5 30B](#muse-glimmer-15-30b). Until this day it also had two profiles of the original for T10 cards and code for four cards; what had been checked there is [at the end](#what-is-no-longer-in-the-port).
+As of: 2027-01-02. **The port is for two RTX 2080 Ti with 22 GB and NVLink** and has eight profiles for them: six of Qwen4-35B-A3B and [two of Muse Glimmer 1.5 30B](#muse-glimmer-15-30b). Until this day it also had two profiles of the original for T10 cards and code for four cards; what had been checked there is [at the end](#what-is-no-longer-in-the-port).
 
 Phases 7 to 10 are completed. Phase 8 added the second model, Phase 9 [new GPU kernels](#the-ports-own-gpu-kernels), which are the default since. **Everything on this page about equal answers applies to the original's kernels, `NEW_KERNELS=none`.**
 
@@ -42,8 +42,8 @@ Phase 9, accepted on 2026-12-30 ([PLAN-KERNELS](PLAN-KERNELS.md), [FINDINGS-KERN
 
 | | |
 |---|---|
-| Speed | decode in `fast` against the reference: Qwen4 1×1M, 2×524K and 3×300K 1.24 to 1.26 times as fast (4 096/128 and 32 768/512), with NVFP4 KV cache 1×1M and 2×524K 1.12 to 1.13, Muse Glimmer 1.26 times. Prefill as before. Against the port with the original's kernels no profile is slower in any mode (§10) |
-| Several requests | short chats, output of all together: three at a time on 3×300K and two on 2×524K 1.23 times the reference's, two on 2×524K with NVFP4 KV 1.14 times. Long prompts beside answers: v0.3.8 reads them in smaller pieces than the port does by default ([FINDINGS-V038](FINDINGS-V038.md) §5). Against the original's kernels 1.16 times with two or three requests and 1.11 with four, 1.08 with two on NVFP4 KV (§10.2, §13) |
+| Speed | decode in `fast` against v0.3.10, measured in the night to 2027-01-02 ([FINDINGS-V039](FINDINGS-V039.md) §8): Qwen4 1×1M, 2×524K and 3×300K 1.24 to 1.25 times as fast (4 096/128 and 32 768/512), with NVFP4 KV cache 1×1M and 2×524K 1.12, Muse Glimmer 1.24 times with NVFP4 weights and 1.17 with INT4 weights. Prefill equally fast. Against the port with the original's kernels no profile is slower in any mode (§10) |
+| Several requests | short chats, output of all together: three at a time on 3×300K 1.23 times those of v0.3.10, two on 2×524K 1.16 times, with NVFP4 KV 1.22 times. Long prompts beside answers: v0.3.8 reads them in smaller pieces than the port does by default ([FINDINGS-V038](FINDINGS-V038.md) §5). Against the original's kernels 1.16 times with two or three requests and 1.11 with four, 1.08 with two on NVFP4 KV (§10.2, §13) |
 | Answers | not bitwise equal to the reference, because the kernels round less often. Three tests with limits fixed beforehand: the kernels alone against FP64, the probabilities of recorded texts, GSM8K. All limits kept on 1×1M, 3×300K and 4×262K and with Muse Glimmer (§5, §6, §11); with four requests at a time one of them only in the second, larger set of texts, in the first it was missed by 0.0002. On 2×524K the probabilities and 200 questions, on NVFP4-KV only 200 questions (§9, §11) |
 | The same request again | the same requests in the same order give the same answers, with both models at every length. Qwen4 above 2 048 tokens only since 2027-01-01 (§9, [FINDINGS-V039](FINDINGS-V039.md) §2) |
 | Back to the original's | `NEW_KERNELS=none`. Then everything below applies as measured |
@@ -51,8 +51,7 @@ Phase 9, accepted on 2026-12-30 ([PLAN-KERNELS](PLAN-KERNELS.md), [FINDINGS-KERN
 
 ## Speed
 
-**The tables of this section were measured with the original's kernels.** With the new ones see [above](#the-ports-own-gpu-kernels).
-
+**The tables of this section were measured with the original's kernels, against the releases before v0.3.10.** The port as shipped against v0.3.10, all seven profiles that start and every host target, is in [FINDINGS-V039](FINDINGS-V039.md) §8.
 
 The launcher's benchmark on 2 × 2080 Ti at 260 W, one request at a time, with DFlash2 as shipped, `GPU_UTIL` as in the profile, `PLE_PLACEMENT=ssd` on both sides. Median of six runs per side, measured alternately, in tokens/s as prefill / decode ([FINDINGS-PHASE6](FINDINGS-PHASE6.md) §24, which also has latency, several requests at once, startup and memory). The benchmark's prompts repeat a short text, and the target model accepts nearly every draft: 512 tokens take 64 to 67 steps of at most 8 tokens. Decode in real tasks is clearly lower on both sides, because fewer drafts are accepted ([BASELINE](BASELINE.md)):
 
@@ -103,7 +102,7 @@ Phase 8, accepted on 2026-12-29 ([PLAN-MUSE](PLAN-MUSE.md), [FINDINGS-MUSE](FIND
 | `fast` | 6 | 1 593 / 265.2 | 1 598 / 254.6 | 1 492 / 273.0 | 1 498 / 262.5 |
 | `safe` | 3 | 1 596 / 262.9 | 1 599 / 133.6 | 1 493 / 270.5 | 1 498 / 135.9 |
 
-With INT4 weights, port as shipped with its own kernels, the same benchmark and reference ([FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md) §15):
+With INT4 weights, port as shipped with its own kernels, the same benchmark and reference, with `GPU_UTIL=0.94`, since 2027-01-02 the profile has 0.90 ([FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md) §12, §15):
 
 | Mode | Runs per side | 4 096/128 port | reference | 32 768/512 port | reference |
 |---|---:|---|---|---|---|

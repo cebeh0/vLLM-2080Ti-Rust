@@ -27,43 +27,43 @@ What the port has over the original, and what each model gains from it on two RT
 
 | Feature | What it changes | Qwen4&#8209;35B&#8209;A3B | Muse Glimmer, NVFP4 weights | Muse Glimmer, INT4 weights |
 |---|---|---|---|---|
-| **New GPU kernels** | Answers, tokens/s | 423 → **529** (1.25&nbsp;×) | 255 → **321** (1.26&nbsp;×) | 267 → **319** (1.20&nbsp;×)&nbsp;⁶ |
-| **Server in Rust, no Python** | First token, short prompt | 93 → **35 ms** | 92 → **87 ms** | 50 → **41 ms** |
-| | First token after an image | 122 → **83 ms** | 368 → **344 ms** | 213 → **188 ms** |
-| | CPU time per token | 6.9 → **0.4 ms** | 10.9 → **0.5 ms** | 10.7 → **0.6 ms** |
-| | RAM ¹ | 9.2 → **3.6 GiB** | 9.9 → **3.5 GiB** | 9.7 → **3.5 GiB** |
-| | Start | 80 → **20 s** | 96 → **27 s** | 76 → **21 s** |
+| **New GPU kernels** | Answers, tokens/s | 422 → **526** (1.25&nbsp;×) | 259 → **321** (1.24&nbsp;×) | 273 → **321** (1.17&nbsp;×)&nbsp;⁶ |
+| **Server in Rust, no Python** | First token, short prompt | 93 → **35 ms** | 92 → **88 ms** | 50 → **41 ms** |
+| | First token after an image | 121 → **83 ms** | 368 → **346 ms** | 223 → **190 ms** |
+| | CPU time per token | 6.9 → **0.4 ms** | 10.8 → **0.5 ms** | 10.4 → **0.6 ms** |
+| | RAM ¹ | 9.2 → **3.6 GiB** | 9.8 → **3.4 GiB** | 9.6 → **3.5 GiB** |
+| | Start ² | 80 → **20 s** | 96 → **27 s** | 76 → **21 s** |
 | **Both together, in the other modes** ² | Answers in `safe`, tokens/s | 92 → **516** | 134 → **319** | 165 → **317** |
 | | Answers in `normal`, tokens/s | 296 → **484** | the same as `fast` | the same as `fast` |
-| **Both together, several requests at a time** | Three short chats on 3&nbsp;×&nbsp;300K, tokens/s of all | 327 → **401** (1.23&nbsp;×) | one request only | one request only |
-| **More room on the cards** | KV cache, tokens | 1.12M&nbsp;→&nbsp;**1.15M** | 2.51M → **2.56M** | 2.60M → **2.66M** |
+| **Both together, several requests at a time** | Three short chats on 3&nbsp;×&nbsp;300K, tokens/s of all | 332 → **408** (1.23&nbsp;×) | one request only | one request only |
+| **More room on the cards** | KV cache, tokens | 1.12M&nbsp;→&nbsp;**1.15M** | 2.51M → **2.56M** | 2.32M → **2.39M** |
 | | In how many of the four modes a profile for several requests starts ³ | 2&nbsp;×&nbsp;524K: 0&nbsp;→&nbsp;**2**<br>3&nbsp;×&nbsp;300K: 2&nbsp;→&nbsp;**4** | one request only | one request only |
 | **Profile for these cards** | 1M tokens on 2 × 22 GB, FP8 KV cache | both have one | **only the port** ⁴ | **only the port** ⁴ |
 | **Sums in FP16**, an&nbsp;option&nbsp;⁵ | Reading a prompt, tokens/s | not for this model | 1 600 → **2 219** (1.39&nbsp;×) | not for these weights |
 | | First token after an image | | 369 → **264 ms** | |
 | **[Status page](#status-page)** | Speed and sensors in the browser | **yes** | **yes** | **yes** |
 
-**Which weights for Muse Glimmer?** With Meta's INT4 weights a prompt is read 2.2 to 2.4 times as fast as with NVFP4 weights, on both sides: 3 795 instead of 1 603 tokens per second in the port. Its answers are written 1 to 3 % slower, and as many of the [math questions](#same-quality) come out right.
+**Which weights for Muse Glimmer?** With Meta's INT4 weights a prompt is read 2.2 to 2.4 times as fast as with NVFP4 weights, on both sides: 3 785 instead of 1 601 tokens per second in the port. There its answers are written about as quickly, long ones up to 4 % slower, and as many of the [math questions](#same-quality) come out right.
 
 **What stays the same:** long prompts are read as quickly as by the original with the same weights, and the [quality of the answers](#same-quality) is the same. What the original can do and the port cannot is under [limits](#what-it-does-not-do).
 
-<sub>¹ With Qwen4's table of n-grams on disk. In RAM, which the launcher prefers if there is room, it takes 19 GiB more on both sides.</sub><br>
-<sub>² The original's values are from an earlier measurement than the port's, see [all numbers](#all-numbers).</sub><br>
+<sub>¹ With Qwen4's table of n-grams on disk, from an earlier measurement. In RAM, which the launcher prefers if there is room, it takes 19 GiB more on both sides.</sub><br>
+<sub>² From earlier measurements than the rest, see [all numbers](#all-numbers).</sub><br>
 <sub>³ With the draft model and an FP8 KV cache, on the test machine. 4 × 262K does not start on either side. With an NVFP4 KV cache 2 × 524K starts on both, in `fast`, the only mode it has.</sub><br>
 <sub>⁴ The original has one profile for this model on 22 GB, with INT4 weights and an INT4 KV cache. Its others are for cards with 16 GB.</sub><br>
-<sub>⁵ `FP16_SUMS=1`, for NVFP4 weights, off by default because it computes a little less exactly.</sub><br>
+<sub>⁵ `FP16_SUMS=1`, for NVFP4 weights, off by default because it computes a little less exactly. Measured against v0.3.8.</sub><br>
 <sub>⁶ Here the new kernels are those of the draft model only. The rest comes from the server and from computing two products of every layer in one call of the original's kernel.</sub>
 
 ## Speed
 
-In `fast`, the mode the launcher starts, the port writes answers 1.20 to 1.26 times as fast as the original. It reads prompts as quickly.
+In `fast`, the mode the launcher starts, the port writes answers 1.17 to 1.25 times as fast as the original, here its release v0.3.10. It reads prompts as quickly.
 
 <!-- "scheme:dark" of the narrow pictures has no space on purpose: GitHub's script for a fixed theme would else show them on wide pages, too. -->
 <p><picture>
   <source media="(max-width: 600px) and (prefers-color-scheme:dark)" srcset="assets/speed-narrow-dark.svg">
   <source media="(max-width: 600px)" srcset="assets/speed-narrow-light.svg">
   <source media="(prefers-color-scheme: dark)" srcset="assets/speed-dark.svg">
-  <img src="assets/speed-light.svg" width="100%" alt="Bar chart of port and original in the mode fast. Decode in tokens per second: Qwen4-35B-A3B after a prompt of 4K 529 and 423, after 32K 512 and 412. Muse Glimmer 1.5 30B with NVFP4 weights after 4K 321 and 255, after 32K 332 and 263, with INT4 weights 319 and 267, then 322 and 270. Prefill is the same on both sides: for Qwen4 about 6 200 and 5 650, for Muse about 1 600 and 1 500 with NVFP4 weights, 3 800 and 3 250 with INT4 weights.">
+  <img src="assets/speed-light.svg" width="100%" alt="Bar chart of port and original in the mode fast. Decode in tokens per second: Qwen4-35B-A3B after a prompt of 4K 526 and 422, after 32K 507 and 410. Muse Glimmer 1.5 30B with NVFP4 weights after 4K 321 and 259, after 32K 332 and 267, with INT4 weights 321 and 273, then 324 and 276. Prefill is the same on both sides: for Qwen4 about 6 500 and 5 650, for Muse about 1 600 and 1 500 with NVFP4 weights, 3 800 and 3 250 with INT4 weights.">
 </picture></p>
 
 **Real chats are slower than this chart, on the original too.** The draft model guesses the next seven tokens, and every right guess saves a step. The benchmark's prompts repeat a short text, so nearly every guess is right. In the chats on the [status page](#status-page) below it was about one in four, and the server wrote 100 to 200 tokens per second, then still with the original's kernels.
@@ -97,24 +97,55 @@ Every kernel was also compared with the same computation in FP64, and the probab
 
 <br>
 
-Tokens per second, one request at a time. `fast`, all three measured in turns in one night, INT4 in a later one without the port's middle column:
+Tokens per second, one request at a time, in `fast`, both sides measured in turns in one night:
 
-| | | Original | Port, original's kernels | Port, new kernels |
+| | | Original v0.3.10 | Port |
+|---|---|---:|---:|
+| **Qwen4-35B-A3B** | Prefill 4 096 tokens | 6 514 | 6 551 |
+| | Decode 128 tokens | 421.6 | **526.2** |
+| | Prefill 32 768 tokens | 5 652 | 5 673 |
+| | Decode 512 tokens | 409.6 | **507.1** |
+| **Muse Glimmer 1.5 30B, NVFP4 weights** | Prefill 4 096 tokens | 1 606 | 1 601 |
+| | Decode 128 tokens | 258.7 | **320.7** |
+| | Prefill 32 768 tokens | 1 490 | 1 487 |
+| | Decode 512 tokens | 266.7 | **331.7** |
+| **Muse Glimmer 1.5 30B, INT4 weights** | Prefill 4 096 tokens | 3 759 | 3 785 |
+| | Decode 128 tokens | 273.3 | **321.0** |
+| | Prefill 32 768 tokens | 3 242 | 3 250 |
+| | Decode 512 tokens | 275.5 | **323.7** |
+
+With the original's kernels (`NEW_KERNELS=none`) the port was as fast as the original with Qwen4, within 1.5 % on 1 × 1M, and wrote the answers of Muse Glimmer with NVFP4 weights 4 % faster. That was measured on 2026-12-30 against the releases before.
+
+The other profiles of Qwen4 in `fast`, decode after 4 096 / 32 768 tokens, one request at a time, from the same night:
+
+| | Original v0.3.10 | Port | |
+|---|---:|---:|---:|
+| 2 × 524K | 424.8 / 415.8 ⁷ | 531.9 / 517.2 | **1.25&nbsp;×** |
+| 3 × 300K | 426.8 / 420.0 | 534.1 / 522.7 | **1.25&nbsp;×** |
+| 4 × 262K ⁸ | does not start | 535.9 / 526.8 | |
+| NVFP4 KV cache, 1 × 1M | 402.9 / 386.8 | 453.1 / 432.8 | **1.12&nbsp;×** |
+| NVFP4 KV cache, 2 × 524K | 407.4 / 392.7 | 456.3 / 438.9 | **1.12&nbsp;×** |
+
+All of them read prompts about as quickly as 1 × 1M, and with an NVFP4 KV cache long ones a little quicker: 6 000 instead of 5 650 tokens per second.
+
+Several requests at a time, Qwen4 in `fast`, tokens per second of all together, from the same night:
+
+| | | Original v0.3.10 | Port | |
 |---|---|---:|---:|---:|
-| **Qwen4-35B-A3B** | Prefill 4 096 tokens | 6 182 | 6 260 | 6 273 |
-| | Decode 128 tokens | 423.3 | 420.8 | **529.2** |
-| | Prefill 32 768 tokens | 5 640 | 5 688 | 5 671 |
-| | Decode 512 tokens | 411.9 | 409.9 | **511.6** |
-| **Muse Glimmer 1.5 30B, NVFP4 weights** | Prefill 4 096 tokens | 1 602 | 1 597 | 1 595 |
-| | Decode 128 tokens | 254.7 | 265.3 | **320.9** |
-| | Prefill 32 768 tokens | 1 497 | 1 492 | 1 491 |
-| | Decode 512 tokens | 262.7 | 273.1 | **331.8** |
-| **Muse Glimmer 1.5 30B, INT4 weights** | Prefill 4 096 tokens | 3 771 | – | 3 795 |
-| | Decode 128 tokens | 266.9 | – | **319.3** |
-| | Prefill 32 768 tokens | 3 253 | – | 3 265 |
-| | Decode 512 tokens | 269.7 | – | **322.4** |
+| 2 × 524K | two short chats | 282.8 ⁷ | **328.5** | 1.16&nbsp;× |
+| | two prompts of 4 096 tokens | 93.0 ⁷ ⁹ | **158.6** | 1.71&nbsp;× |
+| 2 × 524K, NVFP4 KV cache | two short chats | 253.4 | **309.7** | 1.22&nbsp;× |
+| | two prompts of 4 096 tokens | 93.9 | **124.5** | 1.33&nbsp;× |
+| 3 × 300K | three short chats | 332.1 | **407.8** | 1.23&nbsp;× |
+| | three prompts of 4 096 tokens | 102.7 ⁹ | **159.1** | 1.55&nbsp;× |
+| 4 × 262K ⁸ | four short chats | does not start | **440.3** | |
+| | four prompts of 4 096 tokens | does not start | **163.5** | |
 
-The other modes, decode after 4 096 / 32 768 tokens. The original is from an earlier measurement, for Qwen4 with the table of n-grams on disk and not in RAM. The port with the original's kernels was up to 3 % slower there, in Qwen4's `safe` 8 %, so the first column is not quite comparable. With INT4 weights both were measured in turns:
+<sub>⁷ As a benchmark only: as shipped the original does not start this profile with the draft model on the test machine, because its KV cache is 1.5 % too small for two requests of full length. The port starts.</sub><br>
+<sub>⁸ As a benchmark only, from 2026-12-30: the port was told to start although four requests of full length do not fit into the memory. As shipped it does not start with the draft model, on either side.</sub><br>
+<sub>⁹ Not the kernels alone: since v0.3.8 the original reads a long prompt in small pieces while others are answered. That makes the running answers steadier and gives less output in all; v0.3.5-post8 gave 153.6 tokens per second here on 3 × 300K. The port reads in large pieces. At the original's pace, which can be set, it gave 124.9 and 129.1 ([`FINDINGS-V038.md`](../docs/rust-port/FINDINGS-V038.md) §5).</sub>
+
+The other modes, decode after 4 096 / 32 768 tokens. They are from earlier measurements, Qwen4 against v0.3.5-post8 and Muse Glimmer against v0.3.8. For Qwen4 the original's were made with the table of n-grams on disk and not in RAM. The port with the original's kernels was up to 3 % slower there, in Qwen4's `safe` 8 %, so the first column is not quite comparable. With INT4 weights both were measured in turns:
 
 | | Original, earlier | Port, original's kernels | Port, new kernels |
 |---|---:|---:|---:|
@@ -126,40 +157,9 @@ The other modes, decode after 4 096 / 32 768 tokens. The original is from an ear
 
 For Muse Glimmer `normal` and `aggressive` are the same as `fast`.
 
-The other profiles of Qwen4 in `fast`, decode after 4 096 / 32 768 tokens, one request at a time. The middle column is from the evening before the other two, except for the two larger profiles with NVFP4 KV cache, which were measured in one go:
+Muse Glimmer with NVFP4 weights and sums in FP16 (`FP16_SUMS=1`), `fast`, new kernels, measured on 2026-12-30:
 
-| | Original | Port, original's kernels | Port, new kernels |
-|---|---:|---:|---:|
-| 2 × 524K | 426.2 / 420.8 ⁶ | 423.5 / 416.3 | 532.8 / 524.1 |
-| 3 × 300K | 426.9 / 424.3 | 425.6 / 419.6 | 536.1 / 526.3 |
-| 4 × 262K ⁷ | does not start | 425.9 / 419.9 | 535.9 / 526.8 |
-| NVFP4 KV cache, 1 × 1M | 405.2 / 391.9 | 403.8 / 390.0 | 456.2 / 439.1 |
-| NVFP4 KV cache, 2 × 524K | 408.6 / 397.6 | 406.0 / 394.9 | 459.1 / 445.5 |
-
-All of them read prompts about as quickly as 1 × 1M, and with an NVFP4 KV cache long ones a little quicker: 6 000 instead of 5 650 tokens per second.
-
-Several requests at a time, Qwen4 in `fast`, tokens per second of all together:
-
-| | | Original | Port, original's kernels | Port, new kernels |
-|---|---|---:|---:|---:|
-| 2 × 524K | two short chats | 264.2 ⁶ | – | **325.2** |
-| | two prompts of 4 096 tokens | 93.3 ⁶ ⁸ | – | **158.1** |
-| 2 × 524K, NVFP4 KV cache | two short chats | 273.8 | 288.3 | **312.0** |
-| | two prompts of 4 096 tokens | 93.3 | 123.4 | **125.0** |
-| 3 × 300K | three short chats | 324.0 | 345.4 | **397.6** |
-| | three prompts of 4 096 tokens | 103.8 ⁸ | 154.9 | **158.6** |
-| 4 × 262K ⁷ | four short chats | does not start | 396.0 | **440.3** |
-| | four prompts of 4 096 tokens | does not start | 150.6 | **163.5** |
-
-The new kernels gain less here than with one request, because a step has more to compute and the time to read the prompts stays the same.
-
-<sub>⁶ As a benchmark only: as shipped the original does not start this profile with the draft model on the test machine, because its KV cache is 1.5 % too small for two requests of full length. The port starts.</sub><br>
-<sub>⁷ As a benchmark only: the port was told to start although four requests of full length do not fit into the memory. As shipped it does not start with the draft model, on either side.</sub><br>
-<sub>⁸ Not the kernels alone: since v0.3.8 the original reads a long prompt in small pieces while others are answered. That makes the running answers steadier and gives less output in all; v0.3.5-post8 gave 153.6 tokens per second here on 3 × 300K. The port reads in large pieces, and at the pace of v0.3.8, which can be set, it gives 124.9 and 129.1 ([`FINDINGS-V038.md`](../docs/rust-port/FINDINGS-V038.md) §5).</sub>
-
-Muse Glimmer with NVFP4 weights and sums in FP16 (`FP16_SUMS=1`), `fast`, new kernels:
-
-| | Original | Port | Port, sums in FP16 |
+| | Original v0.3.8 | Port | Port, sums in FP16 |
 |---|---:|---:|---:|
 | Prefill 4 096 / 32 768 tokens | 1 600 / 1 496 | 1 601 / 1 493 | **2 219 / 2 014** |
 | Decode after them | 254.9 / 262.7 | 321.1 / 331.9 | 328.0 / 334.4 |
@@ -170,22 +170,23 @@ Around the kernels, `fast`, original / port:
 
 | | Qwen4-35B-A3B | Muse Glimmer, NVFP4 weights | Muse Glimmer, INT4 weights |
 |---|---:|---:|---:|
-| Start with a warm page cache | 80 / 20 s | 96 / 27 s | 76 / 21 s |
-| First token, prompt of 128 tokens | 93 / 35 ms | 92 / 87 ms | 50 / 41 ms |
-| First token, prompt of 4 096 tokens | 614 / 609 ms | 2 540 / 2 542 ms | 1 063 / 1 055 ms |
-| First token after an image of 448 × 224 | 122 / 83 ms | 368 / 344 ms | 213 / 188 ms |
-| CPU time per token (128 tokens in, 2 048 out) | 6.9 / 0.4 ms | 10.9 / 0.5 ms | 10.7 / 0.6 ms |
-| RAM of all processes, table of n-grams on disk | 9.2 / 3.6 GiB | 9.9 / 3.5 GiB | 9.7 / 3.5 GiB |
-| RAM and swap taken from the system, table in RAM | 27.0 / 22.5 GiB | has no table | has no table |
-| KV cache, tokens | 1 124 224 / 1 149 441 | 2 512 916 / 2 558 378 | 2 602 374 / 2 659 447 |
+| Start with a warm page cache, earlier | 80 / 20 s | 96 / 27 s | 76 / 21 s |
+| Start in these runs, files partly read from disk | 204 / 67 s | 121 / 34 s | 95 / 36 s |
+| First token, prompt of 128 tokens | 93 / 35 ms | 92 / 88 ms | 50 / 41 ms |
+| First token, prompt of 4 096 tokens | 616 / 611 ms | 2 552 / 2 551 ms | 1 067 / 1 060 ms |
+| First token after an image of 448 × 224 | 121 / 83 ms | 368 / 346 ms | 223 / 190 ms |
+| CPU time per token (128 tokens in, 2 048 out) | 6.9 / 0.4 ms | 10.8 / 0.5 ms | 10.4 / 0.6 ms |
+| RAM of all processes, for Qwen4 with the table of n-grams on disk, earlier | 9.2 / 3.6 GiB | 9.8 / 3.4 GiB | 9.6 / 3.5 GiB |
+| RAM and swap taken from the system, for Qwen4 with the table in RAM | 28.1 / 22.5 GiB | 7.8 / 2.9 GiB | 7.8 / 3.0 GiB |
+| KV cache, tokens | 1 124 224 / 1 149 441 | 2 514 138 / 2 559 539 | 2 317 194 / 2 394 676 |
 
 - **Models:** the checkpoints [Qwen4-35B-A3B-UNCENSORED-NVFP4](https://huggingface.co/dealignai/Qwen4-35B-A3B-UNCENSORED-NVFP4) by DealignAI, with its table of n-grams in RAM where nothing else is said, and [Muse-Glimmer-1.5-30B-NVFP4-Uncensored](https://huggingface.co/Bzzimmy/Muse-Glimmer-1.5-30B-NVFP4-Uncensored) by Bzzimmy, and for INT4 [Muse-Glimmer-1.5-30B-INT4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4) by Meta, each with its DFlash2 draft model, 7 draft tokens, FP8 KV cache, 1 × 1M profile.
 - **Machine:** two RTX 2080 Ti with 22 GB and an NVLink bridge, 260 W per card, Ryzen 5 5600X, 64 GB RAM.
-- **Original:** release v0.3.8, for Qwen4's 1 × 1M in these tables v0.3.5-post8, on the same machine with the same prompts, in turns with the port. With one request at a time both releases are equally fast on Qwen4, on 1 × 1M and 3 × 300K within 1 %.
+- **Original:** its release v0.3.10, unchanged, on the same machine with the same prompts, in turns with the port. What is marked as earlier was measured against v0.3.5-post8 (Qwen4) or v0.3.8 (Muse Glimmer).
 - **Text:** the launcher's benchmark, whose short text repeats. It shows what the cards can do and compares both sides; it does not predict the speed of a chat.
-- **Values:** the median of four runs per side in `fast`, and of two for the port's other modes and for the port with the original's kernels on 2 × 524K with FP8 KV cache; of Muse Glimmer with INT4 weights four per side in `fast` and two in `safe`; three to six runs in the earlier measurement, which the other modes of the original and Qwen4's start and RAM are from.
+- **Values:** the median of four runs per side. In the earlier measurements three to six, and two for the port's other modes.
 
-Method and details: [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md) §10, §11 and §13, [`FINDINGS-V038.md`](../docs/rust-port/FINDINGS-V038.md) §6, for INT4 weights of Muse Glimmer [`FINDINGS-MUSE-INT4.md`](../docs/rust-port/FINDINGS-MUSE-INT4.md) §15, for the earlier measurement [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §24 and [`FINDINGS-MUSE.md`](../docs/rust-port/FINDINGS-MUSE.md) §19.
+Method and details: [`FINDINGS-V039.md`](../docs/rust-port/FINDINGS-V039.md) §8, for the other modes, the original's kernels and sums in FP16 [`FINDINGS-KERNELS.md`](../docs/rust-port/FINDINGS-KERNELS.md) §10, §11 and §13, for `safe` with INT4 weights [`FINDINGS-MUSE-INT4.md`](../docs/rust-port/FINDINGS-MUSE-INT4.md) §15, for the original's other modes and Qwen4's start and RAM [`FINDINGS-PHASE6.md`](../docs/rust-port/FINDINGS-PHASE6.md) §24 and [`FINDINGS-MUSE.md`](../docs/rust-port/FINDINGS-MUSE.md) §19.
 
 </details>
 
