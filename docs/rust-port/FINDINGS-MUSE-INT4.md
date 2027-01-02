@@ -209,7 +209,7 @@ In an earlier run in `safe` without drafts the original also read a prompt of 1,
 | Port | INT4 | 0.94 | 2,659,447 | 21,238 MiB | all answered |
 | Port | NVFP4 | 0.94 | 2,559,539 | 21,264 MiB | all answered |
 
-- **The profile for INT4 weights now says `GPU_UTIL=0.90`.** The port did not need it. It runs with the same file as the original, though, and the cache still holds more than twice the longest request.
+- **The profile for INT4 weights now says `GPU_UTIL=0.90`.** The port did not need it. It runs with the same file as the original, though, and the cache still holds more than twice the longest request. With 0.90 the original also answered one with 1,047,239 tokens (run `p13-full090-museint4-ref`: 31.5 minutes, 20,788 MiB per card).
 - The port's rows are those with its own kernels. With the original's, INT4 needed the same memory.
 - The comparisons in this document ran with the old value. They give the number of KV blocks themselves, so it plays no part there.
 

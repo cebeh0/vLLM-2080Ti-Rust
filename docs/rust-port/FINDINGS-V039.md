@@ -200,3 +200,15 @@ With prompts of 4 096 tokens the port's larger pieces do most of it, not its ker
 
 - **Start:** the models took turns, so their files were only partly in the page cache. The port was ready after 34 to 73 s, the original after 95 to 212 s.
 - **RAM:** the port takes 22.5 GiB with Qwen4 and 3 GiB with Muse Glimmer, the original 26.6 to 28.3 and 7.8 GiB. The RSS of Qwen4 is not a fair measure ([FINDINGS-V038](FINDINGS-V038.md) §6): the original's lies between 6 and 28 GiB from run to run.
+
+**Large images.** Because the original ran out of memory at a large image with the INT4 profile of Muse Glimmer ([FINDINGS-MUSE-INT4](FINDINGS-MUSE-INT4.md) §12), the port as shipped got the same requests on Qwen4's profiles, each on a fresh server: 1, 4 and 16 images of 1 792 × 1 792 pixels, one of 4 096 × 4 096, and two behind a text of 128 000 to 130 000 tokens. All were answered, and no kernel or copy ran out of memory:
+
+| Profile | Most memory per card |
+|---|---:|
+| FP8 KV, 1×1M | 21 166 MiB |
+| 2×524K | 21 130 MiB |
+| 3×300K | 21 116 MiB |
+| NVFP4 KV, 1×1M ³ | 17 914 MiB |
+| 2×524K ³ | 18 276 MiB |
+
+³ These two allow four images per request, as in the original, and refuse 16 with HTTP 400. 4×262K does not start as shipped.
