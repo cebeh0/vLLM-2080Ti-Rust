@@ -88,7 +88,8 @@ fi
 END="<|im_end|>"
 if [[ $ROUTE == muse* ]]; then
   # Muse Glimmer: small blocks, the same with and without drafts, and nearly as
-  # many as the profile makes with them (41,124, with INT4 weights 40,643).
+  # many as the profile makes with them (41,124; with INT4 weights 40,643 as
+  # long as that profile said GPU_UTIL=0.94).
   BLOCK_TOKENS=64 BLOCK_BYTES=212992 BLOCKS=41000
   [[ $ROUTE != museint4 ]] || BLOCKS=40000
   END="<|eot|>"
